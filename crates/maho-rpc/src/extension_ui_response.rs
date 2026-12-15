@@ -1,4 +1,20 @@
 use serde_json::Value;
+/// senpi `refusedExtensionUiResponse`: the refusal of one `extension_ui_response`, under that frame's own
+/// `id`. The id is echoed unchanged — string or number (finding D: a numeric frame id must not be dropped).
+/// The `question_already_resolved` / `unknown_extension_ui_request` dispositions are the in-process
+/// refusal path's (`connection_handler.rs`), routed through this builder so both paths share one shape.
+pub fn refused_extension_ui_response(id: &Value, error: &str) -> Value {
+    let mut reply = serde_json::json!({
+        "type":"response","command":"extension_ui_response","success":false,"error":error,
+    });
+    reply["id"] = id.clone();
+    match error {
+        "question_already_resolved" => reply["disposition"] = "already_answered".into(),
+        "unknown_extension_ui_request" => reply["disposition"] = "unknown".into(),
+        _ => {}
+    }
+    reply
+}
 pub fn answered_ui_request_id(frame: &Value) -> Option<&str> {
     frame["uiRequestId"]
         .as_str()

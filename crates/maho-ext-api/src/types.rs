@@ -5158,6 +5158,13 @@ pub struct RegisteredConfigWatch {
 }
 /// Typed delivery listener: receives the owning extension path plus each registration.
 pub type ConfigWatchRegistrationListener = Arc<dyn Fn(&str, &RegisteredConfigWatch) + Send + Sync>;
+/// One-shot receiver passed through `EXTENSION_RPC_SUBSCRIBED_CHANNEL` (senpi#7212).
+pub type ExtensionRpcReplaySender = Arc<dyn Fn(&str, &JsonValue) + Send + Sync>;
+/// Shared slot emitted on `EXTENSION_RPC_SUBSCRIBED_CHANNEL`; cleared once replay returns.
+pub type ExtensionRpcReplaySlot = Arc<Mutex<Option<ExtensionRpcReplaySender>>>;
+/// Emitted on subscription with a reply slot for sending state to just the new listener (senpi#7212).
+pub const EXTENSION_RPC_SUBSCRIBED_CHANNEL: &str = "senpi:extension-rpc-subscribed";
+
 /// Upstream wire channel for the JSON (callable-free) registration payload.
 pub const CONFIG_WATCH_REGISTER_CHANNEL: &str = "config-watch:register";
 /// Serializes a typed registration into the upstream `config-watch:register` wire shape.

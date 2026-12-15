@@ -780,6 +780,7 @@ impl Extension for TerminalExtension {
         // Upstream `state.ctx`, read by the monitor-ended sink at call time.
         let session_ctx: Arc<Mutex<Option<maho_ext_api::types::ExtensionContext>>> = Arc::default();
         let start_ctx = session_ctx.clone();
+
         api.on(
             EventKind::SessionStart,
             Arc::new(move |_, ctx| {
@@ -836,6 +837,7 @@ impl Extension for TerminalExtension {
             ensure_persistence: ensure_persistence.clone(),
             monitors: Arc::default(),
             wake_generation: Arc::default(),
+            last_durable: Arc::default(),
         };
         let sinks = crate::extension_state::bundle_sinks(&terminal_state);
         let (on_monitor_event, on_monitor_ended) = (
@@ -848,6 +850,44 @@ impl Extension for TerminalExtension {
                 move |event| on_monitor_ended(event),
             ),
         ));
+        // senpi#7212: a subscriber that arrived after startup (a second client attachment) is replayed
+        // the current terminal monitor and wake-source snapshot, and only it. Keep the BusSubscription
+        // alive until SessionShutdown so the native handler stays registered for the extension's life.
+        let replay_monitors = monitors.clone();
+        let replay_backgrounds = backgrounds.clone();
+        let replay_last_durable = terminal_state.last_durable.clone();
+        let replay_subscription = Arc::new(Mutex::new(Some(
+            api.events
+                .on_native::<maho_ext_api::ExtensionRpcReplaySlot>(
+                    maho_ext_api::EXTENSION_RPC_SUBSCRIBED_CHANNEL,
+                    Arc::new(move |reply| {
+                        let Some(send) = reply
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone()
+                        else {
+                            return;
+                        };
+                        let monitors = replay_monitors
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .snapshot();
+                        // senpi#7212 review (LOW B): read the durability the last live publication
+                        // judged, kept in an atomic (`last_durable`) — a contended lifecycle `try_lock()`
+                        // here must not replay `durable=false` when live state said otherwise.
+                        let durable = replay_last_durable.load(std::sync::atomic::Ordering::SeqCst);
+                        let backgrounds =
+                            crate::extension_state::background_snapshot_values(&replay_backgrounds);
+                        for (name, data) in crate::extension_state::replay_terminal_state(
+                            &monitors,
+                            &backgrounds,
+                            durable,
+                        ) {
+                            send(&name, &data);
+                        }
+                    }),
+                ),
+        )));
         *terminal_state
             .monitors
             .lock()
@@ -1137,14 +1177,15 @@ impl Extension for TerminalExtension {
         let start_grace_stop = grace_stop.clone();
         let start_ensure = ensure_persistence.clone();
         let start_wake = terminal_state.wake_generation.clone();
-        api.on(EventKind::SessionStart,Arc::new(move |event,ctx| {let wake=start_wake.clone();let ensure=start_ensure.clone();let state=start_lifecycle.clone();let manager=lifecycle_manager.clone();let monitors=lifecycle_monitors.clone();let configuration=lifecycle_settings.clone();let sender=lifecycle_sender.clone();let digests=lifecycle_digests.clone();let keeper=lifecycle_keeper.clone();let decided=lifecycle_decided.clone();let restore_tasks=start_restore_tasks.clone();let grace_stop=start_grace_stop.clone();let recorded=start_recorded.clone();Box::pin(async move {
+        let start_last_durable = terminal_state.last_durable.clone();
+        api.on(EventKind::SessionStart,Arc::new(move |event,ctx| {let wake=start_wake.clone();let last_durable=start_last_durable.clone();let ensure=start_ensure.clone();let state=start_lifecycle.clone();let manager=lifecycle_manager.clone();let monitors=lifecycle_monitors.clone();let configuration=lifecycle_settings.clone();let sender=lifecycle_sender.clone();let digests=lifecycle_digests.clone();let keeper=lifecycle_keeper.clone();let decided=lifecycle_decided.clone();let restore_tasks=start_restore_tasks.clone();let grace_stop=start_grace_stop.clone();let recorded=start_recorded.clone();Box::pin(async move {
             *ensure.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=None;
             let Some((session_dir,terminal_dir))=terminal_state_dir(ctx) else {return Ok(EventResult::None);};
             let session_id=ctx.session_manager.session_id().to_owned();
             let encoded=maho_core::session_sidecar_store::encoded_session_id(&session_id);
             let reload=matches!(event,maho_ext_api::types::ExtensionEvent::SessionStart(event) if event.reason==maho_ext_api::types::SessionReason::Reload);
             let now=terminal_now_ms();
-            let on_durability:Arc<dyn Fn()+Send+Sync>={let (sender,monitors,state,wake)=(sender.clone(),monitors.clone(),state.clone(),wake.clone());Arc::new(move||crate::extension_state::publish_monitor_wake_state(&sender,&monitors,&state,&wake))};
+            let on_durability:Arc<dyn Fn()+Send+Sync>={let (sender,monitors,state,wake,last_durable)=(sender.clone(),monitors.clone(),state.clone(),wake.clone(),last_durable.clone());Arc::new(move||crate::extension_state::publish_monitor_wake_state(&sender,&monitors,&state,&wake,&last_durable))};
             // A reload generation inherits the lease (same pid) and only rebinds the recorder so
             // manifest coverage continues; a fresh generation acquires the lease and restores.
             let mut lifecycle=crate::terminal_state::TerminalStateLifecycle::new(&session_dir,&session_id);
@@ -1264,7 +1305,8 @@ impl Extension for TerminalExtension {
         let shutdown_digests = digests.clone();
         let shutdown_recorded = recorded_background_ids.clone();
         let shutdown_ensure = ensure_persistence.clone();
-        api.on(EventKind::SessionShutdown,Arc::new(move |event,ctx| {*shutdown_ensure.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=None;let state=shutdown_lifecycle.clone();let recorded=shutdown_recorded.clone();let monitors=shutdown_monitors.clone();let keeper=shutdown_keeper.clone();let digests=shutdown_digests.clone();let restore_tasks=restore_tasks.clone();let grace_stop=grace_stop.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();Box::pin(async move {
+        let shutdown_replay = replay_subscription.clone();
+        api.on(EventKind::SessionShutdown,Arc::new(move |event,ctx| {*shutdown_ensure.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=None;*shutdown_replay.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=None;let state=shutdown_lifecycle.clone();let recorded=shutdown_recorded.clone();let monitors=shutdown_monitors.clone();let keeper=shutdown_keeper.clone();let digests=shutdown_digests.clone();let restore_tasks=restore_tasks.clone();let grace_stop=grace_stop.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();Box::pin(async move {
             if matches!(event,maho_ext_api::types::ExtensionEvent::SessionShutdown(event) if event.reason==maho_ext_api::types::SessionReason::Reload) {
                 // Upstream `detachPersistence`: the recorder detaches without writing and the
                 // session unbinds, so specs created until the next generation binds are queued for
@@ -4228,5 +4270,37 @@ mod persistence_tests {
         );
 
         teardown(&fixture);
+    }
+
+    /// senpi#7212 review (HIGH 1): `TerminalExtension::register` must keep its native replay
+    /// subscription alive so emitting on `EXTENSION_RPC_SUBSCRIBED_CHANNEL` delivers all three
+    /// terminal state snapshots (`terminal_monitor_state` + both `wake_source_state` snapshots).
+    #[tokio::test]
+    async fn terminal_extension_replays_monitor_and_wake_state_to_new_subscriber() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("terminal", dir.path().to_owned(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            ExtensionRuntime::default(),
+        );
+        maho_ext_api::Extension::register(&TerminalExtension, &mut api);
+        let received: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::default();
+        let sink = received.clone();
+        let slot: maho_ext_api::ExtensionRpcReplaySlot = Arc::new(Mutex::new(Some(Arc::new(
+            move |name: &str, data: &maho_ext_api::JsonValue| {
+                sink.lock().unwrap().push((name.to_owned(), data.clone()));
+            },
+        ))));
+        api.events
+            .emit_native(maho_ext_api::EXTENSION_RPC_SUBSCRIBED_CHANNEL, &slot);
+        let items = received.lock().unwrap().clone();
+        assert_eq!(items.len(), 3, "expected 3 replay events, got: {items:?}");
+        assert_eq!(items[0].0, crate::shared::TERMINAL_MONITOR_STATE_EVENT);
+        assert_eq!(items[1].0, crate::shared::WAKE_SOURCE_STATE_EVENT);
+        assert_eq!(items[1].1["source"], "terminal-monitors");
+        assert_eq!(items[1].1["restorableCount"], 0);
+        assert_eq!(items[2].0, crate::shared::WAKE_SOURCE_STATE_EVENT);
+        assert_eq!(items[2].1["source"], "terminal-background-sessions");
     }
 }

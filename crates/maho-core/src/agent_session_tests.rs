@@ -23174,6 +23174,94 @@ async fn abort_keep_queued_keeps_the_queue_waiting_under_a_stop_hold() {
     );
 }
 
+/// senpi#7861 merge-gate (MEDIUM 3): the hold a person's Stop-with-keepQueued leaves behind must be
+/// released by an explicit `resume_session`, and the kept follow-up delivers exactly once — the count of
+/// its user messages in the transcript is 1 after the kept run and still 1 after `resume_session`.
+#[tokio::test]
+async fn resume_session_releases_the_stop_hold_left_by_a_keep_queued_stop() {
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let session = keep_queued_session(Some(started));
+    let stop = async {
+        starts.recv().await.expect("first request started");
+        // A person's follow-up (RPC input from a user-attributed connection), so the Stop keeps it.
+        session
+            .follow_up(
+                "held by stop until resume",
+                None,
+                QueuedInputOptions {
+                    source: Some(InputSource::Rpc),
+                    person_started: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("follow up");
+        // A person's Stop: stamp the run hold, then keep-queued abort the running turn.
+        session.stop_for_run();
+        assert!(session.automatic_input_hold_live());
+        session.abort_keep_queued().await;
+        assert_eq!(
+            session.get_follow_up_messages(),
+            ["held by stop until resume"]
+        );
+    };
+    let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("start", Default::default()), stop)
+    })
+    .await
+    .expect("bounded held stop");
+    assert!(session.automatic_input_hold_live(), "the Stop hold is live");
+    // The kept run: the RPC Stop arm releases `KeptPersonInput` after its own work, which continues the
+    // person's kept queue through the Stop's hold (`automatic_input_hold_live_after_stop` excludes it).
+    let parked = session.continue_kept_person_queue().await;
+    assert!(parked.is_empty());
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(
+        session.get_follow_up_messages().is_empty(),
+        "the kept follow-up ran"
+    );
+    assert!(
+        session.automatic_input_hold_live(),
+        "the kept run leaves the Stop hold in place"
+    );
+    // Exactly once: the kept follow-up reached the conversation one time during the kept run. Zero would
+    // mean it was silently dropped; two would mean it was replayed.
+    let held_after_kept_run = session
+        .messages()
+        .iter()
+        .filter(|message| user_message_text(message) == "held by stop until resume")
+        .count();
+    assert_eq!(
+        held_after_kept_run, 1,
+        "the kept follow-up delivered exactly once by the kept run"
+    );
+    session.resume_session().await.expect("resume");
+    assert!(
+        !session.automatic_input_hold_live(),
+        "resume releases the Stop hold"
+    );
+    assert!(!session.paused(), "resume unpauses the session");
+    // Exactly once after resume too: releasing the hold must not deliver the kept follow-up a second time.
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle after resume");
+    let held_after_resume = session
+        .messages()
+        .iter()
+        .filter(|message| user_message_text(message) == "held by stop until resume")
+        .count();
+    assert_eq!(
+        held_after_resume, 1,
+        "resume must not deliver the kept follow-up again"
+    );
+    assert!(
+        session.get_follow_up_messages().is_empty(),
+        "nothing remains queued after resume"
+    );
+}
+
 #[tokio::test]
 async fn abort_keep_queued_without_a_queue_is_a_noop_abort() {
     let session = keep_queued_session(None);

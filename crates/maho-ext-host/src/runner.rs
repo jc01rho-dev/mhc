@@ -1110,6 +1110,7 @@ struct LiveBindings {
 }
 pub type RuntimeFactory =
     Arc<dyn Fn(ExtensionContext) -> ExtensionFuture<'static, ExtensionRunner> + Send + Sync>;
+pub type RpcReplayReceiver = maho_ext_api::ExtensionRpcReplaySender;
 struct SharedExtension(Arc<dyn Extension>);
 impl Extension for SharedExtension {
     fn register(&self, api: &mut ExtensionApi) {
@@ -1117,6 +1118,20 @@ impl Extension for SharedExtension {
     }
 }
 impl ExtensionRunner {
+    /// senpi#7212 `replayRpcState`: asks extensions to send their current state to one receiver only, the way a
+    /// new subscription gets it. The replay belongs to this one call; a bus listener must not keep a live
+    /// client callback.
+    pub fn replay_rpc_state(&self, receiver: RpcReplayReceiver) {
+        let slot: maho_ext_api::ExtensionRpcReplaySlot =
+            Arc::new(std::sync::Mutex::new(Some(receiver)));
+        let reply = std::sync::Arc::clone(&slot);
+        self.events
+            .emit_native(maho_ext_api::EXTENSION_RPC_SUBSCRIBED_CHANNEL, &reply);
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     /// Loaded extensions' live memory reporters, in extension load order.
     /// Report construction keeps the first registration of each name.
     pub fn get_memory_reporters(&self) -> Vec<NamedMemoryReporter> {
