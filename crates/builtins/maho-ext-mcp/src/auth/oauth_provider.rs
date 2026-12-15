@@ -883,6 +883,7 @@ impl McpOAuthProvider {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let own_for_store = own_verifier.clone();
         let store = self.store.clone();
         let staging = self
             .require_registered_redirect
@@ -891,7 +892,7 @@ impl McpOAuthProvider {
             Self::invalidate_credentials_in(
                 &store,
                 scope,
-                own_verifier.as_deref(),
+                own_for_store.as_deref(),
                 staging.as_ref().map(Option::as_deref),
             )
         })
@@ -927,6 +928,7 @@ impl McpOAuthProvider {
             .clone();
         // The verifier actually used for the owns-check: the caller's when supplied, else this instance's.
         let used = verifier.map(str::to_owned).or(own_verifier.clone());
+        let used_for_store = used.clone();
         let store = self.store.clone();
         let staging = self
             .require_registered_redirect
@@ -935,7 +937,7 @@ impl McpOAuthProvider {
             Self::invalidate_credentials_in(
                 &store,
                 scope,
-                used.as_deref(),
+                used_for_store.as_deref(),
                 staging.as_ref().map(Option::as_deref),
             )
         })
