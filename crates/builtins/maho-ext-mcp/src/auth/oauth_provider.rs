@@ -398,16 +398,25 @@ impl McpOAuthProvider {
         spawn_store(move || Ok(stored_auth_to_tokens(store.read()?.as_ref(), now))).await
     }
     pub fn save_tokens(&self, tokens: &OAuthTokens, now: f64) -> Result<(), TokenStoreError> {
-        self.save_tokens_with_issuer(tokens, now, None)
+        self.save_tokens_with_issuer(tokens, now, None, None)
     }
-    /// `save_tokens` with the validated issuer stamped on the grant (senpi#4194).
+    /// `save_tokens` with the validated issuer stamped on the grant (senpi#4194) and, when the protected
+    /// resource metadata named the resource, that string stamped verbatim (senpi#7875 D-04).
     pub fn save_tokens_with_issuer(
         &self,
         tokens: &OAuthTokens,
         now: f64,
         issuer: Option<&str>,
+        resource: Option<&str>,
     ) -> Result<(), TokenStoreError> {
-        Self::save_tokens_with_issuer_in(&self.store, self.logger.as_deref(), tokens, now, issuer)
+        Self::save_tokens_with_issuer_in(
+            &self.store,
+            self.logger.as_deref(),
+            tokens,
+            now,
+            issuer,
+            resource,
+        )
     }
     /// `save_tokens_with_issuer` on a blocking thread: the store update waits on the file lock.
     pub async fn save_tokens_with_issuer_async(
@@ -415,11 +424,13 @@ impl McpOAuthProvider {
         tokens: &OAuthTokens,
         now: f64,
         issuer: Option<&str>,
+        resource: Option<&str>,
     ) -> Result<(), OAuthRequestError> {
         let store = self.store.clone();
         let logger = self.logger.clone();
         let tokens = tokens.clone();
         let issuer = issuer.map(str::to_owned);
+        let resource = resource.map(str::to_owned);
         spawn_store(move || {
             Self::save_tokens_with_issuer_in(
                 &store,
@@ -427,6 +438,7 @@ impl McpOAuthProvider {
                 &tokens,
                 now,
                 issuer.as_deref(),
+                resource.as_deref(),
             )
         })
         .await
@@ -437,15 +449,14 @@ impl McpOAuthProvider {
         tokens: &OAuthTokens,
         now: f64,
         issuer: Option<&str>,
+        resource: Option<&str>,
     ) -> Result<(), TokenStoreError> {
         store.update(|r| {
-            Some(merge_tokens_into_stored_auth(
-                r,
-                tokens,
-                &store.server_url,
-                now,
-                issuer,
-            ))
+            let mut next = merge_tokens_into_stored_auth(r, tokens, &store.server_url, now, issuer);
+            if let Some(resource) = resource {
+                next.resource = Some(resource.to_owned());
+            }
+            Some(next)
         })?;
         if let Some(logger) = logger {
             let _ = logger
@@ -467,6 +478,27 @@ impl McpOAuthProvider {
             Some(next)
         })?;
         Ok(())
+    }
+    /// Records the verifier together with the `resource` the authorization request carried (senpi#7875 D-04), in one
+    /// write: the code exchange sends that value back unchanged.
+    pub async fn save_code_verifier_and_resource_async(
+        &self,
+        verifier: &str,
+        resource: &str,
+    ) -> Result<(), OAuthRequestError> {
+        let store = self.store.clone();
+        let verifier = verifier.to_owned();
+        let resource = resource.to_owned();
+        spawn_store(move || {
+            store.update(|record| {
+                let mut next = record.unwrap_or_default();
+                next.code_verifier = Some(verifier);
+                next.authorization_resource = Some(resource);
+                Some(next)
+            })?;
+            Ok(())
+        })
+        .await
     }
     /// `save_code_verifier` on a blocking thread: the store update waits on the file lock.
     pub async fn save_code_verifier_async(&self, verifier: &str) -> Result<(), OAuthRequestError> {

@@ -23,9 +23,24 @@ pub struct ProbeOptions {
     pub client_info: ModernClientInfo,
     pub client_capabilities: Value,
     pub supported_versions: Vec<String>,
+    /// The configured log level for modern requests when the server declares `logging` (senpi#7883).
+    pub log_level: Option<String>,
 }
 /// A validated `server/discover` result.
 pub type DiscoveryResult = Map<String, Value>;
+/// The configured log level a modern server is asked to send its messages at (senpi#7883 dispatch.ts/stdio-probe.ts):
+/// only a server whose discovery declares `logging` gets one. `logging: false`/`null` is not a declaration (upstream
+/// `capabilities.logging !== undefined`, narrowed to a shape that can carry messages at all).
+pub fn declared_log_level(
+    discovery: &DiscoveryResult,
+    log_level: Option<String>,
+) -> Option<String> {
+    discovery
+        .get("capabilities")
+        .and_then(|capabilities| capabilities.get("logging"))
+        .filter(|logging| logging.is_object() || logging.as_bool() == Some(true))
+        .and(log_level)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum EraOutcome {

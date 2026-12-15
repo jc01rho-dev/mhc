@@ -40,8 +40,8 @@ pub struct Probe {
 const UNCHECKABLE_CONTROL_KEY: &str = "senpi-verify-control-not-a-real-key";
 const AUTH_HEADERS: [&str; 3] = ["authorization", "x-api-key", "x-goog-api-key"];
 
-fn probe_for(model: &Model, key: &str) -> Option<Probe> {
-    let base = model.base_url.trim_end_matches('/');
+fn probe_for(model: &Model, key: &str, base_url: Option<&str>) -> Option<Probe> {
+    let base = base_url.unwrap_or(&model.base_url).trim_end_matches('/');
     // Configured auth headers would be merged with (or replace) the probe's, whatever their case.
     let mut headers: BTreeMap<String, String> = model
         .headers
@@ -102,13 +102,29 @@ where
     F: Fn(Probe) -> Fut,
     Fut: Future<Output = Option<u16>>,
 {
+    verify_api_key_at(models, provider, key, None, fetch).await
+}
+
+/// [`verify_api_key`] against a caller-resolved regional base URL (senpi#5649) instead of the catalog host;
+/// `None` probes the catalog `baseUrl`.
+pub async fn verify_api_key_at<F, Fut>(
+    models: &[Model],
+    provider: &str,
+    key: &str,
+    base_url: Option<&str>,
+    fetch: F,
+) -> ApiKeyVerification
+where
+    F: Fn(Probe) -> Fut,
+    Fut: Future<Output = Option<u16>>,
+{
     let Some(model) = models
         .iter()
         .find(|candidate| candidate.provider == provider)
     else {
         return failed(ApiKeyFailure::UnknownProvider, None);
     };
-    let Some(probe) = probe_for(model, key) else {
+    let Some(probe) = probe_for(model, key, base_url) else {
         return failed(ApiKeyFailure::Unsupported, None);
     };
     let status = fetch(probe).await;
@@ -124,7 +140,7 @@ where
     }
     // A model list that also answers a made-up key is public (OpenRouter, keyless local servers): its
     // 200 says nothing about this key.
-    let Some(control_probe) = probe_for(model, UNCHECKABLE_CONTROL_KEY) else {
+    let Some(control_probe) = probe_for(model, UNCHECKABLE_CONTROL_KEY, base_url) else {
         return failed(ApiKeyFailure::Unreachable, None);
     };
     let control = fetch(control_probe).await;
@@ -213,6 +229,49 @@ mod tests {
             seen.into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    /// senpi#5649 (verify-api-key.test.ts): a caller-resolved regional base URL is probed instead of the catalog
+    /// host, and the anthropic `/v1` join holds under it.
+    #[tokio::test]
+    async fn probes_a_caller_resolved_regional_base_url() {
+        for api in ["openai-completions", "anthropic-messages"] {
+            let models = [model(api, "https://catalog.example.test/v1")];
+            let seen = Mutex::new(Vec::new());
+            let result = verify_api_key_at(
+                &models,
+                "p",
+                "sk-test",
+                Some("https://regional.example.test/v1"),
+                |probe| {
+                    let mut seen = seen
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let answer = if seen.is_empty() {
+                        Some(200)
+                    } else {
+                        Some(401)
+                    };
+                    seen.push(probe);
+                    async move { answer }
+                },
+            )
+            .await;
+            assert_eq!(result, ApiKeyVerification::Ok);
+            let urls = seen
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .into_iter()
+                .map(|probe| probe.url)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                urls,
+                [
+                    "https://regional.example.test/v1/models",
+                    "https://regional.example.test/v1/models"
+                ]
+            );
+        }
     }
 
     #[tokio::test]

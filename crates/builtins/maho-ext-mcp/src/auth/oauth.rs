@@ -80,6 +80,150 @@ pub fn normalize_resource_url(server_url: &str) -> String {
     }
     text
 }
+/// The RFC 8707 resource indicator for one MCP server, sent byte for byte on every authorization, code
+/// exchange, refresh and client-credentials request. `Some` when the protected resource metadata names one;
+/// metadata naming another origin, or a path that is not a prefix of the server's, is refused (RFC 9728
+/// section 3.3): a token for that audience would be sent to this server. `checkResourceAllowed` upstream:
+/// same origin, and the metadata's path a prefix of the server's.
+pub fn select_mcp_resource(
+    server_url: &str,
+    resource_metadata: &Value,
+    server_name: &str,
+) -> Result<Option<String>, OAuthRequestError> {
+    let Some(named) = resource_metadata
+        .get("resource")
+        .and_then(Value::as_str)
+        .filter(|named| !named.is_empty())
+    else {
+        return Ok(None);
+    };
+    if !resource_names_this_server(server_url, named) {
+        return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
+            OAuthFailureKind::ResourceMismatch,
+            format!(
+                "MCP server {server_name} ({server_url}) publishes protected resource metadata for {named}; refusing to request a token for another resource."
+            ),
+        ))));
+    }
+    Ok(Some(named.to_owned()))
+}
+/// `checkResourceAllowed` of the MCP SDK (`@modelcontextprotocol/sdk/shared/auth-utils.ts`): same origin, and the
+/// server's path must start with the metadata's path (a trailing `/` is added to both, so `/mcp` covers `/mcp/sub`
+/// but never `/mcpx`, and a metadata resource that names a deeper path than the server is refused). The check is
+/// one-directional there, and it is one-directional here.
+fn resource_names_this_server(server_url: &str, named: &str) -> bool {
+    let (Ok(server), Ok(resource)) = (url::Url::parse(server_url), url::Url::parse(named)) else {
+        return false;
+    };
+    if server.origin() != resource.origin() {
+        return false;
+    }
+    let with_slash = |path: &str| {
+        if path.ends_with('/') {
+            path.to_owned()
+        } else {
+            format!("{path}/")
+        }
+    };
+    let (server_path, resource_path) = (with_slash(server.path()), with_slash(resource.path()));
+    if server_path.len() < resource_path.len() {
+        return false;
+    }
+    server_path.starts_with(&resource_path)
+}
+/// The resource a token request carries (senpi#7875 D-04): the protected resource metadata's string verbatim when it
+/// names this server (a server comparing byte for byte accepts only that), else the stored value, else
+/// `normalize_resource_url` of the server URL. The grant records the value its request carried, whether or not the
+/// metadata named it (upstream `saveTokens`: `flow.resource ?? discovery.resourceMetadata?.resource ??
+/// serverResource`).
+pub fn request_resource(
+    server_url: &str,
+    info: &OAuthServerInfo,
+    stored: Option<&str>,
+    server_name: &str,
+) -> Result<String, OAuthRequestError> {
+    if let Some(named) = select_mcp_resource(server_url, &info.resource_metadata, server_name)? {
+        return Ok(named);
+    }
+    Ok(stored
+        .map(str::to_owned)
+        .unwrap_or_else(|| normalize_resource_url(server_url)))
+}
+/// The `resource_metadata` URL a server's 401/403 challenge named, per server URL (senpi#7875: signing in follows
+/// the server's own challenge instead of guessing the well-known path). Process-wide, like the discovery cache.
+static CHALLENGE_METADATA: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Records the metadata URL a challenge named for `server_url`; an empty or absent value records nothing. The record
+/// is keyed exactly like the discovery lookup (`normalize_resource_url`), and the URL is only kept when it passes
+/// `trusted_metadata_url`: the challenge comes from the network, so a plaintext URL off loopback must not redirect
+/// the sign-in (senpi#7875).
+pub fn record_challenge_resource_metadata(server_url: &str, resource_metadata: Option<&str>) {
+    let key = normalize_resource_url(server_url);
+    let Some(resource_metadata) = resource_metadata
+        .filter(|url| !url.is_empty())
+        .filter(|url| trusted_metadata_url(url))
+    else {
+        // A challenge naming an untrusted URL must not leave an earlier one in place either.
+        locked(&CHALLENGE_METADATA).remove(&key);
+        return;
+    };
+    locked(&CHALLENGE_METADATA).insert(key, resource_metadata.to_owned());
+}
+
+/// Forgets the metadata URL a challenge named for `server_url`, so a URL that stopped answering is not handed to
+/// every later sign-in (senpi#7875).
+pub fn forget_challenge_resource_metadata(server_url: &str) {
+    locked(&CHALLENGE_METADATA).remove(&normalize_resource_url(server_url));
+}
+
+/// The metadata URL the last challenge for `server_url` named, if any.
+pub fn challenge_resource_metadata(server_url: &str) -> Option<String> {
+    locked(&CHALLENGE_METADATA)
+        .get(&normalize_resource_url(server_url))
+        .cloned()
+}
+
+/// Records what a `WWW-Authenticate` answer on `server_url` names: the metadata URL the next sign-in starts from.
+/// Used on every 401/403 the transport surfaces (senpi#7875).
+pub fn record_challenge(server_url: &str, www_authenticate: Option<&str>) {
+    let Some(challenge) = www_authenticate.and_then(super::challenge::parse_www_authenticate)
+    else {
+        return;
+    };
+    record_challenge_resource_metadata(server_url, challenge.resource_metadata.as_deref());
+}
+
+/// The `scope` an authorization request carries (MCP spec 2026-07-28 scope selection): an explicit `oauth.scopes`
+/// always replaces the server's offer, and without one the protected resource metadata's `scopes_supported` is
+/// requested instead of nothing (senpi#7875). `offline_access` is added on top only when the authorization server
+/// lists it and a refresh token is wanted (senpi#7855 D-10, row 74). `None` sends no `scope` parameter.
+pub fn authorization_scope(provider: &McpOAuthProvider, info: &OAuthServerInfo) -> Option<String> {
+    // An explicit `oauth.scopes` (or a step-up's escalated set) is what the request carries; main's helper adds
+    // `offline_access` to it when the authorization server offers that (senpi#7855 D-10, row 74).
+    if let Some(scopes) = provider.effective_scopes() {
+        return authorization_scope_for(&scopes, &info.authorization_server_metadata);
+    }
+    // Without one, the protected resource metadata's own `scopes_supported` is requested instead of nothing
+    // (senpi#7875, row 92), again with `offline_access` on top where the server offers it.
+    let resource_scopes = info
+        .resource_metadata
+        .get("scopes_supported")
+        .and_then(Value::as_array)
+        .map(|scopes| {
+            scopes
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|scope| !scope.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<String>>()
+        });
+    authorization_scope_for(
+        resource_scopes.as_deref().unwrap_or(&[]),
+        &info.authorization_server_metadata,
+    )
+}
 /// Sets `resource` on a form: replaces the first occurrence in place, drops later duplicates, else appends.
 pub fn add_resource_param(form: &mut Vec<(String, String)>, resource: &str) {
     let mut seen = false;
@@ -102,6 +246,16 @@ pub fn add_resource_param(form: &mut Vec<(String, String)>, resource: &str) {
 pub fn reset_discovery_cache() {
     locked(&DISCOVERY_CACHE).clear();
     locked(&DISCOVERY_INFLIGHT).clear();
+    locked(&CHALLENGE_METADATA).clear();
+}
+/// A resource metadata URL a 401 challenge names is fetched as written, so it must not travel in the clear:
+/// https, or http on a loopback host (upstream `trustedMetadataUrl`).
+fn trusted_metadata_url(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        url.scheme() == "https"
+            || (url.scheme() == "http"
+                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+    })
 }
 /// The configured `oauth.authServerMetadataUrl` is trusted as written, so it must not travel in the clear:
 /// https, or http on a loopback host (upstream `trustedMetadataUrl`).
@@ -369,7 +523,22 @@ async fn discover_fetch(
     metadata_url.set_path("/.well-known/oauth-protected-resource");
     metadata_url.set_query(None);
     metadata_url.set_fragment(None);
-    let response = get_metadata(&client, metadata_url).await?;
+    // The URL the server's own challenge named comes first: it is where this deployment publishes its metadata.
+    // A URL that does not answer — an error status, or a transport failure such as a refused connection — falls
+    // back to the well-known one and is forgotten, so one unreachable answer cannot break every later sign-in for
+    // the life of the process (senpi#7875).
+    let challenged =
+        challenge_resource_metadata(&server_url).and_then(|url| url::Url::parse(&url).ok());
+    let response = match &challenged {
+        Some(url) => match get_metadata(&client, url.clone()).await {
+            Ok(response) if response.status().is_success() => response,
+            _ => {
+                forget_challenge_resource_metadata(&server_url);
+                get_metadata(&client, metadata_url).await?
+            }
+        },
+        None => get_metadata(&client, metadata_url).await?,
+    };
     let status = response.status();
     let (issuer, resource_metadata) = if status.is_success() {
         let value = read_metadata(response, "Protected resource metadata").await?;
@@ -582,6 +751,14 @@ async fn begin_authorization_inner(
 ) -> Result<BeginAuthResult, OAuthRequestError> {
     let (info, issuer) = trusted_discover(provider, client).await?;
     provider.bind_issuer_async(&issuer).await?;
+    // RFC 9728 section 3.3 before anything is registered or authorized: metadata naming another service must
+    // not produce a client registration or an authorization URL (senpi#7875 D-01).
+    let resource = request_resource(
+        &provider.store.server_url,
+        &info,
+        None,
+        &provider.store.server_name,
+    )?;
     assert_s256_supported(
         Some(&info.authorization_server_metadata),
         &provider.store.server_name,
@@ -634,7 +811,11 @@ async fn begin_authorization_inner(
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|error| OAuthRequestError::Invalid(error.to_string()))?;
     let verifier = URL_SAFE_NO_PAD.encode(bytes);
-    provider.save_code_verifier_async(&verifier).await?;
+    // The resource this request carried travels with the verifier, so the exchange sends the same string even when
+    // discovery names another one by the time the answer arrives (senpi#7875 D-04).
+    provider
+        .save_code_verifier_and_resource_async(&verifier, &resource)
+        .await?;
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let state = provider
         .state()
@@ -655,20 +836,12 @@ async fn begin_authorization_inner(
             .append_pair("code_challenge_method", "S256")
             .append_pair("code_challenge", &challenge)
             .append_pair("state", &state)
-            .append_pair(
-                "resource",
-                &normalize_resource_url(&provider.store.server_url),
-            );
+            .append_pair("resource", &resource);
         if let Some(redirect) = &provider.redirect_url {
             query.append_pair("redirect_uri", redirect);
         }
-        if let Some(scopes) = provider.effective_scopes() {
-            // senpi#7855 (D-10): an OpenID Connect style server issues a refresh token only with `offline_access`,
-            // and only when it lists the scope itself.
-            let scope = authorization_scope_for(&scopes, &info.authorization_server_metadata);
-            if let Some(scope) = scope {
-                query.append_pair("scope", &scope);
-            }
+        if let Some(scope) = authorization_scope(provider, &info) {
+            query.append_pair("scope", &scope);
         }
     }
     provider
@@ -781,10 +954,31 @@ pub async fn finish_authorization(
             provider.code_verifier_async().await?,
         ),
     ];
-    add_resource_param(
-        &mut form,
-        &normalize_resource_url(&provider.store.server_url),
-    );
+    // The exchange carries the resource the authorization request carried (senpi#7875 D-04): the value recorded
+    // with this sign-in's verifier, else the normal selection, so a metadata change between the two steps cannot
+    // turn an approved sign-in into `invalid_target`.
+    let recorded = provider
+        .store
+        .read_async()
+        .await?
+        .and_then(|record| record.authorization_resource);
+    // The resource named by the authorization request is what the exchange sends, and the grant records the value
+    // its request carried (upstream `saveTokens`).
+    let resource = match recorded {
+        Some(resource) => resource,
+        None => request_resource(
+            &provider.store.server_url,
+            &info,
+            provider
+                .store
+                .read_async()
+                .await?
+                .and_then(|record| record.resource)
+                .as_deref(),
+            &provider.store.server_name,
+        )?,
+    };
+    add_resource_param(&mut form, &resource);
     if let Some(redirect) = &provider.redirect_url {
         form.push(("redirect_uri".into(), redirect.clone()));
     }
@@ -795,6 +989,7 @@ pub async fn finish_authorization(
                     &tokens,
                     chrono::Utc::now().timestamp_millis() as f64,
                     Some(issuer.as_str()),
+                    Some(resource.as_str()),
                 )
                 .await?;
             Ok(())
@@ -933,19 +1128,26 @@ pub async fn client_credentials_grant(
             )))
         })?;
     let mut form = vec![("grant_type".into(), "client_credentials".into())];
+    // Upstream sends `scopeUnion(configured, step-up)`: only configured scopes, never the protected resource
+    // metadata's `scopes_supported` (senpi#7875). `authorization_scope` would be wrong here since there is no
+    // authorization request to steer.
     if let Some(scopes) = provider.effective_scopes() {
         form.push(("scope".into(), scopes.join(" ")));
     }
-    add_resource_param(
-        &mut form,
-        &normalize_resource_url(&provider.store.server_url),
-    );
+    let resource = request_resource(
+        &provider.store.server_url,
+        &info,
+        None,
+        &provider.store.server_name,
+    )?;
+    add_resource_param(&mut form, &resource);
     let tokens = request_tokens(client, &info, &information, form).await?;
     provider
         .save_tokens_with_issuer_async(
             &tokens,
             chrono::Utc::now().timestamp_millis() as f64,
             Some(issuer.as_str()),
+            Some(resource.as_str()),
         )
         .await?;
     Ok(())

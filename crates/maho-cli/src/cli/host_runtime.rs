@@ -700,6 +700,8 @@ pub struct CliRuntimeRequest {
     pub extension_ui: Option<Arc<dyn maho_ext_api::ExtensionUi>>,
     /// senpi `createAgentSession({ toolRuntime })`: a caller-chosen runtime wins over the configuration's.
     pub tool_runtime: Option<maho_core::tool_dispatch::tool_dispatcher::ToolRuntimeKind>,
+    /// senpi#7944 `launchProfile.persona.grants`: the session's grant policy, in force before its resources load.
+    pub session_grants: Option<Vec<String>>,
 }
 
 /// The mounted session runtime plus the diagnostics senpi reports before the first turn.
@@ -752,6 +754,7 @@ pub async fn mount_agent_session_runtime(
         extension_bindings,
         extension_ui,
         tool_runtime,
+        session_grants,
     } = request;
     // Session-role policy (`memory_write`, `effect_tools`, `tools_exclude`): validated, unioned with
     // what this session recorded on earlier opens, and enforced at construction - excluded names
@@ -907,6 +910,7 @@ pub async fn mount_agent_session_runtime(
             extension_flag_values,
             defer_extension_start: true,
             resource_inputs: launch_config.resource_loader_inputs(),
+            session_grants,
             ..Default::default()
         },
     )
@@ -1569,6 +1573,12 @@ pub fn host_runtime_factory_with_mcp_registry(
                             )
                         })
                         .or_else(|| config.extension_flag_values.clone()),
+                    // senpi#7944: the effective persona's grants (a recorded persona included) reach the session
+                    // before its resources load, not after the host has handed the runtime back.
+                    session_grants: profile
+                        .persona
+                        .as_ref()
+                        .and_then(|persona| persona.grants.clone()),
                     ..Default::default()
                 };
                 let mounted = mount_agent_session_runtime(

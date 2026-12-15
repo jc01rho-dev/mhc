@@ -58,6 +58,7 @@ fn compacted_path() -> Vec<Entry> {
             EntryKind::Compaction {
                 summary: "abcd".to_owned(),
                 retained_tail: vec![assistant(8000)],
+                first_user_message: None,
                 tokens_before: 9000,
                 details: None,
                 usage: None,

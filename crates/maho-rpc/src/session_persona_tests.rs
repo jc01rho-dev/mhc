@@ -1,6 +1,43 @@
 use super::*;
 use serde_json::json;
 
+// senpi#7944 `persona.grants`: present, only the listed grants hold; a malformed list is refused, and
+// sameness is order-insensitive like every other persona name list.
+#[test]
+fn persona_grants_are_validated_and_part_of_sameness() {
+    assert_eq!(
+        session_persona_error(Some(&json!({"grants":["context.files","skills"]}))),
+        None
+    );
+    assert_eq!(session_persona_error(Some(&json!({"grants":[]}))), None);
+    assert!(session_persona_error(Some(&json!({"grants":"skills"}))).is_some());
+    assert!(session_persona_error(Some(&json!({"grants":[" skills"]}))).is_some());
+    assert!(session_persona_error(Some(&json!({"grants":[""] }))).is_some());
+    let too_many: Vec<String> = (0..257).map(|i| format!("g{i}")).collect();
+    assert!(session_persona_error(Some(&json!({"grants": too_many}))).is_some());
+
+    let held =
+        parse_session_persona(Some(&json!({"grants":["skills","files.write:/srv"]}))).unwrap();
+    let reordered =
+        parse_session_persona(Some(&json!({"grants":["files.write:/srv","skills"]}))).unwrap();
+    assert!(!attach_persona_mismatch(Some(&reordered), Some(&held)));
+    let other = parse_session_persona(Some(&json!({"grants":["skills"]}))).unwrap();
+    assert!(attach_persona_mismatch(Some(&other), Some(&held)));
+    // Only `grants` differs below, so each answer is the grants comparison itself (a differing `tools` list would
+    // refuse the attach on its own).
+    let open = parse_session_persona(Some(&json!({}))).unwrap();
+    let nothing_granted = parse_session_persona(Some(&json!({"grants":[]}))).unwrap();
+    assert!(attach_persona_mismatch(Some(&held), Some(&open)));
+    assert!(attach_persona_mismatch(Some(&open), Some(&held)));
+    assert!(attach_persona_mismatch(Some(&nothing_granted), Some(&open)));
+    assert!(attach_persona_mismatch(Some(&open), Some(&nothing_granted)));
+    assert!(!attach_persona_mismatch(
+        Some(&nothing_granted),
+        Some(&nothing_granted)
+    ));
+    assert!(!attach_persona_mismatch(Some(&open), Some(&open)));
+}
+
 fn names(list: &[&str]) -> Option<Vec<String>> {
     Some(list.iter().map(|name| (*name).to_owned()).collect())
 }
