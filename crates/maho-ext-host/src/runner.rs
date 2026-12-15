@@ -3383,6 +3383,16 @@ impl ExtensionRunner {
             .await?;
         Ok(())
     }
+    /// senpi `external_message_admitted` (senpi#7610): a delivery another session sent entered this runtime.
+    pub async fn emit_external_message_admitted(
+        &mut self,
+        delivery_id: String,
+        text: String,
+    ) -> Result<(), ExtensionFailure> {
+        self.emit(ExtensionEvent::ExternalMessageAdmitted { delivery_id, text })
+            .await?;
+        Ok(())
+    }
     pub async fn emit_resources_discover(
         &mut self,
         cwd: std::path::PathBuf,

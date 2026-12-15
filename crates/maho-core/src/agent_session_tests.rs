@@ -21337,6 +21337,120 @@ async fn the_extension_context_actions_register_background_jobs_through_the_sess
     release();
 }
 
+/// senpi#7610/#7444 on the real AgentSession path: the admitted event reaches an extension handler for two consecutive admissions, the resend verdict is on the receipt, and the engine-turn cap keeps a delivery's run from starting and is named in its receipt.
+#[tokio::test]
+async fn external_admission_wires_the_admitted_event_and_reports_resend_and_cap() {
+    let session = test_session();
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let entered = Arc::new(Mutex::new(Some(entered)));
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:admitted>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::ExternalMessageAdmitted,
+        vec![Arc::new(move |event, _| {
+            if let maho_ext_api::ExtensionEvent::ExternalMessageAdmitted { delivery_id, .. } = event
+            {
+                lock(&recorded).push(delivery_id.clone());
+            }
+            if let Some(entered) = lock(&entered).take() {
+                entered.send(()).expect("setup observer");
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+
+    // A start, then a second delivery behind it: with no provider the first start settles at once, so the second queues.
+    let first = session
+        .admit_external_message(
+            &json!({"delivery_id":"d1","text":"one","deliverAs":"followUp"}),
+            &json!({}),
+        )
+        .expect("first");
+    assert_eq!(first["kind"], "started");
+    assert_eq!(first["queue_position"], 1);
+    let second = session
+        .admit_external_message(
+            &json!({"delivery_id":"d2","text":"two","deliverAs":"followUp"}),
+            &json!({}),
+        )
+        .expect("second");
+    assert_ne!(
+        second["kind"], "already_admitted",
+        "a new id is a new admission"
+    );
+    assert_eq!(second["queue_position"], 2, "behind the first delivery");
+    // Both are announced before any turn takes them: the handler signals the first, the second is already there.
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("admitted event reaches the handler")
+        .expect("handler signalled");
+    assert_eq!(*lock(&seen), vec!["d1".to_owned(), "d2".to_owned()]);
+    // A resend of an id the runtime already holds is answered, never announced again.
+    let resend = session
+        .admit_external_message(
+            &json!({"delivery_id":"d2","text":"two","deliverAs":"followUp"}),
+            &json!({}),
+        )
+        .expect("resend");
+    assert_eq!(resend["kind"], "already_admitted");
+    assert_eq!(resend["queue_position"], 2);
+    assert_eq!(resend["holds"], json!([]));
+    assert_eq!(
+        *lock(&seen),
+        vec!["d1".to_owned(), "d2".to_owned()],
+        "no second admission"
+    );
+
+    // senpi#7444: a bound of one engine turn per user input caps the next turn on an idle session, and
+    // the receipt names that cap. Use a fresh session here so d1's open `start` lane above does not
+    // keep the session busy and route cap-1 into the active-run queue instead of the cap gate.
+    let capped_session = test_session();
+    capped_session.with_session_manager_mut(|manager| {
+        manager.append_custom(crate::engine_turn_limit::ENGINE_TURN_START_ENTRY_TYPE, None)
+    });
+    capped_session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "engineTurns".to_owned(),
+            serde_json::json!({"maxPerUserInput": 1}),
+        )]))
+    });
+    let cap = capped_session
+        .peer_delivery_cap()
+        .expect("one turn per input caps the next engine turn");
+    let capped = capped_session
+        .admit_external_message(
+            &json!({"delivery_id":"cap-1","text":"hi","deliverAs":"followUp"}),
+            &json!({}),
+        )
+        .expect("capped");
+    assert_eq!(capped["kind"], "held");
+    assert_eq!(capped["engine_turn_cap"], cap);
+    assert_eq!(capped["holds"], json!([]), "a cap is not a hold");
+    // The cap withholds the run, not the write: the delivery still entered the runtime.
+    let pending = capped_session.external_admission().list()["pending"].clone();
+    assert!(
+        pending
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|id| id == "cap-1")),
+        "the capped delivery is still recorded: {pending:?}"
+    );
+    capped_session.dispose().await;
+    session.dispose().await;
+}
+
 /// senpi#7014 (`6490-peer-delivery-held-session.test.ts`): an unattended hold yields to a peer
 /// delivery (carrying held wakes ahead of the delivery), whereas a person's Stop or an interrupted
 /// run answers `held` with its hold kinds and keeps the delivery as a held notice until Resume.

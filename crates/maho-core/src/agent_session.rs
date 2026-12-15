@@ -1266,6 +1266,14 @@ pub struct AgentSessionInner {
     structured_lane: crate::structured_session_lane::StructuredSessionLane,
     /// senpi `_unregisterMemoryReport`: a no-op unless `SENPI_MEMORY_REPORT=1`; released on dispose.
     memory_report_unregister: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Keeps the `on_admitted` listener registered for the session's life (senpi#7610): the subscription unregisters when dropped, so a local would have unregistered at the constructor's end.
+    external_admitted_subscription: Mutex<
+        Option<
+            crate::external_admission::EmittedSubscription<
+                crate::external_admission::AdmittedListener,
+            >,
+        >,
+    >,
     settings_manager: Arc<Mutex<SettingsManager>>,
     model_registry: ModelRegistry,
     state: Mutex<AgentSessionState>,
@@ -5195,6 +5203,7 @@ impl AgentSession {
                     internal_channel,
                 ),
                 memory_report_unregister: Mutex::new(None),
+                external_admitted_subscription: Mutex::new(None),
                 recovery_identity: Mutex::new(
                     crate::engine_socket_flag::compact_updates_enabled()
                         .then(crate::session_recovery_identity::SessionRecoveryIdentity::default),
@@ -5491,6 +5500,31 @@ impl AgentSession {
                     AgentSession { inner }.refresh_lifecycle();
                 }
             }));
+        // senpi#7610: read at admission, so a reloaded runner hears it, and emitted detached like any other awaited event. The listener holds the session weakly and its subscription lives on the session, so it stays put.
+        let weak_session = std::sync::Arc::downgrade(&session.inner);
+        let subscription = session.external_admission.on_admitted(Arc::new(
+            move |delivery_id: &str, text: &str| {
+                let Some(inner) = weak_session.upgrade() else {
+                    return;
+                };
+                let runner_owner = AgentSession {
+                    inner: std::sync::Arc::clone(&inner),
+                };
+                drop(inner);
+                let delivery_id = delivery_id.to_owned();
+                let text = text.to_owned();
+                let task_owner = runner_owner.clone();
+                runner_owner.spawn_session_task(async move {
+                    let mut runner = task_owner.extension_runner.lock().await.clone();
+                    if let Some(runner) = runner.as_mut() {
+                        let _ = runner
+                            .emit_external_message_admitted(delivery_id, text)
+                            .await;
+                    }
+                });
+            },
+        ));
+        *lock(&session.inner.external_admitted_subscription) = Some(subscription);
         lock(&session.lifecycle).release_restore_barrier();
         session.install_agent_next_turn_refresh();
         session.install_pending_inputs();
@@ -6393,7 +6427,7 @@ impl AgentSession {
     /// into an already-moved session. `accept` returning `false` refuses with `Err(code)`.
     /// Error code `admit_external_message_guarded` returns only when the ownership gate
     /// refuses (the session file no longer belongs to this process). Duplicate and closed
-    /// deliveries keep their existing `admit_with_holds` outcomes instead.
+    /// deliveries keep their existing admission outcomes instead.
     pub const CODE_OWNERSHIP_REFUSED: &str = "session_moved_away";
 
     /// `admit_external_message` with an atomic admission-time ownership gate (senpi#6074):
@@ -6447,12 +6481,15 @@ impl AgentSession {
             &self.holds(),
             self.requires_human_continuation(),
         );
-        let admitted = self.external_admission.admit_with_holds(
+        let hold = &self.engine_turn_hold;
+        let admitted = self.external_admission.admit_with_position(
             input,
             editor,
             self.is_streaming(),
             &held_by,
             accept,
+            &|| lock(hold).peer_delivery_ids(),
+            self.peer_delivery_cap(),
             |message, lane| {
                 let mut message = message;
                 // A notice never starts or joins a turn (senpi#7964): it is written into the transcript without a run.
@@ -7840,6 +7877,29 @@ impl AgentSession {
 
     /// senpi `_stopEngineTurn`: an engine-originated turn that would exceed the engine-wide bound is not
     /// started; the stop is recorded (best effort), emitted and shown (senpi#2967).
+    /// senpi `_peerDeliveryCap`: the cap a peer delivery's turn would meet now (senpi#7138), counted as `stop_engine_turn_with_release` counts it: a delivery releasing an unattended hold is the released turn.
+    fn peer_delivery_cap(&self) -> Option<Value> {
+        let history = self.with_session_manager(|manager| {
+            manager.reduce_history(&crate::engine_turn_limit::ENGINE_TURN_HISTORY)
+        });
+        let settings = self.with_settings_manager(|manager| manager.get_engine_turn_settings());
+        let bound = |value: i64| usize::try_from(value).unwrap_or(0);
+        let limits = crate::engine_turn_limit::EngineTurnLimits {
+            max_per_user_input: bound(settings.max_per_user_input),
+            max_tool_free_per_minute: bound(settings.max_tool_free_per_minute),
+            max_per_resume_window: None,
+        };
+        let now = maho_ai::utils::diagnostics::now_ms();
+        let starts = lock(&self.engine_turn_starts).clone();
+        crate::engine_turn_limit::engine_turn_stop(&history, now, &limits, &starts).map(|stop| {
+            serde_json::json!({
+                "reason": stop.reason.as_str(),
+                "sinceUserInput": stop.since_user_input,
+                "toolFreeInWindow": stop.tool_free_in_window,
+            })
+        })
+    }
+
     fn stop_engine_turn_with_release(&self, custom_type: &str, released: bool) -> bool {
         use crate::engine_turn_limit::{
             ENGINE_TURN_LIMIT_ENTRY_TYPE, ENGINE_TURN_LIMIT_EVENT, EngineTurnStopReason,
