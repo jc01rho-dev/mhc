@@ -98,12 +98,6 @@ impl CodemodeSessionManager {
             maho_process_env::env_scrub::scrub_secrets(&mut scrubbed, passthrough);
             environment.extend(scrubbed);
         }
-        // senpi#7901: withhold unconditionally on the final kernel environment too.
-        {
-            let mut scrubbed: std::collections::BTreeMap<_, _> = environment.drain().collect();
-            maho_process_env::env_scrub::withhold_registered(&mut scrubbed);
-            environment.extend(scrubbed);
-        }
         let environments = Arc::new(crate::environments::js_environments::JsEnvironments::new(
             crate::environments::js_environments::JsEnvironmentsOptions {
                 artifacts_dir: options

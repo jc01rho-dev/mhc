@@ -68,11 +68,9 @@ pub fn create_walk_entry_policy(source: WalkEntrySource) -> FilesystemPolicy {
 
 /// Whether `walked` is left out: its decision under any of the walk's permissions is a deny.
 ///
-/// Row 153 fail-closed: when canonicalize fails for a reason other than "does not exist" (ENOTDIR,
-/// EACCES, a loop), the path identity is unknown rather than merely missing, so the entry is excluded
-/// (deny) instead of being matched by spelling only - a link into a denied directory must not slip
-/// through because its identity could not be read. A missing path (ENOENT) keeps the old behaviour:
-/// it is judged by spelling.
+/// senpi#7796: a path whose identity cannot be resolved (the identity worker could not start, or the
+/// entry is gone) fails closed - a deny - rather than matching by spelling alone, so a link into a
+/// denied directory is refused instead of walking through on its name.
 
 pub fn excludes(
     service: &PermissionService,
@@ -97,95 +95,6 @@ pub fn excludes(
     walk_permissions(tool).iter().any(|permission| {
         service.decide_walked(permission, &spellings, Some(&canonical)) == Action::Deny
     })
-}
-
-/// The canonical identity of an entry resolved through symlinks to `resolved`. Rather than recover
-/// the on-disk case of every component (a directory listing per component per entry), a case-folding
-/// volume is compared case-folded on both sides: any case of a rule names the same entry.
-pub fn canonical_identity(resolved: &Path) -> CanonicalIdentity {
-    CanonicalIdentity {
-        path: resolved.to_string_lossy().into_owned(),
-        folds_case: volume_folds_case(resolved),
-    }
-}
-
-/// Whether the volume holding `path` opens a name under another case: the deepest component whose
-/// case can change is looked up under the swapped case and compared by filesystem identity.
-fn volume_folds_case(path: &Path) -> bool {
-    if cfg!(windows) {
-        return true;
-    }
-    for ancestor in path.ancestors() {
-        let (Some(parent), Some(name)) = (ancestor.parent(), ancestor.file_name()) else {
-            continue;
-        };
-        let name = name.to_string_lossy();
-        let lower = name.to_lowercase();
-        let swapped = if lower == name {
-            name.to_uppercase()
-        } else {
-            lower
-        };
-        if swapped == name {
-            continue;
-        }
-        let (Ok(identity), Ok(other)) = (
-            lstat_identity(&ancestor.to_string_lossy()),
-            lstat_identity(&parent.join(&swapped).to_string_lossy()),
-        ) else {
-            return false;
-        };
-        return identity == other;
-    }
-    false
-}
-
-#[cfg(test)]
-mod row153_tests {
-    use super::*;
-    use crate::events::PermissionEventEmitter;
-
-    fn service_with(action: Action, pattern: &str) -> PermissionService {
-        PermissionService::new(
-            vec![crate::types::Rule {
-                permission: "read".into(),
-                pattern: pattern.into(),
-                action,
-                preset: false,
-            }],
-            vec![],
-            PermissionEventEmitter::default(),
-        )
-    }
-
-    /// Row 153: a path whose identity cannot be resolved (here ENOTDIR: a regular file used as a
-    /// directory) fails closed - excluded even under an allow-all rule, instead of matching by spelling.
-    #[test]
-    fn an_unresolvable_identity_fails_closed() {
-        let dir = tempfile::tempdir().expect("dir");
-        let file = dir.path().join("afile");
-        std::fs::write(&file, "x").expect("write");
-        let impossible = file.join("child");
-        let allow_all = service_with(Action::Allow, "*");
-        assert!(
-            excludes(&allow_all, &impossible, Some(dir.path()), "grep"),
-            "unresolvable identity must fail closed"
-        );
-    }
-
-    /// Row 153 boundary: a merely missing path (ENOENT) is judged by spelling, not blanket-denied.
-    #[test]
-    fn a_missing_path_is_judged_by_spelling() {
-        let dir = tempfile::tempdir().expect("dir");
-        let missing = dir.path().join("nope.txt");
-        let deny = service_with(Action::Deny, &missing.to_string_lossy());
-        assert!(excludes(&deny, &missing, Some(dir.path()), "grep"));
-        let allow = service_with(Action::Allow, "*");
-        assert!(
-            !excludes(&allow, &missing, Some(dir.path()), "grep"),
-            "a missing path under an allow rule is not excluded"
-        );
-    }
 }
 
 /// The permissions a walked entry is judged under: grep reads what it walks, the listing tools only
@@ -246,6 +155,7 @@ fn relative(from: &Path, to: &Path) -> String {
         text
     }
 }
+
 #[cfg(test)]
 mod fail_closed_tests {
     use super::*;

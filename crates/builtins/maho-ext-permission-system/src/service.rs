@@ -63,10 +63,6 @@ pub struct PermissionService {
     emitter: PermissionEventEmitter,
     id_counter: u64,
     preset: Option<ActivePermissionPreset>,
-    /// Frozen `open_session.context.approvals="refuse"` for this service (ledger row 267's
-    /// validation lives in `maho-rpc`; enforcement is #384's, kept in step here): an Ask becomes
-    /// Deny, while Allow and Deny are unchanged, so a refusing session can still run allowed tools.
-    refuse_approvals: bool,
 }
 fn target_is_protected_store(target: &str, store: &Path) -> bool {
     let target = Path::new(target);
@@ -99,16 +95,7 @@ impl PermissionService {
             emitter,
             id_counter: 0,
             preset,
-            refuse_approvals: false,
         }
-    }
-    /// Sets the frozen refuse-approvals flag (#384 wires the session context to this; #372 only
-    /// validates the value at the RPC boundary and keeps the decision semantics consistent).
-    pub fn set_refuse_approvals(&mut self, refuse: bool) {
-        self.refuse_approvals = refuse;
-    }
-    pub fn refuses_approvals(&self) -> bool {
-        self.refuse_approvals
     }
     /// The one decision for a pattern, used when it is asked and again whenever an "Always" reply
     /// re-checks the requests still pending (TS `dispatchDecision`). External paths are decided
@@ -117,18 +104,6 @@ impl PermissionService {
     /// and more than 16 spellings or 40 hops asks instead (senpi#4351). Remembered approvals match
     /// only the resolved target, so they cannot override a deny from any spelling.
     pub fn decide(&self, permission: &str, pattern: &str, options: &DecisionOptions) -> Decision {
-        let decision = self.decide_inner(permission, pattern, options);
-        // Row 267 preset semantics (synchronized with #384): in a refuse session only Ask is
-        // converted to Deny; Allow stays usable and Deny stays Deny.
-        if self.refuse_approvals && decision.action == Action::Ask {
-            return Decision {
-                action: Action::Deny,
-                rules: decision.rules,
-            };
-        }
-        decision
-    }
-    fn decide_inner(&self, permission: &str, pattern: &str, options: &DecisionOptions) -> Decision {
         self.refresh_approved();
         let aliases = options.rule_aliases.clone().unwrap_or_default();
         if permission == "external_directory" {
@@ -374,14 +349,8 @@ impl PermissionService {
             ..Default::default()
         };
         let action = self.decide(permission, walked, &options).action;
-        // `decide` already applied the refuse conversion (Ask -> Deny); a walked Ask in a refuse
-        // session therefore arrives here as Deny and is excluded, exactly like a direct call.
-        if action == Action::Deny || self.refuse_approvals {
-            return if self.refuse_approvals && action == Action::Ask {
-                Action::Deny
-            } else {
-                action
-            };
+        if action == Action::Deny {
+            return action;
         }
         if !canonical.is_some_and(|canonical| canonical.folds_case) {
             return action;
