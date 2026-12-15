@@ -171,7 +171,6 @@ pub enum PendingInputEvent {
     RejectBeforeDispatch {
         reason: String,
         /// The typed refusal code, when one caused it (senpi#6868).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<String>,
     },
     Edit {
