@@ -1219,6 +1219,9 @@ pub struct InteractiveMode {
     side_column_widget_bounds: Option<(usize, usize)>,
     mounted_side_column: Option<crate::side_column::MountedSideColumn>,
     terminal_dimensions: Rc<std::cell::Cell<(u16, u16)>>,
+    /// senpi `ModelSelectorLayout.rowsBelow` (senpi#7411): the rows this frame keeps below a mounted selector.
+    /// Written by `render_below_editor` before the selector renders, so the picker fits one screen.
+    dialog_rows_below: Rc<std::cell::Cell<usize>>,
     custom_overlay: Option<maho_tui::tui::OverlayHandle>,
     debug_log_path: Option<String>,
     changelog_markdown: Option<String>,
@@ -3162,6 +3165,7 @@ impl InteractiveMode {
                 80,
                 u16::try_from(host.terminal_rows()).unwrap_or(u16::MAX),
             ))),
+            dialog_rows_below: Rc::new(std::cell::Cell::new(0)),
             mounted_renderer: None,
             custom_overlay: None,
             debug_log_path: None,
@@ -11101,6 +11105,7 @@ impl InteractiveMode {
                 },
                 None,
             );
+            selector.set_rows_below(self.dialog_rows_below.clone());
             let pending_settings = self.pending_settings_writes.clone();
             selector.set_default_model_change_handler(Box::new(move |model| {
                 let values = [
@@ -11116,6 +11121,11 @@ impl InteractiveMode {
                     .push_back(PendingSettingsWrite { values });
             }));
             self.ui_dialog = Some(Box::new(selector));
+            // senpi#7411: a selector is usually taller than the editor and can push the last status row above the
+            // screen. The status its choice reports ("Model: ...") must then append a row: rewriting that row in
+            // place changes a row above the screen, which the renderer can only show by replaying the whole
+            // transcript.
+            self.last_status = None;
             return Ok(true);
         }
         if text == "/thinking" {
@@ -16340,6 +16350,55 @@ impl InteractiveMode {
             }
         }
     }
+    /// senpi `ModelSelectorLayout.rowsBelow` (senpi#7411): the rows this mode keeps below the editor - the
+    /// below-editor widgets and the footer. A mounted picker sizes itself against them so it never pushes its
+    /// own top rows into the scrollback; closing it would then shrink a document whose first changed row is
+    /// above the screen, which the renderer can only show by replaying the whole transcript.
+    fn render_below_editor(&mut self, width: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (_, widget, placement) in &mut self.widgets {
+            if *placement == maho_ext_api::WidgetPlacement::BelowEditor {
+                lines.extend(widget.render(width));
+            }
+        }
+        let mut footer = crate::components::footer::FooterComponent::new(self.footer_snapshot());
+        footer.now_ms = self.clock_ms();
+        footer.set_auto_compact_enabled(self.host_auto_compaction_enabled());
+        footer.set_compaction_delegated(self.compaction_delegated);
+        footer.snapshot.extension_statuses = self
+            .extension_ui
+            .statuses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        lines.extend(if let Some(custom) = &mut self.footer {
+            custom.render(width)
+        } else if let Some(chrome) = &self.chrome {
+            // senpi `InteractiveMode` with a chrome: the chrome's footer replaces the standard one.
+            if self.chrome_footer.is_none() {
+                let session: std::rc::Rc<dyn crate::grok::footer::GrokFooterSession> =
+                    std::rc::Rc::new(ModeGrokFooterSession {
+                        cwd: self.host_cwd(),
+                        model_id: Some(self.host_model().id),
+                    });
+                self.chrome_footer = Some(chrome.create_footer(session, self.theme.clone()));
+            }
+            let auto_compact = self.host_auto_compaction_enabled();
+            let delegated = self.compaction_delegated;
+            match &mut self.chrome_footer {
+                Some(chrome_footer) => {
+                    chrome_footer.set_auto_compact_enabled(auto_compact);
+                    chrome_footer.set_compaction_delegated(delegated);
+                    chrome_footer.render(width)
+                }
+                None => footer.render(width, &self.theme).expect("footer layout"),
+            }
+        } else {
+            footer.render(width, &self.theme).expect("footer layout")
+        });
+        lines
+    }
+
     pub(crate) fn render_dock(&mut self, width: usize) -> Vec<String> {
         let mut lines = Vec::new();
         let now = self.clock.elapsed().as_secs_f64() * 1000.0;
@@ -16423,6 +16482,10 @@ impl InteractiveMode {
         if let Some(widget) = &mut self.async_question_widget {
             lines.extend(widget.render(width));
         }
+        // Render the below-editor section first so `dialog_rows_below` reflects this frame's real rows before
+        // the dialog (which may be a model picker) renders and fits itself above them (senpi#7411).
+        let mut below = self.render_below_editor(width);
+        self.dialog_rows_below.set(below.len());
         lines.extend(
             if self.async_question_widget.is_none()
                 && let Some(question) = &mut self.question
@@ -16444,46 +16507,7 @@ impl InteractiveMode {
                 self.render_prompt_editor(width)
             },
         );
-        for (_, widget, placement) in &mut self.widgets {
-            if *placement == maho_ext_api::WidgetPlacement::BelowEditor {
-                lines.extend(widget.render(width));
-            }
-        }
-        let mut footer = crate::components::footer::FooterComponent::new(self.footer_snapshot());
-        footer.now_ms = self.clock_ms();
-        footer.set_auto_compact_enabled(self.host_auto_compaction_enabled());
-        footer.set_compaction_delegated(self.compaction_delegated);
-        footer.snapshot.extension_statuses = self
-            .extension_ui
-            .statuses
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        lines.extend(if let Some(custom) = &mut self.footer {
-            custom.render(width)
-        } else if let Some(chrome) = &self.chrome {
-            // senpi `InteractiveMode` with a chrome: the chrome's footer replaces the standard one.
-            if self.chrome_footer.is_none() {
-                let session: std::rc::Rc<dyn crate::grok::footer::GrokFooterSession> =
-                    std::rc::Rc::new(ModeGrokFooterSession {
-                        cwd: self.host_cwd(),
-                        model_id: Some(self.host_model().id),
-                    });
-                self.chrome_footer = Some(chrome.create_footer(session, self.theme.clone()));
-            }
-            let auto_compact = self.host_auto_compaction_enabled();
-            let delegated = self.compaction_delegated;
-            match &mut self.chrome_footer {
-                Some(chrome_footer) => {
-                    chrome_footer.set_auto_compact_enabled(auto_compact);
-                    chrome_footer.set_compaction_delegated(delegated);
-                    chrome_footer.render(width)
-                }
-                None => footer.render(width, &self.theme).expect("footer layout"),
-            }
-        } else {
-            footer.render(width, &self.theme).expect("footer layout")
-        });
+        lines.append(&mut below);
         lines
     }
 
