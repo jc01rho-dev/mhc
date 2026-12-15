@@ -6594,7 +6594,12 @@ impl HostCore {
                         capability == crate::custom_capability::EXTENSION_EVENTS_CAPABILITY
                     })
             };
-            if takes_extension_events && let Some(worker) = workers.worker(session_id) {
+            if takes_extension_events
+                && let Some(worker) = self
+                    .workers
+                    .as_ref()
+                    .and_then(|workers| workers.worker(session_id))
+            {
                 worker.replay_extension_state(Some(owner.to_owned()));
             }
         } else {
