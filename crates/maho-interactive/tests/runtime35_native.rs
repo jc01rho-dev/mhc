@@ -6400,6 +6400,58 @@ async fn r5_model_confirm_paints_provisional_status_before_set_model() {
 }
 
 #[tokio::test]
+async fn model_switch_appends_status_without_rewriting_transcript_rows() {
+    use maho_tui::tui::Component;
+    let (mut mode, _directory) = native_mode();
+    // A prior status row above the editor, then the picker the user picks from.
+    mode.set_tools_expanded(true);
+    mode.submit("before-switch-status", Default::default())
+        .await
+        .expect("turn seeds the transcript");
+    let after_turn = mode.render(80).join("\n");
+    assert!(
+        after_turn.contains("Tool output: expanded"),
+        "prior status row painted: {after_turn}"
+    );
+    mode.submit("/model", Default::default())
+        .await
+        .expect("selector");
+    let picker_frame = strip_ansi(&mode.render(80).join("\n"));
+    assert!(
+        picker_frame.contains("before-switch-status"),
+        "the picker frame keeps the earlier rows: {picker_frame}"
+    );
+    // Picking a model reports `Model: faux-1`: with the row-263 fix it appends a fresh row
+    // instead of rewriting the pre-picker status row in place (which would replay the scrollback).
+    mode.submit("/model faux-1", Default::default())
+        .await
+        .expect("model switch");
+    let frame = strip_ansi(&mode.render(80).join("\n"));
+    assert!(
+        frame.contains("Tool output: expanded"),
+        "the pre-picker status row survives the switch: {frame}"
+    );
+    assert!(
+        frame.contains("Model: faux-1"),
+        "the switch reports the new model: {frame}"
+    );
+    assert_eq!(
+        frame.matches("Model: faux-1").count(),
+        1,
+        "the model status appears once, not replayed: {frame}"
+    );
+    assert_eq!(
+        frame.matches("before-switch-status").count(),
+        1,
+        "the earlier transcript row is not replayed: {frame}"
+    );
+}
+
+fn strip_ansi(text: &str) -> String {
+    maho_tools::ansi::strip_ansi(text)
+}
+
+#[tokio::test]
 #[allow(clippy::unused_async)]
 async fn r5b_cycle_key_paints_provisional_status_before_cycle() {
     use maho_tui::tui::Component;

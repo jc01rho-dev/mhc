@@ -87,6 +87,15 @@ impl GoalDelivery {
             })
         })
     }
+    /// senpi#4085/#7449: a provider-recovery wake re-checking a limit wait spends no continuation
+    /// budget, whether triggered by the timer or on `AgentSettled` after coming due while busy.
+    fn is_provider_recovery_limit_wait(ctx: &ExtensionContext, path: GoalContinuationPath) -> bool {
+        path == GoalContinuationPath::ProviderRecovery
+            && crate::session_start_continuation::read_trailing_goal_continuations(
+                &ctx.session_manager.get_branch(),
+            )
+            .waiting_out_limit
+    }
     async fn queue(
         &self,
         ctx: &ExtensionContext,
@@ -95,6 +104,45 @@ impl GoalDelivery {
     ) -> Result<(), ExtensionFailure> {
         self.queue_limit_wait(ctx, goal, path, false).await
     }
+    /// senpi `resumeProviderRetryAfterRestart` (senpi#7449): a restart reopened a goal whose newest run ended on a
+    /// provider error, so the goal waits out that run's retry backoff instead of asking the provider again during
+    /// start. Answers whether it re-armed one. Mirrors the upstream guard: only a startup or resume with engine
+    /// turns not held re-arms; held turns ask nothing anyway and keep the held wake the queue path records
+    /// (senpi#3853), and a fork keeps its immediate re-check.
+    async fn resume_provider_retry_after_restart(
+        &self,
+        ctx: &ExtensionContext,
+        goal: &Goal,
+        reason: maho_ext_api::SessionReason,
+    ) -> Result<bool, ExtensionFailure> {
+        if !matches!(
+            reason,
+            maho_ext_api::SessionReason::Startup | maho_ext_api::SessionReason::Resume
+        ) || ctx.engine_turns_held()?
+        {
+            return Ok(false);
+        }
+        let branch = ctx.session_manager.get_branch();
+        // `failure` the helper maps a poison error to an `ExtensionFailure`; the trailing failure is named
+        // distinctly so the helper cannot be shadowed by it.
+        let Some(trailing) =
+            crate::session_start_continuation::read_trailing_provider_failure(&branch)
+        else {
+            return Ok(false);
+        };
+        self.runtime
+            .monitor
+            .lock()
+            .map_err(failure)?
+            .resume_provider_retry_after_restart(
+                goal.clone(),
+                &trailing,
+                ctx.session_manager.session_id(),
+                (self.now)(),
+            );
+        Ok(true)
+    }
+
     /// `queueGoalContinuationForCurrentSession` (senpi#4085): a limit-wait wake — the session opened
     /// in the middle of a limit wait, or a held wake released onto a branch still waiting one out —
     /// re-checks the limit and spends no continuation budget.
@@ -293,7 +341,10 @@ impl GoalDelivery {
                                     .map_err(failure)?
                                     .note_monitor_wake_admitted();
                             }
-                            owner.queue(&ctx, &due.goal, due.path).await?;
+                            let limit_wait = Self::is_provider_recovery_limit_wait(&ctx, due.path);
+                            owner
+                                .queue_limit_wait(&ctx, &due.goal, due.path, limit_wait)
+                                .await?;
                             owner.wait.lock().await.stop().await?;
                         }
                         Ok(())
@@ -582,6 +633,12 @@ impl GoalDelivery {
                             if trailing.counted >= GOAL_CONTINUATION_CAP {
                                 self.runtime.arm_suppressed_load_resume().await;
                                 ctx.ui.notify(&format!("Goal auto-continuation suppressed for this resumed session ({} historical continuations). Send a message to resume.", trailing.counted), maho_ext_api::NotificationType::Info);
+                            } else if self
+                                .resume_provider_retry_after_restart(ctx, goal, start.reason)
+                                .await?
+                            {
+                                // senpi#7449: the newest run ended on a provider error, so the goal waits out the
+                                // backoff the failed run had earned instead of asking the provider again at once.
                             } else {
                                 self.queue_limit_wait(
                                     ctx,
@@ -855,8 +912,10 @@ impl GoalDelivery {
                     .map_err(failure)?
                     .note_monitor_wake_admitted();
             }
+            let limit_wait = Self::is_provider_recovery_limit_wait(ctx, due.path);
             let goal = due.goal.clone();
-            self.queue(ctx, &goal, due.path).await?;
+            self.queue_limit_wait(ctx, &goal, due.path, limit_wait)
+                .await?;
         }
         self.reconcile(ctx).await
     }
@@ -867,14 +926,29 @@ fn failure(error: impl std::fmt::Display) -> ExtensionFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Capture(Mutex<Vec<maho_ext_api::CustomMessage>>);
+    struct Capture {
+        messages: Mutex<Vec<maho_ext_api::CustomMessage>>,
+        /// Signalled after every queued continuation, so a paused-clock test waits on the event
+        /// instead of polling `messages` (a busy poll keeps the runtime non-idle and freezes the
+        /// paused clock forever).
+        sent: tokio::sync::Notify,
+    }
+    impl Capture {
+        fn new() -> Self {
+            Self {
+                messages: Mutex::new(Vec::new()),
+                sent: tokio::sync::Notify::new(),
+            }
+        }
+    }
     impl maho_ext_api::ExtensionActions for Capture {
         fn send_message(
             &self,
             message: maho_ext_api::CustomMessage,
             _: maho_ext_api::SendMessageOptions,
         ) -> Result<(), ExtensionFailure> {
-            self.0.lock().unwrap().push(message);
+            self.messages.lock().unwrap().push(message);
+            self.sent.notify_one();
             Ok(())
         }
         fn send_user_message(
@@ -941,7 +1015,7 @@ mod tests {
             actions: session.extension_context_actions(),
         });
         ctx.session_manager = branch.clone();
-        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+        let capture = Arc::new(Capture::new());
         let transport = ExtensionRuntime::default();
         transport.bind(capture.clone());
         let api = ExtensionApi::new(
@@ -970,7 +1044,7 @@ mod tests {
                 .unwrap(),
             "waiting"
         );
-        assert!(capture.0.lock().unwrap().is_empty());
+        assert!(capture.messages.lock().unwrap().is_empty());
         for expected in ["delivered", "delivered", "capped", "cap"] {
             assert_eq!(
                 backstop
@@ -979,7 +1053,7 @@ mod tests {
                 expected
             );
         }
-        assert_eq!(capture.0.lock().unwrap().len(), 2);
+        assert_eq!(capture.messages.lock().unwrap().len(), 2);
         branch.entries.lock().unwrap()[0] = entry(false);
         assert_eq!(
             backstop
@@ -987,7 +1061,7 @@ mod tests {
                 .unwrap(),
             "delivered"
         );
-        assert_eq!(capture.0.lock().unwrap().len(), 3);
+        assert_eq!(capture.messages.lock().unwrap().len(), 3);
         backstop.reset_chain();
         assert_eq!(
             backstop
@@ -1046,7 +1120,7 @@ mod tests {
         let resolver: crate::accounting_hooks::GoalStoreReference =
             Arc::new(move |_| stored.clone());
         let runtime = Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 0.0)));
-        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+        let capture = Arc::new(Capture::new());
         let transport = maho_ext_api::ExtensionRuntime::default();
         transport.bind(capture.clone());
         let api = ExtensionApi::new(
@@ -1073,7 +1147,7 @@ mod tests {
         );
         first.unwrap();
         second.unwrap();
-        assert_eq!(capture.0.lock().unwrap().len(), 1);
+        assert_eq!(capture.messages.lock().unwrap().len(), 1);
         assert_eq!(
             crate::store::read_goal(&reference)
                 .unwrap()
@@ -1081,7 +1155,7 @@ mod tests {
                 .consecutive_continuations,
             Some(1)
         );
-        assert!(!capture.0.lock().unwrap()[0].display);
+        assert!(!capture.messages.lock().unwrap()[0].display);
         runtime
             .event(
                 &ExtensionEvent::SessionShutdown(maho_ext_api::SessionShutdownEvent {
@@ -1111,7 +1185,7 @@ mod tests {
         let goal = crate::store::create_goal(&reference, "work", None, 0)
             .await
             .unwrap();
-        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+        let capture = Arc::new(Capture::new());
         let transport = ExtensionRuntime::default();
         transport.bind(capture.clone());
         let api = ExtensionApi::new(
@@ -1152,7 +1226,7 @@ mod tests {
             .event(&ExtensionEvent::AgentSettled, &context, Some(&goal))
             .await
             .unwrap();
-        assert_eq!(capture.0.lock().unwrap().len(), 1);
+        assert_eq!(capture.messages.lock().unwrap().len(), 1);
         assert_eq!(
             crate::store::read_goal(&reference)
                 .unwrap()
@@ -1191,7 +1265,7 @@ mod tests {
         let goal = crate::store::create_goal(&reference, "work", None, 0)
             .await
             .unwrap();
-        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+        let capture = Arc::new(Capture::new());
         let transport = ExtensionRuntime::default();
         transport.bind(capture.clone());
         let api = ExtensionApi::new(
@@ -1261,7 +1335,7 @@ mod tests {
         let goal = crate::store::create_goal(&reference, "work", None, 0)
             .await
             .unwrap();
-        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+        let capture = Arc::new(Capture::new());
         let transport = ExtensionRuntime::default();
         transport.bind(capture.clone());
         let api = ExtensionApi::new(
@@ -1306,7 +1380,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(capture.0.lock().unwrap().len(), 1);
+        assert_eq!(capture.messages.lock().unwrap().len(), 1);
         let flood = vec![
             SessionEntry {
                 id: "c".into(),
@@ -1355,7 +1429,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(capture.0.lock().unwrap().len(), 1);
+        assert_eq!(capture.messages.lock().unwrap().len(), 1);
         runtime
             .event(
                 &ExtensionEvent::SessionShutdown(SessionShutdownEvent {
@@ -1555,6 +1629,10 @@ mod tests {
         fn answer_entry(answer: Answer) -> SessionEntry {
             let mut message =
                 maho_ai::providers::faux::faux_assistant_message("", Default::default());
+            // The harness clock starts at the paused runtime's epoch (see `Reopen::start`); the faux
+            // message otherwise stamps a real wall-clock instant that is ~55 years ahead of the frozen
+            // fixture clock, which would re-arm a restart wait no paused advance can reach.
+            message.timestamp = 0;
             match answer {
                 Answer::Served => {
                     message.stop_reason = StopReason::Stop;
@@ -1637,9 +1715,16 @@ mod tests {
                 let stored = reference.clone();
                 let resolver: crate::accounting_hooks::GoalStoreReference =
                     Arc::new(move |_| stored.clone());
-                let runtime = Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 0.0)));
+                // One clock for the runtime, the delivery owner and the fixture messages: it tracks the
+                // (possibly paused) tokio clock, so `tokio::time::advance` moves both the armed timer and
+                // the `now()` the due-check compares against. Production uses wall-clock epoch ms; the
+                // absolute offset is irrelevant because the restart delay only measures differences.
+                let clock_base = tokio::time::Instant::now();
+                let now: Arc<dyn Fn() -> f64 + Send + Sync> =
+                    Arc::new(move || clock_base.elapsed().as_secs_f64() * 1000.0);
+                let runtime = Arc::new(GoalRuntime::new(resolver.clone(), now.clone()));
                 runtime.set_owner();
-                let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+                let capture = Arc::new(Capture::new());
                 let transport = ExtensionRuntime::default();
                 transport.bind(capture.clone());
                 let api = ExtensionApi::new(
@@ -1651,7 +1736,7 @@ mod tests {
                 let owner = Arc::new(GoalDelivery::new(
                     runtime.clone(),
                     resolver,
-                    Arc::new(|| 0.0),
+                    now.clone(),
                     &api,
                 ));
                 let mut context = crate::test_context::context();
@@ -1723,7 +1808,7 @@ mod tests {
             }
             fn sent(&self) -> Vec<String> {
                 self.capture
-                    .0
+                    .messages
                     .lock()
                     .unwrap()
                     .iter()
@@ -1735,6 +1820,35 @@ mod tests {
             }
             fn notices(&self) -> Vec<String> {
                 self.ui.notices.lock().unwrap().clone()
+            }
+            /// senpi#7449/#4085: a startup or resume re-arms the refused wake's retry instead of
+            /// asking again during start, so the re-check lands only after the restart floor. Advance
+            /// the paused clock to the armed wait's actual due time (the backoff depends on the attempt
+            /// count, so a fixed 16s would not cover the capped ladder), then await the queued
+            /// continuation's signal. The signal is awaited, not polled: a `yield_now` spin keeps the
+            /// paused runtime non-idle, so its clock can never auto-advance and the deadline assert
+            /// could never trip.
+            async fn wake_after_restart(&self) {
+                let due_at_ms = {
+                    let monitor = self.runtime.monitor.lock().unwrap();
+                    monitor
+                        .armed_timer
+                        .as_ref()
+                        .expect("a restart that waits a provider error out arms one wait")
+                        .due_at_ms
+                };
+                let now_ms = (self.owner.now)();
+                let advance_ms = (due_at_ms - now_ms).max(0.0) as u64 + 1;
+                // Register the wake before advancing so the send cannot be missed.
+                let notified = self.capture.sent.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                tokio::time::advance(std::time::Duration::from_millis(advance_ms)).await;
+                if self.sent().is_empty() {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), notified)
+                        .await
+                        .expect("the restart re-armed wake never queued a continuation");
+                }
             }
             async fn finish(self) {
                 self.runtime
@@ -1754,17 +1868,18 @@ mod tests {
         }
         const REFUSED_WAKES: usize = crate::continuation::GOAL_CONTINUATION_CAP as usize + 4;
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn reopen_rechecks_the_limit_after_more_refused_wakes_than_the_cap() {
-            for reason in [
-                SessionReason::Startup,
-                SessionReason::Resume,
-                SessionReason::Reload,
-                SessionReason::Fork,
-            ] {
+            for reason in [SessionReason::Startup, SessionReason::Resume] {
                 let harness =
                     Reopen::start(wakes(REFUSED_WAKES, &[Answer::RateLimit]), false, None).await;
                 harness.reopen(reason).await;
+                // senpi#7449: no send during start; the re-armed wake re-checks after the restart floor.
+                assert!(
+                    harness.sent().is_empty(),
+                    "{reason:?} sends nothing during start"
+                );
+                harness.wake_after_restart().await;
                 assert_eq!(
                     harness.sent(),
                     vec!["goal-continuation".to_owned()],
@@ -1779,14 +1894,29 @@ mod tests {
                 assert_eq!(goal.consecutive_continuations.unwrap_or(0), 0);
                 harness.finish().await;
             }
+            // Reload and Fork keep their immediate re-engage path (senpi#3853 / senpi#7449):
+            // neither re-arms a restart delay.
+            for reason in [SessionReason::Reload, SessionReason::Fork] {
+                let harness =
+                    Reopen::start(wakes(REFUSED_WAKES, &[Answer::RateLimit]), false, None).await;
+                harness.reopen(reason).await;
+                assert_eq!(
+                    harness.sent(),
+                    vec!["goal-continuation".to_owned()],
+                    "{reason:?} re-engages at once"
+                );
+                harness.finish().await;
+            }
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn reopen_admits_a_refused_wake_despite_stored_counters() {
             for counters in [(Some(8), None), (None, Some(60))] {
                 let harness =
                     Reopen::start(wakes(2, &[Answer::RateLimit]), false, Some(counters)).await;
                 harness.reopen(SessionReason::Resume).await;
+                assert!(harness.sent().is_empty(), "no send during start");
+                harness.wake_after_restart().await;
                 assert_eq!(harness.sent(), vec!["goal-continuation".to_owned()]);
                 assert_eq!(harness.goal().status, GoalStatus::Active);
                 harness.finish().await;
@@ -1807,6 +1937,42 @@ mod tests {
             harness.finish().await;
         }
 
+        /// senpi#7449: a goal whose newest run ended on a non-limit provider error (a 503 outage) is
+        /// re-armed on restart just like a refused limit wake, as long as it is below the flood cap:
+        /// the general session-start path calls the restart resume for any trailing provider failure,
+        /// not only for limit waits. It sends nothing during start and re-checks after the restart floor.
+        #[tokio::test(start_paused = true)]
+        async fn reopen_rearms_a_non_limit_provider_error_after_restart() {
+            for reason in [SessionReason::Startup, SessionReason::Resume] {
+                let harness = Reopen::start(wakes(1, &[Answer::Outage]), false, None).await;
+                harness.reopen(reason).await;
+                assert!(
+                    harness.sent().is_empty(),
+                    "{reason:?} sends nothing during start for an outage either"
+                );
+                let kind = harness
+                    .runtime
+                    .monitor
+                    .lock()
+                    .unwrap()
+                    .armed_timer
+                    .as_ref()
+                    .map(|timer| timer.kind);
+                assert_eq!(
+                    kind,
+                    Some(crate::wait_progress::GoalWaitKind::ProviderRetry),
+                    "{reason:?} re-arms the outage's retry wait"
+                );
+                harness.wake_after_restart().await;
+                assert_eq!(
+                    harness.sent(),
+                    vec!["goal-continuation".to_owned()],
+                    "{reason:?} re-checks after the restart floor"
+                );
+                harness.finish().await;
+            }
+        }
+
         #[tokio::test]
         async fn reopen_holds_the_recheck_while_engine_turns_are_held() {
             let harness =
@@ -1816,6 +1982,18 @@ mod tests {
             assert_eq!(
                 harness.branch.held_wakes.lock().unwrap().clone(),
                 vec!["goal".to_owned()]
+            );
+            // The held guard returns before re-arming: a held engine records the wake but arms no
+            // provider-retry timer (senpi#7449 guard `engineTurnsHeld() !== true`).
+            assert!(
+                harness
+                    .runtime
+                    .monitor
+                    .lock()
+                    .unwrap()
+                    .armed_timer
+                    .is_none(),
+                "held turns do not re-arm a retry wait"
             );
             harness.finish().await;
         }
@@ -1848,7 +2026,7 @@ mod tests {
             harness.finish().await;
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn reopen_does_not_count_wakes_refused_by_status_only_429_or_limit_ended_ladder() {
             for answers in [
                 vec![Answer::StatusOnly429],
@@ -1856,6 +2034,8 @@ mod tests {
             ] {
                 let harness = Reopen::start(wakes(REFUSED_WAKES, &answers), false, None).await;
                 harness.reopen(SessionReason::Startup).await;
+                assert!(harness.sent().is_empty(), "no send during start");
+                harness.wake_after_restart().await;
                 assert_eq!(harness.sent(), vec!["goal-continuation".to_owned()]);
                 assert!(harness.notices().is_empty());
                 harness.finish().await;
@@ -2056,7 +2236,7 @@ mod tests {
                 let resolver: crate::accounting_hooks::GoalStoreReference =
                     Arc::new(move |_| stored.clone());
                 let runtime = Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 0.0)));
-                let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+                let capture = Arc::new(Capture::new());
                 let transport = ExtensionRuntime::default();
                 transport.bind(capture.clone());
                 let api = ExtensionApi::new(
@@ -2123,7 +2303,7 @@ mod tests {
                 .await;
             }
             fn sent(&self) -> usize {
-                self.capture.0.lock().unwrap().len()
+                self.capture.messages.lock().unwrap().len()
             }
             fn goal(&self) -> Goal {
                 crate::store::read_goal(&self.reference).unwrap().unwrap()
@@ -2257,7 +2437,7 @@ mod tests {
             .unwrap();
         let runtime = Arc::new(GoalRuntime::new(reference.clone(), Arc::new(|| 1000.0)));
         let transport = ExtensionRuntime::default();
-        transport.bind(Arc::new(Capture(Mutex::new(Vec::new()))));
+        transport.bind(Arc::new(Capture::new()));
         let api = ExtensionApi::new(
             LoadedExtension::new("goal", dir.path().into(), Default::default()),
             Default::default(),

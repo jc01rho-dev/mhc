@@ -86,6 +86,9 @@ pub struct SupersededVersion {
 pub struct PendingInputFailure {
     pub delivery: DeliveryCertainty,
     pub reason: String,
+    /// The typed code of the refusal, when one caused it (senpi#6868: `account_usage_limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     /// The reservation that failed, kept so later evidence must name the attempt it is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<DeliveryToken>,
@@ -167,6 +170,8 @@ pub enum PendingInputEvent {
     Submit(SubmitEvent),
     RejectBeforeDispatch {
         reason: String,
+        /// The typed refusal code, when one caused it (senpi#6868).
+        code: Option<String>,
     },
     Edit {
         target: MutationTarget,

@@ -640,6 +640,51 @@ async fn a_stop_needs_the_interactive_user_role() {
     fixture.endpoint.dispose().await;
 }
 
+/// senpi#7985: a Stop with `keepQueued` over the terminal's effect ledger names the kept inputs in its answer (an
+/// idle session keeps none) without blocking the runtime, and a replay of that abort answers its receipt alone.
+#[tokio::test]
+async fn a_stop_with_keep_queued_answers_its_kept_inputs_and_a_replay_decides_none() {
+    let fixture = start_endpoint(None).await;
+    let mut client = SocketClient::connect(&fixture.socket).await;
+    let declared = client
+        .request(json!({"type": "set_client_info", "capabilities": ["interactive_user"]}))
+        .await;
+    assert_eq!(declared["success"], true, "{declared}");
+    let stop =
+        json!({"type": "abort", "intent": "stop", "keepQueued": true, "effectId": "e-stop-1"});
+    let stopped = client.request(stop.clone()).await;
+    assert_eq!(stopped["success"], true, "{stopped}");
+    assert_eq!(
+        stopped["data"]["keptClientMessageIds"],
+        json!([]),
+        "{stopped}"
+    );
+    let replay = client.request(stop).await;
+    assert_eq!(replay["data"]["replayed"], true, "{replay}");
+    assert!(
+        replay["data"].get("keptClientMessageIds").is_none(),
+        "{replay}"
+    );
+    fixture.endpoint.dispose().await;
+}
+
+/// senpi#7985: `keepQueued` with `clearQueue` is refused for a plain abort too, before anything is aborted or cleared.
+#[tokio::test]
+async fn an_abort_with_keep_queued_and_clear_queue_is_refused() {
+    let fixture = start_endpoint(None).await;
+    let refused = control_request(
+        &fixture.socket,
+        json!({"type": "abort", "keepQueued": true, "clearQueue": true}),
+    )
+    .await;
+    assert_eq!(refused["success"], false, "{refused}");
+    assert_eq!(
+        refused["error"],
+        "keep_queued_conflict: keepQueued cannot be combined with clearQueue"
+    );
+    fixture.endpoint.dispose().await;
+}
+
 #[tokio::test]
 async fn attached_terminal_stream_delivers_activity_revisions_in_order() {
     let fixture = start_endpoint(None).await;
@@ -1202,7 +1247,7 @@ async fn accepted_remote_answer_survives_unrelated_publish_but_not_request_repla
                         options: vec![],
                     }],
                 },
-                options: Default::default(),
+                options: Box::default(),
                 reply,
             });
             received

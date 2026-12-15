@@ -4,14 +4,20 @@
 //! Ticks only while a trim is owed (senpi#3747): the registry reports every open and close through
 //! [`ZeroSessionTrimmer::observe`], so a host whose session count holds still has nothing to check and
 //! no timer runs. The timer is one-shot ([`ZeroSessionTrimmer::next_tick_delay`] arms it), never an interval.
+//!
+//! With sessions still open, a drop in the session count trims, and so does a footprint reading (the host memory
+//! sampler's, every 30 s, through [`ZeroSessionTrimmer::sampled`]), but only once the footprint has grown
+//! [`TRIM_GROWTH_BYTES`] past what the last collection left (or past the host's footprint at start): memory a
+//! collection could not return is not collected again until it grows by as much again. A host whose session count
+//! only rose or held still (one that restored hundreds of parked sessions) is reached by the readings (senpi#8168).
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
 pub const ZERO_SESSION_TRIM_TICK_MS: u64 = 1_000;
 pub const ZERO_SESSION_TRIM_MIN_INTERVAL_MS: u64 = 60_000;
-/// Below this footprint a session-count drop with sessions still open does not collect.
-pub const DECLINE_TRIM_FLOOR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// With sessions still open, a collection runs only once the footprint grew this much past the last one's result.
+pub const TRIM_GROWTH_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// A busy-host trim waits at least this many times the previous collection's pause.
 pub const DECLINE_TRIM_PAUSE_FACTOR: u64 = 100;
 const BYTES_PER_MEGABYTE: f64 = 1024. * 1024.;
@@ -51,10 +57,13 @@ pub struct ZeroSessionTrimmer {
     /// A collection that ran on the previous tick; its record waits for the allocator to return the pages.
     pending: Option<PendingTrim>,
     last_pause_ms: u64,
+    /// The footprint a busy-host trim is measured against: the last collection's result, or the host's at start.
+    baseline_bytes: u64,
     started: bool,
 }
 impl ZeroSessionTrimmer {
-    pub fn new(options: ZeroSessionTrimmerOptions) -> Self {
+    pub fn new(mut options: ZeroSessionTrimmerOptions) -> Self {
+        let baseline_bytes = (options.read_footprint)().bytes;
         Self {
             options,
             held_sessions: false,
@@ -64,6 +73,7 @@ impl ZeroSessionTrimmer {
             last_trim_at: None,
             pending: None,
             last_pause_ms: 0,
+            baseline_bytes,
             started: false,
         }
     }
@@ -85,6 +95,18 @@ impl ZeroSessionTrimmer {
     }
     pub fn check(&mut self) {
         self.evaluate();
+    }
+    /// A periodic footprint reading: a host that grew enough since the last collection trims whatever its session
+    /// count did. The collection's record is owed a tick, so the caller re-arms the timer.
+    pub fn sampled(&mut self, footprint_bytes: u64) {
+        if self.pending.is_some() {
+            return;
+        }
+        let sessions = (self.options.sessions)();
+        if sessions == 0 || !self.grown(footprint_bytes) || !self.busy_interval_elapsed() {
+            return;
+        }
+        self.trim(sessions);
     }
     /// A collection waiting to be reported, a drop waiting for its spacing, or a zero not yet answered.
     pub fn owes_tick(&self) -> bool {
@@ -113,7 +135,8 @@ impl ZeroSessionTrimmer {
                 return;
             }
             self.declined = false;
-            if (self.options.read_footprint)().bytes >= DECLINE_TRIM_FLOOR_BYTES {
+            let footprint = (self.options.read_footprint)().bytes;
+            if self.grown(footprint) {
                 self.trim(sessions);
             }
             return;
@@ -129,6 +152,9 @@ impl ZeroSessionTrimmer {
         }
         self.zero_pending = false;
         self.trim(0);
+    }
+    fn grown(&self, footprint_bytes: u64) -> bool {
+        footprint_bytes.saturating_sub(self.baseline_bytes) >= TRIM_GROWTH_BYTES
     }
     fn interval_elapsed(&mut self, minimum_ms: u64) -> bool {
         let now = (self.options.now)();
@@ -156,6 +182,7 @@ impl ZeroSessionTrimmer {
     /// One tick after the collection: freed pages are decommitted lazily, so an immediate read shows none of it.
     fn report(&mut self, pending: PendingTrim) {
         let after = (self.options.read_footprint)();
+        self.baseline_bytes = after.bytes;
         let megabytes = |bytes: u64| (bytes as f64 / BYTES_PER_MEGABYTE).round() as u64;
         (self.options.emit)(
             serde_json::json!({"type":"host_trimmed","footprintBeforeMb":megabytes(pending.before_bytes),"footprintAfterMb":megabytes(after.bytes),"measure":after.measure,"collected":pending.collected,"sessions":pending.sessions,"pauseMs":pending.pause_ms}),
@@ -201,13 +228,19 @@ mod tests {
         collected: Arc<AtomicUsize>,
         records: Arc<Mutex<Vec<serde_json::Value>>>,
         footprint: Arc<AtomicU64>,
+        /// How long one collection blocks the clock.
+        pause: Arc<AtomicU64>,
     }
+    const GIB: u64 = 1024 * 1024 * 1024;
+    /// The harness host starts at 3 GiB, so this is the footprint one growth step past its start.
+    const GROWN: u64 = 3 * GIB + TRIM_GROWTH_BYTES;
     fn harness() -> Harness {
         let sessions = Arc::new(AtomicUsize::new(0));
         let now = Arc::new(AtomicU64::new(1_000_000));
         let collected = Arc::new(AtomicUsize::new(0));
-        let footprint = Arc::new(AtomicU64::new(3 * 1024 * 1024 * 1024));
+        let footprint = Arc::new(AtomicU64::new(3 * GIB));
         let records = Arc::new(Mutex::new(Vec::new()));
+        let pause = Arc::new(AtomicU64::new(0));
         let (s, n, m, c, f, r) = (
             sessions.clone(),
             now.clone(),
@@ -216,6 +249,7 @@ mod tests {
             footprint.clone(),
             records.clone(),
         );
+        let (clock, blocked) = (now.clone(), pause.clone());
         let trimmer = ZeroSessionTrimmer::new(ZeroSessionTrimmerOptions {
             emit: Box::new(move |record| {
                 r.lock()
@@ -231,6 +265,7 @@ mod tests {
             }),
             collect: Box::new(move || {
                 c.fetch_add(1, Ordering::SeqCst);
+                clock.fetch_add(blocked.load(Ordering::SeqCst), Ordering::SeqCst);
                 true
             }),
         });
@@ -241,6 +276,7 @@ mod tests {
             collected,
             records,
             footprint,
+            pause,
         }
     }
     #[test]
@@ -311,7 +347,7 @@ mod tests {
         assert_eq!(h.collected.load(Ordering::SeqCst), 2);
     }
     #[test]
-    fn busy_drop_below_the_floor_never_collects() {
+    fn a_busy_drop_short_of_a_growth_step_never_collects() {
         let mut h = harness();
         h.trimmer.start();
         h.footprint.store(1024, Ordering::SeqCst);
@@ -321,6 +357,94 @@ mod tests {
         h.trimmer.check();
         assert_eq!(h.collected.load(Ordering::SeqCst), 0);
         assert!(!h.trimmer.owes_tick());
+    }
+    // senpi rpc-host-zero-session-trim: "collects at exactly one growth step", and not one byte short of it.
+    #[test]
+    fn a_busy_drop_collects_at_exactly_one_growth_step() {
+        let mut h = harness();
+        h.trimmer.start();
+        h.sessions.store(2, Ordering::SeqCst);
+        h.trimmer.observe(3);
+        h.footprint.store(GROWN - 1, Ordering::SeqCst);
+        h.trimmer.observe(2);
+        h.trimmer.check();
+        assert_eq!(h.collected.load(Ordering::SeqCst), 0);
+        h.sessions.store(1, Ordering::SeqCst);
+        h.footprint.store(GROWN, Ordering::SeqCst);
+        h.trimmer.observe(1);
+        h.trimmer.check();
+        assert_eq!(h.collected.load(Ordering::SeqCst), 1);
+    }
+    // senpi#8168: a successor that restored 200 parked sessions grew while its count only rose; no drop ever came.
+    #[test]
+    fn a_host_whose_session_count_only_rose_trims_on_the_first_reading_a_growth_step_past_its_start()
+     {
+        let mut h = harness();
+        h.trimmer.start();
+        h.sessions.store(200, Ordering::SeqCst);
+        h.trimmer.observe(2);
+        h.trimmer.observe(200);
+        h.footprint.store(GROWN - 1, Ordering::SeqCst);
+        h.trimmer.sampled(GROWN - 1);
+        assert_eq!(h.collected.load(Ordering::SeqCst), 0);
+        h.footprint.store(GROWN, Ordering::SeqCst);
+        h.trimmer.sampled(GROWN);
+        assert!(h.trimmer.next_tick_delay().is_some());
+        h.trimmer.check();
+        assert_eq!(h.collected.load(Ordering::SeqCst), 1);
+        let records = h
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["footprintBeforeMb"], GROWN / (1024 * 1024));
+        assert_eq!(records[0]["sessions"], 200);
+    }
+    // senpi#8168: a collection that returns nothing moves the baseline, so live memory is not collected again until
+    // it grows another full step.
+    #[test]
+    fn growth_is_measured_from_what_the_last_collection_left() {
+        let mut h = harness();
+        h.trimmer.start();
+        h.sessions.store(200, Ordering::SeqCst);
+        h.trimmer.observe(200);
+        h.footprint.store(GROWN, Ordering::SeqCst);
+        h.trimmer.sampled(GROWN);
+        h.trimmer.check();
+        assert_eq!(h.collected.load(Ordering::SeqCst), 1);
+        for _ in 0..10 {
+            h.now
+                .fetch_add(10 * ZERO_SESSION_TRIM_MIN_INTERVAL_MS, Ordering::SeqCst);
+            h.trimmer.sampled(GROWN);
+        }
+        assert_eq!(h.collected.load(Ordering::SeqCst), 1);
+        h.footprint
+            .store(GROWN + TRIM_GROWTH_BYTES, Ordering::SeqCst);
+        h.trimmer.sampled(GROWN + TRIM_GROWTH_BYTES);
+        assert_eq!(h.collected.load(Ordering::SeqCst), 2);
+    }
+    #[test]
+    fn a_sessionless_host_is_left_to_the_zero_session_trim_and_reading_trims_are_spaced_like_drop_trims()
+     {
+        let mut h = harness();
+        h.pause.store(1_000, Ordering::SeqCst);
+        h.trimmer.start();
+        h.footprint.store(GROWN, Ordering::SeqCst);
+        h.trimmer.sampled(GROWN);
+        assert_eq!(h.collected.load(Ordering::SeqCst), 0);
+        h.sessions.store(3, Ordering::SeqCst);
+        h.trimmer.observe(3);
+        h.trimmer.sampled(GROWN);
+        h.trimmer.check();
+        assert_eq!(h.collected.load(Ordering::SeqCst), 1);
+        let next = GROWN + TRIM_GROWTH_BYTES;
+        h.footprint.store(next, Ordering::SeqCst);
+        h.now.fetch_add(100_000 - 1, Ordering::SeqCst);
+        h.trimmer.sampled(next);
+        assert_eq!(h.collected.load(Ordering::SeqCst), 1);
+        h.now.fetch_add(1, Ordering::SeqCst);
+        h.trimmer.sampled(next);
+        assert_eq!(h.collected.load(Ordering::SeqCst), 2);
     }
     #[tokio::test]
     async fn driver_runs_a_one_shot_check_after_a_wake_and_stops_on_signal() {

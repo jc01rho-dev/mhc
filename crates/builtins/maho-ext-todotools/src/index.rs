@@ -1,4 +1,5 @@
 use crate::todo_types::{TodoAsk, TodoPhase, TodoState};
+use crate::tools_todo::TodoAccessors;
 use serde_json::Value;
 pub struct NativeTodotoolsExtension {
     pub actions: std::sync::Arc<dyn maho_ext_api::ExtensionActions>,
@@ -16,6 +17,9 @@ struct NativeTodoAccessors {
     surface: std::sync::Mutex<maho_ext_api::PromptSurface>,
     cue_kind: std::sync::Mutex<maho_ext_prompt_preset::contract::HandoffCueKind>,
     ui: std::sync::Mutex<Option<std::sync::Arc<dyn maho_ext_api::ExtensionUi>>>,
+    /// Whether a turn is active or background work is live (senpi#7527, ledger rows 243/244). Kept here because the
+    /// widget redraws from tool results and session events, not only from the agent events that change it.
+    working: std::sync::atomic::AtomicBool,
     widget_sender:
         tokio::sync::mpsc::UnboundedSender<maho_interactive::interactive_extension_ui::UiRequest>,
 }
@@ -97,12 +101,28 @@ impl crate::tools_todo::TodoAccessors for NativeTodoAccessors {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner),
                     completed,
+                    self.working.load(std::sync::atomic::Ordering::SeqCst),
                     self.widget_sender.clone(),
                 ),
                 Default::default(),
             );
         }
         Ok(())
+    }
+    /// Records whether the session is working and redraws only when the answer flips, so an idle item is never
+    /// drawn with the active mark and a redraw never happens for nothing (senpi#7527).
+    fn set_working(&self, working: bool, ctx: &dyn maho_ext_api::ToolContext) {
+        if self
+            .working
+            .swap(working, std::sync::atomic::Ordering::SeqCst)
+            == working
+        {
+            return;
+        }
+        if crate::todo_query::next_actionable_task(&self.get_current_phases()).is_none() {
+            return;
+        }
+        let _ = self.sync_widget(ctx, &[]);
     }
 }
 impl maho_ext_api::Extension for NativeTodotoolsExtension {
@@ -114,6 +134,7 @@ impl maho_ext_api::Extension for NativeTodotoolsExtension {
             surface: Default::default(),
             cue_kind: Default::default(),
             ui: Default::default(),
+            working: std::sync::atomic::AtomicBool::new(true),
             widget_sender: self.widget_sender.clone(),
         });
         for event in [
@@ -131,6 +152,30 @@ impl maho_ext_api::Extension for NativeTodotoolsExtension {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) =
                             ctx.has_ui.then(|| ctx.ui.clone());
+                        Ok(maho_ext_api::EventResult::None)
+                    })
+                }),
+            );
+        }
+        // senpi#7527 (ledger rows 243/244): the active mark follows the session's own liveness — a turn in flight or
+        // background work — never the stored list alone. The herdr pane report folds the same two signals
+        // (crates/builtins/maho-ext-herdr/src/reporter.rs: `kind == AgentStart || !ctx.is_idle()`), so both read one
+        // liveness answer and a child known only from its task record keeps the item active for both. `is_idle` is
+        // what sees that child: a task record leaves the session non-idle after `agent_settled`.
+        // Registered before the widget's first resync below, so that resync already reads the current answer.
+        for event in [
+            maho_ext_api::EventKind::AgentStart,
+            maho_ext_api::EventKind::AgentSettled,
+        ] {
+            let captured = accessors.clone();
+            api.on(
+                event,
+                std::sync::Arc::new(move |_, ctx| {
+                    let captured = captured.clone();
+                    Box::pin(async move {
+                        let working =
+                            event == maho_ext_api::EventKind::AgentStart || !ctx.is_idle();
+                        captured.set_working(working, ctx);
                         Ok(maho_ext_api::EventResult::None)
                     })
                 }),
@@ -691,6 +736,7 @@ mod tests {
             surface: Default::default(),
             cue_kind: Default::default(),
             ui: Default::default(),
+            working: Default::default(),
             widget_sender: tokio::sync::mpsc::unbounded_channel().0,
         };
         // When: the run's prompt is persisted after TurnStart and the todo tool then creates a list.

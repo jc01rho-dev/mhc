@@ -7,6 +7,7 @@ mod session_threads;
 mod signals;
 
 pub use session::{PtyError, PtyExit, PtyResult, PtySession, PtySessionOptions};
+pub use session_threads::TimeoutKillHook;
 #[cfg(windows)]
 pub use signals::process_alive;
 

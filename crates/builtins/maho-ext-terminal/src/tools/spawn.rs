@@ -43,6 +43,26 @@ fn command_options_for_shell(
     cwd: Option<&std::path::Path>,
     shell: maho_tools::shell::ShellConfig,
 ) -> std::io::Result<(maho_pty::PtySessionOptions, Option<String>)> {
+    command_options_withholding(
+        command,
+        cwd,
+        shell,
+        &maho_tools::env_scrub::engine_only_names(),
+    )
+}
+/// [`command_options_for_shell`] with the launch's engine-only names passed in, so a test needs no process-global
+/// registry.
+fn command_options_withholding(
+    command: &str,
+    cwd: Option<&std::path::Path>,
+    shell: maho_tools::shell::ShellConfig,
+    engine_only: &[String],
+) -> std::io::Result<(maho_pty::PtySessionOptions, Option<String>)> {
+    // senpi 8b1f6709a9: the PTY shell runs the same text the bash tool would, so Git Bash on this Windows host
+    // gets `nul` redirects as `/dev/null` instead of creating a literal `nul` file.
+    let mapped =
+        maho_tools::windows_nul_redirect::command_for_shell(command, cfg!(windows), || shell.kind);
+    let command = mapped.as_str();
     let use_stdin = shell.command_transport == Some("stdin");
     let is_windows_git_bash = cfg!(windows)
         && shell.kind == Some(maho_tools::shell::ShellKind::Bash)
@@ -63,7 +83,19 @@ fn command_options_for_shell(
     options.env = maho_core::utils::shell::get_shell_env()
         .into_iter()
         .collect();
+    // senpi#7901: a native PTY backend starts its child from the real process environment, so an absent env
+    // entry is not enough - every name the launch declared engine-only is unset explicitly.
+    withhold_engine_only_env(&mut options, engine_only);
     Ok((options, use_stdin.then(|| format!("{command}\n"))))
+}
+
+/// Drops every engine-only name the launch declared from a PTY child's environment and names it in
+/// `PtySessionOptions::env_remove`, so a backend that merges overrides over the host environment still unsets it
+/// (senpi#7901: senpi hands its native addon `null` for exactly this). An empty list (a process that never
+/// registered a launch's names) leaves the child alone.
+fn withhold_engine_only_env(options: &mut maho_pty::PtySessionOptions, names: &[String]) {
+    options.env.retain(|(key, _)| !names.contains(key));
+    options.env_remove.extend(names.iter().cloned());
 }
 pub fn describe_exit(exit: Option<&PtyExit>) -> Option<String> {
     let exit = exit?;
@@ -122,12 +154,93 @@ mod tests {
         assert!(path.split(delimiter).any(|entry| entry == bin));
         Ok(())
     }
+    /// senpi#7901: a native PTY backend builds its child from the real process environment, so withholding a
+    /// name from the options' env map cannot unset it; the options must also name it for removal.
+    #[test]
+    fn an_engine_only_name_is_removed_from_the_pty_child() {
+        let mut options = maho_pty::PtySessionOptions::new("/bin/sh".to_owned());
+        options.env = vec![
+            (
+                "X_SECRET_SOCKET".to_owned(),
+                "/synthetic/engine-only.sock".to_owned(),
+            ),
+            ("KEEP".to_owned(), "keep".to_owned()),
+        ];
+        withhold_engine_only_env(&mut options, &["X_SECRET_SOCKET".to_owned()]);
+        assert_eq!(options.env, [("KEEP".to_owned(), "keep".to_owned())]);
+        assert_eq!(options.env_remove, ["X_SECRET_SOCKET".to_owned()]);
+        // An empty list (a process that never registered a launch's names) leaves the child's environment alone.
+        let mut untouched = maho_pty::PtySessionOptions::new("/bin/sh".to_owned());
+        untouched.env = vec![("KEEP".to_owned(), "keep".to_owned())];
+        withhold_engine_only_env(&mut untouched, &[]);
+        assert_eq!(untouched.env, [("KEEP".to_owned(), "keep".to_owned())]);
+        assert!(untouched.env_remove.is_empty());
+    }
+
+    /// The options a PTY command starts from are built out of `get_shell_env()`, which holds the engine's own
+    /// environment: a name the launch declared engine-only leaves them and is named for removal (senpi#7901).
+    #[test]
+    fn the_command_options_drop_and_unset_an_engine_only_name() -> std::io::Result<()> {
+        maho_ext_api::process_env::set("X_PTY_ENGINE_ONLY_PROBE", "/synthetic/engine-only.sock");
+        assert!(maho_core::utils::shell::get_shell_env().contains_key("X_PTY_ENGINE_ONLY_PROBE"));
+        let shell = maho_tools::shell::get_shell_config(None).map_err(std::io::Error::other)?;
+        let (options, _) = command_options_withholding(
+            "echo ready",
+            None,
+            shell,
+            &["X_PTY_ENGINE_ONLY_PROBE".to_owned()],
+        )?;
+        assert!(
+            options
+                .env
+                .iter()
+                .all(|(key, _)| key.as_str() != "X_PTY_ENGINE_ONLY_PROBE"),
+            "{:?}",
+            options.env
+        );
+        assert_eq!(options.env_remove, ["X_PTY_ENGINE_ONLY_PROBE".to_owned()]);
+        assert!(
+            options
+                .env
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("path")),
+            "the rest of the environment stays"
+        );
+        Ok(())
+    }
+
     #[test]
     fn legacy_wsl_bash_uses_stdin_transport() -> std::io::Result<()> {
         let shell = maho_tools::shell::shell_config_for_path("C:\\Windows\\System32\\bash.exe");
         let (options, stdin) = command_options_for_shell("echo ready", None, shell)?;
         assert_eq!(options.args, ["-s"]);
         assert_eq!(stdin, Some("echo ready\n".to_owned()));
+        Ok(())
+    }
+    /// senpi 8b1f6709a9: on a Windows host Git Bash runs `nul` redirects as `/dev/null`, written after start for a
+    /// stdin-transport bash too, while cmd.exe keeps its own `nul` device.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_posix_shell_gets_nul_redirects_as_dev_null() -> std::io::Result<()> {
+        let git_bash =
+            maho_tools::shell::shell_config_for_path("C:\\Program Files\\Git\\bin\\bash.exe");
+        let (options, _) = command_options_for_shell("echo kept 2>nul", None, git_bash)?;
+        assert_eq!(options.args, ["-lc", "echo kept 2>/dev/null"]);
+        let wsl = maho_tools::shell::shell_config_for_path("C:\\Windows\\System32\\bash.exe");
+        let (_, stdin) = command_options_for_shell("echo kept 2>nul", None, wsl)?;
+        assert_eq!(stdin, Some("echo kept 2>/dev/null\n".to_owned()));
+        let cmd = maho_tools::shell::shell_config_for_path("cmd.exe");
+        let (options, _) = command_options_for_shell("dir 2>nul", None, cmd)?;
+        assert_eq!(options.args, ["/c", "dir 2>nul"]);
+        Ok(())
+    }
+    /// Off Windows `nul` is an ordinary file name, so the command reaches the shell as written.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_non_windows_host_runs_nul_redirects_as_written() -> std::io::Result<()> {
+        let shell = maho_tools::shell::shell_config_for_path("/bin/bash");
+        let (options, _) = command_options_for_shell("echo kept 2>nul", None, shell)?;
+        assert_eq!(options.args, ["-c", "echo kept 2>nul"]);
         Ok(())
     }
     #[cfg(windows)]

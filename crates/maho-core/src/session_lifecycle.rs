@@ -217,6 +217,10 @@ impl SessionLifecycleController {
             .spawned_by
             .as_ref()
             .map(|s| serde_json::to_value(s).expect("spawned by"));
+        // The fold closes tickets out of the same entries the controller restores from (senpi#7784); derive them
+        // here so a caller never has to fold them separately, and `entries` can close more than any passed set.
+        let closed_tickets =
+            crate::lifecycle_history::closed_tickets_of(&options.entries, &options.session_id);
         let ledger = LifecycleLedger::new(&options.session_id, spawned.as_ref(), &options.entries);
         let children = LifecycleChildren::new(&options.entries);
         let liveness = ledger.last_turn_end.clone();
@@ -231,7 +235,8 @@ impl SessionLifecycleController {
             append,
             custody,
         } = options;
-        let mut obligations = crate::work_obligations::SessionWorkObligations::new(custody);
+        let mut obligations =
+            crate::work_obligations::SessionWorkObligations::restored(custody, closed_tickets);
         obligations.settle_ended_runs(ledger.run_id.as_deref());
         Self {
             goal_service: maho_ext_api::goal_lifecycle::goal_lifecycle_service(&session_id),

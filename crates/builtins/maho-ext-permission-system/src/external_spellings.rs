@@ -2,12 +2,12 @@
 
 use crate::{
     external_pattern::{
-        canonical_path_case_with, is_absolute, join_sep, root_of, same_lexical_path,
+        canonical_path_case_checked, is_absolute, join_sep, root_of, same_lexical_path_checked,
     },
     types::{Action, Rule},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     io,
     path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path},
@@ -65,22 +65,24 @@ pub fn decide_external_paths(
 ) -> Decision {
     let directories: RefCell<HashMap<String, Vec<String>>> = RefCell::default();
     let cases: RefCell<HashMap<String, String>> = RefCell::default();
+    let worker_unavailable = Cell::new(false);
     let canonical_case = |value: &str| -> String {
         if let Some(result) = cases.borrow().get(value) {
             return result.clone();
         }
-        let result = canonical_path_case_with(value, &mut |directory: &str| {
+        let (result, unavailable) = canonical_path_case_checked(value, &mut |directory: &str| {
             if let Some(entries) = directories.borrow().get(directory) {
                 return Ok(entries.clone());
             }
-            let entries: Vec<String> = std::fs::read_dir(directory)?
-                .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
-                .collect::<io::Result<_>>()?;
+            let entries: Vec<String> = crate::path_facts::list_directory(directory)?;
             directories
                 .borrow_mut()
                 .insert(directory.to_owned(), entries.clone());
             Ok(entries)
         });
+        if unavailable {
+            worker_unavailable.set(true);
+        }
         cases.borrow_mut().insert(value.to_owned(), result.clone());
         result
     };
@@ -129,10 +131,15 @@ pub fn decide_external_paths(
         for value in values {
             let resolved = resolve(value)?;
             // A multi-path request's aliases belong only to their own resolved target.
-            if !resolved_targets
-                .iter()
-                .any(|candidate| same_lexical_path(candidate, &resolved))
-            {
+            let mut lexical_unavailable = false;
+            let matches_target = resolved_targets.iter().any(|candidate| {
+                same_lexical_path_checked(candidate, &resolved, &mut lexical_unavailable)
+            });
+            if lexical_unavailable {
+                worker_unavailable.set(true);
+                return Ok(false);
+            }
+            if !matches_target {
                 continue;
             }
             if !add(&mut spellings, resolved.clone(), &resolved) {
@@ -233,6 +240,9 @@ pub fn decide_external_paths(
             action = decision.action;
         }
         rules.extend(decision.rules);
+    }
+    if worker_unavailable.get() && action == Action::Allow {
+        action = Action::Ask;
     }
     Decision { action, rules }
 }

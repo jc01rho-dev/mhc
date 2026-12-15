@@ -134,6 +134,7 @@ fn read_event(path: &Path, is_error: bool) -> ExtensionEvent {
     ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "read".into(),
         tool_call_id: "read-1".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"path":path}),
         content: vec![ToolContent::text("target")],
         details: None,
@@ -179,6 +180,7 @@ async fn read_hook_appends_model_only_directory_context() {
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "read".into(),
         tool_call_id: "read-1".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"path":target}),
         content: vec![ToolContent::text("target")],
         details: None,
@@ -213,6 +215,7 @@ async fn failed_read_does_not_inject_context() {
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "read".into(),
         tool_call_id: "read-1".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"path":"missing"}),
         content: vec![ToolContent::text("error")],
         details: None,

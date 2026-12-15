@@ -490,6 +490,7 @@ async fn dynamic_hook_preserves_content_and_deduplicates_target_fingerprint() {
     let original = vec![ToolContent::text("original")];
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_call_id: "read-fixture".into(),
+        parent_tool_call_id: None,
         tool_name: "read".into(),
         input: serde_json::json!({"path":"sample.rs"}),
         content: original.clone(),
@@ -533,6 +534,7 @@ async fn dynamic_hook_reinjects_changed_rule_without_cross_session_state() {
     register_fixture(&mut api, root.path());
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_call_id: "qa".into(),
+        parent_tool_call_id: None,
         tool_name: "read".into(),
         input: serde_json::json!({"path":"sample.rs"}),
         content: Vec::new(),
@@ -611,6 +613,7 @@ async fn dynamic_hook_matches_structural_grammar_pattern() {
     register_fixture(&mut api, temp.path());
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_call_id: "grammar".into(),
+        parent_tool_call_id: None,
         tool_name: "read".into(),
         input: serde_json::json!({"path":"sample.rs"}),
         content: Vec::new(),
@@ -657,6 +660,7 @@ async fn dynamic_hook_injects_extglob_rule_for_matching_target() {
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "read".into(),
         tool_call_id: "call".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"path": "sample.rs"}),
         content: Vec::new(),
         details: None,

@@ -73,6 +73,9 @@ pub struct CreateEvalToolOptions {
     /// stops and names it.
     pub register_detached_cell_job: Option<DetachedCellJobRegistrar>,
     pub completion_handles: Arc<crate::bridges::handles::CompletionHandleRegistry>,
+    /// The codemode session's `ctx.resolveSecretForFill` (senpi#7945 `runtime.ctx`): read through the runtime at
+    /// each call, so a reload's new context answers. `None` (no session runtime yet) answers `unavailable`.
+    pub resolve_secret_for_fill: Option<crate::bridges::reserved_dispatch::SecretFillResolver>,
 }
 
 impl CreateEvalToolOptions {
@@ -100,6 +103,7 @@ impl CreateEvalToolOptions {
             owner_session_id: None,
             register_detached_cell_job: None,
             completion_handles: Arc::new(Default::default()),
+            resolve_secret_for_fill: None,
         }
     }
 }

@@ -81,13 +81,19 @@ async fn endpoint_status(
                 &paths,
                 crate::host_generations::GenerationRowOptions { include_dead: true },
             )?;
-            // Without the socket no generation can be proven to serve it, so nothing is elected or offered.
-            let pointer = generations.iter().find(|row| row.current).map_or_else(
-                || crate::host_pointer_election::HostPointerState::missing(Vec::new()),
-                |row| {
-                    crate::host_pointer_election::HostPointerState::current(row.instance_id.clone())
-                },
-            );
+            // Without the socket no generation can be proven to serve it, so nothing is elected or offered. The rows
+            // include dead generations: one the pointer still names is not the current owner (senpi#4139).
+            let pointer = generations
+                .iter()
+                .find(|row| row.current && row.alive)
+                .map_or_else(
+                    || crate::host_pointer_election::HostPointerState::missing(Vec::new()),
+                    |row| {
+                        crate::host_pointer_election::HostPointerState::current(
+                            row.instance_id.clone(),
+                        )
+                    },
+                );
             let claims_live = crate::host_status_rows::read_claim_rows(&paths, &generations)
                 .iter()
                 .filter(|claim| claim.live)
@@ -191,6 +197,46 @@ fn recorded_tui_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // senpi 4139-status-all-dead-current: `status --all` on an endpoint whose socket is not recorded reads every
+    // generation row, the dead ones included; a pointer that still names a dead one does not make it the owner.
+    #[tokio::test]
+    async fn a_dead_pointed_at_generation_is_not_reported_as_current() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("dead.sock").to_string_lossy().into_owned();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths(&socket, temp.path());
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        let generation = crate::host_daemon_paths::generation_paths(&paths, "gone");
+        crate::host_daemon_paths::create_generation_directory(&generation).unwrap();
+        std::fs::write(
+            &generation.pid_file,
+            json!({"pid":0,"processStartTime":null,"instance_id":"gone","generation":0,"socket":socket})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &paths.pointer_file,
+            json!({"layout":2,"instance_id":"gone","generation_dir":"generations/gone"})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::remove_file(&paths.endpoint_file).unwrap();
+
+        let rows = read_all_host_status(temp.path(), true, None).await.unwrap();
+
+        assert_eq!(rows.len(), 1);
+        let generations = rows[0]["generations"].as_array().unwrap();
+        assert_eq!(generations.len(), 1);
+        assert_eq!(
+            (
+                generations[0]["instanceId"].clone(),
+                generations[0]["alive"].clone(),
+                generations[0]["current"].clone()
+            ),
+            (json!("gone"), json!(false), json!(true))
+        );
+        assert_ne!(rows[0]["pointer"]["state"], json!("current"));
+    }
+
     #[tokio::test]
     async fn an_absent_host_row_is_dead_and_a_nameless_directory_still_gets_a_row() {
         let temp = tempfile::tempdir().unwrap();

@@ -11,12 +11,15 @@ use crate::thread::adapter::BoxFuture;
 use crate::thread::addressing::{
     ThreadAddressEntry, check_name_conflict, to_thread_address_entries,
 };
+use crate::thread::constants::THREAD_METADATA_MAX_BYTES;
 use crate::thread::contracts_create_params::ThreadCreateInput;
 use crate::thread::contracts_results::{ThreadResultSummary, thread_link};
 use crate::thread::errors::{
     ThreadToolFailure, UPDATE_COMMAND, gateway_schema_refusal, thread_tool_failure,
 };
 use crate::thread::initial_skills::{InitialSkillsCheck, check_initial_skills};
+use crate::thread::opened_by::OpenedBy;
+use crate::thread::remote::ports::RemoteThreadSurface;
 use crate::thread::store_extension_session_ops::UNKNOWN_CALLER;
 use crate::thread::thread_row::opened_result;
 use crate::thread::tool_receipts::{note_cause, uncertain_failure};
@@ -24,7 +27,7 @@ use crate::thread::worktree::thread_worktree::ThreadWorktree;
 
 use super::create_launch::{CreateLaunch, create_launch};
 use super::local_session_host::{LocalSessionHost, workspace_note};
-use super::locate::{LocatedControl, ThreadCall, locate_control};
+use super::locate::{LocatedControl, RemoteControlLocator, ThreadCall, locate_control};
 use super::operations::error_json;
 use super::plan_create::{
     CreatePlan, LocalExisting, existing_here, file_open, fork_unsupported, plan_create,
@@ -74,6 +77,13 @@ pub trait CreateSurface: Send + Sync {
     ) -> BoxFuture<Result<Value, PromptDeliveryError>>;
     fn await_prompt_start(&self, delivery_id: String) -> BoxFuture<Result<PromptStart, String>>;
     fn record_creation(&self, creator: &str, created: &str) -> Result<(), String>;
+    /// Stores the metadata a create gave its new thread (#15221 row 25); the size was checked before the open.
+    fn set_creation_metadata(
+        &self,
+        created: &str,
+        value: &Value,
+        updated_by: Option<&str>,
+    ) -> Result<(), String>;
 }
 
 struct Made {
@@ -162,6 +172,9 @@ async fn create_inner(
             "Pass the new thread's first message as prompt, or drop prompt and pass name to open an empty named thread.",
             Some(json!({ "field": "prompt" })),
         )));
+    }
+    if let Some(refused) = metadata_refusal(value) {
+        return Ok(error_json(*refused));
     }
     let named = value
         .name
@@ -360,6 +373,15 @@ async fn create_made(
         if let Some(skills) = &loaded {
             open.initial_skills = skills.clone();
         }
+        open.opened_by = opener_of(
+            call.remote
+                .as_deref()
+                .and_then(RemoteControlLocator::remote_surface),
+            &call.book,
+            &caller_id,
+        )
+        .await;
+        open.metadata = value.metadata.clone();
         open.permission_preset = launch.permission_preset.clone();
         open.provider = launch.profile.provider.clone();
         open.model_id = launch.profile.model_id.clone();
@@ -427,7 +449,7 @@ async fn create_made(
         put(&mut created, key, note);
     }
     let recorded = if creates {
-        record_creator(call, surface, &caller_id, created)?
+        record_creator(call, surface, &caller_id, created, value.metadata.as_ref())?
     } else if opener.device().is_none() {
         keep_name(surface, opener, created, kept.as_deref(), &thread.thread).await?
     } else {
@@ -476,6 +498,7 @@ fn record_creator(
     surface: &dyn CreateSurface,
     caller_id: &str,
     created: Value,
+    metadata: Option<&Value>,
 ) -> ControlResult<Value> {
     let created_id = created
         .get("thread")
@@ -484,22 +507,101 @@ fn record_creator(
     let Some(created_id) = created_id else {
         return Ok(created);
     };
-    if caller_id.is_empty() || caller_id == UNKNOWN_CALLER {
-        return Ok(created);
+    let creator = if caller_id.is_empty() || caller_id == UNKNOWN_CALLER {
+        None
+    } else {
+        call.book
+            .iter()
+            .find(|entry| entry.durable_id == caller_id)
+            .map(|entry| entry.durable_id.clone())
+    };
+    // The thread exists whatever happens to its metadata here: a store that does not take it is a warning on the
+    // created answer, never a failed create (the new session also stores the value it was opened with).
+    let mut created = created;
+    if let Some(metadata) = metadata
+        && let Err(error) = surface.set_creation_metadata(&created_id, metadata, creator.as_deref())
+    {
+        let warning = thread_tool_failure(
+            "internal_error",
+            format!("The thread was created, but its metadata was not stored here: {error}"),
+            "Set it again with the SDK's set_metadata once the gateway store answers; thread_read (tool.thread_read({ thread }) in an eval cell) shows what is stored.",
+            Some(json!({ "reason": "metadata_not_stored", "thread": created_id })),
+        );
+        let mut warnings = created
+            .get("warnings")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        warnings.push(serde_json::to_value(&warning).unwrap_or(Value::Null));
+        put(&mut created, "warnings", Value::Array(warnings));
     }
-    let creator = call
-        .book
+    if creator.as_deref() == Some(created_id.as_str()) {
+        return Ok(with_created_by(created, None));
+    }
+    match creator {
+        Some(creator) => {
+            surface
+                .record_creation(&creator, &created_id)
+                .map_err(ControlError::Transport)?;
+            Ok(with_created_by(created, Some(&creator)))
+        }
+        None => Ok(with_created_by(created, None)),
+    }
+}
+
+/// The answer says who opened the new thread, `created_by: null` when no session made the call (a script or
+/// the CLI), never leaving it out (#15221 row 25).
+fn with_created_by(mut created: Value, creator: Option<&str>) -> Value {
+    let value = match creator {
+        Some(creator) => json!({ "thread": creator }),
+        None => Value::Null,
+    };
+    put(&mut created, "created_by", value);
+    created
+}
+
+/// `metadata` only for a new thread, at most 4 KB as JSON: refused before anything opens (#15221 row 25).
+fn metadata_refusal(value: &ThreadCreateInput) -> Option<Box<ThreadToolFailure>> {
+    let metadata = value.metadata.as_ref()?;
+    if value.thread.is_some() {
+        return Some(Box::new(thread_tool_failure(
+            "invalid_arguments",
+            "metadata applies only to a new thread; nothing was opened.",
+            "Drop metadata to open an existing thread, or leave thread unset to create one.",
+            Some(json!({ "field": "metadata" })),
+        )));
+    }
+    let json = serde_json::to_string(metadata).unwrap_or_default();
+    let bytes = json.len();
+    if bytes <= THREAD_METADATA_MAX_BYTES {
+        return None;
+    }
+    Some(Box::new(thread_tool_failure(
+        "metadata_too_large",
+        format!(
+            "metadata is {bytes} bytes as JSON; the limit is {THREAD_METADATA_MAX_BYTES}. Nothing was created."
+        ),
+        "Store a smaller value and keep the rest in a file the thread can read.",
+        Some(json!({ "field": "metadata", "bytes": bytes, "limit": THREAD_METADATA_MAX_BYTES })),
+    )))
+}
+
+/// The session making a create and its device, carried on the open so the hosting device records the opener
+/// (#15221 row 25).
+async fn opener_of(
+    remote: Option<&RemoteThreadSurface>,
+    book: &[crate::thread::address_book::AddressEntry],
+    caller_id: &str,
+) -> Option<OpenedBy> {
+    let thread = book
         .iter()
         .find(|entry| entry.durable_id == caller_id)
-        .map(|entry| entry.durable_id.clone());
-    if let Some(creator) = creator
-        && creator != created_id
-    {
-        surface
-            .record_creation(&creator, &created_id)
-            .map_err(ControlError::Transport)?;
-    }
-    Ok(created)
+        .map(|entry| entry.durable_id.clone())?;
+    let device = match remote {
+        Some(surface) => surface.sessions.this_device().await,
+        None => None,
+    }?;
+    Some(OpenedBy { thread, device })
 }
 
 async fn keep_name(
