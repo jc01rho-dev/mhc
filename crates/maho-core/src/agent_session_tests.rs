@@ -25447,6 +25447,29 @@ async fn a_follow_up_queued_behind_a_local_failure_keeps_waiting() {
     session.dispose().await;
 }
 
+/// senpi#6868 `_guardAccountHolds("agent")`: a usage hold refuses the queued turn only while no fallback can
+/// serve it; once a chain names a servable model the hold yields and the queued turn is dispatched.
+#[tokio::test]
+async fn a_usage_hold_with_a_servable_fallback_dispatches_instead_of_refusing() {
+    let (session, _provider) =
+        spent_account_session(&[("roomy", 128_000)], serde_json::json!({})).await;
+    assert!(
+        session.queued_usage_hold().await.is_some(),
+        "without a chain the spent account refuses the queued turn"
+    );
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "retry".to_owned(),
+            serde_json::json!({"enabled":false,"modelFallback":true,"fallbackChains":{"faux":["roomy/roomy"]}}),
+        )]))
+    });
+    assert!(
+        session.queued_usage_hold().await.is_none(),
+        "a servable fallback takes the queued turn instead of refusing it"
+    );
+    session.dispose().await;
+}
+
 #[tokio::test]
 async fn a_usage_hold_refuses_queued_input_with_its_code_and_empties_the_queue() {
     let (session, _provider) = spent_account_session(&[], serde_json::json!({})).await;

@@ -89,7 +89,7 @@ pub fn with_account_auth_guidance_at(
                 // ISO-instant fallback) relies on; it sits below the heading, so no classifier reads it.
                 lines.push(message.clone());
             }
-            for account in &blocked.accounts {
+            for account in blocked.accounts.iter() {
                 lines.push(format!("  account '{}': {}", account.name, account.reason));
             }
             if blocked.block_reason == Some("auth_error") {
