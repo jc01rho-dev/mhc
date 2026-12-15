@@ -182,6 +182,7 @@ pub fn multi_session_host_capabilities(
         // `admit_external_message { deliverAs: "notice" }`: a delivery that never starts or adds a turn (senpi#7964).
         DELIVERY_NOTICE_CAPABILITY,
         RESUME_SESSION_CAPABILITY,
+        STREAM_START_TIMEOUT_STATE_CAPABILITY,
         ATTENDED_CAPABILITY,
         // Each session's telemetry is decided from the host's setting and its own callers' answers (senpi#7446).
         TELEMETRY_CONSENT_CAPABILITY,
