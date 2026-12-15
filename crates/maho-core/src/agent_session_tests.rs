@@ -23175,7 +23175,8 @@ async fn abort_keep_queued_keeps_the_queue_waiting_under_a_stop_hold() {
 }
 
 /// senpi#7861 merge-gate (MEDIUM 3): the hold a person's Stop-with-keepQueued leaves behind must be
-/// released by an explicit `resume_session`, and the queued follow-up then delivers exactly once.
+/// released by an explicit `resume_session`, and the kept follow-up delivers exactly once — the count of
+/// its user messages in the transcript is 1 after the kept run and still 1 after `resume_session`.
 #[tokio::test]
 async fn resume_session_releases_the_stop_hold_left_by_a_keep_queued_stop() {
     let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
@@ -23225,12 +23226,40 @@ async fn resume_session_releases_the_stop_hold_left_by_a_keep_queued_stop() {
         session.automatic_input_hold_live(),
         "the kept run leaves the Stop hold in place"
     );
+    // Exactly once: the kept follow-up reached the conversation one time during the kept run. Zero would
+    // mean it was silently dropped; two would mean it was replayed.
+    let held_after_kept_run = session
+        .messages()
+        .iter()
+        .filter(|message| user_message_text(message) == "held by stop until resume")
+        .count();
+    assert_eq!(
+        held_after_kept_run, 1,
+        "the kept follow-up delivered exactly once by the kept run"
+    );
     session.resume_session().await.expect("resume");
     assert!(
         !session.automatic_input_hold_live(),
         "resume releases the Stop hold"
     );
     assert!(!session.paused(), "resume unpauses the session");
+    // Exactly once after resume too: releasing the hold must not deliver the kept follow-up a second time.
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle after resume");
+    let held_after_resume = session
+        .messages()
+        .iter()
+        .filter(|message| user_message_text(message) == "held by stop until resume")
+        .count();
+    assert_eq!(
+        held_after_resume, 1,
+        "resume must not deliver the kept follow-up again"
+    );
+    assert!(
+        session.get_follow_up_messages().is_empty(),
+        "nothing remains queued after resume"
+    );
 }
 
 #[tokio::test]

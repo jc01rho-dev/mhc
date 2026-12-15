@@ -1994,6 +1994,83 @@ mod tests {
         client.finish().await;
     }
 
+    /// senpi#7212: `replay_extension_state(Some(conn))` posts exactly one
+    /// `HostToSessionWorker::ReplayExtensionState { connection: Some(conn) }` envelope. The control queue
+    /// is a coalescing lane, not a FIFO: a replay posts immediately, does not occupy the display/cancel debt
+    /// slots, and its `ControlDone` releases a pending display's latest revision while a following cancel
+    /// still posts on its own. (Display/AnswererPresence/ReplayExtensionState never occupy a debt slot —
+    /// only Display and CancelUi coalesce, so a replay ControlDone cannot gate the next control.)
+    #[tokio::test]
+    async fn replay_extension_state_posts_the_scoped_request_and_its_control_done_releases_the_display_debt()
+     {
+        let (client, mut outbox) = SessionWorkerClient::detached_for_test();
+        client.replay_extension_state(Some("owner".to_owned()));
+        let line = tokio::time::timeout(std::time::Duration::from_secs(5), outbox.recv())
+            .await
+            .expect("the replay request is posted in bounded time")
+            .expect("the request line");
+        let sent: crate::session_worker_protocol::HostToSessionWorker =
+            serde_json::from_str(line.trim_end()).expect("the posted envelope parses");
+        assert_eq!(
+            sent,
+            crate::session_worker_protocol::HostToSessionWorker::ReplayExtensionState {
+                connection: Some("owner".to_owned()),
+            }
+        );
+        assert!(
+            outbox.try_recv().is_err(),
+            "exactly one replay envelope is posted"
+        );
+        // Queue semantics, on a fresh queue and through the client's own receive path: while a display is
+        // in flight a second display coalesces, and the replay's ControlDone lets the latest revision out.
+        let mut controls = WorkerControls::default();
+        assert_eq!(
+            controls.post_envelope(WorkerControl::ReplayExtensionState(Some(
+                "owner".to_owned()
+            ))),
+            Some(
+                crate::session_worker_protocol::HostToSessionWorker::ReplayExtensionState {
+                    connection: Some("owner".to_owned()),
+                }
+            )
+        );
+        assert_eq!(controls.post(display(1.)), Some(display(1.)));
+        assert!(controls.post(display(2.)).is_none());
+        controls.control_done(false);
+        assert_eq!(
+            controls.post(display(3.)),
+            Some(display(3.)),
+            "a non-display ControlDone also settles the display debt"
+        );
+        let mut controls = WorkerControls::default();
+        assert_eq!(
+            controls.post_envelope(WorkerControl::ReplayExtensionState(None)),
+            Some(
+                crate::session_worker_protocol::HostToSessionWorker::ReplayExtensionState {
+                    connection: None,
+                }
+            )
+        );
+        client.dispose();
+        let line = tokio::time::timeout(std::time::Duration::from_secs(5), outbox.recv())
+            .await
+            .expect("the next control proceeds after the replay request")
+            .expect("the cancel line");
+        assert_eq!(
+            serde_json::from_str::<crate::session_worker_protocol::HostToSessionWorker>(
+                line.trim_end()
+            )
+            .expect("the cancel envelope parses"),
+            crate::session_worker_protocol::HostToSessionWorker::CancelUi
+        );
+        client.inner.receive(
+            crate::session_worker_protocol::SessionWorkerWire::ControlDone {
+                control: crate::session_worker_protocol::WorkerControlKind::ReplayExtensionState,
+            },
+        );
+        assert!(outbox.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn any_worker_failure_retires_the_incarnation_lane() {
         let mut client = ordered_client();

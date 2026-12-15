@@ -7871,9 +7871,12 @@ fn route_session_record(
 ) {
     // Every copy, socket or stdio, is stamped where the host enqueues it (senpi `observeLifecycleDelivery`).
     crate::lifecycle_delivery::observe_lifecycle_delivery(&mut record);
+    // senpi#7212: a worker-side attach replay is an `extension_event` that arrives already scoped to its
+    // attaching connection (`SessionWorkerWire::Output.connection`); without this it would fan out to every
+    // connection attached to the session, capability or not, instead of the attaching one alone.
     let targeted = matches!(
         record["type"].as_str(),
-        Some("response" | "bash_execution_update")
+        Some("response" | "bash_execution_update" | "extension_event")
     ) || (record["type"] == "extension_ui_request"
         && matches!(
             record["method"].as_str(),

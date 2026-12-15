@@ -607,10 +607,14 @@ impl WorkerState {
             // senpi#7212: a worker-session attach replays the extensions' current state through the same
             // ordered output path as live records (`publish_output`), scoped to the attaching connection by
             // the task-local the host named, so the replay keeps session-stream order behind earlier frames.
+            // The record names this session itself, as the host's in-process replay does: the host routes a
+            // targeted `extension_event` to its `connection` alone and stamps `sessionId` on delivery, and
+            // benign retries of the same record must not re-deliver a live session's subscriptions.
             H::ReplayExtensionState { connection } => {
                 let session = self.current().ok_or("session_closing")?;
                 let port = std::sync::Arc::clone(&self.port);
                 let weak = session.runtime.session().weak_accessor();
+                let replay_session_id = session.runtime.session().session_id();
                 WORKER_CONNECTION
                     .scope(connection, async {
                         if let Some(live) = weak() {
@@ -619,6 +623,7 @@ impl WorkerState {
                                     "type": "extension_event",
                                     "name": name,
                                     "data": data,
+                                    "sessionId": replay_session_id,
                                 });
                                 if let Some(live) = weak() {
                                     publish_output(&port, &live, record);

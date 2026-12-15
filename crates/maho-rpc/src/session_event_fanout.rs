@@ -1784,6 +1784,65 @@ mod tests {
         assert!(fanout.attached_connections("s1").is_empty());
     }
 
+    /// senpi#7212: a worker-side attach replay reaches the host as a scoped `extension_event` output
+    /// frame (`SessionWorkerWire::Output.connection` = the attaching connection). `route_session_record`
+    /// classifies it `targeted`, so `targets()` returns that one connection alone — even when another
+    /// connection is attached to the same session — and `deliver_owned` stamps `sessionId` on the frame.
+    /// Before the fix the record fanned out to every attached connection without the capability.
+    #[tokio::test]
+    async fn a_scoped_worker_replay_reaches_only_its_attaching_connection_with_session_id() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        let mut fanout = SessionEventFanout::default();
+        let (w1, mut r1) = tokio::io::duplex(4096);
+        let (w2, r2) = tokio::io::duplex(4096);
+        fanout.register("owner", test_actor(w1));
+        fanout.register("other", test_actor(w2));
+        fanout.attach("owner", "s1", 0.0).unwrap();
+        fanout.attach("other", "s1", 0.0).unwrap();
+        let replay = json!({
+            "type": "extension_event",
+            "name": "terminal_monitor_state",
+            "data": {"activeCount": 1},
+            "sessionId": "s1"
+        });
+        // `deliver(..., targeted = true, ...)` is what `route_session_record` passes for a scoped
+        // worker replay; the owner is the frame's `connection`.
+        let stdio = fanout.deliver("s1", Some("owner"), true, &replay).unwrap();
+        assert!(
+            stdio.is_empty(),
+            "a targeted replay never reaches the stdio lane"
+        );
+        let mut line = String::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), r1.read_line(&mut line))
+            .await
+            .expect("owner replay timely")
+            .expect("owner read");
+        let delivered: Value = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(delivered["type"], "extension_event");
+        assert_eq!(delivered["name"], "terminal_monitor_state");
+        assert_eq!(
+            delivered["sessionId"], "s1",
+            "the replay frame carries its sessionId"
+        );
+        let mut buf = [0u8; 64];
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), r2.read(&mut buf))
+                .await
+                .is_err(),
+            "the other attached connection must not receive the scoped replay"
+        );
+        // The same record delivered untargeted (the pre-fix classification) would have broadcast;
+        // pin that the targeted classification is what scopes it.
+        let mut fanout = SessionEventFanout::default();
+        assert_eq!(
+            fanout
+                .targets
+                .targets("s1", Some("owner"), true, false, Some("extension_event")),
+            vec![Some("owner".to_owned())]
+        );
+        let _reader = BufReader::new(r2);
+    }
+
     /// senpi#7212 review (MEDIUM 3): `enqueue_for_attachment` returns `Ok(false)` for an
     /// unattached connection and delivers replay records only to the attaching connection.
     #[tokio::test]
