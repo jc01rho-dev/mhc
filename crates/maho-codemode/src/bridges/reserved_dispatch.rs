@@ -54,8 +54,6 @@ pub enum ReservedDispatchError {
     Serialize(#[from] serde_json::Error),
     #[error(transparent)]
     PackagesInstall(#[from] crate::bridges::packages_install::PackagesInstallError),
-    #[error("{0}")]
-    SecretFill(String),
 }
 
 pub fn is_reserved_tool_name(name: &str) -> bool {
@@ -155,15 +153,8 @@ pub async fn run_reserved_tool(
     }
 }
 
-fn secret_fill_field(args: &Value, key: &str) -> Result<String, ReservedDispatchError> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            ReservedDispatchError::SecretFill(format!(
-                "{RESERVED_SECRET_FILL_TOOL} needs a string {key}"
-            ))
-        })
+fn secret_fill_field(args: &Value, key: &str) -> Option<String> {
+    args.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
 fn secret_fill_unavailable() -> maho_ext_api::SecretFillResolution {
@@ -179,7 +170,7 @@ async fn run_secret_fill(
     resolve: Option<&SecretFillResolver>,
     signal: Option<maho_ext_api::SecretFillSignal>,
 ) -> maho_ext_api::SecretFillResolution {
-    let (Ok(reference), Ok(origin)) = (
+    let (Some(reference), Some(origin)) = (
         secret_fill_field(args, "ref"),
         secret_fill_field(args, "origin"),
     ) else {

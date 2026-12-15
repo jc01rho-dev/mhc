@@ -16,15 +16,9 @@ use maho_ai::utils::abort::{AbortController, AbortReason};
 use maho_ext_api::AgentToolResult;
 use std::sync::{Arc, Mutex};
 
-/// The cell's fill-by-reference hook: the codemode session's `ctx.resolveSecretForFill` (senpi `runtime.ctx`,
-/// senpi#7945). A cell whose runtime has no context yet (a detached test run) carries none, so the reserved
-/// fill tool answers `unavailable`.
-fn secret_fill_hook(
-    options: &CreateEvalToolOptions,
-) -> Option<crate::bridges::reserved_dispatch::SecretFillResolver> {
-    options.resolve_secret_for_fill.clone()
-}
-
+/// The cell's fill-by-reference hook is the codemode session's `ctx.resolveSecretForFill` (senpi `runtime.ctx`,
+/// senpi#7945), carried on `CreateEvalToolOptions`; a detached test run with no context has none, and the
+/// reserved fill tool answers `unavailable`.
 pub async fn run_eval_cell(
     options: Arc<CreateEvalToolOptions>,
     invocation: EvalCellInvocation,
@@ -258,7 +252,7 @@ pub async fn run_eval_cell(
             owner_session_id: invocation.owner_session_id.clone(),
             completion_handles: options.completion_handles.clone(),
             // senpi `cell-reserved-dispatch.ts`: only this route carries the session's fill hook.
-            resolve_secret_for_fill: secret_fill_hook(&options),
+            resolve_secret_for_fill: options.resolve_secret_for_fill.clone(),
             deliver_reply: Arc::new(move |reply| {
                 let _ = reply_kernel.deliver_tool_reply(reply);
             }),

@@ -2311,11 +2311,6 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
     fn assert_active(&self) -> Result<(), maho_ext_api::ExtensionFailure> {
         self.session().map(|_| ())
     }
-    fn filled_secret_scrub(&self) -> Option<maho_ext_api::FilledSecretScrub> {
-        self.session()
-            .ok()
-            .map(|session| session.secret_scrub.clone())
-    }
     /// senpi `ctx.resolveSecretForFill` (senpi#7945): answer through the session's registered resolvers.
     /// The value joins the session scrub before this returns, so no later output of the session carries it.
     fn resolve_secret_for_fill(
@@ -5562,8 +5557,9 @@ impl AgentSession {
 
     async fn process_agent_event_inner(&self, mut event: maho_agent::types::AgentEvent) {
         use maho_agent::types::AgentEvent;
-        // senpi `_handleAgentEvent`: before any listener, the transcript or agent state reads it, the event's
-        // message is the state's own object, so it is scrubbed in place (senpi#7945).
+        // senpi `_handleAgentEvent` (senpi#7945): the agent keeps its own copy of these messages, so this scrub
+        // reaches listeners, the transcript and the TUI but never the model context. The model context is masked
+        // where it is built (`secret_scrub_messages`), for every request rather than only this event's path.
         self.secret_scrub.scrub_agent_event(&mut event);
         let mut recovery = self.observe_recovery(&event);
         let _persistence = if let AgentEvent::MessageEnd { message } = &event {
@@ -17815,6 +17811,22 @@ impl AgentSession {
         self.agent.state().messages().to_vec()
     }
 
+    /// Masks filled secrets in the conversation a provider request is built from (senpi#7945).
+    ///
+    /// `process_agent_event_inner` scrubs the event copy every listener reads, but the agent keeps its own copy
+    /// of the transcript, and a restored, queued or compacted message never passes an event at all. This is the
+    /// one gate every provider request goes through, so a value that reached the transcript by any route is
+    /// masked before the model sees it.
+    fn secret_scrub_messages(&self, mut messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
+        if !self.secret_scrub.is_active() {
+            return messages;
+        }
+        for message in messages.iter_mut() {
+            self.secret_scrub.scrub_message(message);
+        }
+        messages
+    }
+
     fn materialize_resident_messages(&self, messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
         if messages.is_empty() {
             let values = self.with_session_manager(|manager| {
@@ -20783,6 +20795,10 @@ impl AgentSession {
                     } else {
                         messages
                     };
+                    // Every provider request passes here, so a filled value is masked once more right before
+                    // the model sees it, whatever route the message took to the transcript (senpi#7945). This
+                    // runs after resident materialization, which can replace the messages from the store.
+                    let messages = session.secret_scrub_messages(messages);
                     let mut runner = session.extension_runner.lock().await.clone();
                     let transformed = match runner.as_mut() {
                         Some(runner) => {
@@ -21534,6 +21550,11 @@ impl AgentSession {
     }
 
     /// Pinned `_emitAfterToolCallHooks`: run the extension `tool_result` hook, then normalize images.
+    ///
+    /// senpi#7945: `tool_result` handlers (memory capture among them) read the input and result before any
+    /// agent event carries them. The input is the caller's own object, so hooks get a scrubbed copy. The result
+    /// is scrubbed the same way, and the scrubbed result is what this returns: the agent keeps that as the
+    /// model-facing tool result, so a bare `None` would hand it the raw value back unchanged.
     async fn emit_after_tool_call_hooks(
         &self,
         tool_call: maho_agent::types::AgentToolCall,
@@ -21541,14 +21562,14 @@ impl AgentSession {
         result: AgentToolResult,
         is_error: bool,
     ) -> Option<maho_agent::types::AfterToolCallResult> {
-        let original_details = result.details.clone();
-        // senpi `_emitAfterToolCallHooks` (senpi#7945): tool_result handlers (memory capture among them) read
-        // the input and result before any agent event carries them. The result is the session's own object, so
-        // it is scrubbed in place; the input is the caller's own object, so hooks get a scrubbed copy.
-        let mut scrubbed_result = result.clone();
-        self.secret_scrub.scrub_tool_result(&mut scrubbed_result);
-        let result = scrubbed_result;
+        let original = result.clone();
         let args = self.secret_scrub.masked(&args);
+        let mut result = result;
+        self.secret_scrub.scrub_whole_tool_result(&mut result);
+        let scrubbed = result.clone();
+        // Baseline for the interrupted-merge fallback must be the scrubbed details, so a stop marker merged
+        // after the hook ran never reintroduces the raw value.
+        let original_details = result.details.clone();
         let mut guard = self.extension_runner.lock().await.clone();
         let original_content = result.content.clone();
         let structured_content = result.structured_content.clone();
@@ -21586,11 +21607,21 @@ impl AgentSession {
         .into_owned();
         let stop = lock(&self.stop_interrupt).clone();
         if rewrite.is_none() && content == original_content {
+            // A hook changed nothing: hand the agent the scrubbed result, or `None` when the scrub was a no-op.
+            let replacement =
+                (scrubbed != original).then_some(maho_agent::types::AfterToolCallResult {
+                    content: Some(scrubbed.content),
+                    details: Some(scrubbed.details),
+                    structured_content: scrubbed.structured_content,
+                    is_error: Some(is_error),
+                    usage: scrubbed.usage,
+                    terminate: None,
+                });
             return crate::interrupted_tool_result::mark_interrupted(
                 stop.as_ref(),
                 is_error,
                 &original_details,
-                None,
+                replacement,
             );
         }
         // A hook that replaced the content drops structured content that may no longer match it.

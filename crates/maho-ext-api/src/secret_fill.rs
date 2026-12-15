@@ -15,8 +15,6 @@ use crate::types::{ExtensionFailure, JsonValue};
 pub const FILLED_SECRET_MASK: &str = "[secret]";
 /// A shorter value would blank unrelated text; the browser library masks its own reads of the filled field.
 const FILLED_SECRET_MIN_LENGTH: usize = 4;
-/// What the record carries in place of arguments the scrub could not copy.
-pub const UNCLONEABLE_ARGS_PLACEHOLDER: &str = "[secret-scrub: uncloneable args]";
 
 /// How long a resolver may take before the fill is answered `unavailable`.
 pub const SECRET_RESOLVE_TIMEOUT_MS: u64 = 10_000;
@@ -356,6 +354,14 @@ impl SecretResolvers {
             .map(|registered| registered.registration.clone())
     }
 
+    /// Whether a prefix is currently registered, so a caller can see what a reload retired.
+    pub fn owns_prefix(&self, prefix: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(prefix)
+    }
+
     /// Answers a code for every failure; a resolver's own error never surfaces, since it may quote the
     /// value. A value is added to `scrub` (the session's) before it is returned; without a session scrub
     /// nothing is resolved.
@@ -457,6 +463,7 @@ pub fn validate_secret_prefix(prefix: &str) -> Result<(), ExtensionFailure> {
 
 /// Thrown when a graph holding a filled secret cannot be rewritten: the output must not leave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct FilledSecretScrubError;
 
 impl FilledSecretScrubError {
@@ -480,12 +487,6 @@ struct ScrubPattern {
 #[derive(Clone, Debug, Default)]
 pub struct FilledSecretScrub {
     pattern: Arc<Mutex<ScrubPattern>>,
-}
-
-impl PartialEq for FilledSecretScrub {
-    fn eq(&self, other: &Self) -> bool {
-        self.is_active() == other.is_active()
-    }
 }
 
 impl FilledSecretScrub {
@@ -597,12 +598,17 @@ impl FilledSecretScrub {
                 let keeps_data_bytes = is_image_bytes(map);
                 let mut rewritten = serde_json::Map::with_capacity(map.len());
                 for (key, mut value) in std::mem::take(map) {
-                    if keeps_data_bytes && key == "data" {
-                        rewritten.insert(key, value);
-                        continue;
+                    let keep_bytes = keeps_data_bytes && key == "data";
+                    if !keep_bytes {
+                        self.in_place_node(&mut value);
                     }
-                    self.in_place_node(&mut value);
-                    rewritten.insert(self.text(&key), value);
+                    let key = if keep_bytes {
+                        key
+                    } else {
+                        // Two keys that mask to the same text must not collapse into one: keep both values.
+                        unique_key(&rewritten, &self.text(&key))
+                    };
+                    rewritten.insert(key, value);
                 }
                 *map = rewritten;
             }
@@ -613,15 +619,27 @@ impl FilledSecretScrub {
     /// senpi `_handleAgentEvent`: scrub the message an agent event carries, in place, before any listener reads
     /// it (senpi#7945). Tool execution arguments and results are scrubbed in place too: the event holds the
     /// copy the transcript sees.
+    ///
+    /// The agent keeps its own copy of these messages, so this reaches listeners, the transcript and the TUI,
+    /// not the model context; that is masked at the request gate. Fields are rewritten one by one rather than
+    /// through a serialized round trip, so a structural tag is never rewritten and a field cannot silently
+    /// escape: every variant is matched exhaustively.
     pub fn scrub_agent_event(&self, event: &mut maho_agent::types::AgentEvent) {
         use maho_agent::types::AgentEvent;
         if !self.is_active() {
             return;
         }
         match event {
-            AgentEvent::MessageStart { message, .. }
-            | AgentEvent::MessageUpdate { message, .. }
-            | AgentEvent::MessageEnd { message } => self.scrub_message(message),
+            AgentEvent::MessageStart { message, .. } | AgentEvent::MessageEnd { message } => {
+                self.scrub_message(message)
+            }
+            AgentEvent::MessageUpdate {
+                message,
+                assistant_message_event,
+            } => {
+                self.scrub_message(message);
+                self.scrub_assistant_message_event(assistant_message_event);
+            }
             AgentEvent::TurnEnd {
                 message,
                 tool_results,
@@ -636,57 +654,274 @@ impl FilledSecretScrub {
                     self.scrub_message(message);
                 }
             }
-            AgentEvent::ToolExecutionStart { args, .. }
-            | AgentEvent::ToolExecutionUpdate { args, .. } => self.in_place(args),
+            AgentEvent::ToolExecutionStart { args, .. } => self.in_place(args),
+            AgentEvent::ToolExecutionUpdate {
+                args,
+                partial_result,
+                ..
+            } => {
+                self.in_place(args);
+                self.in_place(partial_result);
+            }
             AgentEvent::ToolExecutionEnd { result, .. } => self.in_place(result),
             AgentEvent::AgentStart | AgentEvent::TurnStart => {}
         }
     }
 
-    /// Scrubs one agent message's text, details and nested payload, in place.
+    /// Scrubs one agent message, in place.
     pub fn scrub_message(&self, message: &mut maho_agent::types::AgentMessage) {
-        let Ok(mut value) = serde_json::to_value(&*message) else {
+        use maho_agent::types::{AgentMessage, CustomAgentMessage};
+        if !self.is_active() {
             return;
-        };
-        self.in_place(&mut value);
-        if let Ok(scrubbed) = serde_json::from_value(value) {
-            *message = scrubbed;
+        }
+        match message {
+            AgentMessage::Llm(message) => self.scrub_llm_message(message),
+            AgentMessage::Custom(custom) => match custom {
+                CustomAgentMessage::BashExecution(bash) => {
+                    bash.command = self.text(&bash.command);
+                    bash.output = self.text(&bash.output);
+                    if let Some(path) = bash.full_output_path.as_mut() {
+                        *path = self.text(path);
+                    }
+                }
+                CustomAgentMessage::Custom(custom) => {
+                    match &mut custom.content {
+                        maho_agent::harness::messages::CustomMessageContent::Text(text) => {
+                            *text = self.text(text);
+                        }
+                        maho_agent::harness::messages::CustomMessageContent::Blocks(blocks) => {
+                            self.scrub_content_blocks(blocks);
+                        }
+                    }
+                    if let Some(details) = custom.details.as_mut() {
+                        self.in_place(details);
+                    }
+                }
+                CustomAgentMessage::BranchSummary(summary) => {
+                    summary.summary = self.text(&summary.summary);
+                }
+                CustomAgentMessage::CompactionSummary(summary) => {
+                    summary.summary = self.text(&summary.summary);
+                    if let Some(details) = summary.details.as_mut() {
+                        self.in_place(details);
+                    }
+                }
+            },
         }
     }
 
-    /// Scrubs one tool result's content and details, in place: a `tool_result` handler and the transcript read
-    /// this copy (senpi#7945).
+    /// Scrubs one LLM message, in place.
+    pub fn scrub_llm_message(&self, message: &mut maho_ai::types::Message) {
+        use maho_ai::types::Message;
+        if !self.is_active() {
+            return;
+        }
+        match message {
+            Message::System(system) => {
+                self.scrub_user_content(&mut system.content);
+                for (key, section) in std::mem::take(&mut system.sections) {
+                    let key = self.text(&key);
+                    let section = section.as_deref().map(|section| self.text(section));
+                    system.sections.insert(key, section);
+                }
+            }
+            Message::User(user) => self.scrub_user_content(&mut user.content),
+            Message::Assistant(assistant) => {
+                self.scrub_assistant(std::sync::Arc::make_mut(assistant));
+            }
+            Message::ToolResult(result) => self.scrub_tool_result_message(result),
+            Message::ConfigurationUpdate(update) => {
+                self.scrub_content_blocks(&mut update.content);
+                update.effort = self.text(&update.effort);
+            }
+        }
+    }
+
+    /// Scrubs a user or system message's content.
+    pub fn scrub_user_content(&self, content: &mut maho_ai::types::UserContent) {
+        match content {
+            maho_ai::types::UserContent::Text(text) => *text = self.text(text),
+            maho_ai::types::UserContent::Blocks(blocks) => self.scrub_content_blocks(blocks),
+        }
+    }
+
+    /// Scrubs every text field of every content block, in place. A block's variant tag is structural and is
+    /// never rewritten; an image's bytes are pixels and are kept.
+    pub fn scrub_content_blocks(&self, blocks: &mut [maho_ai::types::ContentBlock]) {
+        use maho_ai::types::ContentBlock;
+        if !self.is_active() {
+            return;
+        }
+        for block in blocks {
+            match block {
+                ContentBlock::Text(text) => {
+                    text.text = self.text(&text.text);
+                    text.text_signature = text
+                        .text_signature
+                        .as_deref()
+                        .map(|signature| self.text(signature));
+                }
+                ContentBlock::Thinking(thinking) => {
+                    thinking.thinking = self.text(&thinking.thinking);
+                    thinking.thinking_signature = thinking
+                        .thinking_signature
+                        .as_deref()
+                        .map(|signature| self.text(signature));
+                }
+                ContentBlock::Image(_) => {}
+                ContentBlock::ToolCall(call) => {
+                    call.id = self.text(&call.id);
+                    call.name = self.text(&call.name);
+                    let arguments = std::mem::take(&mut call.arguments);
+                    call.arguments = self.masked_object(arguments);
+                    call.error_message = call
+                        .error_message
+                        .as_deref()
+                        .map(|message| self.text(message));
+                    call.thought_signature = call
+                        .thought_signature
+                        .as_deref()
+                        .map(|signature| self.text(signature));
+                    call.namespace = call
+                        .namespace
+                        .as_deref()
+                        .map(|namespace| self.text(namespace));
+                }
+                ContentBlock::ProviderNative(native) => {
+                    native.subtype = self.text(&native.subtype);
+                    self.in_place(&mut native.raw);
+                }
+            }
+        }
+    }
+
+    /// Scrubs an assistant message in place.
+    pub fn scrub_assistant(&self, assistant: &mut maho_ai::types::AssistantMessage) {
+        if !self.is_active() {
+            return;
+        }
+        self.scrub_content_blocks(&mut assistant.content);
+        if let Some(error) = assistant.error_message.as_mut() {
+            *error = self.text(error);
+        }
+    }
+
+    /// Scrubs an assistant message event's own text: the streaming deltas, the partial message and the final one.
+    pub fn scrub_assistant_message_event(&self, event: &mut maho_ai::types::AssistantMessageEvent) {
+        use maho_ai::types::AssistantMessageEvent as Event;
+        if !self.is_active() {
+            return;
+        }
+        match event {
+            Event::Start { partial }
+            | Event::TextStart { partial, .. }
+            | Event::ThinkingStart { partial, .. }
+            | Event::ToolcallStart { partial, .. } => self.scrub_assistant(partial),
+            Event::TextDelta { delta, partial, .. }
+            | Event::ThinkingDelta { delta, partial, .. }
+            | Event::ToolcallDelta { delta, partial, .. } => {
+                *delta = self.text(delta);
+                self.scrub_assistant(partial);
+            }
+            Event::TextEnd {
+                content, partial, ..
+            }
+            | Event::ThinkingEnd {
+                content, partial, ..
+            } => {
+                *content = self.text(content);
+                self.scrub_assistant(partial);
+            }
+            Event::ToolcallEnd {
+                tool_call, partial, ..
+            } => {
+                let mut block = maho_ai::types::ContentBlock::ToolCall(tool_call.clone());
+                self.scrub_content_blocks(std::slice::from_mut(&mut block));
+                if let maho_ai::types::ContentBlock::ToolCall(scrubbed) = block {
+                    *tool_call = scrubbed;
+                }
+                self.scrub_assistant(partial);
+            }
+            Event::Done { message, .. } => self.scrub_assistant(message),
+            Event::Error { error, .. } => self.scrub_assistant(error),
+        }
+    }
+
+    /// Scrubs one tool result's content, details and structured content, in place: a `tool_result` handler and
+    /// the transcript read this copy (senpi#7945).
     pub fn scrub_tool_result(&self, result: &mut maho_agent::types::AgentToolResult) {
         if !self.is_active() {
             return;
         }
-        let Ok(mut content) = serde_json::to_value(&result.content) else {
-            return;
-        };
-        self.in_place(&mut content);
-        if let Ok(scrubbed) = serde_json::from_value(content) {
-            result.content = scrubbed;
-        }
+        self.scrub_content_blocks(&mut result.content);
         self.in_place(&mut result.details);
         if let Some(structured) = result.structured_content.as_mut() {
             self.in_place(structured);
         }
     }
 
-    /// Scrubs one tool-result message of a `TurnEnd` event, in place: its content blocks, its structured
-    /// details and the names it added (senpi `_handleAgentEvent`, senpi#7945). The whole message is rewritten so
-    /// no field of a new variant is missed.
+    /// Scrubs a whole tool result, every text-bearing field of it.
+    pub fn scrub_whole_tool_result(&self, result: &mut maho_agent::types::AgentToolResult) {
+        if !self.is_active() {
+            return;
+        }
+        self.scrub_tool_result(result);
+        if let Some(names) = result.added_tool_names.as_mut() {
+            for name in names {
+                *name = self.text(name);
+            }
+        }
+        if let Some(nested) = result.nested_calls.as_mut() {
+            self.scrub_nested_calls(nested);
+        }
+    }
+
+    /// Scrubs one tool-result message, in place: its content blocks, its details, its structured details and
+    /// the names it added.
     pub fn scrub_tool_result_message(&self, result: &mut maho_ai::types::ToolResultMessage) {
         if !self.is_active() {
             return;
         }
-        let Ok(mut value) = serde_json::to_value(&*result) else {
-            return;
-        };
-        self.in_place(&mut value);
-        if let Ok(scrubbed) = serde_json::from_value(value) {
-            *result = scrubbed;
+        result.tool_call_id = self.text(&result.tool_call_id);
+        result.tool_name = self.text(&result.tool_name);
+        self.scrub_content_blocks(&mut result.content);
+        if let Some(details) = result.details.as_mut() {
+            self.in_place(details);
         }
+        if let Some(names) = result.added_tool_names.as_mut() {
+            for name in names {
+                *name = self.text(name);
+            }
+        }
+        if let Some(nested) = result.nested_calls.as_mut() {
+            self.scrub_nested_calls(nested);
+        }
+    }
+
+    fn scrub_nested_calls(&self, nested: &mut maho_ai::types::NestedToolCalls) {
+        for call in nested.calls.iter_mut() {
+            call.id = self.text(&call.id);
+            call.name = self.text(&call.name);
+            if let Some(arguments) = call.arguments.take() {
+                call.arguments = Some(self.masked_object(arguments));
+            }
+            call.error = call.error.as_deref().map(|error| self.text(error));
+        }
+    }
+
+    /// Masks a string-keyed object, keeping every key distinct: two keys that mask to the same text would
+    /// otherwise collapse and one of their values would be lost.
+    pub fn masked_object(
+        &self,
+        map: serde_json::Map<String, JsonValue>,
+    ) -> serde_json::Map<String, JsonValue> {
+        let mut masked = serde_json::Map::with_capacity(map.len());
+        for (key, mut value) in map {
+            self.in_place_node(&mut value);
+            let key = unique_key(&masked, &self.text(&key));
+            masked.insert(key, value);
+        }
+        masked
     }
 }
 
@@ -695,6 +930,20 @@ fn is_image_bytes(map: &serde_json::Map<String, JsonValue>) -> bool {
     map.get("type").and_then(JsonValue::as_str) == Some("image")
         && map.get("mimeType").and_then(JsonValue::as_str).is_some()
         && map.contains_key("data")
+}
+
+/// Keeps two keys that mask to the same text from collapsing into one and dropping a value.
+fn unique_key(taken: &serde_json::Map<String, JsonValue>, wanted: &str) -> String {
+    if !taken.contains_key(wanted) {
+        return wanted.to_string();
+    }
+    for suffix in 2.. {
+        let candidate = format!("{wanted}#{suffix}");
+        if !taken.contains_key(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("an unbounded suffix search always finds a free key")
 }
 
 fn uri_component(value: &str) -> String {
@@ -1057,6 +1306,76 @@ mod tests {
                     None,
                 )
                 .await,
+            SecretFillResolution::Refused(SecretResolutionCode::Resolver(
+                SecretResolverCode::Unavailable
+            ))
+        );
+    }
+
+    // A resolver that never answers hits the deadline and is answered `unavailable`, not a hang or a value.
+    #[tokio::test]
+    async fn a_resolver_that_misses_the_deadline_is_unavailable() {
+        let resolvers = SecretResolvers::with_timeout(10);
+        resolvers
+            .register(SecretResolverRegistration {
+                prefix: "test://slow/".into(),
+                resolve: Arc::new(|_| Box::pin(std::future::pending())),
+                extension_path: "test".into(),
+            })
+            .unwrap();
+        let scrub = FilledSecretScrub::new();
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resolvers.resolve(
+                &SecretFillRequest {
+                    reference: "test://slow/1".into(),
+                    origin: origin(),
+                },
+                Some(&scrub),
+                None,
+            ),
+        )
+        .await
+        .expect("resolve must honour its own deadline");
+        assert_eq!(
+            answer,
+            SecretFillResolution::Refused(SecretResolutionCode::Resolver(
+                SecretResolverCode::Unavailable
+            ))
+        );
+        assert!(!scrub.is_active(), "a timed-out fill records no value");
+    }
+
+    // The caller's abort signal ends the wait long before the deadline would: the resolver never answers,
+    // the deadline is a minute away, and the aborted signal is already set when the wait starts.
+    #[tokio::test]
+    async fn an_aborted_caller_is_unavailable() {
+        let resolvers = SecretResolvers::with_timeout(60_000);
+        resolvers
+            .register(SecretResolverRegistration {
+                prefix: "test://slow/".into(),
+                resolve: Arc::new(|_| Box::pin(std::future::pending())),
+                extension_path: "test".into(),
+            })
+            .unwrap();
+        let controller = maho_ai::utils::abort::AbortController::new();
+        let signal = controller.signal();
+        controller.abort(None);
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resolvers.resolve(
+                &SecretFillRequest {
+                    reference: "test://slow/1".into(),
+                    origin: origin(),
+                },
+                Some(&FilledSecretScrub::new()),
+                Some(signal),
+            ),
+        )
+        .await
+        .expect("an aborted caller must not wait for the deadline");
+        assert_eq!(
+            answer,
             SecretFillResolution::Refused(SecretResolutionCode::Resolver(
                 SecretResolverCode::Unavailable
             ))

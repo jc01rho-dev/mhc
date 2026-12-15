@@ -24786,3 +24786,63 @@ async fn an_abandoned_preflight_stops_counting_as_session_work_at_the_abort() {
     gate.notify_one();
     session.dispose().await;
 }
+
+// senpi#7945: the agent keeps its own copy of the transcript, so a filled value that reached it by any
+// route (a queued message, a restored transcript, a hook that wrote it back) must be masked at the one
+// gate every provider request goes through.
+#[tokio::test]
+async fn a_filled_secret_in_the_transcript_is_masked_in_the_next_request_context() {
+    let session = test_session();
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let value = "493817";
+    session.secret_scrub.add(value);
+    let message = AgentMessage::Llm(maho_ai::types::Message::User(maho_ai::types::UserMessage {
+        content: maho_ai::types::UserContent::Text(format!("code {value}")),
+        timestamp: 0,
+        client_message_id: None,
+    }));
+    session.agent.set_messages(vec![message]);
+    // The gate the request path runs: installed with the runner, masked for the provider copy.
+    let transform = session
+        .agent
+        .transform_context()
+        .expect("the request gate is installed with the extension runner");
+    let transformed = transform(session.agent.state().messages().to_vec(), None).await;
+    let serialized = serde_json::to_string(&transformed).expect("serializable");
+    assert!(
+        !serialized.contains(value),
+        "the filled value must not reach the provider context: {serialized}"
+    );
+    assert!(
+        serialized.contains(maho_ext_api::secret_fill::FILLED_SECRET_MASK),
+        "the value is masked, not dropped: {serialized}"
+    );
+    session.dispose().await;
+}
+
+// Without a runner bound there is no resolver and so no filled value, but the scrub must also stay inert
+// when nothing was ever filled, whatever messages it is handed.
+#[test]
+fn the_request_scrub_leaves_an_unfilled_session_untouched() {
+    let session = test_session();
+    let message = AgentMessage::Llm(maho_ai::types::Message::User(maho_ai::types::UserMessage {
+        content: maho_ai::types::UserContent::Text("plain text".into()),
+        timestamp: 0,
+        client_message_id: None,
+    }));
+    let scrubbed = session.secret_scrub_messages(vec![message]);
+    let AgentMessage::Llm(maho_ai::types::Message::User(user)) = &scrubbed[0] else {
+        panic!("still a user message");
+    };
+    assert_eq!(
+        user.content,
+        maho_ai::types::UserContent::Text("plain text".into())
+    );
+}

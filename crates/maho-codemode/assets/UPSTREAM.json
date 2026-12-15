@@ -140,8 +140,8 @@
       "path": "kernels/js/worker-core.js",
       "status": "patched",
       "upstreamCommit": "e200aa063575c12f75feae42a0bf54f487bee0af",
-      "change": "bridge error.data, shell-wait and memory reporting; process-mode footprint reporting; webview-connect/webview-port bridge with installKernelWebView; SESSION_ENVIRONMENT_KEYS also carries OMO_BROWSER_ENGINE and SENPI_KERNEL_BASH so an unset kernel bash is deleted from the worker env instead of leaking the inherited value (senpi#3989); valueRepr is formatted by value-repr.js, which redacts image payloads (senpi#8092) and caps an auto-displayed value at 8,192 bytes with a total-bytes marker, leaving an explicit `return` unbounded (senpi#8077); results report globalNames (at most 64) and globalCount from userGlobalNames over the init baseline minus prelude exports (senpi#8106)",
-      "sha256": "b1ae56cb208024fd68ee4c125bdb10778f2cd85d4db4e387a7374e39720d9439",
+      "change": "bridge error.data, shell-wait and memory reporting; process-mode footprint reporting; webview-connect/webview-port bridge with installKernelWebView; SESSION_ENVIRONMENT_KEYS also carries OMO_BROWSER_ENGINE and SENPI_KERNEL_BASH so an unset kernel bash is deleted from the worker env instead of leaking the inherited value (senpi#3989); valueRepr is formatted by value-repr.js, which redacts image payloads (senpi#8092) and caps an auto-displayed value at 8,192 bytes with a total-bytes marker, leaving an explicit `return` unbounded (senpi#8077); results report globalNames (at most 64) and globalCount from userGlobalNames over the init baseline minus prelude exports (senpi#8106); init installs the worker-secret-fill resolver hook (senpi#7945)",
+      "sha256": "8f0427ebbc96c8905c28f41f47059864d80d5b75d45909a1fc269d41d89ec01e",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
       "divergence": "port gap predating this release range (unchanged upstream between f2354d970 and 59d58cee5): upstream's cell release lifecycle (cell-ownership.js, runInCell/releaseCell: 5d68b2faf9, 14d8a35324, ae45b67537, a81a155bee), unhandled-rejection reports (rejection-reports.js, eae861282a; in mhc an unhandled rejection still ends the worker), session cwd patching (worker-cwd.js, 65b03c7410; mhc runs each kernel in its own bun relay process started in the session cwd), kernelTools.enabled=false (92eb8db6ac) is not ported; of OMO_BROWSER_ENGINE (e8136d4435) only the SESSION_ENVIRONMENT_KEYS entry is ported, the engine-switch logic is not; the package resolver is installed by the local-module-loader prelude instead (25d8d2d20e); mhc adds process-mode footprint memory and error.data bridging. Later upstream changes (42e0e2707c, b4e76ace01) are after the senpi pin 59d58cee5 (v2026.10.27-2)"
     },
@@ -280,6 +280,13 @@
       "upstreamCommit": "a72b8eddc3e586ef5a8c933395bf57dfca143bbe",
       "change": "memory collection policy wired to worker status protocol with current native defaults",
       "sha256": "ab1ef6ed42cee083cb7a98377e4bd7820534da1f1af1d140b648eed7d95ff45f"
+    },
+    {
+      "path": "kernels/js/worker-secret-fill.js",
+      "status": "local",
+      "upstreamCommit": null,
+      "change": "the JS kernel's end of fill by secret reference (senpi#7945): installs the session resolver hook the cell's browser library calls through callTool, imported by worker-core.js at init",
+      "sha256": "8ec9e19f36416309b00b2c774fad60d8f55f28ebd7eb6913008b6710c9b2742c"
     },
     {
       "path": "kernels/js/worker-webview-client.js",

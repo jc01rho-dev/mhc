@@ -1893,12 +1893,6 @@ pub trait ExtensionContextActions: Send + Sync {
             ))
         })
     }
-    /// The session's filled-secret scrub (senpi#7945): `resolve_secret_for_fill` adds every value to it, and
-    /// the session scrubs every agent event, message and tool result with it. `None` when the host has none,
-    /// in which case nothing is resolved.
-    fn filled_secret_scrub(&self) -> Option<crate::secret_fill::FilledSecretScrub> {
-        None
-    }
     fn set_approved_monitor_parent(
         &self,
         _tool_call_id: &str,
@@ -5723,6 +5717,15 @@ impl ExtensionRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(pending) = pending {
+            // Validate the whole batch before committing any of it: a refusal part-way would otherwise leave
+            // the state half-committed, with the resolvers it already registered behind it (senpi#7945).
+            for registration in &pending.secret_resolvers {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .secret_resolvers
+                    .assert_registrable(registration)?;
+            }
             {
                 let mut state = self
                     .state
@@ -5931,7 +5934,8 @@ impl ExtensionRuntime {
             .clone())
     }
     /// `pi.registerSecretResolver` (senpi#7945). A loading extension stages the registration, so an extension
-    /// that fails to load leaves no resolver behind; a prefix staged twice by that same load fails at once.
+    /// that fails to load leaves no resolver behind. It is refused at once when the prefix is malformed, was
+    /// already staged by this load, or another extension already owns it.
     pub fn register_secret_resolver(
         &self,
         path: &str,
@@ -5945,6 +5949,13 @@ impl ExtensionRuntime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(pending) = pending.as_mut() {
                 crate::secret_fill::validate_secret_prefix(&registration.prefix)?;
+                // A prefix another extension already owns is refused here, not only at commit: the commit
+                // refuses it after the state it already wrote, which would leave it half-committed.
+                self.state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .secret_resolvers
+                    .assert_registrable(&registration)?;
                 if !pending.secret_prefixes.insert(registration.prefix.clone()) {
                     return Err(crate::secret_fill::SecretResolverConflict {
                         prefix: registration.prefix.clone(),
@@ -8155,6 +8166,83 @@ mod memory_reporter_tests {
         // Then
         assert!(weak.upgrade().is_none());
         assert!(runtime.memory_reporters("<memory-test>").is_empty());
+    }
+
+    // A prefix another extension already owns is refused while staging, not only at commit: a commit-time
+    // refusal would come after the state it already wrote.
+    #[test]
+    fn a_cross_extension_prefix_conflict_is_refused_while_staging() {
+        use crate::secret_fill::{
+            SecretResolverAnswer, SecretResolverRegistration, validate_secret_prefix,
+        };
+
+        let runtime = ExtensionRuntime::default();
+        let first = api(runtime.registration_scope());
+        first
+            .register_secret_resolver(
+                "first",
+                SecretResolverRegistration {
+                    prefix: "test://code/".into(),
+                    resolve: Arc::new(|_| {
+                        Box::pin(async { Ok(SecretResolverAnswer::Value("493817".into())) })
+                    }),
+                    extension_path: "first".into(),
+                },
+            )
+            .expect("stage first");
+        first.runtime.commit_registration().expect("commit first");
+
+        let second = api(runtime.registration_scope());
+        let refused = second.register_secret_resolver(
+            "second",
+            SecretResolverRegistration {
+                prefix: "test://code/".into(),
+                resolve: Arc::new(|_| {
+                    Box::pin(async { Ok(SecretResolverAnswer::Value("000000".into())) })
+                }),
+                extension_path: "second".into(),
+            },
+        );
+        assert!(refused.is_err(), "the owner is checked at staging time");
+        assert!(validate_secret_prefix("test://code/").is_ok());
+    }
+
+    // A reload retires the generation that registered the resolvers, so its prefixes are free again.
+    #[test]
+    fn reload_clears_registered_secret_resolvers() {
+        use crate::secret_fill::{SecretResolverAnswer, SecretResolverRegistration};
+
+        let runtime = ExtensionRuntime::default();
+        let api = api(runtime.registration_scope());
+        api.register_secret_resolver(
+            "<memory-test>",
+            SecretResolverRegistration {
+                prefix: "test://code/".into(),
+                resolve: Arc::new(|_| {
+                    Box::pin(async { Ok(SecretResolverAnswer::Value("493817".into())) })
+                }),
+                extension_path: "<memory-test>".into(),
+            },
+        )
+        .expect("stage");
+        api.runtime.commit_registration().expect("commit");
+        assert!(
+            runtime
+                .secret_resolvers()
+                .expect("active")
+                .owns_prefix("test://code/")
+        );
+
+        runtime.invalidate("reloaded");
+        // After a reload the retired generation's resolvers are gone: the state no longer owns the prefix.
+        // `secret_resolvers()` needs an active generation, so read the retired state directly.
+        let cleared = runtime
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .secret_resolvers
+            .owns_prefix("test://code/");
+        assert!(!cleared, "the prefix must be cleared on reload");
     }
 }
 
