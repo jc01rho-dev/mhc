@@ -44,12 +44,6 @@ pub fn register_mcp_lifecycle_with_tool_search(
     // Upstream registers prompt commands on the same `pi` the `/mcp` command lives on. `api` cannot move into
     // the session handler, so a second handle publishes through the shared runtime's live-command state, which
     // the runner merges over the loaded set by name (a command this handle does not carry keeps the loaded one).
-    let prompt_api = Arc::new(std::sync::Mutex::new(ExtensionApi::new(
-        api.registered.clone(),
-        api.profile.clone(),
-        api.events.clone(),
-        api.runtime.clone(),
-    )));
     let prompt_registered = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
     crate::commands::register_mcp_commands(
         api,
@@ -85,6 +79,15 @@ pub fn register_mcp_lifecycle_with_tool_search(
             open_browser: Some(crate::auth::challenge_login::system_browser_opener()),
         },
     );
+    // `prompt_api` is created after `/mcp` is registered on the primary handle, so its cloned
+    // command set already contains `/mcp`; registering prompt commands on it then publishes the
+    // combined list instead of clobbering the `/mcp` command.
+    let prompt_api = Arc::new(std::sync::Mutex::new(ExtensionApi::new(
+        api.registered.clone(),
+        api.profile.clone(),
+        api.events.clone(),
+        api.runtime.clone(),
+    )));
     // The deferred attach publisher outlives `session_start`; shutdown (which precedes every reload
     // or replacement invalidation) aborts it so the old runtime's work stops with the runtime.
     let attach_publisher: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>> = Arc::default();
@@ -325,10 +328,13 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 {
                     previous.abort();
                 }
-                *prompt_watcher_handle
+                if let Some(previous) = prompt_watcher_handle
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(prompt_watcher_task.abort_handle());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .replace(prompt_watcher_task.abort_handle())
+                {
+                    previous.abort();
+                }
                 Ok(EventResult::None)
             })
         }),

@@ -73,17 +73,25 @@ pub fn register_mcp_prompt_commands(
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone();
+                        let server_present = snapshot
+                            .iter()
+                            .any(|candidate| candidate.server == server.server);
                         let Some((live_server, live_entry)) =
                             live_prompt(&snapshot, &server.server, &name)
                                 .map(|(server, prompt)| (server.clone(), prompt.clone()))
                         else {
-                            ctx.ui.notify(
-                                &format!(
+                            let message = if server_present {
+                                format!(
                                     "MCP prompt {name} is no longer offered by {}.",
                                     server.server
-                                ),
-                                NotificationType::Warning,
-                            );
+                                )
+                            } else {
+                                format!(
+                                    "MCP prompt {name} is unavailable: server {} is not connected.",
+                                    server.server
+                                )
+                            };
+                            ctx.ui.notify(&message, NotificationType::Warning);
                             return Ok(());
                         };
                         let server = live_server;
@@ -91,6 +99,50 @@ pub fn register_mcp_prompt_commands(
                         if let Some(bind) = &server.bind_presentation {
                             bind(&ctx.ui);
                         }
+                        // Refresh the connection/catalog before reading the current argument list, so a
+                        // catalog update made by `ensure_fresh` is reflected in the arguments collected.
+                        if server.request_origin.is_some() {
+                            if let Err(error) = crate::health::ensure_mcp_tool_call_connection(
+                                &server.connection,
+                                server.ensure_fresh.as_ref(),
+                            )
+                            .await
+                            {
+                                ctx.ui.notify(
+                                    &format!("MCP prompt {name} failed: {error}"),
+                                    NotificationType::Error,
+                                );
+                                return Ok(());
+                            }
+                        }
+                        // Re-read the live catalog after the refresh so the argument list is current.
+                        let snapshot = live
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        let server_present = snapshot
+                            .iter()
+                            .any(|candidate| candidate.server == server.server);
+                        let Some((live_server, live_entry)) =
+                            live_prompt(&snapshot, &server.server, &name)
+                                .map(|(server, prompt)| (server.clone(), prompt.clone()))
+                        else {
+                            let message = if server_present {
+                                format!(
+                                    "MCP prompt {name} is no longer offered by {}.",
+                                    server.server
+                                )
+                            } else {
+                                format!(
+                                    "MCP prompt {name} is unavailable: server {} is not connected.",
+                                    server.server
+                                )
+                            };
+                            ctx.ui.notify(&message, NotificationType::Warning);
+                            return Ok(());
+                        };
+                        let server = live_server;
+                        let prompt = live_entry;
                         let args = prompt
                             .get("arguments")
                             .and_then(Value::as_array)
@@ -100,13 +152,6 @@ pub fn register_mcp_prompt_commands(
                             return Ok(());
                         };
                         let result = async {
-                            if server.request_origin.is_some() {
-                                crate::health::ensure_mcp_tool_call_connection(
-                                    &server.connection,
-                                    server.ensure_fresh.as_ref(),
-                                )
-                                .await?;
-                            }
                             let options = crate::request_origin::mcp_request_options(
                                 server.request_origin.as_ref().and_then(|origin| origin()),
                                 None,

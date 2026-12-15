@@ -80,6 +80,17 @@ pub fn normalize_resource_url(server_url: &str) -> String {
     }
     text
 }
+/// Cache/inflight key for a discovery result. A configured
+/// `oauth.authServerMetadataUrl` document never shares a key with the ordinary
+/// discovery path (or with a different metadata URL), so a configured document
+/// cannot be served from, or leaked into, the generic discovery entry.
+pub fn discovery_cache_key(server_url: &str, metadata_url: Option<&str>) -> String {
+    let base = normalize_resource_url(server_url);
+    match metadata_url {
+        Some(metadata_url) => format!("{base}\u{001f}configured:{metadata_url}"),
+        None => base,
+    }
+}
 /// The RFC 8707 resource indicator for one MCP server, sent byte for byte on every authorization, code
 /// exchange, refresh and client-credentials request. `Some` when the protected resource metadata names one;
 /// metadata naming another origin, or a path that is not a prefix of the server's, is refused (RFC 9728
@@ -288,8 +299,12 @@ async fn configured_authorization_server(
         .send()
         .await
         .map_err(|error| unreachable(error.to_string()))?;
-    if matches!(response.status().as_u16(), 500 | 502 | 503 | 504) {
-        return Err(unreachable(format!("HTTP {}", response.status().as_u16())));
+    let status = response.status();
+    if status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+    {
+        return Err(unreachable(format!("HTTP {}", status.as_u16())));
     }
     let invalid = || {
         OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
@@ -380,11 +395,11 @@ pub async fn discover(
     client: &reqwest::Client,
 ) -> Result<OAuthServerInfo, OAuthRequestError> {
     let server_url = provider.store.server_url.clone();
-    let key = normalize_resource_url(&server_url);
     // `oauth.authServerMetadataUrl` replaces both discovery lookups (senpi#7855 D-13). Its document is cached under
-    // the server URL and read back the same way a discovered one is, so a later refresh and the callback's issuer
-    // check reuse the document instead of fetching it again, and concurrent sign-ins share one fetch.
+    // a key that carries the metadata URL, never under the ordinary discovery key, so a configured document cannot
+    // be served from, or leaked into, the generic discovery entry.
     if let Some(metadata_url) = provider.auth_server_metadata_url.clone() {
+        let key = discovery_cache_key(&server_url, Some(&metadata_url));
         if let Some(info) = locked(&DISCOVERY_CACHE).get(&key).cloned() {
             if provider.require_https {
                 validate_info_https(&server_url, &info)?;
@@ -435,6 +450,7 @@ pub async fn discover(
         }
         return Ok(info);
     }
+    let key = discovery_cache_key(&server_url, None);
     let cached = locked(&DISCOVERY_CACHE).get(&key).cloned();
     if let Some(info) = cached {
         if provider.require_https {
@@ -652,7 +668,10 @@ pub async fn trusted_discover(
     ) {
         Ok(issuer) => Ok((info, issuer)),
         Err(error) => {
-            locked(&DISCOVERY_CACHE).remove(&normalize_resource_url(&provider.store.server_url));
+            locked(&DISCOVERY_CACHE).remove(&discovery_cache_key(
+                &provider.store.server_url,
+                provider.auth_server_metadata_url.as_deref(),
+            ));
             Err(OAuthRequestError::Flow(error))
         }
     }
@@ -664,7 +683,10 @@ pub async fn trusted_discovery_state(
     provider: &McpOAuthProvider,
 ) -> Result<Option<(OAuthServerInfo, String)>, OAuthRequestError> {
     let Some(info) = locked(&DISCOVERY_CACHE)
-        .get(&normalize_resource_url(&provider.store.server_url))
+        .get(&discovery_cache_key(
+            &provider.store.server_url,
+            provider.auth_server_metadata_url.as_deref(),
+        ))
         .cloned()
     else {
         return Ok(None);
