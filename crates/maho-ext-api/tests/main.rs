@@ -7,3 +7,5 @@ mod contracts;
 mod model_auth;
 #[path = "private_dir.rs"]
 mod private_dir;
+#[path = "user_facing_error.rs"]
+mod user_facing_error;

@@ -28,6 +28,12 @@ fn absolute(path: &Path) -> PathBuf {
 
 pub fn canonical_session_path(path: &Path) -> PathBuf {
     let absolute_path = absolute(path);
+    // A path under an unmounted automount trigger (macOS `/home`, `/net`) must never be probed here: this runs on the
+    // host thread, and an automounter that does not answer would park it in the kernel, stopping every connection and
+    // the heartbeat with it (senpi#7557). The answer comes from the last settled mount view, so nothing blocks.
+    if let Some(trigger) = maho_machine_ops::automount_trigger_path_sync(&absolute_path) {
+        return PathBuf::from(trigger);
+    }
     let mut missing: Vec<std::ffi::OsString> = Vec::new();
     let mut existing = absolute_path.clone();
     while !existing.exists() {
@@ -73,6 +79,29 @@ mod tests {
         );
         assert!(session_directory_removed(&path));
         assert!(!session_directory_removed(&dir.path().join("s.jsonl")));
+    }
+
+    #[tokio::test]
+    async fn a_path_under_an_unmounted_automount_is_never_probed_on_the_host_thread() {
+        // senpi#7557: this runs on the host thread, where a realpath into an automounter that does not answer parks
+        // the process in the kernel. The default macOS map says `/home/<user>` sits under an autofs trigger, and the
+        // session key answers that from the settled view without a single stat.
+        let _guard = maho_machine_ops::answer_automount_triggers_from(
+            || async { maho_machine_ops::darwin_default_mount_view() },
+            Default::default(),
+        );
+        // One awaited lookup settles the view the synchronous answer reads.
+        assert!(
+            maho_machine_ops::automount_trigger_path("/home/nobody/state/s.jsonl")
+                .await
+                .is_some()
+        );
+        let key = canonical_session_path(Path::new("/home/nobody/state/s.jsonl"));
+        assert_eq!(
+            key,
+            PathBuf::from("/System/Volumes/Data/home/nobody/state/s.jsonl"),
+            "the trigger answers the resolved spelling, never a probe"
+        );
     }
 
     #[cfg(unix)]

@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, "verify/**"]
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 concurrency:
@@ -35,6 +36,13 @@ env:
   # the PINS.md row.
 
 jobs:
+  # Runner slots, not run time, are the bottleneck here: the free-plan queue held
+  # PR runs for an hour or more (2026-12-14), and a job gated by `needs` waits for
+  # a slot twice (once for deny/pins, again once they pass). So no job needs
+  # another; every job asks for its slot at once. Merge-queue runs (merge_group)
+  # only repeat the four required checks (build, clippy, deny, pins): the PR head
+  # already ran the tests and the push to main runs the full set again (and
+  # saves the Rust caches, which only main may do).
   clippy:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -43,6 +51,8 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache-key: clippy
+          need-senpi: "false"
+          need-search-tools: "false"
       - name: cargo fmt
         run: cargo fmt --all --check
       - name: cargo clippy
@@ -59,6 +69,8 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache-key: build
+          need-senpi: "false"
+          need-search-tools: "false"
       - name: build mhc binary
         run: cargo build -p maho-cli --locked
       - name: disk usage
@@ -70,6 +82,7 @@ jobs:
   mit-profile:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    if: ${{ github.event_name != 'merge_group' }}
     env:
       CARGO_DENY_VERSION: "0.20.2"
     steps:
@@ -115,23 +128,22 @@ jobs:
         with:
           command: check
 
-  license-audit:
+  # license audit and the sync-upstream test finish in seconds, so they share one
+  # job (one runner slot) instead of one each. Not a required check.
+  repo-checks:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    if: ${{ github.event_name != 'merge_group' }}
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
       - name: license audit
         run: bun tools/license-audit.mjs
       - name: package-native self-test (incl. the --mit staging)
+        if: ${{ !cancelled() }}
         run: bun tools/package-native.mjs --self-test
-
-  sync-script:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
       - name: sync-upstream conflict handling
+        if: ${{ !cancelled() }}
         run: bash scripts/sync-upstream.test.sh
 
   # One job building every test binary filled the runner disk (`No space left on device`), so
@@ -139,6 +151,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    if: ${{ github.event_name != 'merge_group' }}
     strategy:
       fail-fast: false
       matrix:
@@ -278,4 +291,3 @@ jobs:
         run: git clone --filter=blob:none https://github.com/code-yeongyu/senpi.git /tmp/senpi
       - name: check pins
         run: bun tools/check-pins.mjs --ancestry /tmp/senpi
-

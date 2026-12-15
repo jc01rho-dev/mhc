@@ -35,6 +35,10 @@ pub const SUBSCRIPTION_LIMITS_CAPABILITY: &str = "subscription_limits";
 pub const RESOLVE_PATH_CAPABILITY: &str = "resolve_path";
 /// `find_session`: which session file of this host carries a durable id, read-only (senpi#6429).
 pub const FIND_SESSION_CAPABILITY: &str = "find_session";
+/// `retire_session`: retires a session this host holds only as a file, by its durable id (oh-my-openagent#15268).
+pub const RETIRE_SESSION_CAPABILITY: &str = "retire_session";
+/// `retire_session`'s marker store, and every row a retirement is read off (`list_sessions`' `retirement`).
+pub const SESSION_RETIREMENT_CAPABILITY: &str = "session_retirement";
 /// `open_session { forkFrom }`: the open copies one of this host's sessions into a new one instead of starting blank
 /// (omo #13031, which names it senpi#7085; senpi has no counterpart yet).
 pub const OPEN_SESSION_FORK_CAPABILITY: &str = "open_session_fork";
@@ -144,8 +148,9 @@ pub fn multi_session_host_capabilities(
         "expected_host_instance",
         ATTACH_SESSION_CAPABILITY,
         // `close_session { retire: true }` records retirement; `open_session { reopenRetired: true }` reopens one
-        // (senpi#7577).
-        "session_retirement",
+        // (senpi#7577). `retire_session` retires a file-only session by its durable id (oh-my-openagent#15268).
+        SESSION_RETIREMENT_CAPABILITY,
+        RETIRE_SESSION_CAPABILITY,
         // `session_replaced` names the replaced session too (senpi#6505).
         "session_replaced_origin",
         RELEASE_ATTACHMENT_CAPABILITY,
@@ -164,6 +169,8 @@ pub fn multi_session_host_capabilities(
         "continue_from_leaf",
         ABORT_KEEP_QUEUED_CAPABILITY,
         "eval_cells",
+        // `list_background` answers the session's live background set (senpi#7862).
+        BACKGROUND_SET_CAPABILITY,
         "auth_key_verify",
         ACCOUNT_RESET_CAPABILITY,
         crate::rpc_types::QUEUED_MESSAGE_REVISION_CAPABILITY,
@@ -172,8 +179,9 @@ pub fn multi_session_host_capabilities(
         crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
         // Both shared runtimes dispatch through the active session-writing holder guard.
         SESSION_HELD_CAPABILITY,
+        // `admit_external_message { deliverAs: "notice" }`: a delivery that never starts or adds a turn (senpi#7964).
+        DELIVERY_NOTICE_CAPABILITY,
         RESUME_SESSION_CAPABILITY,
-        STREAM_START_TIMEOUT_STATE_CAPABILITY,
         ATTENDED_CAPABILITY,
         // Each session's telemetry is decided from the host's setting and its own callers' answers (senpi#7446).
         TELEMETRY_CONSENT_CAPABILITY,
@@ -201,6 +209,8 @@ pub fn multi_session_host_capabilities(
         crate::session_move_wire::MOVE_SESSION_INLINE_MAX_BYTES_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_IDENTITY_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_PREPARE_REPOSITORY_CAPABILITY,
+        // ...and refuses a landing file that is already taken, before the release (senpi#6471).
+        crate::session_move_wire::MOVE_SESSION_PREPARE_OCCUPIED_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_STATUS_LANDED_PATH_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_STATUS_LANDING_CAPABILITY,
         SESSION_RELOCATION_CAPABILITY,

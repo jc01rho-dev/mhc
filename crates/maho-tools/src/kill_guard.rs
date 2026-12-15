@@ -172,6 +172,20 @@ fn list_processes() -> Vec<ProcessEntry> {
 
 #[cfg(target_os = "macos")]
 fn list_processes() -> Vec<ProcessEntry> {
+    // senpi#8068: libproc and KERN_PROCARGS2 in process, so no `ps -A` child runs on the engine's main thread.
+    // `ps -A -o pid=,args=` is the fallback only where the kernel read fails its own self-check.
+    if let Some(entries) = crate::darwin_process_table::darwin_entries(
+        &crate::darwin_process_table::kernel_source(),
+        crate::darwin_process_table::own_process(),
+    ) {
+        return entries;
+    }
+    ps_processes()
+}
+
+/// The `ps` fallback: one `ps -axo pid=,args=` read, used only when libproc cannot answer.
+#[cfg(target_os = "macos")]
+fn ps_processes() -> Vec<ProcessEntry> {
     let Ok(output) = std::process::Command::new("ps")
         .args(["-axo", "pid=,args="])
         .stdin(std::process::Stdio::null())

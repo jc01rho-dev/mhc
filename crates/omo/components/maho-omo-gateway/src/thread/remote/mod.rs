@@ -9,6 +9,7 @@ pub mod attach_pool;
 pub mod closed_rows;
 pub mod cross_device;
 pub mod device_service;
+pub mod far_request;
 pub mod lookup_gate;
 pub mod monitor_source;
 pub mod outcome;
@@ -42,6 +43,10 @@ pub struct RemoteSendOptions {
     pub mode: Option<GatewayDeliveryMode>,
     pub expected_turn_id: Option<i64>,
     pub collapse_key: Option<String>,
+    /// A sub-session notice (#15221 row 25): the outside send's delivery id, carried on the relay frame
+    /// (`notice`) so the receiving device keeps it on its row and passes the notice on. Set only by the notice
+    /// walk, never from a tool argument.
+    pub notice: Option<String>,
 }
 
 pub fn parse_remote_address(address: &str) -> Option<RemoteAddress> {
@@ -85,6 +90,7 @@ pub trait RemoteThreadPort: Send + Sync {
                 )
             });
         }
+        // A port that only implements `send` has no frame to carry a notice on; the text still arrives.
         self.send(address, message, options.mode)
     }
 }
@@ -101,7 +107,8 @@ pub fn remote_failure(
     })
 }
 
-fn route_address(address: &str) -> Option<RemoteAddress> {
+/// The other device a `<device>/<session>` address names (never `here/...`), as `thread_send` routes it.
+pub(crate) fn route_address(address: &str) -> Option<RemoteAddress> {
     match parse_address(address) {
         ParsedAddress::Device { device, thread, .. } if device != HERE => Some(RemoteAddress {
             device,
@@ -154,6 +161,7 @@ pub fn with_remote_thread_tools(
                             mode,
                             expected_turn_id,
                             collapse_key,
+                            notice: None,
                         },
                     )
                 }),

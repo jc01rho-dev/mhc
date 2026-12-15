@@ -31,6 +31,14 @@ pub fn startup_process_env(
     {
         next.insert("PYTHONPYCACHEPREFIX".to_owned(), prefix);
     }
+    // senpi#8030: a darwin process launched with a minimal PATH (launchd, an app) must still reach path_helper's
+    // system directories, so its children resolve `scutil` and `sysctl` (senpi#8027). Applied with the rest of the
+    // startup environment, while the process is still single-threaded, so every child inherits it.
+    if let Some(merged) =
+        maho_tools::host_system_path::merged_process_path(next.get("PATH").map(String::as_str))
+    {
+        next.insert("PATH".to_owned(), merged);
+    }
     next
 }
 
@@ -273,5 +281,18 @@ mod tests {
             next.get("HTTPS_PROXY").map(String::as_str),
             Some("http://existing:1")
         );
+    }
+
+    /// senpi#8030: the startup environment keeps the launcher's PATH entries first, whatever the platform adds after
+    /// them, and a launcher with no PATH gets no invented one off a non-darwin host.
+    #[test]
+    fn the_startup_environment_keeps_the_launchers_path_entries_first() {
+        let next = startup_process_env(&[], &env(&[("PATH", "/launcher/bin:/usr/bin")]));
+        let path = next.get("PATH").expect("the inherited PATH survives");
+        assert!(path.starts_with("/launcher/bin:/usr/bin"), "{path}");
+        let without = startup_process_env(&[], &HashMap::new());
+        if !cfg!(target_os = "macos") {
+            assert!(!without.contains_key("PATH"));
+        }
     }
 }

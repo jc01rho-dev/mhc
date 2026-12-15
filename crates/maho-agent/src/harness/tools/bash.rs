@@ -90,7 +90,7 @@ pub fn create_bash_tool<T: HasExecutionToolContext>(
                 "Execute a bash command in the current working directory. Returns combined stdout and stderr. Output is truncated to last {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
                 DEFAULT_MAX_BYTES / 1024
             ),
-            parameters: json!({"type":"object","properties":{"command":{"type":"string","description":"Bash command to execute"},"timeout":{"type":"number","description":"Timeout in seconds (optional, no default timeout)"}},"required":["command"]}),
+            parameters: json!({"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"timeout":{"type":"number","description":"Timeout in seconds (optional)"}},"required":["command"]}),
             output_schema: None,
             freeform: None,
             constrained_sampling: None,

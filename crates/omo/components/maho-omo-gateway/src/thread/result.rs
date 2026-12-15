@@ -251,6 +251,7 @@ mod tests {
                 root_id: "root".into(),
                 hop: 1,
                 delivery_id: "d-1".into(),
+                notice: None,
             },
             body: "hi".into(),
             bytes: 2,
