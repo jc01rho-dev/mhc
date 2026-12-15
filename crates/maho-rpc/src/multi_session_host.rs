@@ -6569,39 +6569,6 @@ impl HostCore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .attach(owner, session_id);
             self.presenters.attach(owner, session_id);
-            // senpi#7212: a worker-session attach replays the worker's current extension state to this
-            // connection only, through the worker's ordered output frames (see `attach_connection` for
-            // the in-process form and the lane-ordering note there).
-            let takes_extension_events = {
-                let declared = self
-                    .pending_capabilities
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(owner)
-                    .cloned();
-                let fanout_declared = {
-                    let fanout = self
-                        .fanout
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    fanout.targets.capabilities(owner).map(<[String]>::to_vec)
-                };
-                declared
-                    .or(fanout_declared)
-                    .unwrap_or_else(|| self.options.capabilities.clone())
-                    .iter()
-                    .any(|capability| {
-                        capability == crate::custom_capability::EXTENSION_EVENTS_CAPABILITY
-                    })
-            };
-            if takes_extension_events
-                && let Some(worker) = self
-                    .workers
-                    .as_ref()
-                    .and_then(|workers| workers.worker(session_id))
-            {
-                worker.replay_extension_state(Some(owner.to_owned()));
-            }
         } else {
             self.attach_connection(Some(owner), session_id)
                 .await
@@ -7862,27 +7829,18 @@ impl Drop for AnsweredWatch<'_> {
     }
 }
 
-/// The private field a worker sets on its attach replay (senpi#7212) so the host can tell it from a live
-/// `extension_event`; `session_record_targeted` strips it before any client sees the record.
-pub(crate) const WORKER_REPLAY_MARKER: &str = "__workerAttachReplay";
-/// Whether `route_session_record` delivers `record` to its owner alone, stripping the worker attach-replay
-/// marker on the way. Only a marked worker replay is scoped to the connection it names; a live
-/// `extension_event` keeps the untargeted, capability-filtered broadcast to every attached connection.
-fn session_record_targeted(record: &mut serde_json::Value) -> bool {
-    let worker_replay = record
-        .as_object_mut()
-        .and_then(|fields| fields.remove(WORKER_REPLAY_MARKER))
-        .is_some();
-    worker_replay
-        || matches!(
-            record["type"].as_str(),
-            Some("response" | "bash_execution_update")
-        )
-        || (record["type"] == "extension_ui_request"
-            && matches!(
-                record["method"].as_str(),
-                Some("select" | "confirm" | "input" | "editor")
-            ))
+/// Whether `route_session_record` delivers `record` to its owner alone: a `response` or
+/// `bash_execution_update`, or an `extension_ui_request` of one of the claimable methods; every other
+/// record (a live `extension_event` included) keeps the untargeted, capability-filtered broadcast.
+fn session_record_targeted(record: &serde_json::Value) -> bool {
+    matches!(
+        record["type"].as_str(),
+        Some("response" | "bash_execution_update")
+    ) || (record["type"] == "extension_ui_request"
+        && matches!(
+            record["method"].as_str(),
+            Some("select" | "confirm" | "input" | "editor")
+        ))
 }
 fn route_session_record(
     fanout: &std::sync::Mutex<crate::session_event_fanout::SessionEventFanout>,
@@ -7912,33 +7870,10 @@ fn route_session_record(
 #[cfg(test)]
 mod handoff_tests {
     use super::*;
-    /// senpi#7212: only the worker's marked attach replay is targeted at its connection, and the marker never
-    /// reaches a client; a live `extension_event` stays an untargeted, capability-filtered broadcast.
-    #[test]
-    fn only_a_marked_worker_replay_is_targeted_and_its_marker_is_stripped() {
-        let mut replay =
-            serde_json::json!({"type":"extension_event","name":"terminal_monitor_state","data":{}});
-        replay[WORKER_REPLAY_MARKER] = serde_json::Value::Bool(true);
-        assert!(session_record_targeted(&mut replay));
-        assert!(
-            replay.get(WORKER_REPLAY_MARKER).is_none(),
-            "the marker never reaches a client"
-        );
-        let mut live =
-            serde_json::json!({"type":"extension_event","name":"terminal_monitor_state","data":{}});
-        assert!(
-            !session_record_targeted(&mut live),
-            "a live extension_event is broadcast, not scoped"
-        );
-        let mut response = serde_json::json!({"type":"response","id":"r1"});
-        assert!(session_record_targeted(&mut response));
-    }
-    /// senpi#7212: through `route_session_record`, a marked worker attach replay reaches its attaching
-    /// connection alone, tagged with `sessionId` and stripped of the marker, while a live `extension_event`
-    /// of the same session still reaches every attached connection.
+    /// senpi#7212: through `route_session_record`, a live `extension_event` stays an untargeted,
+    /// capability-filtered broadcast: it reaches every attached connection of the session.
     #[tokio::test]
-    async fn route_session_record_scopes_a_marked_worker_replay_and_broadcasts_live_extension_events()
-     {
+    async fn route_session_record_broadcasts_a_live_extension_event_to_every_attached_connection() {
         let core = idle_core();
         let mut owner = peer(&core, "owner");
         let mut other = peer(&core, "other");
@@ -7949,15 +7884,6 @@ mod handoff_tests {
                 .attach(connection, "s", 0.)
                 .unwrap();
         }
-        let mut replay = serde_json::json!({"type":"extension_event","name":"terminal_monitor_state","data":{"activeCount":1}});
-        replay[WORKER_REPLAY_MARKER] = serde_json::Value::Bool(true);
-        route_session_record(
-            &core.fanout,
-            &core.default_writer,
-            "s",
-            Some("owner"),
-            replay,
-        );
         route_session_record(
             &core.fanout,
             &core.default_writer,
@@ -7965,18 +7891,11 @@ mod handoff_tests {
             None,
             serde_json::json!({"type":"extension_event","name":"omo.memory.updated","data":{"n":1}}),
         );
-        let scoped = next(&mut owner).await;
-        assert_eq!(scoped["name"], "terminal_monitor_state");
-        assert_eq!(scoped["sessionId"], "s");
-        assert!(
-            scoped.get(WORKER_REPLAY_MARKER).is_none(),
-            "the marker never reaches a client"
-        );
         assert_eq!(next(&mut owner).await["name"], "omo.memory.updated");
         assert_eq!(
             next(&mut other).await["name"],
             "omo.memory.updated",
-            "the other connection gets the live event, not the scoped replay"
+            "a live extension_event still broadcasts to every attached connection"
         );
     }
     #[test]

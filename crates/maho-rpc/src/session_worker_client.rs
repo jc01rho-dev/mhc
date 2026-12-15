@@ -215,8 +215,6 @@ pub enum WorkerControl {
     Display(WorkerDisplay),
     CancelUi,
     AnswererPresence(bool),
-    /// senpi#7212: ask the worker to replay its extensions' current state to `connection` only.
-    ReplayExtensionState(Option<String>),
 }
 #[derive(Default)]
 pub struct WorkerControls {
@@ -244,7 +242,7 @@ impl WorkerControls {
                 }
                 self.cancel_pending = true;
             }
-            WorkerControl::AnswererPresence(_) | WorkerControl::ReplayExtensionState(_) => {}
+            WorkerControl::AnswererPresence(_) => {}
         }
         Some(control)
     }
@@ -276,40 +274,26 @@ impl WorkerControls {
             WorkerControl::AnswererPresence(present) => {
                 crate::session_worker_protocol::HostToSessionWorker::AnswererPresence { present }
             }
-            WorkerControl::ReplayExtensionState(connection) => {
-                crate::session_worker_protocol::HostToSessionWorker::ReplayExtensionState {
-                    connection,
-                }
-            }
         })
     }
     pub fn receive_control_done(
         &mut self,
         control: crate::session_worker_protocol::WorkerControlKind,
     ) -> Option<crate::session_worker_protocol::HostToSessionWorker> {
-        // Only Display and CancelUi hold a debt slot; a replay's ControlDone settles neither, so it must not
-        // release an in-flight cancel (which would let a second CancelUi out before the first is answered).
-        let display = match control {
-            crate::session_worker_protocol::WorkerControlKind::Display => true,
-            crate::session_worker_protocol::WorkerControlKind::CancelUi => false,
-            crate::session_worker_protocol::WorkerControlKind::ReplayExtensionState => return None,
-        };
-        self.control_done(display).map(|control| match control {
-            WorkerControl::Display(display) => {
-                crate::session_worker_protocol::HostToSessionWorker::Display { display }
-            }
-            WorkerControl::CancelUi => {
-                crate::session_worker_protocol::HostToSessionWorker::CancelUi
-            }
-            WorkerControl::AnswererPresence(present) => {
-                crate::session_worker_protocol::HostToSessionWorker::AnswererPresence { present }
-            }
-            WorkerControl::ReplayExtensionState(connection) => {
-                crate::session_worker_protocol::HostToSessionWorker::ReplayExtensionState {
-                    connection,
+        self.control_done(control == crate::session_worker_protocol::WorkerControlKind::Display)
+            .map(|control| match control {
+                WorkerControl::Display(display) => {
+                    crate::session_worker_protocol::HostToSessionWorker::Display { display }
                 }
-            }
-        })
+                WorkerControl::CancelUi => {
+                    crate::session_worker_protocol::HostToSessionWorker::CancelUi
+                }
+                WorkerControl::AnswererPresence(present) => {
+                    crate::session_worker_protocol::HostToSessionWorker::AnswererPresence {
+                        present,
+                    }
+                }
+            })
     }
 }
 pub fn worker_busy(active_requests: usize, snapshot: Option<&WorkerSnapshot>) -> bool {
@@ -1311,12 +1295,6 @@ impl SessionWorkerClient {
     pub fn cancel_pending_extension_ui_requests(&self) {
         self.inner.post(WorkerControl::CancelUi);
     }
-    /// senpi#7212: ask the worker to replay its extensions' current state to one attaching connection,
-    /// through the ordinary ordered output path, so the replay keeps session-stream order.
-    pub fn replay_extension_state(&self, connection: Option<String>) {
-        self.inner
-            .post(WorkerControl::ReplayExtensionState(connection));
-    }
     /// senpi#7572: tells the worker whether one of the run's designated answerers is attached.
     pub fn set_answerer_presence(&self, present: bool) {
         self.inner.post(WorkerControl::AnswererPresence(present));
@@ -1996,103 +1974,6 @@ mod tests {
         assert_eq!(after, before);
         assert_eq!(lock(&client.routed).len(), 1);
         client.finish().await;
-    }
-
-    /// senpi#7212: `replay_extension_state(Some(conn))` posts exactly one
-    /// `HostToSessionWorker::ReplayExtensionState { connection: Some(conn) }` envelope. A replay holds no debt
-    /// slot (only Display and CancelUi coalesce), so its `ControlDone` settles neither an in-flight display nor
-    /// an in-flight cancel, and the next control still proceeds.
-    #[tokio::test]
-    async fn replay_extension_state_posts_the_scoped_request_and_its_control_done_settles_no_other_debt()
-     {
-        let (client, mut outbox) = SessionWorkerClient::detached_for_test();
-        client.replay_extension_state(Some("owner".to_owned()));
-        let line = tokio::time::timeout(std::time::Duration::from_secs(5), outbox.recv())
-            .await
-            .expect("the replay request is posted in bounded time")
-            .expect("the request line");
-        let sent: crate::session_worker_protocol::HostToSessionWorker =
-            serde_json::from_str(line.trim_end()).expect("the posted envelope parses");
-        assert_eq!(
-            sent,
-            crate::session_worker_protocol::HostToSessionWorker::ReplayExtensionState {
-                connection: Some("owner".to_owned()),
-            }
-        );
-        assert!(
-            outbox.try_recv().is_err(),
-            "exactly one replay envelope is posted"
-        );
-        // A replay's ControlDone does not settle an in-flight cancel: a second cancel still coalesces until the
-        // cancel's own ControlDone arrives.
-        let mut controls = WorkerControls::default();
-        assert_eq!(
-            controls.post(WorkerControl::CancelUi),
-            Some(WorkerControl::CancelUi)
-        );
-        assert!(controls.post(WorkerControl::CancelUi).is_none());
-        assert_eq!(
-            controls.receive_control_done(
-                crate::session_worker_protocol::WorkerControlKind::ReplayExtensionState
-            ),
-            None
-        );
-        assert!(
-            controls.post(WorkerControl::CancelUi).is_none(),
-            "a replay's ControlDone leaves the cancel debt in place"
-        );
-        assert_eq!(
-            controls
-                .receive_control_done(crate::session_worker_protocol::WorkerControlKind::CancelUi),
-            None
-        );
-        assert_eq!(
-            controls.post(WorkerControl::CancelUi),
-            Some(WorkerControl::CancelUi)
-        );
-        // Nor an in-flight display: the coalesced revision waits for the display's own ControlDone.
-        let mut controls = WorkerControls::default();
-        assert_eq!(controls.post(display(1.)), Some(display(1.)));
-        assert!(controls.post(display(2.)).is_none());
-        assert_eq!(
-            controls.receive_control_done(
-                crate::session_worker_protocol::WorkerControlKind::ReplayExtensionState
-            ),
-            None
-        );
-        assert!(
-            controls
-                .receive_control_done(crate::session_worker_protocol::WorkerControlKind::Display)
-                .is_some(),
-            "the display's own ControlDone releases the coalesced revision"
-        );
-        let mut controls = WorkerControls::default();
-        assert_eq!(
-            controls.post_envelope(WorkerControl::ReplayExtensionState(None)),
-            Some(
-                crate::session_worker_protocol::HostToSessionWorker::ReplayExtensionState {
-                    connection: None,
-                }
-            )
-        );
-        client.dispose();
-        let line = tokio::time::timeout(std::time::Duration::from_secs(5), outbox.recv())
-            .await
-            .expect("the next control proceeds after the replay request")
-            .expect("the cancel line");
-        assert_eq!(
-            serde_json::from_str::<crate::session_worker_protocol::HostToSessionWorker>(
-                line.trim_end()
-            )
-            .expect("the cancel envelope parses"),
-            crate::session_worker_protocol::HostToSessionWorker::CancelUi
-        );
-        client.inner.receive(
-            crate::session_worker_protocol::SessionWorkerWire::ControlDone {
-                control: crate::session_worker_protocol::WorkerControlKind::ReplayExtensionState,
-            },
-        );
-        assert!(outbox.try_recv().is_err());
     }
 
     #[tokio::test]
