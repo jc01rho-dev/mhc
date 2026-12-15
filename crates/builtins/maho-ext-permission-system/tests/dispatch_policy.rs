@@ -315,3 +315,67 @@ async fn custom_permission_parsers_run_without_the_policy_lock() {
     assert!(fence.is_current(&call));
     assert!(nested.load(std::sync::atomic::Ordering::SeqCst) >= 2);
 }
+
+/// Row 267: `SessionStart` binds `open_session.context.approvals="refuse"` onto `PermissionService`
+/// via `set_refuse_approvals`, so an `Ask` decision turns into `Deny` on walked entries too.
+#[tokio::test]
+async fn session_start_binds_approvals_refuse_onto_permission_service() {
+    let project = tempfile::tempdir().expect("project");
+    let target = project.path().join("notes.txt");
+    std::fs::write(&target, "hello").expect("write target");
+
+    async fn run_walk_check(refuse: bool, project: &Path, target: &Path) -> bool {
+        let session: Arc<dyn SessionManager> = Arc::new(TestSession(
+            if refuse { "refuse-on" } else { "refuse-off" }.into(),
+        ));
+        let ctx = context(Arc::clone(&session), project);
+        let runtime = ExtensionRuntime::default();
+        runtime.bind_session_actions(Arc::new(Actions));
+        let scoped = runtime.registration_scope();
+        let mut profile = ExtensionSessionProfile::default();
+        if refuse {
+            profile
+                .session_context
+                .insert("approvals".into(), "refuse".into());
+        }
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("permission", project.into(), SourceInfo::default()),
+            profile,
+            EventBus::default(),
+            scoped.clone(),
+        );
+        PermissionSystem.register(&mut api);
+        scoped.set_flag("permission-preset", FlagValue::String("ask".into()));
+        scoped.commit_registration().expect("commit");
+        let handlers = api.registered.handlers[&EventKind::SessionStart].clone();
+        let mut start = ExtensionEvent::SessionStart(maho_ext_api::SessionStartEvent {
+            sizes_only: false,
+            reason: maho_ext_api::SessionReason::Startup,
+            initial_model_provenance: None,
+            previous_session_file: None,
+            attended: None,
+        });
+        for handler in handlers {
+            handler(&mut start, &ctx).await.expect("session start");
+        }
+        let policy = api
+            .registered
+            .filesystem_policies
+            .first()
+            .expect("walk-entry filesystem policy");
+        let excludes = policy
+            .excludes_entry
+            .as_ref()
+            .expect("excludes_entry callback");
+        excludes(target, "grep")
+    }
+
+    assert!(
+        !run_walk_check(false, project.path(), &target).await,
+        "without approvals=refuse, an Ask rule does not exclude the walked entry"
+    );
+    assert!(
+        run_walk_check(true, project.path(), &target).await,
+        "with approvals=refuse wired at SessionStart, Ask converts to Deny and excludes the entry"
+    );
+}

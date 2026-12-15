@@ -12,9 +12,12 @@
 //!   `deliveries: "refuse"` a busy session (any `turn_active` blocker) that holds an admitted delivery not yet
 //!   written is refused `work_pending` before anything is interrupted: its work would still read those deliveries,
 //!   and the caller decides whether to drop them (senpi#7004). An idle session's unwritten deliveries are stranded,
-//!   so they are handed back in either mode. `interrupt` aborts the run and bash and waits (bounded) before the
-//!   final check; a delivery the aborted run left queued is handed back unwritten (`dropped.deliveries`), so an
-//!   interrupted run never pins its session (oh-my-openagent#14169).
+//!   so unticketed ones are handed back in either mode, while a delivery whose custody was retained before
+//!   its positive receipt (senpi#7513) stays queued and replays on the reopen even if no turn wrote it. The
+//!   unload hand-back is the one unload path (`take_queued_deliveries_for_unload` on the session), so a
+//!   delivery is never both handed back and replayed. `interrupt` aborts the run and bash and waits (bounded)
+//!   before the final check; a delivery the aborted run left queued is handed back unwritten
+//!   (`dropped.deliveries`), so an unticketed delivery never pins its session (oh-my-openagent#14169).
 //! - `extension_work`: a published wake source other than child tasks (background terminal jobs, non-persistent
 //!   monitors, detached eval cells, a pending question). The teardown stops that work and a reopen does not bring it
 //!   back, so only `force` unloads past it; the refusal names the sources. Work its source reports restorable

@@ -20,6 +20,7 @@ pub mod external_spellings;
 pub mod internal_tools;
 pub mod non_interactive;
 pub mod parsers;
+pub mod path_facts;
 pub mod preset_registry;
 pub mod prompt;
 pub mod read_permission;
@@ -325,7 +326,21 @@ impl Extension for PermissionSystem {
                 let rt = runtime.clone();
                 registry.set_definition_resolver(Arc::new(move |name: &str| rt.live_tool_definition(name)));
                 let active_preset=types::ActivePermissionPreset{name:preset_in_force,layer:resolved.preset_layer};
-                *lock_state(&state)=Some(SessionPolicy{service:service::PermissionService::with_preset(rules.clone(),approved,events::PermissionEventEmitter{bus},Some(active_preset)).with_store_paths(&ctx.agent_dir,&ctx.cwd),registry,preset_bound,initial_approved,cwd:ctx.cwd.clone()});
+    let mut service = service::PermissionService::with_preset(
+                    rules.clone(),
+                    approved,
+                    events::PermissionEventEmitter { bus },
+                    Some(active_preset),
+                )
+                .with_store_paths(&ctx.agent_dir, &ctx.cwd);
+                service.set_refuse_approvals(opener_refuses_approvals);
+                *lock_state(&state) = Some(SessionPolicy {
+                    service,
+                    registry,
+                    preset_bound,
+                    initial_approved,
+                    cwd: ctx.cwd.clone(),
+                });
                 let previous=retirement.lock().expect("dispatch retirement lock").replace(dispatch::register_dispatch_authorizer(&ctx.session_manager,authorizer));
                 if let Some(previous)=previous{previous.retire();}
                 if let Some(notice)=&resolved.notice{ctx.ui.notify(notice,maho_ext_api::NotificationType::Warning);}

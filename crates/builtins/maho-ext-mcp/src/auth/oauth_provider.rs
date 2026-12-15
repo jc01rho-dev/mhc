@@ -111,6 +111,9 @@ pub struct McpOAuthProvider {
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
     pub client_metadata_url: Option<String>,
+    /// `oauth.authServerMetadataUrl`: an authorization server metadata document used instead of discovery
+    /// (senpi#7855 D-13).
+    pub auth_server_metadata_url: Option<String>,
     /// `oauth.clientRegistration`: `cimd` refuses a server without metadata-document support, `dcr` never uses the
     /// configured document.
     pub client_registration: Option<crate::config_schema::ClientRegistration>,
@@ -149,6 +152,7 @@ impl McpOAuthProvider {
             client_id: None,
             client_secret: None,
             client_metadata_url: None,
+            auth_server_metadata_url: None,
             client_registration: None,
             require_registered_redirect: false,
             client_name: None,

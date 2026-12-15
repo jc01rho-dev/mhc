@@ -5,8 +5,10 @@ use super::{
     token_store::McpAuthorizationFlow,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+/// Every request to the authorization server ends within this bound (senpi#7859).
+pub const OAUTH_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 // Arc-wrapped payloads keep the error cloneable for the cross-caller refresh
 // single-flight (oauth-refresh.ts shares one in-flight promise with every caller).
 #[derive(Debug, Clone, thiserror::Error)]
@@ -80,6 +82,17 @@ pub fn normalize_resource_url(server_url: &str) -> String {
         text.pop();
     }
     text
+}
+/// Cache/inflight key for a discovery result. A configured
+/// `oauth.authServerMetadataUrl` document never shares a key with the ordinary
+/// discovery path (or with a different metadata URL), so a configured document
+/// cannot be served from, or leaked into, the generic discovery entry.
+pub fn discovery_cache_key(server_url: &str, metadata_url: Option<&str>) -> String {
+    let base = normalize_resource_url(server_url);
+    match metadata_url {
+        Some(metadata_url) => format!("{base}\u{001f}configured:{metadata_url}"),
+        None => base,
+    }
 }
 /// The RFC 8707 resource indicator for one MCP server, sent byte for byte on every authorization, code
 /// exchange, refresh and client-credentials request. `Some` when the protected resource metadata names one;
@@ -249,14 +262,106 @@ pub fn reset_discovery_cache() {
     locked(&DISCOVERY_INFLIGHT).clear();
     locked(&CHALLENGE_METADATA).clear();
 }
-/// A resource metadata URL a 401 challenge names is fetched as written, so it must not travel in the clear:
-/// https, or http on a loopback host (upstream `trustedMetadataUrl`).
+/// A metadata URL (named by a 401 challenge or by the configured `oauth.authServerMetadataUrl`) is trusted as
+/// written, so it must not travel in the clear: https, or http on a loopback host (upstream `trustedMetadataUrl`).
 fn trusted_metadata_url(value: &str) -> bool {
     url::Url::parse(value).is_ok_and(|url| {
         url.scheme() == "https"
             || (url.scheme() == "http"
                 && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
     })
+}
+/// The authorization server metadata document `oauth.authServerMetadataUrl` names, used instead of discovery
+/// (senpi#7855 D-13): its `issuer` becomes the grant's issuer, and the server URL names the protected resource so
+/// no protected-resource lookup runs later.
+async fn configured_authorization_server(
+    server_url: &str,
+    metadata_url: &str,
+    client: &reqwest::Client,
+    require_https: bool,
+) -> Result<OAuthServerInfo, OAuthRequestError> {
+    if !trusted_metadata_url(metadata_url) {
+        return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
+            OAuthFailureKind::NeedsAuth,
+            format!(
+                "oauth.authServerMetadataUrl must be https, or http on a loopback host: {metadata_url}"
+            ),
+        ))));
+    }
+    let unreachable = |reason: String| {
+        OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
+            OAuthFailureKind::Transient,
+            format!(
+                "Authorization server metadata at {metadata_url} could not be read ({reason})."
+            ),
+        )))
+    };
+    let response = client
+        .get(metadata_url)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .map_err(|error| unreachable(error.to_string()))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+    {
+        return Err(unreachable(format!("HTTP {}", status.as_u16())));
+    }
+    let invalid = || {
+        OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
+            OAuthFailureKind::NeedsAuth,
+            format!(
+                "oauth.authServerMetadataUrl {metadata_url} is not a valid authorization server metadata document with an https (or loopback) issuer."
+            ),
+        )))
+    };
+    if !response.status().is_success() {
+        return Err(invalid());
+    }
+    let document = response.json::<Value>().await.map_err(|_| invalid())?;
+    let issuer = document
+        .get("issuer")
+        .and_then(Value::as_str)
+        .filter(|issuer| trusted_metadata_url(issuer))
+        .ok_or_else(invalid)?
+        .to_owned();
+    for field in ["authorization_endpoint", "token_endpoint"] {
+        if document
+            .get(field)
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return Err(invalid());
+        }
+    }
+    if require_https {
+        validate_info_https(
+            server_url,
+            &OAuthServerInfo {
+                authorization_server_url: issuer.clone(),
+                authorization_server_metadata: document.clone(),
+                resource_metadata: Value::Null,
+            },
+        )?;
+    }
+    Ok(OAuthServerInfo {
+        authorization_server_url: issuer.clone(),
+        authorization_server_metadata: document,
+        resource_metadata: json!({"resource": server_resource_url(server_url), "authorization_servers": [issuer]}),
+    })
+}
+/// The server URL without its fragment (RFC 8707 section 2). `url::Url` normalises the text (a trailing slash on
+/// an empty path, percent-encoding and case), so this is the parsed form, not the bytes as configured.
+fn server_resource_url(server_url: &str) -> String {
+    match url::Url::parse(server_url) {
+        Ok(mut url) => {
+            url.set_fragment(None);
+            url.to_string()
+        }
+        Err(_) => server_url.to_owned(),
+    }
 }
 fn check_https(url: &str, label: &str) -> Result<(), OAuthRequestError> {
     match url::Url::parse(url) {
@@ -293,7 +398,62 @@ pub async fn discover(
     client: &reqwest::Client,
 ) -> Result<OAuthServerInfo, OAuthRequestError> {
     let server_url = provider.store.server_url.clone();
-    let key = normalize_resource_url(&server_url);
+    // `oauth.authServerMetadataUrl` replaces both discovery lookups (senpi#7855 D-13). Its document is cached under
+    // a key that carries the metadata URL, never under the ordinary discovery key, so a configured document cannot
+    // be served from, or leaked into, the generic discovery entry.
+    if let Some(metadata_url) = provider.auth_server_metadata_url.clone() {
+        let key = discovery_cache_key(&server_url, Some(&metadata_url));
+        if let Some(info) = locked(&DISCOVERY_CACHE).get(&key).cloned() {
+            if provider.require_https {
+                validate_info_https(&server_url, &info)?;
+            }
+            return Ok(info);
+        }
+        let shared = {
+            let mut inflight = locked(&DISCOVERY_INFLIGHT);
+            match inflight.get(&key) {
+                Some((_, existing)) => existing.clone(),
+                None => {
+                    let id = NEXT_FLIGHT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let (fetch_url, http, flight_key, require_https) = (
+                        server_url.clone(),
+                        client.clone(),
+                        key.clone(),
+                        provider.require_https,
+                    );
+                    let shared: InfoFuture =
+                        futures::FutureExt::shared(futures::FutureExt::boxed(async move {
+                            let result = configured_authorization_server(
+                                &fetch_url,
+                                &metadata_url,
+                                &http,
+                                require_https,
+                            )
+                            .await;
+                            if let Ok(info) = &result {
+                                locked(&DISCOVERY_CACHE).insert(flight_key.clone(), info.clone());
+                            }
+                            let mut inflight = locked(&DISCOVERY_INFLIGHT);
+                            if inflight
+                                .get(&flight_key)
+                                .is_some_and(|(current, _)| *current == id)
+                            {
+                                inflight.remove(&flight_key);
+                            }
+                            result
+                        }));
+                    inflight.insert(key, (id, shared.clone()));
+                    shared
+                }
+            }
+        };
+        let info = shared.await?;
+        if provider.require_https {
+            validate_info_https(&server_url, &info)?;
+        }
+        return Ok(info);
+    }
+    let key = discovery_cache_key(&server_url, None);
     let cached = locked(&DISCOVERY_CACHE).get(&key).cloned();
     if let Some(info) = cached {
         if provider.require_https {
@@ -345,6 +505,7 @@ async fn get_metadata(
 ) -> Result<reqwest::Response, OAuthRequestError> {
     Ok(client
         .get(url)
+        .timeout(OAUTH_REQUEST_TIMEOUT)
         .header("accept", "application/json")
         .header("mcp-protocol-version", "2025-11-25")
         .send()
@@ -511,7 +672,10 @@ pub async fn trusted_discover(
     ) {
         Ok(issuer) => Ok((info, issuer)),
         Err(error) => {
-            locked(&DISCOVERY_CACHE).remove(&normalize_resource_url(&provider.store.server_url));
+            locked(&DISCOVERY_CACHE).remove(&discovery_cache_key(
+                &provider.store.server_url,
+                provider.auth_server_metadata_url.as_deref(),
+            ));
             Err(OAuthRequestError::Flow(error))
         }
     }
@@ -523,7 +687,10 @@ pub async fn trusted_discovery_state(
     provider: &McpOAuthProvider,
 ) -> Result<Option<(OAuthServerInfo, String)>, OAuthRequestError> {
     let Some(info) = locked(&DISCOVERY_CACHE)
-        .get(&normalize_resource_url(&provider.store.server_url))
+        .get(&discovery_cache_key(
+            &provider.store.server_url,
+            provider.auth_server_metadata_url.as_deref(),
+        ))
         .cloned()
     else {
         return Ok(None);
@@ -573,6 +740,7 @@ pub async fn assert_authorization_response_issuer(
         ))),
     }
 }
+#[derive(Debug)]
 pub struct BeginAuthResult {
     pub authorized: bool,
     pub authorization_url: Option<url::Url>,
@@ -638,6 +806,7 @@ async fn begin_authorization_inner(
                 })?;
             let registered = client
                 .post(endpoint)
+                .timeout(OAUTH_REQUEST_TIMEOUT)
                 .json(&provider.client_metadata())
                 .send()
                 .await?
@@ -922,7 +1091,8 @@ pub async fn finish_authorization(
             Ok(())
         }
         Err(OAuthRequestError::Flow(error))
-            if error.oauth_kind == OAuthFailureKind::InvalidGrant =>
+            if error.oauth_kind == OAuthFailureKind::InvalidGrant
+                || super::oauth_errors::refused_authorization_code(&error) =>
         {
             // A refused code is spent; a refused client cannot sign in again. Stored tokens are another grant's.
             if oauth_error_is_rejected_client(&error) {
@@ -938,13 +1108,18 @@ pub async fn finish_authorization(
                     Some(verifier.as_str()),
                 )
                 .await?;
-            Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
+            let mut expired = OAuthFlowError::new(
                 OAuthFailureKind::ExpiredCode,
                 format!(
                     "MCP server {} authorization code was rejected or expired; restart with /mcp auth-start {}.",
                     provider.store.server_name, provider.store.server_name
                 ),
-            ))))
+            );
+            // The server's own code and description stay readable on the reported failure (senpi#7859).
+            if let Some(code) = error.oauth_error.clone() {
+                expired = expired.with_oauth_code(code, error.oauth_error_description.as_deref());
+            }
+            Err(OAuthRequestError::Flow(Box::new(expired)))
         }
         Err(error) => Err(error),
     }
@@ -953,7 +1128,18 @@ pub async fn request_tokens(
     client: &reqwest::Client,
     info: &OAuthServerInfo,
     client_info: &Value,
+    form: Vec<(String, String)>,
+) -> Result<OAuthTokens, OAuthRequestError> {
+    request_tokens_with_timeout(client, info, client_info, form, OAUTH_REQUEST_TIMEOUT).await
+}
+/// `request_tokens` under a caller-chosen bound (senpi#7859): a test proves the bound with a server that never
+/// answers, instead of reading the bound out of the source.
+pub async fn request_tokens_with_timeout(
+    client: &reqwest::Client,
+    info: &OAuthServerInfo,
+    client_info: &Value,
     mut form: Vec<(String, String)>,
+    timeout: std::time::Duration,
 ) -> Result<OAuthTokens, OAuthRequestError> {
     let endpoint = info
         .authorization_server_metadata
@@ -1018,31 +1204,27 @@ pub async fn request_tokens(
     let body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(&form)
         .finish();
-    let response = request.body(body).send().await?;
+    // senpi#7859: every authorization-server request ends within this bound (connecting through the body), so an
+    // unresponsive server cannot hold the cross-process token lock.
+    let response = request.timeout(timeout).body(body).send().await?;
     let status = response.status();
     let body = response.json::<Value>().await?;
     if !status.is_success() {
-        let code = body
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("token_error");
-        let kind = if [
-            "invalid_grant",
-            "invalid_token",
-            "invalid_client",
-            "unauthorized_client",
-        ]
-        .contains(&code)
-        {
-            OAuthFailureKind::InvalidGrant
-        } else {
-            OAuthFailureKind::Transient
+        // senpi#7859: the RFC 6749 section 5.2 `error` of the answer decides what a refusal drops; an answer that
+        // carries none (a proxy error page, a status-only 5xx) is a transient failure, never a refusal.
+        let code = body.get("error").and_then(Value::as_str);
+        let description = body.get("error_description").and_then(Value::as_str);
+        let kind = super::oauth_errors::classify_token_endpoint_failure(&body).into();
+        // The message stays the bare code so nothing downstream has to parse text for it; the server's own
+        // description travels beside it in `oauth_error_description`.
+        let failure = match code {
+            Some(code) => OAuthFlowError::new(kind, code).with_oauth_code(code, description),
+            // No RFC 6749 code: a status-only answer is the server being unavailable, never a refusal.
+            None => OAuthFlowError::new(
+                OAuthFailureKind::Transient,
+                format!("token endpoint answered {status}"),
+            ),
         };
-        let mut failure = OAuthFlowError::new(kind, code);
-        if let Some(named) = body.get("error").and_then(Value::as_str) {
-            failure = failure
-                .with_oauth_code(named, body.get("error_description").and_then(Value::as_str));
-        }
         return Err(OAuthRequestError::Flow(Box::new(failure)));
     }
     Ok(serde_json::from_value(body)?)

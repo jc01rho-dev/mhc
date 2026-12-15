@@ -34,8 +34,12 @@ async fn settle_move(options: &FinishMoveOptions<'_>) -> Result<FinishOutcome, S
         ..
     } = options;
     if super::path_exists(bundle_dir).await {
-        let manifest = super::bundle::read_manifest(bundle_dir).map_err(|e| e.to_string())?;
-        if manifest.move_id != *move_id {
+        // An export that failed before its manifest leaves a bundle directory with nothing to read; the record is
+        // then the only copy of the input this move took, so a missing or unreadable manifest is not a reason to
+        // fail here (senpi#7262).
+        if let Ok(manifest) = super::bundle::read_manifest(bundle_dir)
+            && manifest.move_id != *move_id
+        {
             return Err(format!(
                 "move_mismatch: the kept bundle belongs to {} not {move_id}",
                 manifest.move_id
@@ -55,7 +59,7 @@ async fn settle_move(options: &FinishMoveOptions<'_>) -> Result<FinishOutcome, S
                     && e["customType"] == SESSION_RECLAIMED
                     && e["data"]["move_id"] == *move_id
             }) {
-                requeue_dropped_input(session_file, bundle_dir).await?;
+                requeue_dropped_input(session_file, bundle_dir, move_id).await?;
             }
             discard_move_files(session_file, bundle_dir, move_id).await?;
             return Ok(FinishOutcome {
@@ -141,18 +145,40 @@ fn held_by_move(entries: &[serde_json::Value], move_id: &str) -> bool {
 }
 async fn take_back(file: &Path, bundle: &Path, mut data: serde_json::Value) -> Result<(), String> {
     data["reclaimed_at"] = json!(crate::session_manager::now_iso_millis());
-    super::append_custom(file, SESSION_RECLAIMED, data).await?;
+    super::append_custom(file, SESSION_RECLAIMED, data.clone()).await?;
     move_step(MoveStep::FinishRecorded)?;
-    requeue_dropped_input(file, bundle).await
+    let move_id = data["move_id"].as_str().unwrap_or_default();
+    requeue_dropped_input(file, bundle, move_id).await
 }
 async fn discard_move_files(file: &Path, bundle: &Path, move_id: &str) -> Result<(), String> {
     super::remove(bundle).await?;
-    super::remove(&super::extension_state::outgoing_state_dir(file, move_id)?).await
+    super::remove(&super::extension_state::outgoing_state_dir(file, move_id)?).await?;
+    super::dropped_input_record::remove_dropped_input_record(file, move_id, None).await
 }
-pub async fn requeue_dropped_input(file: &Path, bundle: &Path) -> Result<(), String> {
-    if !super::path_exists(bundle).await {
+pub async fn requeue_dropped_input(
+    file: &Path,
+    bundle: &Path,
+    move_id: &str,
+) -> Result<(), String> {
+    if super::path_exists(bundle).await
+        && let Ok(manifest) = super::bundle::read_manifest(bundle)
+    {
+        let recorded =
+            super::dropped_input_record::read_dropped_input_record(file, &manifest.move_id)
+                .await
+                .map_err(|e| e.to_string())?;
+        if !recorded.is_empty() {
+            super::requeue::requeue_input(file, &manifest.move_id, &recorded).await?;
+            return Ok(());
+        }
+        super::requeue::requeue_input(file, &manifest.move_id, &manifest.dropped_user_messages)
+            .await?;
         return Ok(());
     }
-    let manifest = super::bundle::read_manifest(bundle).map_err(|e| e.to_string())?;
-    super::requeue::requeue_input(file, &manifest.move_id, &manifest.dropped_user_messages).await
+    // Bundle missing or unreadable: reclaim only this move's recorded input (senpi#7262). The move_id comes
+    // from the caller so a stale seal for another move never hands its messages back to this session.
+    let recorded = super::dropped_input_record::read_dropped_input_record(file, move_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    super::requeue::requeue_input(file, move_id, &recorded).await
 }

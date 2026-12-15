@@ -181,6 +181,27 @@ impl ModelConfig {
                 .get(id)
                 .is_some_and(|p| p.disabled == Some(true))
     }
+    /// senpi `keepingDisabledProvidersOf` (senpi#3503, senpi#7358): `self` rebuilt keeping `previous`'s disabled
+    /// providers, so a models.json that fails to load never re-enables a provider the last good config disabled.
+    /// A clean load is taken as written (it replaces), so this only carries previous disables over a failed load.
+    pub fn keeping_disabled_providers_of(&self, previous: &ModelConfig) -> ModelConfig {
+        if self.error.is_none() {
+            return self.clone();
+        }
+        let mut disabled = previous.disabled_providers.clone();
+        for (provider_id, provider) in &previous.providers {
+            if provider.disabled == Some(true) {
+                disabled.insert(provider_id.clone());
+            }
+        }
+        ModelConfig {
+            providers: self.providers.clone(),
+            disabled_providers: disabled,
+            error: self.error.clone(),
+            warnings: self.warnings.clone(),
+            source: self.source.clone(),
+        }
+    }
     pub fn get_error(&self) -> Option<&str> {
         self.error.as_deref()
     }
@@ -192,6 +213,45 @@ impl ModelConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// senpi#3503 (#7358): a disabled provider stays disabled for every request and every refresh, and a
+    /// models.json that fails to load never silently re-enables it.
+    #[test]
+    fn a_failed_models_load_keeps_the_previous_disabled_providers() {
+        let good = ModelConfig::parse(
+            r#"{"providers":{"alpha":{"api":"openai-completions","baseUrl":"https://alpha.example.test"},"beta":{"api":"openai-completions","baseUrl":"https://beta.example.test"}},"disabledProviders":["alpha"]}"#,
+            "/tmp/models.json",
+        );
+        assert!(good.is_provider_disabled("alpha"));
+        assert!(!good.is_provider_disabled("beta"));
+        // A broken file keeps the previous holds.
+        let bad = ModelConfig::parse("{", "/tmp/models.json");
+        assert!(bad.get_error().is_some());
+        let kept = bad.keeping_disabled_providers_of(&good);
+        assert!(kept.is_provider_disabled("alpha"));
+        assert!(!kept.is_provider_disabled("beta"));
+        // A provider disabled through its own flag is kept as well.
+        let flagged = ModelConfig::parse(
+            r#"{"providers":{"alpha":{"api":"openai-completions","baseUrl":"https://alpha.example.test","disabled":true}}}"#,
+            "/tmp/models.json",
+        );
+        assert!(flagged.is_provider_disabled("alpha"));
+        let kept =
+            ModelConfig::parse("{", "/tmp/models.json").keeping_disabled_providers_of(&flagged);
+        assert!(kept.is_provider_disabled("alpha"));
+        // A clean load is taken as written: an explicit re-enable holds.
+        let clean = ModelConfig::parse(
+            r#"{"providers":{"alpha":{"api":"openai-completions","baseUrl":"https://alpha.example.test"},"beta":{"api":"openai-completions","baseUrl":"https://beta.example.test"}}}"#,
+            "/tmp/models.json",
+        );
+        assert!(
+            !clean
+                .keeping_disabled_providers_of(&good)
+                .is_provider_disabled("alpha")
+        );
+        // (kept only on a failed load; a clean load replaces.)
+        assert!(clean.get_error().is_none());
+    }
 
     /// oh-my-openagent#14414: an empty or whitespace-only models.json declares no providers, like a missing one.
     #[test]
@@ -218,5 +278,17 @@ mod tests {
                 .get_error()
                 .is_some_and(|error| error.contains("/tmp/models.json"))
         );
+    }
+
+    /// senpi#3503 (#7358): a legacy spelling in `disabledProviders` describes the same provider the registry
+    /// now holds under its canonical id, because the config normalizes both sides.
+    #[test]
+    fn a_legacy_spelling_in_disabled_providers_disables_the_canonical_provider() {
+        let config = ModelConfig::parse(
+            r#"{"providers":{},"disabledProviders":["openai-codex"]}"#,
+            "/tmp/models.json",
+        );
+        assert!(config.get_error().is_none());
+        assert!(config.is_provider_disabled("chatgpt-subscription"));
     }
 }

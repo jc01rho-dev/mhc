@@ -32,6 +32,10 @@ struct Idp {
     registrations: usize,
     token_refusal: Option<String>,
     requests: Vec<(String, String)>,
+    /// RFC 6749 section 5.2 `error` the token endpoint answers a refresh with (senpi#7859).
+    token_error: Option<&'static str>,
+    /// Answer the token endpoint with a failure that names no RFC 6749 `error`: a proxy error page, not a refusal.
+    token_failure_without_code: bool,
 }
 type Shared = Arc<Mutex<Idp>>;
 
@@ -68,6 +72,22 @@ async fn handle(State(idp): State<Shared>, uri: Uri, body: String) -> Response {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": code, "error_description": "refused by the test server"})),
+        )
+            .into_response();
+    }
+    if path.ends_with("/token")
+        && let Some(error) = idp.token_error
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":error,"error_description":"refused by the fixture"})),
+        )
+            .into_response();
+    }
+    if path.ends_with("/token") && idp.token_failure_without_code {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"message":"upstream authorization server unavailable"})),
         )
             .into_response();
     }
@@ -519,10 +539,8 @@ fn refresh_requests(fixture: &Fixture) -> usize {
         .count()
 }
 fn refresh_manager(fixture: &Fixture) -> McpRefreshManager {
-    McpRefreshManager::new(
-        Arc::new(fixture.provider(Some("static-client"))),
-        fixture.client.clone(),
-    )
+    // A dynamic registration, so the refresh uses the stored registration the test asserts on.
+    McpRefreshManager::new(Arc::new(fixture.provider(None)), fixture.client.clone())
 }
 async fn sign_in(fixture: &Fixture) {
     sign_in_as(fixture, Some("static-client")).await
@@ -1478,4 +1496,175 @@ async fn a_refused_staged_client_is_dropped_by_a_finisher_that_is_not_in_flight(
     let record = fixture.store().read().unwrap().unwrap();
     assert!(record.pending_client_info.is_none());
     assert_eq!(record.client_info, signed_in.client_info);
+}
+/// senpi#7859 (`oauth-refresh-classification.test.ts`): what a refused refresh drops follows the RFC 6749 section 5.2
+/// code. A spent grant loses its tokens and keeps the registration; a refused client loses both; any other refusal
+/// keeps the record and asks for a new sign-in; a temporary failure is retried and drops nothing.
+#[tokio::test]
+async fn a_refused_refresh_drops_only_what_its_rfc_code_says() {
+    for (code, expect_kind, keeps_client, keeps_tokens) in [
+        ("invalid_grant", OAuthFailureKind::InvalidGrant, true, false),
+        ("invalid_token", OAuthFailureKind::InvalidGrant, true, false),
+        ("invalid_client", OAuthFailureKind::NeedsAuth, false, false),
+        (
+            "unauthorized_client",
+            OAuthFailureKind::NeedsAuth,
+            false,
+            false,
+        ),
+        ("invalid_request", OAuthFailureKind::NeedsAuth, true, true),
+        (
+            "temporarily_unavailable",
+            OAuthFailureKind::Transient,
+            true,
+            true,
+        ),
+    ] {
+        let fixture = fixture().await;
+        sign_in_registered(&fixture).await;
+        let signed_in = fixture.store().read().unwrap().expect("signed in");
+        assert!(signed_in.client_info.is_some(), "{code}: a registration");
+        expire_soon(&fixture, |_| {});
+        fixture.set(|idp| idp.token_error = Some(code));
+
+        let refused = refresh_manager(&fixture).refresh().await;
+        let Err(OAuthRequestError::Flow(error)) = refused else {
+            panic!("{code}: expected a refusal");
+        };
+        assert_eq!(error.oauth_kind, expect_kind, "{code}");
+        assert_eq!(
+            error.terminal,
+            expect_kind != OAuthFailureKind::Transient,
+            "{code}"
+        );
+        if expect_kind != OAuthFailureKind::Transient {
+            // The server's own code is a structured field and still named in the message.
+            assert_eq!(error.oauth_error.as_deref(), Some(code), "{code}");
+            assert!(
+                error.error.message.contains(code),
+                "{code}: the code stays in the message: {}",
+                error.error.message
+            );
+        }
+
+        let record = fixture
+            .store()
+            .read()
+            .unwrap()
+            .expect("{code}: the record stays");
+        if keeps_client {
+            assert_eq!(
+                record.client_info, signed_in.client_info,
+                "{code}: the registration survives"
+            );
+        } else {
+            assert!(
+                record.client_info.is_none(),
+                "{code}: a refused client cannot sign in again"
+            );
+        }
+        if keeps_tokens {
+            assert_eq!(
+                record.refresh_token, signed_in.refresh_token,
+                "{code}: the grant is untouched"
+            );
+            assert_eq!(record.access_token, signed_in.access_token, "{code}");
+        } else {
+            assert!(record.refresh_token.is_none(), "{code}: the grant is spent");
+            assert!(record.access_token.is_none(), "{code}");
+        }
+    }
+}
+
+/// senpi#7859: an answer whose `error_description` never becomes part of the code, and a status-only answer is
+/// transient rather than a refusal that needs a new sign-in.
+#[tokio::test]
+async fn a_refusal_keeps_its_description_beside_the_code_and_a_status_only_answer_is_transient() {
+    // Two fixtures in one test: neither local may be called `fixture`, or its own initializer (and the second one)
+    // would resolve to the local binding instead of the constructor (`fixture()`).
+    let refused = fixture().await;
+    sign_in_registered(&refused).await;
+    expire_soon(&refused, |_| {});
+    refused.set(|idp| idp.token_error = Some("invalid_request"));
+
+    let Err(OAuthRequestError::Flow(error)) = refresh_manager(&refused).refresh().await else {
+        panic!("expected a refusal");
+    };
+    assert_eq!(error.oauth_error.as_deref(), Some("invalid_request"));
+    assert_eq!(
+        error.oauth_error_description.as_deref(),
+        Some("refused by the fixture")
+    );
+
+    // An answer that names no RFC 6749 code is the server being unavailable, not a refusal: it is retried and keeps
+    // the grant.
+    let status_only = fixture().await;
+    sign_in_registered(&status_only).await;
+    let signed_in = status_only.store().read().unwrap().expect("signed in");
+    expire_soon(&status_only, |_| {});
+    status_only.set(|idp| idp.token_failure_without_code = true);
+    let Err(OAuthRequestError::Flow(error)) = refresh_manager(&status_only).refresh().await else {
+        panic!("expected a refusal");
+    };
+    assert_eq!(error.oauth_kind, OAuthFailureKind::Transient);
+    assert!(!error.terminal);
+    assert_eq!(error.oauth_error, None, "an answer with no code names none");
+    let record = status_only
+        .store()
+        .read()
+        .unwrap()
+        .expect("the record stays");
+    assert_eq!(record.refresh_token, signed_in.refresh_token);
+}
+
+/// senpi#7859: the code exchange now classifies the server's answer by its raw RFC 6749 section 5.2 `error` instead of
+/// only an `errorCode`-shaped value, so `invalid_grant` no longer reads as a transient failure the flow retries. A
+/// refused exchange still retires the code and keeps the registration, for every terminal code.
+#[tokio::test]
+async fn a_refused_code_exchange_reads_the_servers_rfc_code() {
+    for code in [
+        "invalid_grant",
+        "invalid_token",
+        "invalid_client",
+        "unauthorized_client",
+    ] {
+        let fixture = fixture().await;
+        let mut provider = fixture.provider(Some("static-client"));
+        let begin = begin_authorization(&mut provider, &fixture.client)
+            .await
+            .unwrap();
+        let state = begin
+            .authorization_url
+            .unwrap()
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        fixture.set(|idp| idp.token_error = Some(code));
+
+        let refused = complete_authorization(
+            &mut provider,
+            &format!("http://127.0.0.1:8123/callback?code=code&state={state}"),
+            &fixture.client,
+        )
+        .await;
+        let Err(OAuthRequestError::Flow(error)) = refused else {
+            panic!("{code}: expected a refusal");
+        };
+        // Before senpi#7859 an `error`-only body read as Transient here, so the refusal was retried instead of retired.
+        assert_eq!(
+            error.oauth_kind,
+            OAuthFailureKind::ExpiredCode,
+            "{code}: a refused exchange retires the code"
+        );
+        assert!(error.terminal, "{code}");
+        // ... and the server's own answer stays readable on the reported failure.
+        assert_eq!(error.oauth_error.as_deref(), Some(code), "{code}");
+        assert_eq!(
+            error.oauth_error_description.as_deref(),
+            Some("refused by the fixture"),
+            "{code}"
+        );
+    }
 }

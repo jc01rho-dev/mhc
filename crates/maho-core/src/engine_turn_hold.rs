@@ -376,6 +376,11 @@ impl EngineTurnHold {
         self.notices.notice_count()
     }
 
+    /// senpi `peerDeliveryIds`: the distinct peer deliveries held now, oldest first (senpi#7588).
+    pub fn peer_delivery_ids(&self) -> Vec<String> {
+        self.notices.peer_delivery_ids()
+    }
+
     pub fn holds(&self) -> Vec<SessionHold> {
         let sources = self.sources();
         self.records

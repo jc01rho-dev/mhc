@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 pub const EXTENSION_STATE_PAYLOAD: &str = "extension-state";
 pub const MOVED_STATE_RESTORED: &str = "session_move_state_restored";
 pub const STATE_ATTEMPT_FIELD: &str = "state_attempt";
+pub const MOVE_STATE: &str = ".move-state";
 fn new_attempt() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..16].to_owned()
 }
@@ -30,7 +31,7 @@ pub fn moved_state_dir(file: &Path, move_id: &str) -> Result<PathBuf, String> {
             checked(move_id)?
         )))
 }
-fn sealed_attempt(entries: &[Value], move_id: &str) -> Option<String> {
+pub fn sealed_attempt(entries: &[Value], move_id: &str) -> Option<String> {
     entries
         .iter()
         .rev()

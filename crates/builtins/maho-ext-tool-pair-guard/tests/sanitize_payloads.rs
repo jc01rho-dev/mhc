@@ -83,6 +83,82 @@ fn chat_preserves_input_when_changed() {
     assert_ne!(result, before);
     assert_eq!(payload, before);
 }
+/// The Mistral adapter hands hooks its pre-wire payload with `toolCalls` and `toolCallId`, and serializes them
+/// as `tool_calls` and `tool_call_id`, a present camelCase key replacing the snake_case one (senpi 11c1a7f1cc).
+fn mistral_read(id: &str) -> Value {
+    json!({"id":id,"type":"function","function":{"name":"read","arguments":"{}"}})
+}
+#[test]
+fn chat_keeps_a_camel_case_result_paired_with_its_camel_case_call() {
+    let payload = json!({"messages":[
+        {"role":"user","content":"count the lines"},
+        {"role":"assistant","content":"","toolCalls":[mistral_read("abc123def")]},
+        {"role":"tool","toolCallId":"abc123def","name":"read","content":[{"type":"text","text":"45"}]}
+    ]});
+    assert_eq!(chat(&payload), payload);
+}
+#[test]
+fn chat_answers_a_camel_case_call_without_a_result_in_the_camel_case_form() {
+    let call = json!({"role":"assistant","content":"","toolCalls":[mistral_read("abc123def")]});
+    let user = json!({"role":"user","content":"continue"});
+    let payload = json!({"messages":[call.clone(), user.clone()]});
+    assert_eq!(
+        chat(&payload)["messages"],
+        json!([
+            call,
+            {"role":"tool","toolCallId":"abc123def","content":"Tool output unavailable (interrupted before result)"},
+            user
+        ])
+    );
+}
+/// A replayed history can declare the same id twice in one assistant message.
+#[test]
+fn chat_keeps_one_result_per_declaration_when_a_call_id_repeats() {
+    let payload = json!({"messages":[
+        {"role":"assistant","content":"","toolCalls":[mistral_read("abc123def"),mistral_read("abc123def")]},
+        {"role":"tool","toolCallId":"abc123def","content":"first"},
+        {"role":"tool","toolCallId":"abc123def","content":"second"}
+    ]});
+    assert_eq!(chat(&payload), payload);
+}
+#[test]
+fn chat_pairs_against_the_camel_case_calls_when_a_message_carries_both_spellings() {
+    let payload = json!({"messages":[
+        {"role":"assistant","content":"","tool_calls":[mistral_read("aaa111aaa")],"toolCalls":[mistral_read("bbb222bbb")]},
+        {"role":"tool","toolCallId":"bbb222bbb","content":"45"}
+    ]});
+    assert_eq!(chat(&payload), payload);
+}
+#[test]
+fn chat_reads_the_camel_case_id_of_a_result_that_carries_both_spellings() {
+    let call = json!({"role":"assistant","content":"","toolCalls":[mistral_read("abc123def")]});
+    let payload = json!({"messages":[
+        call.clone(),
+        {"role":"tool","tool_call_id":"abc123def","toolCallId":null,"content":"45"}
+    ]});
+    assert_eq!(
+        chat(&payload)["messages"],
+        json!([
+            call,
+            {"role":"tool","toolCallId":"abc123def","content":"Tool output unavailable (interrupted before result)"}
+        ])
+    );
+}
+/// The guard runs whatever the session model's api: compaction can send a session's history to a Mistral model.
+#[test]
+fn the_guard_keeps_mistral_tool_results_and_drops_only_the_orphan() {
+    let call = json!({"role":"assistant","content":"","toolCalls":[mistral_read("abc123def")]});
+    let result = json!({"role":"tool","toolCallId":"abc123def","content":"45"});
+    let payload = json!({"messages":[
+        call.clone(),
+        result.clone(),
+        {"role":"tool","toolCallId":"orphan0000","content":"stale"}
+    ]});
+    assert_eq!(
+        maho_ext_tool_pair_guard::sanitize_payload(&payload)["messages"],
+        json!([call, result])
+    );
+}
 #[test]
 fn responses_without_input_when_chat_payload() {
     let payload = json!({"messages":[]});
