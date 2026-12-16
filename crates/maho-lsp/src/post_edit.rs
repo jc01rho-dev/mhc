@@ -89,7 +89,8 @@ impl PostMutationHook for LspDiagnosticsHook {
             // PERF-DIVERGENCE(pi-lsp-client src/lsp/post-edit-diagnostics.ts): checks one file at
             // a time; this port keeps up to DIAGNOSTICS_CONCURRENCY files in flight and appends
             // the blocks in file order.
-            let reports = in_file_order(&mutation.files, |file| {
+            let reports = in_file_order(mutation.files.len(), |index| {
+                let file = &mutation.files[index];
                 let tools = &self.tools;
                 let cwd = &mutation.cwd;
                 async move { tools.diagnostics(cwd, file, Some("error")).await }
