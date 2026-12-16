@@ -318,7 +318,11 @@ mod tests {
     /// writable first, the memory root is read-only again and the run paths are writable again.
     #[test]
     fn reflection_child_layout_keeps_the_store_read_only_but_the_run_paths_writable() {
+        // The layout is compared as canonical paths, so the temporary directory is canonical
+        // too (macOS hands out a `/var` path whose target is `/private/var`).
         let root = tempfile::tempdir().unwrap();
+        let canonical_root = root.path().canonicalize().unwrap();
+        let root = tempfile::tempdir_in(canonical_root).unwrap();
         let memory = root.path().join(".omo/memory");
         let worktree = memory.join("agents/p/runtime/worktrees/run-1");
         let repo = memory.join("agents/p/repo");
