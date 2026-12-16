@@ -250,7 +250,9 @@ project config can never choose a program.
 
 A second group is a safety control the user relies on, which a project could otherwise switch off:
 the sandbox and merge mode of memory reflection (`memory.reflection.sandbox`, `.merge`, and the
-same under `memory.agents.<name>`), the notices that memory was written and the soul edited, task
+same under `memory.agents.<name>`), the notices that memory was written and the soul edited
+(`memory.write_notice.enabled`, `memory.soul.edit_notice`, and the same under
+`memory.agents.<name>`), task
 isolation (`task.isolation.enabled`, `.apply`), the chord that stops computer use
 (`computer.stop_hotkey`), whether a session may rely on the host relay alone to stop
 (`computer.allow_host_relay_only_stop`), the computer audit trail (`computer.audit_log.enabled`)
