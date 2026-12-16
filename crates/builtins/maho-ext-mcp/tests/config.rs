@@ -524,7 +524,7 @@ fn an_untrusted_project_withholds_the_servers_of_every_project_mcp_file() {
     let agent_dir = root.path().join("agent");
     write(
         &agent_dir.join("mcp.json"),
-        json!({"mcpServers":{"global":{"command":"node"}}}),
+        json!({"settings":{"importConfigs":["claude"]},"mcpServers":{"global":{"command":"node"}}}),
     );
     write(
         &root.path().join(".omo/mcp.json"),

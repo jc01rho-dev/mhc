@@ -765,7 +765,7 @@ mod tests {
     }
 
     #[test]
-    fn a_root_mcp_json_gates_only_when_the_agent_dir_imports_claude() {
+    fn a_root_mcp_json_gates_whatever_the_agent_dir_imports() {
         let tmp = crate::test_support::isolated_tempdir();
         let home = tmp.path().join("home");
         let agent_dir = home.join(".omo/agent");
@@ -776,10 +776,14 @@ mod tests {
         let cwd_string = cwd.to_string_lossy().into_owned();
         let agent_string = agent_dir.to_string_lossy().into_owned();
         let home_string = home.to_string_lossy().into_owned();
-        // Without an agent mcp.json the project root .mcp.json is not a gated input.
+        // With no mcp.json in the agent dir, nothing is imported, so the root .mcp.json does not
+        // gate: it is reported once, below, as a SAFETY-DIVERGENCE path.
+        let found =
+            list_trust_gated_project_content(&cwd_string, &agent_string, Some(&home_string));
+        assert_eq!(found.len(), 1, "{found:?}");
         assert!(
-            list_trust_gated_project_content(&cwd_string, &agent_string, Some(&home_string))
-                .is_empty()
+            std::path::Path::new(&found[0]).ends_with(".mcp.json"),
+            "{found:?}"
         );
         std::fs::write(
             agent_dir.join("mcp.json"),
@@ -788,6 +792,7 @@ mod tests {
         .expect("write");
         let found =
             list_trust_gated_project_content(&cwd_string, &agent_string, Some(&home_string));
+        // The root .mcp.json is reported either way and only once.
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(
             std::path::Path::new(&found[0])
@@ -800,9 +805,9 @@ mod tests {
             r#"{"settings":{"importConfigs":["cursor"]}}"#,
         )
         .expect("write");
-        assert!(
-            list_trust_gated_project_content(&cwd_string, &agent_string, Some(&home_string))
-                .is_empty()
+        assert_eq!(
+            list_trust_gated_project_content(&cwd_string, &agent_string, Some(&home_string)).len(),
+            1
         );
     }
 
@@ -834,7 +839,7 @@ mod tests {
     }
 
     #[test]
-    fn a_root_mcp_json_asks_only_when_the_user_imports_claude_configs() {
+    fn a_root_mcp_json_asks_whatever_the_user_imports() {
         let tmp = crate::test_support::isolated_tempdir();
         let home = tmp.path().join("home");
         let agent = tmp.path().join("agent");
@@ -854,19 +859,26 @@ mod tests {
             )
         };
 
-        assert!(!asks(), "no MCP settings import nothing");
+        // The root `.mcp.json` gates whatever the MCP settings say.
+        assert!(asks(), "the root .mcp.json is a project resource");
         std::fs::write(
             agent.join("mcp.json"),
             "{\"settings\":{\"importConfigs\":[]}}",
         )
         .expect("write");
-        assert!(!asks(), "an empty import list imports nothing");
+        assert!(
+            asks(),
+            "the root .mcp.json gates with an empty import list too"
+        );
         std::fs::write(
             agent.join("mcp.json"),
             "{\"settings\":{\"importConfigs\":[\"claude\"]}}",
         )
         .expect("write");
-        assert!(asks(), "an imported root .mcp.json asks for a decision");
+        assert!(
+            asks(),
+            "the root .mcp.json still asks once Claude is imported"
+        );
         // The MCP loader rejects an importConfigs entry other than "claude" (maho-ext-mcp config.rs), so a mixed list
         // leaves the whole mcp.json invalid and imports nothing.
         std::fs::write(
@@ -874,7 +886,10 @@ mod tests {
             "{\"settings\":{\"importConfigs\":[\"claude\",\"cursor\"]}}",
         )
         .expect("write");
-        assert!(!asks(), "a mixed import list imports nothing");
+        assert!(
+            asks(),
+            "the root .mcp.json gates with a mixed import list too"
+        );
     }
 
     // A project's MCP config declares servers that mhc starts: the product's `mcp.json`, the legacy
