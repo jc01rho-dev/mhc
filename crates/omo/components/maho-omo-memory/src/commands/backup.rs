@@ -91,6 +91,10 @@ pub fn restore_repo_backup(
 /// Copy a directory tree. Symlinks are copied as links and never followed, so a link loop or a
 /// link to a large directory outside the tree cannot make a backup recurse without end or copy
 /// unrelated data.
+///
+/// `destination` must be a new path: both callers copy into a fresh backup directory or into a
+/// repository directory they just removed. An entry already there is not merged; a link fails the
+/// copy with `AlreadyExists`.
 fn copy_dir_recursive(source: &Path, destination: &Path) -> std::io::Result<()> {
     fs::create_dir_all(destination)?;
     for entry in fs::read_dir(source)? {
@@ -98,7 +102,7 @@ fn copy_dir_recursive(source: &Path, destination: &Path) -> std::io::Result<()> 
         let target = destination.join(entry.file_name());
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
-            copy_link(&entry.path(), &target)?;
+            copy_link(&entry.path(), &file_type, &target)?;
         } else if file_type.is_dir() {
             copy_dir_recursive(&entry.path(), &target)?;
         } else {
@@ -108,13 +112,15 @@ fn copy_dir_recursive(source: &Path, destination: &Path) -> std::io::Result<()> 
     Ok(())
 }
 
-/// Recreate the symlink `source` at `target` with the same link text.
-fn copy_link(source: &Path, target: &Path) -> std::io::Result<()> {
+/// Recreate the symlink `source` at `target` with the same link text. `file_type` is the link's
+/// own type (never its target's), so a dangling link or a link loop is copied like any other.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn copy_link(source: &Path, file_type: &fs::FileType, target: &Path) -> std::io::Result<()> {
     let link = fs::read_link(source)?;
     #[cfg(unix)]
     let made = std::os::unix::fs::symlink(&link, target);
     #[cfg(windows)]
-    let made = if source.is_dir() {
+    let made = if std::os::windows::fs::FileTypeExt::is_symlink_dir(file_type) {
         std::os::windows::fs::symlink_dir(&link, target)
     } else {
         std::os::windows::fs::symlink_file(&link, target)
@@ -131,8 +137,9 @@ fn copy_link(source: &Path, target: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    /// Given a repository tree with a directory link back to itself and a link outside the tree,
-    /// when it is backed up, then the copy finishes and both links are copied as links.
+    /// Given a repository tree with a directory link back to itself, a link outside the tree, a
+    /// dangling link, a file link and a mutual link loop, when it is backed up, then the copy
+    /// finishes and every link is copied as a link with the same link text.
     #[cfg(unix)]
     #[test]
     fn copy_dir_recursive_keeps_symlinks_as_links_and_survives_a_loop() {
@@ -145,6 +152,10 @@ mod tests {
         fs::write(from.join("notes/a.md"), "a").expect("note");
         std::os::unix::fs::symlink(".", from.join("notes/loop")).expect("loop");
         std::os::unix::fs::symlink(&outside, from.join("home")).expect("home");
+        std::os::unix::fs::symlink("missing.md", from.join("notes/gone")).expect("dangling");
+        std::os::unix::fs::symlink("a.md", from.join("notes/b.md")).expect("file link");
+        std::os::unix::fs::symlink("y", from.join("x")).expect("x");
+        std::os::unix::fs::symlink("x", from.join("y")).expect("y");
         let to = dir.path().join("copy");
 
         copy_dir_recursive(&from, &to).expect("copy");
@@ -161,5 +172,21 @@ mod tests {
         let home = fs::symlink_metadata(to.join("home")).expect("home");
         assert!(home.file_type().is_symlink(), "link target is not copied");
         assert_eq!(fs::read_link(to.join("home")).expect("home link"), outside);
+        for (name, link) in [
+            ("notes/gone", "missing.md"),
+            ("notes/b.md", "a.md"),
+            ("x", "y"),
+            ("y", "x"),
+        ] {
+            let copied = fs::symlink_metadata(to.join(name)).expect("copied link");
+            assert!(
+                copied.file_type().is_symlink(),
+                "{name} is copied as a link"
+            );
+            assert_eq!(
+                fs::read_link(to.join(name)).expect("link text"),
+                Path::new(link)
+            );
+        }
     }
 }
