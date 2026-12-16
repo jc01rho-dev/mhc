@@ -349,6 +349,15 @@ pub fn list_trust_gated_project_content(
         if Path::new(&agents_skills_dir).exists() {
             found.insert(agents_skills_dir);
         }
+        // SAFETY-DIVERGENCE(packages/coding-agent/src/core/trust-requiring-resources.ts): upstream
+        // asks for trust only for project config resources and `.agents/skills`, so a checkout that
+        // holds only a `node_modules/.bin` is trusted by default; mhc asks, because language servers
+        // and formatters run programs from it. The walk stops below home, so the home directory's
+        // own `node_modules/.bin` (the user's) is never a project resource.
+        let bin_dir = Path::new(&current_dir).join("node_modules").join(".bin");
+        if bin_dir.is_dir() {
+            found.insert(bin_dir.to_string_lossy().into_owned());
+        }
         match parent_dir(&current_dir) {
             Some(parent) => current_dir = parent,
             None => break,
@@ -657,6 +666,36 @@ mod tests {
                 "{relative}: {found:?}"
             );
         }
+    }
+
+    // mhc divergence: a checkout that ships only `node_modules/.bin` asks for trust, because
+    // language servers and formatters run programs from it.
+    #[test]
+    fn a_node_modules_bin_asks_for_trust_but_the_home_dirs_own_does_not() {
+        let tmp = crate::test_support::isolated_tempdir();
+        let home = tmp.path().join("home");
+        let project = tmp.path().join("proj");
+        let cwd = project.join("pkg");
+        std::fs::create_dir_all(&cwd).expect("mkdir");
+        std::fs::create_dir_all(home.join("node_modules/.bin")).expect("mkdir");
+        let home_string = home.to_string_lossy().into_owned();
+        let cwd_string = cwd.to_string_lossy().into_owned();
+        // The home directory's own bin folder is the user's, not a project's.
+        assert!(!has_trust_requiring_project_resources(
+            &home_string,
+            Some(&home_string)
+        ));
+        assert!(!has_trust_requiring_project_resources(
+            &cwd_string,
+            Some(&home_string)
+        ));
+
+        // A bin folder in any folder below home gates its children, not just the cwd itself.
+        std::fs::create_dir_all(project.join("node_modules/.bin")).expect("mkdir");
+        assert!(has_trust_requiring_project_resources(
+            &cwd_string,
+            Some(&home_string)
+        ));
     }
 
     #[test]
