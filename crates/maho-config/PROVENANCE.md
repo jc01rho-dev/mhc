@@ -61,6 +61,6 @@
   just wrote.
 - Callers: `maho-skills::disabled_skills` (the `before_agent_start` reader) and
   `maho-format::Settings::load` (every tool result) read through the cache.
-- Tests: `tests/load.rs` (`load_native_cached_*`, nine cases: reuse, edit, same-length swap with
-  the old time, recent status change, create, delete, per-cwd, another environment).
+- Tests: `tests/load.rs` (`load_native_cached_*`, eight cases: reuse, edit, same-length swap
+  with the old time, recent status change, create, delete, per-cwd, another environment).
 - No SUL source was opened.
