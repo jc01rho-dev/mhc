@@ -2,7 +2,8 @@ use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 
 use super::tests::{
-    contains, entry, expect_resolved, expect_unavailable, models_of, resolve, spec_triple, ungated,
+    Resolved, contains, entry, expect_resolved, expect_unavailable, models_of, resolve,
+    spec_triple, ungated,
 };
 use super::*;
 use crate::agents::{
@@ -156,11 +157,18 @@ fn the_mirrored_fallback_table_matches_the_independent_transcription() {
         ),
         (
             "ultrabrain",
-            vec![entry(
-                &["chatgpt-subscription", "openai", "opencode"],
-                "gpt-6.2-astra",
-                Some("max"),
-            )],
+            vec![
+                entry(
+                    &["chatgpt-subscription", "openai", "opencode"],
+                    "gpt-6.3-astra",
+                    Some("max"),
+                ),
+                entry(
+                    &["chatgpt-subscription", "openai", "opencode"],
+                    "gpt-6.2-astra",
+                    Some("max"),
+                ),
+            ],
         ),
         (
             "deep-low",
@@ -172,11 +180,18 @@ fn the_mirrored_fallback_table_matches_the_independent_transcription() {
         ),
         (
             "deep-high",
-            vec![entry(
-                &["chatgpt-subscription", "openai", "opencode"],
-                "gpt-6.2-astra",
-                Some("high"),
-            )],
+            vec![
+                entry(
+                    &["chatgpt-subscription", "openai", "opencode"],
+                    "gpt-6.3-astra",
+                    Some("high"),
+                ),
+                entry(
+                    &["chatgpt-subscription", "openai", "opencode"],
+                    "gpt-6.2-astra",
+                    Some("high"),
+                ),
+            ],
         ),
         (
             "artistry",
@@ -992,8 +1007,8 @@ fn without_the_subscription_lane_selection_matches_the_pre_lane_table() {
 // ---- category/openai-lane.test.ts ----
 
 const GPT_CATEGORY_CASES: [(&str, &str, &str); 3] = [
-    ("ultrabrain", "gpt-6.2-astra", "max"),
-    ("deep-high", "gpt-6.2-astra", "high"),
+    ("ultrabrain", "gpt-6.3-astra", "max"),
+    ("deep-high", "gpt-6.3-astra", "high"),
     ("deep-low", "gpt-6.2-sol", "medium"),
 ];
 
@@ -1014,6 +1029,7 @@ fn the_subscription_lane_wins_when_both_gpt_lanes_serve_the_model() {
 fn the_subscription_lane_wins_even_when_the_api_lane_is_listed_first_and_no_lane_carries_cross_model_fallback()
  {
     let models = models_of(&[
+        ("openai", "gpt-6.3-astra"),
         ("openai", "gpt-6.2-astra"),
         ("openai", "gpt-6.2-sol"),
         ("openai", "gpt-6-astra"),
@@ -1022,6 +1038,7 @@ fn the_subscription_lane_wins_even_when_the_api_lane_is_listed_first_and_no_lane
         ("chatgpt-subscription", "gpt-6-astra"),
         ("chatgpt-subscription", "gpt-6.2-sol"),
         ("chatgpt-subscription", "gpt-6.2-astra"),
+        ("chatgpt-subscription", "gpt-6.3-astra"),
     ]);
     let results: Vec<_> = ["ultrabrain", "deep-high", "deep-low"]
         .into_iter()
@@ -1034,14 +1051,31 @@ fn the_subscription_lane_wins_even_when_the_api_lane_is_listed_first_and_no_lane
     assert_eq!(
         displays,
         vec![
-            "chatgpt-subscription/gpt-6.2-astra".to_string(),
-            "chatgpt-subscription/gpt-6.2-astra".to_string(),
+            "chatgpt-subscription/gpt-6.3-astra".to_string(),
+            "chatgpt-subscription/gpt-6.3-astra".to_string(),
             "chatgpt-subscription/gpt-6.2-sol".to_string(),
         ]
     );
-    for resolved in results {
-        assert!(resolved.spec.fallback_models.unwrap_or_default().is_empty());
-    }
+    // The Astra lanes keep GPT-6.2 Astra behind the served rung, so each lists the remaining rung.
+    let astra_fallback = |resolved: &Resolved| -> Vec<String> {
+        resolved
+            .spec
+            .fallback_models
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|record| record.display)
+            .collect()
+    };
+    assert_eq!(
+        astra_fallback(&results[0]),
+        vec!["chatgpt-subscription/gpt-6.2-astra".to_string()]
+    );
+    assert_eq!(
+        astra_fallback(&results[1]),
+        vec!["chatgpt-subscription/gpt-6.2-astra".to_string()]
+    );
+    assert!(astra_fallback(&results[2]).is_empty());
 }
 
 #[test]
@@ -1058,21 +1092,21 @@ fn the_listed_api_lane_alone_keeps_each_gpt_category_usable() {
 }
 
 #[test]
-fn deep_high_on_the_subscription_lane_requests_gpt_6_2_astra() {
+fn deep_high_on_the_subscription_lane_requests_gpt_6_3_astra() {
     let resolved = expect_resolved(resolve(
         "deep-high",
         json!({}),
-        &models_of(&[("chatgpt-subscription", "gpt-6.2-astra")]),
+        &models_of(&[("chatgpt-subscription", "gpt-6.3-astra")]),
     ));
     assert_eq!(resolved.spec.provider, "chatgpt-subscription");
-    assert_eq!(resolved.spec.model_id, "gpt-6.2-astra");
+    assert_eq!(resolved.spec.model_id, "gpt-6.3-astra");
     assert_eq!(
         resolved
             .spec
             .requested_model
             .as_ref()
             .map(|record| record.display.as_str()),
-        Some("chatgpt-subscription/gpt-6.2-astra")
+        Some("chatgpt-subscription/gpt-6.3-astra")
     );
 }
 

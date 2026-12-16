@@ -206,11 +206,11 @@ fn the_gpt_lanes_default_to_astra_and_sol_on_the_subscription_lane() {
     };
     assert_eq!(
         config("ultrabrain"),
-        ("chatgpt-subscription/gpt-6.2-astra", Some("max"))
+        ("chatgpt-subscription/gpt-6.3-astra", Some("max"))
     );
     assert_eq!(
         config("deep-high"),
-        ("chatgpt-subscription/gpt-6.2-astra", Some("high"))
+        ("chatgpt-subscription/gpt-6.3-astra", Some("high"))
     );
     assert_eq!(
         config("deep-low"),
@@ -226,7 +226,7 @@ fn the_gpt_lanes_default_to_astra_and_sol_on_the_subscription_lane() {
 fn the_gpt_gates_open_on_their_own_models() {
     assert_eq!(
         definition("ultrabrain").requires_model.to_vec(),
-        vec!["gpt-6.2-astra"]
+        vec!["gpt-6.3-astra", "gpt-6.2-astra"]
     );
     assert_eq!(
         definition("deep-low").requires_model.to_vec(),
@@ -234,7 +234,7 @@ fn the_gpt_gates_open_on_their_own_models() {
     );
     assert_eq!(
         definition("deep-high").requires_model.to_vec(),
-        vec!["gpt-6.2-astra"]
+        vec!["gpt-6.3-astra", "gpt-6.2-astra"]
     );
     assert!(definition("unspecified-high").requires_model.is_empty());
 }

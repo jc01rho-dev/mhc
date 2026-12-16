@@ -60,11 +60,15 @@ pub static CATEGORY_FALLBACK_CHAINS: LazyLock<Vec<(&'static str, Vec<DelegateFal
                     rung(CLAUDE, "claude-fable-5-1", Some("xhigh")),
                 ],
             ),
-            // The three GPT deep lanes run one exact model each (#14155): no older GPT, no Fast tier
-            // and no other family behind it.
+            // The three GPT deep lanes run exact Astra/Sol ids (#14155): no Fast tier and no other
+            // family behind them. Ultrabrain and deep-high keep GPT-6.2 Astra behind the latest
+            // Astra at the same effort, so a provider list without 6.3 still runs the lane.
             (
                 "ultrabrain",
-                vec![rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.2-astra", Some("max"))],
+                vec![
+                    rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.3-astra", Some("max")),
+                    rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.2-astra", Some("max")),
+                ],
             ),
             (
                 "deep-low",
@@ -72,7 +76,10 @@ pub static CATEGORY_FALLBACK_CHAINS: LazyLock<Vec<(&'static str, Vec<DelegateFal
             ),
             (
                 "deep-high",
-                vec![rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.2-astra", Some("high"))],
+                vec![
+                    rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.3-astra", Some("high")),
+                    rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.2-astra", Some("high")),
+                ],
             ),
             (
                 "artistry",

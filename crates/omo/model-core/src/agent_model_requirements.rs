@@ -289,12 +289,12 @@ pub static AGENT_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelRequir
                     fallback_chain: vec![
                         entry(
                             &["openai", "chatgpt-subscription"],
-                            "gpt-6.2-astra",
+                            "gpt-6.3-astra",
                             Some("xhigh"),
                         ),
                         entry(
                             &["openai", "chatgpt-subscription", "opencode"],
-                            "gpt-6.2-astra",
+                            "gpt-6.3-astra",
                             Some("high"),
                         ),
                         entry(

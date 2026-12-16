@@ -610,12 +610,12 @@ fn fallback_chain_table_is_pinned() {
             vec![
                 entry(
                     &["chatgpt-subscription", "openai"],
-                    "gpt-6.2-astra",
+                    "gpt-6.3-astra",
                     Some("xhigh"),
                 ),
                 entry(
                     &["chatgpt-subscription", "openai", "opencode"],
-                    "gpt-6.2-astra",
+                    "gpt-6.3-astra",
                     Some("high"),
                 ),
                 entry(&claude, "claude-opus-5-5", Some("max")),
@@ -947,7 +947,7 @@ fn chain_tuning_configured_variant_wins_over_rung() {
         variant: text("low"),
         ..AgentDefinition::named("plan-reviewer")
     }]);
-    let models = registry(vec![model("openai", "gpt-6.2-astra")]);
+    let models = registry(vec![model("openai", "gpt-6.3-astra")]);
     let result = expect_resolved(resolve("plan-reviewer", &agents, &models));
     assert_eq!(
         result
@@ -961,7 +961,7 @@ fn chain_tuning_configured_variant_wins_over_rung() {
 #[test]
 fn chain_tuning_rung_variant_survives_without_configured_tuning() {
     let agents = roster(vec![AgentDefinition::named("plan-reviewer")]);
-    let models = registry(vec![model("openai", "gpt-6.2-astra")]);
+    let models = registry(vec![model("openai", "gpt-6.3-astra")]);
     let record = expect_resolved(resolve("plan-reviewer", &agents, &models))
         .resolved_model
         .expect("record");

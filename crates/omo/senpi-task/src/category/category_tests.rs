@@ -485,7 +485,7 @@ fn builtin_defaults_pin_machine_routing_fields() {
             ("artistry", "anthropic/claude-fable-5-2", Some("max")),
             (
                 "ultrabrain",
-                "chatgpt-subscription/gpt-6.2-astra",
+                "chatgpt-subscription/gpt-6.3-astra",
                 Some("max")
             ),
             (
@@ -495,7 +495,7 @@ fn builtin_defaults_pin_machine_routing_fields() {
             ),
             (
                 "deep-high",
-                "chatgpt-subscription/gpt-6.2-astra",
+                "chatgpt-subscription/gpt-6.3-astra",
                 Some("high")
             ),
             ("quick", "chatgpt-subscription/gpt-6-luna-fast", Some("low")),
@@ -520,9 +520,9 @@ fn builtin_defaults_pin_machine_routing_fields() {
     assert_eq!(
         requires,
         vec![
-            ("ultrabrain", vec!["gpt-6.2-astra"]),
+            ("ultrabrain", vec!["gpt-6.3-astra", "gpt-6.2-astra"]),
             ("deep-low", vec!["gpt-6.2-sol"]),
-            ("deep-high", vec!["gpt-6.2-astra"]),
+            ("deep-high", vec!["gpt-6.3-astra", "gpt-6.2-astra"]),
             ("architect", vec!["claude-fable-5-2", "claude-fable-5-1"]),
         ]
     );

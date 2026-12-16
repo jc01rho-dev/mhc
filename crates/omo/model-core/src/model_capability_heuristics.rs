@@ -60,9 +60,9 @@ fn openai_reasoning_pattern(model_id: &str) -> bool {
     PATTERN.is_match(model_id)
 }
 
-/// `gpt-6-2-(?:astra|sol)` anywhere in the normalized id.
+/// `gpt-6-(?:2|3)-(?:astra|sol)` anywhere in the normalized id.
 fn gpt_6_2_pattern(model_id: &str) -> bool {
-    static PATTERN: LazyLock<Regex> = LazyLock::new(|| regex(r"gpt-6-2-(?:astra|sol)"));
+    static PATTERN: LazyLock<Regex> = LazyLock::new(|| regex(r"gpt-6-(?:2|3)-(?:astra|sol)"));
     PATTERN.is_match(model_id)
 }
 

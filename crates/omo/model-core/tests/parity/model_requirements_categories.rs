@@ -12,35 +12,37 @@ fn writing_only_activates_when_one_of_its_own_chain_models_is_available() {
 }
 
 #[test]
-fn deep_gpt_lanes_run_one_exact_rung_each_and_require_it() {
-    for (category, providers, model, variant) in [
-        (
-            "ultrabrain",
-            &["openai", "chatgpt-subscription", "opencode"][..],
-            "gpt-6.2-astra",
-            "max",
-        ),
-        (
-            "deep-high",
-            &["openai", "chatgpt-subscription", "opencode"][..],
-            "gpt-6.2-astra",
-            "high",
-        ),
-        (
-            "deep-low",
-            &["openai", "chatgpt-subscription"][..],
-            "gpt-6.2-sol",
-            "medium",
-        ),
-    ] {
+fn deep_gpt_lanes_keep_the_previous_astra_behind_the_latest_and_require_one() {
+    for (category, variant) in [("ultrabrain", "max"), ("deep-high", "high")] {
         let requirement = &CATEGORY_MODEL_REQUIREMENTS[category];
         assert_eq!(
             requirement.fallback_chain,
-            vec![entry(providers, model, Some(variant))],
+            vec![
+                entry(
+                    &["openai", "chatgpt-subscription", "opencode"],
+                    "gpt-6.3-astra",
+                    Some(variant)
+                ),
+                entry(
+                    &["openai", "chatgpt-subscription", "opencode"],
+                    "gpt-6.2-astra",
+                    Some(variant)
+                ),
+            ],
             "{category}"
         );
         assert_eq!(requirement.requires_any_model, Some(true), "{category}");
     }
+    let deep_low = &CATEGORY_MODEL_REQUIREMENTS["deep-low"];
+    assert_eq!(
+        deep_low.fallback_chain,
+        vec![entry(
+            &["openai", "chatgpt-subscription"],
+            "gpt-6.2-sol",
+            Some("medium")
+        )]
+    );
+    assert_eq!(deep_low.requires_any_model, Some(true));
 }
 
 #[test]

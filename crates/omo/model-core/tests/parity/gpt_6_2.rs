@@ -81,8 +81,8 @@ fn gpt_6_2_astra_is_the_astra_tier_and_gpt_6_2_sol_is_not() {
 #[test]
 fn deep_gpt_6_2_lanes_resolve_only_their_exact_model() {
     for (category, model, variant) in [
-        ("ultrabrain", "gpt-6.2-astra", "max"),
-        ("deep-high", "gpt-6.2-astra", "high"),
+        ("ultrabrain", "gpt-6.3-astra", "max"),
+        ("deep-high", "gpt-6.3-astra", "high"),
         ("deep-low", "gpt-6.2-sol", "medium"),
     ] {
         let registry = [

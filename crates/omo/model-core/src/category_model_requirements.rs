@@ -56,11 +56,18 @@ pub static CATEGORY_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelReq
             (
                 "ultrabrain",
                 ModelRequirement {
-                    fallback_chain: vec![entry(
-                        &["openai", "chatgpt-subscription", "opencode"],
-                        "gpt-6.2-astra",
-                        Some("max"),
-                    )],
+                    fallback_chain: vec![
+                        entry(
+                            &["openai", "chatgpt-subscription", "opencode"],
+                            "gpt-6.3-astra",
+                            Some("max"),
+                        ),
+                        entry(
+                            &["openai", "chatgpt-subscription", "opencode"],
+                            "gpt-6.2-astra",
+                            Some("max"),
+                        ),
+                    ],
                     requires_any_model: Some(true),
                     ..ModelRequirement::default()
                 },
@@ -80,11 +87,18 @@ pub static CATEGORY_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelReq
             (
                 "deep-high",
                 ModelRequirement {
-                    fallback_chain: vec![entry(
-                        &["openai", "chatgpt-subscription", "opencode"],
-                        "gpt-6.2-astra",
-                        Some("high"),
-                    )],
+                    fallback_chain: vec![
+                        entry(
+                            &["openai", "chatgpt-subscription", "opencode"],
+                            "gpt-6.3-astra",
+                            Some("high"),
+                        ),
+                        entry(
+                            &["openai", "chatgpt-subscription", "opencode"],
+                            "gpt-6.2-astra",
+                            Some("high"),
+                        ),
+                    ],
                     requires_any_model: Some(true),
                     ..ModelRequirement::default()
                 },

@@ -281,7 +281,7 @@ fn metis_uses_fable_5_2_max_then_fable_5_1_max_then_opus_5_5_max_then_kimi_k3_1_
 }
 
 #[test]
-fn momus_leads_with_native_gpt_6_2_astra_xhigh_then_high_then_opus_with_no_gpt_6_astra_rung() {
+fn momus_leads_with_native_gpt_6_3_astra_xhigh_then_high_then_opus_with_no_gpt_6_astra_rung() {
     let chain = chain("momus");
 
     assert!(chain.len() > 1);
@@ -289,7 +289,7 @@ fn momus_leads_with_native_gpt_6_2_astra_xhigh_then_high_then_opus_with_no_gpt_6
         chain[0],
         entry(
             &["openai", "chatgpt-subscription"],
-            "gpt-6.2-astra",
+            "gpt-6.3-astra",
             Some("xhigh")
         )
     );
@@ -297,7 +297,7 @@ fn momus_leads_with_native_gpt_6_2_astra_xhigh_then_high_then_opus_with_no_gpt_6
         chain[1],
         entry(
             &["openai", "chatgpt-subscription", "opencode"],
-            "gpt-6.2-astra",
+            "gpt-6.3-astra",
             Some("high")
         )
     );
