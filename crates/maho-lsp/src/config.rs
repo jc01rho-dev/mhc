@@ -207,6 +207,8 @@ pub fn merged_servers(paths: &ConfigPaths) -> Vec<MergedServer> {
                         initialization,
                         request_timeout: positive_ms(entry.get("requestTimeoutMs")),
                         init_timeout: positive_ms(entry.get("initTimeoutMs")),
+                        // Bound per session when the merged servers are consulted for a project.
+                        trusted_project: None,
                     },
                     source,
                 });
@@ -292,11 +294,16 @@ pub enum ServerLookup {
 
 /// First installed server for `extension`, else the first configured one (not installed), else
 /// "not configured".
-pub fn find_server_for_extension(paths: &ConfigPaths, extension: &str, cwd: &Path) -> ServerLookup {
+pub fn find_server_for_extension(
+    paths: &ConfigPaths,
+    extension: &str,
+    cwd: &Path,
+    trusted_project: Option<&Path>,
+) -> ServerLookup {
     let servers = merged_servers(paths);
     if let Some(found) = servers.iter().find(|merged| {
         merged.server.extensions.iter().any(|ext| ext == extension)
-            && is_server_installed(&merged.server.command, cwd)
+            && is_server_installed(&merged.server.command, cwd, trusted_project)
     }) {
         return ServerLookup::Found(found.server.clone());
     }
