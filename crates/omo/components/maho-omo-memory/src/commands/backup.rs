@@ -88,24 +88,79 @@ pub fn restore_repo_backup(
     })
 }
 
+/// Copy a directory tree. Symlinks are copied as links and never followed, so a link loop or a
+/// link to a large directory outside the tree cannot make a backup recurse without end or copy
+/// unrelated data.
 fn copy_dir_recursive(source: &Path, destination: &Path) -> std::io::Result<()> {
     fs::create_dir_all(destination)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let target = destination.join(entry.file_name());
         let file_type = entry.file_type()?;
-        if file_type.is_dir() {
+        if file_type.is_symlink() {
+            copy_link(&entry.path(), &target)?;
+        } else if file_type.is_dir() {
             copy_dir_recursive(&entry.path(), &target)?;
-        } else if file_type.is_symlink() {
-            let resolved = fs::canonicalize(entry.path())?;
-            if resolved.is_dir() {
-                copy_dir_recursive(&resolved, &target)?;
-            } else {
-                fs::copy(&resolved, &target)?;
-            }
         } else {
             fs::copy(entry.path(), &target)?;
         }
     }
     Ok(())
+}
+
+/// Recreate the symlink `source` at `target` with the same link text.
+fn copy_link(source: &Path, target: &Path) -> std::io::Result<()> {
+    let link = fs::read_link(source)?;
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&link, target);
+    #[cfg(windows)]
+    let made = if source.is_dir() {
+        std::os::windows::fs::symlink_dir(&link, target)
+    } else {
+        std::os::windows::fs::symlink_file(&link, target)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let made: std::io::Result<()> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "symlinks are not supported here",
+    ));
+    made
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Given a repository tree with a directory link back to itself and a link outside the tree,
+    /// when it is backed up, then the copy finishes and both links are copied as links.
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursive_keeps_symlinks_as_links_and_survives_a_loop() {
+        let dir = tempfile::tempdir().expect("dir");
+        let from = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(from.join("notes")).expect("notes");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("big.bin"), "not memory").expect("outside file");
+        fs::write(from.join("notes/a.md"), "a").expect("note");
+        std::os::unix::fs::symlink(".", from.join("notes/loop")).expect("loop");
+        std::os::unix::fs::symlink(&outside, from.join("home")).expect("home");
+        let to = dir.path().join("copy");
+
+        copy_dir_recursive(&from, &to).expect("copy");
+
+        assert_eq!(fs::read_to_string(to.join("notes/a.md")).expect("a"), "a");
+        let looped = fs::symlink_metadata(to.join("notes/loop")).expect("loop");
+        assert!(looped.file_type().is_symlink());
+        assert_eq!(
+            fs::read_link(to.join("notes/loop")).expect("link"),
+            Path::new(".")
+        );
+        let home = fs::symlink_metadata(to.join("home")).expect("home");
+        assert!(home.file_type().is_symlink());
+        assert!(
+            !to.join("home/big.bin").exists(),
+            "link target is not copied"
+        );
+    }
 }
