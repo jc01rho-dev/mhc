@@ -768,7 +768,11 @@ pub async fn run(
             // so it keeps the frame cadence too or its popup would trail the keystroke by up to
             // two idle intervals.
             let frame_ms = screen.base().min_render_interval_ms();
-            let wait_ms = if mode.frame_is_animating()
+            // An exit (`app.exit`, `/quit`) handled this frame ends the loop at its next check;
+            // waiting for input first held the exit for a whole idle interval.
+            let wait_ms = if mode.shutdown_requested {
+                0
+            } else if mode.frame_is_animating()
                 || mode.has_parked_actions()
                 || mode.has_pending_autocomplete()
             {
