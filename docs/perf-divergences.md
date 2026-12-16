@@ -168,6 +168,8 @@ entries cache (commit 810805bd).
 
 | lsp/lat-3 | `crates/maho-lsp/src/post_edit.rs`<br>`crates/maho-lsp/src/tools.rs`<br>`crates/maho-lsp/src/lib.rs` | pi-lsp-client src/lsp/post-edit-diagnostics.ts, directory-diagnostics.ts | Post-edit and directory diagnostics keep up to `DIAGNOSTICS_CONCURRENCY` (8) files in flight through one shared `in_file_order` helper instead of asking one file at a time. | Outcomes are collected in file order, so the appended error blocks and the directory report list the same files and diagnostics in the same order. |
 
+| lat-probes/astgrep-1 | `crates/maho-ast-grep/src/resolve.rs` | omo ast-grep resolver | `probe` remembers a candidate whose `--version` named ast-grep, so the session-start provisioner and the resolver (tool calls, `/doctor`) run each program once per process between them instead of once each; a candidate that failed is probed again. | Same answer for a file that still exists and is non-empty; a program replaced after it passed keeps passing until restart, as the resolver's own path cache already did. |
+
 ## Considered and deliberately not changed
 
 These candidates came up in the 2026-10-23 audit but were left matching upstream, for the reason
