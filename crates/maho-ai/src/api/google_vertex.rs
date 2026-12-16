@@ -424,25 +424,31 @@ pub fn get_google_budget(
     level: ResolvedGoogleThinkingLevel,
     custom_budgets: Option<&ThinkingBudgets>,
 ) -> i64 {
-    if let Some(budget) = custom_budgets.and_then(|budgets| budget_for_level(budgets, level)) {
+    // Budgets stop at high, so xhigh uses the high budget.
+    let budget_level = match level {
+        ResolvedGoogleThinkingLevel::Xhigh => ResolvedGoogleThinkingLevel::High,
+        other => other,
+    };
+    if let Some(budget) = custom_budgets.and_then(|budgets| budget_for_level(budgets, budget_level))
+    {
         return budget;
     }
 
     if model.id.contains("2.5-pro") {
-        return match level {
+        return match budget_level {
             ResolvedGoogleThinkingLevel::Minimal => 128,
             ResolvedGoogleThinkingLevel::Low => 2048,
             ResolvedGoogleThinkingLevel::Medium => 8192,
-            ResolvedGoogleThinkingLevel::High => 32768,
+            ResolvedGoogleThinkingLevel::High | ResolvedGoogleThinkingLevel::Xhigh => 32768,
         };
     }
 
     if model.id.contains("2.5-flash") {
-        return match level {
+        return match budget_level {
             ResolvedGoogleThinkingLevel::Minimal => 128,
             ResolvedGoogleThinkingLevel::Low => 2048,
             ResolvedGoogleThinkingLevel::Medium => 8192,
-            ResolvedGoogleThinkingLevel::High => 24576,
+            ResolvedGoogleThinkingLevel::High | ResolvedGoogleThinkingLevel::Xhigh => 24576,
         };
     }
 
@@ -454,7 +460,7 @@ fn budget_for_level(budgets: &ThinkingBudgets, level: ResolvedGoogleThinkingLeve
         ResolvedGoogleThinkingLevel::Minimal => budgets.minimal,
         ResolvedGoogleThinkingLevel::Low => budgets.low,
         ResolvedGoogleThinkingLevel::Medium => budgets.medium,
-        ResolvedGoogleThinkingLevel::High => budgets.high,
+        ResolvedGoogleThinkingLevel::High | ResolvedGoogleThinkingLevel::Xhigh => budgets.high,
     };
     budget.and_then(|budget| i64::try_from(budget).ok())
 }

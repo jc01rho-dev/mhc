@@ -44,6 +44,8 @@ pub enum GoogleApiThinkingLevel {
     Low,
     Medium,
     High,
+    /// The pinned Google enum stops at HIGH; its members are the wire strings, so XHIGH is sent verbatim.
+    Xhigh,
 }
 
 impl GoogleApiThinkingLevel {
@@ -54,17 +56,19 @@ impl GoogleApiThinkingLevel {
             GoogleApiThinkingLevel::Low => "LOW",
             GoogleApiThinkingLevel::Medium => "MEDIUM",
             GoogleApiThinkingLevel::High => "HIGH",
+            GoogleApiThinkingLevel::Xhigh => "XHIGH",
         }
     }
 }
 
-/// `Exclude<ThinkingLevel, "xhigh" | "max">`.
+/// `Exclude<ThinkingLevel, "max">`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolvedGoogleThinkingLevel {
     Minimal,
     Low,
     Medium,
     High,
+    Xhigh,
 }
 
 impl ResolvedGoogleThinkingLevel {
@@ -74,6 +78,7 @@ impl ResolvedGoogleThinkingLevel {
             ResolvedGoogleThinkingLevel::Low => "low",
             ResolvedGoogleThinkingLevel::Medium => "medium",
             ResolvedGoogleThinkingLevel::High => "high",
+            ResolvedGoogleThinkingLevel::Xhigh => "xhigh",
         }
     }
 }
@@ -109,6 +114,7 @@ pub fn to_google_thinking_level(level: ResolvedGoogleThinkingLevel) -> GoogleApi
         ResolvedGoogleThinkingLevel::Low => GoogleApiThinkingLevel::Low,
         ResolvedGoogleThinkingLevel::Medium => GoogleApiThinkingLevel::Medium,
         ResolvedGoogleThinkingLevel::High => GoogleApiThinkingLevel::High,
+        ResolvedGoogleThinkingLevel::Xhigh => GoogleApiThinkingLevel::Xhigh,
     }
 }
 
@@ -151,6 +157,7 @@ pub fn resolve_google_thinking_level(
         "low" => Ok(ResolvedGoogleThinkingLevel::Low),
         "medium" => Ok(ResolvedGoogleThinkingLevel::Medium),
         "high" => Ok(ResolvedGoogleThinkingLevel::High),
+        "xhigh" => Ok(ResolvedGoogleThinkingLevel::Xhigh),
         _ => {
             // `String(mapped)` for the TS `string | null | undefined` union.
             let mapped_text = match mapped {
