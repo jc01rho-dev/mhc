@@ -566,6 +566,11 @@ impl AgentState {
         self.messages = messages;
     }
 
+    /// Extend the transcript in place, keeping the messages already held.
+    pub fn append_messages(&mut self, messages: Vec<AgentMessage>) {
+        self.messages.extend(messages);
+    }
+
     pub fn push_message(&mut self, message: AgentMessage) {
         self.messages.push(message);
     }

@@ -26375,3 +26375,166 @@ async fn after_tool_call_interrupted_merge_keeps_scrubbed_details() {
         crate::interrupted_tool_result::INTERRUPTED_TOOL_TEXT
     );
 }
+
+fn bash_execution(command: &str) -> maho_agent::harness::messages::BashExecutionMessage {
+    maho_agent::harness::messages::BashExecutionMessage {
+        role: "bashExecution".to_owned(),
+        command: command.to_owned(),
+        output: format!("{command} output"),
+        exit_code: Some(0),
+        cancelled: false,
+        truncated: false,
+        full_output_path: None,
+        timestamp: 7,
+        exclude_from_context: Some(false),
+    }
+}
+
+fn bash_agent_message(command: &str) -> AgentMessage {
+    AgentMessage::Custom(maho_agent::types::CustomAgentMessage::BashExecution(
+        bash_execution(command),
+    ))
+}
+
+fn session_with_a_spilled_transcript(dir: &str, large: &str) -> AgentSession {
+    let session = test_session_with_manager(SessionManager::create("/workspace", Some(dir), None));
+    session.agent.set_model(test_model());
+    session
+        .agent
+        .set_messages(vec![make_user_message(large, None, None)]);
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    store.externalize_string(large);
+    store.spill_resident();
+    assert!(store.stats().evicted_count > 0);
+    session
+}
+
+/// The next run's hydrate, as a prompt runs it before the provider request.
+fn hydrate_for_the_next_run(session: &AgentSession) -> Vec<AgentMessage> {
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.hydrate_runtime_messages_for_run();
+    session.agent_run_active.store(false, Ordering::SeqCst);
+    session.agent.state().messages().to_vec()
+}
+
+#[test]
+fn idle_bash_flush_keeps_the_resident_tokens_and_reads_like_the_hydrated_copy() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "b".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    session.release_idle_runtime_messages();
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    let mut expected = session.messages();
+    expected.extend([bash_agent_message("ls"), bash_agent_message("pwd")]);
+    let message_revision = session.state().message_revision;
+
+    session
+        .state()
+        .pending_bash_messages
+        .extend([bash_execution("ls"), bash_execution("pwd")]);
+    session.flush_pending_bash_messages();
+
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert!(
+        raw_first_user_text(&session)
+            .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX),
+        "the append must not hydrate the transcript"
+    );
+    assert_eq!(session.state().message_revision, message_revision + 2);
+    assert_eq!(session.messages(), expected);
+    assert_eq!(session.agent.state().messages(), expected.as_slice());
+    assert_eq!(hydrate_for_the_next_run(&session), expected);
+}
+
+#[test]
+fn idle_custom_message_keeps_the_resident_tokens_and_emits_as_before() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "c".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    session.release_idle_runtime_messages();
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    let custom = maho_agent::harness::messages::CustomMessage {
+        role: "custom".into(),
+        custom_type: "skill-pointer".into(),
+        content: maho_agent::harness::messages::CustomMessageContent::Text("pointer".into()),
+        display: false,
+        details: None,
+        timestamp: 0,
+    };
+    let appended = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
+        custom.clone(),
+    ));
+    let mut expected = session.messages();
+    expected.push(appended.clone());
+    let message_revision = session.state().message_revision;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = events.clone();
+    let _subscription =
+        session.subscribe(Arc::new(move |event| lock(&captured).push(event.clone())));
+
+    session
+        .append_extension_custom_message(custom)
+        .expect("appended");
+
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert!(
+        raw_first_user_text(&session)
+            .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX),
+        "the append must not hydrate the transcript"
+    );
+    assert_eq!(session.state().message_revision, message_revision + 1);
+    let ends: Vec<AgentMessage> = lock(&events)
+        .iter()
+        .filter_map(|event| match event {
+            AgentSessionEvent::Agent(maho_agent::types::AgentEvent::MessageEnd { message }) => {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, [appended]);
+    assert_eq!(session.messages(), expected);
+    assert_eq!(session.agent.state().messages(), expected.as_slice());
+    assert_eq!(hydrate_for_the_next_run(&session), expected);
+}
+
+#[test]
+fn bash_flush_into_a_parked_child_installs_the_rebuilt_transcript_as_before() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let mut manager = SessionManager::create("/workspace", Some(&dir), None);
+    let large_user = "k".repeat(48 * 1024);
+    manager.append_message(serde_json::json!({
+        "role": "user",
+        "content": [{ "type": "text", "text": large_user }],
+        "timestamp": 1
+    }));
+    manager.append_message(serde_json::json!({
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "j".repeat(24 * 1024) }],
+        "api": "faux",
+        "provider": "faux",
+        "model": "faux-1",
+        "usage": maho_ai::types::Usage::default(),
+        "stopReason": "stop",
+        "timestamp": 2
+    }));
+    let session = test_session_with_manager(manager);
+    session.rebuild_session_context().expect("rebuild context");
+    session.park_idle_child_memory();
+    assert!(session.agent.state().messages().is_empty());
+    let mut expected = session.messages();
+    assert_eq!(expected.len(), 2);
+    expected.push(bash_agent_message("ls"));
+
+    session
+        .state()
+        .pending_bash_messages
+        .push(bash_execution("ls"));
+    session.flush_pending_bash_messages();
+
+    assert_eq!(session.agent.state().messages(), expected.as_slice());
+    assert_eq!(session.messages(), expected);
+}

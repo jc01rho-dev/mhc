@@ -682,6 +682,12 @@ impl Agent {
         lock(&self.inner.state).set_messages(messages);
     }
 
+    /// Extend `state.messages` under one lock: the transcript already held is neither copied nor
+    /// replaced.
+    pub fn append_messages(&self, messages: Vec<AgentMessage>) {
+        lock(&self.inner.state).append_messages(messages);
+    }
+
     pub fn set_system_prompt(&self, system_prompt: impl Into<String>) {
         lock(&self.inner.state).system_prompt = system_prompt.into();
     }
@@ -2326,6 +2332,26 @@ mod queue_ownership_tests {
                 .any(|message| message.role() == "user")
         );
         assert!(!agent.is_streaming());
+    }
+
+    #[test]
+    fn append_messages_extends_the_transcript_in_place_like_set_messages_of_the_extended_copy() {
+        let agent = Agent::new(options());
+        let held = agent.normalize_prompt_input(AgentPromptInput::text("held"));
+        let added = agent.normalize_prompt_input(AgentPromptInput::text("added"));
+        let before = agent.state().messages().to_vec();
+
+        agent.set_messages(held.clone());
+        agent.append_messages(added.clone());
+
+        let mut expected = held;
+        expected.extend(added);
+        assert_eq!(agent.state().messages(), expected.as_slice());
+        let mut via_set = before;
+        via_set.extend(expected.iter().cloned());
+        let reference = Agent::new(options());
+        reference.set_messages(via_set);
+        assert_eq!(agent.state().messages(), reference.state().messages());
     }
 
     #[test]
