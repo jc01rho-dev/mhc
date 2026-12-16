@@ -342,12 +342,15 @@ enum CopyOutcome {
     Empty,
 }
 
+/// The outcome of a queued settings write, reported on the UI task in park order.
+type SettingsWriteSettle = Box<dyn FnOnce(&mut InteractiveMode, Result<(), String>)>;
+
 /// A settings write queued by a user interaction. `SettingsManager::set` can `thread::sleep` on the
 /// file lock; it runs in `spawn_blocking` only after paint. `settle` reports the outcome on the UI
 /// task, in park order; `None` reports a failure the way the selector always has.
 struct PendingSettingsWrite {
     values: maho_core::settings_manager::Settings,
-    settle: Option<Box<dyn FnOnce(&mut InteractiveMode, Result<(), String>)>>,
+    settle: Option<SettingsWriteSettle>,
 }
 
 impl PendingSettingsWrite {
