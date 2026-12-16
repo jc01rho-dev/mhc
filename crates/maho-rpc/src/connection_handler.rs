@@ -2928,15 +2928,21 @@ impl RpcConnectionHandler {
                 let Some(session) = rebind_session() else {
                     return;
                 };
-                // The replaced session carries a new id: the dialog index entry moves with it.
-                *rebind_dialog_binding
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
-                    crate::session_extension_ui_requests::register_session_dialog_binding(
-                        &session.session_id(),
-                        rebind_dialogs.clone(),
-                    ),
-                );
+                // The replaced session carries a new id: the dialog index entry moves with it. The previous
+                // registration leaves first (senpi `unregisterDialogBinding?.()`), so a reload that keeps the
+                // same session id never drops the entry it just added.
+                {
+                    let mut slot = rebind_dialog_binding
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    slot.take();
+                    *slot = Some(
+                        crate::session_extension_ui_requests::register_session_dialog_binding(
+                            &session.session_id(),
+                            rebind_dialogs.clone(),
+                        ),
+                    );
+                }
                 // A replacement driven by this connection's own command is acknowledged by its response.
                 if data["reason"] != "reload"
                     && rebind_local.load(std::sync::atomic::Ordering::SeqCst) == 0
@@ -6513,6 +6519,43 @@ mod connection_events_tests {
         }
         first.release().await;
         second.release().await;
+    }
+
+    // senpi#6535: a rebind to the same session re-registers the binding, and the registration it replaces must not
+    // take the fresh entry with it (senpi drops `unregisterDialogBinding` before registering again).
+    #[tokio::test]
+    async fn a_rebind_keeps_the_dialog_of_the_binding_that_stays_open() {
+        let session = session();
+        let (handler, records) = handler(&session, &[]).await;
+        let _answer = maho_ext_api::ExtensionUi::confirm(
+            handler.ui().as_ref(),
+            "Confirm across a rebind",
+            "Continue?",
+            Default::default(),
+        );
+        let frame = of_type(&records, "extension_ui_request").remove(0);
+        let id = frame["id"].as_str().unwrap().to_owned();
+        session.emit_extension_event(
+            maho_core::agent_session::SESSION_REBIND_CHANNEL,
+            &serde_json::json!({"reason":"reload"}),
+        );
+        let state = handler
+            .handle_input_line(r#"{"id":"after-rebind","type":"get_state"}"#)
+            .await
+            .unwrap()
+            .unwrap();
+        let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+        let listed: Vec<&str> = state["data"]["pendingDialogs"]
+            .as_array()
+            .map(|dialogs| {
+                dialogs
+                    .iter()
+                    .filter_map(|dialog| dialog["id"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(listed, vec![id.as_str()]);
+        handler.release().await;
     }
 
     #[tokio::test]
