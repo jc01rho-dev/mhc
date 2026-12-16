@@ -511,3 +511,44 @@ fn given_a_merge_resolution_that_introduces_a_credential_when_scanned_then_the_m
         "{found:?}"
     );
 }
+
+#[test]
+fn given_a_changed_file_carrying_quoted_credential_assignments_when_scanned_then_each_is_refused_with_the_class_and_short_sha()
+ {
+    for assignment in [
+        "password=\"hunter2Abrx9\"",
+        "api_key: 'Qx9realSecretVal'",
+        "{\"password\": \"hunter2Abrx9\"}",
+        "'api_key': 'Qx9realSecretVal'",
+    ] {
+        let fixture = fixture(&[]);
+        write_at(
+            &fixture.dir,
+            "reference/q.md",
+            &format!("---\ndescription: Q\n---\n\n{assignment}\n"),
+        );
+        let sha = commit_paths(
+            fixture.exec.as_ref(),
+            &fixture.dir,
+            &["reference/q.md"],
+            "add q",
+        );
+
+        let found = failures(&fixture, &sha);
+
+        assert_eq!(found.len(), 1, "{assignment}");
+        assert_eq!(
+            found[0].detail,
+            format!(
+                "secret_like_content: reference/q.md (credential_assignment) @{}",
+                &sha[..7]
+            ),
+            "{assignment}"
+        );
+        assert!(!found[0].detail.contains("hunter2Abrx9"), "{assignment}");
+        assert!(
+            !found[0].detail.contains("Qx9realSecretVal"),
+            "{assignment}"
+        );
+    }
+}
