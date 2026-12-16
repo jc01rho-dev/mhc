@@ -411,14 +411,12 @@ fn an_untrusted_projects_unparsable_settings_are_ignored_with_a_notice() {
             "{project}"
         );
         assert!(
-            resolved
-                .notice
-                .as_deref()
-                .is_some_and(|notice| (notice.starts_with(
-                    "Project permission setting ignored because the project is not trusted: "
-                ) || notice.starts_with(
-                    "Permission rules with an unknown action were treated as \"ask\""
-                ))),
+            resolved.notice.as_deref().is_some_and(|notice| {
+                notice.starts_with(
+                    "Project permission setting ignored because the project is not trusted: ",
+                ) || notice
+                    .starts_with("Permission rules with an unknown action were treated as \"ask\"")
+            }),
             "{project}: {:?}",
             resolved.notice
         );
