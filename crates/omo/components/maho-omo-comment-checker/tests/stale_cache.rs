@@ -142,6 +142,7 @@ async fn given_cached_checker_with_no_version_marker_when_downloading_then_pinne
         arch: Some("x64".to_string()),
         cache_dir: Some(cache_dir.clone()),
         resolve_asset_url: Some(Arc::new(move |_| url.clone())),
+        pins: None,
     })
     .await;
 
