@@ -142,9 +142,9 @@ fn filter_empty_and_case() {
         entry("Deploy production", 2),
         entry("older", 1),
     ];
-    assert_eq!(filter_history(&entries, ""), entries);
+    assert_eq!(filter_history(&entries, ""), vec![0, 1, 2]);
     assert_eq!(
-        filter_history(&entries, "DProd")[0].text,
+        entries[filter_history(&entries, "DProd")[0]].text,
         "Deploy production"
     );
 }
@@ -152,8 +152,24 @@ fn filter_empty_and_case() {
 fn filter_tighter() {
     let entries = vec![entry("deploy dev prod", 2), entry("deploy production", 1)];
     assert_eq!(
-        filter_history(&entries, "dprod")[0].text,
+        entries[filter_history(&entries, "dprod")[0]].text,
         "deploy production"
+    );
+}
+#[test]
+fn filter_returns_indices_into_the_original_entries() {
+    let entries = vec![
+        entry("deploy production", 3),
+        entry("unrelated", 2),
+        entry("deploy dev prod", 1),
+    ];
+    let mut matched = filter_history(&entries, "dprod");
+    matched.sort_unstable();
+    assert_eq!(matched, vec![0, 2]);
+    assert_eq!(filter_history(&entries, "nothing"), Vec::<usize>::new());
+    assert_eq!(
+        entries[filter_history(&entries, "unrelated")[0]].text,
+        "unrelated"
     );
 }
 fn fixture_path(path: &str) -> std::path::PathBuf {
