@@ -76,8 +76,11 @@ pub async fn register_store_index(
     .map_err(|error| StoreError::Parse(error.to_string()))?
 }
 pub fn admit_to_store_index(index: &Path, store: &Path, now: i64) -> Result<(), StoreError> {
+    // The index is the first writer of `<agentDir>/rpc` on a fresh agent dir: a plain recursive
+    // mkdir left it 0775 under umask 0002, and the RPC host then refused it as part of its key root
+    // (`unsafe_key_record`), so no task host ever started (omo#12194).
     if let Some(parent) = index.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::store::private_directory::ensure_private_directory(parent)?;
     }
     let store = normalized(store)?.to_string_lossy().into_owned();
     with_task_record_lock_options(
@@ -133,6 +136,17 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read(&index).unwrap(), before);
         assert_eq!(read_task_store_index(&index).unwrap().stores.len(), 2);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn admission_on_a_fresh_agent_dir_creates_the_rpc_directory_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let index = task_store_index_path(dir.path());
+        admit_to_store_index(&index, &dir.path().join("store"), 0).unwrap();
+        let rpc = index.parent().unwrap();
+        let mode = std::fs::metadata(rpc).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{} is 0{mode:o}", rpc.display());
     }
     #[test]
     fn corrupt_index_is_not_empty() {

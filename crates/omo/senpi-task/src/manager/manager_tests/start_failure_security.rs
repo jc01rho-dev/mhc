@@ -179,6 +179,46 @@ fn given_non_runner_error_with_secrets_when_team_member_spawn_fails_then_only_st
 }
 
 #[test]
+fn given_model_or_host_failures_with_secrets_when_start_fails_then_their_class_is_named() {
+    use crate::runners::rpc_host::HostSessionOpenError;
+    for (error, public_message) in [
+        (
+            ManagedRunnerError::Runner(RunnerFailure::new(
+                RunnerFailureKind::ModelUnavailable,
+                ADVERSARIAL_ERROR,
+            )),
+            "The task child cannot serve this model.",
+        ),
+        (
+            ManagedRunnerError::HostSessionOpen(HostSessionOpenError::Host {
+                message: ADVERSARIAL_ERROR.to_string(),
+            }),
+            "The task host is unavailable.",
+        ),
+        (
+            ManagedRunnerError::HostSessionOpen(HostSessionOpenError::Refused {
+                code: ADVERSARIAL_ERROR.to_string(),
+                session_path: ADVERSARIAL_ERROR.to_string(),
+                retry_after_ms: None,
+                message: ADVERSARIAL_ERROR.to_string(),
+            }),
+            "The task host refused the child session.",
+        ),
+    ] {
+        let harness = harness(error, None);
+
+        let failure = start_failed(harness.manager.start(&ManagerStartSpec {
+            prompt: "private prompt payload".to_string(),
+            category: Some("quick".to_string()),
+            ..base_spec()
+        }));
+
+        assert_eq!(failure.error_message, public_message);
+        assert!(!format!("{failure:?}").contains(ADVERSARIAL_ERROR));
+    }
+}
+
+#[test]
 fn given_classified_runner_errors_with_secrets_when_named_subagent_start_fails_then_context_kept() {
     for (kind, public_message) in [
         (
