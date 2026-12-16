@@ -157,6 +157,35 @@ pub fn session_ownership(entries: &[Value]) -> SessionOwnership {
     verdict
 }
 
+/// Any ownership entry for `move_id` that belongs to the file's own session (an inherited one names another session),
+/// so the move held this file at some point (senpi `heldByMove`, shared by `finish` and the `ownership` op).
+///
+/// NATIVE-DIVERGENCE(senpi `heldByMove` accepts an entry with no `session_id`): this port requires both ids to be
+/// present and equal. Fail-closed before a destructive cleanup, because `export` always records `session_id` on the
+/// release entry, so an entry without one is not one this engine wrote.
+pub fn held_by_move(entries: &[Value], move_id: &str) -> bool {
+    let own = header_session_id(entries);
+    entries.iter().any(|entry| {
+        if entry.get("type").and_then(Value::as_str) != Some("custom")
+            || !is_ownership_entry_type(entry.get("customType").and_then(Value::as_str))
+        {
+            return false;
+        }
+        let data = entry.get("data");
+        if data
+            .and_then(|value| value.get("move_id"))
+            .and_then(Value::as_str)
+            != Some(move_id)
+        {
+            return false;
+        }
+        let named = data
+            .and_then(|value| value.get("session_id"))
+            .and_then(Value::as_str);
+        matches!((named, own), (Some(named), Some(own)) if named == own)
+    })
+}
+
 /// `SessionMovedAwayError`: a write refused because the session file is moving or moved elsewhere.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionMovedAwayError {

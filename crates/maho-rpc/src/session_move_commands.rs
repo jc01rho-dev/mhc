@@ -354,6 +354,10 @@ pub fn validate_move_request(command: &Value) -> Result<(), String> {
         "revoke" => {
             text(command, "sessionPath")?;
         }
+        // senpi#6484: `ownership` reads the session file and changes nothing; it needs the file and the move id.
+        "ownership" => {
+            text(command, "sessionPath")?;
+        }
         _ => return Err("invalid move operation".into()),
     }
     Ok(())
@@ -806,8 +810,7 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
                 }))
             }
             "revoke" => {
-                let path = &ordered_real_path(text(command, "sessionPath")?).await;
-                let guard = || closed(hosted_paths, &path.to_string_lossy());
+                let path = &ordered_real_path(text(command, "sessionPath")?).await;                let guard = || closed(hosted_paths, &path.to_string_lossy());
                 maho_core::session_move::revoke::revoke_imported_move(
                     maho_core::session_move::revoke::RevokeMoveOptions {
                         session_file: path,
@@ -818,6 +821,39 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
                 )
                 .await?;
                 Ok(json!({"ownership":"moved"}))
+            }
+            "ownership" => {
+                // senpi#6484: the sender's read-only question. The file is read once and nothing else is touched: no
+                // move lock, no record, no write, and the bundle is never opened.
+                let path = &ordered_real_path(text(command, "sessionPath")?).await;
+                let entries = load_entries(path).await;
+                // A missing file reads as no entries, and no entries must never read as writable: a stale path would
+                // look taken back.
+                if maho_core::session_move::ownership::header_session_id(&entries).is_none() {
+                    return Err(format!(
+                        "{}: There is no session file at that path: the file is missing or has no session header.",
+                        crate::session_move_wire::RPC_ERROR_NOT_A_SESSION_FILE
+                    ));
+                }
+                let (ownership, sealed_for_move) =
+                    match maho_core::session_move::ownership::session_ownership(&entries) {
+                        maho_core::session_move::ownership::SessionOwnership::Writable => {
+                            ("writable", false)
+                        }
+                        maho_core::session_move::ownership::SessionOwnership::Refused(owner) => (
+                            if owner.state == RefusedState::Moved {
+                                "moved"
+                            } else {
+                                "moving"
+                            },
+                            owner.state == RefusedState::Moving && owner.move_id == id,
+                        ),
+                    };
+                Ok(json!({
+                    "ownership": ownership,
+                    "sealed_for_move": sealed_for_move,
+                    "held_this_move": maho_core::session_move::ownership::held_by_move(&entries, id),
+                }))
             }
             "copy" => {
                 // senpi#5889: the copy lands in `sessionDir`, or in this host's session folder for the source's
@@ -896,6 +932,7 @@ fn refusal_for<'a>(error: &'a str, op: &str) -> (&'a str, &'a str) {
                     | "move_target_occupied"
                     | "move_already_moved"
                     | "move_fenced"
+                    | "not_a_session_file"
             )
         })
         .unwrap_or(if error.contains("can no longer be imported") {
@@ -1396,5 +1433,156 @@ mod tests {
 
         assert_eq!(reply["errorCode"], "invalid_move_request", "{reply}");
         assert_eq!(names(&session_dir), files);
+    }
+
+    /// A session `s1` in `folder` sealed for `move_id` by a `session_released` entry, and therefore still `moving`.
+    fn sealed_session(folder: &Path, cwd: &Path, move_id: &str) -> PathBuf {
+        std::fs::create_dir_all(folder).unwrap();
+        let path = folder.join("2026-11-11T00-00-00-000Z_s2.jsonl");
+        let entries = [
+            json!({"type":"session","version":3,"id":"s2","timestamp":"2026-11-11T00:00:00.000Z","cwd":cwd.to_string_lossy()}),
+            json!({"type":"message","id":"e1","parentId":null,"timestamp":"2026-11-11T00:00:01.000Z","message":{"role":"user","content":"hi","timestamp":1}}),
+            json!({"type":"custom","customType":"session_released","id":"e2","parentId":"e1","timestamp":"2026-11-11T00:00:02.000Z","data":{"reason":"move","move_id":move_id,"session_id":"s2","target":"dev-b"}}),
+        ];
+        let mut text = String::new();
+        for entry in entries {
+            text.push_str(&entry.to_string());
+            text.push('\n');
+        }
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// Every file under `root` with its bytes, keyed by its path below `root` (senpi `filesUnder`).
+    fn files_under(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn walk(dir: &Path, prefix: &str, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let full = entry.path();
+                if full.is_dir() {
+                    walk(&full, &format!("{prefix}{name}/"), out);
+                } else {
+                    out.insert(format!("{prefix}{name}"), std::fs::read(&full).unwrap());
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, "", &mut out);
+        out
+    }
+
+    // senpi rpc-move-ownership.test.ts (senpi#6484 part 4): `ownership` answers whether a file is sealed for a move
+    // and held by it, reads the file once and changes nothing.
+    #[tokio::test]
+    async fn ownership_answers_sealed_and_held_for_a_move_and_changes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let (agent_dir, repo) = (temp.path().join("agent"), temp.path().join("repo"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let sealed_path = sealed_session(&temp.path().join("sealed"), &repo, "move-x");
+        let writable_folder = temp.path().join("writable");
+        std::fs::create_dir_all(&writable_folder).unwrap();
+        let writable_path = writable_folder.join("2026-11-11T00-00-00-000Z_s3.jsonl");
+        std::fs::write(
+            &writable_path,
+            format!(
+                "{}\n",
+                json!({"type":"session","version":3,"id":"s3","cwd":repo.to_string_lossy()})
+            ),
+        )
+        .unwrap();
+        let moves = agent_dir.join("session-moves");
+        std::fs::create_dir_all(moves.join("outgoing").join("move-x")).unwrap();
+        std::fs::write(
+            moves.join("outgoing").join("move-x").join("manifest.json"),
+            "{}",
+        )
+        .unwrap();
+        let before = files_under(&moves);
+        let sealed_before = std::fs::read(&sealed_path).unwrap();
+        async fn ask(agent_dir: &Path, session_path: &Path, move_id: &str) -> Value {
+            let command = json!({"id":format!("ask-{move_id}"),"op":"ownership","sessionPath":session_path.to_string_lossy(),"moveId":move_id});
+            move_session(&agent_dir.to_string_lossy(), &[], &command).await
+        }
+
+        assert_eq!(
+            ask(&agent_dir, &sealed_path, "move-x").await,
+            json!({"id":"ask-move-x","type":"response","command":"move_session","success":true,"data":{"ownership":"moving","sealed_for_move":true,"held_this_move":true}})
+        );
+        assert_eq!(
+            ask(&agent_dir, &writable_path, "move-x").await["data"],
+            json!({"ownership":"writable","sealed_for_move":false,"held_this_move":false})
+        );
+        assert_eq!(
+            ask(&agent_dir, &sealed_path, "move-y").await["data"],
+            json!({"ownership":"moving","sealed_for_move":false,"held_this_move":false})
+        );
+
+        assert_eq!(files_under(&moves), before);
+        assert_eq!(std::fs::read(&sealed_path).unwrap(), sealed_before);
+    }
+
+    // senpi rpc-move-ownership.test.ts (senpi#6484 part 4): a path with no session file is refused `not_a_session_file`,
+    // never answered writable, and nothing is created.
+    #[tokio::test]
+    async fn ownership_refuses_a_missing_or_headerless_file_and_creates_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        let folder = temp.path().join("sessions");
+        std::fs::create_dir_all(&folder).unwrap();
+        let missing = folder.join("no-such-session.jsonl");
+        let headerless = folder.join("not-a-session.jsonl");
+        std::fs::write(
+            &headerless,
+            format!(
+                "{}\n",
+                json!({"type":"custom","customType":"note","data":{}})
+            ),
+        )
+        .unwrap();
+        let transcript_names = || {
+            let mut names: Vec<String> = std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".jsonl"))
+                .collect();
+            names.sort();
+            names
+        };
+        let before = transcript_names();
+        let headerless_before = std::fs::read(&headerless).unwrap();
+
+        for session_path in [&missing, &headerless] {
+            let command = json!({"id":"ask","op":"ownership","sessionPath":session_path.to_string_lossy(),"moveId":"move-x"});
+            let answer = move_session(&agent_dir.to_string_lossy(), &[], &command).await;
+            assert_eq!(answer["success"], false, "{answer}");
+            assert_eq!(answer["errorCode"], "not_a_session_file", "{answer}");
+            assert!(
+                !answer.to_string().contains("writable"),
+                "never answered writable: {answer}"
+            );
+        }
+
+        assert!(!missing.exists());
+        assert_eq!(transcript_names(), before);
+        assert_eq!(std::fs::read(&headerless).unwrap(), headerless_before);
+        assert!(!agent_dir.exists(), "nothing is created");
+    }
+
+    #[test]
+    fn validate_move_request_accepts_ownership_and_requires_its_file_and_move_id() {
+        let ok = json!({"op":"ownership","sessionPath":"/s.jsonl","moveId":"m1"});
+        assert!(validate_move_request(&ok).is_ok());
+        for bad in [
+            json!({"op":"ownership","moveId":"m1"}),
+            json!({"op":"ownership","sessionPath":"","moveId":"m1"}),
+            json!({"op":"ownership","sessionPath":"/s.jsonl"}),
+            json!({"op":"ownership","sessionPath":"/s.jsonl","moveId":"bad id"}),
+        ] {
+            assert!(validate_move_request(&bad).is_err(), "{bad}");
+        }
     }
 }
