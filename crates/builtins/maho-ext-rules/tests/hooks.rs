@@ -649,7 +649,6 @@ fn before_agent_start_awaits_the_blocking_pool() {
     // With the only blocking thread occupied, a hook that runs its filesystem work inline on the
     // async worker would finish on the first poll; one that awaits the blocking pool stays pending.
     let still_pending = runtime.block_on(std::future::poll_fn(|cx| {
-        use std::future::Future;
         std::task::Poll::Ready(future.as_mut().poll(cx).is_pending())
     }));
     assert!(still_pending, "the hook body must run on the blocking pool");
