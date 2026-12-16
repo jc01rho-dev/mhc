@@ -376,9 +376,7 @@ impl Extension for LspExtension {
                 path.display()
             ));
         }
-        let trusted_project = api.is_project_trusted().then(|| api.cwd.clone());
-        let tools = LspTools::new(shared_manager(&options), config.clone())
-            .with_trusted_project(trusted_project.clone());
+        let tools = LspTools::new(shared_manager(&options), config.clone());
         for definition in tool_definitions(&tools, &api.cwd) {
             if let Err(error) = api.try_register_tool(definition) {
                 maho_ext_api::diagnostic(&format!("lsp: {error}"));
@@ -496,12 +494,17 @@ impl Extension for LspExtension {
                     }
                     if args == "status" {
                         let mut seen = Vec::new();
+                        // Only a trusted project may supply a server from its own node_modules/.bin.
+                        let trusted_project = ctx
+                            .actions()
+                            .is_ok_and(|actions| actions.is_project_trusted())
+                            .then_some(ctx.cwd.as_path());
                         for merged in merged_servers(&config) {
                             if !seen.contains(&merged.server.id)
                                 && crate::config::is_server_installed(
                                     &merged.server.command,
                                     &ctx.cwd,
-                                    trusted_project.as_deref(),
+                                    trusted_project,
                                 )
                             {
                                 seen.push(merged.server.id);

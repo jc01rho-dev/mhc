@@ -77,6 +77,7 @@ echo fixture-checker
     assert!(status_tar.success());
 
     let bytes = fs::read(&archive).expect("read archive");
+    let served = bytes.clone();
     let requests = Arc::new(Mutex::new(0));
     let requests_clone = requests.clone();
 
@@ -99,10 +100,10 @@ echo fixture-checker
                     if status == 200 {
                         let header = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            bytes.len()
+                            served.len()
                         );
                         let _ = socket.write_all(header.as_bytes()).await;
-                        let _ = socket.write_all(&bytes).await;
+                        let _ = socket.write_all(&served).await;
                     } else {
                         let header = format!("HTTP/1.1 {status} Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         let _ = socket.write_all(header.as_bytes()).await;

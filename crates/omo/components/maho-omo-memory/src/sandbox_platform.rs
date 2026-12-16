@@ -48,6 +48,7 @@ fn identity(warning: Option<String>) -> SandboxTransform {
         temp_dir: None,
         writable_dirs: vec![],
         readonly_dirs: vec![],
+        protected_dirs: vec![],
         writable_files: vec![],
     }
 }
