@@ -46,6 +46,9 @@ struct SessionPolicy {
     initial_approved: usize,
     /// The session's working directory: walked entries are also judged relative to it (senpi#7687).
     cwd: std::path::PathBuf,
+    /// Why the permission setup failed, if it did (senpi#2617, #2624, #6556): a settings file that does not
+    /// load refuses every tool call until it does, deny rules included never silently dropped.
+    setup_failure: Option<String>,
 }
 type PolicyState = Arc<Mutex<Option<SessionPolicy>>>;
 type PresetRetirement = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
@@ -88,12 +91,19 @@ async fn authorize_tool_call(
 ) -> Result<Option<ToolCallEventResult>, ExtensionFailure> {
     let home = home_dir()?;
     // The parser may call back into the host (definition resolver, custom permission parsers): run it unlocked.
-    let Some((registry, preset_bound)) = lock_state(state)
-        .as_ref()
-        .map(|policy| (policy.registry.clone(), policy.preset_bound))
-    else {
+    let policy_snapshot = lock_state(state);
+    let Some(policy) = policy_snapshot.as_ref() else {
         return Ok(None);
     };
+    if let Some(failure) = &policy.setup_failure {
+        return Ok(Some(ToolCallEventResult {
+            block: Some(true),
+            reason: Some(format!("Permission setup failed: {failure}")),
+            terminate: None,
+        }));
+    }
+    let (registry, preset_bound) = (policy.registry.clone(), policy.preset_bound);
+    drop(policy_snapshot);
     let requests = registry.parse(
         &event.tool_name,
         &event.input,
@@ -332,6 +342,22 @@ impl Extension for PermissionSystem {
                 let preset=match runtime.get_flag("permission-preset"){
                     Some(FlagValue::String(value))=>Some(cli::parse_permission_preset_flag(&value).ok_or_else(||ExtensionFailure::new(format!("Invalid --permission-preset \"{value}\". Expected one of: guarded, full-access, workspace, accept-edits, auto, read-only, ask.")))?),_=>None,
                 };
+                // senpi settings-load-guard.ts: a settings file that does not load is a setup failure, so no rule
+                // (a deny rule included) is silently dropped; the session refuses every tool call until it loads.
+                let load_failures=settings::permission_settings_load_failures(&manager);
+                let setup_failure=(!load_failures.is_empty()).then(||load_failures.join("\n"));
+                if let Some(failure)=&setup_failure {
+                    // The reason is kept for this session's tool calls (senpi#2617), and the handler error keeps it visible.
+                    *lock_state(&state) = Some(SessionPolicy {
+                        service: service::PermissionService::with_preset(Vec::new(),Vec::new(),events::PermissionEventEmitter{bus},None),
+                        registry: parsers::create_builtin_parser_registry_in(&ctx.agent_dir),
+                        preset_bound: false,
+                        initial_approved: 0,
+                        cwd: ctx.cwd.clone(),
+                        setup_failure: Some(failure.clone()),
+                    });
+                    return Err(ExtensionFailure::new(failure.clone()));
+                }
                 let resolved=settings::resolve_permission_config_for(&manager,&cli,&home,preset,project_trusted).map_err(|error|ExtensionFailure::new(error.to_string()))?;
                 let preset_bound=resolved.preset==types::PermissionPresetName::Auto;let rules=resolved.rules;
                 let preset_in_force=resolved.preset;
@@ -359,6 +385,7 @@ impl Extension for PermissionSystem {
                     preset_bound,
                     initial_approved,
                     cwd: ctx.cwd.clone(),
+                    setup_failure: None,
                 });
                 let previous=retirement.lock().expect("dispatch retirement lock").replace(dispatch::register_dispatch_authorizer(&ctx.session_manager,authorizer));
                 if let Some(previous)=previous{previous.retire();}
@@ -673,6 +700,7 @@ mod tests {
             preset_bound: false,
             initial_approved: 0,
             cwd: project_dir.to_path_buf(),
+            setup_failure: None,
         };
         Arc::new(Mutex::new(Some(policy)))
     }

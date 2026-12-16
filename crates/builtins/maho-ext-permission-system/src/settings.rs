@@ -149,6 +149,35 @@ impl ApprovalSummary {
         }
     }
 }
+/// The settings files this manager could not load, one refusal line per file (senpi#2624, senpi#6556).
+///
+/// A file that fails to parse reads as empty settings, so every permission rule it declares - deny rules
+/// included - would silently stop applying while the session looked normal. The fork keeps load errors on
+/// the manager instead of throwing, so callers that admit tool calls turn a non-empty result into a refusal.
+pub fn permission_settings_load_failures(manager: &SettingsManager) -> Vec<String> {
+    manager
+        .errors()
+        .iter()
+        .filter(|entry| entry.is_load_failure())
+        .map(describe_load_failure)
+        .collect()
+}
+
+fn describe_load_failure(entry: &maho_core::settings_manager::SettingsError) -> String {
+    let scope = match entry.scope {
+        maho_core::settings_manager::SettingsScope::Global => "global",
+        maho_core::settings_manager::SettingsScope::Project => "project",
+    };
+    let location = entry
+        .path
+        .as_deref()
+        .map_or_else(|| format!("the {scope} settings"), ToOwned::to_owned);
+    format!(
+        "Failed to load {scope} settings at {location}: {}. Its permission rules (deny rules included) cannot be applied, so every tool call is refused. Fix the file at that location (or move it aside), then run /reload or restart maho.",
+        entry.message_with_position()
+    )
+}
+
 /// [`resolve_permission_config_for`] with the trust decision `manager` holds.
 pub fn resolve_permission_config(
     manager: &SettingsManager,

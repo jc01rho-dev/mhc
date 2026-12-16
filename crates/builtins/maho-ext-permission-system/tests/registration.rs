@@ -470,6 +470,115 @@ async fn session_start_under(
     (preset, active)
 }
 
+/// senpi#2624/#6556: a settings file that does not parse used to read as `{}`, silently dropping every rule in it.
+/// The session_start handler now fails, and every tool call is refused naming the file, line and column.
+#[tokio::test]
+async fn session_start_fails_closed_when_a_settings_file_does_not_parse() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    // A deny rule plus a missing value three lines below it: the whole file used to read as `{}`.
+    std::fs::write(
+        agent_dir.path().join("settings.json"),
+        "{\n  \"permission\": { \"edit\": { \"*\": \"deny\" } },\n  \"theme\":\n}\n",
+    )
+    .expect("global");
+    let ctx = ExtensionContext {
+        ui: Arc::new(TestUi),
+        mode: ExtensionMode::Print,
+        has_ui: false,
+        cwd: cwd.path().to_path_buf(),
+        agent_dir: agent_dir.path().to_path_buf(),
+        session_manager: Arc::new(TestSession("fail-closed".into())),
+        model_registry: Arc::new(TestModels),
+        model: None,
+        thinking_level: None,
+        service_tier: None,
+        effective_service_tier: None,
+        scoped_models: Vec::new(),
+        goal_store_file: None,
+        loaded_extension_paths: Vec::new(),
+        signal: None,
+        steering_signal: None,
+        is_idle_fn: Arc::new(|| true),
+        wait_for_idle_fn: Arc::new(|| Box::pin(async {})),
+        is_project_trusted_fn: Arc::new(|| true),
+        is_compacting_fn: Arc::new(|| false),
+        get_system_prompt_fn: Arc::new(String::new),
+        get_system_prompt_options_fn: Arc::new(maho_ext_api::BuildSystemPromptOptions::default),
+        registered_mcp_servers: Vec::new(),
+        update_tool_hook_status: None,
+        logger: None,
+        idle_coordinator: None,
+        defer_macrotask: None,
+        compaction_signal: Default::default(),
+    };
+    let runtime = ExtensionRuntime::default();
+    let actions = Arc::new(TestSessionActions {
+        active: Mutex::new(vec!["write".into()]),
+    });
+    runtime.bind_session_actions(actions);
+    let scoped_runtime = runtime.registration_scope();
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("test-perm", cwd.path().to_path_buf(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        scoped_runtime.clone(),
+    );
+    PermissionSystem.register(&mut api);
+    scoped_runtime
+        .commit_registration()
+        .expect("commit registration succeeds");
+    let mut start_event = ExtensionEvent::SessionStart(maho_ext_api::SessionStartEvent {
+        sizes_only: false,
+        reason: maho_ext_api::SessionReason::Startup,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    });
+    let start_error = api.registered.handlers[&EventKind::SessionStart][0](&mut start_event, &ctx)
+        .await
+        .expect_err("a settings file that does not load fails the setup");
+    let message = start_error.message;
+    assert!(
+        message.contains("Failed to load global settings at ")
+            && message.contains("settings.json:4:1")
+            && message.contains("deny rules included")
+            && message.contains("/reload or restart maho"),
+        "{message}"
+    );
+    assert!(
+        message.contains(
+            &agent_dir
+                .path()
+                .join("settings.json")
+                .to_string_lossy()
+                .to_string()
+        ),
+        "{message}"
+    );
+
+    // Every tool call is refused with that reason, and no prompt is reached.
+    let mut call = ExtensionEvent::ToolCall(ToolCallEvent {
+        tool_name: "write".into(),
+        tool_call_id: "c1".into(),
+        input: json!({"path": "inside.txt", "content": "written"}),
+        parent_tool_call_id: None,
+    });
+    let result = api.registered.handlers[&EventKind::ToolCall][0](&mut call, &ctx)
+        .await
+        .expect("the call is answered, not an extension error");
+    let EventResult::ToolCall(blocked) = result else {
+        panic!("expected a blocked tool call");
+    };
+    assert_eq!(blocked.block, Some(true));
+    let reason = blocked.reason.unwrap_or_default();
+    assert!(
+        reason.starts_with("Permission setup failed: Failed to load global settings"),
+        "{reason}"
+    );
+    assert!(reason.contains("settings.json:4:1"), "{reason}");
+}
+
 #[tokio::test]
 async fn session_start_lets_an_untrusted_project_narrow_but_never_widen() {
     use maho_ext_permission_system::types::PermissionPresetName;
