@@ -3,6 +3,11 @@
 //! that still exists, so another session's deleted directory can never fail a listing or an open
 //! (senpi#2206).
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// How long one component probe or the final realpath may take before it counts as missing (senpi
+/// `withResolutionDeadline` over `RESOLUTION_DEADLINE`).
+const RESOLUTION_DEADLINE: Duration = maho_machine_ops::RESOLUTION_DEADLINE;
 
 fn absolute(path: &Path) -> PathBuf {
     let joined = if path.is_absolute() {
@@ -54,6 +59,50 @@ pub fn canonical_session_path(path: &Path) -> PathBuf {
     }
 }
 
+/// [`canonical_session_path`] resolved off the caller's thread (senpi `canonicalSessionPathAsync`, senpi#4565):
+/// the same key, with every check bounded by the resolution deadline. A component that does not answer counts as
+/// missing, so a hung mount yields the given spelling's key instead of parking the caller.
+pub async fn canonical_session_path_async(path: &Path) -> PathBuf {
+    let absolute_path = absolute(path);
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut existing = absolute_path.clone();
+    loop {
+        let present = maho_machine_ops::automount_trigger_path_sync(&existing).is_none()
+            && matches!(
+                maho_machine_ops::with_resolution_deadline(
+                    tokio::fs::metadata(&existing),
+                    RESOLUTION_DEADLINE
+                )
+                .await,
+                Ok(Ok(_))
+            );
+        if present {
+            break;
+        }
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+            return absolute_path;
+        };
+        missing.insert(0, name.to_owned());
+        existing = parent.to_path_buf();
+    }
+    // A component that does not answer inside the deadline reads as missing, so the given spelling stands alone.
+    let real = maho_machine_ops::with_resolution_deadline(
+        tokio::fs::canonicalize(&existing),
+        RESOLUTION_DEADLINE,
+    )
+    .await;
+    match real {
+        Ok(Ok(real)) => {
+            let mut real = maho_core::paths::strip_verbatim_prefix(real);
+            real.extend(missing);
+            real
+        }
+        // A delete racing the existence check leaves the given spelling as the only one, and so does a probe that
+        // never answered.
+        Ok(Err(_)) | Err(_) => absolute_path,
+    }
+}
+
 /// The directory a session writes its transcript into is gone: it can never persist again.
 pub fn session_directory_removed(session_file: &Path) -> bool {
     match absolute(session_file).parent() {
@@ -101,6 +150,36 @@ mod tests {
             key,
             PathBuf::from("/System/Volumes/Data/home/nobody/state/s.jsonl"),
             "the trigger answers the resolved spelling, never a probe"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_async_key_answers_the_synchronous_one_and_keeps_a_missing_tail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let present = dir.path().join("s.jsonl");
+        std::fs::write(&present, "").expect("write");
+        assert_eq!(
+            canonical_session_path_async(&present).await,
+            canonical_session_path(&present)
+        );
+        let gone = dir.path().join("gone").join("s.jsonl");
+        assert_eq!(
+            canonical_session_path_async(&gone).await,
+            canonical_session_path(&gone)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_async_key_resolves_every_spelling_of_one_file_too() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).expect("mkdir");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert_eq!(
+            canonical_session_path_async(&link.join("s.jsonl")).await,
+            canonical_session_path_async(&target.join("..").join("target").join("s.jsonl")).await
         );
     }
 
