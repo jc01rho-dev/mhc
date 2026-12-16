@@ -201,7 +201,7 @@ pub fn parse_settings_json_positioned(
             }
             if !closed {
                 return Err(crate::settings_json_syntax_error::settings_syntax_error_at(
-                    &content_text,
+                    content_text,
                     comment_start,
                     "Unterminated block comment in settings",
                 ));
