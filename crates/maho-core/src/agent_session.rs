@@ -20406,7 +20406,7 @@ impl AgentSession {
         if let Some(stage) = &stage {
             stage(crate::session_record::NestedStage::Execute);
         }
-        let execution = (tool.execute)(
+        let mut execution = (tool.execute)(
             prepared.id.clone(),
             input.clone(),
             options.signal,
