@@ -281,20 +281,13 @@ fn retain_runtime(
     options: &MemoryMaintenanceOptions,
     cancelled: &AtomicBool,
 ) {
-    let Ok(repo) = memory_core::git::GitMemoryRepo::open(
-        context.identity_paths.repo.clone(),
-        context.identity.clone(),
-    ) else {
-        return;
-    };
     let now = (options.now)() as i64;
-    let stamp = repo
-        .config_get(memory_core::retention::RETENTION_STAMP_CONFIG_KEY)
-        .ok()
-        .flatten()
-        .and_then(|value| value.trim().parse::<i64>().ok());
+    let stamp = memory_core::retention::read_maintenance_stamp(
+        &context.identity_paths.runtime,
+        memory_core::retention::MaintenanceStamp::RetentionAt,
+    );
     let due = memory_core::retention::retention_resume_pending(&context.identity_paths.runtime)
-        || stamp.is_none_or(|last| now - last >= options.interval.as_millis() as i64);
+        || stamp.is_none_or(|last| now.saturating_sub(last) >= options.interval.as_millis() as i64);
     if !due {
         return;
     }
@@ -331,7 +324,6 @@ fn retain_runtime(
     let input = crate::memory_retention_pass::MaintenanceRetentionInput {
         identity: &context.identity,
         paths: &context.identity_paths,
-        repo: &repo,
         cancel: &cancel,
         now: &now_i64,
         policy: None,
@@ -403,39 +395,48 @@ fn maintain_locked(
             },
         );
     }
-    let now = (options.now)();
-    match memory_core::git::maintain_repository(
-        &context.identity_paths.repo,
-        "omo.maintenanceAt",
-        now,
-        options.interval.as_millis() as u64,
-        &memory_core::git::GitMaintenanceOptions {
-            min_loose_objects: options.min_loose_objects,
-            timeout_ms: options.timeout.as_millis() as u64,
-            executable: options.executable.clone(),
-        },
-        cancelled,
-    )
-    .map_err(|e| e.to_string())?
-    {
-        memory_core::git::GitMaintenanceResult::Skipped {
-            packs_before,
-            packs_after,
-            ..
-        } => {
-            // The pack fold ran (#15139): a long-lived sync repo's transfer packs are gone.
-            if packs_before != packs_after
-                && let Some(logger) = &options.logger
-            {
-                logger.info(&format!(
-                    "omo-senpi memory repo packs folded: packsBefore={packs_before} packsAfter={packs_after}"
-                ));
+    let now = (options.now)() as i64;
+    let runtime_dir = &context.identity_paths.runtime;
+    let last = memory_core::retention::read_maintenance_stamp(
+        runtime_dir,
+        memory_core::retention::MaintenanceStamp::MaintenanceAt,
+    );
+    if last.is_none_or(|last| now.saturating_sub(last) >= options.interval.as_millis() as i64) {
+        memory_core::retention::write_maintenance_stamp(
+            runtime_dir,
+            memory_core::retention::MaintenanceStamp::MaintenanceAt,
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+        match memory_core::git::run_memory_repo_maintenance(
+            &context.identity_paths.repo,
+            &memory_core::git::GitMaintenanceOptions {
+                min_loose_objects: options.min_loose_objects,
+                timeout_ms: options.timeout.as_millis() as u64,
+                executable: options.executable.clone(),
+            },
+            cancelled,
+        )
+        .map_err(|e| e.to_string())?
+        {
+            memory_core::git::GitMaintenanceResult::Skipped {
+                packs_before,
+                packs_after,
+                ..
+            } => {
+                // The pack fold ran (#15139): a long-lived sync repo's transfer packs are gone.
+                if packs_before != packs_after
+                    && let Some(logger) = &options.logger
+                {
+                    logger.info(&format!(
+                        "omo-senpi memory repo packs folded: packsBefore={packs_before} packsAfter={packs_after}"
+                    ));
+                }
             }
-        }
-        memory_core::git::GitMaintenanceResult::IntervalSuppressed => {}
-        memory_core::git::GitMaintenanceResult::Packed { .. } => {
-            if let Some(logger) = &options.logger {
-                logger.info("omo-senpi memory repo packed");
+            memory_core::git::GitMaintenanceResult::Packed { .. } => {
+                if let Some(logger) = &options.logger {
+                    logger.info("omo-senpi memory repo packed");
+                }
             }
         }
     }
@@ -886,5 +887,194 @@ mod tests {
         host.dispose();
         host.settled().await;
         assert!(dir.exists());
+    }
+
+    fn open_repo(context: &MemoryIdentityContext) -> memory_core::git::GitMemoryRepo {
+        memory_core::git::GitMemoryRepo::open(
+            context.identity_paths.repo.clone(),
+            context.identity.clone(),
+        )
+        .unwrap()
+    }
+
+    fn local_config(repo: &Path, key: &str) -> Option<String> {
+        let output = Command::new("git")
+            .args(["config", "--local", "--get", key])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    #[tokio::test]
+    async fn maintenance_beside_an_open_dream_worktree_still_merges_the_dream() {
+        // given a dream worktree opened before maintenance, with its own commit
+        let (_root, context) = history(20);
+        let repo = open_repo(&context);
+        let exec = memory_core::git::system_git_exec();
+        let worktree = memory_core::reflection::create_reflection_worktree(
+            &repo,
+            "dream-run-1",
+            &context.identity_paths.worktrees,
+            exec.as_ref(),
+            None,
+        )
+        .unwrap();
+        fs::write(worktree.dir.join("dreamed.md"), "dreamed\n").unwrap();
+        let child = memory_core::git::GitMemoryRepo::open(worktree.dir.clone(), "agent").unwrap();
+        child
+            .commit_write(
+                &["dreamed.md"],
+                "dream",
+                &memory_core::git::GitCommitAuthor {
+                    agent_id: "agent".to_string(),
+                    author_name: "Reflection Agent".to_string(),
+                    author_email: None,
+                },
+            )
+            .unwrap();
+
+        // when the pass packs, runs retention and stamps its completion
+        let log = logger();
+        let maintenance = MemoryMaintenance::new(MemoryMaintenanceOptions {
+            logger: Some(Arc::new(log.clone())),
+            delay: Duration::ZERO,
+            min_loose_objects: 10,
+            now: Arc::new(|| 1_000_000),
+            ..Default::default()
+        });
+        maintenance.schedule(context.clone());
+        maintenance.settled().await;
+        assert!(
+            log.info
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line == "omo-senpi memory repo packed")
+        );
+        assert!(
+            log.warn.lock().unwrap().is_empty(),
+            "maintenance warnings: {:?}",
+            *log.warn.lock().unwrap()
+        );
+
+        // then the dream's completion gate sees an untouched config and the dream merges
+        let result = memory_core::reflection::finalize_reflection_worktree(
+            &worktree,
+            memory_core::reflection::ReflectionFinalizeMode::Auto {
+                summary: "dream".to_string(),
+                run_id: Some("dream-run-1".to_string()),
+                allowed_paths: None,
+            },
+            |operation| operation(),
+        );
+        assert_eq!(result.detail, None);
+        assert_eq!(
+            result.status,
+            memory_core::reflection::ReflectionOutcome::Merged
+        );
+        assert_eq!(repo.show("HEAD", "dreamed.md").unwrap(), "dreamed\n");
+    }
+
+    #[tokio::test]
+    async fn completion_stamps_live_in_the_runtime_tree_and_never_in_the_repo_config() {
+        let (_root, context) = history(20);
+        let runtime = &context.identity_paths.runtime;
+        let maintenance = MemoryMaintenance::new(MemoryMaintenanceOptions {
+            delay: Duration::ZERO,
+            min_loose_objects: 10,
+            now: Arc::new(|| 1_000_000),
+            ..Default::default()
+        });
+        maintenance.schedule(context.clone());
+        maintenance.settled().await;
+
+        assert_eq!(
+            memory_core::retention::read_maintenance_stamp(
+                runtime,
+                memory_core::retention::MaintenanceStamp::MaintenanceAt
+            ),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            memory_core::retention::read_maintenance_stamp(
+                runtime,
+                memory_core::retention::MaintenanceStamp::RetentionAt
+            ),
+            Some(1_000_000)
+        );
+        let repo = &context.identity_paths.repo;
+        assert_eq!(local_config(repo, "omo.maintenanceAt"), None);
+        assert_eq!(local_config(repo, "omo.retentionAt"), None);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_runtime_stamp_suppresses_the_next_pass() {
+        let (_root, context) = history(20);
+        let runtime = &context.identity_paths.runtime;
+        fs::create_dir_all(runtime).unwrap();
+        memory_core::retention::write_maintenance_stamp(
+            runtime,
+            memory_core::retention::MaintenanceStamp::MaintenanceAt,
+            1_000_000,
+        )
+        .unwrap();
+        memory_core::retention::write_maintenance_stamp(
+            runtime,
+            memory_core::retention::MaintenanceStamp::RetentionAt,
+            1_000_000,
+        )
+        .unwrap();
+        let before = loose(&context.identity_paths.repo);
+        let log = logger();
+        let maintenance = MemoryMaintenance::new(MemoryMaintenanceOptions {
+            logger: Some(Arc::new(log.clone())),
+            delay: Duration::ZERO,
+            min_loose_objects: 10,
+            now: Arc::new(|| 1_000_001),
+            ..Default::default()
+        });
+        maintenance.schedule(context.clone());
+        maintenance.settled().await;
+
+        assert_eq!(loose(&context.identity_paths.repo), before);
+        assert!(log.info.lock().unwrap().is_empty());
+        assert!(log.warn.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stamp_an_older_release_left_in_git_config_does_not_suppress_the_first_pass() {
+        let (_root, context) = history(20);
+        let repo = &context.identity_paths.repo;
+        git(repo, &["config", "--local", "omo.maintenanceAt", "1000000"]);
+        git(repo, &["config", "--local", "omo.retentionAt", "1000000"]);
+        let before = loose(repo);
+        let log = logger();
+        let maintenance = MemoryMaintenance::new(MemoryMaintenanceOptions {
+            logger: Some(Arc::new(log.clone())),
+            delay: Duration::ZERO,
+            min_loose_objects: 10,
+            now: Arc::new(|| 1_000_001),
+            ..Default::default()
+        });
+        maintenance.schedule(context.clone());
+        maintenance.settled().await;
+
+        assert!(loose(repo) < before);
+        assert_eq!(
+            *log.info.lock().unwrap(),
+            vec!["omo-senpi memory repo packed"]
+        );
+        assert!(log.warn.lock().unwrap().is_empty());
+        assert_eq!(
+            memory_core::retention::read_maintenance_stamp(
+                &context.identity_paths.runtime,
+                memory_core::retention::MaintenanceStamp::MaintenanceAt
+            ),
+            Some(1_000_001)
+        );
     }
 }
