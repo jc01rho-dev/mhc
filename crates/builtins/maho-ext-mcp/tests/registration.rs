@@ -574,6 +574,109 @@ fn empty_generation_removes_managed_tools_and_shared_search_feed() {
 }
 
 #[test]
+fn registration_keeps_another_extensions_mcp_prefixed_tool_active() {
+    // senpi#8546: ownership is proven by the names MCP registered, never by the `mcp_` prefix, so an
+    // `mcp__vendor__*` bridge another extension registered stays a base tool across startup, a server
+    // connect and a refresh.
+    let registrar = RecordingRegistrar::default();
+    registrar
+        .set_active_tools(vec![
+            "read".into(),
+            "bash".into(),
+            "mcp__vendor__ping".into(),
+        ])
+        .expect("seed active");
+    let registrar = Arc::new(registrar);
+    let mut search = search_service(registrar.clone());
+    let mut registry = McpTierBRegistry::default();
+    for catalog in [
+        vec![entry("fx", "tool_1")],
+        vec![entry("fx", "tool_1"), entry("fx", "tool_2")],
+        vec![entry("fx", "tool_1"), entry("fx", "tool_2")],
+    ] {
+        register_mcp_tier_b_tools(
+            registrar.clone(),
+            input(catalog.clone(), catalog, false, Vec::new()),
+            Some(&mut search),
+            &mut registry,
+            None,
+        )
+        .expect("registration");
+        assert_eq!(
+            registrar.get_active_tools().expect("active")[..3].to_vec(),
+            vec![
+                "read".to_owned(),
+                "bash".to_owned(),
+                "mcp__vendor__ping".to_owned()
+            ],
+            "a foreign mcp_-prefixed tool stays active"
+        );
+    }
+}
+
+#[test]
+fn a_name_mcp_registered_stays_owned_and_is_dropped_once_it_leaves_the_catalog() {
+    // senpi#8546: the owned-name record still removes a stale MCP name that left the catalog, even when
+    // something re-activates it outside MCP. Ownership by record, not by prefix.
+    let registrar = registrar_with_base();
+    let mut search = search_service(registrar.clone());
+    let mut registry = McpTierBRegistry::default();
+    register_mcp_tier_b_tools(
+        registrar.clone(),
+        input(
+            vec![entry("fx", "tool_1"), entry("fx", "old")],
+            vec![entry("fx", "tool_1"), entry("fx", "old")],
+            false,
+            Vec::new(),
+        ),
+        Some(&mut search),
+        &mut registry,
+        None,
+    )
+    .expect("first registration");
+    register_mcp_tier_b_tools(
+        registrar.clone(),
+        input(
+            vec![entry("fx", "tool_1")],
+            vec![entry("fx", "tool_1")],
+            false,
+            Vec::new(),
+        ),
+        Some(&mut search),
+        &mut registry,
+        None,
+    )
+    .expect("second registration");
+    assert!(
+        !registrar
+            .get_active_tools()
+            .expect("active")
+            .contains(&"mcp_fx_old".into())
+    );
+    // Re-activated outside MCP two generations later; the next registration drops it again.
+    let mut reactivated = registrar.get_active_tools().expect("active");
+    reactivated.push("mcp_fx_old".into());
+    registrar.set_active_tools(reactivated).expect("reactivate");
+    register_mcp_tier_b_tools(
+        registrar.clone(),
+        input(
+            vec![entry("fx", "tool_1")],
+            vec![entry("fx", "tool_1")],
+            false,
+            Vec::new(),
+        ),
+        Some(&mut search),
+        &mut registry,
+        None,
+    )
+    .expect("third registration");
+    assert_eq!(
+        registrar.get_active_tools().expect("active"),
+        vec!["base".to_owned(), "mcp_fx_tool_1".to_owned()]
+    );
+}
+
+#[test]
 fn search_mode_re_registration_restores_base_and_direct_tools() {
     // Upstream `registerMcpTierBTools` does NOT retain a non-stubSwap search-mode
     // promotion across re-registration: a catalog refresh (a raced startup connect
