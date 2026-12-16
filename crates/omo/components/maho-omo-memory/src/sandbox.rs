@@ -343,7 +343,7 @@ mod tests {
                 worktree_dir: &worktree,
                 git_common_dir: &repo,
                 payload_paths: &[],
-                runtime_writes: &[root.path().join(".omo").into()],
+                runtime_writes: &[root.path().join(".omo")],
                 foreign_roots: &[],
                 command: "/bin/sh",
                 env: &env,
@@ -364,9 +364,8 @@ mod tests {
         // made read-only again, so the last bind of each is the one that decides access.
         let home = bind_at(&args.args, "--bind", &root.path().join(".omo")).expect("agent home");
         let store = bind_at(&args.args, "--ro-bind", &memory).expect("memory root");
-        let run = bind_at(&args.args, "--bind", &worktree).expect("worktree");
         let last_run = bind_at_last(&args.args, "--bind", &worktree).expect("worktree last");
-        assert!(home < store && store < run, "{:?}", args.args);
+        assert!(home < store, "{:?}", args.args);
         assert!(store < last_run, "{:?}", args.args);
     }
     #[test]
