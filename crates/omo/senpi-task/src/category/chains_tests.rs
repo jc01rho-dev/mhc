@@ -79,11 +79,6 @@ fn the_mirrored_fallback_table_matches_the_independent_transcription() {
             "visual-engineering",
             vec![
                 entry(
-                    &["google", "google-vertex", "opencode"],
-                    "gemini-4-argon",
-                    Some("low"),
-                ),
-                entry(
                     &[
                         "anthropic-subscription",
                         "anthropic",

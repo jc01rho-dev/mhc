@@ -301,11 +301,11 @@ fn deep_low_selects_gpt_6_2_sol_with_no_older_sol_fallback() {
 fn fast_on_preferred_provider_never_blocks_exact_model_on_secondary() {
     for (category, fast, exact, secondary) in [
         ("deep-low", "gpt-6.2-sol-fast", "gpt-6.2-sol", "openai"),
-        ("deep-high", "gpt-6.2-astra-fast", "gpt-6.2-astra", "openai"),
+        ("deep-high", "gpt-6.3-astra-fast", "gpt-6.3-astra", "openai"),
         (
             "ultrabrain",
-            "gpt-6.2-astra-fast",
-            "gpt-6.2-astra",
+            "gpt-6.3-astra-fast",
+            "gpt-6.3-astra",
             "opencode",
         ),
     ] {

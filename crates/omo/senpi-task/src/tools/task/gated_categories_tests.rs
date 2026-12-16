@@ -45,7 +45,7 @@ fn given_builtin_only_gated_category_when_listed_then_each_deep_lane_carries_its
     assert!(low.contains("(requires gpt-6.2-sol)"));
     assert!(low.contains(&required_annotation("deep-low")));
     assert!(!low.contains("gpt-6-sol"));
-    assert!(high.contains("(requires gpt-6.2-astra)"));
+    assert!(high.contains("(requires gpt-6.3-astra or gpt-6.2-astra)"));
     assert!(high.contains(&required_annotation("deep-high")));
 }
 
