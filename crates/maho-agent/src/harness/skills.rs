@@ -171,6 +171,9 @@ fn relative_env_path(root: &str, path: &str) -> String {
     }
 }
 
+// The walk carries its own state (env, gitignore rules, root, output, ancestry) alongside the
+// directory it visits; folding it into a struct would only move these arguments (senpi#5102).
+#[allow(clippy::too_many_arguments)]
 fn load_dir<'a>(
     env: &'a dyn ExecutionEnv,
     dir: &'a str,
