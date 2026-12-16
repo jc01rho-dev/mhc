@@ -150,6 +150,30 @@ fn help_cache_keeps_the_file_when_the_scope_entry_is_unchanged() {
     assert!(rewritten.get("marker").is_none());
     assert_eq!(read_help_flags_cache(&scope, "1.0"), Some(changed));
 }
+#[test]
+fn help_cache_keeps_more_than_eight_scopes() {
+    use maho_cli::cli::help_flags_cache::*;
+    let home = tempfile::tempdir().unwrap();
+    let agent_dir = home.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let scope = |index: usize| HelpFlagsScope {
+        cwd: home.path().join(format!("project-{index}")),
+        agent_dir: agent_dir.clone(),
+        cli_extension_paths: Vec::new(),
+        no_extensions: false,
+        project_trusted: true,
+    };
+    let flags = vec![serde_json::json!({"name":"native","type":"boolean"})];
+    for index in 0..12 {
+        write_help_flags_cache(&scope(index), &flags, &[], "1.0");
+    }
+    for index in 0..12 {
+        assert_eq!(
+            read_help_flags_cache(&scope(index), "1.0"),
+            Some(flags.clone())
+        );
+    }
+}
 // senpi#4561: on a filesystem whose clock is coarser than the write (FAT, HFS+), a change made in the same tick as the
 // cache write leaves mtime, ctime and size unchanged. The stat below reports the timestamps the coarse clock would,
 // frozen at the tick of the write.
