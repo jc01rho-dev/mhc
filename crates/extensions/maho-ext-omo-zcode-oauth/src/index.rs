@@ -258,6 +258,7 @@ fn host_os_version() -> &'static str {
     VERSION.get_or_init(|| {
         if cfg!(target_os = "linux")
             && let Ok(version) = std::fs::read_to_string("/proc/sys/kernel/version")
+            && !version.trim().is_empty()
         {
             return version.trim().to_owned();
         }
@@ -743,6 +744,7 @@ mod tests {
     fn the_os_version_is_looked_up_once_per_process() {
         let first = host_os_version();
         let second = host_os_version();
+        assert!(!first.is_empty());
         assert!(std::ptr::eq(first.as_ptr(), second.as_ptr()));
     }
     #[tokio::test]
