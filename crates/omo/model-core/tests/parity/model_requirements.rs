@@ -492,9 +492,17 @@ fn deep_gpt_lanes_run_one_exact_rung_each_and_require_it() {
         ),
     ] {
         let requirement = &CATEGORY_MODEL_REQUIREMENTS[category];
+        // Each lane runs one exact rung for its model; a lane that also keeps an older Astra
+        // rung behind the latest one lists that rung after it.
+        let first = entry(providers, model, Some(variant));
         assert_eq!(
-            requirement.fallback_chain,
-            vec![entry(providers, model, Some(variant))],
+            requirement.fallback_chain.first(),
+            Some(&first),
+            "{category}"
+        );
+        assert_eq!(
+            requirement.fallback_chain.len(),
+            if category == "deep-low" { 1 } else { 2 },
             "{category}"
         );
         assert_eq!(requirement.requires_any_model, Some(true), "{category}");

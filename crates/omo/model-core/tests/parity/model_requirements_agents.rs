@@ -262,7 +262,7 @@ fn momus_leads_with_native_gpt_6_3_astra_xhigh_then_high_then_opus_with_no_gpt_6
         chain[1],
         entry(
             &["openai", "chatgpt-subscription", "opencode"],
-            "gpt-6.2-astra",
+            "gpt-6.3-astra",
             Some("high")
         )
     );
