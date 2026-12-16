@@ -169,7 +169,10 @@ struct State {
     attempts: u64,
     cost: f64,
     last: Option<i64>,
-    messages: Vec<AgentMessage>,
+    /// The last turn's messages (the agent's own array, shared). `None` after a session start: the
+    /// ping builds the context when it fires, so an idle reopened session keeps no copy of its
+    /// transcript here (senpi#8525, senpi#8528).
+    messages: Option<Vec<AgentMessage>>,
     usage: Option<Usage>,
     work: Option<tokio::task::JoinHandle<()>>,
     retired: Vec<tokio::task::JoinHandle<()>>,
@@ -349,9 +352,44 @@ fn arm(
             state.attempts += 1;
             (model, state.messages.clone(), ctx, state.attempts)
         };
+        // senpi `lastMessages ?? (await current.sessionManager.buildSessionContext()).messages`: a ping
+        // before any turn this session ran builds the context when it fires instead of holding a copy.
+        let messages = match request.1 {
+            Some(messages) => messages,
+            None => match ctx.session_manager.get_context_agent_messages() {
+                Some(messages) => messages,
+                None => {
+                    let entries = ctx
+                        .session_manager
+                        .get_entries()
+                        .into_iter()
+                        .map(|entry| entry.data)
+                        .collect::<Vec<_>>();
+                    let built = maho_core::session_manager::build_session_context(
+                        &entries,
+                        ctx.session_manager.get_leaf_id().as_deref(),
+                    );
+                    match built
+                        .messages
+                        .into_iter()
+                        .map(serde_json::from_value::<AgentMessage>)
+                        .collect::<Result<Vec<_>, _>>()
+                    {
+                        Ok(messages) => messages,
+                        Err(error) => {
+                            request
+                                .2
+                                .ui
+                                .notify(&error.to_string(), NotificationType::Error);
+                            return;
+                        }
+                    }
+                }
+            },
+        };
         let result = warm(
             request.0.clone(),
-            request.1,
+            messages,
             request.2.clone(),
             task_sender.clone(),
         )
@@ -463,7 +501,7 @@ impl Extension for CacheKeepalive {
             attempts: 0,
             cost: 0.0,
             last: None,
-            messages: vec![],
+            messages: None,
             usage: None,
             work: None,
             retired: vec![],
@@ -633,11 +671,15 @@ impl Extension for CacheKeepalive {
                                         state.ctx = Some(ctx.clone());
                                         state.attempts = 0;
                                         state.cost = 0.0;
-                                        state.messages =
+                                        // senpi#8528: read the last assistant usage and timestamp from
+                                        // the built context but hold nothing from it; `messages` stays
+                                        // empty until a turn ends, and a ping builds its own context.
+                                        let restored =
                                             restored.expect("session-start restoration")?;
-                                        state.usage = last_assistant_usage(&state.messages)
+                                        state.usage = last_assistant_usage(&restored)
                                             .map(|(usage, _)| *usage);
-                                        state.last = last_assistant_timestamp(&state.messages);
+                                        state.last = last_assistant_timestamp(&restored);
+                                        state.messages = None;
                                     }
                                     ExtensionEvent::AgentEnd { messages, .. } => {
                                         state.ctx = Some(ctx.clone());
@@ -652,7 +694,7 @@ impl Extension for CacheKeepalive {
                                         } else {
                                             state.startup.release();
                                             state.arm_on_settle = true;
-                                            state.messages = messages.clone();
+                                            state.messages = Some(messages.clone());
                                             state.usage = last_assistant_usage(messages)
                                                 .map(|(usage, _)| *usage);
                                             state.last =
@@ -784,7 +826,7 @@ mod tests {
             attempts: 2,
             cost: 0.25,
             last: None,
-            messages: vec![],
+            messages: None,
             usage: None,
             work: Some(task),
             retired: vec![],
