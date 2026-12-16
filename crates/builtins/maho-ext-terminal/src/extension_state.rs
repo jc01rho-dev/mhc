@@ -395,7 +395,7 @@ pub fn publish_monitor_wake_state(
             &generation,
             &lifecycle,
             &last_durable,
-            delivery,
+            delivery.clone(),
             || {
                 monitors
                     .lock()
@@ -438,7 +438,7 @@ fn republish_wake_state_of(
             &generation,
             &lifecycle,
             &last_durable,
-            delivery,
+            delivery.clone(),
             || {
                 let registry = monitors
                     .lock()
