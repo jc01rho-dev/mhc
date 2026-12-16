@@ -711,11 +711,11 @@ async fn every_user_only_section_comes_from_the_users_file() {
         let under_project = load_codemode_settings_for_project(&project, &home, true)
             .await
             .unwrap();
-        let default = serde_json::to_value(CodemodeSettings::default()).unwrap()[*section].clone();
-        assert_ne!(section_of(&alone, *section), default, "{section}");
+        let default = serde_json::to_value(CodemodeSettings::default()).unwrap()[section].clone();
+        assert_ne!(section_of(&alone, section), default, "{section}");
         assert_eq!(
-            section_of(&under_project, *section),
-            section_of(&alone, *section),
+            section_of(&under_project, section),
+            section_of(&alone, section),
             "{section}"
         );
     }
