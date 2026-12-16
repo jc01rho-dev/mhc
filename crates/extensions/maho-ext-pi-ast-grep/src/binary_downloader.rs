@@ -17,7 +17,31 @@ pub async fn download_archive(
     url: &str,
     archive: &Path,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut response = reqwest::Client::new().get(url).send().await?;
+    download_archive_with(url, archive, CONNECT_TIMEOUT, IDLE_TIMEOUT, TOTAL_TIMEOUT).await
+}
+
+/// Time allowed to open the connection.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Longest pause between two reads of the response before the download is abandoned.
+pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Upper bound for the whole download.
+pub const TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// [`download_archive`] with explicit limits: a server that accepts the connection and then stops
+/// answering ends the attempt with an error instead of holding the download task open.
+pub async fn download_archive_with(
+    url: &str,
+    archive: &Path,
+    connect: std::time::Duration,
+    idle: std::time::Duration,
+    total: std::time::Duration,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(connect)
+        .read_timeout(idle)
+        .timeout(total)
+        .build()?;
+    let mut response = client.get(url).send().await?;
     if !response.status().is_success() {
         return Err(crate::errors::AstGrepDownloadError::new(format!(
             "HTTP {}: {}",
@@ -210,6 +234,49 @@ mod tests {
             .expect("typed HTTP error");
         assert_eq!(error.message, "HTTP 404: Not Found");
     }
+    #[tokio::test]
+    async fn a_server_that_never_answers_ends_the_download_on_its_own() {
+        use std::io::BufRead;
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind stalled download fixture");
+        let address = listener.local_addr().expect("fixture address");
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("stalled download request");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("bound request");
+            let mut reader =
+                std::io::BufReader::new(stream.try_clone().expect("clone stalled stream"));
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).expect("read HTTP header") > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            // Accept the request and answer nothing until the test releases the peer.
+            released.recv().expect("stalled peer release");
+            drop(stream);
+        });
+        let fixture = tempfile::tempdir().expect("stalled download output fixture");
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            download_archive_with(
+                &format!("http://{address}/app.zip"),
+                &fixture.path().join("app.zip"),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_millis(200),
+                std::time::Duration::from_millis(500),
+            ),
+        )
+        .await
+        .expect("a stalled download must end without the caller's own deadline");
+        assert!(outcome.is_err(), "{outcome:?}");
+        release.send(()).expect("release stalled peer");
+        peer.join().expect("join stalled HTTP peer");
+    }
+
     #[test]
     fn cached_binary_path_and_cache_dir_helpers() {
         let fixture = tempfile::tempdir().expect("cache fixture");
