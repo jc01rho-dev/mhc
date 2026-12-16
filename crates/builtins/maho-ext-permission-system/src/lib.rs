@@ -656,6 +656,7 @@ mod tests {
         // A rule that drives bash to the given decision so the approval path is exercised.
         let rules = vec![types::Rule {
             preset: false,
+            narrow_only: false,
             permission: "bash".into(),
             pattern: "*".into(),
             action,
