@@ -18758,6 +18758,42 @@ impl AgentSession {
         self.agent.state().messages().to_vec()
     }
 
+    /// The newest assistant of `runtime_messages()`, copying only that message.
+    // PERF-DIVERGENCE(senpi agent-session.ts): upstream scans the live array; the port used to
+    // deep-clone the whole agent state and then the transcript for each of these reads. Resident
+    // tokens are hydrated on the one message returned, so the value is identical.
+    pub fn last_runtime_assistant(&self) -> Option<AssistantMessage> {
+        let (latest, empty) = self.agent.with_messages(|messages| {
+            (
+                messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.as_assistant().is_some())
+                    .cloned(),
+                messages.is_empty(),
+            )
+        });
+        if !self.runtime_messages_tokenized.load(Ordering::SeqCst) {
+            return latest
+                .as_ref()
+                .and_then(AgentMessage::as_assistant)
+                .cloned();
+        }
+        // A parked child transcript is empty and rebuilt from the session context.
+        if empty {
+            return self
+                .runtime_messages()
+                .iter()
+                .rev()
+                .find_map(AgentMessage::as_assistant)
+                .cloned();
+        }
+        self.materialize_resident_messages(vec![latest?])
+            .first()
+            .and_then(AgentMessage::as_assistant)
+            .cloned()
+    }
+
     /// Masks filled secrets in the conversation a provider request is built from (senpi#7945).
     ///
     /// `process_agent_event_inner` scrubs the event copy every listener reads, but the agent keeps its own copy
