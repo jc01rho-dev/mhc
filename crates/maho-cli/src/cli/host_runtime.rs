@@ -1510,6 +1510,7 @@ pub fn host_runtime_factory_with_mcp_registry(
                     maho_rpc::session_persona::PersonaToolFlags::default(),
                     profile.persona.as_ref(),
                 );
+                let requested_model = creation_model.clone();
                 let initial = resolve_cli_initial_model(
                     creation_model,
                     thinking,
@@ -1581,14 +1582,31 @@ pub fn host_runtime_factory_with_mcp_registry(
                         .and_then(|persona| persona.grants.clone()),
                     ..Default::default()
                 };
+                let unresolved_request = request.model.is_none() && !is_continuing;
                 let mounted = mount_agent_session_runtime(
                     &config,
                     request,
-                    Some(model_runtime),
+                    Some(model_runtime.clone()),
                     Some(settings),
                 )
                 .await?;
                 let mut runtime = mounted.runtime;
+                // senpi `createCliRuntimeFactory` resolves an open's model after `createServices` registered this
+                // session's extension providers into the shared runtime. Here they reach it only while mounting, so a
+                // model only an extension serves (the first open of a host) is resolved again now and selected.
+                if unresolved_request
+                    && let Some((provider, model_id)) = requested_model
+                    && let Some(model) = maho_core::model_resolver::resolve_cli_model(
+                        Some(provider.as_str()),
+                        Some(format!("{provider}/{model_id}").as_str()),
+                        thinking,
+                        &model_runtime,
+                    )
+                    .parsed
+                    .model
+                {
+                    runtime.session().set_model(model).await?;
+                }
                 apply_launch_profile(&mut runtime, &profile)?;
                 // senpi `launchProfile.permissionPreset`: replacements keep it, and a later preset change
                 // moves a Full-access-only trust with it (senpi#3414, #3420).
