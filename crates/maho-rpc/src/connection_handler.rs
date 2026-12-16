@@ -2753,6 +2753,11 @@ pub struct RpcConnectionHandler {
     session_control: std::sync::Arc<crate::host_session_control::HostSessionControl>,
     /// senpi#7572: whether one of the run's designated answerers is attached (host-reported for workers).
     answerer_presence: std::sync::Arc<crate::answerer_presence::AnswererPresence>,
+    /// senpi `unregisterDialogBinding`: this connection's place in its session's dialog index, re-registered
+    /// when the session is replaced in place. Shared with the rebind subscriber.
+    dialog_binding: std::sync::Arc<
+        std::sync::Mutex<Option<crate::session_extension_ui_requests::DialogBindingRegistration>>,
+    >,
 }
 /// senpi connection-handler.ts `get_protocol_info` capability tail: the classic binding's own tool-runtime answer
 /// (when it has one) goes ahead of the negotiated client capabilities, and a client flag can never advertise a tool
@@ -2857,6 +2862,18 @@ impl RpcConnectionHandler {
         let questions: std::sync::Arc<
             std::sync::Mutex<crate::connection_question_bridge::ConnectionQuestionBridge>,
         > = Default::default();
+        // senpi#6535: a dialog raised by this connection stays visible to every other binding of the same
+        // session, so get_state and answers on those bindings see it too.
+        let dialog_binding: std::sync::Arc<
+            std::sync::Mutex<
+                Option<crate::session_extension_ui_requests::DialogBindingRegistration>,
+            >,
+        > = std::sync::Arc::new(std::sync::Mutex::new(Some(
+            crate::session_extension_ui_requests::register_session_dialog_binding(
+                &session.session_id(),
+                pending.clone(),
+            ),
+        )));
         let extension_events = capabilities
             .iter()
             .any(|capability| capability == crate::custom_capability::EXTENSION_EVENTS_CAPABILITY);
@@ -2903,12 +2920,23 @@ impl RpcConnectionHandler {
         let rebind_out = out.clone();
         let rebind_digest = commands_digest.clone();
         let rebind_local = local_replacements.clone();
+        let rebind_dialog_binding = dialog_binding.clone();
+        let rebind_dialogs = pending.clone();
         let rebind_subscription = session.on_extension_event(
             maho_core::agent_session::SESSION_REBIND_CHANNEL,
             std::sync::Arc::new(move |data: &serde_json::Value| {
                 let Some(session) = rebind_session() else {
                     return;
                 };
+                // The replaced session carries a new id: the dialog index entry moves with it.
+                *rebind_dialog_binding
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
+                    crate::session_extension_ui_requests::register_session_dialog_binding(
+                        &session.session_id(),
+                        rebind_dialogs.clone(),
+                    ),
+                );
                 // A replacement driven by this connection's own command is acknowledged by its response.
                 if data["reason"] != "reload"
                     && rebind_local.load(std::sync::atomic::Ordering::SeqCst) == 0
@@ -3033,6 +3061,7 @@ impl RpcConnectionHandler {
             tool_runtime: None,
             session_control,
             answerer_presence: ui.answerer_presence.clone(),
+            dialog_binding,
         }
     }
     /// senpi `options.toolRuntime`: advertise this process's `--tool-runtime` in `get_protocol_info`.
@@ -3170,14 +3199,24 @@ impl RpcConnectionHandler {
                 answer["id"] = id.into();
             }
             let value = &answer;
+            // senpi#6535: an answer settles the request in the table that raised it, which may belong to
+            // another binding of this session; only an unmatched id falls back to this connection's own.
+            let owner = value["id"]
+                .as_str()
+                .and_then(|id| {
+                    crate::session_extension_ui_requests::session_dialog_owner(
+                        &self.session.session_id(),
+                        id,
+                    )
+                })
+                .unwrap_or_else(|| self.pending.clone());
             let capable = connection.is_some()
                 || self
                     .ui
                     .capabilities
                     .iter()
                     .any(|capability| capability == "grant_select");
-            if !self
-                .pending
+            if !owner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .grant_authorized(
@@ -3222,8 +3261,7 @@ impl RpcConnectionHandler {
                     Some("question_already_resolved")
                 }
                 crate::connection_question_bridge::QuestionReply::Unknown => {
-                    let matched = self
-                        .pending
+                    let matched = owner
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .resolve(value.clone());
@@ -3541,8 +3579,13 @@ impl RpcConnectionHandler {
             && record["success"] == true
             && record["data"].is_object()
         {
-            // senpi `pendingDialogs`: the live dialog frames belong to this connection's request store.
-            record["data"]["pendingDialogs"] = self.ui.pending_dialogs().into();
+            // senpi `pendingDialogs`: every binding of this session still holds its dialogs open here, so a
+            // dialog raised before this connection attached (senpi#6535) is listed too.
+            record["data"]["pendingDialogs"] =
+                crate::session_extension_ui_requests::session_pending_dialogs(
+                    &self.session.session_id(),
+                )
+                .into();
             record["data"]["pendingQuestions"] = self
                 .questions
                 .lock()
@@ -3687,6 +3730,10 @@ impl RpcConnectionHandler {
         self.relocation.dispose();
         self.ui.dispose_all_renderers();
         self.cancel_pending_extension_ui_requests();
+        self.dialog_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let unsubscribe = self
             .provider_account_unsubscribe
             .lock()
@@ -6408,6 +6455,64 @@ mod connection_events_tests {
         let state: serde_json::Value = serde_json::from_str(&state).unwrap();
         assert_eq!(state["data"]["pendingQuestions"], serde_json::json!([]));
         capable.release().await;
+    }
+
+    // senpi#6535: a dialog raised through an earlier binding of the same session stays in `get_state`'s
+    // `pendingDialogs` for a later binding, and that binding's answer settles it.
+    #[tokio::test]
+    async fn get_state_lists_a_dialog_raised_by_an_earlier_binding_of_the_same_session() {
+        let session = session();
+        let (first, first_records) = handler(&session, &[]).await;
+        let answer = maho_ext_api::ExtensionUi::confirm(
+            first.ui().as_ref(),
+            "Confirm across attaches",
+            "Continue?",
+            Default::default(),
+        );
+        let frame = of_type(&first_records, "extension_ui_request").remove(0);
+        assert_eq!(frame["method"], "confirm");
+        let id = frame["id"].as_str().unwrap().to_owned();
+        let pending = serde_json::json!([id.clone()]);
+        let ids_of = |state: &serde_json::Value| {
+            serde_json::Value::Array(
+                state["data"]["pendingDialogs"]
+                    .as_array()
+                    .map(|dialogs| dialogs.iter().map(|dialog| dialog["id"].clone()).collect())
+                    .unwrap_or_default(),
+            )
+        };
+        async fn state_of(handler: &RpcConnectionHandler, line: &str) -> serde_json::Value {
+            let state = handler.handle_input_line(line).await.unwrap().unwrap();
+            serde_json::from_str::<serde_json::Value>(&state).unwrap()
+        }
+        let before = state_of(&first, r#"{"id":"before-attach","type":"get_state"}"#).await;
+        assert_eq!(ids_of(&before), pending);
+
+        let (second, _second_records) = handler(&session, &[]).await;
+        let after = state_of(&second, r#"{"id":"after-attach","type":"get_state"}"#).await;
+        assert_eq!(ids_of(&after), pending);
+        let reply = second
+            .handle_input_line_for_connection(
+                &serde_json::json!({"type":"extension_ui_response","id":"answer","uiRequestId":id,"confirmed":true})
+                    .to_string(),
+                Some("client"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            (reply["success"].as_bool(), reply["disposition"].as_str()),
+            (Some(true), Some("applied"))
+        );
+        assert_eq!(answer.await.unwrap(), true);
+        for (line, owner) in [("settled-first", &first), ("settled-second", &second)] {
+            let line = format!(r#"{{"id":"{line}","type":"get_state"}}"#);
+            let state = state_of(owner, &line).await;
+            assert_eq!(ids_of(&state), serde_json::json!([]));
+        }
+        first.release().await;
+        second.release().await;
     }
 
     #[tokio::test]
