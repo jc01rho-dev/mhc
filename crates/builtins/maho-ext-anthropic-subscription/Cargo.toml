@@ -27,7 +27,7 @@ unicode-normalization = "=0.1.25"
 url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "=0.28.0", features = ["signal", "process"] }
+nix = { version = "=0.28.0", features = ["signal", "process", "fs"] }
 
 [dev-dependencies]
 maho-ext-host = { path = "../../maho-ext-host" }
