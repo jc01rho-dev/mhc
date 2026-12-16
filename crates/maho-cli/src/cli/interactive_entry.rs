@@ -350,6 +350,9 @@ pub async fn run(
     }
     screen.do_render(&mut terminal);
     mode.after_frame_written();
+    // Upstream defers one bounded prune of the bytecode cache this process chose past the first
+    // paint (#11389), so a large cache never delays the prompt.
+    crate::cli::pycache_prune::schedule_deferred_prune();
     // An installed fd is found with a local PATH/bin stat, so `@` mentions work from the first
     // keystroke; the background check below only re-installs the provider when it changes the path.
     let local_fd_path =
