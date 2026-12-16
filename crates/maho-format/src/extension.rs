@@ -49,8 +49,9 @@ impl Extension for FormatExtension {
             let config =
                 ConfigPaths::standard(&api.cwd, self.agent_dir.as_deref(), self.home.as_deref());
             let manager = maho_lsp::extension::shared_manager(&LspManagerOptions::default());
+            let trusted_project = api.is_project_trusted().then(|| api.cwd.clone());
             Arc::new(LspPoolFormatter {
-                tools: LspTools::new(manager, config),
+                tools: LspTools::new(manager, config).with_trusted_project(trusted_project),
             })
         } else {
             Arc::new(NoLsp)

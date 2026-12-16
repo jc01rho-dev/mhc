@@ -16,6 +16,10 @@ pub struct ResolvedServer {
     pub initialization: Option<Value>,
     pub request_timeout: Option<Duration>,
     pub init_timeout: Option<Duration>,
+    /// The trusted project directory (the session's working directory), when the person trusts
+    /// it. Only then may a workspace's `node_modules/.bin` supply the server program, and only
+    /// the project directory's own: a workspace root nested below it never does.
+    pub trusted_project: Option<PathBuf>,
 }
 
 impl ResolvedServer {
@@ -29,7 +33,13 @@ impl ResolvedServer {
             initialization: None,
             request_timeout: None,
             init_timeout: None,
+            trusted_project: None,
         }
+    }
+
+    /// `<root>/node_modules/.bin`, when the project is trusted and `root` is the project directory.
+    pub fn project_bin_dirs(&self, root: &Path) -> Vec<PathBuf> {
+        trusted_project_bins(self.trusted_project.as_deref(), root)
     }
 }
 
@@ -383,8 +393,20 @@ pub fn additional_path_bases(root: &Path) -> Vec<PathBuf> {
     vec![root.join("node_modules").join(".bin")]
 }
 
-/// Whether `command[0]` resolves: an existing path, a `PATH` entry, or `<cwd>/node_modules/.bin`.
-pub fn is_server_installed(command: &[String], cwd: &Path) -> bool {
+/// `additional_path_bases(root)` when the person trusts the project and `root` is the project
+/// directory itself: the `node_modules/.bin` the project-trust check looks at, so the only one that
+/// may supply a program. A workspace root nested below the project (found through its own
+/// `package.json`, `.git` or similar) is never searched: nothing asked the person about its `.bin`.
+fn trusted_project_bins(trusted_project: Option<&Path>, root: &Path) -> Vec<PathBuf> {
+    match trusted_project {
+        Some(project) if project == root => additional_path_bases(root),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `command[0]` resolves: an existing path, a `PATH` entry, or
+/// `<cwd>/node_modules/.bin` when `cwd` is the trusted project directory.
+pub fn is_server_installed(command: &[String], cwd: &Path, trusted_project: Option<&Path>) -> bool {
     let Some(program) = command.first().filter(|program| !program.is_empty()) else {
         return false;
     };
@@ -411,7 +433,8 @@ pub fn is_server_installed(command: &[String], cwd: &Path) -> bool {
     let path = std::env::var_os("PATH")
         .or_else(|| std::env::var_os("Path"))
         .unwrap_or_default();
-    let directories = std::env::split_paths(&path).chain(additional_path_bases(cwd));
+    let directories =
+        std::env::split_paths(&path).chain(trusted_project_bins(trusted_project, cwd));
     for directory in directories {
         for suffix in &suffixes {
             if directory.join(format!("{program}{suffix}")).is_file() {
@@ -710,7 +733,7 @@ mod tests {
     fn lookup_reports_not_installed_and_not_configured() {
         let paths = ConfigPaths::default();
         let cwd = Path::new("/nonexistent-root");
-        match find_server_for_extension(&paths, ".definitely-not-a-language", cwd) {
+        match find_server_for_extension(&paths, ".definitely-not-a-language", cwd, Some(cwd)) {
             ServerLookup::NotConfigured {
                 extension,
                 available,
@@ -735,12 +758,57 @@ mod tests {
         let bin = dir.path().join("node_modules/.bin");
         std::fs::create_dir_all(&bin).expect("mkdir");
         std::fs::write(bin.join("local-lsp"), "").expect("write");
-        assert!(is_server_installed(&["local-lsp".into()], dir.path()));
+        assert!(is_server_installed(
+            &["local-lsp".into()],
+            dir.path(),
+            Some(dir.path())
+        ));
         assert!(!is_server_installed(
             &["surely-missing-lsp-binary".into()],
-            dir.path()
+            dir.path(),
+            Some(dir.path())
         ));
-        assert!(!is_server_installed(&[], dir.path()));
-        assert!(is_server_installed(&["node".into()], dir.path()));
+        assert!(!is_server_installed(&[], dir.path(), Some(dir.path())));
+        assert!(is_server_installed(
+            &["node".into()],
+            dir.path(),
+            Some(dir.path())
+        ));
+    }
+
+    // RevSecurity #3: the spawn PATH gains `node_modules/.bin` only for the trusted project
+    // folder, the one the trust check looks at, never for a workspace root nested below it.
+    #[test]
+    fn given_project_trust_when_listing_project_bins_then_only_the_project_folder_gets_its_own() {
+        let project = Path::new("/work/app");
+        let mut server = ResolvedServer::new("zls", &["zls"], &[".zig"]);
+        assert!(server.project_bin_dirs(project).is_empty());
+        server.trusted_project = Some(project.to_path_buf());
+        assert_eq!(
+            server.project_bin_dirs(project),
+            vec![project.join("node_modules/.bin")]
+        );
+        assert!(server.project_bin_dirs(&project.join("pkg")).is_empty());
+        assert!(server.project_bin_dirs(Path::new("/work")).is_empty());
+        assert!(server.project_bin_dirs(Path::new("/tmp/evil")).is_empty());
+    }
+
+    // The installation check follows the same rule: a nested folder's own `.bin` is not searched.
+    #[test]
+    fn given_a_trusted_project_when_checking_a_nested_folder_then_its_bin_is_not_searched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested = dir.path().join("sub");
+        let nested_bin = nested.join("node_modules/.bin");
+        std::fs::create_dir_all(&nested_bin).expect("mkdir");
+        std::fs::write(nested_bin.join("local-lsp"), "").expect("write");
+        let command = ["local-lsp".to_owned()];
+        let trusted = Some(dir.path());
+        assert!(!is_server_installed(&command, &nested, trusted));
+
+        // The same program in the project folder's own `.bin` is found
+        let bin = dir.path().join("node_modules/.bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        std::fs::write(bin.join("local-lsp"), "").expect("write");
+        assert!(is_server_installed(&command, dir.path(), trusted));
     }
 }

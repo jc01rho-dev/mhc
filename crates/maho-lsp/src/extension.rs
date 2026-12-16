@@ -376,7 +376,9 @@ impl Extension for LspExtension {
                 path.display()
             ));
         }
-        let tools = LspTools::new(shared_manager(&options), config.clone());
+        let trusted_project = api.is_project_trusted().then(|| api.cwd.clone());
+        let tools = LspTools::new(shared_manager(&options), config.clone())
+            .with_trusted_project(trusted_project.clone());
         for definition in tool_definitions(&tools, &api.cwd) {
             if let Err(error) = api.try_register_tool(definition) {
                 maho_ext_api::diagnostic(&format!("lsp: {error}"));
@@ -499,6 +501,7 @@ impl Extension for LspExtension {
                                 && crate::config::is_server_installed(
                                     &merged.server.command,
                                     &ctx.cwd,
+                                    trusted_project.as_deref(),
                                 )
                             {
                                 seen.push(merged.server.id);
