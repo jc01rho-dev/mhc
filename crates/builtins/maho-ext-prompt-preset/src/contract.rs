@@ -260,6 +260,25 @@ pub fn preset_shared_sections(
     }
 }
 
+/// Whether the GPT-6 Astra preset renders the compact GPT-6.2 read-first core: only the base GPT-6
+/// Astra model adopts it, so Sol, Luna and later point releases keep the full Astra core.
+pub fn uses_read_first_astra_core(
+    name: Option<PromptPresetName>,
+    model: Option<ContractModel<'_>>,
+) -> bool {
+    name == Some(PromptPresetName::Gpt6Astra)
+        && model.is_some_and(|model| {
+            crate::matchers::is_gpt6_base_astra_model(
+                crate::matchers::ModelWithPromptPresetMetadata {
+                    id: model.model_id,
+                    provider: model.provider_id,
+                    name: model.name,
+                    prompt_preset: None,
+                },
+            )
+        })
+}
+
 /// The handoff block a preset's prompt defines, so the todo tool's cue can name that block in the
 /// prompt's own words instead of the default core's (senpi#6977).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -290,11 +309,16 @@ pub const NO_HANDOFF_BLOCK_PRESETS: &[PromptPresetName] = {
     &[P::Gpt62, P::DeepseekV41Flash]
 };
 
-pub fn preset_handoff_cue_kind(name: Option<PromptPresetName>) -> HandoffCueKind {
+pub fn preset_handoff_cue_kind(
+    name: Option<PromptPresetName>,
+    model: Option<ContractModel<'_>>,
+) -> HandoffCueKind {
     let Some(name) = name else {
         return HandoffCueKind::Default;
     };
-    if GPT_BLOCK_HANDOFF_PRESETS.contains(&name) {
+    if uses_read_first_astra_core(Some(name), model) {
+        HandoffCueKind::None
+    } else if GPT_BLOCK_HANDOFF_PRESETS.contains(&name) {
         HandoffCueKind::GptBlock
     } else if NO_HANDOFF_BLOCK_PRESETS.contains(&name) {
         HandoffCueKind::None
@@ -334,8 +358,12 @@ pub const TODO_RULE_OWNER_PRESETS: &[PromptPresetName] = {
     &[P::Gpt62, P::DeepseekV41Flash]
 };
 
-pub fn preset_owns_todo_rules(name: Option<PromptPresetName>) -> bool {
-    name.is_some_and(|name| TODO_RULE_OWNER_PRESETS.contains(&name))
+pub fn preset_owns_todo_rules(
+    name: Option<PromptPresetName>,
+    model: Option<ContractModel<'_>>,
+) -> bool {
+    uses_read_first_astra_core(name, model)
+        || name.is_some_and(|name| TODO_RULE_OWNER_PRESETS.contains(&name))
 }
 
 /// `PromptPresetModelCase`.
@@ -708,6 +736,45 @@ mod tests {
             contract("openai", "gpt-6.1-sol"),
             Some(PromptPresetName::Gpt6Astra)
         );
+    }
+
+    #[test]
+    fn only_the_base_gpt_6_astra_model_uses_the_read_first_core() {
+        let astra = |id: &'static str| ContractModel {
+            provider_id: "openai",
+            model_id: id,
+            name: None,
+        };
+        for id in ["gpt-6-astra", "gpt-6-astra-fast", "openai/gpt-6-astra"] {
+            assert!(
+                uses_read_first_astra_core(Some(PromptPresetName::Gpt6Astra), Some(astra(id))),
+                "{id}"
+            );
+        }
+        for id in [
+            "gpt-6-sol",
+            "gpt-6-luna-fast",
+            "gpt-6.1-sol",
+            "gpt-6.2-astra",
+            "gpt-6.3-astra",
+        ] {
+            assert!(
+                !uses_read_first_astra_core(Some(PromptPresetName::Gpt6Astra), Some(astra(id))),
+                "{id}"
+            );
+        }
+        assert!(!uses_read_first_astra_core(
+            Some(PromptPresetName::Gpt62),
+            Some(astra("gpt-6-astra"))
+        ));
+        assert!(!uses_read_first_astra_core(
+            Some(PromptPresetName::Gpt6Astra),
+            None
+        ));
+        assert!(!uses_read_first_astra_core(
+            None,
+            Some(astra("gpt-6-astra"))
+        ));
     }
 
     #[test]

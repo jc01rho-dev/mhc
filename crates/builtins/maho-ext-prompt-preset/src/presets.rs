@@ -27,6 +27,16 @@ pub fn resolve_preset(
         on_parts: Some(&observer),
         ..options
     };
+    // The base GPT-6 Astra model renders the compact GPT-6.2 read-first core under the Astra preset
+    // name (senpi 7592315bd3).
+    let uses_read_first_astra_core = crate::contract::uses_read_first_astra_core(
+        Some(name),
+        Some(crate::contract::ContractModel {
+            provider_id: model.provider,
+            model_id: model.id,
+            name: model.name,
+        }),
+    );
     let prompt = match name {
         PromptPresetName::Auto => unreachable!("auto presets do not render"),
         PromptPresetName::ClaudeFable5 => {
@@ -94,6 +104,9 @@ pub fn resolve_preset(
         PromptPresetName::Gpt54 => crate::gpt_5_4::build_gpt54_prompt(options),
         PromptPresetName::Gpt55 => crate::gpt_5_5::build_gpt55_prompt(options),
         PromptPresetName::Gpt56 => crate::gpt_5_6::build_gpt56_prompt(options),
+        PromptPresetName::Gpt6Astra if uses_read_first_astra_core => {
+            crate::gpt_6_2::build_gpt62_prompt(options)
+        }
         PromptPresetName::Gpt6Astra => crate::gpt_6_astra::build_gpt6_astra_prompt(options),
         PromptPresetName::Gpt62 => crate::gpt_6_2::build_gpt62_prompt(options),
     };

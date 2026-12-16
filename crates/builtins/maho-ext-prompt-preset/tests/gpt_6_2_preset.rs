@@ -135,6 +135,30 @@ fn the_terminal_surface_keeps_one_routing_line_and_no_handoff_block() {
 }
 
 #[test]
+fn the_base_gpt_6_astra_model_shares_the_read_first_core_on_every_surface() {
+    // senpi 7592315bd3: only GPT-6 Astra adopts the 6.2 core; Sol, Luna and later point releases keep
+    // the full Astra core under the same preset name.
+    for surface in [
+        PromptSurface::Terminal,
+        PromptSurface::App,
+        PromptSurface::Chat,
+    ] {
+        for tools in [&["read", "eval", "todo"][..], &[][..]] {
+            assert_eq!(
+                render("gpt-6-astra", surface, tools),
+                render("gpt-6.2-astra", surface, tools),
+                "{surface:?} {tools:?}"
+            );
+        }
+        assert_ne!(
+            render("gpt-6-sol", surface, &["read"]),
+            render("gpt-6.2-astra", surface, &["read"]),
+            "{surface:?}: Sol keeps the full Astra core"
+        );
+    }
+}
+
+#[test]
 fn the_app_and_chat_surfaces_swap_the_surface_bound_rules() {
     let app = render("gpt-6.2-sol", PromptSurface::App, &["read"]);
     assert!(!app.contains("I read this as"));
