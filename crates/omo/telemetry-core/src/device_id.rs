@@ -20,6 +20,11 @@ const DEVICE_HASH_DOMAIN: &str = "omo:device:v1\u{0}";
 const DISABLE_VALUES: [&str; 5] = ["0", "false", "no", "none", "off"];
 const LINUX_MACHINE_ID_FILES: [&str; 2] = ["/etc/machine-id", "/var/lib/dbus/machine-id"];
 
+/// Reads a file's text; `None` when it cannot be read.
+pub type ReadFileFn = dyn Fn(&str) -> Option<String>;
+/// Runs a command with arguments and returns its trimmed stdout; `None` on failure.
+pub type RunCommandFn = dyn Fn(&str, &[&str]) -> Option<String>;
+
 /// The OS boundary the device id is read through; a test injects its own readers.
 #[derive(Clone, Copy, Default)]
 pub struct TelemetryDeviceIdDeps<'a> {
@@ -28,9 +33,9 @@ pub struct TelemetryDeviceIdDeps<'a> {
     /// `None` reads the host platform (`linux`, `darwin`, `win32`, ...).
     pub platform: Option<&'a str>,
     /// `None` reads the file system.
-    pub read_file: Option<&'a dyn Fn(&str) -> Option<String>>,
+    pub read_file: Option<&'a ReadFileFn>,
     /// `None` runs the platform command with the process runner.
-    pub run_command: Option<&'a dyn Fn(&str, &[&str]) -> Option<String>>,
+    pub run_command: Option<&'a RunCommandFn>,
 }
 
 impl TelemetryDeviceIdDeps<'_> {
