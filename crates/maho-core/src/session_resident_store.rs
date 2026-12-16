@@ -338,57 +338,121 @@ pub(crate) fn contains_resident_token(value: &Value) -> bool {
     contains_string(value, &|text| text.starts_with(RESIDENT_STRING_PREFIX))
 }
 
+// The walks below keep their pending nodes on the heap instead of the call stack, so deeply
+// nested tool results cannot overflow it when a session goes idle or restores its messages
+// (senpi#8747). Children are visited in key order, which keeps the token and LRU order.
+
 fn contains_string(value: &Value, predicate: &dyn Fn(&str) -> bool) -> bool {
-    match value {
-        Value::String(text) => predicate(text),
-        Value::Array(items) => items.iter().any(|item| contains_string(item, predicate)),
-        Value::Object(object) => object.values().any(|item| contains_string(item, predicate)),
-        _ => false,
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::String(text) if predicate(text) => return true,
+            Value::Array(items) => pending.extend(items.iter().rev()),
+            Value::Object(object) => pending.extend(object.values().rev()),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A container `transform_json` is rebuilding: the source children still to visit and the
+/// transformed children so far. An object frame also holds the key of the child being built.
+enum TransformFrame<'a> {
+    Array(std::slice::Iter<'a, Value>, Vec<Value>),
+    Object(serde_json::map::Iter<'a>, Map<String, Value>, String),
+}
+
+enum TransformStep<'a> {
+    Leaf(Value),
+    Open(TransformFrame<'a>),
+}
+
+impl<'a> TransformFrame<'a> {
+    fn step(value: &'a Value, transform: &dyn Fn(&str) -> String) -> TransformStep<'a> {
+        TransformStep::Leaf(match value {
+            Value::String(text) => Value::String(transform(text)),
+            Value::Number(number) => {
+                if number.as_f64().map(f64::is_finite).unwrap_or(false) {
+                    value.clone()
+                } else {
+                    Value::Null
+                }
+            }
+            Value::Null | Value::Bool(_) => value.clone(),
+            Value::Array(items) => {
+                return TransformStep::Open(Self::Array(
+                    items.iter(),
+                    Vec::with_capacity(items.len()),
+                ));
+            }
+            Value::Object(object) => {
+                return TransformStep::Open(Self::Object(object.iter(), Map::new(), String::new()));
+            }
+        })
+    }
+
+    fn next_child(&mut self) -> Option<&'a Value> {
+        match self {
+            Self::Array(items, _) => items.next(),
+            Self::Object(entries, _, key) => entries.next().map(|(entry_key, item)| {
+                key.clone_from(entry_key);
+                item
+            }),
+        }
+    }
+
+    fn push(&mut self, child: Value) {
+        match self {
+            Self::Array(_, built) => built.push(child),
+            Self::Object(_, built, key) => {
+                built.insert(std::mem::take(key), child);
+            }
+        }
+    }
+
+    fn finish(self) -> Value {
+        match self {
+            Self::Array(_, built) => Value::Array(built),
+            Self::Object(_, built, _) => Value::Object(built),
+        }
     }
 }
 
 fn transform_json(value: &Value, transform: &dyn Fn(&str) -> String) -> Value {
-    match value {
-        Value::String(text) => Value::String(transform(text)),
-        Value::Number(number) => {
-            if number.as_f64().map(f64::is_finite).unwrap_or(false) {
-                value.clone()
-            } else {
-                Value::Null
+    let mut current = match TransformFrame::step(value, transform) {
+        TransformStep::Leaf(leaf) => return leaf,
+        TransformStep::Open(frame) => frame,
+    };
+    let mut ancestors = Vec::new();
+    loop {
+        if let Some(child) = current.next_child() {
+            match TransformFrame::step(child, transform) {
+                TransformStep::Leaf(leaf) => current.push(leaf),
+                TransformStep::Open(frame) => {
+                    ancestors.push(std::mem::replace(&mut current, frame))
+                }
             }
+            continue;
         }
-        Value::Null | Value::Bool(_) => value.clone(),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| transform_json(item, transform))
-                .collect(),
-        ),
-        Value::Object(object) => {
-            let mut transformed = Map::new();
-            for (key, item) in object {
-                transformed.insert(key.clone(), transform_json(item, transform));
-            }
-            Value::Object(transformed)
-        }
+        let finished = current.finish();
+        let Some(parent) = ancestors.pop() else {
+            return finished;
+        };
+        current = parent;
+        current.push(finished);
     }
 }
 
 fn mutate_strings_in_place(value: &mut Value, transform: &dyn Fn(&mut String)) {
-    match value {
-        Value::String(text) => transform(text),
-        Value::Array(items) => {
-            for item in items.iter_mut() {
-                mutate_strings_in_place(item, transform);
-            }
-        }
-        Value::Object(object) => {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::String(text) => transform(text),
+            Value::Array(items) => pending.extend(items.iter_mut().rev()),
             // PERF-DIVERGENCE(senpi session-resident-store.ts): upstream rebuilds the object; we walk values_mut directly instead of cloning every key and re-looking it up. Key order and values are identical.
-            for item in object.values_mut() {
-                mutate_strings_in_place(item, transform);
-            }
+            Value::Object(object) => pending.extend(object.values_mut().rev()),
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -730,5 +794,90 @@ mod tests {
         let externalized = store.externalize(&value);
         let round_tripped = store.materialize(&externalized);
         assert_eq!(round_tripped, value);
+    }
+
+    const DEEP: usize = 65_536;
+
+    /// Wraps `leaf` in `DEEP` arrays `[level, child]`, outermost level first.
+    fn nest(leaf: Value) -> Value {
+        (0..DEEP).fold(leaf, |child, level| serde_json::json!([level, child]))
+    }
+
+    fn innermost(mut value: &Value) -> &Value {
+        for level in (0..DEEP).rev() {
+            assert_eq!(value.as_array().map(Vec::len), Some(2), "level {level}");
+            assert_eq!(value[0], Value::from(level), "level {level}");
+            value = &value[1];
+        }
+        value
+    }
+
+    /// `Value`'s own drop recurses per level, so deep test values are taken apart on the heap.
+    fn dismantle(value: Value) {
+        let mut pending = vec![value];
+        while let Some(mut value) = pending.pop() {
+            match &mut value {
+                Value::Array(items) => pending.append(items),
+                Value::Object(object) => {
+                    pending.extend(std::mem::take(object).into_iter().map(|(_, item)| item));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Runs `work` on a stack far smaller than `DEEP` recursive frames would need.
+    fn on_small_stack<'env, T: Send + 'env>(work: impl FnOnce() -> T + Send + 'env) -> T {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(256 * KB)
+                .spawn_scoped(scope, work)
+                .expect("spawn small-stack walker")
+                .join()
+                .expect("walk finished without overflowing the stack")
+        })
+    }
+
+    #[test]
+    fn walks_deeply_nested_tool_details_without_overflowing_the_stack() {
+        let store = ResidentStringStore::new(ResidentStringStoreOptions {
+            max_bytes: Some(usize::MAX),
+            ..Default::default()
+        });
+        let first = "a".repeat(40 * KB);
+        let last = "b".repeat(40 * KB);
+        let leaf =
+            serde_json::json!({ "first": first, "shared": { "label": "unchanged" }, "last": last });
+        let first_token = format!("{RESIDENT_STRING_PREFIX}{}", content_hash(&first));
+        let last_token = format!("{RESIDENT_STRING_PREFIX}{}", content_hash(&last));
+        let tokens = serde_json::json!({ "first": first_token, "shared": { "label": "unchanged" }, "last": last_token });
+        let mut details = nest(leaf.clone());
+
+        let (copy, restored, copy_has_tokens, restored_has_tokens) = on_small_stack(|| {
+            let copy = store.externalize(&details);
+            let restored = store.materialize(&copy);
+            let copy_has_tokens = contains_resident_token(&copy);
+            let restored_has_tokens = contains_resident_token(&restored);
+            (copy, restored, copy_has_tokens, restored_has_tokens)
+        });
+        assert_eq!(innermost(&copy), &tokens);
+        assert_eq!(innermost(&details), &leaf);
+        assert_eq!(innermost(&restored), &leaf);
+        assert!(copy_has_tokens);
+        assert!(!restored_has_tokens);
+        {
+            let inner = store.inner.lock().expect("resident store lock");
+            let ids: Vec<&str> = inner.strings.keys().map(String::as_str).collect();
+            assert_eq!(ids, [content_hash(&first), content_hash(&last)]);
+        }
+
+        on_small_stack(|| store.externalize_in_place_with_min(&mut details, 1024));
+        assert_eq!(innermost(&details), &tokens);
+        on_small_stack(|| store.materialize_in_place(&mut details));
+        assert_eq!(innermost(&details), &leaf);
+
+        dismantle(copy);
+        dismantle(restored);
+        dismantle(details);
     }
 }
