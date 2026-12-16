@@ -1796,8 +1796,14 @@ mod requested_model_tests {
     fn a_mount_that_missed_or_substituted_the_requested_model_is_caught() {
         let requested = ("ext".to_owned(), "m".to_owned());
         assert!(mount_missed_requested_model(Some(&requested), None));
-        assert!(mount_missed_requested_model(Some(&requested), Some(("proxy", "m"))));
-        assert!(!mount_missed_requested_model(Some(&requested), Some(("ext", "m"))));
+        assert!(mount_missed_requested_model(
+            Some(&requested),
+            Some(("proxy", "m"))
+        ));
+        assert!(!mount_missed_requested_model(
+            Some(&requested),
+            Some(("ext", "m"))
+        ));
         assert!(!mount_missed_requested_model(None, None));
     }
 }

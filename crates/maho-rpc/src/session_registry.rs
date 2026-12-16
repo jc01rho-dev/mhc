@@ -1275,9 +1275,20 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = maho_core::paths::strip_verbatim_prefix(temp.path().canonicalize().unwrap());
         let parent_step = root.join("missing").join("..").join("child.jsonl");
-        assert_eq!(canonical_path(&parent_step).unwrap(), root.join("child.jsonl"));
-        let mixed = root.join("a").join(".").join("b").join("..").join("c.jsonl");
-        assert_eq!(canonical_path(&mixed).unwrap(), root.join("a").join("c.jsonl"));
+        assert_eq!(
+            canonical_path(&parent_step).unwrap(),
+            root.join("child.jsonl")
+        );
+        let mixed = root
+            .join("a")
+            .join(".")
+            .join("b")
+            .join("..")
+            .join("c.jsonl");
+        assert_eq!(
+            canonical_path(&mixed).unwrap(),
+            root.join("a").join("c.jsonl")
+        );
     }
     fn opening_profile(dir: &Path, name: &str) -> RpcSessionLaunchProfile {
         let mut profile = RpcSessionLaunchProfile::default();
