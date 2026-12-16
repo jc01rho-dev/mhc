@@ -269,11 +269,25 @@ fn write_settings(path: &Path, settings: &Map<String, Value>) -> Result<PathBuf,
         ),
     )
     .map_err(|e| e.to_string())?;
+    let mut replaced: Result<(), String> = Ok(());
     if let Some(permissions) = permissions {
-        fs::set_permissions(&temp, permissions)
-            .map_err(|e| format!("cannot keep the mode of {}: {e}", target.display()))?;
+        replaced = fs::set_permissions(&temp, permissions)
+            .map_err(|e| format!("cannot keep the mode of {}: {e}", target.display()));
     }
-    fs::rename(&temp, &target).map_err(|e| format!("cannot replace {}: {e}", target.display()))?;
+    if replaced.is_ok() {
+        replaced = fs::rename(&temp, &target)
+            .map_err(|e| format!("cannot replace {}: {e}", target.display()));
+    }
+    if let Err(error) = replaced {
+        // Leave no orphan beside the target (a symlinked settings file may live in a dotfiles repo).
+        if let Err(cleanup) = fs::remove_file(&temp) {
+            return Err(format!(
+                "{error}; and cannot remove {}: {cleanup}",
+                temp.display()
+            ));
+        }
+        return Err(error);
+    }
     Ok(backup)
 }
 
@@ -597,7 +611,8 @@ mod tests {
     #[test]
     fn a_symlinked_settings_file_is_written_through_and_keeps_its_mode() {
         use std::os::unix::fs::PermissionsExt;
-        // Given settings.json linked to a 0644 file in a dotfiles directory.
+        // Given settings.json linked to a 0640 file in a dotfiles directory (a mode no common umask
+        // gives a new file, so the check fails if the write does not carry the mode over).
         let root = tempfile::tempdir().expect("temp");
         let home = root.path().join("home");
         let agent = root.path().join("agent");
@@ -606,7 +621,7 @@ mod tests {
         fs::create_dir_all(&dotfiles).expect("dotfiles");
         let linked = dotfiles.join("settings.json");
         fs::write(&linked, r#"{"theme":"dark"}"#).expect("settings");
-        fs::set_permissions(&linked, fs::Permissions::from_mode(0o644)).expect("mode");
+        fs::set_permissions(&linked, fs::Permissions::from_mode(0o640)).expect("mode");
         fs::create_dir_all(&agent).expect("agent");
         std::os::unix::fs::symlink(&linked, agent.join("settings.json")).expect("link");
         let options = InstallOptions {
@@ -630,7 +645,7 @@ mod tests {
             serde_json::json!([plugin.to_string_lossy()])
         );
         let mode = fs::metadata(&linked).expect("mode").permissions().mode();
-        assert_eq!(mode & 0o777, 0o644);
+        assert_eq!(mode & 0o777, 0o640);
     }
 
     #[cfg(unix)]
