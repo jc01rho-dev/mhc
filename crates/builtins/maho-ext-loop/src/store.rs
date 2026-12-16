@@ -820,7 +820,7 @@ mod tests {
         assert!(!Path::new(&loop_state_file_path(&reference)).exists());
     }
     #[tokio::test]
-    async fn writes_roundtrip_and_a_second_store_reads_the_file_not_a_cache() {
+    async fn writes_roundtrip_and_every_read_reflects_the_file_not_a_cache() {
         let temp = tempfile::tempdir().unwrap();
         let reference = reference(temp.path());
         let mut state = empty_loop_state(&reference.session_id);
@@ -830,16 +830,14 @@ mod tests {
             read_loop_state(&reference).await.unwrap(),
             Some(state.clone())
         );
-        // senpi#8522: no module-level store cache outlives the call; a store built anew sees the file.
-        let store = store(&reference);
-        assert_eq!(
-            store
-                .read()
-                .await
-                .unwrap()
-                .map(|value| decode(value).unwrap()),
-            Some(state)
-        );
+        // senpi#8522: nothing the write or read above parsed is retained, so the next read sees an outside change.
+        let path = loop_state_file_path(&reference);
+        let mut changed = state;
+        changed.updated_at = 9.0;
+        std::fs::write(&path, serde_json::to_string(&changed).unwrap()).unwrap();
+        assert_eq!(read_loop_state(&reference).await.unwrap(), Some(changed));
+        std::fs::remove_file(&path).unwrap();
+        assert!(read_loop_state(&reference).await.unwrap().is_none());
     }
     #[tokio::test]
     async fn malformed_json_fails_closed() {

@@ -8964,16 +8964,14 @@ impl AgentSession {
     fn add_interrupted_run_hold(&self) {
         let branch = self.with_session_manager(|manager| manager.current_branch());
         // The drain hold says the superseded generation changed over on purpose, so a run a person started continues
-        // on the successor too (senpi#8500).
-        let planned = lock(&self.engine_turn_hold)
+        // on the successor too (senpi#8500). One lock covers reading it and adding the hold it decides.
+        let continued = self.continued_start.load(Ordering::SeqCst);
+        let mut holds = lock(&self.engine_turn_hold);
+        let planned = holds
             .get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
             .is_some();
-        let data = crate::host_restart_continuation::restart_hold_data(
-            self.continued_start.load(Ordering::SeqCst),
-            &branch,
-            planned,
-        );
-        lock(&self.engine_turn_hold).add_hold(
+        let data = crate::host_restart_continuation::restart_hold_data(continued, &branch, planned);
+        holds.add_hold(
             crate::engine_turn_hold::HoldKind::SessionHold,
             Some(crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY),
             data,

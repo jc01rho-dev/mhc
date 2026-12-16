@@ -376,5 +376,33 @@ mod tests {
             second.read().await.expect("read").expect("present")["value"],
             json!(1)
         );
+        // Nor did that read keep anything: the first store's next write is what the second reads again.
+        first
+            .write(&json!({ "version": 2, "sessionId": "session/one", "value": 2 }))
+            .await
+            .expect("write");
+        assert_eq!(
+            second.read().await.expect("read").expect("present")["value"],
+            json!(2)
+        );
+        // Mutations through either store serialize on the one shared lock, so no increment is lost.
+        let bump = |store: SidecarStore| async move {
+            for _ in 0..10 {
+                store
+                    .mutate(|current| {
+                        let count = current
+                            .and_then(|value| value["count"].as_i64())
+                            .unwrap_or(0);
+                        Ok(json!({ "version": 2, "sessionId": "session/one", "count": count + 1 }))
+                    })
+                    .await
+                    .expect("mutate");
+            }
+        };
+        tokio::join!(bump(first.clone()), bump(second.clone()));
+        assert_eq!(
+            first.read().await.expect("read").expect("present")["count"],
+            json!(20)
+        );
     }
 }
