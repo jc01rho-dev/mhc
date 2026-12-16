@@ -290,9 +290,10 @@ fn is_home_or_above_dir(dir: &str, home_dir: &str) -> bool {
 ///
 /// The cwd's config folders are checked for [`TRUST_GATED_PROJECT_FILES`] and
 /// [`TRUST_GATED_PROJECT_DIRECTORIES`], the nearest ancestor config folder for its settings file (the same
-/// source the settings manager reads), a root `.mcp.json` when the agent dir's MCP settings import Claude
-/// configs, and every `.agents/skills` folder from the cwd up to (excluding) home. The home folder itself and
-/// folders above it are never a project, so none of those checks fire for them.
+/// source the settings manager reads), Claude Code's project commands, skills and MCP files, a root
+/// `.mcp.json` when the agent dir's MCP settings import Claude configs, and every `.agents/skills` folder
+/// from the cwd up to (excluding) home. The home folder itself and folders above it are never a project,
+/// so none of those checks fire for them.
 pub fn list_trust_gated_project_content(
     cwd: &str,
     agent_dir: &str,
@@ -328,6 +329,27 @@ pub fn list_trust_gated_project_content(
                 if path.exists() {
                     found.insert(path.to_string_lossy().into_owned());
                 }
+            }
+        }
+        // Claude Code project commands and skills become prompts, and its MCP files declare
+        // servers that mhc starts, so they need the trust prompt too. In the home directory they
+        // are the user's own Claude files, not a project's.
+        // SAFETY-DIVERGENCE(packages/coding-agent/src/core/trust-requiring-resources.ts): upstream
+        // looks for project resources only inside the config folders, so a checkout holding only a
+        // `.mcp.json` or `.claude/.mcp.json` is trusted by default; mhc asks.
+        let claude_dir = Path::new(&current_dir).join(".claude");
+        for entry in ["commands", "skills"] {
+            let path = claude_dir.join(entry);
+            if path.is_dir() {
+                found.insert(path.to_string_lossy().into_owned());
+            }
+        }
+        for path in [
+            Path::new(&current_dir).join(".mcp.json"),
+            claude_dir.join(".mcp.json"),
+        ] {
+            if path.is_file() {
+                found.insert(path.to_string_lossy().into_owned());
             }
         }
         let claude_mcp = Path::new(&current_dir).join(CLAUDE_MCP_FILE);
@@ -853,6 +875,82 @@ mod tests {
         )
         .expect("write");
         assert!(!asks(), "a mixed import list imports nothing");
+    }
+
+    // A project's MCP config declares servers that mhc starts: the product's `mcp.json`, the legacy
+    // `.pi/mcp.json` and Claude Code's project files must not leave a project trusted by default.
+    #[test]
+    fn a_project_mcp_config_requires_trust() {
+        let tmp = crate::test_support::isolated_tempdir();
+        let home = tmp.path().to_string_lossy().into_owned();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        let cwd = project.to_string_lossy().into_owned();
+        assert!(!has_trust_requiring_project_resources(&cwd, Some(&home)));
+
+        for file in [
+            ".omo/mcp.json",
+            ".pi/mcp.json",
+            ".mcp.json",
+            ".claude/.mcp.json",
+        ] {
+            let path = project.join(file);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, "{}").expect("write");
+            assert!(
+                has_trust_requiring_project_resources(&cwd, Some(&home)),
+                "{file}"
+            );
+            std::fs::remove_file(&path).expect("remove");
+            assert!(
+                !has_trust_requiring_project_resources(&cwd, Some(&home)),
+                "{file} removed"
+            );
+        }
+    }
+
+    #[test]
+    fn the_home_directorys_own_claude_mcp_files_do_not_require_trust() {
+        // Given a home directory with the user's own `.mcp.json` and `.claude/.mcp.json`
+        let tmp = crate::test_support::isolated_tempdir();
+        let home = tmp.path().to_string_lossy().into_owned();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        std::fs::create_dir_all(tmp.path().join(".claude")).expect("mkdir");
+        std::fs::write(tmp.path().join(".mcp.json"), "{}").expect("write");
+        std::fs::write(tmp.path().join(".claude/.mcp.json"), "{}").expect("write");
+        let cwd = project.to_string_lossy().into_owned();
+
+        // Then they are no project resource, neither for the home directory nor for a project below
+        assert!(!has_trust_requiring_project_resources(&home, Some(&home)));
+        assert!(!has_trust_requiring_project_resources(&cwd, Some(&home)));
+
+        // But the project's own `.mcp.json` still is
+        std::fs::write(project.join(".mcp.json"), "{}").expect("write");
+        assert!(has_trust_requiring_project_resources(&cwd, Some(&home)));
+    }
+
+    // senpi checks the legacy `.pi` folder for every resource it checks in the product's own config
+    // folder, not just for the LSP config.
+    #[test]
+    fn every_trust_requiring_config_resource_counts_in_the_legacy_pi_folder_too() {
+        let tmp = crate::test_support::isolated_tempdir();
+        let home = tmp.path().to_string_lossy().into_owned();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        let cwd = project.to_string_lossy().into_owned();
+        assert!(!has_trust_requiring_project_resources(&cwd, Some(&home)));
+
+        for dir in [".omo", ".pi"] {
+            for entry in TRUST_GATED_PROJECT_FILES {
+                std::fs::create_dir_all(project.join(dir).join(entry)).expect("mkdir");
+                assert!(
+                    has_trust_requiring_project_resources(&cwd, Some(&home)),
+                    "{dir}/{entry}"
+                );
+                std::fs::remove_dir_all(project.join(dir)).expect("remove");
+            }
+        }
     }
 
     #[cfg(unix)]
