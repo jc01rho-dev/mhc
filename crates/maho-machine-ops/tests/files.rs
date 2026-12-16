@@ -812,17 +812,13 @@ async fn the_synchronous_answer_uses_the_default_map_then_the_settled_view() {
         },
         "before the first read the answer comes from the platform default, without probing the path"
     );
-    // One awaited lookup settles the view the synchronous answer then reads.
-    if has_default_map {
-        assert!(
-            maho_machine_ops::automount_trigger_path("/net/host/share")
-                .await
-                .is_some()
-        );
-    } else {
-        // Force a settle on platforms with no default map.
-        let _ = maho_machine_ops::automount_trigger_path("/net/host/share").await;
-    }
+    // One awaited lookup settles the view the synchronous answer then reads. That view no longer has an automount
+    // over `/net`, so the awaited answer is empty as well: the port has no default-map fallback inside the lookup.
+    assert_eq!(
+        maho_machine_ops::automount_trigger_path("/net/host/share").await,
+        None,
+        "the settled view has no automount over `/net`, so the awaited answer is empty too"
+    );
     assert_eq!(
         maho_machine_ops::automount_trigger_path_sync("/net/host/share"),
         None,
