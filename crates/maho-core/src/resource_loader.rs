@@ -267,7 +267,9 @@ pub(crate) fn load_project_context_files_from_home(
             .map(|file| crate::context_files::instruction_path_key(&file.path));
         if let Some(context_file) = context_file
             && !is_shadowed
-            && !context_file_key.is_some_and(|key| seen_paths.contains(&key))
+            && !context_file_key
+                .as_ref()
+                .is_some_and(|key| seen_paths.contains(key))
         {
             if let Some(key) = context_file_key {
                 seen_paths.push(key);
