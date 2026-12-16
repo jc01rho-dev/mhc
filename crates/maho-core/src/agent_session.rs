@@ -1036,6 +1036,9 @@ struct AgentSessionState {
     pending_model_switch: Option<PendingModelSwitch>,
     /// senpi `_compactionModelFallbackNotice`: the last `compaction_model_fallback` logged, so it logs once.
     compaction_model_fallback_notice: Option<String>,
+    /// senpi#8758: a usage limit no fallback chain governs is reported once per turn, not once per request
+    /// attempt, so a retried turn does not repeat the notice.
+    fallback_unavailable_emitted: bool,
     /// The retry controller's spent accounts, copied wherever it notes or clears one, so the synchronous
     /// compaction-model resolver reads them without contending for the controller's async lock.
     spent_accounts: crate::retry_fallback::unusable::SpentAccounts,
@@ -4543,6 +4546,11 @@ impl crate::retry_fallback::controller::RetryFallbackDeps for SessionFallbackDep
             crate::retry_fallback::controller::FallbackLogLevel::Info => {
                 self.1.info(event, Some(&data))
             }
+            // senpi#8758: a usage limit on a model no chain governs is an operator-facing warn line, not a
+            // debug one, because every later turn fails the same way.
+            crate::retry_fallback::controller::FallbackLogLevel::Warn => {
+                self.1.warn(event, Some(&data))
+            }
         }
     }
     fn switch_model<'a>(
@@ -5341,6 +5349,7 @@ impl AgentSession {
             cumulative_hinted_wait_ms: 0.0,
             pending_model_switch: None,
             compaction_model_fallback_notice: None,
+            fallback_unavailable_emitted: false,
             spent_accounts: Default::default(),
             compaction_abort_controller: None,
             auto_compaction_owned: false,
@@ -5990,6 +5999,7 @@ impl AgentSession {
             self.state().overflow_recovery_rungs = 0;
             // A new turn starts a new episode: the previous refusal's code and instant no longer describe it.
             self.clear_usage_limit_refusal();
+            self.state().fallback_unavailable_emitted = false;
             if let Some(controller) = self.retry_fallback.lock().await.as_mut() {
                 controller.reset_turn();
             }
@@ -12189,6 +12199,44 @@ impl AgentSession {
         message.failure_source == Some(maho_ai::types::AssistantFailureSource::Local)
     }
 
+    /// senpi `_emitFallbackUnavailable` (senpi#8758): a usage limit or spent account ended the turn and no
+    /// fallback chain governs the model, so every later turn fails the same way until the limit resets. That
+    /// is an operator-facing warning plus a session event, not only the controller's debug `no_chain` line.
+    fn emit_fallback_unavailable(&self, message: &maho_ai::types::AssistantMessage) {
+        if message.stop_reason != StopReason::Error || Self::is_local_failure(message) {
+            return;
+        }
+        let error = message.error_message.clone().unwrap_or_default();
+        if crate::retry_fallback::usage_limit::usage_limit_scope(message).is_none()
+            && crate::retry_fallback::usage_limit::usage_limit_scope_text(Some(&error)).is_none()
+            && !crate::retry_fallback::billing::is_billing_error_message(Some(&error))
+        {
+            return;
+        }
+        // senpi#8758: one report per turn, so a turn that already said this does not repeat it.
+        if self.state().fallback_unavailable_emitted {
+            return;
+        }
+        let model = self.model();
+        let selector = format!("{}/{}", model.provider, model.id);
+        let now = self.fallback_now() as i64;
+        // `limitResetAt`: the epoch ms the provider named for the reset, when it named one.
+        let reset_at = crate::credential_pool::reset_time::usage_limit_reset_ms(&error, now)
+            .filter(|ms| *ms > 0)
+            .map(|ms| ms.saturating_add(u64::try_from(now.max(0)).unwrap_or(u64::MAX)));
+        if let Ok(mut controller) = self.retry_fallback.try_lock()
+            && let Some(controller) = controller.as_mut()
+        {
+            controller.note_unavailable(&selector);
+        }
+        self.state().fallback_unavailable_emitted = true;
+        self.emit(AgentSessionEvent::RetryFallbackUnavailable {
+            model: selector,
+            error,
+            reset_at,
+        });
+    }
+
     /// `_requestShapeRecovery.decide` against the current model's window.
     fn request_shape_decision(
         &self,
@@ -13002,6 +13050,17 @@ impl AgentSession {
             let outcome = heap_future(|| self.finish_provider_turn_retrying()).await;
             self.end_unhandled_retry();
             outcome?;
+            // senpi#8758: the turn ended in a provider error neither retry nor fallback handled. On a model no
+            // chain governs, a usage limit there ends every later turn the same way, so it is reported before
+            // the run settles instead of staying a debug line.
+            if !self.state().user_aborted && !self.has_configured_fallback_chain() {
+                let tail = self
+                    .agent
+                    .with_last_message(|last| last.and_then(AgentMessage::as_assistant).cloned());
+                if let Some(message) = tail {
+                    self.emit_fallback_unavailable(&message);
+                }
+            }
             let had_pending_title = self.state().pending_session_title_prompt.is_some();
             heap_future(|| self.settle_session_title()).await;
             if had_pending_title

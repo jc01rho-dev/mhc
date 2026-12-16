@@ -273,6 +273,11 @@ pub fn session_event_from_record(record: &Value) -> Option<AgentSessionEvent> {
             chain_key: get(record, "chainKey")?,
             last_error: get(record, "lastError")?,
         }),
+        "retry_fallback_unavailable" => Some(E::RetryFallbackUnavailable {
+            model: get(record, "model")?,
+            error: get(record, "error")?,
+            reset_at: get(record, "resetAt"),
+        }),
         "retry_fallback_succeeded" => Some(E::RetryFallbackSucceeded {
             model: get(record, "model")?,
             chain_key: get(record, "chainKey")?,
