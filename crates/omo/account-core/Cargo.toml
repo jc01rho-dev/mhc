@@ -38,7 +38,7 @@ nix = { version = "=0.28.0", features = ["signal", "process"] }
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Wdk_System_SystemInformation"] }
+windows-sys = { version = "=0.61.2", features = ["Wdk_System_SystemInformation", "Win32_Foundation", "Win32_System_Threading"] }
 winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"] }
 
 [dev-dependencies]
@@ -48,9 +48,10 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "io-util", "sync", "test-util", "time"] }
 
 # Mirrors the workspace lints with unsafe_code = "deny": the keychain pin dir probe asks the kernel
-# whether a pid is alive (keychain_helper/pin.rs), and the `darwin` and `windows` modules of
-# recovery_clock.rs read the OS clock through FFI, each behind a module-level allow with SAFETY
-# comments. The workspace tables hold exactly these two lints (`unsafe_code = "forbid"`,
+# whether a pid is alive (keychain_helper/pin.rs), the `darwin` and `windows` modules of
+# recovery_clock.rs read the OS clock through FFI, and credential_lock_holder.rs reads a Windows
+# lock holder's image name in process instead of spawning `tasklist`, each behind a function-level
+# allow with SAFETY comments. The workspace tables hold exactly these two lints (`unsafe_code = "forbid"`,
 # `clippy::unwrap_used`), and every crate that lowers `forbid` to `deny` repeats them this way
 # (maho-core, maho-rpc, maho-isolation, memory-core).
 [lints.rust]

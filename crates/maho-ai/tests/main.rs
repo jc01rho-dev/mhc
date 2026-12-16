@@ -37,6 +37,8 @@ pub mod google_thinking_level_map;
 pub mod google_thinking_signature;
 #[path = "google_thinking_wire_audit.rs"]
 pub mod google_thinking_wire_audit;
+#[path = "google_thinking_xhigh_catalog.rs"]
+pub mod google_thinking_xhigh_catalog;
 #[path = "google_vertex_api_key_resolution.rs"]
 pub mod google_vertex_api_key_resolution;
 #[path = "gpt_6_2_catalog.rs"]

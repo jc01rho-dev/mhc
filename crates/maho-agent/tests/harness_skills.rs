@@ -70,6 +70,30 @@ async fn loads_symlinked_directories() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
+async fn stops_when_a_linked_directory_points_at_its_own_parent() {
+    // senpi#5102: a link back up the tree must not re-enter the walk; the canonical-path ancestry
+    // guard loads each skill once and terminates instead of recursing to the path limit.
+    let f = Fixture::new("ancestor-link");
+    f.write(
+        "skills/example/SKILL.md",
+        "---\nname: example\ndescription: Example skill\n---\nUse this skill.",
+    );
+    std::os::unix::fs::symlink(f.0.join("skills"), f.0.join("skills").join("loop"))
+        .expect("fixture invariant");
+    let result = load_skills(&f.env(), &["skills"], &background_context()).await;
+    assert!(result.diagnostics.is_empty());
+    assert_eq!(
+        result
+            .skills
+            .iter()
+            .filter(|skill| skill.name == "example")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn preserves_source_info() {
     let f = Fixture::new("source");
     f.write(
