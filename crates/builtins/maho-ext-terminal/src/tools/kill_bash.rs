@@ -185,7 +185,9 @@ mod tests {
             tempfile::tempdir().unwrap(),
         )
     }
-    /// The kill really stops the session it names: the wait is the exit watch, not a sleep.
+    /// The kill really stops the session it names: the wait is the exit watch, not a sleep. A
+    /// session that survives its graces stays registered as stopping, so the entry count is not
+    /// the assertion.
     #[tokio::test]
     async fn a_shared_kill_stops_the_named_session() {
         let (manager, monitors, _terminal) = shared_fixture();
@@ -205,17 +207,14 @@ mod tests {
         .await
         .expect("the session exits")
         .expect("exit watch stays open");
-        // The entry is dropped only once the manager records the exit, after the watch settles.
-        let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                if manager.lock().unwrap().size() == 0 {
-                    return;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-        assert!(settled.is_ok(), "the killed entry is forgotten");
+        let state = manager.lock().unwrap().session_state(&id).unwrap();
+        assert!(
+            matches!(
+                state,
+                None | Some((crate::manager::TerminalSessionState::Exited, _))
+            ),
+            "{state:?}"
+        );
     }
     #[tokio::test]
     async fn explicit_kill_drops_the_watch_state_dir_by_monitor_or_runtime_id() {

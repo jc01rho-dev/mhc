@@ -590,7 +590,7 @@ mod tests {
     /// successor's view never gains a session it is never told about the end of.
     #[test]
     fn a_retired_generation_forwards_starts_and_exits_to_its_successor() {
-        let mut source = TerminalSessionBundle::new(1);
+        let source = TerminalSessionBundle::new(1);
         // The generation's own clone, as its tool context holds it: `&mut` because the hooks take
         // `&mut self`.
         let mut retired = source.clone();
