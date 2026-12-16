@@ -68,16 +68,18 @@ async fn out_of_range_formatter_edits_leave_the_file_unchanged() {
 
     let formatter = LspPoolFormatter {
         tools: tools.clone(),
+        agent_dir: None,
+        home: None,
     };
     assert_eq!(
-        formatter.format(&cwd, &bad).await,
+        formatter.format(&cwd, &bad, true).await,
         LspAnswer::Other,
         "an edit outside the document must not be applied"
     );
     assert_eq!(std::fs::read_to_string(&bad).expect("bad"), "BADFMT\n");
 
     assert_eq!(
-        formatter.format(&cwd, &good).await,
+        formatter.format(&cwd, &good, true).await,
         LspAnswer::Formatted {
             added: 1,
             removed: 0
