@@ -91,19 +91,25 @@ async fn authorize_tool_call(
 ) -> Result<Option<ToolCallEventResult>, ExtensionFailure> {
     let home = home_dir()?;
     // The parser may call back into the host (definition resolver, custom permission parsers): run it unlocked.
-    let policy_snapshot = lock_state(state);
-    let Some(policy) = policy_snapshot.as_ref() else {
-        return Ok(None);
+    // Read under the lock and let it go before anything awaits: the guard is not `Send`.
+    let (registry, preset_bound, setup_failure) = {
+        let policy = lock_state(state);
+        let Some(policy) = policy.as_ref() else {
+            return Ok(None);
+        };
+        (
+            policy.registry.clone(),
+            policy.preset_bound,
+            policy.setup_failure.clone(),
+        )
     };
-    if let Some(failure) = &policy.setup_failure {
+    if let Some(failure) = setup_failure {
         return Ok(Some(ToolCallEventResult {
             block: Some(true),
             reason: Some(format!("Permission setup failed: {failure}")),
             terminate: None,
         }));
     }
-    let (registry, preset_bound) = (policy.registry.clone(), policy.preset_bound);
-    drop(policy_snapshot);
     let requests = registry.parse(
         &event.tool_name,
         &event.input,
