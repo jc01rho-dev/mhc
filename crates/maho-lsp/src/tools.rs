@@ -56,6 +56,22 @@ pub fn find_workspace_root(path: &Path) -> PathBuf {
     path.parent().map(Path::to_path_buf).unwrap_or(start)
 }
 
+/// Runs `operation` for each item with up to [`DIAGNOSTICS_CONCURRENCY`] items in flight and
+/// returns the outcomes in item order, so callers append their results exactly as a sequential
+/// walk would.
+pub(crate) async fn in_file_order<I, T, O, F, Fut>(items: I, operation: F) -> Vec<O>
+where
+    I: IntoIterator<Item = T>,
+    F: FnMut(T) -> Fut,
+    Fut: Future<Output = O>,
+{
+    stream::iter(items)
+        .map(operation)
+        .buffered(DIAGNOSTICS_CONCURRENCY)
+        .collect()
+        .await
+}
+
 fn walk(directory: &Path, visit: &mut dyn FnMut(&Path) -> bool) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
@@ -299,11 +315,7 @@ impl LspTools {
         // PERF-DIVERGENCE(pi-lsp-client src/lsp/directory-diagnostics.ts): asks one file at a
         // time; this port keeps up to DIAGNOSTICS_CONCURRENCY files in flight and reads the
         // outcomes back in file order.
-        let outcomes: Vec<_> = stream::iter(&files)
-            .map(|file| client.diagnostics(file))
-            .buffered(DIAGNOSTICS_CONCURRENCY)
-            .collect()
-            .await;
+        let outcomes = in_file_order(&files, |file| client.diagnostics(file)).await;
         for (file, outcome) in files.iter().zip(outcomes) {
             match outcome {
                 Ok(items) => found.extend(
@@ -707,5 +719,59 @@ mod tests {
             .await
             .expect_err("dir path");
         assert!(matches!(error, LspError::InvalidPath(_)));
+    }
+
+    // A per-file request that waits for its siblings proves the requests are in flight together:
+    // a sequential walk never gets past the first one.
+    #[tokio::test]
+    async fn per_file_requests_run_together() {
+        let items: Vec<usize> = (0..DIAGNOSTICS_CONCURRENCY).collect();
+        let barrier = Arc::new(tokio::sync::Barrier::new(DIAGNOSTICS_CONCURRENCY));
+        let outcomes = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            in_file_order(&items, |item| {
+                let barrier = Arc::clone(&barrier);
+                let item = *item;
+                async move {
+                    barrier.wait().await;
+                    item
+                }
+            }),
+        )
+        .await
+        .expect("every request reaches the barrier");
+        assert_eq!(outcomes, items);
+    }
+
+    // A later file finishing first must not move its outcome ahead of an earlier one.
+    #[tokio::test]
+    async fn per_file_outcomes_keep_file_order() {
+        let items: Vec<usize> = (0..DIAGNOSTICS_CONCURRENCY).collect();
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let gates: Vec<Arc<tokio::sync::Semaphore>> = items
+            .iter()
+            .map(|_| Arc::new(tokio::sync::Semaphore::new(0)))
+            .collect();
+        let run = in_file_order(&items, |item| {
+            let gate = Arc::clone(&gates[*item]);
+            let started = started.clone();
+            let item = *item;
+            async move {
+                started.send(item).expect("collector alive");
+                gate.acquire().await.expect("gate open").forget();
+                item
+            }
+        });
+        let release = async {
+            for _ in &items {
+                starts.recv().await.expect("request started");
+            }
+            // Answer in reverse so only file order can explain the result order.
+            for gate in gates.iter().rev() {
+                gate.add_permits(1);
+            }
+        };
+        let (outcomes, ()) = tokio::join!(run, release);
+        assert_eq!(outcomes, items);
     }
 }

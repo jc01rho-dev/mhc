@@ -1,8 +1,6 @@
 //! Post-edit LSP diagnostics: after `write`/`edit`/`apply_patch`, report errors in the touched files.
 use crate::hooks::{HookFuture, Mutation, PostMutationHook};
-use crate::limits::DIAGNOSTICS_CONCURRENCY;
-use crate::tools::LspTools;
-use futures::stream::{self, StreamExt};
+use crate::tools::{LspTools, in_file_order};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -91,19 +89,14 @@ impl PostMutationHook for LspDiagnosticsHook {
             // PERF-DIVERGENCE(pi-lsp-client src/lsp/post-edit-diagnostics.ts): checks one file at
             // a time; this port keeps up to DIAGNOSTICS_CONCURRENCY files in flight and appends
             // the blocks in file order.
-            let reports: Vec<_> = stream::iter(&mutation.files)
-                .map(move |file| async move {
-                    let report = self
-                        .tools
-                        .diagnostics(&mutation.cwd, file, Some("error"))
-                        .await;
-                    (file, report)
-                })
-                .buffered(DIAGNOSTICS_CONCURRENCY)
-                .collect()
-                .await;
+            let reports = in_file_order(&mutation.files, |file| {
+                let tools = &self.tools;
+                let cwd = &mutation.cwd;
+                async move { tools.diagnostics(cwd, file, Some("error")).await }
+            })
+            .await;
             let mut blocks = String::new();
-            for (file, report) in reports {
+            for (file, report) in mutation.files.iter().zip(reports) {
                 let Ok(output) = report else {
                     continue;
                 };
