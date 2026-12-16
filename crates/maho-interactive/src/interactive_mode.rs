@@ -346,10 +346,36 @@ enum CopyOutcome {
     Empty,
 }
 
-/// A default-model settings write queued by the selector. `SettingsManager::set` can
-/// `thread::sleep` on the file lock; it runs in `spawn_blocking` only after paint.
-struct PendingSettingsWrite {
-    values: maho_core::settings_manager::Settings,
+/// The blocking half of a [`PendingWrite`]; runs in `spawn_blocking`.
+type PendingWriteWork = Box<dyn FnOnce() -> Result<(), String> + Send>;
+/// The UI half of a [`PendingWrite`]; receives the write's outcome on the UI task.
+type PendingWriteSettle = Box<dyn FnOnce(&mut InteractiveMode, Result<(), String>)>;
+
+/// A write a user interaction queued instead of running inline. `SettingsManager::set` can
+/// `thread::sleep` on the file lock, so `work` runs in `spawn_blocking` only after paint, then
+/// `settle` reports the outcome. Writes are parked in queue order and parked actions settle in
+/// park order, so they land (and settle) in the order they were queued.
+struct PendingWrite {
+    work: PendingWriteWork,
+    settle: PendingWriteSettle,
+}
+
+impl PendingWrite {
+    /// `SettingsManager::set(Global, values)`, then `settle` with its result.
+    fn global_settings(
+        session: Arc<AgentSession>,
+        values: maho_core::settings_manager::Settings,
+        settle: impl FnOnce(&mut InteractiveMode, Result<(), String>) + 'static,
+    ) -> Self {
+        Self {
+            work: Box::new(move || {
+                session.with_settings_manager_mut(|settings| {
+                    settings.set(maho_core::settings_manager::SettingsScope::Global, &values)
+                })
+            }),
+            settle: Box::new(settle),
+        }
+    }
 }
 
 /// senpi `compactionQueuedMessages` / `compactionInFlightMessages`, shared with the running flush.
@@ -1304,8 +1330,8 @@ pub struct InteractiveMode {
     refused_unknown_command_text: Option<String>,
     /// `/model <term>` whose cached selector is on screen while a catalog refresh is parked.
     model_search_term: Option<String>,
-    /// Default-model writes deferred off the UI thread. See [`PendingSettingsWrite`].
-    pending_settings_writes: Rc<RefCell<std::collections::VecDeque<PendingSettingsWrite>>>,
+    /// User-interaction writes deferred off the UI thread. See [`PendingWrite`].
+    pending_writes: Rc<RefCell<std::collections::VecDeque<PendingWrite>>>,
     /// Test gate for the renderer snapshot. `AgentSession`'s runner mutex is private, and no public
     /// method holds it across an await, so a test in this crate cannot make `tool_renderers_snapshot`
     /// itself pend. Production leaves this empty.
@@ -3334,7 +3360,7 @@ impl InteractiveMode {
             pending_turn_submission: None,
             refused_unknown_command_text: None,
             model_search_term: None,
-            pending_settings_writes: Rc::new(RefCell::new(std::collections::VecDeque::new())),
+            pending_writes: Rc::new(RefCell::new(std::collections::VecDeque::new())),
             pending_keybindings_edit: None,
             keybindings_editor_override: None,
             parked_clipboard_text: None,
@@ -5477,14 +5503,15 @@ impl InteractiveMode {
                             )]
                             .into_iter()
                             .collect();
-                            if let Err(error) = self.session.with_settings_manager_mut(|settings| {
-                                settings.set(
-                                    maho_core::settings_manager::SettingsScope::Global,
-                                    &values,
-                                )
-                            }) {
-                                self.show_error(&error);
-                            }
+                            // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream
+                            // `applyThinkingLevel` saves `defaultThinkingLevel` synchronously;
+                            // `SettingsManager::set` can sleep on the settings lock, so the write is
+                            // queued for `spawn_blocking` after paint and a failure is shown then.
+                            self.queue_global_settings_write(values, |mode, result| {
+                                if let Err(error) = result {
+                                    mode.show_error(&error);
+                                }
+                            });
                         }
                     } else {
                         self.session.set_session_thinking_level(level);
@@ -6800,7 +6827,7 @@ impl InteractiveMode {
         // seen-recording, senpi#3499) run now, never during render (LOW 3).
         self.run_after_first_render();
         self.defer_turn_poll = false;
-        self.drain_queued_settings_writes();
+        self.drain_queued_writes();
         for action in &mut self.parked_actions {
             action.painted = true;
         }
@@ -9101,7 +9128,7 @@ impl InteractiveMode {
     /// Direct `submit` observes parked work to completion. Does not poll a newly started turn;
     /// `await_turn` does that.
     async fn finish_parked_for_direct_caller(&mut self) {
-        self.drain_queued_settings_writes();
+        self.drain_queued_writes();
         for action in &mut self.parked_actions {
             action.painted = true;
         }
@@ -9193,36 +9220,34 @@ impl InteractiveMode {
         self.installed_tool_renderer_revision = Some(self.session.tool_renderers_revision());
     }
 
-    fn drain_queued_settings_writes(&mut self) {
-        let writes = std::mem::take(&mut *self.pending_settings_writes.borrow_mut());
-        for write in writes {
-            let session = self.session.clone();
-            let values = write.values;
+    fn drain_queued_writes(&mut self) {
+        let writes = std::mem::take(&mut *self.pending_writes.borrow_mut());
+        for PendingWrite { work, settle } in writes {
             self.park_action(
                 async move {
-                    let joined = tokio::task::spawn_blocking(move || {
-                        session.with_settings_manager_mut(|settings| {
-                            settings
-                                .set(maho_core::settings_manager::SettingsScope::Global, &values)
-                        })
-                    })
-                    .await;
-                    match joined {
+                    match tokio::task::spawn_blocking(work).await {
                         Ok(result) => result,
                         Err(error) => Err(error.to_string()),
                     }
                 },
-                |mode, result| {
-                    if let Err(error) = result {
-                        maho_ext_api::ExtensionUi::notify(
-                            mode.extension_ui.as_ref(),
-                            &error,
-                            maho_ext_api::NotificationType::Error,
-                        );
-                    }
-                },
+                move |mode, result| settle(mode, result),
             );
         }
+    }
+
+    /// Queue a global settings write from a user interaction; see [`PendingWrite`].
+    fn queue_global_settings_write(
+        &mut self,
+        values: maho_core::settings_manager::Settings,
+        settle: impl FnOnce(&mut InteractiveMode, Result<(), String>) + 'static,
+    ) {
+        self.pending_writes
+            .borrow_mut()
+            .push_back(PendingWrite::global_settings(
+                self.session.clone(),
+                values,
+                settle,
+            ));
     }
 
     /// Advance the in-flight abort request and turn one step so a running provider keeps producing
