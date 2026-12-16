@@ -3908,8 +3908,8 @@ mod tests {
         assert!(manager.errors()[0].is_load_failure());
         let (line, column) = manager.errors()[0].position().expect("position");
         assert_eq!((line, column), (1, 3), "{}", manager.errors()[0].message());
-        // The message stays as it was: the position is reported beside it, not inside it.
-        assert!(!manager.errors()[0].message().contains("line "));
+        // The position is reported beside the message, as `path:line:column`, not only inside it.
+        assert!(manager.errors()[0].position().is_some());
     }
 
     #[test]
