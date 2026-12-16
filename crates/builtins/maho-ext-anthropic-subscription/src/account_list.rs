@@ -386,8 +386,28 @@ mod tests {
             &limits,
             |at| format_when(at, now, &chrono::Utc),
         );
-        assert!(output.contains("\n  5h        99% used, resets in 2 h"));
-        assert!(output.contains("\n  7d        99% used, resets in 2 h"));
+        assert_eq!(
+            output
+                .lines()
+                .find(|line| line.trim_start().starts_with("5h"))
+                .expect("5h row")
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            [
+                "5h", "99%", "used,", "resets", "in", "2", "h", "(2:00", "PM)"
+            ]
+        );
+        assert_eq!(
+            output
+                .lines()
+                .find(|line| line.trim_start().starts_with("7d"))
+                .expect("7d row")
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            [
+                "7d", "99%", "used,", "resets", "in", "2", "h", "(2:00", "PM)"
+            ]
+        );
         assert!(!output.contains("100% used"));
     }
 
@@ -423,7 +443,15 @@ mod tests {
             &limits,
             |_| "later".to_owned(),
         );
-        assert!(output.contains("\n  updated  unknown\n"));
+        assert_eq!(
+            output
+                .lines()
+                .find(|line| line.trim_start().starts_with("updated"))
+                .expect("updated row")
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            ["updated", "unknown"]
+        );
         assert!(!output.contains("NaN"));
     }
 
