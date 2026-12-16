@@ -7420,7 +7420,10 @@ struct ForwardProbe {
 }
 impl ForwardProbe {
     fn hit(&self, name: &'static str) {
-        self.calls.lock().unwrap().push(name);
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(name);
     }
 }
 impl ToolSessionManager for ForwardProbe {
