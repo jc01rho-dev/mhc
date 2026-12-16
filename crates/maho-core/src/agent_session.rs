@@ -980,7 +980,14 @@ struct AgentSessionState {
     /// compacted, but the extension has not sent its resume yet. Reported by the extension-facing
     /// `is_compacting` so the config-reload gate cannot replace the runtime under that send.
     compaction_handoff_pending: bool,
-    messages_awaiting_persistence: Vec<(uuid::Uuid, AgentMessage)>,
+    messages_awaiting_persistence: Vec<(
+        uuid::Uuid,
+        AgentMessage,
+        Option<crate::session_recovery_identity::RecoveryCarrier>,
+    )>,
+    /// Message ends a quit persisted before exiting (senpi#8708): the processing they are still queued behind
+    /// delivers them without writing a second entry.
+    message_ends_persisted_at_exit: Vec<AgentMessage>,
     steering_messages: Vec<String>,
     follow_up_messages: Vec<String>,
     queued_input_order: Vec<QueuedInput>,
@@ -2350,10 +2357,9 @@ impl Drop for MessagePersistenceGuard<'_> {
         self.session
             .state()
             .messages_awaiting_persistence
-            .retain(|(id, _)| *id != self.id);
+            .retain(|(id, ..)| *id != self.id);
     }
 }
-
 impl Drop for PromptStartGuard<'_> {
     fn drop(&mut self) {
         self.0.state().prompt_start_pending = false;
@@ -5306,6 +5312,7 @@ impl AgentSession {
             compaction_skipped_too_small: false,
             compaction_handoff_pending: false,
             messages_awaiting_persistence: Vec::new(),
+            message_ends_persisted_at_exit: Vec::new(),
             steering_messages: Vec::new(),
             follow_up_messages: Vec::new(),
             queued_input_order: Vec::new(),
@@ -5797,9 +5804,11 @@ impl AgentSession {
         let mut recovery = self.observe_recovery(&event);
         let _persistence = if let AgentEvent::MessageEnd { message } = &event {
             let id = uuid::Uuid::new_v4();
-            self.state()
-                .messages_awaiting_persistence
-                .push((id, message.clone()));
+            self.state().messages_awaiting_persistence.push((
+                id,
+                message.clone(),
+                recovery.clone(),
+            ));
             Some(MessagePersistenceGuard { session: self, id })
         } else {
             None
@@ -6095,11 +6104,11 @@ impl AgentSession {
                         _ => {}
                     }
                     if let Some(guard) = &_persistence
-                        && let Some((_, pending)) = self
+                        && let Some((_, pending, _)) = self
                             .state()
                             .messages_awaiting_persistence
                             .iter_mut()
-                            .find(|(id, _)| *id == guard.id)
+                            .find(|(id, ..)| *id == guard.id)
                     {
                         *pending = replacement.clone();
                     }
@@ -6293,89 +6302,24 @@ impl AgentSession {
         }
         if let AgentEvent::MessageEnd { message } = &event {
             self.observe_engine_turn_message(message);
-            if let AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(custom)) =
-                message
+            // A quit that outlived its quit budget already persisted this end before shutdown (senpi#8708), so its
+            // queued processing delivers it without writing a second entry.
+            let persisted_at_exit = {
+                let mut state = self.state();
+                let position = state
+                    .message_ends_persisted_at_exit
+                    .iter()
+                    .position(|persisted| persisted == message);
+                position.map(|index| state.message_ends_persisted_at_exit.remove(index))
+            }
+            .is_some();
+            if !persisted_at_exit {
+                self.persist_message_end(message, recovery.as_ref());
+            }
+            if matches!(message, AgentMessage::Custom(_))
+                || !matches!(message.role(), "user" | "assistant" | "toolResult")
             {
-                match serde_json::to_value(&custom.content) {
-                    Ok(content) => {
-                        self.with_session_manager_mut(|manager| {
-                            let already = custom
-                                .details
-                                .as_ref()
-                                .and_then(|d| d["ticketId"].as_str())
-                                .is_some_and(|ticket| {
-                                    crate::lifecycle_delivery::lifecycle_delivery_entries(
-                                        &manager.entries_of_types(&["custom_message"]),
-                                    )
-                                    .contains_key(ticket)
-                                });
-                            if already {
-                                return Value::Null;
-                            }
-                            manager.append_custom_message_with_recovery(
-                                &custom.custom_type,
-                                content,
-                                custom.display,
-                                custom.details.clone(),
-                                recovery.as_ref(),
-                            )
-                        });
-                        self.state().message_revision += 1;
-                        let outcome = self.with_session_manager(|manager| {
-                            manager.last_persistence_error().map(str::to_owned)
-                        });
-                        let value = json!({"role":"custom","customType":custom.custom_type,"details":custom.details});
-                        if let Some(error) = outcome {
-                            self.external_admission
-                                .observe_refused(&value, error.clone());
-                            self.settle_queued_custom_receipt(custom, Err(error));
-                        } else {
-                            self.external_admission.observe_persisted(&value);
-                            self.settle_queued_custom_receipt(custom, Ok(()));
-                        }
-                    }
-                    Err(error) => {
-                        let error_message = error.to_string();
-                        self.settle_queued_custom_receipt(custom, Err(error_message.clone()));
-                        self.emit(AgentSessionEvent::ContinuationError { error_message });
-                    }
-                }
                 return;
-            }
-            if !matches!(message.role(), "user" | "assistant" | "toolResult") {
-                return;
-            }
-            let input_source = if message.role() == "user" {
-                self.take_input_source(message)
-            } else {
-                None
-            };
-            match serde_json::to_value(message) {
-                Ok(serialized) => {
-                    let (id, failure) = self.with_session_manager_mut(|manager| {
-                        let id = manager.append_owned_message_id(
-                            serialized,
-                            input_source,
-                            recovery.as_ref(),
-                        );
-                        (id, manager.take_write_error())
-                    });
-                    if let Some(error) = failure {
-                        lock(&self.transcript_write_failures).record(message.clone(), error);
-                    }
-                    if let Some(id) = id.as_deref() {
-                        if message.role() == "assistant" {
-                            let mut state = self.state();
-                            state.last_persisted_assistant =
-                                Some((id.to_owned(), state.assistant_generation));
-                        }
-                        self.emit_entry_appended(id);
-                    }
-                    self.state().message_revision += 1;
-                }
-                Err(error) => self.emit(AgentSessionEvent::ContinuationError {
-                    error_message: error.to_string(),
-                }),
             }
             if let Some(assistant) = message.as_assistant()
                 && assistant.error_message.is_none()
@@ -6413,6 +6357,116 @@ impl AgentSession {
                     });
                 }
             }
+        }
+    }
+
+    /// The entry a message end writes, from its queued processing or from a quit that persisted it before exiting.
+    fn persist_message_end(
+        &self,
+        message: &AgentMessage,
+        recovery: Option<&crate::session_recovery_identity::RecoveryCarrier>,
+    ) {
+        if let AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(custom)) = message
+        {
+            match serde_json::to_value(&custom.content) {
+                Ok(content) => {
+                    self.with_session_manager_mut(|manager| {
+                        let already = custom
+                            .details
+                            .as_ref()
+                            .and_then(|d| d["ticketId"].as_str())
+                            .is_some_and(|ticket| {
+                                crate::lifecycle_delivery::lifecycle_delivery_entries(
+                                    &manager.entries_of_types(&["custom_message"]),
+                                )
+                                .contains_key(ticket)
+                            });
+                        if already {
+                            return Value::Null;
+                        }
+                        manager.append_custom_message_with_recovery(
+                            &custom.custom_type,
+                            content,
+                            custom.display,
+                            custom.details.clone(),
+                            recovery,
+                        )
+                    });
+                    self.state().message_revision += 1;
+                    let outcome = self.with_session_manager(|manager| {
+                        manager.last_persistence_error().map(str::to_owned)
+                    });
+                    let value = json!({"role":"custom","customType":custom.custom_type,"details":custom.details});
+                    if let Some(error) = outcome {
+                        self.external_admission
+                            .observe_refused(&value, error.clone());
+                        self.settle_queued_custom_receipt(custom, Err(error));
+                    } else {
+                        self.external_admission.observe_persisted(&value);
+                        self.settle_queued_custom_receipt(custom, Ok(()));
+                    }
+                }
+                Err(error) => {
+                    let error_message = error.to_string();
+                    self.settle_queued_custom_receipt(custom, Err(error_message.clone()));
+                    self.emit(AgentSessionEvent::ContinuationError { error_message });
+                }
+            }
+            return;
+        }
+        if !matches!(message.role(), "user" | "assistant" | "toolResult") {
+            return;
+        }
+        let input_source = if message.role() == "user" {
+            self.take_input_source(message)
+        } else {
+            None
+        };
+        match serde_json::to_value(message) {
+            Ok(serialized) => {
+                let (id, failure) = self.with_session_manager_mut(|manager| {
+                    let id = manager.append_owned_message_id(serialized, input_source, recovery);
+                    (id, manager.take_write_error())
+                });
+                if let Some(error) = failure {
+                    lock(&self.transcript_write_failures).record(message.clone(), error);
+                }
+                if let Some(id) = id.as_deref() {
+                    if message.role() == "assistant" {
+                        let mut state = self.state();
+                        state.last_persisted_assistant =
+                            Some((id.to_owned(), state.assistant_generation));
+                    }
+                    self.emit_entry_appended(id);
+                }
+                self.state().message_revision += 1;
+            }
+            Err(error) => self.emit(AgentSessionEvent::ContinuationError {
+                error_message: error.to_string(),
+            }),
+        }
+    }
+
+    /// senpi#8708: a quit that exits the process after its abort outlived the quit budget persists the message ends
+    /// the held run already produced, in emission order, before `session_shutdown` runs. An extension still holds an
+    /// event queued ahead of them, so their queued processing would write them only after the session manager closed,
+    /// if ever. Each is marked so that processing, when it does reach the event, delivers it without a second entry.
+    pub fn persist_pending_message_ends(&self) {
+        let pending = std::mem::take(&mut self.state().messages_awaiting_persistence);
+        for (_, message, recovery) in pending {
+            self.state()
+                .message_ends_persisted_at_exit
+                .push(message.clone());
+            self.persist_message_end(&message, recovery.as_ref());
+        }
+    }
+
+    /// senpi#3711/#8708: the quit budget is counted from the abort the quit path runs, so arming it here makes the
+    /// `session_shutdown` handlers share what that abort left of it. Arming twice keeps the first instant.
+    pub async fn arm_quit_budget_for_process_exit(&self) {
+        let (runner, _) = self.bound_session_shutdown_runner().await;
+        if let Some(runner) = runner {
+            runner.arm_process_exit_budget();
         }
     }
 
@@ -11975,7 +12029,7 @@ impl AgentSession {
             self.state()
                 .messages_awaiting_persistence
                 .iter()
-                .map(|(_, message)| message.clone()),
+                .map(|(_, message, _)| message.clone()),
         );
         self.agent.set_messages(messages);
         let mut state = self.state();
@@ -12566,7 +12620,7 @@ impl AgentSession {
             .state()
             .messages_awaiting_persistence
             .iter()
-            .any(|(_, pending)| pending.as_assistant() == Some(assistant))
+            .any(|(_, pending, _)| pending.as_assistant() == Some(assistant))
         {
             return false;
         }

@@ -17,6 +17,33 @@ async fn run_bounded_quit_cleanup_within<F: std::future::Future>(
     tokio::time::timeout(cap, work).await.is_ok()
 }
 
+/// senpi `endActiveRunWithinQuitBudget` (senpi#5753, senpi#8708): abort the active run, waiting at most `budget_ms`,
+/// and when the budget runs out first and the process exits, persist the message ends the held run already produced
+/// (`AgentSession::persist_pending_message_ends`) before `session_shutdown` runs. Arming the budget first makes the
+/// abort count against the same total the shutdown handlers share, so a turn an extension holds cannot delay the
+/// quit past it. `budget_ms` of 0 disables the budget and waits for the abort.
+async fn end_active_run_within_quit_budget(
+    session: &maho_core::agent_session::AgentSession,
+    budget_ms: u64,
+    process_exit: bool,
+) {
+    if process_exit {
+        session.arm_quit_budget_for_process_exit().await;
+    }
+    if budget_ms == 0 {
+        session.abort().await;
+        return;
+    }
+    let abort = session.abort();
+    tokio::pin!(abort);
+    let ended = tokio::time::timeout(std::time::Duration::from_millis(budget_ms), &mut abort)
+        .await
+        .is_ok();
+    if !ended && process_exit {
+        session.persist_pending_message_ends();
+    }
+}
+
 /// Auth problems for a run's diagnostics (senpi `collectAuthDiagnostics`). Each credential notice
 /// appears once per process; with `persist_seen` it is also recorded as seen, so later runs stay quiet
 /// until the problem changes (senpi#3486).
@@ -1329,6 +1356,13 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
     let quit_cleanup_cap =
         std::time::Duration::from_millis(quit_budget_ms).saturating_add(QUIT_TEARDOWN_GRACE);
     let quit_cleanup = async {
+        // senpi `dispose({ processExit: true, endActiveRun: true })` (interactive-mode.ts): a person's quit ends the
+        // active run within the same quit budget the handlers share, and a quit that outlives it persists the message
+        // ends that run already produced before shutdown (senpi#8708). An RPC host closes its session through its own
+        // bounded abort, so it is left alone here.
+        if matches!(mode, AppMode::Interactive) {
+            end_active_run_within_quit_budget(&session, quit_budget_ms, true).await;
+        }
         session.emit_session_shutdown_for_quit(true).await;
         session.dispose().await;
         session.wait_for_tool_child_closed().await;

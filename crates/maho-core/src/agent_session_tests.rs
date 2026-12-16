@@ -17850,6 +17850,90 @@ async fn dropped_message_end_releases_pending_persistence_owner() {
     );
 }
 
+/// senpi#8708: an extension that holds a turn past the quit budget keeps a finished message end queued behind it.
+/// The quit persists that end before shutdown, once, and the queued processing that resumes later delivers it
+/// without a second entry.
+#[tokio::test]
+async fn quit_persists_a_held_message_end_once_and_its_resume_writes_no_second_entry() {
+    use std::task::Poll;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_str().expect("root");
+    let session = retry_session(Vec::new(), 0);
+    session.with_session_manager_mut(|manager| {
+        *manager = SessionManager::create(root, Some(root), None);
+    });
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let entered = Arc::new(Mutex::new(Some(entered_tx)));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:quit-held-message-end>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::MessageEnd,
+        vec![Arc::new(move |_, _| {
+            let holds = lock(&entered).take();
+            Box::pin(async move {
+                match holds {
+                    // Holds the end the way an extension holding the turn past the quit budget does.
+                    Some(entered) => {
+                        let _ = entered.send(());
+                        std::future::pending::<()>().await;
+                        unreachable!("the held end never settles")
+                    }
+                    None => Ok(maho_ext_api::EventResult::None),
+                }
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let assistant =
+        maho_ai::providers::faux::faux_assistant_message("finished payload", Default::default());
+    let ended = AgentMessage::from(maho_ai::types::Message::Assistant(Arc::new(assistant)));
+    let mut event = Box::pin(session.process_agent_event(
+        maho_agent::types::AgentEvent::MessageEnd {
+            message: ended.clone(),
+        },
+        maho_ai::utils::abort::AbortController::new().signal(),
+    ));
+    // The handler holds the end: it is queued, and nothing is persisted yet.
+    std::future::poll_fn(|cx| {
+        assert!(event.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    entered_rx.await.expect("handler entered");
+    assert_eq!(session.state().messages_awaiting_persistence.len(), 1);
+    let persisted_assistants = || {
+        session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .filter(|entry| entry["message"]["role"] == "assistant")
+            .count()
+    };
+    assert_eq!(persisted_assistants(), 0);
+    // The quit persists it once before shutdown.
+    session.persist_pending_message_ends();
+    assert_eq!(persisted_assistants(), 1);
+    // The held processing is abandoned with the exit; the same end delivered again is marked persisted, so its
+    // processing delivers it without writing a second entry.
+    drop(event);
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::MessageEnd { message: ended },
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    assert_eq!(persisted_assistants(), 1);
+}
+
 #[tokio::test]
 async fn first_successful_assistant_after_compaction_is_usage_exempt() {
     let mut completed = maho_ai::providers::faux::faux_assistant_message(
