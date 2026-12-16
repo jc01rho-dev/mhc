@@ -477,7 +477,11 @@ fn builtin_defaults_pin_machine_routing_fields() {
     assert_eq!(
         defaults,
         vec![
-            ("visual-engineering", "google/gemini-4-argon", Some("low")),
+            (
+                "visual-engineering",
+                "anthropic/claude-fable-5-2",
+                Some("max")
+            ),
             ("artistry", "anthropic/claude-fable-5-2", Some("max")),
             (
                 "ultrabrain",
@@ -614,8 +618,8 @@ fn routed_categories_use_the_requested_primary_model_and_effort() {
             (
                 "visual-engineering",
                 BuiltinCategoryConfig {
-                    model: "google/gemini-4-argon",
-                    variant: Some("low")
+                    model: "anthropic/claude-fable-5-2",
+                    variant: Some("max")
                 }
             ),
             (

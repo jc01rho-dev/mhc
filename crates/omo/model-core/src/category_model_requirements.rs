@@ -29,11 +29,6 @@ pub static CATEGORY_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelReq
                 ModelRequirement {
                     fallback_chain: vec![
                         entry(
-                            &["google", "google-vertex", "opencode"],
-                            "gemini-4-argon",
-                            Some("low"),
-                        ),
-                        entry(
                             &["anthropic", "anthropic-api", "github-copilot", "opencode"],
                             "claude-fable-5-2",
                             Some("max"),
@@ -268,17 +263,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn visual_and_writing_lead_with_argon_low() {
-        for category in ["visual-engineering", "writing"] {
-            assert_eq!(
-                CATEGORY_MODEL_REQUIREMENTS[category].fallback_chain[0],
-                entry(
-                    &["google", "google-vertex", "opencode"],
-                    "gemini-4-argon",
-                    Some("low")
-                )
-            );
-        }
+    fn writing_leads_with_argon_low() {
+        assert_eq!(
+            CATEGORY_MODEL_REQUIREMENTS["writing"].fallback_chain[0],
+            entry(
+                &["google", "google-vertex", "opencode"],
+                "gemini-4-argon",
+                Some("low")
+            )
+        );
         assert_eq!(
             CATEGORY_MODEL_REQUIREMENTS["writing"].requires_any_model,
             Some(true)

@@ -109,7 +109,7 @@ const ARCHITECT_GATE_MODELS: &[&str] = &["claude-fable-5-2", "claude-fable-5-1"]
 pub const BUILTIN_CATEGORY_DEFAULTS: [BuiltinCategoryDefinition; 10] = [
     BuiltinCategoryDefinition {
         name: "visual-engineering",
-        config: config("google/gemini-4-argon", Some("low")),
+        config: config("anthropic/claude-fable-5-2", Some("max")),
         description: prompts::VISUAL_ENGINEERING_DESCRIPTION,
         caller_guidance: None,
         prompt_append: prompts::VISUAL_ENGINEERING_PROMPT_APPEND,

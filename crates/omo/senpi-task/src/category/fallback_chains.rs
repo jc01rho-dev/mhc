@@ -47,10 +47,6 @@ pub static CATEGORY_FALLBACK_CHAINS: LazyLock<Vec<(&'static str, Vec<DelegateFal
             (
                 "visual-engineering",
                 vec![
-                    // Argon at its lowest accepted thinking level leads (#10187): the catalog maps off/minimal to
-                    // null for this model, so `low` is the floor. A pinned engine whose catalog has no Argon row
-                    // leaves the rung unresolvable, so the chain behaves as before until adoption.
-                    rung(ARGON, "gemini-4-argon", Some("low")),
                     rung(CLAUDE, "claude-fable-5-2", Some("max")),
                     rung(CLAUDE, "claude-fable-5-1", Some("max")),
                     rung(CLAUDE, "claude-opus-5-5", Some("max")),

@@ -805,44 +805,51 @@ fn glm_5_3_wins_ahead_of_gpt_without_the_sonnet_head() {
 // ---- category/argon-tier1.test.ts ----
 
 #[test]
-fn argon_low_heads_visual_engineering_and_writing() {
-    for name in ["visual-engineering", "writing"] {
-        let chain = category_fallback_chain(name).expect("chain");
-        assert_eq!(
-            chain[0],
-            entry(
-                &["google", "google-vertex", "opencode"],
-                "gemini-4-argon",
-                Some("low")
-            )
-        );
-        let config = builtin_category(name).expect("builtin").config;
-        assert_eq!(
-            (config.model, config.variant),
-            ("google/gemini-4-argon", Some("low"))
-        );
-    }
+fn writing_retains_its_declared_primary() {
+    let chain = category_fallback_chain("writing").expect("chain");
+    assert_eq!(
+        chain[0],
+        entry(
+            &["google", "google-vertex", "opencode"],
+            "gemini-4-argon",
+            Some("low")
+        )
+    );
+    let config = builtin_category("writing").expect("builtin").config;
+    assert_eq!(
+        (config.model, config.variant),
+        ("google/gemini-4-argon", Some("low"))
+    );
 }
 
 #[test]
-fn a_registry_serving_argon_makes_it_a_primary_hit() {
+fn visual_engineering_and_writing_choose_different_primaries_when_both_are_available() {
     let models = models_of(&[
         ("google", "gemini-4-argon"),
-        ("anthropic", "claude-fable-5-1"),
+        ("anthropic", "claude-fable-5-2"),
         ("anthropic", "claude-opus-5-5"),
     ]);
-    for name in ["visual-engineering", "writing"] {
-        let resolved = expect_resolved(resolve(name, json!({}), &models));
-        assert_eq!(
-            spec_triple(&resolved),
-            ("google", "gemini-4-argon", Some("low"))
-        );
-        assert!(!resolved.selection.matched_fallback);
-    }
+    let visual = expect_resolved(resolve("visual-engineering", json!({}), &models));
+    let writing = expect_resolved(resolve("writing", json!({}), &models));
+    assert_eq!(
+        (visual.spec.provider.as_str(), visual.spec.model_id.as_str()),
+        ("anthropic", "claude-fable-5-2")
+    );
+    assert_eq!(visual.spec.variant.as_deref(), Some("max"));
+    assert!(!visual.selection.matched_fallback);
+    assert_eq!(
+        (
+            writing.spec.provider.as_str(),
+            writing.spec.model_id.as_str()
+        ),
+        ("google", "gemini-4-argon")
+    );
+    assert_eq!(writing.spec.variant.as_deref(), Some("low"));
+    assert!(!writing.selection.matched_fallback);
 }
 
 #[test]
-fn without_argon_both_land_on_their_previous_head_rung() {
+fn visual_engineering_lands_on_the_fable_rung_and_writing_on_its_previous_head() {
     let models = models_of(&[
         ("anthropic", "claude-fable-5-1"),
         ("anthropic", "claude-opus-5-5"),
