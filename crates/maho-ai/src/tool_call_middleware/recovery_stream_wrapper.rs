@@ -19,20 +19,20 @@ use super::recovery_stream_terminal::{
 };
 use super::recovery_text_projection::{RecoveryTextProjection, RecoveryTextProjectionOptions};
 use super::stream_wrapper_shared::{StreamMessageProjection, StreamMessageProjectionOptions};
-use super::types::ToolCallFormat;
+use super::types::{RecoveryProtocol, ToolCallFormat};
 
 type CreateParserFn = Arc<dyn Fn(Vec<Tool>) -> Box<dyn RecoveryStreamParser + Send> + Send + Sync>;
 
 pub struct InvokeRecoveryOptions {
     pub create_parser: Option<CreateParserFn>,
-    pub protocol: ToolCallFormat,
+    pub protocol: RecoveryProtocol,
 }
 
 impl Default for InvokeRecoveryOptions {
     fn default() -> Self {
         Self {
             create_parser: None,
-            protocol: ToolCallFormat::Antml,
+            protocol: RecoveryProtocol::Format(ToolCallFormat::Antml),
         }
     }
 }
@@ -88,17 +88,20 @@ pub fn wrap_stream_with_invoke_recovery(
         let mut terminal = RecoveryStreamTerminal::new(outer_for_task.clone());
 
         macro_rules! finish_text {
-            () => {{
+            ($normal_stop:expr) => {{
                 let mut finished_with_tool_call = false;
                 if let Some(mut current_text) = text_projection.take()
                     && let (Some(current_projection), Some(current_native)) =
                         (&mut projection, &mut native_projection)
                 {
                     finished_with_tool_call =
-                        current_text.finish(current_projection, current_native);
+                        current_text.finish(current_projection, current_native, $normal_stop);
                 }
                 finished_with_tool_call
             }};
+            () => {
+                finish_text!(false)
+            };
         }
 
         // The refused event with the validator's state: a provider that breaks the sequential protocol (a block
@@ -201,6 +204,22 @@ pub fn wrap_stream_with_invoke_recovery(
                 Ok(None) => Ok(None),
                 Err(error) => Err(error),
             };
+            // A text_end can still be followed by a native call, an error, or a length stop.
+            if protocol == RecoveryProtocol::GoogleReplay {
+                let starts_content = matches!(
+                    &next,
+                    Ok(Some(captured))
+                        if matches!(
+                            &captured.value,
+                            AssistantMessageEvent::ToolcallStart { .. }
+                                | AssistantMessageEvent::ThinkingStart { .. }
+                                | AssistantMessageEvent::TextStart { .. }
+                        )
+                );
+                if starts_content {
+                    let _ = finish_text!();
+                }
+            }
             match next {
                 Ok(Some(captured)) => {
                     let source_kind = std::mem::discriminant(&captured.value);
@@ -315,7 +334,9 @@ pub fn wrap_stream_with_invoke_recovery(
                             if !prepare_content_event!(&partial, content_index) {
                                 terminate_for_failure!(&partial, RecoveryStreamFailure::Collision);
                             }
-                            saw_tool_call = finish_text!() || saw_tool_call;
+                            saw_tool_call =
+                                finish_text!(protocol != RecoveryProtocol::GoogleReplay)
+                                    || saw_tool_call;
                             content_lifecycle.end(content_index, RecoveryContentKind::Text);
                         }
                         AssistantMessageEvent::ThinkingStart {
@@ -546,6 +567,7 @@ pub fn wrap_stream_with_invoke_recovery(
                                 &mut saw_tool_call,
                                 &message,
                                 protocol,
+                                reason == DoneReason::Stop,
                             ) {
                                 return;
                             }
@@ -600,6 +622,7 @@ pub fn wrap_stream_with_invoke_recovery(
                                 &mut saw_tool_call,
                                 &error,
                                 protocol,
+                                false,
                             ) {
                                 return;
                             }
@@ -642,7 +665,8 @@ fn synchronize_terminal(
     text_projection: &mut Option<RecoveryTextProjection>,
     saw_tool_call: &mut bool,
     source: &AssistantMessage,
-    protocol: ToolCallFormat,
+    protocol: RecoveryProtocol,
+    normal_stop: bool,
 ) -> bool {
     if projection.is_none() {
         *projection = Some(StreamMessageProjection::new(
@@ -665,8 +689,14 @@ fn synchronize_terminal(
         .expect("native_projection just initialized");
     current_projection.sync(source);
     current_native.reserve_visible_ids(source);
+    let normal_stop = normal_stop
+        && !source
+            .content
+            .iter()
+            .any(|block| matches!(block, crate::types::ContentBlock::ToolCall(_)));
     if let Some(mut current_text) = text_projection.take() {
-        *saw_tool_call = current_text.finish(current_projection, current_native) || *saw_tool_call;
+        *saw_tool_call =
+            current_text.finish(current_projection, current_native, normal_stop) || *saw_tool_call;
     }
     if current_native.synchronize_remaining(&mut current_projection.message, source) {
         true
@@ -745,7 +775,7 @@ mod tests {
                 create_parser: Some(Arc::new(|tools| {
                     crate::tool_call_middleware::protocols::kimi_xtml::recovery_stream::create_xtml_recovery_stream_parser(tools, None)
                 })),
-                protocol: ToolCallFormat::KimiXtml,
+                protocol: ToolCallFormat::KimiXtml.into(),
             },
         );
         let thinking = ContentBlock::Thinking(ThinkingContent::default());

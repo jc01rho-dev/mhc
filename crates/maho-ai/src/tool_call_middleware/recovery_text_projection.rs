@@ -11,21 +11,23 @@ use crate::tool_call_middleware::recovery_code_mask::{
 use crate::tool_call_middleware::recovery_diagnostics::append_recovery_diagnostic;
 use crate::tool_call_middleware::recovery_native_projection::RecoveryNativeProjection;
 use crate::tool_call_middleware::stream_wrapper_shared::StreamMessageProjection;
-use crate::tool_call_middleware::types::{ParserOptions, StreamParserEvent, ToolCallFormat};
+use crate::tool_call_middleware::types::{
+    ParserOptions, RecoveryProtocol, StreamParserEvent, ToolCallFormat,
+};
 use crate::types::{AssistantMessage, Tool};
 
 type CreateParserFn = Arc<dyn Fn(Vec<Tool>) -> Box<dyn RecoveryStreamParser + Send> + Send + Sync>;
 
 pub struct RecoveryTextProjectionOptions {
     pub create_parser: Option<CreateParserFn>,
-    pub protocol: ToolCallFormat,
+    pub protocol: RecoveryProtocol,
 }
 
 impl Default for RecoveryTextProjectionOptions {
     fn default() -> Self {
         Self {
             create_parser: None,
-            protocol: ToolCallFormat::Antml,
+            protocol: ToolCallFormat::Antml.into(),
         }
     }
 }
@@ -33,7 +35,7 @@ impl Default for RecoveryTextProjectionOptions {
 pub struct RecoveryTextProjection {
     inner_index: usize,
     parser: Box<dyn RecoveryStreamParser + Send>,
-    protocol: ToolCallFormat,
+    protocol: RecoveryProtocol,
     mask: RecoveryCodeMask,
     active_invoke: bool,
     text_buffer: String,
@@ -81,9 +83,11 @@ impl RecoveryTextProjection {
         text: &str,
     ) -> bool {
         for character in text.chars() {
-            let options = self.active_invoke.then_some(RecoveryCodeMaskFeedOptions {
-                active_invoke: true,
-            });
+            let options = (self.active_invoke || self.parser.in_arguments()).then_some(
+                RecoveryCodeMaskFeedOptions {
+                    active_invoke: true,
+                },
+            );
             let mut utf8 = [0u8; 4];
             let segments = self.mask.feed(character.encode_utf8(&mut utf8), options);
             for segment in segments {
@@ -98,12 +102,17 @@ impl RecoveryTextProjection {
         &mut self,
         projection: &mut StreamMessageProjection,
         native_projection: &mut RecoveryNativeProjection,
+        normal_stop: bool,
     ) -> bool {
         if self.finished {
             return self.saw_tool_call;
         }
         for segment in self.mask.finish() {
             self.process_segment(projection, native_projection, segment);
+        }
+        if self.protocol == RecoveryProtocol::GoogleReplay && !normal_stop {
+            let events = self.parser.interrupt();
+            self.project_parser_events(projection, native_projection, events);
         }
         let events = self.parser.finish();
         self.project_parser_events(projection, native_projection, events);
@@ -229,7 +238,8 @@ mod tests {
             source.clone(),
             StreamMessageProjectionOptions::default(),
         );
-        let mut native_projection = RecoveryNativeProjection::new(stream, ToolCallFormat::Antml);
+        let mut native_projection =
+            RecoveryNativeProjection::new(stream, ToolCallFormat::Antml.into());
         let mut text_projection = RecoveryTextProjection::new(
             vec![tool("get_weather")],
             0,
@@ -242,7 +252,7 @@ mod tests {
             &mut native_projection,
             r#"<invoke name="get_weather"><parameter name="city">Seoul</parameter></invoke>"#,
         );
-        let finished = text_projection.finish(&mut projection, &mut native_projection);
+        let finished = text_projection.finish(&mut projection, &mut native_projection, true);
         assert!(saw || finished);
     }
 }

@@ -5,6 +5,26 @@ use std::sync::LazyLock;
 
 const GOOGLE_THINKING_APIS: &[&str] = &["google-generative-ai", "google-vertex"];
 
+/// The Gemini generation of a model id. `gemini` may follow a vendor prefix or path segment
+/// (`google-gemini-4-neon`, `models/gemini-3-pro`).
+pub fn get_gemini_major_version(model_id: &str) -> Option<u32> {
+    static GEMINI_MAJOR_VERSION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[^a-z0-9])gemini(?:-live)?-([0-9]+)")
+            .unwrap_or_else(|error| panic!("invalid Gemini version regex: {error}"))
+    });
+    let captures = GEMINI_MAJOR_VERSION.captures(&model_id.to_lowercase())?;
+    captures.get(1)?.as_str().parse::<u32>().ok()
+}
+
+/// Gemini 3+ strictly validates replayed tool calls: the first functionCall part of every replayed
+/// step must carry the thoughtSignature the model returned, or the API answers
+/// 400 "Function call is missing a thought_signature in functionCall parts" (Vertex and AI
+/// Studio both; enforced even at MINIMAL thinking). See:
+/// https://docs.cloud.google.com/vertex-ai/generative-ai/docs/thought-signatures
+pub fn requires_thought_signature_replay(model_id: &str) -> bool {
+    get_gemini_major_version(model_id).is_some_and(|version| version >= 3)
+}
+
 /// A complete or slash-namespaced Gemini ID, generation 4 or later.
 pub fn is_google_generation_4_or_later_model_id(model_id: &str) -> bool {
     static GENERATION_4_ID: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -57,6 +77,31 @@ mod tests {
         model.reasoning = true;
         model.thinking_level_map = None;
         model
+    }
+
+    #[test]
+    fn parses_gemini_major_versions_like_the_ts_regex() {
+        for (id, expected) in [
+            ("gemini-2.5-flash", Some(2)),
+            ("gemini-3.1-pro-preview", Some(3)),
+            ("gemini-live-3-flash", Some(3)),
+            ("models/gemini-3-pro-preview", Some(3)),
+            ("google-gemini-4-neon", Some(4)),
+            ("GEMINI-3.6-FLASH", Some(3)),
+            ("gemini-flash-latest", None),
+            ("gpt-oss-120b", None),
+        ] {
+            assert_eq!(get_gemini_major_version(id), expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn requires_thought_signature_replay_only_from_generation_three() {
+        assert!(!requires_thought_signature_replay("gemini-2.5-flash"));
+        assert!(requires_thought_signature_replay("gemini-3-pro-preview"));
+        assert!(requires_thought_signature_replay("gemini-3.6-flash"));
+        assert!(requires_thought_signature_replay("gemini-4-neon"));
+        assert!(!requires_thought_signature_replay("gemma-3-27b-it"));
     }
 
     #[test]

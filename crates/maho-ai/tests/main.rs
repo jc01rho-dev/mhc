@@ -55,6 +55,8 @@ pub mod openai_responses;
 pub mod provider_async_hooks;
 #[path = "replay_misc.rs"]
 pub mod replay_misc;
+#[path = "replay_recovery.rs"]
+pub mod replay_recovery;
 #[path = "replay_support.rs"]
 pub mod replay_support;
 #[path = "task_13_qa.rs"]
