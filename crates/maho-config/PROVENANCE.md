@@ -30,3 +30,19 @@
   accepted at top level, in typed harness blocks and in profiles. Tests in `tests/load.rs`
   (`model_pad_*`, `file_without_model_pad_*`, `schema_model_pad_*`) follow D2's tests.
 - No SUL source was opened.
+
+## Unit config-exclude-union (upstream 6101c7b27, fe8f8dc9e)
+
+- Method: **C** (clean room). Read of upstream commit messages and diffs only; the Rust here is
+  written against `docs/cleanroom/specs/config.md` §5/§9/§17 and `config-keys.md`.
+- Change: `exclude_models` is a section key, so the root, the three typed harness blocks, a profile
+  body and the blocks inside it accept it (it moved from `root()` into `sections()`); `load` puts
+  the union of every raw layer's list into the view (`collect_exclude_models`, the same
+  `collect_union` helper `disabled_skills` uses), so a project layer can add patterns and never
+  remove the user's. A key no layer sets stays absent from the view.
+- Tests: `tests/load.rs` (`exclude_models_is_the_union_of_every_layer_in_first_seen_order`,
+  `a_project_file_cannot_take_a_pattern_off_the_users_exclude_models`,
+  `the_view_has_no_exclude_models_when_no_layer_sets_it`,
+  `exclude_models_in_harness_blocks_and_profiles_joins_the_union`,
+  `schema_accepts_exclude_models_in_every_section_container`).
+- No SUL source was opened.

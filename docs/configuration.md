@@ -66,6 +66,13 @@ set everything else, including the instruction text of `agents.<name>.prompt`,
 way `AGENTS.md` does and names no program, destination or credential. Model references (`model`,
 `models`) only pick among the providers you have already configured.
 
+## Lists that add up across layers
+
+A value a project `omo.jsonc` sets replaces the same value from your user file, except for a few
+lists that add up: `disabled_skills`, `mcp.disabled_builtins` and `exclude_models` (the
+`provider/model` patterns delegated tasks never pick) hold the entries of every layer. A project
+can add to them and can never remove what your `~/.omo/omo.jsonc` lists.
+
 ## MCP servers declared by a skill
 
 In a skill's `mcp.json` sidecar or `SKILL.md` frontmatter, `timeout` sets the deadline

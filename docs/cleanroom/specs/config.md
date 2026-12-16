@@ -136,6 +136,7 @@ Sections relevant to Phase 1 consumers:
 | `model_profiles` | map id → `{ display_name?, family?, tier?, models? }` | model profile definitions (model-selection.md §6) |
 | `model_profile` | string | active model profile id, or a literal `provider/model` pin |
 | `disabled_skills` | array of strings | skill denylist (§9) |
+| `exclude_models` | array of strings | `provider/model` patterns delegated model choice never picks (union rule §9; task-integration.md §16) |
 | `profiles` | map name → profile body | overlay profiles (§6.2) |
 | `[native]`, `[senpi]`, `[codex]` | typed harness block | same keys as a profile body minus `profiles` and harness blocks, plus `gateway` |
 | `[opencode]` | any object | accepted and preserved; never read by mhc |
@@ -280,8 +281,9 @@ Merge rule (deep merge):
   expected);
 - unsafe keys are dropped from the incoming side at every depth.
 
-Exception: `disabled_skills` is a union across layers when consumers ask for the skill denylist
-(§9); in the merged document itself it follows the replace rule.
+Exceptions: `disabled_skills` is a union across layers when consumers ask for the skill denylist
+(§9); in the merged document itself it follows the replace rule. `exclude_models` is a union in
+the view itself (§9), so no consumer has to ask.
 
 ---
 
@@ -404,7 +406,7 @@ Rules:
 
 ---
 
-## 9. Disabled skills (union rule)
+## 9. Disabled skills and excluded models (union rule)
 
 `collect_disabled_skills(layers, harness, profile)` returns names in first-seen order, without
 duplicates, gathered from every raw layer's: base `disabled_skills`; the harness blocks for the
@@ -412,6 +414,12 @@ harness (both `[native]` and legacy `[senpi]` spellings are read, regardless of 
 caller names); and, when a profile is active, the same three scopes inside `profiles.<name>`.
 Entries are trimmed; empty strings and non-strings are ignored. A later layer **cannot**
 re-enable a skill an earlier layer disabled. Other harnesses' blocks are ignored.
+
+`exclude_models` follows the same rule, gathered the same way, but into the view: once the view is
+composed (§6.3), its `exclude_models` is replaced by the union of every raw layer's list when that
+union is not empty. A later layer **cannot** make delegation pick a model an earlier layer
+excludes, and a project layer can only add patterns. An empty union leaves the view as composed, so
+a key no layer sets stays absent.
 
 ---
 
@@ -746,6 +754,7 @@ The implementer provides (names are suggestions):
 | `user_config_dir(env)`, `user_config_path(env)`, `home_dir(env)` | hot reload, writer, migrator |
 | `resolve_profile_name(env, explicit)` | load, tests |
 | `collect_disabled_skills(layers, harness, profile)` | Phase 3 skill loader |
+| `collect_exclude_models(layers, harness, profile)` (in load) | `exclude_models` union in the view |
 | `resolve_catalog_references(view) -> (view, diagnostics)` | load_native |
 | `canonical_model_string`, `normalize_legacy_model_fields`, reasoning helpers | migrator, model-selection |
 | `update_config(edits, scope/target, …) -> {path, backup}` | migrator; future `/settings`-style UI for harness keys |
@@ -904,6 +913,16 @@ User-only keys
     user's.
 59. Given the keys inside a project's `[native]` block, its `profiles.<name>` body or a harness block
     inside that body, then they are dropped too, and the user file's values apply in the view.
+
+Union lists
+60. Given `exclude_models` in the user file and in two project files (farthest, nearest), then the
+    view holds the union in first-seen order without duplicates; given a project file sets
+    `exclude_models: []` or other patterns, then the user's patterns stay in the view; given no
+    layer sets it, then the view has no `exclude_models` key.
+61. Given `exclude_models` in a `[native]` block, in the active profile's body and in that body's
+    `[native]` block, then the schema accepts each without an unknown-key diagnostic and all of them
+    join the union with the base list, in layer order; given it in a `[codex]` block or in a profile
+    that is not active, then it does not.
 
 ---
 
