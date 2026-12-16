@@ -156,11 +156,10 @@ mod tests {
             fs::read_link(to.join("notes/loop")).expect("link"),
             Path::new(".")
         );
+        // The link is recreated as a link to the same target, not as a copy of the target's
+        // contents: a directory copy would make `home` a real directory here.
         let home = fs::symlink_metadata(to.join("home")).expect("home");
-        assert!(home.file_type().is_symlink());
-        assert!(
-            !to.join("home/big.bin").exists(),
-            "link target is not copied"
-        );
+        assert!(home.file_type().is_symlink(), "link target is not copied");
+        assert_eq!(fs::read_link(to.join("home")).expect("home link"), outside);
     }
 }
