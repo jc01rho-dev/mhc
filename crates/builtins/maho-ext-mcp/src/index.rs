@@ -225,6 +225,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                     .bind_session(ctx.session_manager.session_id());
                 // Bind the registration seam once; `attach_session` registers through it
                 // (upstream `attachSession`) and the deferred startup connects re-use it.
+                let session_id = ctx.session_manager.session_id().to_owned();
                 service.set_policy_notice_event(Arc::new({
                     let events = events.clone();
                     move |notice| {
@@ -250,6 +251,13 @@ pub fn register_mcp_lifecycle_with_tool_search(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some(service.session_binding());
+                // Upstream `refreshMcpInstructionsForSession(service, sessionId)` after attach (senpi#8251): the
+                // block this session's prompt carries is built from the servers it declares, never a peer's.
+                crate::instructions::refresh_mcp_instructions_for_session(
+                    &mut service,
+                    Some(&session_id),
+                )
+                .await;
                 // Upstream `promptCommands.register()` after attach, then a re-register on every later catalog
                 // generation (`onMcpRegistrationChanged`): a prompt that arrives in a later generation still
                 // becomes a command (senpi#7249). The commands read the service's published prompt snapshot at
@@ -458,15 +466,19 @@ pub fn register_mcp_lifecycle_with_tool_search(
                     }
                     publish_skill_warnings(&events, &warnings);
                 }
-                let block =
-                    crate::instructions::refresh_mcp_instructions_for_session(&service).await;
+                // Upstream `injectMcpInstructions(service, event.systemPrompt, ctx.sessionManager?.getSessionId?.())`
+                // (senpi#8251): only this session's servers contribute, and a session with no block yet gets its own.
+                let session_id = ctx.session_manager.session_id().to_owned();
+                let injected = crate::instructions::inject_mcp_instructions_for_session(
+                    &mut service,
+                    &event.system_prompt,
+                    Some(&session_id),
+                )
+                .await;
                 Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
                     system_prompt_parts: None,
                     message: None,
-                    system_prompt: crate::instructions::inject_mcp_instructions(
-                        &block,
-                        &event.system_prompt,
-                    ),
+                    system_prompt: injected,
                 }))
             })
         }),

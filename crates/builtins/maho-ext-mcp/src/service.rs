@@ -9,7 +9,7 @@ use crate::{
     service_types::McpServerSnapshot,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -145,6 +145,10 @@ pub struct McpService {
     prompt_servers_access: crate::prompts::PromptServersHandle,
     /// Upstream `#serverStateListeners`: every server connection's state transitions (senpi#8310).
     server_state_listeners: ServerStateListeners,
+    /// Each session's own instructions block, built from the servers it declares (senpi#8251): one service can
+    /// serve several sessions, so a single merged block would leak a peer's server instructions into a prompt.
+    mcp_instructions: String,
+    mcp_instructions_by_session: BTreeMap<String, String>,
 }
 type ServerStateListeners = Arc<
     std::sync::Mutex<
@@ -208,6 +212,16 @@ impl McpSessionBinding {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+    /// The servers this binding's session declares, as its last sync resolved them: the same set
+    /// `getServerSnapshots(sessionId)` reports, so an instructions block never names a peer's server.
+    pub fn declared_servers(&self) -> BTreeSet<String> {
+        self.declared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
     }
     pub fn bind_presentation(&self, ui: &Arc<dyn maho_ext_api::ExtensionUi>) {
         if let Some(presentation) = maho_core::mcp_mrtr_presentations::get_mcp_mrtr_presentation(ui)
@@ -438,6 +452,8 @@ impl McpService {
             skill_reveal_access: Arc::default(),
             prompt_servers_access: Arc::default(),
             server_state_listeners: Arc::default(),
+            mcp_instructions: String::new(),
+            mcp_instructions_by_session: BTreeMap::new(),
         }
     }
     /// Upstream `bindMcpMrtrPresentation`: keeps the binding's presentation current (a missing one keeps
@@ -1705,6 +1721,42 @@ impl McpService {
         }
         snapshots
     }
+    /// Upstream `setMcpInstructions(instructions, sessionId?)`: a session id keeps that session's own block; none
+    /// keeps the merged one.
+    pub fn set_mcp_instructions(&mut self, instructions: String, session_id: Option<&str>) {
+        match session_id {
+            Some(session_id) => {
+                self.mcp_instructions_by_session
+                    .insert(session_id.to_owned(), instructions);
+            }
+            None => self.mcp_instructions = instructions,
+        }
+    }
+    /// Upstream `getMcpInstructions(sessionId?)`: a session with no block yet reads `""`, as its own build would.
+    pub fn mcp_instructions(&self, session_id: Option<&str>) -> String {
+        match session_id {
+            Some(session_id) => self
+                .mcp_instructions_by_session
+                .get(session_id)
+                .cloned()
+                .unwrap_or_default(),
+            None => self.mcp_instructions.clone(),
+        }
+    }
+    /// Whether a read must rebuild first: a stale-credential connection, or a session with no block yet (a joined
+    /// scope), as upstream `getMcpInstructions` decides it.
+    pub fn mcp_instructions_stale(&self, session_id: Option<&str>) -> bool {
+        self.connections
+            .values()
+            .any(|connection| !(connection.credentials_current)())
+            || session_id.is_some_and(|session_id| {
+                !self.mcp_instructions_by_session.contains_key(session_id)
+            })
+    }
+    /// The sessions that hold an instructions block, so a raced connect can rebuild every one of them.
+    pub fn mcp_instruction_session_ids(&self) -> Vec<String> {
+        self.mcp_instructions_by_session.keys().cloned().collect()
+    }
     pub async fn status(&self, title: &str) -> String {
         let mut rows = Vec::new();
         for snapshot in self.server_snapshots().await {
@@ -1951,6 +2003,8 @@ impl McpService {
         self.deferred.wait(deadline).await;
         self.output_artifacts.cleanup()?;
         self.config = None;
+        self.mcp_instructions.clear();
+        self.mcp_instructions_by_session.clear();
         self.agent_dir = None;
         self.session_cwd = None;
         self.session_env.clear();
