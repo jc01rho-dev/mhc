@@ -97,7 +97,14 @@ pub async fn load_skills(env: &dyn ExecutionEnv, dirs: &[&str], context: &Contex
         }
         let mut rules = GitignoreBuilder::new(&info.path);
         load_dir(
-            env, &info.path, true, &mut rules, &info.path, context, &mut out,
+            env,
+            &info.path,
+            true,
+            &mut rules,
+            &info.path,
+            context,
+            &mut out,
+            std::collections::BTreeSet::new(),
         )
         .await;
     }
@@ -172,6 +179,7 @@ fn load_dir<'a>(
     root: &'a str,
     context: &'a Context,
     out: &'a mut LoadedSkills,
+    ancestry: std::collections::BTreeSet<String>,
 ) -> BoxFuture<'a, ()> {
     Box::pin(async move {
         let info = match env.file_info(dir, context).await {
@@ -184,6 +192,17 @@ fn load_dir<'a>(
         if resolve_kind(env, &info, out, context).await != Some(FileKind::Directory) {
             return;
         }
+        // A linked folder pointing at one of its own ancestors resolves to a canonical path already on
+        // the walk stack; recursing there would loop until the path limit (senpi#5102).
+        let canonical = env
+            .canonical_path(dir, context)
+            .await
+            .unwrap_or_else(|_| dir.to_owned());
+        if ancestry.contains(&canonical) {
+            return;
+        }
+        let mut descendants = ancestry;
+        descendants.insert(canonical);
         let relative = relative_env_path(root, dir);
         let prefix = if relative.is_empty() {
             String::new()
@@ -281,7 +300,17 @@ fn load_dir<'a>(
                 continue;
             }
             if kind == FileKind::Directory {
-                load_dir(env, &entry.path, false, rules, root, context, out).await;
+                load_dir(
+                    env,
+                    &entry.path,
+                    false,
+                    rules,
+                    root,
+                    context,
+                    out,
+                    descendants.clone(),
+                )
+                .await;
             } else if kind == FileKind::File && include_root && entry.name.ends_with(".md") {
                 load_file(env, &entry.path, &info.name, context, out).await;
             }
