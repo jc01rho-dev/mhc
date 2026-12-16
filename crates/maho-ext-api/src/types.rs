@@ -7008,15 +7008,17 @@ impl ExtensionApi {
         &mut self,
         definition: ToolDefinition,
     ) -> Result<(), ExtensionFailure> {
-        let tool = self.stage_registered_tool(definition)?;
-        self.install_staged_tools(vec![tool])?;
+        let tool = self.validate_registered_tool(definition)?;
+        self.install_staged_tools(vec![tool.clone()])?;
+        self.record_registered_tool(tool);
         self.publish_tools();
         Ok(())
     }
     /// `registerTool` for each definition in order, with one session install and one publication for the whole
     /// batch: installing tool by tool re-resolved the active set and rebuilt the system prompt once per tool
     /// (lat-input/mcp-batch-register). A definition that fails validation ends the batch after the ones before it
-    /// are installed, as the same sequence of single registrations would.
+    /// are installed and published, as the same sequence of single registrations would; when no definition is
+    /// valid, or the session install fails, nothing of the batch is recorded, installed or published.
     pub fn try_register_tools_with_renderers<
         TState: Default + Send + 'static,
         TArgs: Clone + serde::de::DeserializeOwned + Send + 'static,
@@ -7025,31 +7027,31 @@ impl ExtensionApi {
         tools: Vec<(ToolDefinition, Option<ToolRenderers<TState, TArgs>>)>,
     ) -> Result<(), ExtensionFailure> {
         let mut staged = Vec::with_capacity(tools.len());
-        let mut renderer_sets = Vec::new();
         let mut failure = None;
         for (definition, renderers) in tools {
-            let name = definition.name.clone();
-            match self.stage_registered_tool(definition) {
-                Ok(tool) => staged.push(tool),
+            match self.validate_registered_tool(definition) {
+                Ok(tool) => staged.push((tool, renderers)),
                 Err(error) => {
                     failure = Some(error);
                     break;
                 }
             }
+        }
+        if staged.is_empty() {
+            return failure.map_or(Ok(()), Err);
+        }
+        self.install_staged_tools(staged.iter().map(|(tool, _)| tool.clone()).collect())?;
+        for (tool, renderers) in staged {
+            let name = tool.definition.name.clone();
+            self.record_registered_tool(tool);
             if let Some(renderers) = renderers {
-                renderer_sets.push((name, renderers));
+                let renderers = Arc::new(renderers);
+                self.registered.erased_tool_renderers.insert(
+                    name.clone(),
+                    erase_tool_renderers(Arc::clone(&renderers), self.cwd.clone()),
+                );
+                self.registered.tool_renderers.insert(name, renderers);
             }
-        }
-        if !staged.is_empty() {
-            self.install_staged_tools(staged)?;
-        }
-        for (name, renderers) in renderer_sets {
-            let renderers = Arc::new(renderers);
-            self.registered.erased_tool_renderers.insert(
-                name.clone(),
-                erase_tool_renderers(Arc::clone(&renderers), self.cwd.clone()),
-            );
-            self.registered.tool_renderers.insert(name, renderers);
         }
         self.publish_tools();
         failure.map_or(Ok(()), Err)
@@ -7068,9 +7070,9 @@ impl ExtensionApi {
             None => Ok(()),
         }
     }
-    /// Validates `definition` and records it in this extension's tool list.
-    fn stage_registered_tool(
-        &mut self,
+    /// Validates `definition` against this extension and resolves its source; changes nothing.
+    fn validate_registered_tool(
+        &self,
         definition: ToolDefinition,
     ) -> Result<RegisteredTool, ExtensionFailure> {
         self.runtime.assert_active()?;
@@ -7089,7 +7091,15 @@ impl ExtensionApi {
         if source_info.path.is_empty() {
             source_info.path = self.registered.identity.path.clone();
         }
-        let key = (source_info.path.clone(), definition.name.clone());
+        Ok(RegisteredTool {
+            definition,
+            source_info,
+        })
+    }
+    /// Records an installed tool in this extension's tool list, replacing the executor and renderers a previous
+    /// registration of the same name left.
+    fn record_registered_tool(&mut self, tool: RegisteredTool) {
+        let key = (tool.source_info.path.clone(), tool.definition.name.clone());
         let mut pending = self
             .runtime
             .registration_pending
@@ -7106,25 +7116,20 @@ impl ExtensionApi {
                 .remove(&key);
         }
         drop(pending);
-        self.registered.tool_renderers.remove(&definition.name);
+        self.registered.tool_renderers.remove(&tool.definition.name);
         self.registered
             .erased_tool_renderers
-            .remove(&definition.name);
-        let tool = RegisteredTool {
-            definition,
-            source_info,
-        };
+            .remove(&tool.definition.name);
         if let Some(existing) = self
             .registered
             .tools
             .iter_mut()
             .find(|t| t.definition.name == tool.definition.name)
         {
-            *existing = tool.clone();
+            *existing = tool;
         } else {
-            self.registered.tools.push(tool.clone());
+            self.registered.tools.push(tool);
         }
-        Ok(tool)
     }
     fn publish_tools(&self) {
         let mut pending = self

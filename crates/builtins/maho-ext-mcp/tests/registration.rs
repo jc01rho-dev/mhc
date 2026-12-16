@@ -65,6 +65,13 @@ impl ExtensionSessionActions for SessionActions {
         &self,
         tools: Vec<maho_ext_api::RegisteredTool>,
     ) -> Result<(), ExtensionFailure> {
+        if self
+            .0
+            .reject_installs
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("session install rejected".into());
+        }
         self.0
             .install_batches
             .lock()
@@ -123,6 +130,7 @@ struct RecordingRegistrar {
     registered: Mutex<Vec<String>>,
     active: Mutex<Vec<String>>,
     install_batches: Mutex<Vec<usize>>,
+    reject_installs: std::sync::atomic::AtomicBool,
 }
 impl McpToolRegistrar for RecordingRegistrar {
     fn get_active_tools(&self) -> Result<Vec<String>, ExtensionFailure> {
@@ -497,8 +505,14 @@ fn retained_registrar_publishes_replacements_and_rejects_stale_sdk_scope() {
     assert_eq!(observed.registered.lock().unwrap().len(), 2);
 }
 
-#[test]
-fn retained_registrar_installs_an_active_set_registration_as_one_batch() {
+/// A builtin MCP registrar over a committed scope whose session installs into `observed`. Returns the runtime, the
+/// scope the registrar registers through, the observed session, and the registrar.
+fn bound_session_registrar() -> (
+    ExtensionRuntime,
+    ExtensionRuntime,
+    Arc<RecordingRegistrar>,
+    maho_ext_mcp::tool_registrar::SessionMcpToolRegistrar,
+) {
     let runtime = ExtensionRuntime::default();
     let observed = registrar_with_base();
     runtime.bind_session_actions(Arc::new(SessionActions(observed.clone())));
@@ -515,20 +529,46 @@ fn retained_registrar_installs_an_active_set_registration_as_one_batch() {
         ),
         Default::default(),
         Default::default(),
-        scope,
+        scope.clone(),
     );
     let registrar = maho_ext_mcp::tool_registrar::SessionMcpToolRegistrar::from_api(&api);
-    let tool = |name: &str| {
-        ToolDefinition::new(
-            name,
-            "fixture",
-            json!({"type":"object"}),
-            Arc::new(|_| Box::pin(async { Ok(maho_ext_api::ToolResult::text("ok")) })),
-        )
-    };
+    (runtime, scope, observed, registrar)
+}
+
+fn fixture_tool(name: &str) -> ToolDefinition {
+    ToolDefinition::new(
+        name,
+        "fixture",
+        json!({"type":"object"}),
+        Arc::new(|_| Box::pin(async { Ok(maho_ext_api::ToolResult::text("ok")) })),
+    )
+}
+
+fn invalid_fixture_tool(name: &str) -> ToolDefinition {
+    let mut tool = fixture_tool(name);
+    tool.parameters = json!("not an object schema");
+    tool
+}
+
+fn published_names(runtime: &ExtensionRuntime) -> Vec<String> {
+    runtime
+        .live_tools("<builtin:mcp>")
+        .unwrap()
+        .into_iter()
+        .map(|tool| tool.definition.name)
+        .collect()
+}
+
+#[test]
+fn retained_registrar_installs_an_active_set_registration_as_one_batch() {
+    let (runtime, _scope, observed, registrar) = bound_session_registrar();
     maho_ext_mcp::active_set::register_tools_preserving_active_set_with(
         &registrar,
-        vec![tool("mcp_fx_c"), tool("mcp_fx_a"), tool("mcp_fx_b")],
+        vec![
+            fixture_tool("mcp_fx_c"),
+            fixture_tool("mcp_fx_a"),
+            fixture_tool("mcp_fx_b"),
+        ],
         None,
     )
     .unwrap();
@@ -537,15 +577,107 @@ fn retained_registrar_installs_an_active_set_registration_as_one_batch() {
         *observed.registered.lock().unwrap(),
         vec!["mcp_fx_a", "mcp_fx_b", "mcp_fx_c"]
     );
-    let published = runtime.live_tools("<builtin:mcp>").unwrap();
     assert_eq!(
-        published
-            .iter()
-            .map(|tool| tool.definition.name.as_str())
-            .collect::<Vec<_>>(),
+        published_names(&runtime),
         vec!["mcp_fx_a", "mcp_fx_b", "mcp_fx_c"]
     );
     assert_eq!(observed.get_active_tools().unwrap(), vec!["base"]);
+}
+
+#[test]
+fn batch_registration_publishes_each_tools_renderers_with_the_batch() {
+    let (runtime, _scope, observed, registrar) = bound_session_registrar();
+    registrar
+        .register_tools(vec![
+            (
+                fixture_tool("mcp_fx_a"),
+                Some(maho_ext_mcp::tool_registrar::McpToolRenderers {
+                    render_call: None,
+                    render_result: None,
+                }),
+            ),
+            (fixture_tool("mcp_fx_b"), None),
+        ])
+        .unwrap();
+    assert_eq!(*observed.install_batches.lock().unwrap(), vec![2]);
+    assert_eq!(published_names(&runtime), vec!["mcp_fx_a", "mcp_fx_b"]);
+    assert!(
+        runtime
+            .live_erased_tool_renderer("<builtin:mcp>", "mcp_fx_a")
+            .is_some_and(|renderers| renderers.is_some())
+    );
+    assert!(
+        runtime
+            .live_erased_tool_renderer("<builtin:mcp>", "mcp_fx_b")
+            .is_some_and(|renderers| renderers.is_none())
+    );
+}
+
+#[test]
+fn batch_registration_installs_and_publishes_the_valid_prefix_before_an_invalid_definition() {
+    let (runtime, _scope, observed, registrar) = bound_session_registrar();
+    assert!(
+        registrar
+            .register_tools(vec![
+                (fixture_tool("mcp_fx_a"), None),
+                (invalid_fixture_tool("mcp_fx_bad"), None),
+                (fixture_tool("mcp_fx_c"), None),
+            ])
+            .is_err()
+    );
+    assert_eq!(*observed.install_batches.lock().unwrap(), vec![1]);
+    assert_eq!(*observed.registered.lock().unwrap(), vec!["mcp_fx_a"]);
+    assert_eq!(published_names(&runtime), vec!["mcp_fx_a"]);
+}
+
+#[test]
+fn batch_registration_without_a_valid_definition_installs_and_publishes_nothing() {
+    let (runtime, _scope, observed, registrar) = bound_session_registrar();
+    registrar.register_tools(Vec::new()).unwrap();
+    assert!(
+        registrar
+            .register_tools(vec![
+                (invalid_fixture_tool("mcp_fx_bad"), None),
+                (fixture_tool("mcp_fx_a"), None),
+            ])
+            .is_err()
+    );
+    assert!(observed.install_batches.lock().unwrap().is_empty());
+    assert!(runtime.live_tools("<builtin:mcp>").is_none());
+    // A stale SDK scope rejects the first definition the same way.
+    let (runtime, scope, observed, registrar) = bound_session_registrar();
+    scope.invalidate_registration("removed");
+    assert!(
+        registrar
+            .register_tools(vec![(fixture_tool("mcp_fx_a"), None)])
+            .is_err()
+    );
+    assert!(observed.install_batches.lock().unwrap().is_empty());
+    assert!(runtime.live_tools("<builtin:mcp>").is_none());
+}
+
+#[test]
+fn a_failed_session_install_records_none_of_the_batch() {
+    let (runtime, _scope, observed, registrar) = bound_session_registrar();
+    observed
+        .reject_installs
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        registrar
+            .register_tools(vec![
+                (fixture_tool("mcp_fx_a"), None),
+                (fixture_tool("mcp_fx_b"), None),
+            ])
+            .is_err()
+    );
+    assert!(runtime.live_tools("<builtin:mcp>").is_none());
+    observed
+        .reject_installs
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    registrar
+        .register_tools(vec![(fixture_tool("mcp_fx_c"), None)])
+        .unwrap();
+    assert_eq!(published_names(&runtime), vec!["mcp_fx_c"]);
 }
 
 #[test]

@@ -365,42 +365,44 @@ pub async fn shutdown_mcp_transport(connection: &McpTransportConnection) -> Resu
     {
         task.abort();
     }
-    if let Some(client) = connection.client.get()
-        && client.root_pid.is_none()
-    {
-        // senpi mcp transport.ts `shutdownMcpTransport`: upstream waits the fixed grace on every shutdown,
-        // including remote (HTTP) transports and ones never connected, which have no process to reap. Without
-        // a root pid the port waits only for the close itself, bounded by the same 500 ms (grace plus close
-        // wait) (lat-regress/mcp-close-grace).
-        tokio::time::timeout(Duration::from_millis(500), client.close())
-            .await
-            .unwrap_or(Ok(()))?;
-    } else if let Some(client) = connection.client.get() {
-        let cleanup = async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if let Some(pid) = client.root_pid {
-                crate::process_tree::reap_process_tree(
-                    pid,
-                    Duration::from_millis(400),
-                    Duration::from_millis(500),
-                )
-                .await;
+    // senpi mcp transport.ts `shutdownMcpTransport`: upstream waits the fixed grace on every shutdown, including
+    // remote (HTTP) transports and ones never connected, which have no process to reap. Without a root pid the port
+    // waits only for the close itself, bounded by the same 500 ms (grace plus close wait)
+    // (lat-regress/mcp-close-grace).
+    if let Some(client) = connection.client.get() {
+        match client.root_pid {
+            None => {
+                tokio::time::timeout(Duration::from_millis(500), client.close())
+                    .await
+                    .unwrap_or(Ok(()))?;
             }
-        };
-        // Mirrors upstream: close runs concurrently, then is bounded to 400 ms after the reap (Promise.race).
-        let mut close = Box::pin(client.close());
-        tokio::pin!(cleanup);
-        let mut closed = None;
-        loop {
-            tokio::select! {result=&mut close,if closed.is_none()=>{closed=Some(result);},()=&mut cleanup=>break}
+            Some(pid) => {
+                let cleanup = async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    crate::process_tree::reap_process_tree(
+                        pid,
+                        Duration::from_millis(400),
+                        Duration::from_millis(500),
+                    )
+                    .await;
+                };
+                // Mirrors upstream: close runs concurrently, then is bounded to 400 ms after the reap
+                // (Promise.race).
+                let mut close = Box::pin(client.close());
+                tokio::pin!(cleanup);
+                let mut closed = None;
+                loop {
+                    tokio::select! {result=&mut close,if closed.is_none()=>{closed=Some(result);},()=&mut cleanup=>break}
+                }
+                let result = match closed {
+                    Some(result) => result,
+                    None => tokio::time::timeout(Duration::from_millis(400), close)
+                        .await
+                        .unwrap_or(Ok(())),
+                };
+                result?;
+            }
         }
-        let result = match closed {
-            Some(result) => result,
-            None => tokio::time::timeout(Duration::from_millis(400), close)
-                .await
-                .unwrap_or(Ok(())),
-        };
-        result?;
     }
     *shutdown = true;
     Ok(())

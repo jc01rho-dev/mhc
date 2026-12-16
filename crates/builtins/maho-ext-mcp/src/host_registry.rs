@@ -177,18 +177,11 @@ impl HostMcpRegistry {
             .flatten()
             .map(|entry| entry.connection)
             .collect::<Vec<_>>();
-        // senpi mcp host-registry.ts `dispose`: one `Promise.all` over every connection. Every dispose runs to
-        // completion and the first error is reported only after all of them (lat-regress/mcp-quit-close).
-        let (owned, shared) = futures::future::join(
-            futures::future::join_all(connections.iter().map(|connection| connection.dispose())),
-            futures::future::join_all(shared.values().map(|connection| connection.dispose())),
+        settle_all(
+            connections.iter().map(|connection| connection.dispose()),
+            shared.values().map(|connection| connection.dispose()),
         )
-        .await;
-        owned
-            .into_iter()
-            .chain(shared)
-            .collect::<Result<Vec<()>, _>>()?;
-        Ok(())
+        .await
     }
     pub fn size(&self) -> usize {
         self.shared
@@ -204,5 +197,50 @@ impl HostMcpRegistry {
                 .values()
                 .map(Vec::len)
                 .sum::<usize>()
+    }
+}
+/// senpi mcp host-registry.ts `dispose`: one `Promise.all` over every connection. Every disposal runs to
+/// completion and the first error (owned connections before shared ones) is reported only after all of them
+/// (lat-regress/mcp-quit-close).
+async fn settle_all<A, B, E>(owned: A, shared: B) -> Result<(), E>
+where
+    A: IntoIterator,
+    A::Item: std::future::Future<Output = Result<(), E>>,
+    B: IntoIterator,
+    B::Item: std::future::Future<Output = Result<(), E>>,
+{
+    let (owned, shared) = futures::future::join(
+        futures::future::join_all(owned),
+        futures::future::join_all(shared),
+    )
+    .await;
+    owned.into_iter().chain(shared).collect()
+}
+#[cfg(test)]
+mod tests {
+    use futures::{FutureExt, future::LocalBoxFuture};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    type Disposal<'a> = LocalBoxFuture<'a, Result<(), &'static str>>;
+    #[tokio::test]
+    async fn settle_all_finishes_every_disposal_before_reporting_the_first_error() {
+        let counter = AtomicUsize::new(0);
+        let finished = &counter;
+        // Each finishing disposal is still pending after its first poll, when the failing ones have already
+        // returned; a short-circuiting join would drop it there.
+        let finishing = move || {
+            async move {
+                tokio::task::yield_now().await;
+                finished.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), &'static str>(())
+            }
+            .boxed_local()
+        };
+        let failing =
+            |error: &'static str| async move { Err::<(), &'static str>(error) }.boxed_local();
+        let owned: Vec<Disposal<'_>> = vec![failing("owned"), finishing()];
+        let shared: Vec<Disposal<'_>> = vec![finishing(), failing("shared")];
+        let result = super::settle_all(owned, shared).await;
+        assert_eq!(result, Err("owned"));
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
     }
 }

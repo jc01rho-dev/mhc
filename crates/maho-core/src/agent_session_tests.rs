@@ -10727,6 +10727,33 @@ fn late_search_tool_registration_does_not_expose_it_as_direct() {
 }
 
 #[test]
+fn batched_extension_tool_install_activates_each_direct_tool_once() {
+    use maho_ext_api::ExtensionSessionActions;
+    let session = test_session();
+    session.state().extension_tool_context = Some((
+        maho_ext_api::ExtensionRuntime::default(),
+        Arc::new(|| Err("unused context".into())),
+    ));
+    let registered = |definition: ToolDefinition| maho_ext_api::RegisteredTool {
+        definition,
+        source_info: empty_source_info(),
+    };
+    let mut searched = test_definition("lookup");
+    searched.exposure = Some(ToolExposure::Search);
+    let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+    actions
+        .install_registered_tools(vec![
+            registered(test_definition("late")),
+            registered(searched),
+            registered(test_definition("late")),
+        ])
+        .unwrap();
+    assert_eq!(session.get_active_tool_names(), vec!["late".to_owned()]);
+    assert!(session.get_registered_tool("late").is_some());
+    assert!(session.get_registered_tool("lookup").is_some());
+}
+
+#[test]
 fn armed_eval_only_tools_are_withheld_and_restorable() {
     let session = test_session_with_eval_only(vec!["workflow".to_owned()]);
     session.register_tool_definition(

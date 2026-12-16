@@ -498,6 +498,33 @@ async fn shutdown_without_a_process_to_reap_skips_the_grace() {
     shutdown_mcp_transport(&connection).await.unwrap();
     assert_eq!(repeated.elapsed(), Duration::ZERO);
 }
+#[tokio::test(start_paused = true)]
+async fn shutdown_of_a_never_materialized_transport_completes_without_waiting() {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let config = McpServerConfig {
+        transport: Some(Transport::Http),
+        url: Some("http://127.0.0.1:1/mcp".into()),
+        ..Default::default()
+    };
+    let connection = create_mcp_transport(
+        "unused",
+        &config,
+        None,
+        Arc::new(Mutex::new(
+            maho_ext_mcp::log::McpLogger::new("unused", root.path(), None).unwrap(),
+        )),
+    )
+    .unwrap();
+    let started = tokio::time::Instant::now();
+    shutdown_mcp_transport(&connection).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    // The shutdown still latches: a later spawn is refused.
+    assert!(connection.materialize().await.is_err());
+}
 #[tokio::test]
 async fn http_post_sse_accepts_bom_and_carriage_return_delimiters() {
     use axum::{Json, Router, response::IntoResponse, routing::post};

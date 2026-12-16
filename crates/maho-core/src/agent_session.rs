@@ -4092,6 +4092,9 @@ impl maho_ext_api::ExtensionSessionActions for SessionExtensionActions {
         &self,
         tools: Vec<maho_ext_api::RegisteredTool>,
     ) -> Result<(), maho_ext_api::ExtensionFailure> {
+        if tools.is_empty() {
+            return Ok(());
+        }
         let session = self.session()?;
         let binding = session.state().extension_tool_context.clone();
         if let Some((runtime, factory)) = binding {
