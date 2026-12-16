@@ -1010,9 +1010,10 @@ impl SettingsManager {
                 None => {
                     loaded = Settings::new();
                 }
-                Some(content) => match parse_settings_json(content) {
+                Some(content) => match parse_settings_json_positioned(content) {
                     Ok(parsed) => loaded = parsed,
-                    Err(parse_error) => error = Some(parse_error),
+                    // The message stays what `parse_settings_json` returns: the position rides along.
+                    Err(parse_error) => error = Some(parse_error.to_string()),
                 },
             }
             None
