@@ -242,7 +242,7 @@ mod tests {
         let address = listener.local_addr().expect("fixture address");
         let (release, released) = std::sync::mpsc::channel::<()>();
         let peer = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("stalled download request");
+            let (stream, _) = listener.accept().expect("stalled download request");
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .expect("bound request");

@@ -412,7 +412,7 @@ fn a_server_that_never_answers_ends_the_ast_grep_download_on_its_own() {
     let address = listener.local_addr().expect("fixture address");
     let (release, released) = std::sync::mpsc::channel::<()>();
     let peer = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("stalled download request");
+        let (stream, _) = listener.accept().expect("stalled download request");
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .expect("bound request");
