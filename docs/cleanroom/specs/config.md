@@ -248,6 +248,13 @@ project config can never choose a program.
 | `git_master.git_env_prefix` | environment variables put in front of the git-master skill's git commands (`GIT_PAGER`, `GIT_EDITOR` and `GIT_SSH` name programs) |
 | `memory.sync.remote`, `memory.agents.<name>.sync.remote` | the git remote the memory repository is pushed to |
 
+A second group is a safety control the user relies on, which a project could otherwise switch off:
+the sandbox and merge mode of memory reflection (`memory.reflection.sandbox`, `.merge`, and the
+same under `memory.agents.<name>`), the notices that memory was written and the soul edited, task
+isolation (`task.isolation.enabled`, `.apply`), the chord that stops computer use
+(`computer.stop_hotkey`), whether a session may rely on the host relay alone to stop
+(`computer.allow_host_relay_only_stop`), the computer audit trail (`computer.audit_log.enabled`)
+
 The schema has no credential key; a key added later that names a program, a destination or a
 credential joins this list. Instruction text (`prompt`, `prompt_append`) and model references are
 not on it: they steer the model the way `AGENTS.md` does, or pick among providers the user

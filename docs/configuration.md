@@ -45,6 +45,22 @@ name each dropped key, and the setting stays as the user config, or the default,
 | `memory.sync.remote` | The git remote the memory repository is pushed to |
 | `memory.agents.<name>.sync.remote` | The same, for one memory agent |
 
+A second group is a safety control the user relies on, which a project could otherwise switch off:
+
+| Key | What it controls |
+| --- | --- |
+| `memory.reflection.sandbox` | The OS sandbox around the memory reflection and facts children |
+| `memory.reflection.merge` | Whether a reflection run's branch waits for a manual merge (`integration`) or is merged |
+| `memory.write_notice.enabled`, `memory.soul.edit_notice` | The notices that memory was written and that the soul was edited |
+| `task.isolation.enabled` | Whether delegated tasks run in an isolated copy of the workspace |
+| `task.isolation.apply` | Whether an isolated task's changes are applied to the workspace by themselves |
+| `computer.stop_hotkey` | The chord that stops computer use |
+| `computer.allow_host_relay_only_stop` | Whether a session may rely on the host relay alone to stop |
+| `computer.audit_log.enabled` | The audit trail of computer actions |
+
+`memory.agents.<name>` overrides the `memory` keys per agent, so `memory.agents.<name>.reflection.sandbox`
+and the keys beside it are on the list too.
+
 `omo.jsonc` has no credential key; credentials live in `~/.omo/agent/auth.json`. A project can still
 set everything else, including the instruction text of `agents.<name>.prompt`,
 `agents.<name>.prompt_append` and `categories.<name>.prompt_append`: that text steers the model the
