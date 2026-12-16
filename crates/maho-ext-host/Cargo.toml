@@ -26,9 +26,17 @@ maho-core = { path = "../maho-core" }
 serde_json = "=1.0.157"
 tempfile = "=3.27.0"
 
+[target.'cfg(unix)'.dev-dependencies]
+# `fs` for `fcntl`: the exec tests hand a pipe's write end across exec.
+nix = { version = "=0.28.0", features = ["signal", "fs"] }
+
 [lints]
 workspace = true
 
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+[[test]]
+name = "exec_descendant"
+path = "tests/exec_descendant.rs"
