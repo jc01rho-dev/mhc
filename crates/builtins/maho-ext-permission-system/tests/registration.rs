@@ -535,9 +535,11 @@ async fn session_start_fails_closed_when_a_settings_file_does_not_parse() {
         previous_session_file: None,
         attended: None,
     });
-    let start_error = api.registered.handlers[&EventKind::SessionStart][0](&mut start_event, &ctx)
-        .await
-        .expect_err("a settings file that does not load fails the setup");
+    let start_error =
+        match api.registered.handlers[&EventKind::SessionStart][0](&mut start_event, &ctx).await {
+            Ok(_) => panic!("a settings file that does not load fails the setup"),
+            Err(error) => error,
+        };
     let message = start_error.message;
     assert!(
         message.contains("Failed to load global settings at ")
