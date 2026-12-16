@@ -36,3 +36,7 @@ workspace = true
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+[[test]]
+name = "exec_descendant"
+path = "tests/exec_descendant.rs"
