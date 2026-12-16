@@ -1079,7 +1079,8 @@ mod tests {
                 } else {
                     let gate = lock(&self.gate).clone();
                     if let Some(gate) = gate {
-                        gate.acquire().await.expect("gate permit");
+                        // Wait for the test to open the gate; the permit is not held for the run.
+                        drop(gate.acquire().await.expect("gate permit"));
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     std::fs::write(&spec.output_path, format!("echo:{}", spec.prompt))
