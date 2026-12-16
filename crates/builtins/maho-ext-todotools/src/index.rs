@@ -531,18 +531,16 @@ pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
                 Box::pin(async move {
                     // oh-my-openagent#14017: a first reply that is text alone records the offered tool count,
                     // so the question "did planning read as a gate?" has the number the model was given.
-                    let (clears, text_only) = match &event {
+                    // A non-assistant MessageEnd leaves the opener armed, as before.
+                    let text_only = match &event {
                         maho_ext_api::ExtensionEvent::MessageEnd { message } => {
                             let Some(assistant) = message.as_assistant() else {
                                 return Ok(maho_ext_api::EventResult::None);
                             };
-                            (true, crate::first_turn::is_text_only_reply(assistant))
+                            crate::first_turn::is_text_only_reply(assistant)
                         }
-                        _ => (true, false),
+                        _ => false,
                     };
-                    if !clears {
-                        return Ok(maho_ext_api::EventResult::None);
-                    }
                     let armed = pending
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -551,13 +549,11 @@ pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
                         && force.logged
                         && text_only
                     {
-                        let data = serde_json::Map::from_iter([
-                            ("kind".to_owned(), Value::from("offered_tools")),
-                            (
-                                "count".to_owned(),
-                                force.offered_tools.map_or(Value::Null, Value::from),
-                            ),
-                        ]);
+                        let mut data = serde_json::Map::new();
+                        data.insert("kind".to_owned(), Value::from("offered_tools"));
+                        if let Some(count) = force.offered_tools {
+                            data.insert("count".to_owned(), Value::from(count));
+                        }
                         maho_core::session_log::SessionLogger::create(
                             Some(&ctx.agent_dir.to_string_lossy()),
                             Default::default(),
