@@ -3340,7 +3340,7 @@ pub fn stream_simple_with_transport(
         reasoning_effort,
         thinking_budgets: options
             .as_ref()
-            .and_then(|options| options.thinking_budgets),
+            .and_then(|options| options.thinking_budgets.clone()),
         omit_empty_tools: options
             .as_ref()
             .and_then(|options| options.stream.extra.get("omitEmptyTools"))

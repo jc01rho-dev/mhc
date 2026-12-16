@@ -12,7 +12,8 @@ pub fn get_gemini_major_version(model_id: &str) -> Option<u32> {
         regex::Regex::new(r"(?:^|[^a-z0-9])gemini(?:-live)?-([0-9]+)")
             .unwrap_or_else(|error| panic!("invalid Gemini version regex: {error}"))
     });
-    let captures = GEMINI_MAJOR_VERSION.captures(&model_id.to_lowercase())?;
+    let lowered = model_id.to_lowercase();
+    let captures = GEMINI_MAJOR_VERSION.captures(&lowered)?;
     captures.get(1)?.as_str().parse::<u32>().ok()
 }
 
