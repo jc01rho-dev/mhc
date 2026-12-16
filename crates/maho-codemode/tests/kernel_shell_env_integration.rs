@@ -360,12 +360,19 @@ async fn session_start_cell_with(fixture: Fixture, code: &str) -> JsonValue {
         write_settings(&agent, r"C:\global\bash.exe");
         write_settings(&project.join(".omo"), r"C:\project\bash.exe");
     }
-    // load_codemode_settings reads <cwd>/.omo/codemode.json (config/settings.rs:144) and the
-    // session cwd is `project`; isolation js:process selects process-entry.js
-    // (worker_startup.rs:57 -> process_worker.rs:17), whose Worker comes from the CJS object.
+    // load_codemode_settings reads <cwd>/.omo/codemode.json (config/settings.rs:162) for the
+    // project and <home>/.omo/agent/codemode.json for the user; isolation js:process selects
+    // process-entry.js (worker_startup.rs:57 -> process_worker.rs:17), whose Worker comes from the
+    // CJS object. Isolation is a user-only setting, so the user's file has to carry it.
+    std::fs::create_dir_all(&agent).expect("agent config dir");
+    std::fs::write(
+        agent.join("codemode.json"),
+        r#"{"isolation":{"js":"process"}}"#,
+    )
+    .expect("user codemode settings file");
     std::fs::write(
         project.join(".omo/codemode.json"),
-        r#"{"languages":{"js":true},"isolation":{"js":"process"}}"#,
+        r#"{"languages":{"js":true}}"#,
     )
     .expect("codemode settings file");
     let host = Arc::new(Host::default());
