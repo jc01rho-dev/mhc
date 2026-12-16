@@ -6585,6 +6585,59 @@ async fn r4_default_model_write_is_not_on_the_ui_task_before_paint() {
 }
 
 #[tokio::test]
+async fn shown_tips_are_read_at_once_and_committed_by_the_parked_writer() {
+    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+    );
+    let mut expected = mode.tips_history();
+    mode.record_shown_tip_for_test("queued-tip-a", 10);
+    mode.record_shown_tip_for_test("queued-tip-b", 20);
+    expected.insert("queued-tip-a".to_owned(), 10);
+    expected.insert("queued-tip-b".to_owned(), 20);
+    assert_eq!(
+        mode.tips_history(),
+        expected,
+        "the second record builds on the first before either is written"
+    );
+    let stored =
+        || session.with_settings_manager(|settings| settings.get_value("tipsHistory").cloned());
+    assert_ne!(
+        stored(),
+        Some(serde_json::to_value(&expected).expect("tipsHistory value")),
+        "the tip writes wait for the paint"
+    );
+    let (wake_tx, mut wake) = tokio::sync::mpsc::unbounded_channel();
+    let waker = std::task::Waker::from(std::sync::Arc::new(TurnWaker { wake: wake_tx }));
+    let mut wakes = 0usize;
+    loop {
+        mode.poll_after_paint(&waker);
+        if !mode.has_parked_action_for_test() {
+            break;
+        }
+        wakes += 1;
+        assert!(wakes < 8, "the parked tip writes did not settle");
+        tokio::time::timeout(std::time::Duration::from_secs(10), wake.recv())
+            .await
+            .expect("a parked tip write must wake the frame within 10s")
+            .expect("a parked tip write wakes the frame");
+    }
+    assert_eq!(
+        stored(),
+        Some(serde_json::to_value(&expected).expect("tipsHistory value")),
+        "the settings hold what the inline writes left"
+    );
+    assert_eq!(
+        mode.tips_history(),
+        expected,
+        "after the write settles the settings value is read"
+    );
+}
+
+#[tokio::test]
 async fn r1_matching_renderer_revision_does_not_await_the_snapshot() {
     let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
         None,
