@@ -212,17 +212,7 @@ pub fn source_headers_from(env: impl Fn(&str) -> Option<String>) -> BTreeMap<Str
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "production".into()),
     );
-    let os_version = std::process::Command::new(if cfg!(windows) { "cmd" } else { "uname" })
-        .args(if cfg!(windows) {
-            &["/C", "ver"][..]
-        } else {
-            &["-v"][..]
-        })
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .unwrap_or_default();
+    let os_version = host_os_version().to_owned();
     let locale = ["LC_ALL", "LC_TIME", "LANG"]
         .into_iter()
         .find_map(|key| env(key).filter(|value| !value.is_empty()))
@@ -258,6 +248,31 @@ pub fn source_headers_from(env: impl Fn(&str) -> Option<String>) -> BTreeMap<Str
     .map(|(key, value)| (key.into(), crate::models::printable_ascii(&value)))
     .filter(|(_, value)| !value.is_empty())
     .collect()
+}
+// PERF-DIVERGENCE(glm-zcode/index.ts): the port spawned `uname -v` every time the extension registered,
+// on the startup path; the string is now looked up once per process and Linux reads it from procfs. The
+// header value is identical.
+/// `uname -v` (`ver` on Windows), looked up once per process.
+fn host_os_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        if cfg!(target_os = "linux")
+            && let Ok(version) = std::fs::read_to_string("/proc/sys/kernel/version")
+        {
+            return version.trim().to_owned();
+        }
+        std::process::Command::new(if cfg!(windows) { "cmd" } else { "uname" })
+            .args(if cfg!(windows) {
+                &["/C", "ver"][..]
+            } else {
+                &["-v"][..]
+            })
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            .unwrap_or_default()
+    })
 }
 async fn refresh(
     context: RefreshModelsContext,
@@ -712,6 +727,24 @@ fn register_with_device(api: &mut ExtensionApi, default_device: Option<String>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_os_version_is_what_uname_prints() {
+        let output = std::process::Command::new("uname")
+            .arg("-v")
+            .output()
+            .expect("uname");
+        assert_eq!(
+            host_os_version(),
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
+    }
+    #[test]
+    fn the_os_version_is_looked_up_once_per_process() {
+        let first = host_os_version();
+        let second = host_os_version();
+        assert!(std::ptr::eq(first.as_ptr(), second.as_ptr()));
+    }
     #[tokio::test]
     async fn cancellation_drops_pending_setup_before_acknowledgement() {
         struct Release(Option<tokio::sync::oneshot::Sender<()>>);
