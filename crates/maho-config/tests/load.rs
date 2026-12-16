@@ -3,7 +3,9 @@ mod common;
 use common::Tree;
 use maho_config::*;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 fn kinds(result: &LoadResult) -> Vec<DiagnosticKind> {
     result.diagnostics.iter().map(|d| d.kind).collect()
@@ -1405,4 +1407,259 @@ fn a_project_file_cannot_switch_off_a_safety_control_the_user_set() {
             "task.isolation.enabled",
         ]
     );
+}
+
+// ---- Cached load (upstream 6531941a1, c774d91d6, 6ca2f6b50) -------------------------------
+
+/// Writes `text` at `rel` dated `age_secs` ago, so its stamp is settled.
+fn write_aged(t: &Tree, rel: &str, text: &str, age_secs: u64) -> PathBuf {
+    let path = t.write(rel, text);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("open")
+        .set_modified(SystemTime::now() - Duration::from_secs(age_secs))
+        .expect("set the modification time");
+    path
+}
+
+/// `cached` equals a fresh `load_native` of the same inputs, field by field.
+fn assert_fresh(cached: &LoadResult, cwd: &Path, env: &Env) {
+    let fresh = load_native(cwd, env);
+    assert_eq!(cached.view, fresh.view);
+    assert_eq!(cached.diagnostics, fresh.diagnostics);
+    assert_eq!(cached.layers, fresh.layers);
+    assert_eq!(cached.sources, fresh.sources);
+    assert_eq!(cached.profile, fresh.profile);
+    assert_eq!(cached.home, fresh.home);
+}
+
+/// [`load_native_cached`] judged a minute from now, so the files a test just wrote (fresh status
+/// change times) count as settled.
+fn cached(cwd: &Path, env: &Env) -> Arc<LoadResult> {
+    load_native_cached_at(cwd, env, SystemTime::now() + Duration::from_secs(60))
+}
+
+#[test]
+fn load_native_cached_reuses_an_unchanged_load() {
+    let t = Tree::new();
+    write_aged(
+        &t,
+        "home/.omo/omo.jsonc",
+        r#"{"models": {"fast": {"model": "p/m"}}, "categories": {"q": {"model": "fast"}}}"#,
+        60,
+    );
+    write_aged(
+        &t,
+        "home/p/.omo/omo.jsonc",
+        r#"{"disabled_skills": ["x"]}"#,
+        60,
+    );
+    let cwd = t.root.join("home/p");
+    let env = t.env();
+    let first = cached(&cwd, &env);
+    let second = cached(&cwd, &env);
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_fresh(&second, &cwd, &env);
+    assert_eq!(second.view["categories"]["q"]["model"], json!("p/m"));
+    assert_eq!(second.view["disabled_skills"], json!(["x"]));
+}
+
+#[test]
+fn load_native_cached_reloads_an_edited_layer() {
+    let t = Tree::new();
+    let cwd = t.mkdir("home/p");
+    let env = t.env();
+    write_aged(
+        &t,
+        "home/p/.omo/omo.jsonc",
+        r#"{"disabled_skills": ["x"]}"#,
+        60,
+    );
+    let first = cached(&cwd, &env);
+    write_aged(
+        &t,
+        "home/p/.omo/omo.jsonc",
+        r#"{"disabled_skills": ["y"]}"#,
+        30,
+    );
+    let edited = cached(&cwd, &env);
+    assert!(!Arc::ptr_eq(&first, &edited));
+    assert_fresh(&edited, &cwd, &env);
+    assert_eq!(edited.view["disabled_skills"], json!(["y"]));
+    assert!(Arc::ptr_eq(&edited, &cached(&cwd, &env)));
+}
+
+/// A layer swapped (`rsync -a`, a restore: a new file renamed over the old one) for one of the same
+/// length carrying the old modification time still reloads: the inode differs.
+#[cfg(unix)]
+#[test]
+fn load_native_cached_reloads_a_same_length_layer_swapped_in_with_its_old_time() {
+    let t = Tree::new();
+    let cwd = t.mkdir("home/p");
+    let env = t.env();
+    let path = write_aged(
+        &t,
+        "home/p/.omo/omo.jsonc",
+        r#"{"disabled_skills": ["x"]}"#,
+        60,
+    );
+    let modified = std::fs::metadata(&path)
+        .expect("stat")
+        .modified()
+        .expect("mtime");
+    let first = cached(&cwd, &env);
+    assert!(Arc::ptr_eq(&first, &cached(&cwd, &env)));
+    assert_eq!(first.view["disabled_skills"], json!(["x"]));
+    let swap = t.write("home/p/.omo/omo.jsonc.new", r#"{"disabled_skills": ["y"]}"#);
+    std::fs::File::options()
+        .write(true)
+        .open(&swap)
+        .expect("open")
+        .set_modified(modified)
+        .expect("restore the modification time");
+    std::fs::rename(&swap, &path).expect("swap the layer in");
+    let replaced = std::fs::metadata(&path).expect("stat");
+    assert_eq!(replaced.modified().expect("mtime"), modified);
+    assert_eq!(replaced.len(), r#"{"disabled_skills": ["x"]}"#.len() as u64);
+    let reloaded = cached(&cwd, &env);
+    assert!(!Arc::ptr_eq(&first, &reloaded));
+    assert_fresh(&reloaded, &cwd, &env);
+    assert_eq!(reloaded.view["disabled_skills"], json!(["y"]));
+}
+
+/// A layer whose status changed within the racy window is not cached even when its modification
+/// time is old (an in-place rewrite with the time put back can keep every other stamp field).
+#[cfg(unix)]
+#[test]
+fn load_native_cached_skips_a_layer_whose_status_changed_recently() {
+    use std::os::unix::fs::MetadataExt;
+    let t = Tree::new();
+    let cwd = t.mkdir("home/p");
+    let env = t.env();
+    let path = write_aged(
+        &t,
+        "home/p/.omo/omo.jsonc",
+        r#"{"disabled_skills": ["x"]}"#,
+        60,
+    );
+    let meta = std::fs::metadata(&path).expect("stat");
+    let changed = SystemTime::UNIX_EPOCH
+        + Duration::new(
+            u64::try_from(meta.ctime()).expect("ctime after the epoch"),
+            u32::try_from(meta.ctime_nsec()).expect("ctime nanoseconds"),
+        );
+    let racy = changed + Duration::from_secs(1);
+    let first = load_native_cached_at(&cwd, &env, racy);
+    assert!(!Arc::ptr_eq(
+        &first,
+        &load_native_cached_at(&cwd, &env, racy)
+    ));
+    let settled = changed + Duration::from_secs(3);
+    let kept = load_native_cached_at(&cwd, &env, settled);
+    assert!(Arc::ptr_eq(
+        &kept,
+        &load_native_cached_at(&cwd, &env, settled)
+    ));
+    assert_fresh(&kept, &cwd, &env);
+}
+
+#[test]
+fn load_native_cached_reloads_a_created_layer() {
+    let t = Tree::new();
+    let cwd = t.mkdir("home/p");
+    let env = t.env();
+    let first = cached(&cwd, &env);
+    assert_eq!(first.sources.len(), 1);
+    write_aged(
+        &t,
+        "home/.omo/omo.jsonc",
+        r#"{"disabled_skills": ["u"]}"#,
+        60,
+    );
+    let with_user = cached(&cwd, &env);
+    assert!(!Arc::ptr_eq(&first, &with_user));
+    assert_fresh(&with_user, &cwd, &env);
+    assert_eq!(with_user.view["disabled_skills"], json!(["u"]));
+    write_aged(
+        &t,
+        "home/p/.omo/omo.jsonc",
+        r#"{"disabled_skills": ["p"]}"#,
+        60,
+    );
+    let with_project = cached(&cwd, &env);
+    assert!(!Arc::ptr_eq(&with_user, &with_project));
+    assert_fresh(&with_project, &cwd, &env);
+    assert_eq!(with_project.sources.len(), 2);
+    assert_eq!(with_project.view["disabled_skills"], json!(["p"]));
+}
+
+#[test]
+fn load_native_cached_reloads_after_a_layer_is_deleted() {
+    let t = Tree::new();
+    let cwd = t.mkdir("home/p");
+    let env = t.env();
+    let project = write_aged(
+        &t,
+        "home/p/.omo/omo.jsonc",
+        r#"{"disabled_skills": ["x"]}"#,
+        60,
+    );
+    let first = cached(&cwd, &env);
+    assert_eq!(first.sources.len(), 2);
+    std::fs::remove_file(&project).expect("remove");
+    let deleted = cached(&cwd, &env);
+    assert!(!Arc::ptr_eq(&first, &deleted));
+    assert_fresh(&deleted, &cwd, &env);
+    assert_eq!(deleted.sources.len(), 1);
+    assert_ne!(deleted.view.get("disabled_skills"), Some(&json!(["x"])));
+}
+
+#[test]
+fn load_native_cached_keeps_each_cwd_apart() {
+    let t = Tree::new();
+    let env = t.env();
+    write_aged(
+        &t,
+        "home/a/.omo/omo.jsonc",
+        r#"{"disabled_skills": ["a"]}"#,
+        60,
+    );
+    write_aged(
+        &t,
+        "home/b/.omo/omo.jsonc",
+        r#"{"disabled_skills": ["b"]}"#,
+        60,
+    );
+    let a_cwd = t.root.join("home/a");
+    let b_cwd = t.root.join("home/b");
+    let a = cached(&a_cwd, &env);
+    let b = cached(&b_cwd, &env);
+    assert_eq!(a.view["disabled_skills"], json!(["a"]));
+    assert_eq!(b.view["disabled_skills"], json!(["b"]));
+    assert!(Arc::ptr_eq(&a, &cached(&a_cwd, &env)));
+    assert!(Arc::ptr_eq(&b, &cached(&b_cwd, &env)));
+    assert_fresh(&a, &a_cwd, &env);
+    assert_fresh(&b, &b_cwd, &env);
+}
+
+#[test]
+fn load_native_cached_reloads_for_another_environment() {
+    let t = Tree::new();
+    write_aged(
+        &t,
+        "home/.omo/omo.jsonc",
+        r#"{"profiles": {"work": {"disabled_skills": ["w"]}}}"#,
+        60,
+    );
+    let cwd = t.mkdir("home/p");
+    let env = t.env();
+    let mut work = t.env();
+    work.insert("OMO_PROFILE".into(), "work".into());
+    let base = cached(&cwd, &env);
+    let profiled = cached(&cwd, &work);
+    assert!(!Arc::ptr_eq(&base, &profiled));
+    assert_eq!(profiled.profile.as_deref(), Some("work"));
+    assert_fresh(&base, &cwd, &env);
+    assert_fresh(&profiled, &cwd, &work);
 }

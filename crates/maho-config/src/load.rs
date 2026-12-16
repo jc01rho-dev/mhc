@@ -11,8 +11,11 @@ use crate::skills::collect_exclude_models;
 use crate::validate::{prune_until_valid, validate_layer};
 use maho_support::parse_jsonc_lenient;
 use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::fs::Permissions;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 /// One candidate file and what happened to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,6 +133,145 @@ pub fn load_native(cwd: &Path, env: &Env) -> LoadResult {
             .with_env(env.clone())
             .with_catalog(true),
     )
+}
+
+/// Modification time, length, permissions and [identity](file_identity) of a config file, `None`
+/// when it is absent. A file whose time the platform cannot give counts as modified now, which
+/// keeps it out of the cache.
+type FileStamp = Option<(SystemTime, u64, Permissions, FileIdentity)>;
+
+/// On unix the device, inode and status-change time of a config file: a replacement that keeps the
+/// old length and modification time (`cp -p`, `rsync -a`, a restore, a re-pointed symlink) still
+/// changes one of them.
+#[cfg(unix)]
+type FileIdentity = (u64, u64, i64, i64);
+#[cfg(not(unix))]
+type FileIdentity = ();
+
+#[cfg(unix)]
+fn file_identity(meta: &std::fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+}
+#[cfg(not(unix))]
+fn file_identity(_meta: &std::fs::Metadata) -> FileIdentity {}
+
+/// The newest of the modification time and (on unix) the status-change time: a file is settled
+/// only once both are older than [`RACY_WINDOW`], since either can stay put across a change made
+/// within the file system's time granularity.
+#[cfg(unix)]
+fn last_change(modified: SystemTime, identity: &FileIdentity) -> SystemTime {
+    let (_, _, secs, nanos) = *identity;
+    let changed = u64::try_from(secs)
+        .ok()
+        .zip(u32::try_from(nanos).ok())
+        .map_or(SystemTime::now(), |(secs, nanos)| {
+            SystemTime::UNIX_EPOCH + Duration::new(secs, nanos)
+        });
+    modified.max(changed)
+}
+#[cfg(not(unix))]
+fn last_change(modified: SystemTime, _identity: &FileIdentity) -> SystemTime {
+    modified
+}
+
+/// A config file younger than this can change again without its stamp changing (coarse file times).
+const RACY_WINDOW: Duration = Duration::from_secs(2);
+
+/// Everything [`load_native`] reads for one `cwd` besides file contents: the whole environment
+/// (home, profile), the account home (walk boundary) and, in the loader's order, the candidate
+/// files found by the loader's own path walk with their stamps.
+#[derive(PartialEq, Eq)]
+struct LoadStamp {
+    env: Env,
+    account_home: Option<PathBuf>,
+    files: Vec<(PathBuf, FileStamp)>,
+}
+
+impl LoadStamp {
+    fn of(cwd: &Path, env: &Env) -> Self {
+        let account_home = account_home();
+        let files = resolve_paths(cwd, env, &RealFs, account_home.as_deref())
+            .into_iter()
+            .map(|candidate| {
+                let stamp = std::fs::metadata(&candidate.path).ok().map(|meta| {
+                    let modified = meta.modified().unwrap_or_else(|_| SystemTime::now());
+                    (
+                        modified,
+                        meta.len(),
+                        meta.permissions(),
+                        file_identity(&meta),
+                    )
+                });
+                (candidate.path, stamp)
+            })
+            .collect();
+        Self {
+            env: env.clone(),
+            account_home,
+            files,
+        }
+    }
+
+    /// Whether every file is old enough that a later change shows in its stamp.
+    fn settled(&self, now: SystemTime) -> bool {
+        self.files.iter().all(|(_, stamp)| {
+            stamp.as_ref().is_none_or(|(modified, _, _, identity)| {
+                now.duration_since(last_change(*modified, identity))
+                    .is_ok_and(|age| age >= RACY_WINDOW)
+            })
+        })
+    }
+
+    /// Whether `loaded` read exactly the stamped candidates (no file appeared or went away between
+    /// the stamp and the load's own path walk).
+    fn describes(&self, loaded: &LoadResult) -> bool {
+        loaded
+            .sources
+            .iter()
+            .map(|source| &source.path)
+            .eq(self.files.iter().map(|(path, _)| path))
+    }
+}
+
+/// The last [`load_native`] result of each `cwd`, with the stamp it was loaded under.
+type Loaded = Mutex<HashMap<PathBuf, (LoadStamp, Arc<LoadResult>)>>;
+
+static LOADED: LazyLock<Loaded> = LazyLock::new(Default::default);
+
+/// [`load_native`], reusing the previous result for `cwd` while its stamp is unchanged.
+// PERF-DIVERGENCE(docs/cleanroom/specs/config.md §4): every caller reads and parses each
+// layer; this port re-runs the path walk and stats every candidate (an absent one included), and
+// reuses the previous load of `cwd` while the environment, account home, candidate list and each
+// file's time, length, permissions and (unix) inode and status-change time match (never for a
+// file modified or changed in the last 2 s).
+pub fn load_native_cached(cwd: &Path, env: &Env) -> Arc<LoadResult> {
+    load_native_cached_at(cwd, env, SystemTime::now())
+}
+
+/// [`load_native_cached`] judging whether the files are settled at `now` (tests pass a later
+/// time so files they just wrote can be cached).
+#[doc(hidden)]
+pub fn load_native_cached_at(cwd: &Path, env: &Env, now: SystemTime) -> Arc<LoadResult> {
+    // Stamped before the read: a file that changes meanwhile only costs one more load.
+    let stamp = LoadStamp::of(cwd, env);
+    let cached = LOADED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(cwd)
+        .filter(|(seen, _)| *seen == stamp)
+        .map(|(_, loaded)| Arc::clone(loaded));
+    if let Some(loaded) = cached {
+        return loaded;
+    }
+    let loaded = Arc::new(load_native(cwd, env));
+    if stamp.settled(now) && stamp.describes(&loaded) {
+        LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(cwd.to_path_buf(), (stamp, Arc::clone(&loaded)));
+    }
+    loaded
 }
 
 fn read_layer(

@@ -46,3 +46,21 @@
   `exclude_models_in_harness_blocks_and_profiles_joins_the_union`,
   `schema_accepts_exclude_models_in_every_section_container`).
 - No SUL source was opened.
+
+## Unit config-load-cache (upstream 6531941a1, c774d91d6, 6ca2f6b50)
+
+- Method: **C** (clean room). Written from the upstream commit messages and diffs; the spec side
+  is `docs/cleanroom/specs/config.md` §4 and `docs/perf-divergences.md`
+  (`lat-cfgcache/load-native-cached`).
+- Change: `maho_config::load_native_cached(cwd, env) -> Arc<LoadResult>` reuses the previous load
+  of a `cwd` while the whole environment, the account home, the candidate list from the loader's
+  own path walk and each candidate's modification time, length, permissions and (unix) device,
+  inode and status-change time match. A load is kept only when every file's modification and
+  status-change times are at least 2 s old (coarse file times) and the load read exactly the
+  stamped candidates. `load_native_cached_at` takes the judging time so a test can settle files it
+  just wrote.
+- Callers: `maho-skills::disabled_skills` (the `before_agent_start` reader) and
+  `maho-format::Settings::load` (every tool result) read through the cache.
+- Tests: `tests/load.rs` (`load_native_cached_*`, nine cases: reuse, edit, same-length swap with
+  the old time, recent status change, create, delete, per-cwd, another environment).
+- No SUL source was opened.

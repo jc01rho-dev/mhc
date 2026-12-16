@@ -94,9 +94,13 @@ impl Settings {
     }
 
     /// The merged native-harness config of `cwd` (top level, `[native]` block, active profile).
+    /// The previous load of `cwd` is reused while no config file, profile or file stamp differs.
+    // PERF-DIVERGENCE(docs/cleanroom/specs/config.md §4): the spec reads the merged config of the
+    // session cwd for every tool result; this port goes through `maho_config::load_native_cached`,
+    // which reuses the previous read of a cwd until the stamps of its config files change (never
+    // for a file written in the last 2 s).
     pub fn load(cwd: &Path) -> Self {
-        let env = maho_config::process_env();
-        Self::from_view(&maho_config::load_native(cwd, &env).view)
+        Self::from_view(&maho_config::load_native_cached(cwd, &maho_config::process_env()).view)
     }
 
     /// The effective mode for `language`.
