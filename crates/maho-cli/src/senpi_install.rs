@@ -228,9 +228,13 @@ fn package_list(settings: &Map<String, Value>) -> Result<Vec<String>, String> {
     }
 }
 
+/// Backs the settings up, then replaces them atomically; returns the backup path. A symlinked
+/// settings file (dotfiles) is written through to its target, which keeps its mode.
 fn write_settings(path: &Path, settings: &Map<String, Value>) -> Result<PathBuf, String> {
-    let parent = path.parent().ok_or("settings path has no parent")?;
+    let target = write_target(path)?;
+    let parent = target.parent().ok_or("settings path has no parent")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let permissions = fs::metadata(&target).ok().map(|meta| meta.permissions());
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -249,9 +253,12 @@ fn write_settings(path: &Path, settings: &Map<String, Value>) -> Result<PathBuf,
     } else {
         fs::write(&backup, "{}\n").map_err(|e| e.to_string())?;
     }
-    let temp = path.with_extension(format!(
+    let temp = parent.join(format!(
         "{}.{}.tmp",
-        path.extension().and_then(|s| s.to_str()).unwrap_or("json"),
+        target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("settings.json"),
         std::process::id()
     ));
     fs::write(
@@ -262,8 +269,22 @@ fn write_settings(path: &Path, settings: &Map<String, Value>) -> Result<PathBuf,
         ),
     )
     .map_err(|e| e.to_string())?;
-    fs::rename(temp, path).map_err(|e| e.to_string())?;
+    if let Some(permissions) = permissions {
+        fs::set_permissions(&temp, permissions)
+            .map_err(|e| format!("cannot keep the mode of {}: {e}", target.display()))?;
+    }
+    fs::rename(&temp, &target).map_err(|e| format!("cannot replace {}: {e}", target.display()))?;
     Ok(backup)
+}
+
+/// The file a settings write replaces: the settings path, or for a symlink its final target so the
+/// link survives. A link whose target is missing is refused rather than replaced.
+fn write_target(path: &Path) -> Result<PathBuf, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path)
+            .map_err(|e| format!("cannot resolve the symlink {}: {e}", path.display())),
+        _ => Ok(path.to_path_buf()),
+    }
 }
 
 fn validate_plugin(root: &Path) -> Result<(), String> {
@@ -570,6 +591,77 @@ mod tests {
             value["packages"],
             serde_json::json!(["keep", plugin.to_string_lossy()])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_settings_file_is_written_through_and_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        // Given settings.json linked to a 0644 file in a dotfiles directory.
+        let root = tempfile::tempdir().expect("temp");
+        let home = root.path().join("home");
+        let agent = root.path().join("agent");
+        let plugin = root.path().join("plugin");
+        let dotfiles = home.join("dotfiles");
+        fs::create_dir_all(&dotfiles).expect("dotfiles");
+        let linked = dotfiles.join("settings.json");
+        fs::write(&linked, r#"{"theme":"dark"}"#).expect("settings");
+        fs::set_permissions(&linked, fs::Permissions::from_mode(0o644)).expect("mode");
+        fs::create_dir_all(&agent).expect("agent");
+        std::os::unix::fs::symlink(&linked, agent.join("settings.json")).expect("link");
+        let options = InstallOptions {
+            home_dir: home,
+            agent_dir: agent.clone(),
+            repo_root: root.path().into(),
+            plugin_path: plugin.clone(),
+            cli_path: root.path().join("cli.js"),
+            validate_artifacts: false,
+        };
+        // When installing.
+        install(&options).expect("install");
+        // Then the link stays, its target holds the new settings and keeps its mode.
+        let link = fs::symlink_metadata(agent.join("settings.json")).expect("lstat");
+        assert!(link.file_type().is_symlink());
+        let written: Value =
+            serde_json::from_slice(&fs::read(&linked).expect("written")).expect("json");
+        assert_eq!(written["theme"], serde_json::json!("dark"));
+        assert_eq!(
+            written["packages"],
+            serde_json::json!([plugin.to_string_lossy()])
+        );
+        let mode = fs::metadata(&linked).expect("mode").permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_settings_symlink_is_refused_and_left_alone() {
+        // Given settings.json linked to a file that does not exist.
+        let root = tempfile::tempdir().expect("temp");
+        let home = root.path().join("home");
+        let agent = root.path().join("agent");
+        let plugin = root.path().join("plugin");
+        let missing = home.join("dotfiles/settings.json");
+        fs::create_dir_all(&agent).expect("agent");
+        std::os::unix::fs::symlink(&missing, agent.join("settings.json")).expect("link");
+        let options = InstallOptions {
+            home_dir: home,
+            agent_dir: agent.clone(),
+            repo_root: root.path().into(),
+            plugin_path: plugin,
+            cli_path: root.path().join("cli.js"),
+            validate_artifacts: false,
+        };
+        // When installing.
+        let error = install(&options).expect_err("a dangling link must be refused");
+        // Then it fails naming the link, the link is untouched and nothing else is written.
+        assert!(error.contains("symlink"), "{error}");
+        assert_eq!(
+            fs::read_link(agent.join("settings.json")).expect("readlink"),
+            missing
+        );
+        assert!(!missing.exists());
+        assert_eq!(fs::read_dir(&agent).expect("read_dir").count(), 1);
     }
 
     #[test]
