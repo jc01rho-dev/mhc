@@ -1774,24 +1774,48 @@ impl Extension for TerminalExtension {
                             // abort ends the tool call while the kill still completes.
                             let (manager, monitors, id) =
                                 (manager.clone(), monitors.clone(), id.map(str::to_owned));
+                            let aborted =
+                                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let kill_aborted = aborted.clone();
                             let mut kill = tokio::spawn(async move {
-                                crate::tools::kill_bash::execute_kill_bash_with_monitors(
-                                    &manager,
-                                    &monitors,
-                                    terminal_dir.as_deref(),
-                                    id.as_deref(),
-                                    all,
-                                )
-                                .await
+                                let aborted = kill_aborted;
+                                let result =
+                                    crate::tools::kill_bash::execute_kill_bash_with_monitors(
+                                        &manager,
+                                        &monitors,
+                                        terminal_dir.as_deref(),
+                                        id.as_deref(),
+                                        all,
+                                    )
+                                    .await;
+                                // The call may already have returned on abort: a kill that then fails
+                                // has no caller left to report to, so it is logged here.
+                                if result.is_error == Some(true)
+                                    && aborted.load(std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    let reason = result
+                                        .content
+                                        .iter()
+                                        .map(|part| part.text.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    maho_ext_api::diagnostic(&format!(
+                                        "kill_bash continued after abort failed: {reason}"
+                                    ));
+                                }
+                                result
                             });
                             return tokio::select! {
                                 joined = &mut kill => tool_result(
                                     joined.map_err(|error| ToolError::Message(error.to_string()))?,
                                 ),
-                                () = call.signal.cancelled() => Err(ToolError::Message(
-                                    "kill_bash aborted; the kill continues in the background."
-                                        .to_owned(),
-                                )),
+                                () = call.signal.cancelled() => {
+                                    aborted.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    Err(ToolError::Message(
+                                        "kill_bash aborted; the kill continues in the background."
+                                            .to_owned(),
+                                    ))
+                                }
                             };
                         }
                         let mut manager = manager
@@ -2206,9 +2230,9 @@ impl Extension for TerminalExtension {
                 // directly; otherwise wake-source consumers keep the last non-zero monitor count.
                 if manager.is_some() {
                     let payload=monitor_state_payload(&[]);
-                    sender.events.emit("terminal_monitor_state",&payload);
+                    let _=sender.events.try_emit("terminal_monitor_state",&payload);
                     if let Err(error)=sender.rpc_emit("terminal_monitor_state",&payload) {maho_ext_api::diagnostic(&format!("monitor state RPC delivery failed: {error}"));}
-                    sender.events.emit("wake_source_state",&serde_json::json!({"source":"terminal-monitors","activeCount":0,"monitors":[]}));
+                    let _=sender.events.try_emit("wake_source_state",&serde_json::json!({"source":"terminal-monitors","activeCount":0,"monitors":[]}));
                 }
                 if let Some(manager)=manager {crate::manager::close_shared(&manager).await.map_err(|error|ExtensionFailure::new(error.to_string()))?;}
                 crate::session_bundle::teardown_parked_bundle_async(&session_id).await.map_err(|error|ExtensionFailure::new(error.to_string()))?;

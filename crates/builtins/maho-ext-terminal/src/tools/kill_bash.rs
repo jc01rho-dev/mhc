@@ -175,12 +175,37 @@ mod tests {
         tempfile::TempDir,
     ) {
         (
-            std::sync::Arc::new(std::sync::Mutex::new(TerminalManager::default())),
+            std::sync::Arc::new(std::sync::Mutex::new(
+                TerminalManager::new(crate::manager::DEFAULT_MAX_SESSIONS)
+                    .with_stop_graces(crate::manager::tests::immediate_graces()),
+            )),
             std::sync::Arc::new(std::sync::Mutex::new(
                 crate::monitor_registry::MonitorRegistry::new(|_| {}),
             )),
             tempfile::tempdir().unwrap(),
         )
+    }
+    /// The kill really stops the session it names: the wait is the exit watch, not a sleep.
+    #[tokio::test]
+    async fn a_shared_kill_stops_the_named_session() {
+        let (manager, monitors, _terminal) = shared_fixture();
+        let id = manager
+            .lock()
+            .unwrap()
+            .create("sleeper", crate::shared::test_sh_options("read line"))
+            .unwrap();
+        let mut exit = manager.lock().unwrap().get(&id).unwrap().subscribe_exit();
+        let killed =
+            execute_kill_bash_with_monitors(&manager, &monitors, None, Some(&id), false).await;
+        assert_eq!(killed.content[0].text, format!("Killed {id}."));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            exit.wait_for(Option::is_some),
+        )
+        .await
+        .expect("the session exits")
+        .expect("exit watch stays open");
+        assert_eq!(manager.lock().unwrap().size(), 0);
     }
     #[tokio::test]
     async fn explicit_kill_drops_the_watch_state_dir_by_monitor_or_runtime_id() {

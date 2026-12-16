@@ -1067,7 +1067,7 @@ pub fn is_capacity_error(error: &ManagerError) -> bool {
     matches!(error, ManagerError::Capacity(_))
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[tokio::test]
     async fn session_teardown_settles_every_subscribed_exit() {
@@ -1222,8 +1222,10 @@ mod tests {
             Ok(())
         })
     }
+    /// Every grace at zero: the tests that kill real shells must not sit out the production
+    /// SIGTERM/SIGKILL windows.
     #[cfg(unix)]
-    fn immediate_graces() -> StopGraces {
+    pub(crate) fn immediate_graces() -> StopGraces {
         StopGraces {
             detached_exit_ms: Some(0.0),
             ..StopGraces::default()

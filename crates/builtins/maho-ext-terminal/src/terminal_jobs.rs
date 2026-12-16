@@ -543,6 +543,36 @@ mod tests {
         );
     }
 
+    /// A start carries `autoDetached` only when the session really auto-detached: the child parse
+    /// reads it back, and an explicit `run_in_background` launch must not look awaited.
+    #[test]
+    fn a_background_start_relays_auto_detached_both_ways() {
+        let start = |auto_detached| {
+            wake_value(&TerminalBackgroundWake::BackgroundStart {
+                id: "bash_c1_1".to_owned(),
+                description: "build".to_owned(),
+                started_at_ms: 7.0,
+                auto_detached,
+            })
+        };
+        assert_eq!(start(false).get("autoDetached"), None);
+        assert_eq!(start(true)["autoDetached"], true);
+        assert!(matches!(
+            crate::tools::child_placement::parse_background_wake(&start(true)),
+            Some(TerminalBackgroundWake::BackgroundStart {
+                auto_detached: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            crate::tools::child_placement::parse_background_wake(&start(false)),
+            Some(TerminalBackgroundWake::BackgroundStart {
+                auto_detached: false,
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn exit_summary_sanitizes_and_keeps_the_notice_tail() {
         let long = format!("{}\n\n", "x".repeat(NOTICE_TAIL_MAX_CHARS + 50));

@@ -388,15 +388,15 @@ mod tests {
     fn hands_the_childs_start_and_exit_to_the_server_hooks_and_ends_a_session_lost_with_its_generation()
      {
         type Exit = (String, String, Option<i32>);
-        let started: Arc<Mutex<Vec<String>>> = Arc::default();
+        let started: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
         let exits: Arc<Mutex<Vec<Exit>>> = Arc::default();
         let mut hooks = context();
         let started_sink = started.clone();
-        hooks.on_background_start = Some(Arc::new(move |id, _, _, _| {
+        hooks.on_background_start = Some(Arc::new(move |id, _, _, auto_detached| {
             started_sink
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(id.to_owned());
+                .push((id.to_owned(), auto_detached));
         }));
         let exit_sink = exits.clone();
         hooks.on_background_exit = Some(Arc::new(move |id, view| {
@@ -420,7 +420,7 @@ mod tests {
             1,
         );
         wake(
-            &json!({ "event": "background_start", "id": "bash_c1_2", "description": "b", "startedAtMs": 2 }),
+            &json!({ "event": "background_start", "id": "bash_c1_2", "description": "b", "startedAtMs": 2, "autoDetached": true }),
             1,
         );
         wake(
@@ -445,7 +445,10 @@ mod tests {
             *started
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-            ["bash_c1_1", "bash_c1_2"]
+            [
+                ("bash_c1_1".to_owned(), false),
+                ("bash_c1_2".to_owned(), true)
+            ]
         );
         assert_eq!(
             snapshot(&exits),

@@ -136,7 +136,9 @@ async fn publish_latest_wake_state(
         if generation.load(SeqCst) != seen {
             continue;
         }
-        sender.events.emit(
+        // A manifest write or a bind can fail after the runtime that bound this sender went away:
+        // a stale bus drops the publication instead of panicking this spawned task.
+        let _ = sender.events.try_emit(
             crate::shared::WAKE_SOURCE_STATE_EVENT,
             &monitor_wake_state(&snapshot, durable, &delivery),
         );
@@ -465,9 +467,11 @@ pub fn emit_monitor_state(
     delivery: &Mutex<Option<crate::notify::NotificationDelivery>>,
 ) {
     let payload = monitor_state_payload(snapshot);
-    sender
+    // A watch can end after the runtime that bound this sender went away: the state event, like
+    // the wake source below it, must not panic on a stale bus.
+    let _ = sender
         .events
-        .emit(crate::shared::TERMINAL_MONITOR_STATE_EVENT, &payload);
+        .try_emit(crate::shared::TERMINAL_MONITOR_STATE_EVENT, &payload);
     if let Err(error) = sender.rpc_emit(crate::shared::TERMINAL_MONITOR_STATE_EVENT, &payload) {
         maho_ext_api::diagnostic(&format!("monitor state RPC delivery failed: {error}"));
     }
@@ -1128,6 +1132,49 @@ mod tests {
                 "senpi:extension-rpc-event"
             ]
         );
+    }
+
+    /// A publication that outlives its runtime must not panic: after the runtime is invalidated
+    /// every emitter drops the event instead of unwrapping the bus.
+    #[test]
+    fn wake_state_publications_survive_a_retired_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        state
+            .sender
+            .runtime
+            .invalidate("This extension ctx is stale after session replacement or reload.");
+        let monitor = MonitorSnapshotEntry {
+            id: "bash_1".to_owned(),
+            ..Default::default()
+        };
+        emit_monitor_state(
+            &state.sender,
+            std::slice::from_ref(&monitor),
+            true,
+            true,
+            &state.delivery,
+        );
+        emit_background_state(&[], &state.sender, &state.delivery);
+        (bundle_sinks(&state).on_monitor_ended)(MonitorEndedEvent {
+            id: "bash_1".into(),
+            monitor_id: Some("mon_ENDED".into()),
+            description: "watch".into(),
+            started_at_ms: 1.0,
+            ended_at_ms: 2.0,
+            reason: MonitorEndedReason::Exit,
+            exit_code: Some(0),
+            fire_count: 1,
+        });
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(publish_latest_wake_state(
+            &state.sender,
+            &state.wake_generation,
+            &state.lifecycle,
+            &state.last_durable,
+            state.delivery.clone(),
+            || vec![monitor.clone()],
+        ));
     }
 
     /// `onMonitorEnded` reaches the bus and the RPC envelope; with no session context no state dir
