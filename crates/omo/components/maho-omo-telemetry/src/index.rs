@@ -226,13 +226,43 @@ mod tests {
         assert_eq!(m.lock().unwrap()[0].event, SENPI_TELEMETRY_EVENT_NAME);
     }
     #[tokio::test]
+    async fn legacy_daily_event_is_keyed_by_the_device_hash_and_carries_the_install_hash() {
+        let t = tempfile::tempdir().unwrap();
+        let (mut o, m) = options(t.path());
+        let device_id = "5a1f2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        o.env.as_mut().expect("fixture env").insert(
+            telemetry_core::TELEMETRY_DEVICE_ID_ENV.into(),
+            device_id.into(),
+        );
+        record_senpi_daily_active(&o).await.unwrap();
+        let messages = m.lock().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].event, SENPI_TELEMETRY_EVENT_NAME);
+        assert_eq!(
+            messages[0].distinct_id,
+            telemetry_core::hash_device_id(device_id)
+        );
+        assert_eq!(messages[0].properties["id_scheme"], "device");
+        assert_eq!(
+            messages[0].properties["install_hash"]
+                .as_str()
+                .map(str::len),
+            Some(64)
+        );
+    }
+    #[tokio::test]
     async fn payload_matches_imported_builder() {
         use telemetry_core::{
-            CreateTelemetryClientInput, TrackActiveInput, create_telemetry_client,
-            get_telemetry_install_distinct_id,
+            CreateTelemetryClientInput, TELEMETRY_DEVICE_ID_ENV, TrackActiveInput,
+            create_telemetry_client, get_telemetry_identity,
         };
         let t = tempfile::tempdir().unwrap();
-        let (o, m) = options(t.path());
+        let (mut o, m) = options(t.path());
+        let device_id = "5a1f2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        o.env
+            .as_mut()
+            .expect("fixture env")
+            .insert(TELEMETRY_DEVICE_ID_ENV.into(), device_id.into());
         record_senpi_daily_active(&o).await.unwrap();
         let expected = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&expected);
@@ -247,11 +277,18 @@ mod tests {
             source: "senpi-extension",
             transport_factory: Some(factory),
         });
+        let identity = get_telemetry_identity(
+            &get_senpi_telemetry_state_dir(o.env.as_ref().unwrap()),
+            &telemetry_core::TelemetryIdentityInput {
+                env: o.env.as_ref(),
+                ..telemetry_core::TelemetryIdentityInput::default()
+            },
+        );
         client.track_active(&TrackActiveInput {
             day_utc: "2026-07-03".into(),
-            distinct_id: get_telemetry_install_distinct_id(&get_senpi_telemetry_state_dir(
-                o.env.as_ref().unwrap(),
-            )),
+            distinct_id: identity.distinct_id.clone(),
+            install_hash: Some(identity.install_hash.clone()),
+            id_scheme: Some(identity.id_scheme.as_str().to_string()),
             reason: "session_start".into(),
         });
         client.flush().await.unwrap();

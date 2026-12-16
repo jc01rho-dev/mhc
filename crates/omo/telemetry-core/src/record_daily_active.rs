@@ -5,7 +5,8 @@ use chrono::Utc;
 
 use crate::activity_state::DailyActiveCaptureStateInput;
 use crate::activity_state::get_daily_active_capture_state;
-use crate::install_id::get_telemetry_install_distinct_id;
+use crate::identity::TelemetryIdentityInput;
+use crate::identity::get_telemetry_identity;
 use crate::posthog_client::CreateTelemetryClientInput;
 use crate::posthog_client::TelemetryClientEnabledInput;
 use crate::posthog_client::create_telemetry_client;
@@ -70,9 +71,18 @@ pub async fn record_daily_active(input: &RecordDailyActiveInput<'_>) -> Result<(
         return Ok(());
     }
 
+    let identity = get_telemetry_identity(
+        input.state_dir,
+        &TelemetryIdentityInput {
+            env: input.env,
+            ..TelemetryIdentityInput::default()
+        },
+    );
     client.track_active(&TrackActiveInput {
         day_utc: activity_state.day_utc,
-        distinct_id: get_telemetry_install_distinct_id(input.state_dir),
+        distinct_id: identity.distinct_id,
+        install_hash: Some(identity.install_hash),
+        id_scheme: Some(identity.id_scheme.as_str().to_string()),
         reason: input.reason.to_string(),
     });
     client.flush().await?;
