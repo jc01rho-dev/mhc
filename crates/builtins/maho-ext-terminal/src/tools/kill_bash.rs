@@ -205,7 +205,17 @@ mod tests {
         .await
         .expect("the session exits")
         .expect("exit watch stays open");
-        assert_eq!(manager.lock().unwrap().size(), 0);
+        // The entry is dropped only once the manager records the exit, after the watch settles.
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if manager.lock().unwrap().size() == 0 {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(settled.is_ok(), "the killed entry is forgotten");
     }
     #[tokio::test]
     async fn explicit_kill_drops_the_watch_state_dir_by_monitor_or_runtime_id() {

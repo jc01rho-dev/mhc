@@ -564,7 +564,7 @@ mod tests {
                 .iter()
                 .cloned()
                 .collect::<Vec<_>>(),
-            [id.clone()]
+            std::slice::from_ref(&id)
         );
         let exited: Arc<Mutex<Vec<String>>> = Arc::default();
         let sink = exited.clone();
@@ -591,6 +591,8 @@ mod tests {
     #[test]
     fn a_retired_generation_forwards_starts_and_exits_to_its_successor() {
         let mut source = TerminalSessionBundle::new(1);
+        // The generation's own clone, as its tool context holds it: `&mut` because the hooks take
+        // `&mut self`.
         let mut retired = source.clone();
         let mut target = TerminalSessionBundle::new(4);
         let states: Arc<Mutex<Vec<usize>>> = Arc::default();
@@ -612,7 +614,7 @@ mod tests {
             .unwrap();
         retired.notify_background_start(&id, "late", 1.0, true);
         assert_eq!(target.background_snapshot()[0].id, id);
-        assert_eq!(target.background_snapshot()[0].auto_detached, true);
+        assert!(target.background_snapshot()[0].auto_detached);
         assert!(source.background_snapshot().is_empty());
         retired.notify_background_exit(&id);
         assert!(target.background_snapshot().is_empty());
