@@ -5,10 +5,13 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use regex::Regex;
+use tokio::io::AsyncReadExt;
 
 use crate::cancel::CancellationToken;
 use crate::errors::{MachineOpError, OpErrorCode};
 use crate::files::glob::WALK_SKIP;
+use crate::files::identity_access::{ToolFileOpen, check_identity_access, open_tool_file};
+use crate::files::identity_walk::{IdentityWalk, identity_walk, walked};
 use crate::files::privacy_protected::WalkGuard;
 use crate::types::{GrepMatch, GrepResult};
 
@@ -25,7 +28,7 @@ fn read_limit_error(path: &Path, size: u64, limit: u64) -> MachineOpError {
     )
 }
 
-async fn collect_files(root: &Path, guard: &WalkGuard) -> Vec<PathBuf> {
+async fn collect_files(root: &Path, walk: &IdentityWalk, guard: &WalkGuard) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = VecDeque::from([root.to_path_buf()]);
     while let Some(dir) = pending.pop_front() {
@@ -37,16 +40,19 @@ async fn collect_files(root: &Path, guard: &WalkGuard) -> Vec<PathBuf> {
             if name.to_str().is_some_and(|text| WALK_SKIP.contains(&text)) {
                 continue;
             }
+            let full = dir.join(&name);
+            if walk.hidden(&walked(&walk.start, root, &full)) {
+                continue;
+            }
             let Ok(kind) = dirent.file_type().await else {
                 continue;
             };
             if kind.is_dir() {
-                let full = dir.join(&name);
                 if !guard.skips(&full) {
                     pending.push_back(full);
                 }
             } else if kind.is_file() {
-                files.push(dir.join(&name));
+                files.push(full);
             }
         }
     }
@@ -56,7 +62,8 @@ async fn collect_files(root: &Path, guard: &WalkGuard) -> Vec<PathBuf> {
 /// Search `root` (a file, or a tree whose symlinks are never followed) for lines matching `pattern`.
 /// Files above `read_max_bytes` are skipped inside a tree and refused when `root` is that file; files
 /// holding a NUL byte are skipped as binary. A privacy-protected folder below `root` is never entered
-/// (senpi#7562).
+/// (senpi#7562), nor an identity directory (senpi#7528), and every file is read only through a
+/// descriptor the identity guard authorized.
 pub async fn local_grep(
     root: &Path,
     pattern: &str,
@@ -98,6 +105,8 @@ pub async fn local_grep_guarded(
         ));
     }
     let info = tokio::fs::metadata(root).await?;
+    check_identity_access(root).await?;
+    let walk = identity_walk(root).await?;
     let files = if info.is_file() {
         if info.len() > read_max_bytes {
             return Err(read_limit_error(root, info.len(), read_max_bytes));
@@ -106,6 +115,7 @@ pub async fn local_grep_guarded(
     } else {
         collect_files(
             root,
+            &walk,
             &crate::files::privacy_protected::walk_guard(root, protected),
         )
         .await
@@ -115,10 +125,12 @@ pub async fn local_grep_guarded(
         if signal.is_cancelled() {
             return Err(MachineOpError::aborted());
         }
-        if file != root && tokio::fs::metadata(&file).await?.len() > read_max_bytes {
+        let mut handle = open_tool_file(&file, ToolFileOpen::read()).await?;
+        if file != root && handle.metadata().await?.len() > read_max_bytes {
             continue;
         }
-        let content = tokio::fs::read(&file).await?;
+        let mut content = Vec::new();
+        handle.read_to_end(&mut content).await?;
         if content.contains(&0) {
             continue;
         }
