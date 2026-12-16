@@ -352,11 +352,13 @@ pub fn register_prompt_hook(api: &mut maho_ext_api::ExtensionApi) {
     );
 }
 /// senpi `pendingForce`: armed by the first-turn opener, cleared when that run's first assistant
-/// message lands or the run ends.
+/// message lands or the run ends. `offered_tools` is the payload's tool count, read once at the
+/// first provider request so a text-only reply can record what the model was offered.
 #[derive(Clone, Copy)]
 struct PendingForce {
     force_named: bool,
     logged: bool,
+    offered_tools: Option<usize>,
 }
 pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
     let pending = std::sync::Arc::new(std::sync::Mutex::new(None::<PendingForce>));
@@ -426,6 +428,7 @@ pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PendingForce {
                         force_named: setting == "force",
                         logged: false,
+                        offered_tools: None,
                     });
                     Ok(maho_ext_api::EventResult::BeforeAgentStart(
                         maho_ext_api::BeforeAgentStartEventResult {
@@ -478,12 +481,17 @@ pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
                         })
                         .flatten();
                     if !force.logged {
+                        // oh-my-openagent#14017: record how many tools the first request offered, so a
+                        // text-only reply can be read against what was actually available.
+                        let offered_tools =
+                            payload.get("tools").and_then(Value::as_array).map(Vec::len);
                         if let Some(slot) = pending
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .as_mut()
                         {
                             slot.logged = true;
+                            slot.offered_tools = offered_tools;
                         }
                         let data = serde_json::Map::from_iter([(
                             "mode".to_owned(),
@@ -518,20 +526,43 @@ pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
         let pending = pending.clone();
         api.on(
             event,
-            std::sync::Arc::new(move |event, _ctx| {
+            std::sync::Arc::new(move |event, ctx| {
                 let pending = pending.clone();
                 Box::pin(async move {
-                    let clears = match event {
+                    // oh-my-openagent#14017: a first reply that is text alone records the offered tool count,
+                    // so the question "did planning read as a gate?" has the number the model was given.
+                    let (clears, text_only) = match &event {
                         maho_ext_api::ExtensionEvent::MessageEnd { message } => {
-                            message.as_assistant().is_some()
+                            let Some(assistant) = message.as_assistant() else {
+                                return Ok(maho_ext_api::EventResult::None);
+                            };
+                            (true, crate::first_turn::is_text_only_reply(assistant))
                         }
-                        _ => true,
+                        _ => (true, false),
                     };
-                    if clears {
-                        pending
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .take();
+                    if !clears {
+                        return Ok(maho_ext_api::EventResult::None);
+                    }
+                    let armed = pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(force) = armed
+                        && force.logged
+                        && text_only
+                    {
+                        let data = serde_json::Map::from_iter([
+                            ("kind".to_owned(), Value::from("offered_tools")),
+                            (
+                                "count".to_owned(),
+                                force.offered_tools.map_or(Value::Null, Value::from),
+                            ),
+                        ]);
+                        maho_core::session_log::SessionLogger::create(
+                            Some(&ctx.agent_dir.to_string_lossy()),
+                            Default::default(),
+                        )
+                        .info("todo_first_turn_text_only", Some(&data));
                     }
                     Ok(maho_ext_api::EventResult::None)
                 })

@@ -3,7 +3,9 @@
 use serde_json::Value;
 
 pub const FIRST_TURN_CUSTOM_TYPE: &str = "senpi.todo-first-turn";
-pub const FIRST_TURN_REMINDER: &str = "<system-reminder>\nThis is the first request of the session. Before continuing, call the todo tool with op \"init\" and a phased list covering the whole request end to end, with only the phases this request needs - a question is one task, and its reply is the answer itself, with no handoff block. Give every task a unique 5-10 word label; phase names are short noun phrases. Then continue the request in this same turn - the init is not a turn by itself.\n</system-reminder>";
+/// One reminder for every wire: planning never reads as a gate on the other offered tools
+/// (oh-my-openagent#14017, senpi#8729/#8779).
+pub const FIRST_TURN_REMINDER: &str = "<system-reminder>\nThis is the first request of the session. Use the available tools to do the requested work. For planning, call the todo tool with op \"init\" and a phased list covering the whole request end to end, with only the phases this request needs - a question is one task, and its reply is the answer itself, with no handoff block. Give every task a unique 5-10 word label; phase names are short noun phrases. Use other available tools alongside init or immediately afterward in this same turn. Planning does not restrict tool access. If blocked, describe the specific blocker based on the tools actually offered.\n</system-reminder>";
 const SESSION_CONTROL_DELIVERY_TYPE: &str = "session_control_delivery";
 
 pub struct FirstTurnInput<'a> {
@@ -80,6 +82,22 @@ fn is_admitted_delivery_entry(entry: &Value) -> bool {
             details.get("deliverAs").and_then(Value::as_str),
             Some("steer" | "followUp")
         )
+}
+
+/// Whether a first-turn reply was text alone: a normal stop whose content carries text and no tool call.
+///
+/// oh-my-openagent#14017 records the offered tool count for exactly this reply, because a text-only
+/// answer is the shape that made "only the todo tool was available" reports possible.
+pub fn is_text_only_reply(assistant: &maho_ai::types::AssistantMessage) -> bool {
+    assistant.stop_reason == maho_ai::types::StopReason::Stop
+        && assistant
+            .content
+            .iter()
+            .any(|block| matches!(block, maho_ai::types::ContentBlock::Text(_)))
+        && !assistant
+            .content
+            .iter()
+            .any(|block| matches!(block, maho_ai::types::ContentBlock::ToolCall(_)))
 }
 
 pub fn supports_named_tool_choice(model: Option<&maho_ext_api::Model>) -> bool {
@@ -239,5 +257,37 @@ mod tests {
         );
         assert!(with_forced_todo_choice(&payload, Some(&model("google-generative-ai"))).is_none());
         assert!(with_forced_todo_choice(&payload, None).is_none());
+    }
+    // oh-my-openagent#14017: the reminder must not read as a gate on the other offered tools, on any
+    // wire. It says planning is not a restriction and that other tools run in the same turn.
+    #[test]
+    fn the_first_turn_reminder_allows_other_tools_in_the_same_turn() {
+        assert!(!FIRST_TURN_REMINDER.contains("Before continuing, call the todo tool"));
+        assert!(FIRST_TURN_REMINDER.contains("Use other available tools alongside init"));
+        assert!(FIRST_TURN_REMINDER.contains("Planning does not restrict tool access."));
+    }
+    fn assistant(
+        stop_reason: &str,
+        content: serde_json::Value,
+    ) -> maho_ai::types::AssistantMessage {
+        serde_json::from_value(json!({
+            "content": content,
+            "api": "faux",
+            "provider": "faux",
+            "model": "faux",
+            "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},
+            "stopReason": stop_reason,
+            "timestamp": 0,
+        }))
+        .expect("assistant message")
+    }
+    #[test]
+    fn a_text_only_reply_is_distinguished_from_a_tool_call_and_a_failed_stop() {
+        let text = json!([{"type":"text","text":"Done"}]);
+        let call = json!([{"type":"text","text":"Done"},{"type":"toolCall","id":"call","name":"read","arguments":{}}]);
+        assert!(is_text_only_reply(&assistant("stop", text.clone())));
+        assert!(!is_text_only_reply(&assistant("stop", call)));
+        assert!(!is_text_only_reply(&assistant("error", text.clone())));
+        assert!(!is_text_only_reply(&assistant("stop", json!([]))));
     }
 }
