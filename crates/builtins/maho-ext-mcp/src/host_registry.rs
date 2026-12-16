@@ -177,11 +177,15 @@ impl HostMcpRegistry {
             .flatten()
             .map(|entry| entry.connection)
             .collect::<Vec<_>>();
-        settle_all(
-            connections.iter().map(|connection| connection.dispose()),
-            shared.values().map(|connection| connection.dispose()),
-        )
-        .await
+        let owned_disposals = connections
+            .iter()
+            .map(|connection| connection.dispose())
+            .collect::<Vec<_>>();
+        let shared_disposals = shared
+            .values()
+            .map(|connection| connection.dispose())
+            .collect::<Vec<_>>();
+        settle_all(owned_disposals, shared_disposals).await
     }
     pub fn size(&self) -> usize {
         self.shared
@@ -201,13 +205,12 @@ impl HostMcpRegistry {
 }
 /// senpi mcp host-registry.ts `dispose`: one `Promise.all` over every connection. Every disposal runs to
 /// completion and the first error (owned connections before shared ones) is reported only after all of them
-/// (lat-regress/mcp-quit-close).
-async fn settle_all<A, B, E>(owned: A, shared: B) -> Result<(), E>
+/// (lat-regress/mcp-quit-close). It takes collected futures rather than iterators: a mapping closure carried in
+/// this future's state is not higher-ranked, so callers boxing `dispose` as a `Send` future would fail to compile.
+async fn settle_all<O, S, E>(owned: Vec<O>, shared: Vec<S>) -> Result<(), E>
 where
-    A: IntoIterator,
-    A::Item: std::future::Future<Output = Result<(), E>>,
-    B: IntoIterator,
-    B::Item: std::future::Future<Output = Result<(), E>>,
+    O: std::future::Future<Output = Result<(), E>>,
+    S: std::future::Future<Output = Result<(), E>>,
 {
     let (owned, shared) = futures::future::join(
         futures::future::join_all(owned),
