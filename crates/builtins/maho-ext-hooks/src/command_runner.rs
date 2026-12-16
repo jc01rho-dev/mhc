@@ -166,9 +166,28 @@ async fn run_spawned_hook(
     let (status, timed_out, aborted) = loop {
         tokio::select! {
             result=&mut write,if !written=>{written=true;if let Err(error)=result&&error.kind()!=std::io::ErrorKind::BrokenPipe {kill_child_tree(child,pid).await?;child.wait().await?;return Err(error);}}
-            status=child.wait()=>break (status?,false,false),
-            _=&mut timeout=>{kill_child_tree(child,pid).await?;break (child.wait().await?,true,false)},
-            _=&mut cancel=>{kill_child_tree(child,pid).await?;break (child.wait().await?,false,true)},
+            status=child.wait()=>break (Some(status?),false,false),
+            _=&mut timeout=>{
+                #[cfg(windows)]
+                if let Some(pid) = pid {
+                    // Upstream #14727: a timed-out hook returns its timeout result without waiting
+                    // for the tree cleanup. The owned process is ended at once; the explicit-PID
+                    // `taskkill` for its creation-time-checked descendants runs on a detached task.
+                    let _ = child.start_kill();
+                    detach_windows_tree_cleanup(pid);
+                    break (None, true, false);
+                }
+                kill_child_tree(child,pid).await?;break (Some(child.wait().await?),true,false)
+            }
+            _=&mut cancel=>{
+                #[cfg(windows)]
+                if let Some(pid) = pid {
+                    let _ = child.start_kill();
+                    detach_windows_tree_cleanup(pid);
+                    break (None, false, true);
+                }
+                kill_child_tree(child,pid).await?;break (Some(child.wait().await?),false,true)
+            }
         }
     };
     let stdout = out.await.map_err(std::io::Error::other)??;
@@ -176,7 +195,7 @@ async fn run_spawned_hook(
     #[cfg(unix)]
     let signal = {
         use std::os::unix::process::ExitStatusExt;
-        status.signal().map(|signal| {
+        status.and_then(|status| status.signal()).map(|signal| {
             nix::sys::signal::Signal::try_from(signal).map_or_else(
                 |_| format!("SIG{signal}"),
                 |signal| signal.as_str().to_owned(),
@@ -192,7 +211,7 @@ async fn run_spawned_hook(
         if timed_out || aborted {
             None
         } else {
-            status.code()
+            status.and_then(|status| status.code())
         },
         signal,
         timed_out,
@@ -201,6 +220,39 @@ async fn run_spawned_hook(
         stdout,
         stderr,
     )
+}
+
+/// Upstream #14727: the cleanup of a timed-out hook's process tree runs after the caller already
+/// has its result. The process list is read on the blocking pool (never on the runtime thread) and
+/// the explicit-PID `taskkill` runs on a detached task, so a hook that timed out returns at once.
+#[cfg(windows)]
+fn detach_windows_tree_cleanup(pid: u32) {
+    tokio::spawn(async move {
+        // The process listing is a synchronous Win32 snapshot, so it runs on the blocking pool.
+        let Ok(args) = tokio::task::spawn_blocking(move || {
+            maho_tools::shell::windows_tree_kill_taskkill_args(pid)
+        })
+        .await
+        else {
+            return;
+        };
+        if args.is_empty() {
+            return;
+        }
+        let env = std::env::vars().collect();
+        for taskkill in maho_tools::shell::windows_taskkill_candidates(&env) {
+            let status = tokio::process::Command::new(taskkill)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+            if matches!(status, Ok(status) if status.success() || status.code()==Some(128)) {
+                break;
+            }
+        }
+    });
 }
 
 async fn kill_child_tree(
@@ -222,10 +274,19 @@ async fn kill_child_tree(
     }
     #[cfg(windows)]
     if let Some(pid) = pid {
+        // Upstream #14727: only the owned process and its creation-time-checked descendants are
+        // ended, by explicit `/PID`. `taskkill /T` also ends an older unrelated process whose
+        // recorded parent pid was recycled, so it is never used here.
+        let args = maho_tools::shell::windows_tree_kill_taskkill_args(pid);
+        if args.is_empty() {
+            // The process list could not be read (or names nothing safe): signal nothing.
+            child.start_kill()?;
+            return Ok(());
+        }
         let env = std::env::vars().collect();
         for taskkill in maho_tools::shell::windows_taskkill_candidates(&env) {
             let status = tokio::process::Command::new(taskkill)
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .args(&args)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
