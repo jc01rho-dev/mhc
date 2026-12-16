@@ -42,7 +42,7 @@ impl ComponentLogger for RecordingLogger {
 async fn serve_archive(
     status: u16,
 ) -> (String, Arc<Mutex<usize>>, tokio::sync::oneshot::Sender<()>) {
-    let (url, requests, tx, _archive) = serve_archive_with_bytes(status).await;
+    let (url, requests, tx, _archive, _digest) = serve_archive_with_bytes(status).await;
     (url, requests, tx)
 }
 
@@ -53,6 +53,7 @@ async fn serve_archive_with_bytes(
     Arc<Mutex<usize>>,
     tokio::sync::oneshot::Sender<()>,
     Vec<u8>,
+    String,
 ) {
     let stage = tempdir().expect("stage");
     let script = stage.path().join("comment-checker");
@@ -78,6 +79,7 @@ echo fixture-checker
 
     let bytes = fs::read(&archive).expect("read archive");
     let served = bytes.clone();
+    let digest = hex_digest(&served);
     let requests = Arc::new(Mutex::new(0));
     let requests_clone = requests.clone();
 
@@ -119,6 +121,7 @@ echo fixture-checker
         requests,
         tx,
         bytes,
+        digest,
     )
 }
 
@@ -133,7 +136,7 @@ async fn given_empty_cache_and_reachable_release_when_downloading_then_binary_la
     let temp = tempdir().expect("temp");
     let cache_dir = temp.path().join("bin");
     let logger = Arc::new(RecordingLogger::default());
-    let (url, requests, _shutdown) = serve_archive(200).await;
+    let (url, requests, _shutdown, _archive, digest) = serve_archive_with_bytes(200).await;
 
     let binary_path = download_senpi_comment_checker_binary(&SenpiCommentCheckerDownloadOptions {
         logger: Some(logger.clone()),
@@ -141,7 +144,11 @@ async fn given_empty_cache_and_reachable_release_when_downloading_then_binary_la
         arch: Some("x64".to_string()),
         cache_dir: Some(cache_dir.clone()),
         resolve_asset_url: Some(Arc::new(move |_| url.clone())),
-        pins: None,
+        // The served archive is this test's own fixture, so it is pinned by its digest.
+        pins: Some(vec![PinnedAsset {
+            asset: "comment-checker_v0.8.0_linux_amd64.tar.gz",
+            sha256: Box::leak(digest.into_boxed_str()),
+        }]),
     })
     .await;
 
@@ -204,7 +211,7 @@ async fn given_cached_binary_recorded_at_pinned_release_when_downloading_again_t
     .expect("test assertion");
 
     let logger = Arc::new(RecordingLogger::default());
-    let (url, requests, _shutdown) = serve_archive(200).await;
+    let (url, requests, _shutdown, _archive, digest) = serve_archive_with_bytes(200).await;
 
     let binary_path = download_senpi_comment_checker_binary(&SenpiCommentCheckerDownloadOptions {
         logger: Some(logger.clone()),
@@ -260,7 +267,7 @@ async fn given_unsupported_platform_when_downloading_then_returns_none_without_c
     let temp = tempdir().expect("temp");
     let cache_dir = temp.path().join("bin");
     let logger = Arc::new(RecordingLogger::default());
-    let (url, requests, _shutdown) = serve_archive(200).await;
+    let (url, requests, _shutdown, _archive, digest) = serve_archive_with_bytes(200).await;
 
     let binary_path = download_senpi_comment_checker_binary(&SenpiCommentCheckerDownloadOptions {
         logger: Some(logger.clone()),

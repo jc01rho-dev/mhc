@@ -313,6 +313,13 @@ mod tests {
             .windows(3)
             .position(|window| window[0] == flag && window[1] == path && window[2] == path)
     }
+    /// The position of the last `--<flag> path path` in a bwrap prefix.
+    fn bind_at_last(prefix: &[String], flag: &str, path: &Path) -> Option<usize> {
+        let path = path.to_string_lossy().into_owned();
+        prefix
+            .windows(3)
+            .rposition(|window| window[0] == flag && window[1] == path && window[2] == path)
+    }
     /// Given the real layout of a reflection child (the memory root inside the writable agent
     /// home, the run paths inside the memory root), when the transform is applied, then the home is
     /// writable first, the memory root is read-only again and the run paths are writable again.
@@ -353,10 +360,14 @@ mod tests {
             cwd: worktree.clone(),
             env,
         });
+        // The run paths are bound once as writable dirs and bound again after the memory root is
+        // made read-only again, so the last bind of each is the one that decides access.
         let home = bind_at(&args.args, "--bind", &root.path().join(".omo")).expect("agent home");
         let store = bind_at(&args.args, "--ro-bind", &memory).expect("memory root");
         let run = bind_at(&args.args, "--bind", &worktree).expect("worktree");
+        let last_run = bind_at_last(&args.args, "--bind", &worktree).expect("worktree last");
         assert!(home < store && store < run, "{:?}", args.args);
+        assert!(store < last_run, "{:?}", args.args);
     }
     #[test]
     fn reflection_wraps_both_repo_and_common_directory() {

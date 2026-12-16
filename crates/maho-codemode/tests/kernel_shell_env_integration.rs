@@ -351,7 +351,9 @@ async fn session_start_cell_with(fixture: Fixture, code: &str) -> JsonValue {
     // the resolved value is the init frame applied by worker-core applySessionEnvironment.
     let root = tempfile::tempdir().expect("tempdir");
     let project = root.path().join("project");
-    let agent = root.path().join("agent");
+    // The user's configuration home is `<home>/.omo/agent`, so a home of `<root>` would make the
+    // project's own settings dir the user's too.
+    let agent = root.path().join("home/.omo/agent");
     std::fs::create_dir_all(project.join(".omo")).expect("project config dir");
     if with_settings {
         write_settings(&agent, r"C:\global\bash.exe");
