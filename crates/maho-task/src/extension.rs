@@ -21,6 +21,7 @@ use maho_lsp::hooks::HookChain;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -85,7 +86,8 @@ impl TaskScope {
         caller(&self.shared, &self.info)
     }
     /// A scope outside a live session (embedding, tests): `session_id` calls from `cwd` with the
-    /// configuration `view`. Background results are not delivered anywhere.
+    /// configuration `view`. Background results are not delivered anywhere, and the project is
+    /// untrusted until [`TaskScope::set_project_trusted`] says otherwise.
     pub fn detached(config: TaskExtension, cwd: PathBuf, session_id: &str, view: Value) -> Self {
         Self::detached_in(config, cwd, session_id, view, Lineage::current())
     }
@@ -99,7 +101,10 @@ impl TaskScope {
         lineage: Lineage,
     ) -> Self {
         let settings = TaskSettings::from_view(Some(&view));
-        let discovery = discover(&cwd, config.agent_dir.as_deref(), view.get("agents"));
+        let (discovery, without_project) = (
+            discover(&cwd, config.agent_dir.as_deref(), view.get("agents"), true),
+            discover(&cwd, config.agent_dir.as_deref(), view.get("agents"), false),
+        );
         let steer = steer_channel(config.agent_dir.as_deref(), &view);
         let shared = Arc::new(Shared {
             config,
@@ -107,6 +112,8 @@ impl TaskScope {
             view,
             settings,
             discovery,
+            without_project,
+            project_trusted: AtomicBool::new(false),
             lineage,
             available: OnceLock::new(),
             sender: None,
@@ -146,6 +153,18 @@ impl TaskScope {
     }
     pub fn cwd(&self) -> &Path {
         &self.info.cwd
+    }
+    /// Whether the calling session's project is trusted. Only then do the project's own agents and
+    /// skills apply to the tasks this scope starts.
+    pub fn project_trusted(&self) -> bool {
+        self.shared.project_trusted()
+    }
+    /// Records the trust of a scope that no session context reaches (embedding, tests; untrusted
+    /// until set). A live session's tool calls, commands and events record it themselves.
+    pub fn set_project_trusted(&self, trusted: bool) {
+        self.shared
+            .project_trusted
+            .store(trusted, Ordering::Relaxed);
     }
     /// The merged configuration view.
     pub fn view(&self) -> &Value {
@@ -248,7 +267,15 @@ struct Shared {
     cwd: PathBuf,
     view: Value,
     settings: TaskSettings,
+    /// The agents of a trusted project: its own `.omo/agents`, the user's and the bundled ones.
     discovery: Discovery,
+    /// The agents of an untrusted project: the user's and the bundled ones only.
+    without_project: Discovery,
+    /// Whether the host trusts the session's project, as last reported by a tool call, command or
+    /// event that carried the session's context; `false` until then and in a detached scope
+    /// ([`TaskScope::set_project_trusted`]). Only a trusted project's own agents and skills apply
+    /// to the tasks the session starts.
+    project_trusted: AtomicBool,
     /// Depth and root session of this process.
     lineage: Lineage,
     available: OnceLock<Vec<String>>,
@@ -258,6 +285,24 @@ struct Shared {
 }
 
 impl Shared {
+    /// Records the project trust the host reports for this session.
+    fn observe_trust(&self, trusted: bool) {
+        self.project_trusted.store(trusted, Ordering::Relaxed);
+    }
+
+    fn project_trusted(&self) -> bool {
+        self.project_trusted.load(Ordering::Relaxed)
+    }
+
+    /// The agents this session may start: a project's own only once it is trusted.
+    fn agents(&self) -> &Discovery {
+        if self.project_trusted() {
+            &self.discovery
+        } else {
+            &self.without_project
+        }
+    }
+
     fn available(&self) -> &[String] {
         self.available.get_or_init(|| {
             maho_model_select::without_gate_blocked((self.config.available_models)())
@@ -364,10 +409,10 @@ fn spawn_request(
 ) -> Result<SpawnRequest, String> {
     let task = str_param(item, "task").ok_or("Missing required parameter: task")?;
     let agent_name = str_param(item, "agent").unwrap_or(DEFAULT_AGENT);
-    let Some(agent) = shared.discovery.get(agent_name) else {
+    let Some(agent) = shared.agents().get(agent_name) else {
         return Err(format!(
             "Unknown agent \"{agent_name}\". Available agents: {}",
-            shared.discovery.names().join(", ")
+            shared.agents().names().join(", ")
         ));
     };
     let choice = choose_model(
@@ -581,7 +626,7 @@ Use `tasks` with a shared `context` to run several independent subagents concurr
 Foreground calls return each `<task-result>`; `background: true` returns an id at once and the result is delivered as a follow-up message when the subagent finishes (do not poll; use task_output only when blocked on it). \
 A finished task keeps its session: task_resume sends it a follow-up instead of starting over.\n\nAgents:\n",
     );
-    for agent in &shared.discovery.agents {
+    for agent in &shared.agents().agents {
         text.push_str(&format!(
             "- `{}`{}: {}\n",
             agent.name,
@@ -643,6 +688,11 @@ fn define(
         parameters,
         Arc::new(move |call: ToolCall<'_>| {
             let shared = Arc::clone(&shared);
+            // Every tool call carries the session's context, so its trust is recorded here, before
+            // the agent list is read.
+            if let Some(context) = call.context {
+                shared.observe_trust(context.is_project_trusted());
+            }
             let info = call_info(&call, &shared.cwd);
             let params = call.params.clone();
             let signal = call.signal.clone();
@@ -672,10 +722,19 @@ impl TaskExtension {
         if !can_spawn_at_depth(settings.max_depth, lineage.depth) {
             return None;
         }
-        let discovery = discover(
-            &api.cwd,
-            self.agent_dir.as_deref(),
-            loaded.view.get("agents"),
+        let (discovery, without_project) = (
+            discover(
+                &api.cwd,
+                self.agent_dir.as_deref(),
+                loaded.view.get("agents"),
+                true,
+            ),
+            discover(
+                &api.cwd,
+                self.agent_dir.as_deref(),
+                loaded.view.get("agents"),
+                false,
+            ),
         );
         let steer = steer_channel(self.agent_dir.as_deref(), &loaded.view);
         Some(Arc::new(Shared {
@@ -684,6 +743,9 @@ impl TaskExtension {
             view: loaded.view,
             settings,
             discovery,
+            without_project,
+            // Recorded again by every tool call that carries the session's context.
+            project_trusted: AtomicBool::new(false),
             lineage,
             available: OnceLock::new(),
             steer,
@@ -879,6 +941,7 @@ impl Extension for TaskExtension {
             Some("List delegated tasks of this session".to_owned()),
             None,
             Arc::new(move |_raw, ctx| {
+                command_shared.observe_trust(ctx.is_project_trusted());
                 let manager = command_shared.manager(ctx.session_manager.session_id());
                 Box::pin(async move {
                     ctx.ui.notify(&list_text(&manager), NotificationType::Info);
@@ -892,6 +955,7 @@ impl Extension for TaskExtension {
             Some("Cancel one of this session's delegated tasks".to_owned()),
             None,
             Arc::new(move |_raw, ctx| {
+                kill_shared.observe_trust(ctx.is_project_trusted());
                 let manager = kill_shared.manager(ctx.session_manager.session_id());
                 let session_id = ctx.session_manager.session_id().to_owned();
                 let root_session = kill_shared.lineage.root_of(&session_id);
@@ -907,20 +971,21 @@ impl Extension for TaskExtension {
         );
         for addon in &shared.config.addons {
             for command in addon.commands() {
-                let command_shared = Arc::clone(&shared);
+                let command_addon_shared = Arc::clone(&shared);
                 let handler = Arc::clone(&command.handler);
                 api.register_command(
                     &command.name,
                     Some(command.description.clone()),
                     None,
                     Arc::new(move |raw, ctx| {
+                        command_addon_shared.observe_trust(ctx.is_project_trusted());
                         let scope = TaskScope {
                             info: Arc::new(CallInfo {
-                                cwd: command_shared.cwd.clone(),
+                                cwd: command_addon_shared.cwd.clone(),
                                 session_id: ctx.session_manager.session_id().to_owned(),
                                 parent_model: None,
                             }),
-                            shared: Arc::clone(&command_shared),
+                            shared: Arc::clone(&command_addon_shared),
                         };
                         let text = handler(scope, raw.to_string());
                         Box::pin(async move {

@@ -242,6 +242,17 @@ Test: with `MAHO_SKILLS_ROOT` set to a relative path, starting a run with `load_
 where `s` exists in the executable-sibling bundled root prepends that skill, and the invalid-
 override notice appears at most once in the process.
 
+### D2b. Project skills follow project trust
+
+`load_skills` searches the project's own roots (`<cwd>/.omo/skills`, `<cwd>/.agents/skills`) only
+while the session's project is trusted (`TaskScope::project_trusted`); an untrusted project's skill
+neither loads nor shadows the user's. The roots are resolved at each lookup, so a scheduler that
+outlives the call creating it follows a later change of trust.
+
+Test: with a skill `s` under both `<cwd>/.omo/skills` and an extra root, `s` resolves from the
+extra root while the project is untrusted, from the project once `set_project_trusted(true)`, and
+from the extra root again after `set_project_trusted(false)`.
+
 ### D3. Mapping
 
 | census row | delta § | APPLIES/N-A | reason |
