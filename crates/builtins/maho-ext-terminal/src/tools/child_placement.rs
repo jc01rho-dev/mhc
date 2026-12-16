@@ -64,6 +64,8 @@ pub enum TerminalBackgroundWake {
         id: String,
         description: String,
         started_at_ms: f64,
+        /// A foreground command that auto-detached (`autoDetached`; absent means explicit).
+        auto_detached: bool,
     },
     BackgroundExit {
         id: String,
@@ -105,6 +107,10 @@ fn parse_background_wake(value: &Value) -> Option<TerminalBackgroundWake> {
             id: id.to_owned(),
             description: object.get("description")?.as_str()?.to_owned(),
             started_at_ms: object.get("startedAtMs")?.as_f64()?,
+            auto_detached: object
+                .get("autoDetached")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }),
         "background_exit" => {
             let output = object.get("output")?.as_str()?;
@@ -238,13 +244,14 @@ fn background_relay(ctx: &TerminalToolContext) -> (Wake, ChildExited) {
                 id,
                 description,
                 started_at_ms,
+                auto_detached,
             } => {
                 wake_running
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(id.clone(), generation);
                 if let Some(on_start) = &wake_ctx.on_background_start {
-                    on_start(&id, &description, started_at_ms);
+                    on_start(&id, &description, started_at_ms, auto_detached);
                 }
             }
             TerminalBackgroundWake::BackgroundExit { id, exit, output } => {
@@ -385,7 +392,7 @@ mod tests {
         let exits: Arc<Mutex<Vec<Exit>>> = Arc::default();
         let mut hooks = context();
         let started_sink = started.clone();
-        hooks.on_background_start = Some(Arc::new(move |id, _, _| {
+        hooks.on_background_start = Some(Arc::new(move |id, _, _, _| {
             started_sink
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -360,7 +360,7 @@ pub async fn execute_configured_bash_with_launch(
             }
         ));
         result.details = Some(
-            json!({"bash_id":id,"background":true})
+            json!({"bash_id":id,"background":true,"auto_detached":false})
                 .as_object()
                 .ok_or("background details missing")?
                 .clone(),

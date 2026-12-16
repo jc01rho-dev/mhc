@@ -129,12 +129,28 @@ struct CleanupClaims {
 }
 impl CleanupClaims {
     /// Upstream `await detachedCleanupPromise` for a cleanup another caller already started.
-    async fn settle_pending(&mut self) {
+    ///
+    /// DIVERGENCE(terminal/manager.ts): upstream awaits it unbounded. That cleanup ends within its
+    /// grace, so one still unsettled past `bound` is held by a claimer that is no longer running;
+    /// it is reported and no longer awaited, so a `kill_bash` (and the turn) cannot hang on it.
+    async fn settle_pending(&mut self, bound: Duration) {
+        let deadline = tokio::time::Instant::now() + bound;
         for mut done in std::mem::take(&mut self.pending) {
-            let _ = done.wait_for(|_| false).await;
+            if tokio::time::timeout_at(deadline, done.wait_for(|_| false))
+                .await
+                .is_err()
+            {
+                maho_ext_api::diagnostic(&format!(
+                    "terminal detached child cleanup still unsettled after {} ms; not waiting for it",
+                    bound.as_millis()
+                ));
+                return;
+            }
         }
     }
 }
+/// How long past its grace a cleanup another caller started may take to settle.
+const PENDING_CLEANUP_SETTLE_SLACK: Duration = Duration::from_secs(5);
 /// registry-detached.ts `cleanupDetachedChildren`, first half: SIGTERM every live tracked child
 /// once, and hand back the ones the signal reached.
 fn signal_tracked_children(
@@ -960,7 +976,9 @@ async fn cleanup_detached_children_shared(
         TerminalManager::escalate_detached_children(&kill_process, &signalled)
     };
     claims.held.clear();
-    claims.settle_pending().await;
+    claims
+        .settle_pending(grace + PENDING_CLEANUP_SETTLE_SLACK)
+        .await;
     match (first_error, escalated) {
         (Some(error), _) | (None, Err(error)) => Err(error),
         (None, Ok(())) => Ok(()),
@@ -1479,6 +1497,24 @@ mod tests {
         manager.teardown()?;
         assert_eq!(*killed.lock().unwrap(), ["-701:SIGTERM"]);
         Ok(())
+    }
+    /// A cleanup whose claimer stopped running never drops its sender; waiting on it must end at
+    /// the bound instead of hanging the `kill_bash` that met it (and the turn) forever.
+    #[tokio::test]
+    async fn a_pending_cleanup_whose_claimer_stalled_is_awaited_only_up_to_the_bound() {
+        let (stalled_claimer, done) = tokio::sync::watch::channel(());
+        let mut claims = CleanupClaims {
+            held: Vec::new(),
+            pending: vec![done],
+        };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            claims.settle_pending(Duration::ZERO),
+        )
+        .await
+        .expect("settle_pending returns at its bound");
+        assert!(claims.pending.is_empty());
+        drop(stalled_claimer);
     }
     /// registry.ts `handleSessionExit`: a session that exits on its own gets its detached children
     /// cleaned up without any stop, sweep or prune, and only once.

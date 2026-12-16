@@ -14,6 +14,9 @@ pub struct BackgroundSession {
     pub id: String,
     pub description: String,
     pub started_at_ms: f64,
+    /// The session is a foreground command that auto-detached (the model was told to end its turn
+    /// and wait for the completion notice), not an explicit `run_in_background` launch.
+    pub auto_detached: bool,
 }
 #[derive(Clone)]
 pub struct TerminalEventSinks {
@@ -42,6 +45,11 @@ pub struct TerminalSessionBundle {
     routing: Arc<Mutex<Routing>>,
     ended_routing: Arc<Mutex<EndedRouting>>,
     parked_exits: Arc<Mutex<indexmap::IndexSet<String>>>,
+    /// The live bundle that adopted this one on a reload. senpi hands the same bundle object to
+    /// the next generation and rebinds its sinks; here `adopt` moves the state into the next
+    /// generation's bundle instead, so a clone the retired generation still holds (its tool
+    /// context) forwards exits here rather than to its own sinks, whose sender is stale.
+    successor: Arc<Mutex<Option<TerminalSessionBundle>>>,
     state_sink: Option<StateSink>,
     background_state: Option<BackgroundStateSink>,
     background_exit: Option<BackgroundExitSink>,
@@ -153,6 +161,7 @@ impl TerminalSessionBundle {
             routing,
             ended_routing,
             parked_exits: Arc::new(Mutex::new(indexmap::IndexSet::new())),
+            successor: Arc::default(),
             state_sink: None,
             background_state: None,
             background_exit: None,
@@ -170,6 +179,7 @@ impl TerminalSessionBundle {
             routing: Arc::new(Mutex::new(Routing::default())),
             ended_routing: Arc::new(Mutex::new(EndedRouting::default())),
             parked_exits: Arc::new(Mutex::new(indexmap::IndexSet::new())),
+            successor: Arc::default(),
             state_sink: None,
             background_state: None,
             background_exit: None,
@@ -203,6 +213,13 @@ impl TerminalSessionBundle {
         );
         *self.backgrounds.lock().expect("terminal backgrounds") =
             std::mem::take(&mut *source.backgrounds.lock().expect("terminal backgrounds"));
+        // senpi flushes the exits buffered during the reload window to the new owner, and exit
+        // listeners registered before the reload reach the post-reload notifier.
+        let parked = std::mem::take(&mut *source.parked_exits.lock().expect("parked exits"));
+        *source.successor.lock().expect("terminal successor") = Some(self.clone());
+        for id in parked {
+            self.clone().notify_background_exit(&id);
+        }
     }
     pub fn bind(&mut self, sink: MonitorSink) {
         let events = {
@@ -272,7 +289,13 @@ impl TerminalSessionBundle {
             .cloned()
             .collect()
     }
-    pub fn notify_background_start(&mut self, id: &str, description: &str, started_at_ms: f64) {
+    pub fn notify_background_start(
+        &mut self,
+        id: &str,
+        description: &str,
+        started_at_ms: f64,
+        auto_detached: bool,
+    ) {
         if self.routing.lock().expect("terminal routing").torndown {
             return;
         }
@@ -285,6 +308,7 @@ impl TerminalSessionBundle {
                     id: id.to_owned(),
                     description: description.to_owned(),
                     started_at_ms,
+                    auto_detached,
                 },
             );
         if let Some(state) = &self.background_state {
@@ -292,6 +316,11 @@ impl TerminalSessionBundle {
         }
     }
     pub fn notify_background_exit(&mut self, id: &str) {
+        let successor = self.successor.lock().expect("terminal successor").clone();
+        if let Some(mut live) = successor {
+            live.notify_background_exit(id);
+            return;
+        }
         if self.routing.lock().expect("terminal routing").torndown {
             return;
         }
@@ -411,7 +440,7 @@ mod tests {
             .unwrap()
             .wait(std::time::Duration::from_secs(5))
             .unwrap();
-        bundle.notify_background_start(&id, "command", 1.0);
+        bundle.notify_background_start(&id, "command", 1.0, false);
         assert_eq!(bundle.background_snapshot()[0].id, id);
         bundle.park();
         bundle.notify_background_exit(&id);
@@ -456,7 +485,7 @@ mod tests {
                 crate::shared::test_sh_options("stty -echo; printf 'ready\\n'"),
             )
             .unwrap();
-        source.notify_background_start(&id, "command", 1.0);
+        source.notify_background_start(&id, "command", 1.0, false);
         let mut target = TerminalSessionBundle::new(4);
         target.adopt(&source);
         assert_eq!(target.manager.lock().unwrap().size(), 1);

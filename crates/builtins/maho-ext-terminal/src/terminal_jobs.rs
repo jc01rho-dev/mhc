@@ -178,12 +178,19 @@ fn wake_value(wake: &TerminalBackgroundWake) -> Value {
             id,
             description,
             started_at_ms,
-        } => json!({
-            "event": "background_start",
-            "id": id,
-            "description": description,
-            "startedAtMs": started_at_ms,
-        }),
+            auto_detached,
+        } => {
+            let mut value = json!({
+                "event": "background_start",
+                "id": id,
+                "description": description,
+                "startedAtMs": started_at_ms,
+            });
+            if *auto_detached && let Some(object) = value.as_object_mut() {
+                object.insert("autoDetached".to_owned(), json!(true));
+            }
+            value
+        }
         TerminalBackgroundWake::BackgroundExit { id, exit, output } => {
             exit_summary(id, &TerminalExitView::new(exit.clone(), output.clone()))
         }
@@ -240,6 +247,12 @@ fn relay_background(
             id: id.to_owned(),
             description: description.to_owned(),
             started_at_ms,
+            // relay_background runs for a session the bash body left running: an explicit
+            // `run_in_background` launch or a foreground command that auto-detached.
+            auto_detached: details
+                .get("auto_detached")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }),
     );
     let exit = manager

@@ -48,7 +48,7 @@ fn bind_completion(
             .lock()
             .expect("terminal backgrounds")
             .shift_remove(&id);
-        publish_backgrounds(&backgrounds, &sender);
+        publish_backgrounds(&backgrounds, &sender, &delivery);
         // Upstream `onBackgroundExit`: the manifest forgets the exited background session.
         if let Some(lifecycle) = lifecycle.lock().await.as_mut() {
             lifecycle
@@ -856,6 +856,7 @@ impl Extension for TerminalExtension {
         let replay_monitors = monitors.clone();
         let replay_backgrounds = backgrounds.clone();
         let replay_last_durable = terminal_state.last_durable.clone();
+        let replay_delivery = terminal_state.delivery.clone();
         let replay_subscription = Arc::new(Mutex::new(Some(
             api.events
                 .on_native::<maho_ext_api::ExtensionRpcReplaySlot>(
@@ -882,6 +883,7 @@ impl Extension for TerminalExtension {
                             &monitors,
                             &backgrounds,
                             durable,
+                            &replay_delivery,
                         ) {
                             send(&name, &data);
                         }
@@ -1019,6 +1021,7 @@ impl Extension for TerminalExtension {
         let telemetry_sender = sender.clone();
         let start_telemetry = telemetry_task.clone();
         let telemetry_lifecycle = state_lifecycle.clone();
+        let telemetry_delivery = completion_delivery.clone();
         api.on(
             EventKind::SessionStart,
             Arc::new(move |_, _| {
@@ -1026,6 +1029,7 @@ impl Extension for TerminalExtension {
                 let sender = telemetry_sender.clone();
                 let task = start_telemetry.clone();
                 let lifecycle = telemetry_lifecycle.clone();
+                let delivery = telemetry_delivery.clone();
                 Box::pin(async move {
                     let mut task = task
                         .lock()
@@ -1040,6 +1044,7 @@ impl Extension for TerminalExtension {
                             .subscribe_state(),
                         sender,
                         lifecycle,
+                        delivery,
                     ));
                     Ok(EventResult::None)
                 })
@@ -1178,14 +1183,15 @@ impl Extension for TerminalExtension {
         let start_ensure = ensure_persistence.clone();
         let start_wake = terminal_state.wake_generation.clone();
         let start_last_durable = terminal_state.last_durable.clone();
-        api.on(EventKind::SessionStart,Arc::new(move |event,ctx| {let wake=start_wake.clone();let last_durable=start_last_durable.clone();let ensure=start_ensure.clone();let state=start_lifecycle.clone();let manager=lifecycle_manager.clone();let monitors=lifecycle_monitors.clone();let configuration=lifecycle_settings.clone();let sender=lifecycle_sender.clone();let digests=lifecycle_digests.clone();let keeper=lifecycle_keeper.clone();let decided=lifecycle_decided.clone();let restore_tasks=start_restore_tasks.clone();let grace_stop=start_grace_stop.clone();let recorded=start_recorded.clone();Box::pin(async move {
+        let start_delivery = terminal_state.delivery.clone();
+        api.on(EventKind::SessionStart,Arc::new(move |event,ctx| {let wake=start_wake.clone();let last_durable=start_last_durable.clone();let delivery=start_delivery.clone();let ensure=start_ensure.clone();let state=start_lifecycle.clone();let manager=lifecycle_manager.clone();let monitors=lifecycle_monitors.clone();let configuration=lifecycle_settings.clone();let sender=lifecycle_sender.clone();let digests=lifecycle_digests.clone();let keeper=lifecycle_keeper.clone();let decided=lifecycle_decided.clone();let restore_tasks=start_restore_tasks.clone();let grace_stop=start_grace_stop.clone();let recorded=start_recorded.clone();Box::pin(async move {
             *ensure.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=None;
             let Some((session_dir,terminal_dir))=terminal_state_dir(ctx) else {return Ok(EventResult::None);};
             let session_id=ctx.session_manager.session_id().to_owned();
             let encoded=maho_core::session_sidecar_store::encoded_session_id(&session_id);
             let reload=matches!(event,maho_ext_api::types::ExtensionEvent::SessionStart(event) if event.reason==maho_ext_api::types::SessionReason::Reload);
             let now=terminal_now_ms();
-            let on_durability:Arc<dyn Fn()+Send+Sync>={let (sender,monitors,state,wake,last_durable)=(sender.clone(),monitors.clone(),state.clone(),wake.clone(),last_durable.clone());Arc::new(move||crate::extension_state::publish_monitor_wake_state(&sender,&monitors,&state,&wake,&last_durable))};
+            let on_durability:Arc<dyn Fn()+Send+Sync>={let (sender,monitors,state,wake,last_durable,delivery)=(sender.clone(),monitors.clone(),state.clone(),wake.clone(),last_durable.clone(),delivery.clone());Arc::new(move||crate::extension_state::publish_monitor_wake_state(&sender,&monitors,&state,&wake,&last_durable,&delivery))};
             // A reload generation inherits the lease (same pid) and only rebinds the recorder so
             // manifest coverage continues; a fresh generation acquires the lease and restores.
             let mut lifecycle=crate::terminal_state::TerminalStateLifecycle::new(&session_dir,&session_id);
@@ -1535,7 +1541,7 @@ impl Extension for TerminalExtension {
                 let lifecycle = restored_lifecycle.clone();
                 let recorded = restored_recorded.clone();
                 Box::pin(async move {
-                    publish_backgrounds(&backgrounds, &sender);
+                    publish_backgrounds(&backgrounds, &sender, &delivery);
                     let entries = backgrounds
                         .lock()
                         .map_err(|_| ExtensionFailure::new("terminal backgrounds poisoned"))?
@@ -1641,9 +1647,13 @@ impl Extension for TerminalExtension {
                                     id: id.clone(),
                                     description: description.clone(),
                                     started_at_ms,
+                                    auto_detached: details
+                                        .get("auto_detached")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
                                 },
                             );
-                        publish_backgrounds(&backgrounds, &sender);
+                        publish_backgrounds(&backgrounds, &sender, &completion_delivery);
                         crate::run_jobs::record_run_job(
                             &run_ctx,
                             &notifier,
@@ -1758,16 +1768,31 @@ impl Extension for TerminalExtension {
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .as_ref(),
                             );
-                            return tool_result(
+                            // DIVERGENCE(terminal/tools/kill-bash.ts): upstream ignores the abort
+                            // signal. A kill that cannot finish (a stuck teardown) then held the
+                            // turn past its deadline abort; the kill runs on its own task, so an
+                            // abort ends the tool call while the kill still completes.
+                            let (manager, monitors, id) =
+                                (manager.clone(), monitors.clone(), id.map(str::to_owned));
+                            let mut kill = tokio::spawn(async move {
                                 crate::tools::kill_bash::execute_kill_bash_with_monitors(
                                     &manager,
                                     &monitors,
                                     terminal_dir.as_deref(),
-                                    id,
+                                    id.as_deref(),
                                     all,
                                 )
-                                .await,
-                            );
+                                .await
+                            });
+                            return tokio::select! {
+                                joined = &mut kill => tool_result(
+                                    joined.map_err(|error| ToolError::Message(error.to_string()))?,
+                                ),
+                                () = call.signal.cancelled() => Err(ToolError::Message(
+                                    "kill_bash aborted; the kill continues in the background."
+                                        .to_owned(),
+                                )),
+                            };
                         }
                         let mut manager = manager
                             .lock()
@@ -2469,6 +2494,7 @@ mod tests {
             registry.subscribe_state(),
             api,
             Arc::new(tokio::sync::Mutex::new(None)),
+            Arc::default(),
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (_, initial) = events.recv().await.unwrap();
@@ -2718,6 +2744,7 @@ mod tests {
                 id: id1.clone(),
                 description: "test".to_owned(),
                 started_at_ms: 0.0,
+                auto_detached: false,
             },
         );
         let delivery = Arc::new(Mutex::new(Some(crate::notify::NotificationDelivery::Steer)));
@@ -4150,6 +4177,7 @@ mod persistence_tests {
             registry.subscribe_state(),
             api,
             Arc::new(tokio::sync::Mutex::new(None)),
+            Arc::default(),
         );
         let (id, monitor_id) = registry
             .register_persistent_file(
