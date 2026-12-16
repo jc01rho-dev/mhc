@@ -15,8 +15,18 @@ use serde_json::{json, Value};
 const ENGINE: u32 = 9001;
 
 fn session(pid: u32, script: StopPathScript, sink: &RecordingSink) -> Session {
+    session_in_world(pid, ENGINE, script, sink)
+}
+
+/// A session over a fake whose world holds `engine` as the engine's own pid.
+fn session_in_world(
+    pid: u32,
+    engine: u32,
+    script: StopPathScript,
+    sink: &RecordingSink,
+) -> Session {
     let windows = format!(
-        r#"{{"windows":[{{"id":"101","title":"t","app":"Notes","pid":{pid},"x":0,"y":0,"width":800,"height":600,"focused":true,"elevated":null}}],"self_set":[{ENGINE}]}}"#
+        r#"{{"windows":[{{"id":"101","title":"t","app":"Notes","pid":{pid},"x":0,"y":0,"width":800,"height":600,"focused":true,"elevated":null}}],"self_set":[{engine}]}}"#
     );
     let scenario = FakeScenario::from_json(&windows).expect("scenario");
     let backend = FakeBackend::with_parts(scenario, FakeClock::default(), sink.clone());
@@ -104,7 +114,8 @@ fn every_refused_exec_leaves_the_recording_sink_empty() {
 #[test]
 fn a_fake_window_on_the_real_pid_is_not_self() {
     let sink = RecordingSink::default();
-    let mut session = session(std::process::id(), StopPathScript::Live, &sink);
+    let real = std::process::id();
+    let mut session = session_in_world(real, real.wrapping_add(1), StopPathScript::Live, &sink);
     session.open(params(json!({}))).expect("open");
     session.stop_path_start(params(json!({})));
     let typed = session.type_text(params(json!({ "target": "101", "text": "hi" })));
