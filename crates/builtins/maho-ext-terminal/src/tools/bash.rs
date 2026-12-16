@@ -1006,6 +1006,8 @@ mod tests {
         .unwrap();
         assert!(text_of(&started).starts_with("Command running in background with ID: bash_1"));
         assert_eq!(started.details.as_ref().unwrap()["background"], true);
+        // An explicit launch was asked to outlive the turn: it never holds a one-shot run open.
+        assert_eq!(started.details.as_ref().unwrap()["auto_detached"], false);
         // Released only after the call returned: a 10 ms process deadline would long have fired.
         let exit = {
             let mut manager = manager.lock().unwrap();

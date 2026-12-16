@@ -1056,7 +1056,7 @@ impl Extension for TerminalExtension {
             let sender = sender.clone();
             let stepped_aside = stepped_aside.clone();
             let notice_shown = notice_shown.clone();
-            let completion_delivery = completion_delivery.clone();
+            let delivery_state = terminal_state.clone();
             let configuration = configuration.clone();
             api.on(
                 kind,
@@ -1064,7 +1064,7 @@ impl Extension for TerminalExtension {
                     let sender = sender.clone();
                     let stepped_aside = stepped_aside.clone();
                     let notice_shown = notice_shown.clone();
-                    let completion_delivery = completion_delivery.clone();
+                    let delivery_state = delivery_state.clone();
                     let configuration = configuration.clone();
                     Box::pin(async move {
                         let model = match event {
@@ -1109,9 +1109,7 @@ impl Extension for TerminalExtension {
                             notice_shown.store(false, std::sync::atomic::Ordering::SeqCst);
                         }
                         sender.set_active_tools(active)?;
-                        *completion_delivery.lock().map_err(|_| {
-                            ExtensionFailure::new("terminal delivery state poisoned")
-                        })? = crate::notify::get_terminal_notification_delivery(
+                        let delivery = crate::notify::get_terminal_notification_delivery(
                             configuration
                                 .lock()
                                 .map_err(|_| {
@@ -1127,6 +1125,7 @@ impl Extension for TerminalExtension {
                             model.is_some(),
                             false,
                         );
+                        crate::extension_state::set_delivery(&delivery_state, delivery);
                         Ok(EventResult::None)
                     })
                 }),
@@ -1373,6 +1372,7 @@ impl Extension for TerminalExtension {
         let bash_sender = sender.clone();
         let shutdown_sender = sender.clone();
         let lifecycle_delivery = completion_delivery.clone();
+        let lifecycle_state = terminal_state.clone();
         let lifecycle_notifier = notifier.clone();
         let lifecycle_monitors = monitors.clone();
         let lifecycle_configuration = configuration.clone();
@@ -1384,6 +1384,7 @@ impl Extension for TerminalExtension {
                 let monitors = lifecycle_monitors.clone();
                 let sender = start_sender.clone();
                 let lifecycle_delivery = lifecycle_delivery.clone();
+                let lifecycle_state = lifecycle_state.clone();
                 let configuration = lifecycle_configuration.clone();
                 Box::pin(async move {
                     use maho_ext_api::types::{
@@ -1406,10 +1407,7 @@ impl Extension for TerminalExtension {
                         ctx.model.is_some(),
                         false,
                     );
-                    *lifecycle_delivery
-                        .lock()
-                        .map_err(|_| ExtensionFailure::new("terminal delivery state poisoned"))? =
-                        delivery_mode;
+                    crate::extension_state::set_delivery(&lifecycle_state, delivery_mode);
                     notifier
                         .lock()
                         .map_err(|_| ExtensionFailure::new("monitor notifier state poisoned"))?
@@ -1647,10 +1645,7 @@ impl Extension for TerminalExtension {
                                     id: id.clone(),
                                     description: description.clone(),
                                     started_at_ms,
-                                    auto_detached: details
-                                        .get("auto_detached")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false),
+                                    auto_detached: crate::tools::context::auto_detached_of(details),
                                 },
                             );
                         publish_backgrounds(&backgrounds, &sender, &delivery);
@@ -1768,18 +1763,12 @@ impl Extension for TerminalExtension {
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .as_ref(),
                             );
-                            // DIVERGENCE(terminal/tools/kill-bash.ts): upstream ignores the abort
-                            // signal. A kill that cannot finish (a stuck teardown) then held the
-                            // turn past its deadline abort; the kill runs on its own task, so an
-                            // abort ends the tool call while the kill still completes.
+                            // DIVERGENCE(terminal/tools/kill-bash.ts): see `kill_past_abort`.
                             let (manager, monitors, id) =
                                 (manager.clone(), monitors.clone(), id.map(str::to_owned));
-                            let aborted =
-                                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                            let kill_aborted = aborted.clone();
-                            let mut kill = tokio::spawn(async move {
-                                let aborted = kill_aborted;
-                                let result =
+                            return crate::tools::kill_bash::kill_past_abort(
+                                &call.signal,
+                                async move {
                                     crate::tools::kill_bash::execute_kill_bash_with_monitors(
                                         &manager,
                                         &monitors,
@@ -1787,36 +1776,13 @@ impl Extension for TerminalExtension {
                                         id.as_deref(),
                                         all,
                                     )
-                                    .await;
-                                // The call may already have returned on abort: a kill that then fails
-                                // has no caller left to report to, so it is logged here.
-                                if result.is_error == Some(true)
-                                    && aborted.load(std::sync::atomic::Ordering::SeqCst)
-                                {
-                                    let reason = result
-                                        .content
-                                        .iter()
-                                        .map(|part| part.text.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    maho_ext_api::diagnostic(&format!(
-                                        "kill_bash continued after abort failed: {reason}"
-                                    ));
-                                }
-                                result
-                            });
-                            return tokio::select! {
-                                joined = &mut kill => tool_result(
-                                    joined.map_err(|error| ToolError::Message(error.to_string()))?,
-                                ),
-                                () = call.signal.cancelled() => {
-                                    aborted.store(true, std::sync::atomic::Ordering::SeqCst);
-                                    Err(ToolError::Message(
-                                        "kill_bash aborted; the kill continues in the background."
-                                            .to_owned(),
-                                    ))
-                                }
-                            };
+                                    .await
+                                },
+                                Arc::new(maho_ext_api::diagnostic),
+                            )
+                            .await
+                            .map_err(ToolError::Message)
+                            .and_then(tool_result);
                         }
                         let mut manager = manager
                             .lock()

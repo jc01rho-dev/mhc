@@ -249,10 +249,7 @@ fn relay_background(
             started_at_ms,
             // relay_background runs for a session the bash body left running: an explicit
             // `run_in_background` launch or a foreground command that auto-detached.
-            auto_detached: details
-                .get("auto_detached")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            auto_detached: crate::tools::context::auto_detached_of(details),
         }),
     );
     let exit = manager
@@ -571,6 +568,20 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Both relays (this child's and the in-process bash tool) read `auto_detached` from the bash
+    /// result: `false` unless it says the session auto-detached.
+    #[test]
+    fn a_relayed_start_reads_auto_detached_from_the_bash_result() {
+        let of = |value: Value| crate::tools::context::auto_detached_of(value.as_object().unwrap());
+        assert!(of(
+            json!({"bash_id":"bash_1","background":true,"auto_detached":true})
+        ));
+        assert!(!of(
+            json!({"bash_id":"bash_1","background":true,"auto_detached":false})
+        ));
+        assert!(!of(json!({"bash_id":"bash_1","background":true})));
     }
 
     #[test]

@@ -165,9 +165,112 @@ pub async fn execute_kill_bash_with_monitors(
         Err(error) => error_result(error.to_string()),
     }
 }
+/// DIVERGENCE(terminal/tools/kill-bash.ts): upstream ignores the abort signal. A kill that cannot
+/// finish (a stuck teardown) then held the turn past its deadline abort. Here the kill runs on its
+/// own task: an abort ends the call at once while the kill still runs to its end, and a kill that
+/// then fails has no caller left, so it goes to `report`.
+pub async fn kill_past_abort(
+    signal: &maho_tools::definition::AbortSignal,
+    kill: impl std::future::Future<Output = TerminalToolResult> + Send + 'static,
+    report: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
+) -> Result<TerminalToolResult, String> {
+    let mut kill = tokio::spawn(kill);
+    let finished = tokio::select! {
+        biased;
+        joined = &mut kill => Some(joined),
+        () = signal.cancelled() => None,
+    };
+    if let Some(joined) = finished {
+        return joined.map_err(|error| error.to_string());
+    }
+    tokio::spawn(async move {
+        let reason = match kill.await {
+            Ok(result) if result.is_error == Some(true) => result
+                .content
+                .iter()
+                .map(|part| part.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Ok(_) => return,
+            Err(error) => error.to_string(),
+        };
+        report(&format!("kill_bash continued after abort failed: {reason}"));
+    });
+    Err("kill_bash aborted; the kill continues in the background.".to_owned())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    type Report = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+    fn report_channel() -> (Report, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let (sender, reports) = tokio::sync::mpsc::unbounded_channel();
+        let report: Report = std::sync::Arc::new(move |line: &str| {
+            sender.send(line.to_owned()).unwrap();
+        });
+        (report, reports)
+    }
+    /// An abort ends the call at once; the kill, held until then, still stops its session.
+    #[tokio::test]
+    async fn an_aborted_kill_returns_at_once_and_still_stops_the_session() {
+        let (manager, monitors, _terminal) = shared_fixture();
+        let id = manager
+            .lock()
+            .unwrap()
+            .create("sleeper", crate::shared::test_sh_options("read line"))
+            .unwrap();
+        let mut exit = manager.lock().unwrap().get(&id).unwrap().subscribe_exit();
+        let signal = maho_tools::definition::AbortSignal::default();
+        signal.abort();
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let (report, mut reports) = report_channel();
+        let returned = kill_past_abort(
+            &signal,
+            async move {
+                gate.await.unwrap();
+                execute_kill_bash_with_monitors(&manager, &monitors, None, Some(&id), false).await
+            },
+            report,
+        )
+        .await;
+        assert!(returned.is_err());
+        release.send(()).unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            exit.wait_for(Option::is_some),
+        )
+        .await
+        .expect("the session exits")
+        .expect("exit watch stays open");
+        // The ended kill dropped `report` without a line: nothing failed.
+        let reported =
+            tokio::time::timeout(std::time::Duration::from_secs(10), reports.recv()).await;
+        assert_eq!(reported.expect("the detached kill ends"), None);
+    }
+    /// A kill failing after an abort is reported; an unaborted one returns its own result.
+    #[tokio::test]
+    async fn a_kill_that_fails_after_the_abort_is_reported() {
+        let quiet: Report = std::sync::Arc::new(|_: &str| {});
+        let done = kill_past_abort(
+            &maho_tools::definition::AbortSignal::default(),
+            async { error_result("not found") },
+            quiet,
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.is_error, Some(true));
+        let signal = maho_tools::definition::AbortSignal::default();
+        signal.abort();
+        let (fail, failed) = tokio::sync::oneshot::channel::<TerminalToolResult>();
+        let (report, mut reports) = report_channel();
+        let returned = kill_past_abort(&signal, async move { failed.await.unwrap() }, report).await;
+        assert!(returned.is_err());
+        assert!(fail.send(error_result("teardown stuck")).is_ok());
+        let line = tokio::time::timeout(std::time::Duration::from_secs(10), reports.recv())
+            .await
+            .expect("the failure is reported")
+            .expect("report stays open until it is sent");
+        assert!(line.ends_with("teardown stuck"), "{line}");
+    }
     type Shared<T> = std::sync::Arc<std::sync::Mutex<T>>;
     fn shared_fixture() -> (
         Shared<TerminalManager>,

@@ -185,6 +185,41 @@ fn notices_wake(delivery: &Mutex<Option<crate::notify::NotificationDelivery>>) -
         .is_some()
 }
 
+/// Stores the session's completion delivery (`getMode`, resolved on a start or a model select).
+/// Whether notices wake the session sets the `awaitedCount` of both wake sources, so a change that
+/// flips it republishes both; one delivery swapped for another publishes nothing.
+pub fn set_delivery(
+    state: &TerminalExtensionState,
+    next: Option<crate::notify::NotificationDelivery>,
+) {
+    let previous = std::mem::replace(
+        &mut *state
+            .delivery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        next,
+    );
+    if previous.is_some() == next.is_some() {
+        return;
+    }
+    publish_backgrounds(&state.backgrounds, &state.sender, &state.delivery);
+    let registry = state
+        .monitors
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(registry) = registry {
+        publish_monitor_wake_state(
+            &state.sender,
+            &registry,
+            &state.lifecycle,
+            &state.wake_generation,
+            &state.last_durable,
+            &state.delivery,
+        );
+    }
+}
+
 pub fn publish_backgrounds(
     backgrounds: &Backgrounds,
     sender: &ExtensionApi,
@@ -211,8 +246,6 @@ fn background_wake_state(
     items: &[BackgroundSession],
     delivery: &Mutex<Option<crate::notify::NotificationDelivery>>,
 ) -> Value {
-    // Only an auto-detached foreground command is awaited: an explicit `run_in_background` launch
-    // was asked to outlive the turn, so it never holds a one-shot run open.
     let awaited = if notices_wake(delivery) {
         items.iter().filter(|entry| entry.auto_detached).count()
     } else {
@@ -1296,6 +1329,49 @@ mod tests {
                 (monitors, 1, 0),
             ]
         );
+    }
+
+    /// Only a delivery change flipping whether notices wake republishes both `awaitedCount`s.
+    #[tokio::test]
+    async fn a_delivery_flip_republishes_both_awaited_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        *state.monitors.lock().unwrap() = Some(Arc::new(Mutex::new(
+            crate::monitor_registry::MonitorRegistry::new(|_| {}),
+        )));
+        state.backgrounds.lock().unwrap().insert(
+            "bash_1".to_owned(),
+            BackgroundSession {
+                id: "bash_1".to_owned(),
+                description: "wait".to_owned(),
+                started_at_ms: 1.0,
+                auto_detached: true,
+            },
+        );
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let _subscription = state.sender.events.on(
+            crate::shared::WAKE_SOURCE_STATE_EVENT,
+            Arc::new(move |data: &Value| {
+                sender
+                    .send((
+                        data["source"].as_str().unwrap().to_owned(),
+                        data["awaitedCount"].as_u64().unwrap(),
+                    ))
+                    .unwrap()
+            }),
+        );
+        let (background, monitors) = ("terminal-background-sessions", "terminal-monitors");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            set_delivery(&state, Some(crate::notify::NotificationDelivery::Steer));
+            assert_eq!(events.recv().await, Some((background.to_owned(), 1)));
+            assert_eq!(events.recv().await, Some((monitors.to_owned(), 0)));
+            set_delivery(&state, Some(crate::notify::NotificationDelivery::FollowUp));
+            set_delivery(&state, None);
+            assert_eq!(events.recv().await, Some((background.to_owned(), 0)));
+            assert_eq!(events.recv().await, Some((monitors.to_owned(), 0)));
+        })
+        .await
+        .unwrap();
     }
 
     /// The tool context reads the live configuration and session cwd at call time.
