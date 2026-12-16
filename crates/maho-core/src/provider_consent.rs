@@ -77,11 +77,12 @@ pub fn consent_recorded(settings: &SettingsManager, provider: &str) -> bool {
     consent_in(settings.get_global(), provider)
 }
 
+/// (modification time, length, parsed settings) of a global settings file.
+type GlobalSettingsStamp = (std::time::SystemTime, u64, Option<Settings>);
+
 /// Parsed global settings per settings path with the file stamp they were read at.
 static GLOBAL_SETTINGS: std::sync::LazyLock<
-    std::sync::Mutex<
-        std::collections::HashMap<String, (std::time::SystemTime, u64, Option<Settings>)>,
-    >,
+    std::sync::Mutex<std::collections::HashMap<String, GlobalSettingsStamp>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// Runs `check` against the global settings file under `agent_dir`. The file is read and parsed
