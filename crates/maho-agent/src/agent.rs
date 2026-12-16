@@ -696,10 +696,17 @@ impl Agent {
     }
 
     /// Assign `state.messages` only when nothing assigned or appended a message since `revision`
-    /// (from `with_messages_at_revision`); returns whether it did.
-    pub fn set_messages_if_unchanged(&self, revision: u64, messages: Vec<AgentMessage>) -> bool {
+    /// (from `with_messages_at_revision`) and `commit` agrees; returns whether it did. `commit` runs
+    /// under the state lock just before the assignment, so whatever it publishes changes together
+    /// with the transcript for a reader that checks it inside `with_messages`.
+    pub fn set_messages_if_unchanged(
+        &self,
+        revision: u64,
+        messages: Vec<AgentMessage>,
+        commit: impl FnOnce(&AgentState) -> bool,
+    ) -> bool {
         let mut state = lock(&self.inner.state);
-        if state.messages_revision() != revision {
+        if state.messages_revision() != revision || !commit(&state) {
             return false;
         }
         state.set_messages(messages);
@@ -2375,11 +2382,14 @@ mod queue_ownership_tests {
         let revision = agent.with_messages_at_revision(|_, revision| revision);
         // Any assignment between the read and the commit invalidates the read revision.
         agent.set_messages(first.clone());
-        assert!(!agent.set_messages_if_unchanged(revision, derived.clone()));
+        assert!(!agent.set_messages_if_unchanged(revision, derived.clone(), |_| true));
+        assert_eq!(agent.state().messages(), first.as_slice());
+        // A commit the caller declines under the lock leaves the transcript alone.
+        let revision = agent.with_messages_at_revision(|_, revision| revision);
+        assert!(!agent.set_messages_if_unchanged(revision, derived.clone(), |_| false));
         assert_eq!(agent.state().messages(), first.as_slice());
         // A commit against the current revision lands.
-        let revision = agent.with_messages_at_revision(|_, revision| revision);
-        assert!(agent.set_messages_if_unchanged(revision, derived.clone()));
+        assert!(agent.set_messages_if_unchanged(revision, derived.clone(), |_| true));
         assert_eq!(agent.state().messages(), derived.as_slice());
     }
 }

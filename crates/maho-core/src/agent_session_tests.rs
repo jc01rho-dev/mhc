@@ -4225,8 +4225,21 @@ fn tool_result(call_id: &str, text: &str) -> AgentMessage {
 }
 
 /// Every shape `estimate_context_tokens` treats differently: kept and failed tool calls, a failed
-/// turn's usage, a zero usage, images, and messages after the newest usage.
+/// turn's usage, a zero usage, images, messages after the newest usage, and `excludeFromContext`
+/// messages before and after it.
 fn context_estimate_transcript(large: &str) -> Vec<AgentMessage> {
+    let excluded_bash = |timestamp: i64| {
+        session_message_from_value(json!({
+            "role": "bashExecution",
+            "command": "ls",
+            "output": "listing ".repeat(400),
+            "cancelled": false,
+            "truncated": false,
+            "excludeFromContext": true,
+            "timestamp": timestamp
+        }))
+        .expect("bash execution")
+    };
     let image_user = session_message_from_value(json!({
         "role": "user",
         "content": [
@@ -4238,6 +4251,7 @@ fn context_estimate_transcript(large: &str) -> Vec<AgentMessage> {
     .expect("image user");
     vec![
         make_user_message("start", None, None),
+        excluded_bash(1),
         usage_assistant("toolUse", 900, Some("kept")),
         tool_result("kept", "kept output"),
         usage_assistant("error", 5_000, Some("failed")),
@@ -4249,6 +4263,7 @@ fn context_estimate_transcript(large: &str) -> Vec<AgentMessage> {
         make_user_message(large, None, None),
         usage_assistant("stop", 1_200, None),
         tool_result("orphan", "no call declared this"),
+        excluded_bash(4),
         make_user_message(large, None, None),
     ]
 }
@@ -4545,6 +4560,137 @@ async fn offloaded_idle_release_parks_nothing_once_a_run_started_or_a_park_moved
         .await;
     assert_eq!(store.stats().blob_bytes, 0);
     assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+}
+
+/// A run or a park that comes in while the release tokenizes its copy discards that copy at the
+/// commit, so the copy's strings must not reach the session's store or blob directory either.
+#[test]
+fn idle_release_installs_nothing_once_a_run_started_or_a_park_moved_the_generation_mid_walk() {
+    for interruption in ["run", "park", "none"] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+        let large = "i".repeat(40 * 1024);
+        let session = session_with_a_spilled_transcript(&dir, &large);
+        // A string only the tokenized copy carries into the store.
+        session.agent.set_messages(vec![
+            make_user_message(&large, None, None),
+            make_user_message(&"j".repeat(40 * 1024), None, None),
+        ]);
+        let store = session.with_session_manager(|manager| manager.resident_store().clone());
+        let at_install = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (mover, seen, seen_store) = (session.clone(), at_install.clone(), store.clone());
+        IDLE_RELEASE_BEFORE_INSTALL.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                match interruption {
+                    "run" => mover.agent_run_active.store(true, Ordering::SeqCst),
+                    "park" => *lock(&mover.idle_park_generation) += 1,
+                    _ => {}
+                }
+                *seen.borrow_mut() = Some(seen_store.stats());
+            }));
+        });
+
+        let start = session.begin_idle_release();
+        let release = session.prepare_idle_release(&start, true);
+        let at_install = at_install.borrow_mut().take().expect("the hook ran");
+        if interruption == "none" {
+            assert!(release.is_some());
+            assert_ne!(
+                store.stats(),
+                at_install,
+                "control: the install spills the copy"
+            );
+        } else {
+            assert!(release.is_none(), "{interruption}");
+            assert_eq!(store.stats(), at_install, "{interruption}");
+        }
+    }
+}
+
+/// A run that starts after the release's walk but before its commit owns the transcript: the
+/// commit rechecks idleness under the agent state lock and leaves the transcript untokenized.
+#[tokio::test]
+async fn offloaded_idle_release_is_discarded_when_a_run_starts_right_before_the_commit() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "s".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    let runtime_generation = session.monitor_generation.load(Ordering::SeqCst);
+    let epoch = session.settlement_epoch.load(Ordering::SeqCst);
+    let runner = session.clone();
+    IDLE_RELEASE_BEFORE_COMMIT.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            runner.agent_run_active.store(true, Ordering::SeqCst);
+        }));
+    });
+
+    let start = session.begin_idle_release();
+    let idle = session.clone();
+    session
+        .release_idle_runtime_messages_offloaded(start, move || {
+            idle.settled_idle_unlocked(runtime_generation, epoch)
+        })
+        .await;
+    assert!(!session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(raw_first_user_text(&session), large);
+
+    // Control: once the run is over, the same check lets the release commit.
+    session.agent_run_active.store(false, Ordering::SeqCst);
+    let start = session.begin_idle_release();
+    let idle = session.clone();
+    session
+        .release_idle_runtime_messages_offloaded(start, move || {
+            idle.settled_idle_unlocked(runtime_generation, epoch)
+        })
+        .await;
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+}
+
+/// A local `/fork` of a compaction-trimmed mirror copies the persisted branch: before
+/// `firstKeptEntryId` it forks at the persisted parent, and an entry the trim dropped forks too.
+#[tokio::test]
+async fn fork_of_a_compaction_trimmed_mirror_copies_the_persisted_branch() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let id = |entry: &Value| entry["id"].as_str().expect("id").to_owned();
+    for include_entry in [false, true] {
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        let old =
+            manager.append_message(json!({ "role": "user", "content": "old", "timestamp": 1 }));
+        let reply = manager.append_message(json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "reply" }],
+            "api": "faux",
+            "provider": "faux",
+            "model": "faux-1",
+            "usage": maho_ai::types::Usage::default(),
+            "stopReason": "stop",
+            "timestamp": 2
+        }));
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 3 }));
+        manager.append_compaction("digest", &id(&kept), 10, None, None, None);
+        manager.append_message(json!({ "role": "user", "content": "after", "timestamp": 4 }));
+        assert!(!manager.contains_entry(&id(&old)), "the compaction trims");
+        let session = test_session_with_manager(manager);
+
+        let (target, expected) = if include_entry {
+            (&old, vec![id(&old)])
+        } else {
+            (&kept, vec![id(&old), id(&reply)])
+        };
+        let result = session
+            .fork(&id(target), include_entry)
+            .await
+            .expect("fork");
+        assert!(!result.cancelled);
+        let forked: Vec<String> = session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .map(id)
+            .collect();
+        assert_eq!(forked, expected, "include_entry {include_entry}");
+    }
 }
 
 #[test]

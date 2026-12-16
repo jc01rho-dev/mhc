@@ -5080,6 +5080,10 @@ thread_local! {
     /// the tokenized copy, so a test can force a park into that window.
     static IDLE_RELEASE_BEFORE_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Runs once inside `prepare_idle_release`, between tokenizing the copy and installing its
+    /// strings into the session's store.
+    static IDLE_RELEASE_BEFORE_INSTALL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 type ToolChildHostTargets = Arc<
@@ -16090,14 +16094,17 @@ impl AgentSession {
             };
             let entries = match leaf.as_deref() {
                 None => Vec::new(),
-                Some(_) if include_entry && !path.is_empty() => path,
                 Some(id) => {
-                    let parent_path = manager.full_branch(id);
-                    if parent_path.is_empty() {
+                    let full = if include_entry {
+                        path
+                    } else {
+                        manager.full_branch(id)
+                    };
+                    if full.is_empty() {
                         // In neither history (a broken parent chain): the resident walk, as before.
                         manager.branch(Some(id))
                     } else {
-                        parent_path
+                        full
                     }
                 }
             };
@@ -18758,7 +18765,8 @@ impl AgentSession {
     // deep-clone the whole agent state and then the transcript for each of these reads. Resident
     // tokens are hydrated on the one message returned, so the value is identical.
     pub fn last_runtime_assistant(&self) -> Option<AssistantMessage> {
-        let (latest, empty) = self.agent.with_messages(|messages| {
+        // The flag is read under the lock it changes under, so it describes the message read.
+        let (latest, empty, tokenized) = self.agent.with_messages(|messages| {
             (
                 messages
                     .iter()
@@ -18766,9 +18774,10 @@ impl AgentSession {
                     .find(|message| message.as_assistant().is_some())
                     .cloned(),
                 messages.is_empty(),
+                self.runtime_messages_tokenized.load(Ordering::SeqCst),
             )
         });
-        if !self.runtime_messages_tokenized.load(Ordering::SeqCst) {
+        if !tokenized {
             return latest
                 .as_ref()
                 .and_then(AgentMessage::as_assistant)
@@ -18834,7 +18843,7 @@ impl AgentSession {
     fn release_idle_runtime_messages(&self) {
         let start = self.begin_idle_release();
         if let Some(release) = self.prepare_idle_release(&start, false) {
-            self.commit_idle_release(start.park_generation, release);
+            self.commit_idle_release(start.park_generation, release, |_| true);
         }
         maho_tool_child::allocator::reclaim_unused_heap();
     }
@@ -18855,8 +18864,9 @@ impl AgentSession {
     ///
     /// Those steps walk the whole session and transcript and write one blob file per spilled string;
     /// on the run-settlement path they used to hold the interactive thread. The commit stays on the
-    /// caller's thread, and is dropped when `still_idle` no longer holds once the blocking task is
-    /// back: a run that started meanwhile owns the transcript. The park generation and the
+    /// caller's thread, and is dropped unless `still_idle` holds and the agent is not streaming at
+    /// the commit itself, under the agent state lock (so `still_idle` must take no lock): a run that
+    /// started meanwhile owns the transcript. The park generation and the
     /// transcript revision guard the commit exactly as in the inline release. The walk itself is
     /// skipped once a run started, a park moved the generation, or another session opened.
     // PERF-DIVERGENCE(senpi agent-session.ts _emitAgentIdleAfterDeferredTurns): upstream releases
@@ -18865,15 +18875,17 @@ impl AgentSession {
     async fn release_idle_runtime_messages_offloaded(
         &self,
         start: IdleReleaseStart,
-        still_idle: impl Fn() -> bool,
+        still_idle: impl FnOnce() -> bool,
     ) {
         let session = self.clone();
         let park_generation = start.park_generation;
         let prepared =
             tokio::task::spawn_blocking(move || session.prepare_idle_release(&start, true)).await;
         match prepared {
-            Ok(Some(release)) if still_idle() => self.commit_idle_release(park_generation, release),
-            Ok(_) => {}
+            Ok(Some(release)) => self.commit_idle_release(park_generation, release, |state| {
+                !state.is_streaming && still_idle()
+            }),
+            Ok(None) => {}
             // The inline release would have panicked on this thread; keep that. A cancelled task
             // only happens while the runtime shuts down, when there is nothing left to release.
             Err(error) => {
@@ -18906,23 +18918,22 @@ impl AgentSession {
         start: &IdleReleaseStart,
         after_run: bool,
     ) -> Option<IdleRelease> {
-        let store = {
+        let spilled = {
             // The lock order of `park_idle_child_memory`: the park generation, then the manager.
             let generation = lock(&self.idle_park_generation);
             self.with_session_manager_mut(|manager| {
-                if self.lifecycle_disposed.load(Ordering::SeqCst)
-                    || manager.session_id() != start.session_id
-                    || *generation != start.park_generation
-                    || (after_run && self.agent_run_active.load(Ordering::SeqCst))
-                {
-                    return None;
+                if !self.idle_release_open(manager, *generation, start, after_run) {
+                    return false;
                 }
                 let _ = manager.park_idle_memory();
-                let store = manager.resident_store().clone();
+                let store = manager.resident_store();
                 store.spill_resident();
-                (store.stats().evicted_count > 0).then_some(store)
+                store.stats().evicted_count > 0
             })
-        }?;
+        };
+        if !spilled {
+            return None;
+        }
         let (revision, snapshot) = self
             .agent
             .with_messages_at_revision(|messages, revision| (revision, messages.to_vec()));
@@ -18937,16 +18948,23 @@ impl AgentSession {
             .into_iter()
             .map(|message| externalize_idle_message(&staging, message))
             .collect();
-        let installed = self.with_session_manager(|manager| {
-            if self.lifecycle_disposed.load(Ordering::SeqCst)
-                || manager.session_id() != start.session_id
-            {
-                return false;
-            }
-            store.absorb(&staging);
-            store.spill_resident();
-            true
-        });
+        #[cfg(test)]
+        if let Some(hook) = IDLE_RELEASE_BEFORE_INSTALL.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+        // The same checks as the park: a run or park since then discards this copy at the commit,
+        // so its strings must not be spilled under the lock the UI reads.
+        let installed = {
+            let generation = lock(&self.idle_park_generation);
+            self.with_session_manager(|manager| {
+                let open = self.idle_release_open(manager, *generation, start, after_run);
+                if open {
+                    manager.resident_store().absorb(&staging);
+                    manager.resident_store().spill_resident();
+                }
+                open
+            })
+        };
         let fingerprint_after = message_fingerprint(messages.last());
         installed.then_some(IdleRelease {
             revision,
@@ -18956,23 +18974,52 @@ impl AgentSession {
         })
     }
 
-    /// Install a prepared release unless a park or any transcript change came in between.
-    fn commit_idle_release(&self, park_generation: u64, release: IdleRelease) {
+    /// Whether a release `start` began may still park and spill (see `prepare_idle_release`), read
+    /// under the park generation and session manager locks.
+    fn idle_release_open(
+        &self,
+        manager: &SessionManager,
+        generation: u64,
+        start: &IdleReleaseStart,
+        after_run: bool,
+    ) -> bool {
+        !self.lifecycle_disposed.load(Ordering::SeqCst)
+            && manager.session_id() == start.session_id
+            && generation == start.park_generation
+            && !(after_run && self.agent_run_active.load(Ordering::SeqCst))
+    }
+
+    /// Install a prepared release unless a park or any transcript change came in between, or
+    /// `still_idle` declines it under the agent state lock.
+    fn commit_idle_release(
+        &self,
+        park_generation: u64,
+        release: IdleRelease,
+        still_idle: impl FnOnce(&AgentState) -> bool,
+    ) {
         #[cfg(test)]
         if let Some(hook) = IDLE_RELEASE_BEFORE_COMMIT.with(|slot| slot.borrow_mut().take()) {
             hook();
         }
         {
             let generation = lock(&self.idle_park_generation);
-            if *generation != park_generation
-                || !self
-                    .agent
-                    .set_messages_if_unchanged(release.revision, release.messages)
-            {
+            // The flag flips under the agent state lock with the transcript it describes.
+            let committed = *generation == park_generation
+                && self.agent.set_messages_if_unchanged(
+                    release.revision,
+                    release.messages,
+                    |state| {
+                        let idle = still_idle(state);
+                        if idle {
+                            self.runtime_messages_tokenized
+                                .store(true, Ordering::SeqCst);
+                        }
+                        idle
+                    },
+                );
+            if !committed {
                 return;
             }
-            self.runtime_messages_tokenized
-                .store(true, Ordering::SeqCst);
         }
         // Tokens stand for the same strings, so the usage cached for the transcript just replaced
         // still holds; only the fingerprint, which measures string lengths, moved. Re-keying it
@@ -18991,9 +19038,11 @@ impl AgentSession {
             let parked = self.with_session_manager_mut(|manager| manager.park_idle_memory());
             if parked {
                 *generation += 1;
-                self.agent.set_messages(Vec::new());
+                // Flag first: a reader may see it beside the full transcript, never miss it beside
+                // the emptied one.
                 self.runtime_messages_tokenized
                     .store(true, Ordering::SeqCst);
+                self.agent.set_messages(Vec::new());
             }
             parked
         };
@@ -22249,9 +22298,16 @@ impl AgentSession {
     /// session, restarted its runtime, or started streaming, a run or other session work since.
     fn settled_idle(&self, runtime_generation: u64, epoch: u64) -> bool {
         !self.state().disposed
+            && !self.is_streaming()
+            && self.settled_idle_unlocked(runtime_generation, epoch)
+    }
+
+    /// `settled_idle` without its locked reads (`lifecycle_disposed` is set with `disposed`; the
+    /// caller reads `is_streaming` itself), for a recheck under the agent state lock.
+    fn settled_idle_unlocked(&self, runtime_generation: u64, epoch: u64) -> bool {
+        !self.lifecycle_disposed.load(Ordering::SeqCst)
             && self.monitor_generation.load(Ordering::SeqCst) == runtime_generation
             && self.settlement_epoch.load(Ordering::SeqCst) == epoch
-            && !self.is_streaming()
             && !self.agent_run_active.load(Ordering::SeqCst)
             && !self.work_barrier.has_active_work()
     }
@@ -22319,7 +22375,7 @@ impl AgentSession {
                 // while the release runs, and a run that does start makes it discard its result.
                 session
                     .release_idle_runtime_messages_offloaded(start, || {
-                        session.settled_idle(runtime_generation, epoch)
+                        session.settled_idle_unlocked(runtime_generation, epoch)
                     })
                     .await;
             }
@@ -26333,15 +26389,14 @@ impl AgentSession {
     // the port used to copy, hydrate and serialize the whole transcript on every cache miss, i.e.
     // after every message on the footer path. It now serializes only the trailing messages.
     fn estimate_runtime_context_tokens(&self) -> u64 {
-        let tokenized = self.runtime_messages_tokenized.load(Ordering::SeqCst);
-        let tail = if tokenized && self.agent_run_active.load(Ordering::SeqCst) {
-            None
-        } else {
-            self.agent.with_messages(|messages| {
-                (!tokenized || !messages.is_empty()).then(|| context_token_tail(messages))
-            })
-        };
-        let Some(tail) = tail else {
+        // The flag is read under the lock it changes under, so it describes the messages read.
+        let tail = self.agent.with_messages(|messages| {
+            let tokenized = self.runtime_messages_tokenized.load(Ordering::SeqCst);
+            let rebuilt =
+                tokenized && (messages.is_empty() || self.agent_run_active.load(Ordering::SeqCst));
+            (!rebuilt).then(|| (tokenized, context_token_tail(messages)))
+        });
+        let Some((tokenized, tail)) = tail else {
             return crate::compaction::estimate_context_tokens(&self.runtime_context_values())
                 .tokens;
         };
