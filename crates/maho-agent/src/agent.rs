@@ -612,6 +612,15 @@ impl Agent {
         !lock(&self.inner.state).messages().is_empty()
     }
 
+    /// Read the transcript under the lock without cloning the rest of the state.
+    ///
+    /// `state()` deep-clones the whole `AgentState`; a reader that needs one message, or only the
+    /// message list, borrows it here instead.
+    pub fn with_messages<T>(&self, read: impl FnOnce(&[AgentMessage]) -> T) -> T {
+        let state = lock(&self.inner.state);
+        read(state.messages())
+    }
+
     /// `state.isStreaming || state.pendingToolCalls.size > 0`, read under one lock.
     pub fn is_streaming_or_has_pending_tool_calls(&self) -> bool {
         let state = lock(&self.inner.state);

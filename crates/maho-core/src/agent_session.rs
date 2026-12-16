@@ -124,8 +124,8 @@ use maho_agent::types::{AgentMessage, AgentState, AgentTool, AgentToolResult};
 use maho_ai::model::Model;
 use maho_ai::models::models_are_equal;
 use maho_ai::types::{
-    ImageContent, ModelThinkingLevel, ProviderEnv, ProviderHeaders, ServiceTierPreference,
-    StopReason, ThinkingLevel, ThinkingSelection,
+    AssistantMessage, ImageContent, ModelThinkingLevel, ProviderEnv, ProviderHeaders,
+    ServiceTierPreference, StopReason, ThinkingLevel, ThinkingSelection,
 };
 use maho_ext_api::{
     AgentSessionEvent, CompactionRejectionCause, ExtensionError, ExtensionMode, ExtensionUi,
@@ -12912,13 +12912,7 @@ impl AgentSession {
     /// (`_enforceCompactionBeforeProvider`): the latest assistant still overflowed, so compact once
     /// before admitting the prompt. Returns whether the overflow route handled admission.
     async fn check_pre_prompt_overflow(&self) -> Result<bool, String> {
-        let Some(message) = self
-            .messages()
-            .iter()
-            .rev()
-            .find_map(AgentMessage::as_assistant)
-            .cloned()
-        else {
+        let Some(message) = self.last_runtime_assistant() else {
             return Ok(false);
         };
         let model = self.model();
@@ -13140,11 +13134,8 @@ impl AgentSession {
             return;
         }
         let Some(final_error) = self
-            .messages()
-            .iter()
-            .rev()
-            .find_map(AgentMessage::as_assistant)
-            .and_then(|message| message.error_message.clone())
+            .last_runtime_assistant()
+            .and_then(|message| message.error_message)
         else {
             return;
         };
@@ -13164,13 +13155,7 @@ impl AgentSession {
         let mut overflow_compacted = false;
         'turn: loop {
             self.agent.wait_for_idle().await;
-            let Some(message) = self
-                .messages()
-                .iter()
-                .rev()
-                .find_map(AgentMessage::as_assistant)
-                .cloned()
-            else {
+            let Some(message) = self.last_runtime_assistant() else {
                 return Ok(());
             };
             let assistant_pending_persistence = {
@@ -18597,7 +18582,8 @@ impl AgentSession {
     /// post-Enter freeze, which is why prompt paths await `hydrate_runtime_messages_for_run_offloaded`
     /// instead of calling this inline.
     fn rehydrate_parked_transcript(&self) {
-        let messages = self.materialize_resident_messages(self.agent.state().messages().to_vec());
+        let messages =
+            self.materialize_resident_messages(self.agent.with_messages(<[AgentMessage]>::to_vec));
         self.agent.set_messages(messages);
     }
 
@@ -18615,7 +18601,7 @@ impl AgentSession {
         }
         let session = self.clone();
         let rehydrated = tokio::task::spawn_blocking(move || {
-            let messages = session.agent.state().messages().to_vec();
+            let messages = session.agent.with_messages(<[AgentMessage]>::to_vec);
             session.materialize_resident_messages(messages)
         })
         .await;
@@ -18633,20 +18619,58 @@ impl AgentSession {
     fn runtime_messages(&self) -> Vec<AgentMessage> {
         if !self.agent_run_active.load(Ordering::SeqCst) {
             if self.runtime_messages_tokenized.load(Ordering::SeqCst) {
-                return self.materialize_resident_messages(self.agent.state().messages().to_vec());
+                return self.materialize_resident_messages(
+                    self.agent.with_messages(<[AgentMessage]>::to_vec),
+                );
             }
-            return self.agent.state().messages().to_vec();
+            return self.agent.with_messages(<[AgentMessage]>::to_vec);
         }
         if self
             .runtime_messages_tokenized
             .swap(false, Ordering::SeqCst)
         {
-            let messages =
-                self.materialize_resident_messages(self.agent.state().messages().to_vec());
+            let messages = self
+                .materialize_resident_messages(self.agent.with_messages(<[AgentMessage]>::to_vec));
             self.agent.set_messages(messages.clone());
             return messages;
         }
-        self.agent.state().messages().to_vec()
+        self.agent.with_messages(<[AgentMessage]>::to_vec)
+    }
+
+    /// The newest assistant of `runtime_messages()`, copying only that message.
+    // PERF-DIVERGENCE(senpi agent-session.ts): upstream scans the live array; the port used to
+    // deep-clone the whole agent state and then the transcript for each of these reads. Resident
+    // tokens are hydrated on the one message returned, so the value is identical.
+    fn last_runtime_assistant(&self) -> Option<AssistantMessage> {
+        let (latest, empty) = self.agent.with_messages(|messages| {
+            (
+                messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.as_assistant().is_some())
+                    .cloned(),
+                messages.is_empty(),
+            )
+        });
+        if !self.runtime_messages_tokenized.load(Ordering::SeqCst) {
+            return latest
+                .as_ref()
+                .and_then(AgentMessage::as_assistant)
+                .cloned();
+        }
+        // A parked child transcript is empty and rebuilt from the session context.
+        if empty {
+            return self
+                .runtime_messages()
+                .iter()
+                .rev()
+                .find_map(AgentMessage::as_assistant)
+                .cloned();
+        }
+        self.materialize_resident_messages(vec![latest?])
+            .first()
+            .and_then(AgentMessage::as_assistant)
+            .cloned()
     }
 
     /// Masks filled secrets in the conversation a provider request is built from (senpi#7945).
