@@ -253,7 +253,8 @@ pub fn transform_messages_with_sources(
                                 continue;
                             }
                             // SAFETY-DIVERGENCE(transform-messages.ts): upstream replays another
-                            // model's reasoning as plain assistant text; mhc drops it. Sent as an
+                            // model's reasoning as plain assistant text (except for Google targets
+                            // since senpi#8812); mhc drops it for every target. Sent as an
                             // assistant turn, that text reads as forged chain-of-thought/prefill
                             // to Claude 5.5, which refuses with output=0 (stop_reason refusal,
                             // surfaced as content_filter) after any mid-session model switch.
