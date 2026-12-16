@@ -15,7 +15,7 @@ use crate::settings::{Lineage, TASK_ID_ENV, TaskSettings, can_spawn_at_depth};
 use crate::summary::status_line;
 use maho_ext_api::{
     CustomMessage, DeliverAs, Extension, ExtensionApi, NotificationType, SendMessageOptions,
-    ToolCall, ToolContent, ToolDefinition, ToolError, ToolResult,
+    ToolCall, ToolContent, ToolContext, ToolDefinition, ToolError, ToolResult,
 };
 use maho_lsp::hooks::HookChain;
 use serde_json::{Value, json};
@@ -383,6 +383,14 @@ struct CallInfo {
     parent_model: Option<String>,
 }
 
+/// The project trust a tool context reports, when it is the session's extension context.
+fn project_trust_of(context: &dyn ToolContext) -> Option<bool> {
+    context
+        .as_any()?
+        .downcast_ref::<maho_ext_api::ExtensionContext>()
+        .map(maho_ext_api::ExtensionContext::is_project_trusted)
+}
+
 fn call_info(call: &ToolCall<'_>, fallback_cwd: &Path) -> CallInfo {
     match call.context {
         Some(context) => CallInfo {
@@ -690,8 +698,8 @@ fn define(
             let shared = Arc::clone(&shared);
             // Every tool call carries the session's context, so its trust is recorded here, before
             // the agent list is read.
-            if let Some(context) = call.context {
-                shared.observe_trust(context.is_project_trusted());
+            if let Some(trusted) = call.context.and_then(project_trust_of) {
+                shared.observe_trust(trusted);
             }
             let info = call_info(&call, &shared.cwd);
             let params = call.params.clone();
