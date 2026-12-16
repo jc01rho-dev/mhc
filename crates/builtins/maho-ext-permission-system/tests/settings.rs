@@ -414,23 +414,36 @@ fn an_untrusted_projects_unparsable_settings_are_ignored_with_a_notice() {
             resolved
                 .notice
                 .as_deref()
-                .is_some_and(|notice| notice.starts_with(
+                .is_some_and(|notice| (notice.starts_with(
                     "Project permission setting ignored because the project is not trusted: "
-                )),
+                ) || notice.starts_with(
+                    "Permission rules with an unknown action were treated as \"ask\""
+                )) && notice.contains("bash")),
             "{project}: {:?}",
             resolved.notice
         );
-        assert!(
-            resolve_permission_config_for(
-                &manager(json!({"permissionPreset":"workspace"}), project.clone()),
-                &[],
-                "/home/user",
-                None,
-                true,
-            )
-            .is_err(),
-            "a trusted project's {project} still fails"
+        // A trusted project's settings are honoured: a bogus preset still fails, while a non-canonical action
+        // fails closed to ask instead (senpi#8338).
+        let trusted = resolve_permission_config_for(
+            &manager(json!({"permissionPreset":"workspace"}), project.clone()),
+            &[],
+            "/home/user",
+            None,
+            true,
         );
+        if project.get("permission").is_some() {
+            let trusted = trusted.expect("a trusted project's action is not fatal");
+            assert_eq!(
+                evaluate("bash", "ls", &[&trusted.rules]).action,
+                Action::Ask,
+                "{project}"
+            );
+        } else {
+            assert!(
+                trusted.is_err(),
+                "a trusted project's {project} still fails"
+            );
+        }
     }
 }
 #[test]
@@ -618,7 +631,8 @@ fn the_persons_cli_rules_still_decide_over_an_untrusted_projects_deny() {
 fn a_non_canonical_action_fails_closed_to_ask_with_a_notice() {
     for value in [json!("Allow"), json!(true), json!("allow ")] {
         let loaded = clamped(
-            json!({"permissionPreset":"read-only","permission":{"bash":{"*":"Allow"}}}),
+            // The same value as a top-level action and as a pattern action, so both shapes are covered.
+            json!({"permissionPreset":"read-only","permission":{"bash":value}}),
             json!({}),
             true,
         );
