@@ -113,6 +113,7 @@ fn cli_overrides() {
     let root = tempfile::tempdir().expect("dir");
     let cli = vec![Rule {
         preset: false,
+        narrow_only: false,
         permission: "bash".into(),
         pattern: "rm *".into(),
         action: Action::Deny,
@@ -139,6 +140,7 @@ fn scope_precedence() {
     let root = tempfile::tempdir().expect("dir");
     let cli = vec![Rule {
         preset: false,
+        narrow_only: false,
         permission: "bash".into(),
         pattern: "rm *".into(),
         action: Action::Deny,
@@ -541,4 +543,128 @@ fn presets_within_is_a_partial_order() {
         PermissionPresetName::AcceptEdits,
         PermissionPresetName::Auto
     ));
+}
+
+/// senpi#8333: an untrusted project's rules may only narrow. Its allow rules are dropped and named, its ask and deny
+/// rules apply only where stricter than the person's layers, and a trusted project keeps every rule.
+#[test]
+fn an_untrusted_projects_ask_cannot_loosen_the_persons_deny() {
+    let loaded = clamped(
+        json!({"permissionPreset":"workspace","permission":{"bash":"deny"}}),
+        json!({"permission":{"bash":"ask"}}),
+        false,
+    );
+    assert_eq!(
+        evaluate("bash", "rm -rf /", &[&loaded.rules]).action,
+        Action::Deny
+    );
+    assert!(
+        maho_ext_permission_system::config::disabled(&["bash".to_string()], &loaded.rules)
+            .contains("bash")
+    );
+}
+#[test]
+fn an_untrusted_projects_ask_still_narrows_a_preset_allow() {
+    let loaded = clamped(
+        json!({"permissionPreset":"workspace"}),
+        json!({"permission":{"bash":"ask"}}),
+        false,
+    );
+    assert_eq!(evaluate("bash", "ls", &[&loaded.rules]).action, Action::Ask);
+    assert_eq!(loaded.notice, None);
+}
+#[test]
+fn a_trusted_projects_ask_still_replaces_the_persons_deny() {
+    let loaded = clamped(
+        json!({"permissionPreset":"workspace","permission":{"bash":"deny"}}),
+        json!({"permission":{"bash":"ask"}}),
+        true,
+    );
+    assert_eq!(evaluate("bash", "ls", &[&loaded.rules]).action, Action::Ask);
+    assert!(
+        !maho_ext_permission_system::config::disabled(&["bash".to_string()], &loaded.rules)
+            .contains("bash")
+    );
+}
+#[test]
+fn the_persons_cli_rules_still_decide_over_an_untrusted_projects_deny() {
+    let root = tempfile::tempdir().expect("dir");
+    let cli = vec![Rule {
+        preset: false,
+        narrow_only: false,
+        permission: "bash".into(),
+        pattern: "*".into(),
+        action: Action::Allow,
+    }];
+    let (loaded, _) = load_permission_settings_for(
+        &manager(json!({}), json!({"permission":{"bash":"deny"}})),
+        &cli,
+        root.path(),
+        (root.path(), "/home/user"),
+        None,
+        false,
+    )
+    .expect("settings");
+    assert_eq!(
+        evaluate("bash", "ls", &[&loaded.rules]).action,
+        Action::Allow
+    );
+    assert!(
+        !maho_ext_permission_system::config::disabled(&["bash".to_string()], &loaded.rules)
+            .contains("bash")
+    );
+}
+#[test]
+fn a_non_canonical_action_fails_closed_to_ask_with_a_notice() {
+    for value in [json!("Allow"), json!(true), json!("allow ")] {
+        let loaded = clamped(
+            json!({"permissionPreset":"read-only","permission":{"bash":{"*":"Allow"}}}),
+            json!({}),
+            true,
+        );
+        assert_eq!(
+            evaluate("bash", "ls", &[&loaded.rules]).action,
+            Action::Ask,
+            "{value}"
+        );
+        let notice = loaded.notice.expect("notice");
+        assert!(notice.contains("global bash"), "{notice}");
+        assert!(notice.contains(&value.to_string()), "{notice}");
+    }
+}
+#[test]
+fn a_trusted_projects_non_canonical_action_fails_closed_too() {
+    let loaded = clamped(
+        json!({"permissionPreset":"read-only"}),
+        json!({"permission":{"bash":{"*":true}}}),
+        true,
+    );
+    assert_eq!(evaluate("bash", "ls", &[&loaded.rules]).action, Action::Ask);
+    assert!(
+        loaded
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("project bash"))
+    );
+}
+#[test]
+fn a_trusted_projects_canonical_rules_keep_their_actions() {
+    let loaded = clamped(
+        json!({"permissionPreset":"read-only"}),
+        json!({"permission":{"bash":{"*":"allow","rm *":"deny","git *":"ask"}}}),
+        true,
+    );
+    assert_eq!(
+        evaluate("bash", "ls", &[&loaded.rules]).action,
+        Action::Allow
+    );
+    assert_eq!(
+        evaluate("bash", "rm -rf x", &[&loaded.rules]).action,
+        Action::Deny
+    );
+    assert_eq!(
+        evaluate("bash", "git push", &[&loaded.rules]).action,
+        Action::Ask
+    );
+    assert_eq!(loaded.notice, None);
 }
