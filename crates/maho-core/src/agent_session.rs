@@ -152,6 +152,11 @@ use crate::utils::tool_result_images::normalize_tool_result_images;
 /// Sample eval-cell call for an eval-only tool, using the argument name that tool actually takes.
 const EVAL_ONLY_TOOL_NAMES: [&str; 2] = ["workflow", "monitor"];
 
+/// How long `execute_tool` lets a tool run on after its abort signal fires, so the tool's own
+/// cancellation runs (the `task` tool cancels the runs it started there) before its future is
+/// dropped. A tool that never observes the signal is dropped when the grace ends.
+const TOOL_CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Live per-session MCP wire-status channel on the extension bus (native payload, no JSON).
 pub const MCP_WIRE_STATUS_CHANGED_EVENT: &str = "senpi.rpc.mcp_wire_status.changed";
 
@@ -20386,9 +20391,12 @@ impl AgentSession {
         let mut result = if let Some(signal) = execution_signal {
             tokio::select! {
                 biased;
-                () = signal.cancelled() => return Err(ExecuteToolError { code: "blocked".into(), tool_name: tool_name.into(),
-                    message: "Tool execution cancelled".into(), active_tools }),
-                result = execution => result,
+                () = signal.cancelled() => {
+                    let _ = tokio::time::timeout(TOOL_CANCEL_GRACE, &mut execution).await;
+                    return Err(ExecuteToolError { code: "blocked".into(), tool_name: tool_name.into(),
+                        message: "Tool execution cancelled".into(), active_tools });
+                }
+                result = &mut execution => result,
             }
         } else { execution.await };
         if let Some(stage) = &stage {
