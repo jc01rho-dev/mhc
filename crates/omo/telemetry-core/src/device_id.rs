@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 
 use sha2::Digest;
 use sha2::Sha256;
+use utils::process_tree::ProcessTreeRunOptions;
+use utils::process_tree::run_process_with_tree_timeout;
 
 use crate::types::TelemetryEnv;
 
@@ -19,6 +21,11 @@ pub const TELEMETRY_DEVICE_ID_ENV: &str = "OMO_TELEMETRY_DEVICE_ID";
 const DEVICE_HASH_DOMAIN: &str = "omo:device:v1\u{0}";
 const DISABLE_VALUES: [&str; 5] = ["0", "false", "no", "none", "off"];
 const LINUX_MACHINE_ID_FILES: [&str; 2] = ["/etc/machine-id", "/var/lib/dbus/machine-id"];
+/// A slow or stuck `ioreg`/`reg` never holds a send: past this bound the child tree is killed and
+/// the ping falls back to the install id (upstream `COMMAND_TIMEOUT_MS`).
+const COMMAND_TIMEOUT_MS: u64 = 2_000;
+const COMMAND_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+const COMMAND_TERMINATION_GRACE_MS: u64 = 100;
 
 /// Reads a file's text; `None` when it cannot be read.
 pub type ReadFileFn = dyn Fn(&str) -> Option<String>;
@@ -58,14 +65,28 @@ fn os_read_file(path: &str) -> Option<String> {
 }
 
 fn os_run_command(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program)
-        .args(args)
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    run_bounded_command(program, args, COMMAND_TIMEOUT_MS)
+}
+
+/// Trimmed stdout of a zero exit; `None` when the command cannot start, fails, overflows the
+/// output cap or outlives `timeout_ms` (its process tree is then terminated).
+fn run_bounded_command(program: &str, args: &[&str], timeout_ms: u64) -> Option<String> {
+    let result = run_process_with_tree_timeout(&ProcessTreeRunOptions {
+        command: program.to_string(),
+        args: args.iter().map(|arg| (*arg).to_string()).collect(),
+        cwd: std::env::current_dir().unwrap_or_else(|_| ".".into()),
+        // `vars()` panics on a non-UTF-8 variable; a best-effort read only skips it.
+        env: std::env::vars_os()
+            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+            .collect(),
+        max_buffer: COMMAND_MAX_OUTPUT_BYTES,
+        timeout_ms,
+        termination_grace_ms: Some(COMMAND_TERMINATION_GRACE_MS),
+        termination_wait_ms: None,
+        on_termination_report: None,
+    });
+    (!result.timed_out && result.signal.is_none() && result.exit_code == 0)
+        .then(|| result.stdout.trim().to_string())
 }
 
 /// Trimmed, lower-cased, matching `pattern`, and not an all-zero id: a cloned or unprovisioned
@@ -101,26 +122,48 @@ fn is_uuid(value: &str) -> bool {
             .all(|(group, length)| is_lower_hex(group, length))
 }
 
-/// `"IOPlatformUUID" = "<uuid>"` out of an `ioreg -rd1 -c IOPlatformExpertDevice` dump.
+/// `"IOPlatformUUID" = "<uuid>"` out of an `ioreg -rd1 -c IOPlatformExpertDevice` dump; the key,
+/// `=` and the quoted value must share one line.
 pub fn parse_darwin_platform_uuid(ioreg_output: &str) -> Option<String> {
-    let marker = "\"IOPlatformUUID\"";
-    let rest = ioreg_output.split_once(marker)?.1;
-    let (_, value) = rest.split_once('=')?;
-    let (raw, _) = value.trim_start().strip_prefix('"')?.split_once('"')?;
-    normalize_device_id(raw, 0, true)
+    ioreg_output.lines().find_map(|line| {
+        let (_, rest) = line.split_once("\"IOPlatformUUID\"")?;
+        let value = rest
+            .trim_start()
+            .strip_prefix('=')?
+            .trim_start()
+            .strip_prefix('"')?;
+        let (raw, _) = value.split_once('"')?;
+        normalize_device_id(raw, 0, true)
+    })
 }
 
-/// The `MachineGuid    REG_SZ    <uuid>` row of a `reg query ... /v MachineGuid` dump.
+/// The `MachineGuid    REG_SZ    <uuid>` row of a `reg query ... /v MachineGuid` dump: exactly
+/// three whitespace-separated fields, the value name matched case-insensitively as `reg` does.
 pub fn parse_windows_machine_guid(reg_output: &str) -> Option<String> {
     reg_output.lines().find_map(|line| {
-        let rest = line.trim_start().strip_prefix("MachineGuid")?;
-        let mut fields = rest.split_whitespace();
-        let kind = fields.next()?;
-        if !kind.starts_with("REG_") {
+        let mut fields = line.split_whitespace();
+        let (Some(name), Some(kind), Some(value), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return None;
+        };
+        if !name.eq_ignore_ascii_case("MachineGuid") || !kind.starts_with("REG_") {
             return None;
         }
-        normalize_device_id(fields.next()?, 0, true)
+        normalize_device_id(value, 0, true)
     })
+}
+
+/// `%SystemRoot%\System32\reg.exe`, so a writable directory early on `PATH` cannot stand in for
+/// it; the bare `reg` only when `SystemRoot` is unset.
+fn windows_reg_program(env: Option<&TelemetryEnv>) -> String {
+    crate::env::read_env(env, "SystemRoot")
+        .map(|root| root.trim().trim_end_matches(['\\', '/']).to_string())
+        .filter(|root| !root.is_empty())
+        .map_or_else(
+            || "reg".to_string(),
+            |root| format!("{root}\\System32\\reg.exe"),
+        )
 }
 
 fn read_raw_device_id(deps: &TelemetryDeviceIdDeps<'_>) -> Option<String> {
@@ -141,7 +184,7 @@ fn read_raw_device_id(deps: &TelemetryDeviceIdDeps<'_>) -> Option<String> {
             &["-rd1", "-c", "IOPlatformExpertDevice"],
         )?),
         "win32" => parse_windows_machine_guid(&run_command(
-            "reg",
+            &windows_reg_program(deps.env),
             &[
                 "query",
                 "HKLM\\SOFTWARE\\Microsoft\\Cryptography",
@@ -227,7 +270,9 @@ mod tests {
             "/etc/machine-id" => Some("  0123456789ABCDEF0123456789abcdef\n".to_string()),
             _ => panic!("the first readable candidate wins: {path}"),
         };
+        let empty = env(&[]);
         let deps = TelemetryDeviceIdDeps {
+            env: Some(&empty),
             platform: Some("linux"),
             read_file: Some(&read),
             ..TelemetryDeviceIdDeps::default()
@@ -245,7 +290,9 @@ mod tests {
             "/var/lib/dbus/machine-id" => Some("fedcba9876543210fedcba9876543210".to_string()),
             other => panic!("unexpected path {other}"),
         };
+        let empty = env(&[]);
         let deps = TelemetryDeviceIdDeps {
+            env: Some(&empty),
             platform: Some("linux"),
             read_file: Some(&read),
             ..TelemetryDeviceIdDeps::default()
@@ -257,6 +304,25 @@ mod tests {
     }
 
     #[test]
+    fn a_linux_machine_without_either_machine_id_file_exposes_no_device_id() {
+        let read = |path: &str| -> Option<String> {
+            assert!(
+                LINUX_MACHINE_ID_FILES.contains(&path),
+                "unexpected path {path}"
+            );
+            None
+        };
+        let empty = env(&[]);
+        let deps = TelemetryDeviceIdDeps {
+            env: Some(&empty),
+            platform: Some("linux"),
+            read_file: Some(&read),
+            ..TelemetryDeviceIdDeps::default()
+        };
+        assert_eq!(get_telemetry_device_hash(&deps), None);
+    }
+
+    #[test]
     fn a_zeroed_or_malformed_machine_id_is_not_a_device() {
         for machine_id in [
             "0".repeat(32),
@@ -264,7 +330,9 @@ mod tests {
             String::new(),
         ] {
             let read = move |_: &str| Some(machine_id.clone());
+            let empty = env(&[]);
             let deps = TelemetryDeviceIdDeps {
+                env: Some(&empty),
                 platform: Some("linux"),
                 read_file: Some(&read),
                 ..TelemetryDeviceIdDeps::default()
@@ -275,7 +343,9 @@ mod tests {
 
     #[test]
     fn an_unsupported_platform_exposes_no_device_id() {
+        let empty = env(&[]);
         let deps = TelemetryDeviceIdDeps {
+            env: Some(&empty),
             platform: Some("freebsd"),
             ..TelemetryDeviceIdDeps::default()
         };
@@ -298,7 +368,9 @@ mod tests {
             );
             Some(ioreg.to_string())
         };
+        let empty = env(&[]);
         let deps = TelemetryDeviceIdDeps {
+            env: Some(&empty),
             platform: Some("darwin"),
             run_command: Some(&run),
             ..TelemetryDeviceIdDeps::default()
@@ -319,6 +391,29 @@ mod tests {
             None,
             "a cloned image writes zeros"
         );
+        assert_eq!(
+            parse_darwin_platform_uuid(concat!(
+                "    \"IOPlatformUUID\"\n",
+                "    \"IOPlatformSerialNumber\" = \"564D1234-ABCD-EF01-2345-6789ABCDEF01\"\n",
+            )),
+            None,
+            "the key and its value share one line"
+        );
+    }
+
+    #[test]
+    fn a_failed_platform_command_exposes_no_device_id() {
+        let run = |_: &str, _: &[&str]| -> Option<String> { None };
+        let empty = env(&[]);
+        for platform in ["darwin", "win32"] {
+            let deps = TelemetryDeviceIdDeps {
+                env: Some(&empty),
+                platform: Some(platform),
+                run_command: Some(&run),
+                ..TelemetryDeviceIdDeps::default()
+            };
+            assert_eq!(get_telemetry_device_hash(&deps), None, "{platform}");
+        }
     }
 
     #[test]
@@ -328,7 +423,7 @@ mod tests {
             "    MachineGuid    REG_SZ    564d1234-abcd-ef01-2345-6789abcdef01\r\n\r\n",
         );
         let run = |program: &str, args: &[&str]| {
-            assert_eq!(program, "reg");
+            assert_eq!(program, r"C:\Windows\System32\reg.exe");
             assert_eq!(
                 args,
                 [
@@ -341,7 +436,9 @@ mod tests {
             );
             Some(reg.to_string())
         };
+        let system_root = env(&[("SystemRoot", r"C:\Windows\")]);
         let deps = TelemetryDeviceIdDeps {
+            env: Some(&system_root),
             platform: Some("win32"),
             run_command: Some(&run),
             ..TelemetryDeviceIdDeps::default()
@@ -351,7 +448,63 @@ mod tests {
             Some(hash_device_id("564d1234-abcd-ef01-2345-6789abcdef01"))
         );
         assert_eq!(
-            parse_windows_machine_guid("    MachineGuid    REG_SZ\n"),
+            parse_windows_machine_guid(
+                "    machineguid    REG_SZ    564D1234-ABCD-EF01-2345-6789ABCDEF01"
+            ),
+            Some("564d1234-abcd-ef01-2345-6789abcdef01".to_string()),
+            "the value name is case-insensitive"
+        );
+        for row in [
+            "    MachineGuid    REG_SZ\n",
+            "    MachineGuid    REG_SZ    00000000-0000-0000-0000-000000000000\n",
+            "    MachineGuid    SZ    564d1234-abcd-ef01-2345-6789abcdef01\n",
+            "    MachineGuidREG_SZ    564d1234-abcd-ef01-2345-6789abcdef01\n",
+            "    MachineGuid    REG_SZ    564d1234-abcd-ef01-2345-6789abcdef01    extra\n",
+        ] {
+            assert_eq!(parse_windows_machine_guid(row), None, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn reg_is_run_from_system_root_and_bare_only_without_it() {
+        let system_root = env(&[("SystemRoot", r"D:\WINNT")]);
+        assert_eq!(
+            windows_reg_program(Some(&system_root)),
+            r"D:\WINNT\System32\reg.exe"
+        );
+        assert_eq!(windows_reg_program(Some(&env(&[]))), "reg");
+        assert_eq!(
+            windows_reg_program(Some(&env(&[("SystemRoot", "  ")]))),
+            "reg"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_outlives_the_bound_is_killed_and_yields_no_id() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_bounded_command("tail", &["-f", "/dev/null"], 100));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("a stuck command returns once the bound kills it");
+        assert_eq!(result, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_command_returns_trimmed_stdout_only_on_success() {
+        assert_eq!(
+            run_bounded_command("sh", &["-c", "printf '  id  \\n'"], COMMAND_TIMEOUT_MS),
+            Some("id".to_string())
+        );
+        assert_eq!(
+            run_bounded_command("sh", &["-c", "printf id; exit 3"], COMMAND_TIMEOUT_MS),
+            None
+        );
+        assert_eq!(
+            run_bounded_command("/nonexistent/omo-device-id-probe", &[], COMMAND_TIMEOUT_MS),
             None
         );
     }
@@ -392,7 +545,14 @@ mod tests {
     #[test]
     fn a_malformed_or_blank_override_falls_back_to_the_os_read() {
         let read = |_: &str| Some("0123456789abcdef0123456789abcdef".to_string());
-        for value in ["", "   ", "my-laptop", "zzzzzzzz"] {
+        for value in [
+            "",
+            "   ",
+            "my-laptop",
+            "zzzzzzzz",
+            "00000000000000000000000000000000",
+            "00000000-0000-0000-0000-000000000000",
+        ] {
             let env = env(&[(TELEMETRY_DEVICE_ID_ENV, value)]);
             let deps = TelemetryDeviceIdDeps {
                 env: Some(&env),

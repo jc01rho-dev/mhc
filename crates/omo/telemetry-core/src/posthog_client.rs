@@ -110,8 +110,8 @@ impl TelemetryClient {
         if let Some(install_hash) = &input.install_hash {
             properties.insert("install_hash".into(), install_hash.clone().into());
         }
-        if let Some(id_scheme) = &input.id_scheme {
-            properties.insert("id_scheme".into(), id_scheme.clone().into());
+        if let Some(id_scheme) = input.id_scheme {
+            properties.insert("id_scheme".into(), id_scheme.as_str().into());
         }
         let message = TelemetryCaptureMessage {
             uuid: Some(uuid::Uuid::new_v4().to_string()),

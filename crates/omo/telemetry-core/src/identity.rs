@@ -30,6 +30,7 @@ pub struct TelemetryIdentity {
 
 #[derive(Clone, Copy, Default)]
 pub struct TelemetryIdentityInput<'a> {
+    /// Wins over `device_id.env`; with both `None` the process environment is read.
     pub env: Option<&'a crate::types::TelemetryEnv>,
     pub device_id: TelemetryDeviceIdDeps<'a>,
 }
@@ -44,7 +45,7 @@ pub fn get_telemetry_identity(
 ) -> TelemetryIdentity {
     let install_hash = get_telemetry_install_distinct_id(state_dir);
     let device_deps = TelemetryDeviceIdDeps {
-        env: input.env,
+        env: input.env.or(input.device_id.env),
         ..input.device_id
     };
     match get_telemetry_device_hash(&device_deps) {
@@ -113,6 +114,24 @@ mod tests {
         assert_eq!(identity.distinct_id, identity.install_hash);
         assert_eq!(identity.id_scheme, TelemetryIdScheme::Install);
         assert_eq!(identity.id_scheme.as_str(), "install");
+    }
+
+    #[test]
+    fn the_device_id_env_is_honored_when_the_top_level_env_is_unset() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let off = env(&[(TELEMETRY_DEVICE_ID_ENV, "off")]);
+        let identity = get_telemetry_identity(
+            dir.path(),
+            &TelemetryIdentityInput {
+                env: None,
+                device_id: TelemetryDeviceIdDeps {
+                    env: Some(&off),
+                    ..TelemetryDeviceIdDeps::default()
+                },
+            },
+        );
+        assert_eq!(identity.id_scheme, TelemetryIdScheme::Install);
+        assert_eq!(identity.distinct_id, identity.install_hash);
     }
 
     #[test]

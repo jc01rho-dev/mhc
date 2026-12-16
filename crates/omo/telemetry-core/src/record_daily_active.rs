@@ -82,7 +82,7 @@ pub async fn record_daily_active(input: &RecordDailyActiveInput<'_>) -> Result<(
         day_utc: activity_state.day_utc,
         distinct_id: identity.distinct_id,
         install_hash: Some(identity.install_hash),
-        id_scheme: Some(identity.id_scheme.as_str().to_string()),
+        id_scheme: Some(identity.id_scheme),
         reason: input.reason.to_string(),
     });
     client.flush().await?;

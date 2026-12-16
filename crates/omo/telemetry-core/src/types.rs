@@ -304,7 +304,7 @@ pub struct TrackActiveInput {
     pub distinct_id: String,
     pub reason: String,
     pub install_hash: Option<String>,
-    pub id_scheme: Option<String>,
+    pub id_scheme: Option<crate::identity::TelemetryIdScheme>,
 }
 
 /// Primitive-only turn attributes, corresponding to the OpenTelemetry public API.

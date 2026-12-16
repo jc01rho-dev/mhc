@@ -288,7 +288,7 @@ mod tests {
             day_utc: "2026-07-03".into(),
             distinct_id: identity.distinct_id.clone(),
             install_hash: Some(identity.install_hash.clone()),
-            id_scheme: Some(identity.id_scheme.as_str().to_string()),
+            id_scheme: Some(identity.id_scheme),
             reason: "session_start".into(),
         });
         client.flush().await.unwrap();
