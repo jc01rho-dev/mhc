@@ -1016,7 +1016,8 @@ mod supervisor_policy {
     use maho_core::project_trust::AppMode;
 
     const SUPERVISOR_TOOLS: [&str; 2] = ["supervisor_submit_work", "supervisor_work_status"];
-    const MEMORY_WRITE_TOOLS: [&str; 2] = ["memory", "memory_apply_patch"];
+    const MEMORY_WRITE_TOOLS: [&str; 3] =
+        ["memory", "memory_apply_patch", "onboarding_memory_apply"];
 
     /// Mounts one runtime the way the shared host does for `open_session` with `context`.
     async fn mount_with_context(
