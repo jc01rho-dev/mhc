@@ -166,8 +166,6 @@ impl HostMcpRegistry {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        futures::future::try_join_all(shared.values().map(|connection| connection.dispose()))
-            .await?;
         let entries = std::mem::take(
             &mut *self
                 .entries
@@ -179,8 +177,17 @@ impl HostMcpRegistry {
             .flatten()
             .map(|entry| entry.connection)
             .collect::<Vec<_>>();
-        futures::future::try_join_all(connections.iter().map(|connection| connection.dispose()))
-            .await?;
+        // senpi mcp host-registry.ts `dispose`: one `Promise.all` over every connection. Every dispose runs to
+        // completion and the first error is reported only after all of them (lat-regress/mcp-quit-close).
+        let (owned, shared) = futures::future::join(
+            futures::future::join_all(connections.iter().map(|connection| connection.dispose())),
+            futures::future::join_all(shared.values().map(|connection| connection.dispose())),
+        )
+        .await;
+        owned
+            .into_iter()
+            .chain(shared)
+            .collect::<Result<Vec<()>, _>>()?;
         Ok(())
     }
     pub fn size(&self) -> usize {
