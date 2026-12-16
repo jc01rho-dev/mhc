@@ -186,6 +186,7 @@ mod tests {
     use super::*;
     use maho_ai::providers::faux::faux_assistant_message;
     use maho_ext_api::LoadedExtension;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     struct TestCapture(Mutex<Vec<maho_ext_api::CustomMessage>>, Mutex<Vec<String>>);
@@ -252,7 +253,16 @@ mod tests {
         )
     }
 
-    struct FixedBranch(Vec<maho_ext_api::SessionEntry>);
+    /// Serves a fixed branch and counts the `get_branch()` reads.
+    struct FixedBranch(Vec<maho_ext_api::SessionEntry>, AtomicUsize);
+    impl FixedBranch {
+        fn new(entries: Vec<maho_ext_api::SessionEntry>) -> Arc<Self> {
+            Arc::new(Self(entries, AtomicUsize::new(0)))
+        }
+        fn reads(&self) -> usize {
+            self.1.load(Ordering::SeqCst)
+        }
+    }
     impl maho_ext_api::ToolSessionManager for FixedBranch {
         fn session_id(&self) -> &str {
             "s"
@@ -266,6 +276,7 @@ mod tests {
             self.0.clone()
         }
         fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+            self.1.fetch_add(1, Ordering::SeqCst);
             self.0.clone()
         }
         fn get_leaf_id(&self) -> Option<String> {
@@ -446,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn stalled_report_with_the_passed_branch_matches_reading_the_branch() {
+    fn stall_check_uses_the_passed_branch_and_reads_only_when_none_is_passed_and_stalled() {
         let input = TurnEndLivenessInput {
             is_child_session: false,
             mode: maho_ext_api::ExtensionMode::Tui,
@@ -463,6 +474,14 @@ mod tests {
         };
         let verdict = evaluate_turn_end_liveness(&input);
         assert!(matches!(verdict, TurnEndLivenessVerdict::Stalled { .. }));
+        let done = TurnEndLivenessInput {
+            open_work: OpenWork::None,
+            ..input.clone()
+        };
+        assert_eq!(
+            evaluate_turn_end_liveness(&done),
+            TurnEndLivenessVerdict::Done
+        );
         let stall = session_entry(
             "custom",
             serde_json::json!({"type":"custom","customType":TURN_END_LIVENESS_ENTRY_TYPE,
@@ -478,14 +497,35 @@ mod tests {
             let mut ctx = crate::test_context::context();
             ctx.cwd = dir.path().into();
             ctx.agent_dir = dir.path().join("agent");
-            ctx.session_manager = Arc::new(FixedBranch(branch.clone()));
-            let (passed_api, passed) = test_api_with_capture();
-            report_with_goal(&passed_api, &ctx, &input, None, Some(branch.as_slice()));
-            let (read_api, read) = test_api_with_capture();
-            report_with_goal(&read_api, &ctx, &input, None, None);
-            let passed = passed.1.lock().unwrap().clone();
-            assert_eq!(passed, *read.1.lock().unwrap());
-            assert_eq!(passed.len(), appends);
+
+            // Passed branch: the session holds the opposite stall history and is never read.
+            let opposite = if appends == 1 {
+                vec![stall.clone()]
+            } else {
+                Vec::new()
+            };
+            let session = FixedBranch::new(opposite);
+            ctx.session_manager = session.clone();
+            let (api, capture) = test_api_with_capture();
+            report_with_goal(&api, &ctx, &input, None, Some(branch.as_slice()));
+            assert_eq!(capture.1.lock().unwrap().len(), appends);
+            assert_eq!(session.reads(), 0);
+
+            // No branch passed and stalled: the session branch is read once.
+            let session = FixedBranch::new(branch.clone());
+            ctx.session_manager = session.clone();
+            let (api, capture) = test_api_with_capture();
+            report_with_goal(&api, &ctx, &input, None, None);
+            assert_eq!(capture.1.lock().unwrap().len(), appends);
+            assert_eq!(session.reads(), 1);
+
+            // No branch passed and not stalled: nothing is read or appended.
+            let session = FixedBranch::new(branch.clone());
+            ctx.session_manager = session.clone();
+            let (api, capture) = test_api_with_capture();
+            report_with_goal(&api, &ctx, &done, None, None);
+            assert!(capture.1.lock().unwrap().is_empty());
+            assert_eq!(session.reads(), 0);
         }
     }
 

@@ -148,34 +148,94 @@ mod ask_state_tests {
         assert_eq!(state.phases[0].name, "Build");
     }
     #[test]
-    fn typed_entries_match_branch_entries_with_inline_type() {
+    fn typed_entries_take_the_type_from_the_pair_and_restore_each_prefix_state() {
+        let empty = TodoState {
+            phases: Vec::new(),
+            ask: None,
+        };
+        let plan = TodoState {
+            phases: vec![TodoPhase {
+                name: "Plan".into(),
+                tasks: vec![TodoItem {
+                    content: "a".into(),
+                    status: TodoStatus::Pending,
+                }],
+            }],
+            ask: Some(TodoAsk {
+                entry_id: "m1".into(),
+                text: "Ship".into(),
+                captured_at: 1,
+            }),
+        };
+        let build = TodoState {
+            phases: vec![TodoPhase {
+                name: "Build".into(),
+                tasks: vec![TodoItem {
+                    content: "b".into(),
+                    status: TodoStatus::InProgress,
+                }],
+            }],
+            ask: None,
+        };
+        // No payload carries "type": only the pair says what each entry is.
+        let custom = json!({"customType":TODO_STATE_ENTRY_TYPE,"data":{"schema":"v2","phases":[{"name":"Plan","tasks":[{"content":"a","status":"pending"}]}],"ask":{"entryId":"m1","text":"Ship","capturedAt":1}}});
+        let todo = json!({"message":{"role":"toolResult","toolName":"todo","details":{"schema":"v2","phases":[{"name":"Build","tasks":[{"content":"b","status":"in_progress"}]}]}}});
+        let other_tool = json!({"message":{"role":"toolResult","toolName":"read","details":{"schema":"v2","phases":[]}}});
+        let custom_message =
+            json!({"customType":TODO_STATE_ENTRY_TYPE,"data":{"schema":"v2","phases":[]}});
         let entries = [
-            json!({"type":"custom","customType":TODO_STATE_ENTRY_TYPE,"data":{"schema":"v2","phases":[{"name":"Plan","tasks":[{"content":"a","status":"pending"}]}],"ask":{"entryId":"m1","text":"Ship","capturedAt":1}}}),
-            json!({"type":"message","message":{"role":"toolResult","toolName":"todo","details":{"schema":"v2","phases":[{"name":"Build","tasks":[{"content":"b","status":"in_progress"}]}]}}}),
-            json!({"type":"message","message":{"role":"toolResult","toolName":"read","details":{"schema":"v2","phases":[]}}}),
-            json!({"type":"custom_message","customType":TODO_STATE_ENTRY_TYPE,"data":{"schema":"v2","phases":[]}}),
-            json!({"message":{"role":"toolResult","toolName":"todo","details":{"schema":"v2","phases":[]}}}),
+            ("custom", &custom),
+            ("message", &todo),
+            ("message", &other_tool),
+            ("custom_message", &custom_message),
         ];
-        for end in 0..=entries.len() {
-            let slice = &entries[..end];
-            let typed = get_latest_state_from_typed_entries(slice.iter().map(|entry| {
-                (
-                    entry
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                    entry,
-                )
-            }));
-            assert_eq!(typed, get_latest_state_from_branch_entries(slice));
+        let expected = [&empty, &plan, &build, &build, &build];
+        let inline = entries
+            .iter()
+            .map(|(kind, entry)| {
+                let mut entry = (*entry).clone();
+                entry["type"] = (*kind).into();
+                entry
+            })
+            .collect::<Vec<_>>();
+        for (end, expected) in expected.into_iter().enumerate() {
+            assert_eq!(
+                get_latest_state_from_typed_entries(entries[..end].iter().copied()),
+                *expected,
+                "pairs, prefix {end}"
+            );
+            assert_eq!(
+                get_latest_state_from_branch_entries(&inline[..end]),
+                *expected,
+                "inline type, prefix {end}"
+            );
         }
-        // The type comes from the pair, not the payload: a payload without "type" still counts.
-        let untyped = json!({"message":{"role":"toolResult","toolName":"todo","details":{"schema":"v2","phases":[{"name":"Ship","tasks":[]}]}}});
-        let typed = get_latest_state_from_typed_entries([("message", &untyped)]);
-        let mut inline = untyped.clone();
-        inline["type"] = "message".into();
-        assert_eq!(typed, get_latest_state_from_branch_entries(&[inline]));
-        assert_eq!(typed.phases[0].name, "Ship");
+        // A payload "type" that disagrees with the pair is ignored, for both entry kinds.
+        let retyped = |entry: &Value, kind: &str| {
+            let mut entry = entry.clone();
+            entry["type"] = kind.into();
+            entry
+        };
+        let custom_saying_message = retyped(&custom, "message");
+        let todo_saying_custom = retyped(&todo, "custom");
+        assert_eq!(
+            get_latest_state_from_typed_entries([("custom", &custom_saying_message)]),
+            plan
+        );
+        assert_eq!(
+            get_latest_state_from_typed_entries([("message", &todo_saying_custom)]),
+            build
+        );
+        let custom_saying_custom = retyped(&custom, "custom");
+        let todo_saying_message = retyped(&todo, "message");
+        assert_eq!(
+            get_latest_state_from_typed_entries([("message", &custom_saying_custom)]),
+            empty
+        );
+        assert_eq!(
+            get_latest_state_from_typed_entries([("custom", &todo_saying_message)]),
+            empty
+        );
     }
     #[test]
     fn invalid_ask_is_ignored_without_dropping_phases() {
