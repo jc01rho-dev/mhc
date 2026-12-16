@@ -107,9 +107,9 @@ pub fn daemon_env_is_allowed(name: &str, platform: &str) -> bool {
             "SENPI_",
             "OMO_",
             "PI_",
-            // Fork: the OmOMeow gateway's worker extension (`maho-ext-omomeow`) finds its config, API key file and
-            // proxy endpoint through these; a task host without them failed to register the provider its children
-            // were pinned to. Process children already inherit the whole parent environment.
+            // SAFETY-DIVERGENCE(senpi host-daemon-env.ts): upstream passes no OMOCAT_/OMOMEOW_ names to a task host;
+            // mhc keeps them so the OmOMeow worker extension (`maho-ext-omomeow`) finds its config, API key file and
+            // proxy endpoint there, as process children (which inherit the whole parent environment) already do.
             "OMOCAT_",
             "OMOMEOW_",
             "ANTHROPIC_",

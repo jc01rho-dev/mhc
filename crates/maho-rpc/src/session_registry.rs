@@ -923,18 +923,30 @@ pub fn session_identity(profile: &RpcSessionLaunchProfile) -> SessionIdentity {
 pub fn frozen_profile(profile: &RpcSessionLaunchProfile) -> RpcSessionLaunchProfile {
     profile.clone()
 }
-/// node `realpathSync` spelling: on Windows without the `\\?\` verbatim prefix `canonicalize` adds.
+/// senpi `canonicalSessionPath` (`session-path-key.ts`, senpi#2206): one key for every spelling of one file. A path
+/// whose directories do not exist yet keeps its missing tail verbatim under the deepest ancestor that exists, so a
+/// task child's session path under a not-yet-created `sessions/<task>/` directory opens instead of failing as
+/// `invalid_path`. The real ancestor is spelled like node `realpathSync` (no Windows `\\?\` verbatim prefix).
 pub fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
     use maho_core::paths::strip_verbatim_prefix;
-    if path.exists() {
-        path.canonicalize().map(strip_verbatim_prefix)
-    } else {
-        let parent = path.parent().unwrap_or(Path::new("."));
-        Ok(
-            strip_verbatim_prefix(parent.canonicalize()?)
-                .join(path.file_name().unwrap_or_default()),
-        )
+    let absolute = std::path::absolute(path)?;
+    let mut missing = Vec::new();
+    let mut existing = absolute.as_path();
+    while !existing.exists() {
+        let Some(parent) = existing.parent() else {
+            return Ok(absolute);
+        };
+        missing.push(existing.file_name().unwrap_or_default().to_owned());
+        existing = parent;
     }
+    // A delete racing the existence check leaves the given spelling as the only key.
+    let Ok(real) = existing.canonicalize() else {
+        return Ok(absolute);
+    };
+    Ok(missing
+        .into_iter()
+        .rev()
+        .fold(strip_verbatim_prefix(real), |key, part| key.join(part)))
 }
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error("{code}{suffix}")]
@@ -1233,7 +1245,20 @@ mod tests {
                 canonical_path(&alias.join("missing.jsonl")).unwrap(),
                 parent.join("missing.jsonl")
             );
+            assert_eq!(
+                canonical_path(&alias.join("sessions/st_1/child.jsonl")).unwrap(),
+                parent.join("sessions/st_1/child.jsonl")
+            );
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn canonical_path_keeps_a_missing_directory_tail_under_the_real_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let path = root.join("sessions").join("st_1").join("child.jsonl");
+        assert_eq!(canonical_path(&path).unwrap(), path);
+        assert!(!root.join("sessions").exists());
     }
     fn opening_profile(dir: &Path, name: &str) -> RpcSessionLaunchProfile {
         let mut profile = RpcSessionLaunchProfile::default();
