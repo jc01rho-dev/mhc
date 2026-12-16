@@ -489,12 +489,17 @@ mod tests {
                 })
                 .collect()
         }
-        // The old path scanned `get_branch()`; the new one scans the tail back to the boundary.
-        fn restore_both(manager: &SessionManager) -> ContextReductionState {
+        // The old path scanned `get_branch()`; the new one scans the tail back to the boundary,
+        // which must cut the branch at the boundary rather than copy all of it.
+        fn restore_both(
+            manager: &SessionManager,
+            expected_tail_len: usize,
+        ) -> ContextReductionState {
             let branch = manager.current_branch();
             let whole = restored_state(&entries(branch.clone()));
             let (len, tail) = manager.current_branch_tail(0, &mut is_restore_boundary);
             assert_eq!(len, branch.len());
+            assert_eq!(tail.len(), expected_tail_len);
             assert_eq!(branch[branch.len() - tail.len()..], tail[..]);
             assert_eq!(restored_state(&entries(tail)), whole);
             whole
@@ -528,7 +533,7 @@ mod tests {
             manager.current_branch_tail(0, &mut is_restore_boundary).1,
             manager.current_branch()
         );
-        assert_eq!(restore_both(&manager), fresh);
+        assert_eq!(restore_both(&manager, 3), fresh);
 
         // A compaction hides the older record.
         let mut manager = SessionManager::in_memory("/tmp", None, None);
@@ -536,7 +541,7 @@ mod tests {
         record(&mut manager, 2);
         compact(&mut manager, &kept);
         message(&mut manager, "b");
-        assert_eq!(restore_both(&manager), fresh);
+        assert_eq!(restore_both(&manager, 2), fresh);
 
         // The newest record wins, with any later entries kept in the tail.
         let mut manager = SessionManager::in_memory("/tmp", None, None);
@@ -544,7 +549,7 @@ mod tests {
         record(&mut manager, 2);
         record(&mut manager, 3);
         message(&mut manager, "b");
-        assert_eq!(restore_both(&manager).cut_index, 3);
+        assert_eq!(restore_both(&manager, 2).cut_index, 3);
 
         // Both: a record after the compaction is restored; an unreadable one restores the default.
         let mut manager = SessionManager::in_memory("/tmp", None, None);
@@ -552,9 +557,170 @@ mod tests {
         compact(&mut manager, &kept);
         record(&mut manager, 4);
         message(&mut manager, "b");
-        assert_eq!(restore_both(&manager).cut_index, 4);
+        assert_eq!(restore_both(&manager, 2).cut_index, 4);
         manager.append_custom(CONTEXT_REDUCTION_ENTRY_TYPE, Some(json!({"engaged": "no"})));
-        assert_eq!(restore_both(&manager), ContextReductionState::default());
+        assert_eq!(restore_both(&manager, 1), ContextReductionState::default());
+
+        // A readable record as the leaf is the whole tail and is restored.
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        message(&mut manager, "a");
+        record(&mut manager, 2);
+        message(&mut manager, "b");
+        record(&mut manager, 7);
+        assert_eq!(restore_both(&manager, 1).cut_index, 7);
+    }
+
+    /// `restore` reads through `ExtensionContext.session_manager.get_branch_tail`, the host bridge
+    /// over `SessionManager::current_branch_tail`, once per session id.
+    #[tokio::test]
+    async fn restore_reads_the_branch_tail_through_the_extension_context() {
+        use maho_core::{
+            agent_session::{AgentSession, AgentSessionConfig},
+            model_runtime::{CreateModelRuntimeOptions, ModelRuntime},
+            session_manager::SessionManager,
+            settings_manager::{InMemorySettingsStorage, SettingsManager},
+        };
+        use maho_ext_api::{
+            ComponentFactory, CustomUiOptions, ExtensionFuture, ExtensionUi,
+            ExtensionUiDialogOptions, ExtensionWidgetOptions, NotificationType, Theme, UiFuture,
+            WidgetContent,
+        };
+        struct Ui;
+        impl ExtensionUi for Ui {
+            fn select<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [String],
+                _: ExtensionUiDialogOptions,
+            ) -> UiFuture<'a, Option<String>> {
+                Box::pin(async { None })
+            }
+            fn confirm<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: ExtensionUiDialogOptions,
+            ) -> UiFuture<'a, bool> {
+                Box::pin(async { false })
+            }
+            fn input<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<&'a str>,
+                _: ExtensionUiDialogOptions,
+            ) -> UiFuture<'a, Option<String>> {
+                Box::pin(async { None })
+            }
+            fn notify(&self, _: &str, _: NotificationType) {}
+            fn set_status(&self, _: &str, _: Option<&str>) {}
+            fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
+            fn set_header(&self, _: Option<ComponentFactory>) {}
+            fn set_footer(&self, _: Option<ComponentFactory>) {}
+            fn set_title(&self, _: &str) {}
+            fn paste_to_editor(&self, _: &str) {}
+            fn set_editor_text(&self, _: &str) {}
+            fn get_editor_text(&self) -> String {
+                String::new()
+            }
+            fn custom(
+                &self,
+                _: ComponentFactory,
+                _: CustomUiOptions,
+            ) -> ExtensionFuture<'_, Value> {
+                Box::pin(async { Err(ExtensionFailure::new("UI not available")) })
+            }
+            fn theme(&self) -> Theme {
+                Theme::default()
+            }
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let stream: maho_agent::types::StreamFn =
+            Arc::new(|_, _, _| maho_ai::types::AssistantMessageEventStream::assistant());
+        let session = AgentSession::new(AgentSessionConfig {
+            agent: maho_agent::Agent::new(maho_agent::AgentOptions {
+                stream_fn: Some(stream),
+                ..Default::default()
+            }),
+            session_manager: SessionManager::in_memory(&cwd, None, None),
+            settings_manager: SettingsManager::from_storage(
+                Box::<InMemorySettingsStorage>::default(),
+                false,
+            ),
+            cwd: cwd.clone(),
+            agent_dir: Some(cwd),
+            fallback_now: None,
+            retry_random: None,
+            scoped_models: Vec::new(),
+            favorite_models: Vec::new(),
+            flag_values: Default::default(),
+            custom_tools: Vec::new(),
+            model_runtime: Some(
+                ModelRuntime::create_sync(CreateModelRuntimeOptions {
+                    providers: Some(Vec::new()),
+                    agent_dir: Some(dir.path().to_path_buf()),
+                    models_path: Some(dir.path().join("models.json")),
+                    auth_path: Some(dir.path().join("auth.json")),
+                    allow_model_network: Some(false),
+                    refresh_on_create: Some(false),
+                    ..Default::default()
+                })
+                .expect("model runtime"),
+            ),
+            model_registry: None,
+            uses_default_stream_function: Some(false),
+            initial_active_tool_names: None,
+            default_tool_names: None,
+            eval_only_tool_names: None,
+            allowed_tool_names: None,
+            excluded_tool_names: None,
+            base_tools_override: None,
+            session_start_event: None,
+            auto_title_sessions: Some(false),
+        })
+        .expect("session");
+        let context = session.extension_context(Arc::new(Ui));
+        let append_record = |cut_index: usize| {
+            let state = ContextReductionState {
+                cut_index,
+                ..engaged_state()
+            };
+            session.with_session_manager_mut(|manager| {
+                manager.append_custom(
+                    CONTEXT_REDUCTION_ENTRY_TYPE,
+                    Some(snapshot_reduction_state(&state)),
+                )
+            })
+        };
+        let kept = session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({"role": "user", "content": "a", "timestamp": 1}))
+        });
+        append_record(3);
+        let mut inner = Inner::default();
+        restore(&mut inner, &context);
+        assert_eq!(inner.state.cut_index, 3);
+        assert_eq!(
+            inner.session_id.as_deref(),
+            Some(session.session_id().as_str())
+        );
+
+        // A later compaction hides the record, but only once the session id is reloaded.
+        let kept = kept["id"].as_str().expect("message id").to_owned();
+        session.with_session_manager_mut(|manager| {
+            manager.append_compaction("summary", &kept, 10, None, None, None)
+        });
+        restore(&mut inner, &context);
+        assert_eq!(inner.state.cut_index, 3);
+        inner.session_id = None;
+        restore(&mut inner, &context);
+        assert_eq!(inner.state, create_context_reduction_state());
+
+        // A record after the compaction, as the leaf, is restored.
+        append_record(5);
+        inner.session_id = None;
+        restore(&mut inner, &context);
+        assert_eq!(inner.state.cut_index, 5);
+        session.dispose().await;
     }
 
     #[test]
