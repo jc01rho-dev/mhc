@@ -33,6 +33,15 @@
 use indexmap::IndexMap;
 use model_core::latest_models::LATEST_MODEL_BY_FAMILY;
 
+/// The latest model of one family, as `LATEST_MODEL_BY_FAMILY` lists it.
+fn latest_model(family: &str) -> &'static str {
+    LATEST_MODEL_BY_FAMILY
+        .iter()
+        .find(|(name, _)| *name == family)
+        .map(|(_, model)| *model)
+        .expect("family is listed in LATEST_MODEL_BY_FAMILY")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelProfileFamily {
     Daily,
@@ -153,7 +162,7 @@ const DAILY_HEAVY_MODELS: &[BuiltinRung] = &[
 const GEEKY_NORMAL_MODELS: &[BuiltinRung] = &[
     BuiltinRung {
         providers: GPT_ASTRA_PROVIDERS,
-        model: LATEST_MODEL_BY_FAMILY.gptAstra,
+        model: latest_model("gptAstra"),
         variant: Some("medium"),
     },
     BuiltinRung {
@@ -190,7 +199,7 @@ const GEEKY_NORMAL_MODELS: &[BuiltinRung] = &[
 const GEEKY_HEAVY_MODELS: &[BuiltinRung] = &[
     BuiltinRung {
         providers: GPT_ASTRA_PROVIDERS,
-        model: LATEST_MODEL_BY_FAMILY.gptAstra,
+        model: latest_model("gptAstra"),
         variant: Some("high"),
     },
     BuiltinRung {
