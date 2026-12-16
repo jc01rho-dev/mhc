@@ -56,6 +56,10 @@ fn scope_config_rules(
     };
     let mut noted = Vec::new();
     let mut entry = |permission: &str, pattern: &str, value: &Value| {
+        // A `null` is malformed, not an action, wherever it sits: it still fails the parse, as it always did.
+        if value.is_null() {
+            return value.clone();
+        }
         let (action, unknown) = known_action(value);
         if let Some(unknown) = unknown {
             noted.push(format!(
