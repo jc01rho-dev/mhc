@@ -278,8 +278,11 @@ fn endpoint_connect_bounded(fd: libc::c_int, path: &[u8], timeout_ms: u64) -> bo
         *slot = *byte as libc::c_char;
     }
     // SAFETY: `addr` is zero-initialised with family and path set, and len is exactly its used size.
-    let len = libc::socklen_t::try_from(std::mem::size_of::<libc::sa_family_t>() + path.len())
-        .unwrap_or(0);
+    // `sun_path` starts after `sun_len` + `sun_family` on macOS (2 bytes) but `sa_family_t` is 1 byte there, so the
+    // used size is the field's real offset, not the family type's size.
+    let len =
+        libc::socklen_t::try_from(std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len())
+            .unwrap_or(0);
     let started = unsafe { libc::connect(fd, std::ptr::addr_of!(addr).cast(), len) };
     if started == 0 {
         return true;

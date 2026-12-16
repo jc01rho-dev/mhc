@@ -265,14 +265,14 @@ mod tests {
                 None,
                 "{platform}"
             );
-            // The production merge reads nothing on a non-darwin host and leaves the PATH exactly as it was.
+        }
+        // The production merge reads nothing on a non-darwin host and leaves the PATH exactly as it was. It keys
+        // off the real host, so on macOS it merges the runner's own system directories by design.
+        #[cfg(not(target_os = "macos"))]
+        {
             let mut env = BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
             merge_system_path(&mut env);
-            assert_eq!(
-                env.get("PATH").map(String::as_str),
-                Some("/usr/bin:/bin"),
-                "{platform}"
-            );
+            assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
         }
     }
 

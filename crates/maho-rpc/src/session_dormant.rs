@@ -562,7 +562,11 @@ mod tests {
             .iter()
             .chain(dormant.iter())
             .filter(|row| {
-                row["durableSessionId"] == ID || row["sessionPath"] == scene.session.as_str()
+                // The registry stores the canonical spelling (macOS `/var` -> `/private/var`), so compare by key.
+                row["durableSessionId"] == ID
+                    || row["sessionPath"]
+                        .as_str()
+                        .is_some_and(|path| path_key(path) == path_key(&scene.session))
             })
             .count();
         assert_eq!(named, 1, "listed exactly once, by its loaded row");
