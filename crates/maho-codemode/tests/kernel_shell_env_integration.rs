@@ -350,10 +350,11 @@ async fn session_start_cell_with(fixture: Fixture, code: &str) -> JsonValue {
     // (kernel_path_env.rs consults only SENPI_GIT_BASH_PATH), so the only way a cell can see
     // the resolved value is the init frame applied by worker-core applySessionEnvironment.
     let root = tempfile::tempdir().expect("tempdir");
-    let project = root.path().join("project");
-    // The user's configuration home is `<home>/.omo/agent`, so a home of `<root>` would make the
-    // project's own settings dir the user's too.
-    let agent = root.path().join("home/.omo/agent");
+    // The user's configuration home is `<home>/.omo/agent`, kept apart from the project tree so a
+    // project file is never read as the user's own.
+    let home = root.path().join("home");
+    let project = home.join("project");
+    let agent = home.join(".omo/agent");
     std::fs::create_dir_all(project.join(".omo")).expect("project config dir");
     if with_settings {
         write_settings(&agent, r"C:\global\bash.exe");
@@ -382,7 +383,7 @@ async fn session_start_cell_with(fixture: Fixture, code: &str) -> JsonValue {
         maho_codemode::CodemodeExtensionOptions {
             image_sdk: Arc::new(Images),
             complete: Arc::new(|_, _| Box::pin(async { panic!("unexpected completion") })),
-            home_dir: root.path().into(),
+            home_dir: home.clone(),
             environment: Default::default(),
             js_runtime: maho_codemode::tool::types::EvalRuntimeInfo {
                 name: "bun".into(),
