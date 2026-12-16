@@ -6,6 +6,7 @@ use super::share_entropy::redact_across_boundary;
 use super::share_redaction::{
     ShareRedactionCategory, ShareRedactionContext, ShareRedactionTally, count, redact_share_text,
 };
+use super::share_redaction_flags::redact_flag_arguments;
 use super::share_sensitive_key::is_sensitive_key_name;
 
 const REDACTED: &str = "<redacted>";
@@ -99,7 +100,10 @@ pub fn redact_share_value(
                 .iter()
                 .map(|item| redact_share_value(item, context, tally))
                 .collect();
-            Value::Array(join_adjacent_text(redacted, tally))
+            Value::Array(join_adjacent_text(
+                redact_flag_arguments(&redacted, tally),
+                tally,
+            ))
         }
         Value::Object(record) => {
             if is_image_block(record) {
