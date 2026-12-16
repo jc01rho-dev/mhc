@@ -17,8 +17,8 @@ use tokio::sync::{mpsc, watch};
 /// Waits around document sync and initialization (some servers need them before answering).
 #[derive(Clone, Copy, Debug)]
 pub struct ClientTimings {
-    /// After a spawned server exits or its connection closes: for its stderr to drain and its
-    /// exit to be observed, at most.
+    /// After a spawned server's connection closes: for its exit to be observed and then its stderr
+    /// to drain, at most (one budget for both).
     pub startup_probe: Duration,
     /// After the first `didOpen` of a document.
     pub post_open: Duration,
@@ -37,7 +37,8 @@ impl Default for ClientTimings {
 }
 
 impl ClientTimings {
-    /// No waits (tests, in-process servers).
+    /// No waits (tests, in-process servers). A closed connection still yields once so an exit the
+    /// reaper is about to publish is reported.
     pub fn immediate() -> Self {
         Self {
             startup_probe: Duration::ZERO,
@@ -81,6 +82,8 @@ pub fn dotted_extension(path: &Path) -> String {
 struct ProcessHandle {
     pid: Option<u32>,
     exit: watch::Receiver<Option<Option<i32>>>,
+    /// `true` once everything the process wrote to stderr has been read (or it had no stderr).
+    stderr_done: watch::Receiver<bool>,
     kill: mpsc::UnboundedSender<()>,
 }
 
@@ -214,7 +217,8 @@ impl LspClient {
         })?;
         let (stdin, stdout, stderr) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take());
-        let stderr_reader = stderr.map(|mut stderr| {
+        let (stderr_done_sender, stderr_done) = watch::channel(stderr.is_none());
+        if let Some(mut stderr) = stderr {
             let tail = Arc::clone(&self.stderr);
             tokio::spawn(async move {
                 let mut chunk = vec![0; 4096];
@@ -228,12 +232,12 @@ impl LspClient {
                         tail.pop_front();
                     }
                 }
-            })
-        });
+                let _sent = stderr_done_sender.send(true);
+            });
+        }
         let pid = child.id();
         let (exit_sender, exit) = watch::channel(None);
         let (kill, mut kill_requests) = mpsc::unbounded_channel::<()>();
-        let drain = self.timings.startup_probe;
         tokio::spawn(async move {
             let status = tokio::select! {
                 status = child.wait() => status,
@@ -242,14 +246,14 @@ impl LspClient {
                     child.wait().await
                 }
             };
-            // The exit is published once stderr is drained (bounded), so an exit report carries
-            // the server's last output.
-            if let Some(reader) = stderr_reader {
-                let _drained = tokio::time::timeout(drain, reader).await;
-            }
             let _sent = exit_sender.send(Some(status.ok().and_then(|status| status.code())));
         });
-        *lock(&self.process) = Some(ProcessHandle { pid, exit, kill });
+        *lock(&self.process) = Some(ProcessHandle {
+            pid,
+            exit,
+            stderr_done,
+            kill,
+        });
         let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
             return Err(LspError::Spawn(format!(
                 "LSP server {} has no stdio pipes",
@@ -291,17 +295,33 @@ impl LspClient {
             .and_then(ProcessHandle::exit_code)
     }
 
-    /// Exit code of the owned process once it has exited, waiting up to `startup_probe`; `None`
-    /// when there is no owned process or it is still running.
+    /// Exit code of the owned process once it has exited, waiting at most `startup_probe` in all:
+    /// for the exit, then, in what is left, for its stderr to drain (a child that inherited the
+    /// pipe can hold it open past the exit). `None` when there is no owned process or it is still
+    /// running.
     async fn observed_exit(&self) -> Option<Option<i32>> {
-        let mut exit = lock(&self.process)
+        let (mut exit, mut stderr_done) = lock(&self.process)
             .as_ref()
-            .map(|process| process.exit.clone())?;
-        tokio::time::timeout(self.timings.startup_probe, exit.wait_for(Option::is_some))
+            .map(|process| (process.exit.clone(), process.stderr_done.clone()))?;
+        let deadline = tokio::time::Instant::now() + self.timings.startup_probe;
+        if self.timings.startup_probe.is_zero() {
+            tokio::task::yield_now().await;
+        }
+        let code = tokio::time::timeout_at(deadline, exit.wait_for(Option::is_some))
             .await
             .ok()?
             .ok()
-            .map(|code| (*code).flatten())
+            .map(|code| (*code).flatten())?;
+        let _drained = matches!(
+            tokio::time::timeout_at(deadline, stderr_done.wait_for(|&done| done)).await,
+            Ok(Ok(_))
+        );
+        Some(code)
+    }
+
+    /// A server that died while answering a request: its exit code and its last stderr chunks.
+    fn request_exit_error(&self, code: Option<i32>) -> LspError {
+        self.exited_error(code, Some(self.stderr_tail(10)))
     }
 
     /// A server that died while starting: its exit code and the end of everything it printed.
@@ -334,9 +354,23 @@ impl LspClient {
 
     /// Sends a request with the server's request timeout.
     pub async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, LspError> {
+        self.send_request(method, params, Self::request_exit_error)
+            .await
+    }
+
+    /// [`Self::request`], with `exited` building the error for an owned process that exited (its
+    /// exit is observed once per request).
+    async fn send_request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        exited: fn(&Self, Option<i32>) -> LspError,
+    ) -> Result<Value, LspError> {
         let connection = self.connection()?;
-        if let Some(code) = self.process_exit() {
-            return Err(self.exited_error(code, Some(self.stderr_tail(10))));
+        if self.process_exit().is_some()
+            && let Some(code) = self.observed_exit().await
+        {
+            return Err(exited(self, code));
         }
         let timeout = self
             .server
@@ -353,7 +387,7 @@ impl LspClient {
                 message: failure.message,
             }),
             Err(RequestError::Closed) => match self.observed_exit().await {
-                Some(code) => Err(self.exited_error(code, Some(self.stderr_tail(10)))),
+                Some(code) => Err(exited(self, code)),
                 None => Err(LspError::ConnectionClosed {
                     server_id: self.server.id.clone(),
                     root: self.root.display().to_string(),
@@ -415,16 +449,8 @@ impl LspClient {
         // whether the server died and 300 ms after `initialized`; this port sends `initialize` at
         // once, reports a server that dies before answering it from its observed exit, and does
         // not settle (requests after `initialized` are ordered behind it on the same stream).
-        if let Err(error) = self.request("initialize", Some(params)).await {
-            return Err(if error.is_dead_connection() {
-                match self.observed_exit().await {
-                    Some(code) => self.startup_exit_error(code),
-                    None => error,
-                }
-            } else {
-                error
-            });
-        }
+        self.send_request("initialize", Some(params), Self::startup_exit_error)
+            .await?;
         self.notify("initialized", Some(json!({})));
         self.notify(
             "workspace/didChangeConfiguration",

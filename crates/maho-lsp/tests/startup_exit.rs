@@ -19,6 +19,42 @@ fn shell_server(dir: &std::path::Path, name: &str, body: &str) -> String {
     path.display().to_string()
 }
 
+/// A stdio language server in `sh`: answers `initialize`, ignores notifications, and on any other
+/// request prints `crash: request after initialize` to stderr and exits 7.
+#[cfg(unix)]
+const CRASHING_ON_REQUEST: &str = r#"answer() { printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"; }
+while :; do
+  length=
+  while IFS= read -r line; do
+    line=${line%"$(printf '\r')"}
+    [ -z "$line" ] && break
+    case $line in Content-Length:*) length=${line#Content-Length: } ;; esac
+  done
+  [ -n "$length" ] || exit 9
+  body=$(dd bs=1 count="$length" 2>/dev/null)
+  id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case $body in
+    *'"method":"initialize"'*) answer "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{}}}" ;;
+    *) echo 'crash: request after initialize' >&2; exit 7 ;;
+  esac
+done
+"#;
+
+/// Kills the process whose pid a script wrote to this file, so a stderr pipe it holds never
+/// outlives the test.
+#[cfg(unix)]
+struct KillOnDrop(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(&self.0) {
+            let _killed = std::process::Command::new("kill").arg(pid.trim()).status();
+        }
+    }
+}
+
 fn recording_server() -> (
     Arc<Connection>,
     mpsc::UnboundedReceiver<String>,
@@ -83,10 +119,12 @@ async fn a_server_that_dies_before_answering_initialize_is_reported_from_its_exi
     use maho_lsp::LspError;
 
     let dir = tempfile::tempdir().expect("tempdir");
+    // 40 lines of 100 characters: more than the 10 stderr chunks a later request reports and
+    // more than the 2000 characters a startup failure keeps.
     let program = shell_server(
         dir.path(),
         "dying-lsp.sh",
-        "echo 'boom: cannot load workspace' >&2\nexit 3\n",
+        "i=0\nwhile [ \"$i\" -lt 40 ]; do\n  printf 'line %02d %091d\\n' \"$i\" 0 >&2\n  i=$((i + 1))\ndone\nexit 3\n",
     );
     let client = LspClient::new(
         dir.path().to_path_buf(),
@@ -113,10 +151,50 @@ async fn a_server_that_dies_before_answering_initialize_is_reported_from_its_exi
         } => {
             assert_eq!(server_id, "dying");
             assert_eq!(*exit_code, Some(3), "{error}");
+            let tail = stderr_tail.as_deref().expect("stderr tail");
+            assert_eq!(tail.chars().count(), 2000, "{tail}");
+            assert!(tail.contains("line 39 "), "{tail}");
+            assert!(tail.contains("line 25 "), "{tail}");
+            assert!(!tail.contains("line 00 "), "{tail}");
+        }
+        other => panic!("expected ProcessExited, got {other:?}"),
+    }
+    assert!(!client.is_alive());
+    client.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_dies_answering_a_request_after_initialize_is_reported_from_its_exit() {
+    use maho_lsp::LspError;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program = shell_server(dir.path(), "crashing-lsp.sh", CRASHING_ON_REQUEST);
+    let client = LspClient::new(
+        dir.path().to_path_buf(),
+        ResolvedServer::new("crashing", &[program.as_str()], &[".zig"]),
+        ClientTimings {
+            startup_probe: Duration::from_secs(10),
+            ..ClientTimings::immediate()
+        },
+    );
+    client.start().await.expect("start");
+    client.initialize().await.expect("initialize");
+    let error = client
+        .request("workspace/symbol", Some(json!({"query": ""})))
+        .await
+        .expect_err("a server that exits while answering");
+    match &error {
+        LspError::ProcessExited {
+            exit_code,
+            stderr_tail,
+            ..
+        } => {
+            assert_eq!(*exit_code, Some(7), "{error}");
             assert!(
                 stderr_tail
                     .as_deref()
-                    .is_some_and(|tail| tail.contains("boom: cannot load workspace")),
+                    .is_some_and(|tail| tail.contains("crash: request after initialize")),
                 "{error}"
             );
         }
@@ -124,6 +202,46 @@ async fn a_server_that_dies_before_answering_initialize_is_reported_from_its_exi
     }
     assert!(!client.is_alive());
     client.stop().await;
+}
+
+// The background child keeps the server's stderr pipe open after the server exits: the exit is
+// still observed, and reported with its code, within the one `startup_probe` budget.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exit_is_reported_while_a_child_still_holds_the_stderr_pipe() {
+    use maho_lsp::LspError;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let holder = KillOnDrop(dir.path().join("holder.pid"));
+    let program = shell_server(
+        dir.path(),
+        "forking-lsp.sh",
+        "tail -f /dev/null >/dev/null </dev/null &\necho $! > \"$(dirname \"$0\")/holder.pid\"\ndd bs=1 count=1 >/dev/null 2>&1\nexit 6\n",
+    );
+    let startup_probe = Duration::from_secs(3);
+    let client = LspClient::new(
+        dir.path().to_path_buf(),
+        ResolvedServer::new("forking", &[program.as_str()], &[".zig"]),
+        ClientTimings {
+            startup_probe,
+            ..ClientTimings::immediate()
+        },
+    );
+    client.start().await.expect("start");
+    let error = tokio::time::timeout(
+        startup_probe * 3,
+        client.request("workspace/symbol", Some(json!({"query": ""}))),
+    )
+    .await
+    .expect("the exit is reported within the startup_probe budget")
+    .expect_err("a server that exits while answering");
+    match &error {
+        LspError::ProcessExited { exit_code, .. } => assert_eq!(*exit_code, Some(6), "{error}"),
+        other => panic!("expected ProcessExited, got {other:?}"),
+    }
+    assert!(!client.is_alive());
+    client.stop().await;
+    drop(holder);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
