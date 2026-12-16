@@ -929,7 +929,18 @@ pub fn frozen_profile(profile: &RpcSessionLaunchProfile) -> RpcSessionLaunchProf
 /// `invalid_path`. The real ancestor is spelled like node `realpathSync` (no Windows `\\?\` verbatim prefix).
 pub fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
     use maho_core::paths::strip_verbatim_prefix;
-    let absolute = std::path::absolute(path)?;
+    // node `path.resolve` is lexical: `.` and `..` fold before any lookup, so a `..` inside a missing tail never
+    // survives as a name (`std::path::absolute` keeps `..` on Unix).
+    let mut absolute = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                absolute.pop();
+            }
+            other => absolute.push(other),
+        }
+    }
     let mut missing = Vec::new();
     let mut existing = absolute.as_path();
     while !existing.exists() {
@@ -1251,14 +1262,22 @@ mod tests {
             );
         }
     }
-    #[cfg(unix)]
     #[test]
     fn canonical_path_keeps_a_missing_directory_tail_under_the_real_ancestor() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = maho_core::paths::strip_verbatim_prefix(temp.path().canonicalize().unwrap());
         let path = root.join("sessions").join("st_1").join("child.jsonl");
         assert_eq!(canonical_path(&path).unwrap(), path);
         assert!(!root.join("sessions").exists());
+    }
+    #[test]
+    fn canonical_path_folds_parent_steps_before_resolving_like_node_resolve() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = maho_core::paths::strip_verbatim_prefix(temp.path().canonicalize().unwrap());
+        let parent_step = root.join("missing").join("..").join("child.jsonl");
+        assert_eq!(canonical_path(&parent_step).unwrap(), root.join("child.jsonl"));
+        let mixed = root.join("a").join(".").join("b").join("..").join("c.jsonl");
+        assert_eq!(canonical_path(&mixed).unwrap(), root.join("a").join("c.jsonl"));
     }
     fn opening_profile(dir: &Path, name: &str) -> RpcSessionLaunchProfile {
         let mut profile = RpcSessionLaunchProfile::default();
