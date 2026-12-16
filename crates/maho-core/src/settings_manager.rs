@@ -442,7 +442,7 @@ fn load_failure(scope: SettingsScope, path: Option<String>, error: String) -> Se
 }
 
 /// A diagnostic about a value that loaded but was dropped, ignored or gated: the file itself applied.
-fn warning(scope: SettingsScope, path: Option<String>, error: String) -> SettingsError {
+fn settings_warning(scope: SettingsScope, path: Option<String>, error: String) -> SettingsError {
     SettingsError {
         scope,
         path,
@@ -917,7 +917,7 @@ impl SettingsManager {
             (SettingsScope::Project, &project_load.2),
         ] {
             for warning in warnings {
-                errors.push(warning(
+                errors.push(settings_warning(
                     scope,
                     settings_paths.get(&scope).cloned(),
                     warning.clone(),
@@ -1064,7 +1064,7 @@ impl SettingsManager {
     fn record_warnings(&mut self, scope: SettingsScope, warnings: Vec<String>) {
         for warning in warnings {
             self.errors
-                .push(warning(scope, self.selected_path(scope), warning));
+                .push(settings_warning(scope, self.selected_path(scope), warning));
         }
     }
 
@@ -2498,7 +2498,7 @@ impl SettingsManager {
             std::path::Path::new(&settings_path),
             &ignored,
         ) {
-            self.errors.push(warning(
+            self.errors.push(settings_warning(
                 SettingsScope::Project,
                 Some(crate::project_executable_settings::project_relative_path(
                     std::path::Path::new(&cwd),
