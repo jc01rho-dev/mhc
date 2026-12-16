@@ -5074,6 +5074,14 @@ pub trait ExtensionSessionActions: Send + Sync {
     fn install_registered_tool(&self, _tool: RegisteredTool) -> Result<(), ExtensionFailure> {
         self.refresh_tools()
     }
+    /// Installs several registrations at once; a session overrides it to settle the active set once for the
+    /// batch.
+    fn install_registered_tools(&self, tools: Vec<RegisteredTool>) -> Result<(), ExtensionFailure> {
+        for tool in tools {
+            self.install_registered_tool(tool)?;
+        }
+        Ok(())
+    }
     fn register_removed_tool_hint(&self, name: &str, hint: &str) -> Result<(), ExtensionFailure>;
     fn register_lazy_tool_activator(
         &self,
@@ -7000,6 +7008,71 @@ impl ExtensionApi {
         &mut self,
         definition: ToolDefinition,
     ) -> Result<(), ExtensionFailure> {
+        let tool = self.stage_registered_tool(definition)?;
+        self.install_staged_tools(vec![tool])?;
+        self.publish_tools();
+        Ok(())
+    }
+    /// `registerTool` for each definition in order, with one session install and one publication for the whole
+    /// batch: installing tool by tool re-resolved the active set and rebuilt the system prompt once per tool
+    /// (lat-input/mcp-batch-register). A definition that fails validation ends the batch after the ones before it
+    /// are installed, as the same sequence of single registrations would.
+    pub fn try_register_tools_with_renderers<
+        TState: Default + Send + 'static,
+        TArgs: Clone + serde::de::DeserializeOwned + Send + 'static,
+    >(
+        &mut self,
+        tools: Vec<(ToolDefinition, Option<ToolRenderers<TState, TArgs>>)>,
+    ) -> Result<(), ExtensionFailure> {
+        let mut staged = Vec::with_capacity(tools.len());
+        let mut renderer_sets = Vec::new();
+        let mut failure = None;
+        for (definition, renderers) in tools {
+            let name = definition.name.clone();
+            match self.stage_registered_tool(definition) {
+                Ok(tool) => staged.push(tool),
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+            if let Some(renderers) = renderers {
+                renderer_sets.push((name, renderers));
+            }
+        }
+        if !staged.is_empty() {
+            self.install_staged_tools(staged)?;
+        }
+        for (name, renderers) in renderer_sets {
+            let renderers = Arc::new(renderers);
+            self.registered.erased_tool_renderers.insert(
+                name.clone(),
+                erase_tool_renderers(Arc::clone(&renderers), self.cwd.clone()),
+            );
+            self.registered.tool_renderers.insert(name, renderers);
+        }
+        self.publish_tools();
+        failure.map_or(Ok(()), Err)
+    }
+    /// Hands staged tools to the bound session, if any.
+    fn install_staged_tools(&self, tools: Vec<RegisteredTool>) -> Result<(), ExtensionFailure> {
+        let actions = self
+            .runtime
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session_actions
+            .clone();
+        match actions {
+            Some(actions) => actions.install_registered_tools(tools),
+            None => Ok(()),
+        }
+    }
+    /// Validates `definition` and records it in this extension's tool list.
+    fn stage_registered_tool(
+        &mut self,
+        definition: ToolDefinition,
+    ) -> Result<RegisteredTool, ExtensionFailure> {
         self.runtime.assert_active()?;
         if definition.name == "tool_search" && self.registered.source_info.source != "builtin" {
             return Err(ExtensionFailure::new(
@@ -7051,18 +7124,7 @@ impl ExtensionApi {
         } else {
             self.registered.tools.push(tool.clone());
         }
-        let actions = self
-            .runtime
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .session_actions
-            .clone();
-        if let Some(actions) = actions {
-            actions.install_registered_tool(tool)?;
-        }
-        self.publish_tools();
-        Ok(())
+        Ok(tool)
     }
     fn publish_tools(&self) {
         let mut pending = self
