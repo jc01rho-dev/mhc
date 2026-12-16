@@ -122,6 +122,10 @@ mhc 仍在积极开发中，与上游的一致性尚未全部完成。上游版�
 
 安全策略及漏洞报告流程见 [SECURITY.md](SECURITY.md)。
 
+## 鸣谢与赞助
+
+- Credit · Sponsored: [howtofix.id](https://howtofix.id)
+
 ## 许可证
 
 各部分沿用其所移植项目的许可证：

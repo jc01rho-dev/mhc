@@ -122,6 +122,10 @@ mhc is under active development and parity with upstream is not complete yet. Up
 
 For security vulnerability reporting and policy, see [SECURITY.md](SECURITY.md).
 
+## Credits
+
+- Credit · Sponsored: [howtofix.id](https://howtofix.id)
+
 ## License
 
 Each part keeps the license of the project it ports:
