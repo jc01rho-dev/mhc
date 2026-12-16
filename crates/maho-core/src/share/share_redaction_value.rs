@@ -96,7 +96,7 @@ pub fn redact_share_value(
     match value {
         Value::String(text) => Value::String(redact_share_text(text, context, tally)),
         Value::Array(items) => {
-            let redacted = items
+            let redacted: Vec<Value> = items
                 .iter()
                 .map(|item| redact_share_value(item, context, tally))
                 .collect();
