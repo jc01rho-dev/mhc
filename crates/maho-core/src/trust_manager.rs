@@ -37,10 +37,13 @@ pub struct ProjectTrustOption {
 /// files load their own content while an untrusted project's are skipped. The hooks files are here because a
 /// project `hooks.json` names shell commands and a project `hooks-state.json` marks them trusted (senpi
 /// `c3d449bb4c`); `websearch.json` sends the project's key to the project's endpoint (`e4a8434643`).
-pub const TRUST_GATED_PROJECT_FILES: [&str; 11] = [
+pub const TRUST_GATED_PROJECT_FILES: [&str; 12] = [
     "settings.json",
     "settings.jsonc",
     "mcp.json",
+    // A project LSP config maps file extensions to servers that may be looked up in the
+    // checkout's `node_modules/.bin`, so it must not make a project trusted by default.
+    "lsp-client.json",
     "hooks.json",
     "hooks-state.json",
     "websearch.json",
@@ -539,6 +542,27 @@ mod tests {
 
         std::fs::create_dir_all(std::path::Path::new(&cwd).join(".agents/skills")).expect("mkdir");
         assert!(has_trust_requiring_project_resources(&cwd, Some(&home)));
+    }
+
+    // RevSecurity #3: a project whose only config is an LSP remap must not be trusted by default.
+    #[test]
+    fn a_project_lsp_config_requires_trust() {
+        let tmp = crate::test_support::isolated_tempdir();
+        let home = tmp.path().to_string_lossy().into_owned();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        let cwd = project.to_string_lossy().into_owned();
+        assert!(!has_trust_requiring_project_resources(&cwd, Some(&home)));
+
+        for dir in [".omo", ".pi"] {
+            std::fs::create_dir_all(project.join(dir)).expect("mkdir");
+            std::fs::write(project.join(dir).join("lsp-client.json"), "{}").expect("write");
+            assert!(
+                has_trust_requiring_project_resources(&cwd, Some(&home)),
+                "{dir}"
+            );
+            std::fs::remove_dir_all(project.join(dir)).expect("remove");
+        }
     }
 
     /// What a clean project folder reports once `relative` (a file, or a folder when it ends in `/`) exists in it.
