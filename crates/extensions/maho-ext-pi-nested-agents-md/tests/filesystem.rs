@@ -297,3 +297,45 @@ fn oversized_rules_metadata_tracks_file_budget() {
     assert_eq!(result.injected_files[0].original_bytes, 200_000);
     assert_eq!(result.injected_files[0].injected_bytes, 1024);
 }
+
+#[test]
+fn already_injected_directory_is_skipped_when_budget_runs_out() {
+    let tree = tree();
+    let mut cache = InjectionCache::default();
+    let tight = InjectionConfig {
+        max_bytes_per_read: 3,
+        ..Default::default()
+    };
+    let first = inject_directory_context(
+        Path::new("src/deep/file.ts"),
+        tree.path(),
+        &mut cache,
+        "a",
+        &tight,
+    );
+    assert_eq!(first.injected_files.len(), 1);
+    assert_eq!(
+        first.injected_files[0].absolute_path,
+        tree.path()
+            .canonicalize()
+            .expect("canonical fixture")
+            .join("src/AGENTS.md")
+    );
+    let second = inject_directory_context(
+        Path::new("src/deep/file.ts"),
+        tree.path(),
+        &mut cache,
+        "a",
+        &InjectionConfig::default(),
+    );
+    assert_eq!(second.injected_files.len(), 1);
+    assert_eq!(
+        second.injected_files[0].absolute_path,
+        tree.path()
+            .canonicalize()
+            .expect("canonical fixture")
+            .join("src/deep/AGENTS.md")
+    );
+    assert!(second.errors.is_empty());
+    assert_eq!(cache.cache_size("a"), 2);
+}
