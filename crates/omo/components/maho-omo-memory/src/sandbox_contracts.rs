@@ -39,7 +39,11 @@ pub struct SandboxTransform {
     pub(crate) profile: Option<String>,
     pub(crate) temp_dir: Option<PathBuf>,
     pub(crate) writable_dirs: Vec<PathBuf>,
+    /// Read-only paths granted after the writable binds (the facts lock broker).
     pub(crate) readonly_dirs: Vec<PathBuf>,
+    /// Writable paths made read-only again after the writable binds (the memory root, the agent's
+    /// code and configuration).
+    pub(crate) protected_dirs: Vec<PathBuf>,
     pub(crate) writable_files: Vec<PathBuf>,
 }
 impl SandboxTransform {
@@ -73,6 +77,27 @@ impl SandboxTransform {
                     dir.to_string_lossy().into_owned(),
                     dir.to_string_lossy().into_owned(),
                 ]);
+            }
+            for dir in &self.protected_dirs {
+                prefix.extend([
+                    "--ro-bind".into(),
+                    dir.to_string_lossy().into_owned(),
+                    dir.to_string_lossy().into_owned(),
+                ]);
+            }
+            // The run paths stay writable even when they sit inside a protected root.
+            for dir in &self.writable_dirs {
+                if self
+                    .protected_dirs
+                    .iter()
+                    .any(|protected| dir.starts_with(protected) && dir != protected)
+                {
+                    prefix.extend([
+                        "--bind".into(),
+                        dir.to_string_lossy().into_owned(),
+                        dir.to_string_lossy().into_owned(),
+                    ]);
+                }
             }
             for file in &self.writable_files {
                 prefix.extend([

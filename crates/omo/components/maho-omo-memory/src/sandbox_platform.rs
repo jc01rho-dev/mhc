@@ -23,6 +23,9 @@ pub struct PathSandboxInput<'a> {
     /// sandbox; `None` is the real smoke probe, which only spawns when the resolved path exists on
     /// this machine.
     pub probe: Option<&'a dyn Fn(&str) -> SandboxUsability>,
+    /// Paths that stay read-only although they sit inside the writable directories: the memory
+    /// root and the agent's code and configuration.
+    pub protected_dirs: &'a [PathBuf],
 }
 fn default_probe(platform: &str, executable: &str) -> SandboxUsability {
     if !Path::new(executable).exists() {
@@ -113,6 +116,23 @@ pub fn build_path_sandbox_transform(
         .iter()
         .map(|path| canonical(path))
         .collect::<Result<Vec<_>, _>>()?;
+    // A protected path needs a rule only where it overlaps a writable one: elsewhere the sandbox
+    // already denies writes. Re-binding it read-only after the writable binds (SBPL: the last
+    // matching rule wins), then re-granting the run paths inside it, keeps exactly the run paths
+    // writable.
+    let protected_dirs = input
+        .protected_dirs
+        .iter()
+        .filter(|path| path.exists())
+        .map(|path| canonical(path))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|path| {
+            writable_dirs
+                .iter()
+                .any(|dir| path.starts_with(dir) || dir.starts_with(path))
+        })
+        .collect::<Vec<_>>();
     let writable_files = input
         .session_executable
         .and_then(installed_version_lock)
@@ -182,6 +202,17 @@ pub fn build_path_sandbox_transform(
         for path in writable_dirs.iter().chain(std::iter::once(&temp)) {
             lines.push(format!("(allow file-write* (subpath {}))", quote(path)));
         }
+        for path in &protected_dirs {
+            lines.push(format!("(deny file-write* (subpath {}))", quote(path)));
+        }
+        for path in &writable_dirs {
+            if protected_dirs
+                .iter()
+                .any(|protected| path.starts_with(protected) && path != protected)
+            {
+                lines.push(format!("(allow file-write* (subpath {}))", quote(path)));
+            }
+        }
         for path in locks {
             lines.push(format!(
                 "(allow file-write* (literal {}) (subpath {}))",
@@ -245,6 +276,7 @@ pub fn build_path_sandbox_transform(
         temp_dir,
         writable_dirs,
         readonly_dirs,
+        protected_dirs,
         writable_files,
     })
 }
@@ -303,6 +335,7 @@ mod tests {
             env,
             session_executable: None,
             probe: Some(&usable),
+            protected_dirs: &[],
         }
     }
     fn usable(_executable: &str) -> SandboxUsability {
