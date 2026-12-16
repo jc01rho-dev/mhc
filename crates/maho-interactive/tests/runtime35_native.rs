@@ -1654,6 +1654,30 @@ async fn reload_reports_the_upstream_resource_message() {
 }
 
 #[tokio::test]
+async fn reload_installs_the_keybindings_file_read_off_the_ui_thread() {
+    let (mut mode, directory) = native_mode();
+    // `InteractiveMode::new` and `/reload` both install the process-global keybindings manager; it
+    // is restored before the assertion so a later test in this binary sees the manager it started with.
+    let previous = (*maho_tui::keybindings::get_keybindings()).clone();
+    std::fs::write(
+        directory.path().join("keybindings.json"),
+        r#"{"app.interrupt":"ctrl+j"}"#,
+    )
+    .expect("write keybindings");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        mode.submit("/reload", Default::default())
+            .await
+            .expect("reload");
+        mode.submit_editor().await.expect("queued reload");
+    })
+    .await
+    .expect("reload deadline");
+    let installed = maho_tui::keybindings::get_keybindings().get_keys("app.interrupt");
+    maho_tui::keybindings::set_keybindings(previous);
+    assert_eq!(installed, vec!["ctrl+j".to_owned()]);
+}
+
+#[tokio::test]
 async fn reload_status_survives_the_live_loop_theme_detection_settling() {
     use maho_tui::tui::Component;
     let (mut mode, _directory) = native_mode();
