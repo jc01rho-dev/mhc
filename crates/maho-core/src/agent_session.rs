@@ -9966,6 +9966,11 @@ impl AgentSession {
         let required_compaction_error = self.state().required_compaction_admission_error.take();
         session_work.release();
         drop(_admission);
+        // senpi `prompt()` calls `releaseStart` before the run starts, so input submitted while
+        // `agent_settled` handlers run claims and starts its own turn. Held across the settle, the
+        // claim makes a Steer/FollowUp prompt look like it is joining a pending start: it is queued
+        // with no run left to drain it, and the turn never starts.
+        drop(_prompt_start);
         heap_future(|| self.emit_agent_settled()).await;
         // senpi `_promptAgent`: the stored admission rejection surfaces as the prompt rejecting.
         if let Some(error) = required_compaction_error {
