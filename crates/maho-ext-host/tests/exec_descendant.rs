@@ -38,10 +38,11 @@ async fn group_termination_reaches_a_descendant_that_holds_the_inherited_pipe() 
         fd = hold_writer.as_raw_fd(),
         marker = marker.display()
     );
+    let args: [String; 2] = ["-c".into(), script];
     let signal = AbortSignal::default();
     let exec = exec_command(
         "sh",
-        &["-c".into(), script],
+        &args,
         Path::new("/tmp"),
         ExecOptions {
             signal: Some(signal.clone()),
