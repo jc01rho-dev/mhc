@@ -8,7 +8,9 @@ use maho_core::session_move::{
     inline_bundle::InlineBundleFile,
     landed_file::LandedFile,
     move_ledger::{DeclineReason, MoveLedger, MoveRecord, MoveStatus},
-    ownership::{RefusedState, SessionOwnership, session_ownership},
+    ownership::{
+        RefusedState, SessionOwnership, header_session_id, held_by_move, session_ownership,
+    },
     prepare::{PrepareLanding, PrepareMoveOptions, prepare_move},
     repository_check::read_repository_identity,
 };
@@ -805,7 +807,7 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
                 };
                 let entries = load_entries(&outcome).await;
                 Ok(json!({
-                    "session_id": maho_core::session_move::ownership::header_session_id(&entries),
+                    "session_id": header_session_id(&entries),
                     "session_path": outcome,
                 }))
             }
@@ -829,18 +831,16 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
                 let entries = load_entries(path).await;
                 // A missing file reads as no entries, and no entries must never read as writable: a stale path would
                 // look taken back.
-                if maho_core::session_move::ownership::header_session_id(&entries).is_none() {
+                if header_session_id(&entries).is_none() {
                     return Err(format!(
                         "{}: There is no session file at that path: the file is missing or has no session header.",
                         crate::session_move_wire::RPC_ERROR_NOT_A_SESSION_FILE
                     ));
                 }
                 let (ownership, sealed_for_move) =
-                    match maho_core::session_move::ownership::session_ownership(&entries) {
-                        maho_core::session_move::ownership::SessionOwnership::Writable => {
-                            ("writable", false)
-                        }
-                        maho_core::session_move::ownership::SessionOwnership::Refused(owner) => (
+                    match session_ownership(&entries) {
+                        SessionOwnership::Writable => ("writable", false),
+                        SessionOwnership::Refused(owner) => (
                             if owner.state == RefusedState::Moved {
                                 "moved"
                             } else {
@@ -852,7 +852,7 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
                 Ok(json!({
                     "ownership": ownership,
                     "sealed_for_move": sealed_for_move,
-                    "held_this_move": maho_core::session_move::ownership::held_by_move(&entries, id),
+                    "held_this_move": held_by_move(&entries, id),
                 }))
             }
             "copy" => {
