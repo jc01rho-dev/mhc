@@ -4,6 +4,7 @@
 //! running as the same user: that process can write or remove it.
 
 use crate::file_lock::HeldFileLock;
+use crate::pending_input_journal::{FsJournalDurability, JournalDurability};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -296,11 +297,6 @@ fn store_health(store: &Path) -> Result<(), bool> {
     Ok(())
 }
 
-fn sync_path(path: &Path) -> io::Result<()> {
-    let file = std::fs::File::open(path)?;
-    file.sync_all()
-}
-
 /// Serializes retirement and physical open for one durable identity across independent processes (senpi
 /// `lockRetirement`): the lock is the marker file itself, taken before any marker write or removal it guards.
 pub struct RetirementLock {
@@ -308,11 +304,22 @@ pub struct RetirementLock {
     id: String,
     held: HeldFileLock,
     guard: crate::lockfile_policy::LockGuard,
+    /// senpi#8819 `syncPath(path, kind)`: a marker flushes through a writable handle (Windows refuses a read-only
+    /// flush), and a directory flushes only off Windows, which cannot open a directory as a file.
+    durability: FsJournalDurability,
 }
 
 impl RetirementLock {
     /// Takes `id`'s retirement lock, creating the store (0700, fsynced) when this call did.
     pub async fn acquire(agent_dir: PathBuf, id: String) -> Result<Self, RetirementFault> {
+        Self::acquire_with(agent_dir, id, FsJournalDurability::default()).await
+    }
+
+    async fn acquire_with(
+        agent_dir: PathBuf,
+        id: String,
+        durability: FsJournalDurability,
+    ) -> Result<Self, RetirementFault> {
         let store = store_dir(&agent_dir);
         let unavailable = || RetirementFault::StoreUnavailable {
             store: store.clone(),
@@ -331,7 +338,9 @@ impl RetirementLock {
             Err(_) => return Err(unavailable()),
         };
         if created {
-            let _synced = sync_path(&agent_dir).or_else(|_| sync_path(&store));
+            durability
+                .sync_directory(&agent_dir)
+                .map_err(|_| unavailable())?;
         }
         let marker = marker_file(&agent_dir, &id);
         let marker_path = marker.to_string_lossy().into_owned();
@@ -351,6 +360,7 @@ impl RetirementLock {
             id,
             held,
             guard,
+            durability,
         })
     }
 
@@ -378,9 +388,12 @@ impl RetirementLock {
             "reason": retirement.reason.as_str(),
         });
         write_marker(&marker, &record).map_err(|_| unavailable())?;
-        let _synced = sync_path(&marker);
-        let _synced_store = sync_path(&store);
-        Ok(())
+        self.durability
+            .sync_file(&marker)
+            .map_err(|_| unavailable())?;
+        self.durability
+            .sync_directory(&store)
+            .map_err(|_| unavailable())
     }
 
     /// Removes the marker.
@@ -393,10 +406,10 @@ impl RetirementLock {
             })?;
         let store = store_dir(&self.agent_dir);
         match std::fs::remove_file(marker_file(&self.agent_dir, &self.id)) {
-            Ok(()) => {
-                let _synced = sync_path(&store);
-                Ok(())
-            }
+            Ok(()) => self
+                .durability
+                .sync_directory(&store)
+                .map_err(|_| RetirementFault::StoreUnavailable { store }),
             Err(error) if absent(&error) => Ok(()),
             Err(_) => Err(RetirementFault::StoreUnavailable { store }),
         }
@@ -859,6 +872,49 @@ mod tests {
         assert_eq!(
             read_session_retirement(&agent_dir, "retirement-control").unwrap(),
             None
+        );
+    }
+
+    /// senpi#8819 8818-windows-retirement.test.ts: under Windows handle rules (no directory opens as a file, no
+    /// flush through a read-only handle) the first lock creates the store and its marker still persists and clears;
+    /// the same handles under the POSIX rule refuse the store instead of skipping its flush.
+    #[tokio::test]
+    async fn a_fresh_store_admits_the_first_session_under_windows_handle_rules() {
+        fn windows_handles(path: &Path, write: bool) -> io::Result<std::fs::File> {
+            if path.is_dir() {
+                return Err(io::Error::other("Cannot open a directory as a file"));
+            }
+            if !write {
+                return Err(io::Error::other("FlushFileBuffers needs write access"));
+            }
+            crate::pending_input_journal::open_journal_file(path, write)
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let windows = crate::pending_input_journal::fs_journal_durability(true, windows_handles);
+        let lock = RetirementLock::acquire_with(agent_dir.clone(), "first-open".into(), windows)
+            .await
+            .unwrap();
+        assert!(store_dir(&agent_dir).is_dir());
+        let recorded = lock.record(RetirementReason::Requested).unwrap();
+        assert_eq!(lock.read().unwrap(), Some(recorded));
+        lock.clear().unwrap();
+        assert_eq!(lock.read().unwrap(), None);
+        lock.release().unwrap();
+
+        let posix_agent_dir = temp.path().join("posix");
+        std::fs::create_dir_all(&posix_agent_dir).unwrap();
+        let posix = crate::pending_input_journal::fs_journal_durability(false, windows_handles);
+        let refused =
+            RetirementLock::acquire_with(posix_agent_dir.clone(), "first-open".into(), posix)
+                .await
+                .err();
+        assert_eq!(
+            refused,
+            Some(RetirementFault::StoreUnavailable {
+                store: store_dir(&posix_agent_dir),
+            })
         );
     }
 }
