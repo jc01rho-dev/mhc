@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn a_retired_generation_forwards_starts_and_exits_to_its_successor() {
         let mut source = TerminalSessionBundle::new(1);
-        let mut retired = source.clone();
+        let retired = source.clone();
         let mut target = TerminalSessionBundle::new(4);
         let states: Arc<Mutex<Vec<usize>>> = Arc::default();
         let seen = states.clone();

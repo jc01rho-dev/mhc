@@ -194,7 +194,7 @@ mod tests {
             .unwrap()
             .create("sleeper", crate::shared::test_sh_options("read line"))
             .unwrap();
-        let exit = manager.lock().unwrap().get(&id).unwrap().subscribe_exit();
+        let mut exit = manager.lock().unwrap().get(&id).unwrap().subscribe_exit();
         let killed =
             execute_kill_bash_with_monitors(&manager, &monitors, None, Some(&id), false).await;
         assert_eq!(killed.content[0].text, format!("Killed {id}."));
