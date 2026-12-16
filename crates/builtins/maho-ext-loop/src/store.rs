@@ -435,9 +435,6 @@ pub async fn load_loop_state(reference: &LoopStoreRef) -> Result<LoopState, Loop
         .await?
         .unwrap_or_else(|| empty_loop_state(&reference.session_id)))
 }
-pub fn snapshot_loop_state(reference: &LoopStoreRef) -> Result<Option<LoopState>, LoopStoreError> {
-    store(reference).snapshot().map(decode).transpose()
-}
 pub async fn write_loop_state(
     reference: &LoopStoreRef,
     state: &LoopState,
@@ -464,9 +461,6 @@ pub async fn mutate_loop_state(
         .await
         .map_err(remap)?;
     decode(value)
-}
-pub fn clear_loop_state_snapshot(reference: &LoopStoreRef) {
-    store(reference).clear();
 }
 #[cfg(test)]
 mod tests {
@@ -666,10 +660,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(load_loop_state(&reference).await.unwrap(), scheduler.state);
-        assert_eq!(
-            snapshot_loop_state(&reference).unwrap(),
-            Some(scheduler.state)
-        );
     }
     #[test]
     fn parser_normalizes_unknown_envelope_and_nested_entry_fields() {
@@ -830,7 +820,7 @@ mod tests {
         assert!(!Path::new(&loop_state_file_path(&reference)).exists());
     }
     #[tokio::test]
-    async fn writes_roundtrip_and_update_snapshot() {
+    async fn writes_roundtrip_and_a_second_store_reads_the_file_not_a_cache() {
         let temp = tempfile::tempdir().unwrap();
         let reference = reference(temp.path());
         let mut state = empty_loop_state(&reference.session_id);
@@ -840,9 +830,16 @@ mod tests {
             read_loop_state(&reference).await.unwrap(),
             Some(state.clone())
         );
-        assert_eq!(snapshot_loop_state(&reference).unwrap(), Some(state));
-        clear_loop_state_snapshot(&reference);
-        assert!(snapshot_loop_state(&reference).unwrap().is_none());
+        // senpi#8522: no module-level store cache outlives the call; a store built anew sees the file.
+        let store = store(&reference);
+        assert_eq!(
+            store
+                .read()
+                .await
+                .unwrap()
+                .map(|value| decode(value).unwrap()),
+            Some(state)
+        );
     }
     #[tokio::test]
     async fn malformed_json_fails_closed() {

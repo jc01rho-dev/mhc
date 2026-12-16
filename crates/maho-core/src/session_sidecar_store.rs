@@ -3,12 +3,15 @@
 //! Generic atomic, versioned, per-session sidecar store: a per-file lock serializes read-modify-write
 //! cycles, writes go through a temp file with 0600 permissions and a rename, and parsing fails
 //! closed on version or session mismatches.
+//!
+//! A store keeps no state of its own (senpi#8522, H-F10): every read parses the file as it is now, so a host that
+//! serves hundreds of sessions retains none of their parsed sidecar state. Only the per-file mutation lock is shared,
+//! and it releases itself once no operation holds it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use indexmap::IndexMap;
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,26 +85,6 @@ pub fn sidecar_file_path(reference: &SidecarStoreRef) -> String {
         .into_owned()
 }
 
-/// Most recent sidecar states kept for [`SidecarStore::snapshot`]. Only tests read them, so the map
-/// is bounded rather than growing with every session file a long-lived process touches.
-const SNAPSHOT_LIMIT: usize = 256;
-
-fn snapshots() -> &'static Mutex<IndexMap<String, Value>> {
-    static SNAPSHOTS: OnceLock<Mutex<IndexMap<String, Value>>> = OnceLock::new();
-    SNAPSHOTS.get_or_init(|| Mutex::new(IndexMap::new()))
-}
-
-fn record_snapshot(file_path: &str, state: &Value) {
-    let mut snapshots = snapshots()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    snapshots.shift_remove(file_path);
-    snapshots.insert(file_path.to_owned(), state.clone());
-    while snapshots.len() > SNAPSHOT_LIMIT {
-        snapshots.shift_remove_index(0);
-    }
-}
-
 fn tails() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
     static TAILS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     TAILS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -146,7 +129,6 @@ impl SidecarStore {
             Err(error) => return Err(SidecarError::Io(error.to_string())),
         };
         let state = parse_payload(&raw, &self.options, &self.reference)?;
-        record_snapshot(&self.file_path, &state);
         Ok(Some(state))
     }
 
@@ -161,7 +143,6 @@ impl SidecarStore {
             serde_json::to_string_pretty(state).unwrap_or_default()
         );
         write_atomic(&self.file_path, &contents, &self.options.temp_prefix).await?;
-        record_snapshot(&self.file_path, state);
         Ok(())
     }
 
@@ -177,21 +158,6 @@ impl SidecarStore {
             Ok(next)
         })
         .await
-    }
-
-    pub fn snapshot(&self) -> Option<Value> {
-        snapshots()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&self.file_path)
-            .cloned()
-    }
-
-    pub fn clear(&self) {
-        snapshots()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .shift_remove(&self.file_path);
     }
 }
 
@@ -330,7 +296,11 @@ mod tests {
             .expect("write");
         let read = store.read().await.expect("read").expect("present");
         assert_eq!(read["value"], json!(7));
-        assert_eq!(store.snapshot().expect("snapshot")["value"], json!(7));
+        // A store keeps no state of its own (senpi#8522): a second read parses the file again.
+        assert_eq!(
+            store.read().await.expect("read").expect("present")["value"],
+            json!(7)
+        );
     }
 
     #[tokio::test]
@@ -367,6 +337,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_deleted_file_reads_as_absent_after_a_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = create_sidecar_store(options(&dir.path().to_string_lossy()));
+        store
+            .write(&json!({ "version": 2, "sessionId": "session/one" }))
+            .await
+            .expect("write");
+        assert!(store.read().await.expect("read").is_some());
+        // senpi#8522: nothing was retained by the earlier read, so a vanished file is simply absent.
+        std::fs::remove_file(store.file_path()).expect("remove");
+        assert!(store.read().await.expect("read").is_none());
+    }
+
+    #[tokio::test]
     async fn a_session_mismatch_fails_closed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = create_sidecar_store(options(&dir.path().to_string_lossy()));
@@ -378,34 +362,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_drops_the_snapshot() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = create_sidecar_store(options(&dir.path().to_string_lossy()));
-        store
-            .write(&json!({ "version": 2, "sessionId": "session/one" }))
-            .await
-            .expect("write");
-        store.clear();
-        assert!(store.snapshot().is_none());
-    }
-
-    #[test]
-    fn the_snapshot_map_is_bounded_and_keeps_the_most_recent() {
+    async fn two_stores_for_one_file_share_only_the_mutation_lock() {
         let dir = tempfile::tempdir().expect("tempdir");
         let base = dir.path().to_string_lossy().into_owned();
-        let first = format!("{base}/first.json");
-        record_snapshot(&first, &json!(0));
-        for index in 0..SNAPSHOT_LIMIT {
-            record_snapshot(&format!("{base}/{index}.json"), &json!(index));
-        }
-        let snapshots = snapshots()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(snapshots.len() <= SNAPSHOT_LIMIT);
-        assert!(!snapshots.contains_key(&first));
+        let first = create_sidecar_store(options(&base));
+        let second = create_sidecar_store(options(&base));
+        first
+            .write(&json!({ "version": 2, "sessionId": "session/one", "value": 1 }))
+            .await
+            .expect("write");
+        // The second store never saw the first's write, yet reads the same file: no per-store cache exists.
         assert_eq!(
-            snapshots.get(&format!("{base}/{}.json", SNAPSHOT_LIMIT - 1)),
-            Some(&json!(SNAPSHOT_LIMIT - 1))
+            second.read().await.expect("read").expect("present")["value"],
+            json!(1)
         );
     }
 }
