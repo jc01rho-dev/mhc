@@ -12,19 +12,52 @@ pub struct HostIdlePolicy {
     pub idle_eviction_ms: f64,
     pub empty_exit_ms: f64,
 }
-/// senpi `sessionMemory`: one `list_sessions` row's heap split. NATIVE-DIVERGENCE: a native host has no JS
-/// main-thread heap, so `main_heap_bytes` is 0; the kernel figures come from the codemode kernel registry.
-pub fn session_memory(
-    kernels: &[maho_core::memory_report::kernel_registry_read::HostKernelMemoryRow],
-    session_id: &str,
-) -> serde_json::Value {
-    let (count, bytes) = kernels
-        .iter()
-        .filter(|kernel| kernel.session_id == session_id)
-        .fold((0u64, 0u64), |(count, bytes), kernel| {
-            (count + 1, bytes + kernel.live_bytes)
-        });
-    serde_json::json!({"main_heap_bytes":0,"kernel_heap_bytes":bytes,"kernel_count":count})
+/// senpi `listingMemory` (senpi#8657): ONE host reading per `list_sessions` request, grouped by session, so every row
+/// of one reply describes the same instant and no row walks the kernel list again. NATIVE-DIVERGENCE: a native host has
+/// no JS main-thread heap, so `main_heap_bytes` is 0; the kernel figures come from the codemode kernel registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListingMemory {
+    main_heap_bytes: u64,
+    by_session: HashMap<String, (u64, u64)>,
+}
+
+impl ListingMemory {
+    /// Groups one kernel snapshot: one pass for the whole listing, never one per row.
+    pub fn from_kernels(
+        main_heap_bytes: u64,
+        kernels: &[maho_core::memory_report::kernel_registry_read::HostKernelMemoryRow],
+    ) -> Self {
+        let mut by_session: HashMap<String, (u64, u64)> = HashMap::new();
+        for kernel in kernels {
+            let total = by_session
+                .entry(kernel.session_id.clone())
+                .or_insert((0, 0));
+            total.0 += 1;
+            total.1 += kernel.live_bytes;
+        }
+        Self {
+            main_heap_bytes,
+            by_session,
+        }
+    }
+
+    /// The request's one reading of the host: the codemode kernel registry is read here, once.
+    pub fn read() -> Self {
+        Self::from_kernels(
+            0,
+            &maho_core::memory_report::kernel_registry_read::read_codemode_kernel_rows(),
+        )
+    }
+
+    /// senpi `sessionMemory`: one row's heap split out of that reading; a session holding no kernel reports zeros.
+    pub fn row(&self, session_id: &str) -> serde_json::Value {
+        let (count, bytes) = self.by_session.get(session_id).copied().unwrap_or((0, 0));
+        serde_json::json!({
+            "main_heap_bytes": self.main_heap_bytes,
+            "kernel_heap_bytes": bytes,
+            "kernel_count": count,
+        })
+    }
 }
 /// senpi `createZeroSessionTrim` + the trim half of `startHostObservers`: a host that drops to zero sessions (or one
 /// that grew 2 GiB past its last collection) reports one `host_trimmed` record. NATIVE-DIVERGENCE: a native process
@@ -2838,14 +2871,14 @@ impl HostCore {
                     })
                 };
                 sessions.extend(dormant);
-                let kernels =
-                    maho_core::memory_report::kernel_registry_read::read_codemode_kernel_rows();
+                // senpi#8657: one snapshot for the whole listing; a heap walk per row would block every session on
+                // the host loop and could report two sizes for the same heap in one reply.
+                let memory = ListingMemory::read();
                 let generation =
                     crate::protocol_identity::host_generation(&std::env::vars().collect());
                 let instance_id = crate::protocol_identity::host_instance_id();
                 for row in &mut sessions {
-                    let memory = session_memory(&kernels, row["sessionId"].as_str().unwrap_or(""));
-                    row["memory"] = memory;
+                    row["memory"] = memory.row(row["sessionId"].as_str().unwrap_or(""));
                     row["generation"] = generation.into();
                     row["hostInstanceId"] = instance_id.into();
                 }
@@ -13451,13 +13484,57 @@ mod tests {
             }
         };
         let kernels = [kernel("a", 10), kernel("b", 5), kernel("a", 7)];
+        let memory = ListingMemory::from_kernels(0, &kernels);
         assert_eq!(
-            session_memory(&kernels, "a"),
+            memory.row("a"),
             serde_json::json!({"main_heap_bytes":0,"kernel_heap_bytes":17,"kernel_count":2})
         );
         assert_eq!(
-            session_memory(&kernels, "c"),
+            memory.row("c"),
             serde_json::json!({"main_heap_bytes":0,"kernel_heap_bytes":0,"kernel_count":0})
+        );
+    }
+    /// senpi#8657: one listing is one host snapshot, so two rows of one reply never disagree about the same heap, and
+    /// a session holding no kernel still reports the snapshot's main heap instead of a second reading.
+    #[test]
+    fn one_listing_snapshot_feeds_every_row_and_never_rereads_the_host() {
+        let kernel = |session: &str, bytes| {
+            maho_core::memory_report::kernel_registry_read::HostKernelMemoryRow {
+                session_id: session.into(),
+                language: "js".into(),
+                live_bytes: bytes,
+                measure: "heap".into(),
+            }
+        };
+        let memory = ListingMemory::from_kernels(
+            4_096,
+            &[
+                kernel("first", 10),
+                kernel("first", 12),
+                kernel("second", 7),
+            ],
+        );
+        assert_eq!(
+            memory.row("first"),
+            serde_json::json!({"main_heap_bytes":4096,"kernel_heap_bytes":22,"kernel_count":2})
+        );
+        assert_eq!(
+            memory.row("second"),
+            serde_json::json!({"main_heap_bytes":4096,"kernel_heap_bytes":7,"kernel_count":1})
+        );
+        assert_eq!(
+            memory.row("third"),
+            serde_json::json!({"main_heap_bytes":4096,"kernel_heap_bytes":0,"kernel_count":0})
+        );
+        // A second request takes a fresh snapshot: nothing carries over from the first reply.
+        let next = ListingMemory::from_kernels(8_192, &[kernel("first", 3)]);
+        assert_eq!(
+            next.row("first"),
+            serde_json::json!({"main_heap_bytes":8192,"kernel_heap_bytes":3,"kernel_count":1})
+        );
+        assert_eq!(
+            next.row("second"),
+            serde_json::json!({"main_heap_bytes":8192,"kernel_heap_bytes":0,"kernel_count":0})
         );
     }
     /// senpi `createZeroSessionTrim`: a drop to zero is answered by one `host_trimmed` record on the next tick;
