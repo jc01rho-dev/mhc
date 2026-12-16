@@ -6533,10 +6533,20 @@ impl AgentSession {
     }
 
     async fn emit_boundary(&self, event: maho_ext_api::ExtensionEvent) -> Result<bool, String> {
-        let Some(mut runner) = self.extension_runner_for(event.kind()).await else {
+        self.emit_boundary_with(event.kind(), || event).await
+    }
+
+    /// `emit_boundary` for an event whose payload is costly to build: `build` runs only when a
+    /// runner would receive the event.
+    async fn emit_boundary_with(
+        &self,
+        kind: maho_ext_api::EventKind,
+        build: impl FnOnce() -> maho_ext_api::ExtensionEvent,
+    ) -> Result<bool, String> {
+        let Some(mut runner) = self.extension_runner_for(kind).await else {
             return Ok(false);
         };
-        let result = Box::pin(runner.emit(event))
+        let result = Box::pin(runner.emit(build()))
             .await
             .map_err(|error| error.to_string())?;
         let maho_ext_api::EventResult::Boundary(result) = result else {
@@ -13036,17 +13046,25 @@ impl AgentSession {
                     "completed"
                 };
                 let can_continue = outcome == "completed";
-                let should_continue = self.emit_boundary(maho_ext_api::ExtensionEvent::AgentBeforeSettle {
-                    entries: Vec::new(),
-                    should_continue: false,
-                    context: json!({
-                        "outcome": outcome,
-                        "canContinue": can_continue,
-                        "contextEntries": self.with_session_manager(|manager| manager.branch(None)),
-                        "contextMessages": messages,
-                        "pendingMessages": [],
-                    }),
-                }).await?;
+                // PERF-DIVERGENCE(senpi agent-session.ts): upstream builds the whole settle payload
+                // before emitting; the branch copy and the JSON tree are only read by a handler, so
+                // they are built when a runner receives the event.
+                let should_continue = self
+                    .emit_boundary_with(maho_ext_api::EventKind::AgentBeforeSettle, || {
+                        maho_ext_api::ExtensionEvent::AgentBeforeSettle {
+                            entries: Vec::new(),
+                            should_continue: false,
+                            context: json!({
+                                "outcome": outcome,
+                                "canContinue": can_continue,
+                                "contextEntries": self
+                                    .with_session_manager(|manager| manager.branch(None)),
+                                "contextMessages": messages,
+                                "pendingMessages": [],
+                            }),
+                        }
+                    })
+                    .await?;
                 if should_continue && can_continue && !self.state().user_aborted {
                     self.flush_model_switch_markers();
                     if let Err(error) = heap_future(|| self.agent.continue_boundary()).await {
