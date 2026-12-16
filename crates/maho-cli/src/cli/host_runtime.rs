@@ -1614,7 +1614,8 @@ pub fn host_runtime_factory_with_mcp_registry(
                     && model.provider == provider
                     && model.id == model_id
                 {
-                    runtime.session().set_model(model).await?;
+                    // The open's model is this session's alone: `set_model` would also save it as the default.
+                    runtime.session().set_session_model(model).await?;
                 }
                 apply_launch_profile(&mut runtime, &profile)?;
                 // senpi `launchProfile.permissionPreset`: replacements keep it, and a later preset change

@@ -148,6 +148,21 @@ mod tests {
         let mode = std::fs::metadata(rpc).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "{} is 0{mode:o}", rpc.display());
     }
+    // omo#12194 `ensurePrivateDirectory`: only directories this call creates are re-moded; a loose `rpc` left by an
+    // older build keeps its mode, so the host key-root check still names it (`chmod go-w`).
+    #[cfg(unix)]
+    #[test]
+    fn admission_keeps_the_mode_of_an_existing_rpc_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let index = task_store_index_path(dir.path());
+        let rpc = index.parent().unwrap();
+        std::fs::create_dir(rpc).unwrap();
+        std::fs::set_permissions(rpc, std::fs::Permissions::from_mode(0o775)).unwrap();
+        admit_to_store_index(&index, &dir.path().join("store"), 0).unwrap();
+        let mode = std::fs::metadata(rpc).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o775);
+    }
     #[test]
     fn corrupt_index_is_not_empty() {
         assert!(parse_store_index(Some("broken")).is_err());

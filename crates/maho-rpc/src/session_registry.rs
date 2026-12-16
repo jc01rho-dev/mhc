@@ -941,18 +941,22 @@ pub fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
             other => absolute.push(other),
         }
     }
+    // Only a component that does not exist is kept verbatim; any other failure (a file used as a directory, a
+    // symlink loop, no permission) is the caller's `invalid_path`, not a key spelled past it.
     let mut missing = Vec::new();
     let mut existing = absolute.as_path();
-    while !existing.exists() {
-        let Some(parent) = existing.parent() else {
-            return Ok(absolute);
-        };
-        missing.push(existing.file_name().unwrap_or_default().to_owned());
-        existing = parent;
-    }
-    // A delete racing the existence check leaves the given spelling as the only key.
-    let Ok(real) = existing.canonicalize() else {
-        return Ok(absolute);
+    let real = loop {
+        match existing.canonicalize() {
+            Ok(real) => break real,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = existing.parent() else {
+                    return Ok(absolute);
+                };
+                missing.push(existing.file_name().unwrap_or_default().to_owned());
+                existing = parent;
+            }
+            Err(error) => return Err(error),
+        }
     };
     Ok(missing
         .into_iter()
@@ -1269,6 +1273,15 @@ mod tests {
         let path = root.join("sessions").join("st_1").join("child.jsonl");
         assert_eq!(canonical_path(&path).unwrap(), path);
         assert!(!root.join("sessions").exists());
+    }
+    // Windows reports a path through a file as not found, so only POSIX names this `ENOTDIR`.
+    #[cfg(unix)]
+    #[test]
+    fn canonical_path_refuses_a_path_through_a_regular_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(canonical_path(&file.join("a").join("child.jsonl")).is_err());
     }
     #[test]
     fn canonical_path_folds_parent_steps_before_resolving_like_node_resolve() {
