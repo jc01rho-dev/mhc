@@ -91,3 +91,56 @@ async fn out_of_range_formatter_edits_leave_the_file_unchanged() {
     );
     tools.manager.stop_all().await;
 }
+
+/// The same path with the edit inside the document, so a failure here is the formatter's, not the
+/// out-of-range filter's.
+#[tokio::test]
+async fn an_in_range_formatter_edit_is_applied() {
+    let python = python();
+    let dir = tempfile::tempdir().expect("workspace");
+    let cwd = dir.path().canonicalize().expect("canonical cwd");
+    std::fs::write(cwd.join(".git"), "").expect("marker");
+    let config = cwd.join("lsp-client.json");
+    let entry = serde_json::json!({"lsp": {"fake": {"command": [python.display().to_string(), fixture()], "extensions": [".zig"], "initTimeoutMs": 20000}}});
+    std::fs::write(&config, entry.to_string()).expect("config");
+    let tools = LspTools::new(
+        LspManager::new(LspManagerOptions {
+            timings: ClientTimings::immediate(),
+            ..LspManagerOptions::default()
+        }),
+        ConfigPaths {
+            project: vec![],
+            user: vec![config],
+        },
+    );
+    let good = cwd.join("good.zig");
+    std::fs::write(&good, "abc\n").expect("good");
+    let ServerLookup::Found(server) = find_server_for_extension(&tools.config, ".zig", &cwd) else {
+        panic!("fake server must be configured");
+    };
+    let root = find_workspace_root(&good);
+    tools
+        .manager
+        .get_client(&root, &server)
+        .await
+        .expect("server starts");
+    tools.manager.release_client(&root, &server.id);
+
+    let formatter = LspPoolFormatter {
+        tools: tools.clone(),
+        agent_dir: None,
+        home: None,
+    };
+    assert_eq!(
+        formatter.format(&cwd, &good, true).await,
+        LspAnswer::Formatted {
+            added: 1,
+            removed: 0
+        }
+    );
+    assert_eq!(
+        std::fs::read_to_string(&good).expect("good"),
+        "ABC\n// formatted\n"
+    );
+    tools.manager.stop_all().await;
+}
