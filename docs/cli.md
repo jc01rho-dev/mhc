@@ -106,8 +106,9 @@ replaces a same-named server from any other source (global, project, Claude Code
 config), and a diagnostic names the source it replaced.
 
 A file that is missing, unreadable or invalid is reported as an error (on stderr and, with
-`--mode rpc`, on the RPC stream) in a message that starts with `--mcp-config <path>:`. The session
-still starts and every other MCP server still loads; only the servers from the flag are absent.
+`--mode rpc`, on the RPC stream) in a message that starts with `--mcp-config <path>:`; a value that
+names no file or cannot be resolved may be a pasted secret, so its message starts with
+`--mcp-config <value omitted>:` instead. The session still starts and every other MCP server still loads; only the servers from the flag are absent.
 Servers from the flag are trusted like the global `mcp.json`, not gated by project trust, and a
 stdio entry runs its command with the caller's trust, so only pass files you control.
 
