@@ -31,7 +31,7 @@
 //! right behind.
 
 use indexmap::IndexMap;
-use maho_model_core::latest_models::LATEST_MODEL_BY_FAMILY;
+use model_core::latest_models::LATEST_MODEL_BY_FAMILY;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelProfileFamily {
