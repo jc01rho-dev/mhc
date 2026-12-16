@@ -136,7 +136,7 @@ async fn given_empty_cache_and_reachable_release_when_downloading_then_binary_la
     let temp = tempdir().expect("temp");
     let cache_dir = temp.path().join("bin");
     let logger = Arc::new(RecordingLogger::default());
-    let (url, requests, _shutdown, _archive, _digest) = serve_archive_with_bytes(200).await;
+    let (url, requests, _shutdown, _archive, digest) = serve_archive_with_bytes(200).await;
 
     let binary_path = download_senpi_comment_checker_binary(&SenpiCommentCheckerDownloadOptions {
         logger: Some(logger.clone()),
