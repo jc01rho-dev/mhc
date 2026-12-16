@@ -46,29 +46,24 @@ fn deep_gpt_lanes_keep_the_previous_astra_behind_the_latest_and_require_one() {
 }
 
 #[test]
-fn visual_engineering_starts_with_argon_low() {
+fn visual_engineering_starts_with_fable_5_2_max() {
     assert_eq!(
         CATEGORY_MODEL_REQUIREMENTS["visual-engineering"]
             .fallback_chain
             .first(),
         Some(&entry(
-            &["google", "google-vertex", "opencode"],
-            "gemini-4-argon",
-            Some("low")
+            &["anthropic", "anthropic-api", "github-copilot", "opencode"],
+            "claude-fable-5-2",
+            Some("max")
         ))
     );
 }
 
 #[test]
-fn visual_engineering_follows_the_approved_6_rung_chain() {
+fn visual_engineering_follows_the_approved_5_rung_chain() {
     assert_eq!(
         CATEGORY_MODEL_REQUIREMENTS["visual-engineering"].fallback_chain,
         vec![
-            entry(
-                &["google", "google-vertex", "opencode"],
-                "gemini-4-argon",
-                Some("low")
-            ),
             entry(
                 &["anthropic", "anthropic-api", "github-copilot", "opencode"],
                 "claude-fable-5-2",

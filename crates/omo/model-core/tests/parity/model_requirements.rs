@@ -475,13 +475,13 @@ fn deep_gpt_lanes_run_one_exact_rung_each_and_require_it() {
         (
             "ultrabrain",
             &["openai", "chatgpt-subscription", "opencode"][..],
-            "gpt-6.2-astra",
+            "gpt-6.3-astra",
             "max",
         ),
         (
             "deep-high",
             &["openai", "chatgpt-subscription", "opencode"][..],
-            "gpt-6.2-astra",
+            "gpt-6.3-astra",
             "high",
         ),
         (
