@@ -154,6 +154,42 @@ fn host_stop_cli_accepts_exponent_wait_and_rejects_zero() {
 }
 
 #[test]
+fn host_session_help_prints_its_own_usage() {
+    // Given the sandbox.
+    let temp = tempfile::tempdir().unwrap();
+    for flag in ["--help", "-h"] {
+        // When asking `host session` for help.
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"));
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", temp.path())
+            .env("MAHO_CODING_AGENT_DIR", temp.path().join("agent"))
+            .current_dir(temp.path())
+            .args(["host", "session", flag]);
+        #[cfg(windows)]
+        {
+            command.env("USERPROFILE", temp.path());
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", root);
+            }
+        }
+        let output = command.output().unwrap();
+        // Then it exits 0 with its usage under the mhc command name.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{flag}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.starts_with("Usage: mhc host session"),
+            "{flag}: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn launch_spec_rejects_unported_extensions_for_ensure_and_handoff() {
     let temp = tempfile::tempdir().unwrap();
     let spec = temp.path().join("spec.json");
