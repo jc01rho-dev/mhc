@@ -5,6 +5,8 @@
 pub mod anthropic_replay;
 #[path = "anthropic_tool_references.rs"]
 pub mod anthropic_tool_references;
+#[path = "chatgpt_subscription_system_prompt_prefix.rs"]
+pub mod chatgpt_subscription_system_prompt_prefix;
 #[path = "core_types.rs"]
 pub mod core_types;
 #[path = "cursor_agent_wire.rs"]
