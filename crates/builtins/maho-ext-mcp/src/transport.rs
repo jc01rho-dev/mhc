@@ -365,7 +365,17 @@ pub async fn shutdown_mcp_transport(connection: &McpTransportConnection) -> Resu
     {
         task.abort();
     }
-    if let Some(client) = connection.client.get() {
+    if let Some(client) = connection.client.get()
+        && client.root_pid.is_none()
+    {
+        // senpi mcp transport.ts `shutdownMcpTransport`: upstream waits the fixed grace on every shutdown,
+        // including remote (HTTP) transports and ones never connected, which have no process to reap. Without
+        // a root pid the port waits only for the close itself, bounded by the same 500 ms (grace plus close
+        // wait) (lat-regress/mcp-close-grace).
+        tokio::time::timeout(Duration::from_millis(500), client.close())
+            .await
+            .unwrap_or(Ok(()))?;
+    } else if let Some(client) = connection.client.get() {
         let cleanup = async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if let Some(pid) = client.root_pid {
@@ -391,8 +401,6 @@ pub async fn shutdown_mcp_transport(connection: &McpTransportConnection) -> Resu
                 .unwrap_or(Ok(())),
         };
         result?;
-    } else {
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     *shutdown = true;
     Ok(())
