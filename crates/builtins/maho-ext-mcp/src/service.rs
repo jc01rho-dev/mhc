@@ -145,6 +145,9 @@ pub struct McpService {
     prompt_servers_access: crate::prompts::PromptServersHandle,
     /// Upstream `#serverStateListeners`: every server connection's state transitions (senpi#8310).
     server_state_listeners: ServerStateListeners,
+    /// The session runs a restricted role (`memory_write`/`effect_tools` denied): only the builtin
+    /// MCP extension's servers load ([`crate::config::retain_role_restricted_servers`]).
+    role_restricted: bool,
 }
 type ServerStateListeners = Arc<
     std::sync::Mutex<
@@ -438,7 +441,13 @@ impl McpService {
             skill_reveal_access: Arc::default(),
             prompt_servers_access: Arc::default(),
             server_state_listeners: Arc::default(),
+            role_restricted: false,
         }
+    }
+    /// Restrict this session to the builtin MCP extension's servers (a restricted session role).
+    /// Takes effect from the next config sync; never lifted.
+    pub fn restrict_to_builtin_servers(&mut self) {
+        self.role_restricted = true;
     }
     /// Upstream `bindMcpMrtrPresentation`: keeps the binding's presentation current (a missing one keeps
     /// the last grant, as upstream does).
@@ -543,11 +552,15 @@ impl McpService {
     }
     async fn sync_from_config(
         &mut self,
-        config: ResolvedMcpConfig,
+        mut config: ResolvedMcpConfig,
         cwd: &Path,
         agent_dir: &Path,
         env: &BTreeMap<String, String>,
     ) -> Result<(), McpServiceError> {
+        // Every path that loads servers syncs here, so a restricted role is enforced once.
+        if self.role_restricted {
+            crate::config::retain_role_restricted_servers(&mut config);
+        }
         // Every wanted server's references resolve into this sync's connection generation; a failing server
         // is reported and stays unconnected without aborting its siblings (config-generation.ts).
         let mut wanted = config
