@@ -119,6 +119,110 @@ fn help_test_fails_naming_missing_entry() {
     }
 }
 
+/// The command words `main.rs` dispatches on: a match arm `"word" =>` or `Some("word") =>`, an
+/// equality test `== Some("word")`, and an `arg == "word"` guard. Flags are not commands and are
+/// skipped, so the `import-omo` option arms do not count.
+fn dispatched_command_words(main_rs: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut push = |word: &str| {
+        let is_word = !word.is_empty()
+            && !word.starts_with('-')
+            && word
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        if is_word && !words.iter().any(|seen| seen == word) {
+            words.push(word.to_owned());
+        }
+    };
+    for line in main_rs.lines() {
+        let arm = line.trim_start();
+        let arm = arm.strip_prefix("Some(").unwrap_or(arm);
+        if let Some(rest) = arm.strip_prefix('"')
+            && let Some((word, tail)) = rest.split_once('"')
+        {
+            let tail = tail.trim_start();
+            let tail = tail.strip_prefix(')').unwrap_or(tail).trim_start();
+            if tail.starts_with("=>") {
+                push(word);
+            }
+        }
+        for marker in ["== Some(\"", "arg == \""] {
+            let mut rest = line;
+            while let Some(index) = rest.find(marker) {
+                let after = &rest[index + marker.len()..];
+                let Some((word, tail)) = after.split_once('"') else {
+                    break;
+                };
+                if marker == "arg == \"" || tail.starts_with(')') {
+                    push(word);
+                }
+                rest = tail;
+            }
+        }
+    }
+    words
+}
+
+/// The phrases listed in every `COMMAND_WORDS` table of `command_words.rs` (both build profiles).
+fn all_command_table_phrases(source: &str) -> Vec<String> {
+    let mut phrases = Vec::new();
+    let mut in_table = false;
+    for line in source.lines() {
+        if line.contains("pub const COMMAND_WORDS: &[&str] = &[") {
+            in_table = true;
+            continue;
+        }
+        if in_table {
+            let trimmed = line.trim();
+            if trimmed == "];" {
+                in_table = false;
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix('"')
+                && let Some((phrase, _)) = rest.split_once('"')
+            {
+                phrases.push(phrase.to_owned());
+            }
+        }
+    }
+    phrases
+}
+
+// RevWiring L3: a command dispatched in `main.rs` must also be in the command table, which
+// `every_command_word_is_listed_in_help` ties to `help.txt`.
+#[test]
+fn every_dispatched_command_is_in_the_command_table() {
+    let main_rs = include_str!("../src/main.rs");
+    let dispatched = dispatched_command_words(main_rs);
+    for expected in [
+        "doctor",
+        "host",
+        "config",
+        "home",
+        "init-deep",
+        "import-omo",
+        "mcp",
+    ] {
+        assert!(
+            dispatched.iter().any(|word| word == expected),
+            "the dispatch scan missed `{expected}`: {dispatched:?}"
+        );
+    }
+    let table = all_command_table_phrases(include_str!("../src/cli/command_words.rs"));
+    let first_words: Vec<&str> = table
+        .iter()
+        .filter_map(|phrase| phrase.split(' ').next())
+        .collect();
+    let missing: Vec<&String> = dispatched
+        .iter()
+        .filter(|word| !first_words.contains(&word.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "main.rs dispatches {missing:?} but command_words.rs does not list them"
+    );
+}
+
 // senpi help-fast-path.ts `resolveHelpProjectTrust` / `helpFlagsScope`: only a RECORDED decision (or the CLI
 // override) lets a help screen into a project, whether or not the folder holds gated content (243828491f).
 #[test]
