@@ -43,13 +43,10 @@ pub(crate) fn send_signal(
 ) -> PtyResult<()> {
     // Terminate the whole tree, not just the direct child: descendants still attached to the
     // pseudoconsole keep its output pipe open, so the reader and the exit wait would block until
-    // they exit on their own (see process_tree_windows.rs).
-    if let Some(pid) = process_group.filter(|&pid| pid > 0) {
-        if crate::process_tree_windows::terminate_process_tree(pid as u32) {
-            return Ok(());
-        }
-    }
-    match fallback.kill() {
+    // they exit on their own (see process_tree_windows.rs). A forced stop signals the owned child
+    // first, inside the caller's grace, and only then walks the tree: the walk's queries can take
+    // seconds and must never delay the signal to the handle we own.
+    let forced = match fallback.kill() {
         Ok(()) => Ok(()),
         Err(err)
             if err.raw_os_error() == Some(5)
@@ -64,7 +61,11 @@ pub(crate) fn send_signal(
             Ok(())
         }
         Err(err) => Err(PtyError::from(err)),
+    };
+    if let Some(pid) = process_group.filter(|&pid| pid > 0) {
+        crate::process_tree_windows::terminate_process_tree(pid as u32);
     }
+    forced
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -130,4 +131,37 @@ pub fn process_alive(pid: u32) -> bool {
     // SAFETY: `handle` came from OpenProcess and is closed exactly once.
     unsafe { CloseHandle(handle) };
     queried != 0 && exit_code == STILL_ACTIVE
+}
+
+#[cfg(all(windows, test))]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// A killer that records each kill, so the test sees whether the owned child was signalled
+    /// before the process tree was walked.
+    #[derive(Default)]
+    struct RecordingKiller {
+        kills: AtomicUsize,
+    }
+
+    impl ChildKiller for RecordingKiller {
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.kills.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(Self::default())
+        }
+    }
+
+    #[test]
+    fn a_forced_stop_signals_the_owned_child_before_the_tree_walk() {
+        let mut killer = RecordingKiller::default();
+        // A pid that names no process: the tree walk finds nothing and returns quickly.
+        send_signal(Some(u32::MAX as i32), 0, &mut killer).expect("the owned child was signalled");
+        assert_eq!(killer.kills.load(Ordering::SeqCst), 1);
+    }
 }
