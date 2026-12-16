@@ -391,10 +391,15 @@ impl Extension for KillGuardExtension {
             EventKind::ToolCall,
             Arc::new(move |event, ctx| {
                 let state = Arc::clone(&tool_state);
-                // The command to judge, or `None` when the call is not judged. Everything that needs
+                // What the call is judged on, or `None` when it is not judged. Everything that needs
                 // the event, the session and the shared state is read here, before the future moves
                 // them.
-                let pending = (|| -> Result<Option<String>, ExtensionFailure> {
+                enum Pending {
+                    /// A refusal already decided before any process table is read.
+                    Refused(ToolCallEventResult),
+                    Command(String),
+                }
+                let pending = (|| -> Result<Option<Pending>, ExtensionFailure> {
                     let enabled = state
                         .lock()
                         .map_err(|error| ExtensionFailure::new(error.to_string()))?
@@ -413,7 +418,7 @@ impl Extension for KillGuardExtension {
                             ctx.session_env(),
                         );
                         if let Some(refused) = meta_bytes {
-                            return Ok(Some(refused.reason.unwrap_or_default()));
+                            return Ok(Some(Pending::Refused(refused)));
                         }
                         let Some(lines) = plain_submitted_lines(&call.input) else {
                             return Ok(None);
@@ -421,13 +426,18 @@ impl Extension for KillGuardExtension {
                         if lines.is_empty() {
                             return Ok(None);
                         }
-                        return Ok(Some(lines.join("\n")));
+                        return Ok(Some(Pending::Command(lines.join("\n"))));
                     }
-                    Ok(command_of(&call.tool_name, &call.input).map(str::to_owned))
+                    Ok(command_of(&call.tool_name, &call.input)
+                        .map(|command| Pending::Command(command.to_owned())))
                 })();
                 Box::pin(async move {
-                    let Some(command) = pending? else {
-                        return Ok(EventResult::None);
+                    let command = match pending? {
+                        None => return Ok(EventResult::None),
+                        Some(Pending::Refused(refused)) => {
+                            return Ok(EventResult::ToolCall(refused));
+                        }
+                        Some(Pending::Command(command)) => command,
                     };
                     // PERF-DIVERGENCE(crates/builtins/maho-ext-kill-guard/src/lib.rs): upstream judges
                     // the command inline on the runtime thread; the judgement (a /proc scan or
