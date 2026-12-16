@@ -375,7 +375,7 @@ pub fn publish_monitor_wake_state(
     lifecycle: &Lifecycle,
     generation: &WakeGeneration,
     last_durable: &Arc<std::sync::atomic::AtomicBool>,
-    delivery: &Mutex<Option<crate::notify::NotificationDelivery>>,
+    delivery: &Arc<Mutex<Option<crate::notify::NotificationDelivery>>>,
 ) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
@@ -418,7 +418,7 @@ fn republish_wake_state_of(
     monitors: &MonitorSlot,
     generation: &WakeGeneration,
     last_durable: &Arc<std::sync::atomic::AtomicBool>,
-    delivery: &Mutex<Option<crate::notify::NotificationDelivery>>,
+    delivery: &Arc<Mutex<Option<crate::notify::NotificationDelivery>>>,
 ) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
