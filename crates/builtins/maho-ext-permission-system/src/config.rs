@@ -64,6 +64,7 @@ pub fn from_config(config: &PermissionConfig, home: &str) -> Result<Ruleset, ser
         match value {
             PermissionValue::Action(action) => rules.push(Rule {
                 preset: false,
+                narrow_only: false,
                 permission: permission.clone(),
                 pattern: "*".into(),
                 action: *action,
@@ -72,6 +73,7 @@ pub fn from_config(config: &PermissionConfig, home: &str) -> Result<Ruleset, ser
                 for (pattern, action) in patterns {
                     rules.push(Rule {
                         preset: false,
+                        narrow_only: false,
                         permission: permission.clone(),
                         pattern: expand(pattern, home),
                         action: serde_json::from_value(action.clone())?,
@@ -105,6 +107,7 @@ pub fn rules_for_preset_in(preset: PermissionPresetName, context: &PresetContext
 fn rules_for_preset_built(preset: PermissionPresetName, context: &PresetContext) -> Ruleset {
     let rule = |permission: &str, action| Rule {
         preset: true,
+        narrow_only: false,
         permission: permission.into(),
         pattern: "*".into(),
         action,
@@ -117,6 +120,7 @@ fn rules_for_preset_built(preset: PermissionPresetName, context: &PresetContext)
         PermissionPresetName::Guarded => {
             let owned = |dir: String| Rule {
                 preset: true,
+                narrow_only: false,
                 permission: "external_directory".into(),
                 pattern: format!("{dir}/*"),
                 action: Action::Allow,
@@ -179,6 +183,62 @@ pub fn merge(rulesets: &[&[Rule]]) -> Ruleset {
         .flat_map(|rules| rules.iter().cloned())
         .collect()
 }
+/// deny > ask > allow.
+pub fn restrictiveness(action: Action) -> u8 {
+    match action {
+        Action::Allow => 0,
+        Action::Ask => 1,
+        Action::Deny => 2,
+    }
+}
+
+/// Last match wins over `ruleset`, except that a narrow-only rule (an untrusted project's, senpi#8333) takes effect
+/// only where it is stricter than what the rules before it decide (or where none of them matched); rules after it
+/// (the CLI's) still override it as before. `decide` answers with the index of its match, so a rule it made up
+/// (the fail-closed default) is never mistaken for one of the rules it was given.
+pub fn last_match_narrowed(
+    ruleset: &[Rule],
+    decide: impl Fn(&[Rule]) -> Option<usize>,
+) -> Option<usize> {
+    let marks: Vec<bool> = ruleset.iter().map(|rule| rule.narrow_only).collect();
+    let Some(first) = marks.iter().position(|mark| *mark) else {
+        return decide(ruleset);
+    };
+    let last = marks.iter().rposition(|mark| *mark).unwrap_or(first);
+    let indices = |keep: &dyn Fn(usize) -> bool| {
+        (0..ruleset.len())
+            .filter(|index| keep(*index))
+            .collect::<Vec<usize>>()
+    };
+    let after = indices(&|index| index > last && !marks[index]);
+    if let Some(index) = decide(&collect(ruleset, &after)) {
+        return after.get(index).copied();
+    }
+    let before = indices(&|index| index < first);
+    let narrowing = indices(&|index| marks[index]);
+    let earlier = decide(&collect(ruleset, &before)).and_then(|index| before.get(index).copied());
+    let Some(project) =
+        decide(&collect(ruleset, &narrowing)).and_then(|index| narrowing.get(index).copied())
+    else {
+        return earlier;
+    };
+    let Some(earlier) = earlier else {
+        return Some(project);
+    };
+    if restrictiveness(ruleset[project].action) > restrictiveness(ruleset[earlier].action) {
+        Some(project)
+    } else {
+        Some(earlier)
+    }
+}
+
+fn collect(ruleset: &[Rule], indices: &[usize]) -> Vec<Rule> {
+    indices
+        .iter()
+        .map(|index| ruleset[*index].clone())
+        .collect()
+}
+
 pub fn disabled(tools: &[String], ruleset: &[Rule]) -> BTreeSet<String> {
     tools
         .iter()
@@ -188,11 +248,18 @@ pub fn disabled(tools: &[String], ruleset: &[Rule]) -> BTreeSet<String> {
             } else {
                 tool.as_str()
             };
-            ruleset
-                .iter()
-                .rev()
-                .find(|rule| wildcard::matches(permission, &rule.permission))
-                .is_some_and(|rule| rule.pattern == "*" && rule.action == Action::Deny)
+            last_match_narrowed(ruleset, |rules| {
+                rules
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, rule)| wildcard::matches(permission, &rule.permission))
+                    .map(|(index, _)| index)
+            })
+            .is_some_and(|index| {
+                let rule = &ruleset[index];
+                rule.pattern == "*" && rule.action == Action::Deny
+            })
         })
         .cloned()
         .collect()

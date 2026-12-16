@@ -68,6 +68,15 @@ pub struct PermissionService {
     /// `Deny`, while `Allow` and `Deny` stay unchanged so a refusing session can still run allowed tools.
     refuse_approvals: bool,
 }
+/// The last matching rule of a layer that may hold an untrusted project's narrow-only rules (senpi#8333): those
+/// count only where they are stricter than the layers before them, so a project ask never loosens the person's deny.
+fn narrowed_last_match(permission: &str, targets: &[&str], rules: &[Rule]) -> Option<Rule> {
+    crate::config::last_match_narrowed(rules, |rules| {
+        evaluate_last_match(permission, targets, &[rules], None)
+            .and_then(|decided| rules.iter().rposition(|rule| *rule == decided))
+    })
+    .map(|index| rules[index].clone())
+}
 fn target_is_protected_store(target: &str, store: &Path) -> bool {
     let target = Path::new(target);
     fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf())
@@ -172,6 +181,7 @@ impl PermissionService {
                 action: Action::Deny,
                 rules: vec![Rule {
                     preset: false,
+                    narrow_only: false,
                     permission: permission.into(),
                     pattern: "*".into(),
                     action: Action::Deny,
@@ -258,7 +268,7 @@ impl PermissionService {
             }
         } else if options.preset_bound {
             let preset_rule = evaluate_last_match(permission, targets, &[&preset_rules], None);
-            let user_rule = evaluate_last_match(permission, targets, &[&user_rules], None);
+            let user_rule = narrowed_last_match(permission, targets, &user_rules);
             let blanket = matches!(
                 (
                     &preset_rule,
@@ -298,6 +308,7 @@ impl PermissionService {
                 (None, Some(user_decided)) => vec![user_decided],
                 (None, None) => vec![Rule {
                     preset: false,
+                    narrow_only: false,
                     permission: permission.into(),
                     pattern: "*".into(),
                     action: Action::Ask,
@@ -308,7 +319,7 @@ impl PermissionService {
                 rules,
             }
         } else {
-            let user_rule = evaluate_last_match(permission, targets, &[&user_rules], None);
+            let user_rule = narrowed_last_match(permission, targets, &user_rules);
             let user_ask = matches!(&user_rule, Some(rule) if rule.action == Action::Ask);
             let decided_action = if user_ask {
                 Action::Ask
@@ -388,6 +399,7 @@ impl PermissionService {
             .iter()
             .map(|rule| Rule {
                 preset: rule.preset,
+                narrow_only: rule.narrow_only,
                 permission: rule.permission.clone(),
                 pattern: rule.pattern.to_lowercase(),
                 action: rule.action,
@@ -517,6 +529,7 @@ impl PermissionService {
                 for pattern in input.always.as_ref().unwrap_or(&entry.info.always) {
                     self.approved.borrow_mut().push(Rule {
                         preset: false,
+                        narrow_only: false,
                         permission: entry.info.permission.clone(),
                         pattern: pattern.clone(),
                         action: Action::Allow,

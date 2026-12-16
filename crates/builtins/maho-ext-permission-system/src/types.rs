@@ -17,6 +17,10 @@ pub struct Rule {
     /// provenance, not value identity, so a user's identical rule is never a preset rule.
     #[serde(default, skip_deserializing, skip_serializing_if = "is_false")]
     pub preset: bool,
+    /// True only for an untrusted project's own rule, which may narrow the layers before it but never widen them
+    /// (senpi `narrowOnlyRules`, senpi#8333). Set by the settings loader, never by a rule's source text.
+    #[serde(default, skip_deserializing, skip_serializing_if = "is_false")]
+    pub narrow_only: bool,
 }
 
 fn is_false(value: &bool) -> bool {
