@@ -1653,7 +1653,7 @@ impl Extension for TerminalExtension {
                                         .unwrap_or(false),
                                 },
                             );
-                        publish_backgrounds(&backgrounds, &sender, &completion_delivery);
+                        publish_backgrounds(&backgrounds, &sender, &delivery);
                         crate::run_jobs::record_run_job(
                             &run_ctx,
                             &notifier,

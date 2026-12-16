@@ -120,7 +120,7 @@ async fn publish_latest_wake_state(
     generation: &WakeGeneration,
     lifecycle: &Lifecycle,
     last_durable: &Arc<std::sync::atomic::AtomicBool>,
-    delivery: &Mutex<Option<crate::notify::NotificationDelivery>>,
+    delivery: Arc<Mutex<Option<crate::notify::NotificationDelivery>>>,
     mut read: impl FnMut() -> Vec<MonitorSnapshotEntry>,
 ) {
     use std::sync::atomic::Ordering::SeqCst;
@@ -138,7 +138,7 @@ async fn publish_latest_wake_state(
         }
         sender.events.emit(
             crate::shared::WAKE_SOURCE_STATE_EVENT,
-            &monitor_wake_state(&snapshot, durable, delivery),
+            &monitor_wake_state(&snapshot, durable, &delivery),
         );
         if generation.load(SeqCst) == seen {
             return;
@@ -209,10 +209,6 @@ fn background_wake_state(
     items: &[BackgroundSession],
     delivery: &Mutex<Option<crate::notify::NotificationDelivery>>,
 ) -> Value {
-    let items = items
-        .iter()
-        .map(|entry| json!({"id":entry.id,"description":entry.description,"startedAtMs":entry.started_at_ms}))
-        .collect::<Vec<_>>();
     // Only an auto-detached foreground command is awaited: an explicit `run_in_background` launch
     // was asked to outlive the turn, so it never holds a one-shot run open.
     let awaited = if notices_wake(delivery) {
@@ -220,6 +216,10 @@ fn background_wake_state(
     } else {
         0
     };
+    let items = items
+        .iter()
+        .map(|entry| json!({"id":entry.id,"description":entry.description,"startedAtMs":entry.started_at_ms}))
+        .collect::<Vec<_>>();
     json!({"source":"terminal-background-sessions","activeCount":items.len(),"awaitedCount":awaited,"items":items})
 }
 
@@ -395,7 +395,7 @@ pub fn publish_monitor_wake_state(
             &generation,
             &lifecycle,
             &last_durable,
-            &delivery,
+            delivery,
             || {
                 monitors
                     .lock()
@@ -438,7 +438,7 @@ fn republish_wake_state_of(
             &generation,
             &lifecycle,
             &last_durable,
-            &delivery,
+            delivery,
             || {
                 let registry = monitors
                     .lock()
@@ -1003,7 +1003,7 @@ mod tests {
             &state.wake_generation,
             &state.lifecycle,
             &state.last_durable,
-            &state.delivery,
+            state.delivery.clone(),
             || {
                 reads += 1;
                 if reads == 1 {
@@ -1042,7 +1042,7 @@ mod tests {
             &state.wake_generation,
             &state.lifecycle,
             &state.last_durable,
-            &state.delivery,
+            state.delivery.clone(),
             || {
                 reads += 1;
                 if reads == 1 {
