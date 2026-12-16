@@ -107,6 +107,11 @@ pub fn daemon_env_is_allowed(name: &str, platform: &str) -> bool {
             "SENPI_",
             "OMO_",
             "PI_",
+            // Fork: the OmOMeow gateway's worker extension (`maho-ext-omomeow`) finds its config, API key file and
+            // proxy endpoint through these; a task host without them failed to register the provider its children
+            // were pinned to. Process children already inherit the whole parent environment.
+            "OMOCAT_",
+            "OMOMEOW_",
             "ANTHROPIC_",
             "OPENAI_",
             "GOOGLE_",
@@ -227,6 +232,8 @@ mod tests {
             "CUSTOM_API_KEY",
             "LC_ALL",
             "XDG_DATA_HOME",
+            "OMOCAT_CONFIG",
+            "OMOMEOW_PROVIDER_BASE_URL",
         ] {
             assert!(daemon_env_is_allowed(name, "linux"), "{name}");
         }
