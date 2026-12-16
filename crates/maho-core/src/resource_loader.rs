@@ -222,10 +222,14 @@ pub(crate) fn load_project_context_files_from_home(
     let resolved_agent_dir = resolve_path(agent_dir, &process_cwd, &PathInputOptions::default());
 
     let mut context_files: Vec<ContextFile> = Vec::new();
+    // Real-path keys (senpi#6197): an ancestor `AGENTS.md` that is a symlink to an already loaded file is
+    // the same file, so it is loaded once even though its spelling differs.
     let mut seen_paths: Vec<String> = Vec::new();
 
     if let Some(global_context) = load_context_file_from_dir(&resolved_agent_dir) {
-        seen_paths.push(global_context.path.clone());
+        seen_paths.push(crate::context_files::instruction_path_key(
+            &global_context.path,
+        ));
         context_files.push(global_context);
     }
 
@@ -258,11 +262,16 @@ pub(crate) fn load_project_context_files_from_home(
                     .unwrap_or(""),
             ) == *shadowed
         });
+        let context_file_key = context_file
+            .as_ref()
+            .map(|file| crate::context_files::instruction_path_key(&file.path));
         if let Some(context_file) = context_file
             && !is_shadowed
-            && !seen_paths.contains(&context_file.path)
+            && !context_file_key.is_some_and(|key| seen_paths.contains(&key))
         {
-            seen_paths.push(context_file.path.clone());
+            if let Some(key) = context_file_key {
+                seen_paths.push(key);
+            }
             ancestor_context_files.insert(0, context_file);
         }
 
@@ -1062,6 +1071,82 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("AGENTS.md")).expect("mkdir");
         assert!(load_context_file_from_dir(&dir.path().to_string_lossy()).is_none());
+    }
+
+    /// senpi#6197: an ancestor `AGENTS.md` that is a symlink to a file already loaded is the same file,
+    /// so its target is included once instead of twice.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_ancestor_context_file_naming_the_global_file_is_included_once() {
+        let dir = crate::test_support::isolated_tempdir();
+        let agent_dir = dir.path().join("agent");
+        let project = dir.path().join("project");
+        let nested = project.join("sub");
+        let shared = dir.path().join("shared").join("AGENTS.md");
+        write(&shared, "shared rules");
+        write(&nested.join("AGENTS.md"), "nested rules");
+        std::fs::create_dir_all(&agent_dir).expect("mkdir");
+        std::os::unix::fs::symlink(&shared, agent_dir.join("AGENTS.md")).expect("agent link");
+        std::os::unix::fs::symlink(&shared, project.join("AGENTS.md")).expect("project link");
+
+        let files = load_project_context_files(
+            &nested.to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+            None,
+        );
+        assert_eq!(
+            loaded_contents(&files),
+            vec!["shared rules", "nested rules"]
+        );
+    }
+
+    /// The same dedupe holds among ancestor files alone: two `AGENTS.md` symlinks to one target load it once.
+    #[cfg(unix)]
+    #[test]
+    fn two_ancestor_symlinks_to_one_context_file_load_the_target_once() {
+        let dir = crate::test_support::isolated_tempdir();
+        let agent_dir = dir.path().join("agent");
+        let project = dir.path().join("project");
+        let nested = project.join("sub");
+        let shared = dir.path().join("shared").join("AGENTS.md");
+        write(&shared, "shared rules");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        std::fs::create_dir_all(&agent_dir).expect("mkdir");
+        std::os::unix::fs::symlink(&shared, project.join("AGENTS.md")).expect("project link");
+        std::os::unix::fs::symlink(&shared, nested.join("AGENTS.md")).expect("nested link");
+
+        let files = load_project_context_files(
+            &nested.to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+            None,
+        );
+        assert_eq!(loaded_contents(&files), vec!["shared rules"]);
+    }
+
+    /// Distinct files are still loaded together; the dedupe only merges a shared real path.
+    #[cfg(unix)]
+    #[test]
+    fn distinct_ancestor_context_files_are_still_all_loaded() {
+        let dir = crate::test_support::isolated_tempdir();
+        let agent_dir = dir.path().join("agent");
+        let project = dir.path().join("project");
+        let nested = project.join("sub");
+        let shared = dir.path().join("shared").join("AGENTS.md");
+        write(&shared, "shared rules");
+        write(&project.join("AGENTS.md"), "project rules");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        std::fs::create_dir_all(&agent_dir).expect("mkdir");
+        std::os::unix::fs::symlink(&shared, nested.join("AGENTS.md")).expect("nested link");
+
+        let files = load_project_context_files(
+            &nested.to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+            None,
+        );
+        assert_eq!(
+            loaded_contents(&files),
+            vec!["project rules", "shared rules"]
+        );
     }
 
     #[test]
