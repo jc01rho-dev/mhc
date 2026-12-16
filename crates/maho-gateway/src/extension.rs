@@ -1,7 +1,7 @@
 //! The `<builtin:gateway>` extension: endpoint registration and inbox polling for long-lived
 //! sessions, and the `session_list` / `session_send` tools.
 
-use crate::message::Receiver;
+use crate::message::{InboxWake, Receiver};
 use crate::settings::Settings;
 use crate::store::{Endpoint, Store, VERSION, now};
 use crate::tools::{self, Caller, LIST_TOOL, SEND_TOOL, ToolOutcome};
@@ -94,6 +94,7 @@ impl State {
         let sender = Arc::clone(&self.sender);
         let hop = Arc::clone(&self.hop);
         let interval = self.settings.poll;
+        let wake = InboxWake::watch(&store.inbox_dir(&session_id));
         let handle = tokio::runtime::Handle::try_current().ok();
         let spawned = std::thread::Builder::new()
             .name("mhc-gateway".into())
@@ -110,7 +111,7 @@ impl State {
                     if let Some((_, last)) = outcome.delivered.last() {
                         hop.store(*last, Ordering::SeqCst);
                     }
-                    std::thread::sleep(interval);
+                    wake.wait(interval);
                 }
             });
         if let Err(error) = spawned {

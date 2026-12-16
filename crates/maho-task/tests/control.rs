@@ -371,6 +371,40 @@ async fn delegated_runs_register_an_endpoint_and_plain_print_runs_do_not() {
     assert!(store.live().is_empty());
 }
 
+/// A delivery into the delegated run's inbox wakes the drain loop instead of waiting out a long
+/// poll interval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegated_inbox_drains_a_delivery_before_a_long_poll_elapses() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let store = Store::new(dir.path().join("gateway"));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let deliver: control::DeliverFn = Arc::new(move |message, options| {
+        tx.send((message, options))
+            .map_err(|error| error.to_string())
+    });
+    let inbox = DelegatedInbox::start(
+        store.clone(),
+        "child-wake",
+        "/work",
+        Duration::from_secs(3600),
+        deliver,
+    )
+    .expect("inbox");
+    let steer = GatewaySteer {
+        store: store.clone(),
+        enabled: true,
+    };
+    steer
+        .steer("child-wake", "parent", "hello child")
+        .expect("live channel");
+    let (message, _options) = tokio::time::timeout(LIMIT, rx.recv())
+        .await
+        .expect("delivered in time")
+        .expect("channel open");
+    assert_eq!(message.custom_type, maho_gateway::DELIVERY_TYPE);
+    drop(inbox);
+}
+
 /// Acceptance test 3.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn send_to_a_completed_task_revives_it_in_the_same_session() {
