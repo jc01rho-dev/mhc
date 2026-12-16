@@ -245,8 +245,18 @@ pub fn write_help_flags_cache_at(
                 }
             })
             .collect();
+        let key = scope_key(scope);
+        // PERF-DIVERGENCE(packages/coding-agent/src/cli/help-flags-cache.ts): upstream rewrites the
+        // file on every launch; an entry whose version, input stamps and flags are unchanged is kept.
+        if scopes.get(&key).is_some_and(|cached| {
+            cached["appVersion"].as_str() == Some(version)
+                && cached["inputs"].as_array() == Some(&inputs)
+                && cached["flags"].as_array().map(Vec::as_slice) == Some(flags)
+        }) {
+            return Ok(());
+        }
         scopes.insert(
-            scope_key(scope),
+            key,
             json!({"writtenAt": written_at, "appVersion": version, "inputs": inputs, "flags": flags}),
         );
         let mut sorted: Vec<_> = scopes.into_iter().collect();
