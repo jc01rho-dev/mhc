@@ -83,7 +83,9 @@ pub fn from_serde_json(error: &serde_json::Error) -> SettingsJsonSyntaxError {
         Some(index) => message[..index].to_owned(),
         None => message,
     };
-    SettingsJsonSyntaxError::new(message, error.line(), error.column())
+    // serde reports column 0 when it stopped at the end of a line (end of input); the file shows the
+    // position just past the last character, which is column 1 there.
+    SettingsJsonSyntaxError::new(message, error.line(), error.column().max(1))
 }
 
 /// The `(line, column)` a load error names, when its message carries one: the fork records a failed load as

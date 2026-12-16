@@ -168,13 +168,17 @@ fn describe_load_failure(entry: &maho_core::settings_manager::SettingsError) -> 
         maho_core::settings_manager::SettingsScope::Global => "global",
         maho_core::settings_manager::SettingsScope::Project => "project",
     };
-    let location = entry
-        .path
-        .as_deref()
-        .map_or_else(|| format!("the {scope} settings"), ToOwned::to_owned);
+    // `path:line:column` for a syntax error, as senpi's guard names it.
+    let location = entry.path.as_deref().map_or_else(
+        || format!("the {scope} settings"),
+        |path| match entry.position() {
+            Some((line, column)) => format!("{path}:{line}:{column}"),
+            None => path.to_owned(),
+        },
+    );
     format!(
         "Failed to load {scope} settings at {location}: {}. Its permission rules (deny rules included) cannot be applied, so every tool call is refused. Fix the file at that location (or move it aside), then run /reload or restart maho.",
-        entry.message_with_position()
+        entry.message()
     )
 }
 

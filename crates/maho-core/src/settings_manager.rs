@@ -470,12 +470,14 @@ impl SettingsError {
         self.load_failure
     }
 
-    /// The message followed by its position when there is one: `message (line N, column M)`.
-    pub fn message_with_position(&self) -> String {
-        match self.position {
-            Some((line, column)) => format!("{} (line {line}, column {column})", self.error),
-            None => self.error.clone(),
-        }
+    /// Where a syntax error stopped, when this diagnostic is one.
+    pub fn position(&self) -> Option<(usize, usize)> {
+        self.position
+    }
+
+    /// The message itself: senpi keeps the position out of it, in `position`.
+    pub fn message(&self) -> &str {
+        &self.error
     }
 }
 
@@ -2935,9 +2937,9 @@ mod tests {
         let error = parse_settings_json_positioned("{\"a\": 1 /* oops").expect_err("error");
         assert_eq!(
             error.to_string(),
-            "Unterminated block comment in settings (line 1, column 8)"
+            "Unterminated block comment in settings (line 1, column 9)"
         );
-        assert_eq!((error.line(), error.column()), (1, 8));
+        assert_eq!((error.line(), error.column()), (1, 9));
         assert_eq!(
             parse_settings_json("[1]").expect_err("error"),
             "Settings must contain a JSON object (line 1, column 1)"
@@ -3904,13 +3906,10 @@ mod tests {
         assert_eq!(manager.errors()[0].scope, SettingsScope::Global);
         // The diagnostic keeps where parsing stopped, so a refusal can name `file:line:column`.
         assert!(manager.errors()[0].is_load_failure());
-        let (line, column) = manager.errors()[0].position.expect("position");
-        assert_eq!((line, column), (1, 3), "{}", manager.errors()[0].error);
-        assert!(
-            manager.errors()[0]
-                .message_with_position()
-                .ends_with(&format!("(line {line}, column {column})"))
-        );
+        let (line, column) = manager.errors()[0].position().expect("position");
+        assert_eq!((line, column), (1, 3), "{}", manager.errors()[0].message());
+        // The message stays as it was: the position is reported beside it, not inside it.
+        assert!(!manager.errors()[0].message().contains("line "));
     }
 
     #[test]
