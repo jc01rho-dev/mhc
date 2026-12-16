@@ -25,6 +25,9 @@ pub struct HostLifecyclePolicyInput {
 pub struct HostLaunchSpec {
     pub session_runtime: String,
     pub extensions: Vec<String>,
+    /// `core.no_extensions: true` runs the daemon with `--no-extensions` (senpi#8586): its sessions load only
+    /// `extensions`, with no agent-dir or project discovery and no built-in extensions.
+    pub no_extensions: bool,
     pub tunables: HostLifecyclePolicyInput,
     pub env: BTreeMap<String, String>,
 }
@@ -41,6 +44,8 @@ pub struct HostLaunchSpecCore {
     pub session_runtime: String,
     pub multi_session: bool,
     pub extensions: Vec<String>,
+    /// senpi#8586: the launch profile reports it, and an ensure asking for it is refused by a discovering host.
+    pub no_extensions: bool,
 }
 impl HostLaunchSpec {
     pub fn core(&self) -> HostLaunchSpecCore {
@@ -48,6 +53,7 @@ impl HostLaunchSpec {
             session_runtime: self.session_runtime.clone(),
             multi_session: true,
             extensions: self.extensions.clone(),
+            no_extensions: self.no_extensions,
         }
     }
 }
@@ -108,6 +114,16 @@ pub fn parse_host_launch_spec(text: &str) -> Result<HostLaunchSpec, HostLaunchSp
                 "core.extensions must be an array of strings",
             )
         })?;
+    // senpi#8586: a non-boolean `core.no_extensions` is a malformed spec, never a silent discovery-on.
+    let no_extensions = match core.get("no_extensions") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| {
+            refusal(
+                "launch_spec_invalid",
+                "core.no_extensions must be a boolean",
+            )
+        })?,
+    };
     let mut tunables = HostLifecyclePolicyInput::default();
     if let Some(fields) = object.get("tunables").and_then(Value::as_object) {
         tunables.idle_exit_ms = fields
@@ -135,6 +151,7 @@ pub fn parse_host_launch_spec(text: &str) -> Result<HostLaunchSpec, HostLaunchSp
     Ok(HostLaunchSpec {
         session_runtime: runtime.into(),
         extensions,
+        no_extensions,
         tunables,
         env,
     })
@@ -245,6 +262,9 @@ pub fn load_host_launch_spec(
         host_args.push("--extension".into());
         host_args.push(real.to_string_lossy().into_owned());
     }
+    if spec.no_extensions {
+        host_args.push("--no-extensions".into());
+    }
     Ok(ResolvedHostLaunchSpec {
         host_args,
         policy: spec.tunables,
@@ -264,8 +284,36 @@ mod tests {
         value["env"] = serde_json::json!({"SENPI_X":"1"});
         let parsed = parse_host_launch_spec(&value.to_string()).unwrap();
         assert_eq!(parsed.extensions, vec!["a.js"]);
+        assert!(!parsed.no_extensions);
         assert_eq!(parsed.tunables.idle_exit_ms, Some(1000.));
         assert_eq!(parsed.env["SENPI_X"], "1");
+    }
+
+    /// senpi#8586: `core.no_extensions: true` runs the daemon with `--no-extensions`; a non-boolean is malformed.
+    #[test]
+    fn core_no_extensions_appends_the_flag_and_rejects_a_non_boolean() {
+        let mut value = spec(serde_json::json!([]));
+        value["core"]["no_extensions"] = serde_json::json!(true);
+        let parsed = parse_host_launch_spec(&value.to_string()).unwrap();
+        assert!(parsed.no_extensions);
+        assert!(parsed.core().no_extensions);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("launch.json");
+        write(&path, &value);
+        assert_eq!(
+            load_host_launch_spec(&path, "linux").unwrap().host_args,
+            vec!["--session-runtime", "in-process", "--no-extensions"]
+        );
+        for malformed in [serde_json::json!("true"), serde_json::json!(1), Value::Null] {
+            let mut value = spec(serde_json::json!([]));
+            value["core"]["no_extensions"] = malformed;
+            assert_eq!(
+                parse_host_launch_spec(&value.to_string())
+                    .unwrap_err()
+                    .reason,
+                "launch_spec_invalid"
+            );
+        }
     }
     #[test]
     fn rejects_invalid_documents() {
@@ -379,7 +427,8 @@ mod core_tests {
             HostLaunchSpecCore {
                 session_runtime: "worker".into(),
                 multi_session: true,
-                extensions: vec!["a".into()]
+                extensions: vec!["a".into()],
+                no_extensions: false
             }
         );
         assert_eq!(

@@ -151,6 +151,7 @@ pub async fn ensure_prepared_host(
                 RefuseReason::Protocol => "protocol",
                 RefuseReason::Capability => "capability",
                 RefuseReason::HostStopping => "host_stopping",
+                RefuseReason::ProfileIsolationUnmet => "profile_isolation_unmet",
             }));
         }
         HostDecision::Handoff { .. } => {
@@ -901,6 +902,7 @@ async fn ensure_host_in_key_root(
             extensions: options.extensions.clone(),
             multi_session: true,
             session_runtime: crate::host_protocol_info::SessionRuntimeKind::InProcess,
+            no_extensions: crate::host_ensure_client::requests_no_extensions(&options.host_args),
         },
     )
     .ok();
@@ -919,6 +921,9 @@ async fn ensure_host_in_key_root(
             std::env::consts::OS
         }
         .into(),
+        requires_no_extensions: crate::host_ensure_client::requests_no_extensions(
+            &options.host_args,
+        ),
     };
     let decision_policy = match options.upgrade {
         HostUpgradePolicy::Never => crate::host_decision::HostDecisionPolicy::Never,
@@ -1124,6 +1129,7 @@ mod tests {
                 launch_profile: None,
                 started_by_us: false,
                 platform: "linux".into(),
+                requires_no_extensions: false,
             },
             policy: crate::host_decision::HostDecisionPolicy::Never,
             stopping_timeout_ms: Some(0),

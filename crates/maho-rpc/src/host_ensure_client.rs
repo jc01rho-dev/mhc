@@ -46,7 +46,17 @@ pub fn ensure_client(options: &EnsureHostOptions, started_by_us: bool) -> HostDe
         },
         started_by_us,
         platform: platform().to_owned(),
+        // senpi#8586: whatever the upgrade policy, an ensure whose own args ask for `--no-extensions` requires
+        // isolation, so an attach-only ensure is refused by a discovering host too.
+        requires_no_extensions: requests_no_extensions(&options.host_args),
     }
+}
+
+/// Whether `host_args` ask the host to run without extension discovery (`--no-extensions` / `-ne`).
+pub fn requests_no_extensions(host_args: &[String]) -> bool {
+    host_args
+        .iter()
+        .any(|arg| arg == "--no-extensions" || arg == "-ne")
 }
 
 /// An explicit `--tool-runtime` in `host_args` is a requirement (senpi#3566): a host advertising another runtime - or none,
@@ -171,5 +181,21 @@ mod tests {
                 "child"
             ])
         );
+    }
+
+    /// senpi#8586: isolation is read from the ensure's own args whatever the upgrade policy.
+    #[test]
+    fn an_isolation_request_is_read_from_the_args_for_any_policy() {
+        for policy in [HostUpgradePolicy::Never, HostUpgradePolicy::IfEngineDiffers] {
+            let mut options = options(&["--no-extensions"]);
+            options.upgrade = policy;
+            assert!(ensure_client(&options, false).requires_no_extensions);
+            options.host_args = strings(&["-ne"]);
+            assert!(ensure_client(&options, false).requires_no_extensions);
+            options.host_args = strings(&["--extension", "a.js"]);
+            assert!(!ensure_client(&options, false).requires_no_extensions);
+        }
+        assert!(requests_no_extensions(&strings(&["--no-extensions"])));
+        assert!(!requests_no_extensions(&[]));
     }
 }

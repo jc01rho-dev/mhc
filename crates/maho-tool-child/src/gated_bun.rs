@@ -6,6 +6,10 @@
 //! `shell` (`Bun.$`) stay in the child's ledgered group. The worker blocks until the ack in every case, so the real
 //! call and every stdin write happen only after the server recorded the launch.
 //!
+//! Windows (senpi#4230): the tool job lets every process its members start leave silently, so a recorded command must be
+//! assigned to it. Every launch here reports its pid (the sync ones before they wait), so the server assigns each of
+//! them; upstream needs its launch shim for `Bun.spawnSync` only because Bun's pid arrives after the command ended.
+//!
 //! Upstream's `bypass` (a node:child_process launch that Bun routes through `Bun.spawn` must not be gated twice) has no
 //! counterpart: `GatedChildProcess` here calls `std::process` directly, never this gate, so one launch is one gate.
 use std::path::{Path, PathBuf};
@@ -83,6 +87,15 @@ pub fn which(program: &str, path_env: &str, cwd: Option<&Path>) -> Option<PathBu
 }
 
 impl GatedBun {
+    /// Windows keeps a command in the generation's job; POSIX keeps it in the child's ledgered group.
+    fn inherited(&self) -> LaunchContainment {
+        if self.posix {
+            LaunchContainment::Inherited
+        } else {
+            LaunchContainment::Job
+        }
+    }
+
     /// `Bun.spawn`.
     pub fn spawn(
         &self,
@@ -93,7 +106,7 @@ impl GatedBun {
             return inherited_spawn(
                 &self.client,
                 LaunchApi::BunSpawn,
-                LaunchContainment::Inherited,
+                self.inherited(),
                 cmd.first().map_or("", String::as_str),
                 cmd.get(1..).unwrap_or(&[]),
                 &with_current_env(options),
@@ -134,7 +147,7 @@ impl GatedBun {
         run_inherited_sync(
             &self.client,
             LaunchApi::BunSpawnSync,
-            LaunchContainment::Inherited,
+            self.inherited(),
             cmd.first().map_or("", String::as_str),
             cmd.get(1..).unwrap_or(&[]),
             &with_current_env(options),
@@ -152,7 +165,7 @@ impl GatedBun {
         run_inherited_sync(
             &self.client,
             LaunchApi::BunShell,
-            LaunchContainment::Inherited,
+            self.inherited(),
             program,
             &args,
             &with_current_env(options),
@@ -255,6 +268,55 @@ mod tests {
                 (BunShell, Inherited, Owned)
             ]
         );
+    }
+
+    /// senpi#4230: on Windows every launch here is a `job` launch and reports its pid, so the server can assign it -
+    /// unlike upstream's Bun, whose `spawnSync` pid arrives only after the command ended.
+    /// senpi#4230: on Windows every launch here is a `job` launch and reports its pid, so the server can assign it -
+    /// unlike upstream's Bun, whose `spawnSync` pid arrives only after the command ended and whose `Bun.$` exposes none.
+    #[test]
+    fn win32_mode_keeps_every_bun_launch_in_the_job_and_reports_each_pid() {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&messages);
+        let client = Arc::new(Mutex::new(WorkerLaunchClient::new(
+            WorkerLaunchClientOptions {
+                clock: BarrierClock::create(4).expect("clock"),
+                post: Box::new(move |message| sink.lock().expect("lock").push(message)),
+                job_id: Box::new(|| "j1".to_string()),
+                skip_ack_wait: true,
+                ack_timeout_ms: Some(5_000),
+                worker_id: None,
+            },
+        )));
+        let bun = install_gated_bun(client, false);
+        let quiet = SpawnOptions {
+            stdio: [StdioKind::Ignore; 3],
+            ..SpawnOptions::default()
+        };
+        bun.spawn(&cmd(&["true"]), &quiet).expect("spawn").wait();
+        bun.spawn_sync(&cmd(&["true"]), &SpawnOptions::default())
+            .expect("sync");
+        use LaunchApi::{BunSpawn, BunSpawnSync};
+        use LaunchContainment::Job;
+        use LaunchLifetime::Owned;
+        assert_eq!(
+            launches(&messages),
+            vec![(BunSpawn, Job, Owned), (BunSpawnSync, Job, Owned)]
+        );
+        let started: Vec<u32> = messages
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter_map(|message| match message {
+                WorkerLaunchMessage::Started { pid, breakaway, .. } => {
+                    assert!(!breakaway);
+                    Some(*pid)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started.len(), 2);
+        assert!(started.iter().all(|pid| *pid != 0));
     }
 
     #[test]

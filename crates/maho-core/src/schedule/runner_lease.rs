@@ -229,6 +229,8 @@ pub(crate) fn native_identity() -> std::result::Result<(u64, u64), String> {
 struct HolderRecord {
     path: PathBuf,
     mine: String,
+    /// Keeps the record registered for re-publishing while this hold lives (senpi#8510).
+    _republish: Arc<()>,
 }
 fn holder_records() -> &'static Mutex<HashMap<PathBuf, Weak<HolderRecord>>> {
     static RECORDS: OnceLock<Mutex<HashMap<PathBuf, Weak<HolderRecord>>>> = OnceLock::new();
@@ -350,9 +352,12 @@ fn hold_session_file_with_identity(
             }
             let mine = serde_json::to_string(&record_json)?;
             write_atomic(&path, &mine)?;
+            let republish =
+                crate::session_holder_republish::register_held_record(path.clone(), mine.clone());
             let record = Arc::new(HolderRecord {
                 path: path.clone(),
                 mine,
+                _republish: republish,
             });
             records.insert(path, Arc::downgrade(&record));
             record

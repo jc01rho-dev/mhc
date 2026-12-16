@@ -22,6 +22,9 @@ pub struct HostDecisionClient {
     pub launch_profile: Option<RpcLaunchProfile>,
     pub started_by_us: bool,
     pub platform: String,
+    /// This ensure's own args ask for a host without extension discovery (`core.no_extensions`, senpi#8586). Read
+    /// from the args whatever the policy, so an attach-only ensure is refused too.
+    pub requires_no_extensions: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostDecisionPolicy {
@@ -73,6 +76,12 @@ pub enum RefuseReason {
     Protocol,
     Capability,
     HostStopping,
+    /// The ensure asks for a host without extension discovery and the running host discovers extensions
+    /// (senpi#8586): a refusal, under every policy, instead of an attach that would run children with them.
+    /// Named explicitly because the enum's `lowercase` rule would spell it `profileisolationunmet` on the wire; the
+    /// earlier variants keep that spelling so their serialized decisions do not change.
+    #[serde(rename = "profile_isolation_unmet")]
+    ProfileIsolationUnmet,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,6 +114,9 @@ pub enum HostRefusalReason {
     HostBusy,
     HostStopping,
     HostStalled,
+    /// `profile_isolation_unmet` (senpi#8586): the ensure asks for `core.no_extensions` and the running host
+    /// discovers extensions.
+    ProfileIsolationUnmet,
 }
 impl HostRefusalReason {
     pub const fn as_str(self) -> &'static str {
@@ -116,6 +128,7 @@ impl HostRefusalReason {
             Self::HostBusy => "host_busy",
             Self::HostStopping => "host_stopping",
             Self::HostStalled => "host_stalled",
+            Self::ProfileIsolationUnmet => "profile_isolation_unmet",
         }
     }
 }
@@ -146,6 +159,7 @@ impl HostEnsureRefusedError {
             HostRefusalReason::HostBusy => "its socket accepts connections but did not answer inside the probe budget: a live host under load, which is never ended to make room for a replacement".into(),
             HostRefusalReason::HostStopping => "this generation is stopping; wait for its exit before launching a successor".into(),
             HostRefusalReason::HostStalled => "nothing reaches its socket, but its process is alive and its own loop-lag watchdog measured a recent stall: a stalled host is still serving its sessions, so it is neither stopped nor replaced".into(),
+            HostRefusalReason::ProfileIsolationUnmet => "this ensure asks for a host without extension discovery (core.no_extensions) and the running host discovers extensions; it is neither attached to nor replaced - hand it off, use another socket, or ask again without the flag".into(),
         };
         Self {
             socket: socket.into(),
@@ -166,13 +180,20 @@ impl HostEnsureRefusedError {
     }
 }
 
+/// Whether `candidate` could take over every session of `running` faithfully (senpi#8586): it must load at least the
+/// extensions `running` loads, and it must agree on extension discovery. A discovering candidate never covers an
+/// isolated host, so an isolated host's retained sessions are never reopened with discovery on by an automatic
+/// handoff; a client that needs other extensions gets a fresh host, not these sessions.
 fn covers(candidate: Option<&RpcLaunchProfile>, running: Option<&RpcLaunchProfile>) -> bool {
     match (candidate, running) {
-        (Some(candidate), Some(running)) => running
-            .core
-            .extensions
-            .iter()
-            .all(|extension| candidate.core.extensions.contains(extension)),
+        (Some(candidate), Some(running)) => {
+            candidate.core.no_extensions == running.core.no_extensions
+                && running
+                    .core
+                    .extensions
+                    .iter()
+                    .all(|extension| candidate.core.extensions.contains(extension))
+        }
         _ => false,
     }
 }
@@ -265,6 +286,19 @@ pub fn decide_host_action(
             }
         };
     }
+    // senpi#8586: isolation is a request the running host either proves it meets or the ensure refuses, under every
+    // policy. A host that reports no launch profile cannot prove it, so it is refused too rather than attached to.
+    if client.requires_no_extensions
+        && !host
+            .launch_profile
+            .as_ref()
+            .is_some_and(|profile| profile.core.no_extensions)
+    {
+        return HostDecision::Refuse {
+            reason: RefuseReason::ProfileIsolationUnmet,
+            upgradeable: false,
+        };
+    }
     let upgradeable = client.platform != "win32"
         && host
             .capabilities
@@ -341,12 +375,16 @@ mod tests {
     use crate::host_protocol_info::{RpcLaunchProfileCore, SessionRuntimeKind};
     use maho_core::engine_build_identity::{EngineBuildInput, engine_build_identity_from};
     fn profile(extensions: &[&str]) -> RpcLaunchProfile {
+        profile_with(extensions, false)
+    }
+    fn profile_with(extensions: &[&str], no_extensions: bool) -> RpcLaunchProfile {
         RpcLaunchProfile {
-            profile_id: extensions.join(","),
+            profile_id: format!("{}{}", extensions.join(","), no_extensions),
             core: RpcLaunchProfileCore {
                 extensions: extensions.iter().map(|v| (*v).into()).collect(),
                 multi_session: true,
                 session_runtime: SessionRuntimeKind::InProcess,
+                no_extensions,
             },
         }
     }
@@ -364,6 +402,7 @@ mod tests {
             launch_profile: Some(profile(&["/plugin"])),
             started_by_us: false,
             platform: "linux".into(),
+            requires_no_extensions: false,
         }
     }
     fn host() -> HostProtocolInfo {
@@ -737,5 +776,66 @@ mod tests {
                 "session_kind"
             ]
         );
+    }
+
+    /// senpi#8586: an ensure that asks for `core.no_extensions` is refused by a discovering host under every policy,
+    /// never attached to; a host that reports no launch profile cannot prove isolation and is refused too.
+    #[test]
+    fn an_isolation_request_is_refused_by_a_discovering_host_under_every_policy() {
+        let mut isolating = client();
+        isolating.requires_no_extensions = true;
+        isolating.launch_profile = Some(profile_with(&["/plugin"], true));
+        for policy in [
+            HostDecisionPolicy::Upgrade,
+            HostDecisionPolicy::Fallback,
+            HostDecisionPolicy::Never,
+        ] {
+            assert_eq!(
+                decide_host_action(&isolating, Some(&host()), policy),
+                HostDecision::Refuse {
+                    reason: RefuseReason::ProfileIsolationUnmet,
+                    upgradeable: false,
+                }
+            );
+        }
+        let mut profiled = host();
+        profiled.launch_profile = Some(profile_with(&["/plugin"], true));
+        assert!(matches!(
+            decide_host_action(&isolating, Some(&profiled), HostDecisionPolicy::Never),
+            HostDecision::Reuse { .. }
+        ));
+        let mut unprofiled = host();
+        unprofiled.launch_profile = None;
+        assert!(matches!(
+            decide_host_action(&isolating, Some(&unprofiled), HostDecisionPolicy::Upgrade),
+            HostDecision::Refuse {
+                reason: RefuseReason::ProfileIsolationUnmet,
+                ..
+            }
+        ));
+    }
+
+    /// senpi#8586: an ensure that discovers extensions still attaches to an isolated host, and never hands it off, so
+    /// the isolated host's retained sessions never reopen with discovery on.
+    #[test]
+    fn a_discovering_ensure_attaches_to_an_isolated_host_and_never_hands_it_off() {
+        let mut isolated_host = host();
+        isolated_host.launch_profile = Some(profile_with(&["/plugin"], true));
+        assert_eq!(
+            decide_host_action(&client(), Some(&isolated_host), HostDecisionPolicy::Upgrade),
+            HostDecision::Reuse {
+                reason: ReuseReason::Compatible,
+                upgradeable: true,
+                // Discovery is not something the candidate covers: an isolated host is never handed off to it.
+                warning: Some(HostDecisionWarning::ProfileNarrowerAttached),
+            }
+        );
+        // An isolated client never takes over a discovering host either: it is refused above, and `covers` agrees.
+        let mut isolating = client();
+        isolating.launch_profile = Some(profile_with(&["/plugin"], true));
+        assert!(!covers(
+            isolating.launch_profile.as_ref(),
+            host().launch_profile.as_ref()
+        ));
     }
 }

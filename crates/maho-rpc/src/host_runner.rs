@@ -507,6 +507,7 @@ pub fn identity_payload(
             std::env::consts::OS
         }
         .into(),
+        requires_no_extensions: false,
     };
     let decision = serde_json::to_value(crate::host_decision::decide_host_action(
         &client,

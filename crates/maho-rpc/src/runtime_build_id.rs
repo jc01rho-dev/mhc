@@ -40,6 +40,8 @@ pub struct RuntimeBuildIdInput {
     pub extensions: Vec<String>,
     pub multi_session: bool,
     pub session_runtime: Option<SessionRuntimeKind>,
+    /// senpi#8586: whether the host runs `--no-extensions`; enters the manifest only when set (see [`ManifestProfile`]).
+    pub no_extensions: bool,
     /// Defaults to the runtime this process was loaded from.
     pub source: Option<RuntimeSource>,
     pub platform: Option<String>,
@@ -56,6 +58,7 @@ impl RuntimeBuildIdInput {
             extensions: profile.extensions.clone(),
             multi_session: profile.multi_session,
             session_runtime: Some(profile.session_runtime),
+            no_extensions: profile.no_extensions,
             ..Self::default()
         }
     }
@@ -113,6 +116,13 @@ struct ManifestProfile {
     multi_session: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_runtime: Option<SessionRuntimeKind>,
+    /// senpi#8586: serialized only when set, so a discovering runtime's manifest and build id are unchanged.
+    #[serde(skip_serializing_if = "is_false")]
+    no_extensions: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Serialize)]
@@ -170,6 +180,7 @@ fn compute_runtime_build_id_with_clock(
         profile: ManifestProfile {
             multi_session: input.multi_session,
             session_runtime: input.session_runtime,
+            no_extensions: input.no_extensions,
         },
     };
     // Only the next start's speed depends on the cache file, so a write that fails changes nothing here.
@@ -276,6 +287,7 @@ mod tests {
             extensions,
             multi_session: true,
             session_runtime: Some(SessionRuntimeKind::Worker),
+            no_extensions: false,
             source: Some(RuntimeSource {
                 flavour: RuntimeFlavour::Packaged,
                 root: root.to_path_buf(),
@@ -360,6 +372,19 @@ mod tests {
             sha256(b"builtin:tools")
         );
         assert_eq!(id, format!("sha256:{}", sha256(manifest.as_bytes())));
+    }
+
+    // senpi#8586: `no_extensions` enters the manifest (and so the id) only when set, so a discovering runtime keeps
+    // the id it had before the flag existed.
+    #[test]
+    fn no_extensions_changes_the_id_only_when_set() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(root.path().join("a.js"), "a").expect("write");
+        let discovering = compute_runtime_build_id(&input(root.path(), vec![])).expect("id");
+        let mut isolating = input(root.path(), vec![]);
+        isolating.no_extensions = true;
+        let isolated = compute_runtime_build_id(&isolating).expect("id");
+        assert_ne!(discovering, isolated);
     }
 
     #[test]

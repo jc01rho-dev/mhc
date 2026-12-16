@@ -35,7 +35,8 @@ pub struct GenerationBarrierOptions {
     pub channel: Arc<ToolChildChannel>,
     pub on_violation: Arc<dyn Fn(BarrierViolation) + Send + Sync>,
     pub hold_ack: Option<Arc<crate::launch_enforcer::HoldAckFn>>,
-    pub confirm_member: Option<Arc<dyn Fn(i64) -> bool + Send + Sync>>,
+    /// Windows: assigns a recorded command to the generation's job (senpi#4230).
+    pub adopt_member: Option<Arc<dyn Fn(i64) -> crate::windows_job::JobAssignment + Send + Sync>>,
 }
 
 /// Must be called inside a tokio runtime (the launch log runs a writer task).
@@ -77,7 +78,7 @@ pub fn create_generation_barrier(options: GenerationBarrierOptions) -> Generatio
         hold_ack,
         set_timer: None,
         proof_ms: None,
-        confirm_member: options.confirm_member,
+        adopt_member: options.adopt_member,
     });
     // Test-only: with SENPI_TOOL_CHILD_TRACE=1 a control file `query-slot-<launchId>.<n>` asks the child for that launch's
     // slot counts; the reply (`slot_state`) lands in launches.jsonl beside the launch it describes.

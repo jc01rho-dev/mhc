@@ -16,6 +16,7 @@ use tokio::sync::Notify;
 use crate::barrier_clock::proof_is_ordered;
 use crate::descendants::{DescendantEntry, DescendantsLedger, LaunchLog};
 use crate::protocol::{ChildToServer, LaunchContainment};
+use crate::windows_job::JobAssignment;
 
 pub const LAUNCH_PROOF_MS: u64 = 5_000;
 
@@ -27,6 +28,8 @@ pub enum BarrierViolationReason {
     ProofUnknownLaunch,
     LedgerUnwritable,
     BreakawayContradictsContainment,
+    /// A recorded command could not be placed in the generation's job while it may still run (senpi#4230).
+    MembershipUnproven,
 }
 
 impl BarrierViolationReason {
@@ -38,6 +41,7 @@ impl BarrierViolationReason {
             Self::ProofUnknownLaunch => "proof_unknown_launch",
             Self::LedgerUnwritable => "ledger_unwritable",
             Self::BreakawayContradictsContainment => "breakaway_contradicts_containment",
+            Self::MembershipUnproven => "membership_unproven",
         }
     }
 }
@@ -85,8 +89,10 @@ pub struct LaunchEnforcerOptions {
     pub hold_ack: Option<Arc<HoldAckFn>>,
     pub set_timer: Option<SetTimer>,
     pub proof_ms: Option<u64>,
-    /// Windows: a live job listing, recorded as confirmation of creation-time membership (never as a refutation).
-    pub confirm_member: Option<Arc<dyn Fn(i64) -> bool + Send + Sync>>,
+    /// Windows: assigns a recorded process to the generation's job (senpi#4230). The job lets processes its members
+    /// start leave silently, so a recorded command is a member only once it is assigned here. Only
+    /// [`JobAssignment::Exited`] is tolerated: the process is gone, so nothing escaped.
+    pub adopt_member: Option<Arc<dyn Fn(i64) -> JobAssignment + Send + Sync>>,
 }
 
 struct Inflight {
@@ -149,6 +155,7 @@ impl LaunchEnforcer {
             launch_id,
             job_id,
             containment,
+            pid,
             ..
         } = frame
         else {
@@ -172,6 +179,14 @@ impl LaunchEnforcer {
             // No ledger entry means no containment record: the launch is never acked, and the child cannot be trusted
             // to stay inside the barrier, so it ends like any other violation (never an unhandled rejection).
             self.violate(launch_id, BarrierViolationReason::LedgerUnwritable, None);
+            return Ok(());
+        }
+        // A launch that names its process before it runs (a held PTY shim) joins the job before the ack releases it; one
+        // that cannot join is never released (senpi#4230).
+        if pid.is_some()
+            && *containment != LaunchContainment::Breakaway
+            && !self.adopt(launch_id, pid)
+        {
             return Ok(());
         }
         if let Some(hold_ack) = &shared.options.hold_ack {
@@ -291,14 +306,13 @@ impl LaunchEnforcer {
         }
     }
 
-    /// Windows creation-time evidence: a command started by a creator inside the job is a member from creation (job
-    /// membership is inherited), unless it broke away. A `breakaway` that contradicts the ledgered containment means the
-    /// command is not where the server recorded it, so the generation is ended as a containment violation.
+    /// Windows: a started command is assigned to the job unless it broke away; nothing it starts itself is (senpi#4230).
+    /// A `breakaway` that contradicts the ledgered containment means the command is not where the server recorded it, so
+    /// the generation is ended as a containment violation.
     pub fn on_command_started(&self, frame: &ChildToServer) {
         let ChildToServer::CommandStarted {
             launch_id,
             pid,
-            creator_in_job,
             breakaway,
             ..
         } = frame
@@ -320,18 +334,61 @@ impl LaunchEnforcer {
             );
             return;
         }
-        let member = *creator_in_job && !*breakaway;
-        let mut record = json!({
-            "type": "job_membership",
-            "launchId": launch_id,
-            "pid": pid,
-            "member": member,
-            "evidence": "creation",
-        });
-        if member && let Some(confirm) = &options.confirm_member {
-            record["confirmed"] = json!(confirm(*pid));
+        if *breakaway {
+            drop(options.log.record(json!({
+                "type": "job_membership",
+                "launchId": launch_id,
+                "pid": pid,
+                "member": false,
+                "evidence": "breakaway",
+            })));
+            return;
         }
-        drop(options.log.record(record));
+        self.adopt(launch_id, &Some(*pid));
+    }
+
+    /// Assigns a recorded command to the generation's job and records the outcome (senpi#4230). A confirmed exit is
+    /// recorded and tolerated - a short command routinely ends before its `command_started` reaches the server - while
+    /// any other failure leaves a process that may still run outside the job, so the generation ends as a containment
+    /// violation. Returns whether the launch may proceed.
+    fn adopt(&self, launch_id: &str, pid: &Option<i64>) -> bool {
+        let Some(pid) = *pid else {
+            return true;
+        };
+        let options = &self.shared.options;
+        let Some(adopt) = &options.adopt_member else {
+            return true;
+        };
+        let outcome = adopt(pid);
+        let membership = |member: bool| {
+            json!({
+                "type": "job_membership",
+                "launchId": launch_id,
+                "pid": pid,
+                "evidence": "assigned",
+                "member": member,
+            })
+        };
+        match outcome {
+            JobAssignment::Assigned => drop(options.log.record(membership(true))),
+            JobAssignment::Exited => {
+                let mut record = membership(false);
+                record["exited"] = json!(true);
+                drop(options.log.record(record));
+            }
+            JobAssignment::Failed(error) => {
+                let mut record = membership(false);
+                record["error"] = json!(error.to_string());
+                drop(options.log.record(record));
+                self.violate(
+                    launch_id,
+                    BarrierViolationReason::MembershipUnproven,
+                    Some(BarrierViolationCode::ToolChildContainmentViolation),
+                );
+                return false;
+            }
+        }
+        true
     }
 
     /// `frame` is a `launch_done` frame; any other frame is ignored.
@@ -440,7 +497,7 @@ mod tests {
         on_ack: Option<Arc<crate::client::CancelAckFn>>,
         ledger_path: Option<std::path::PathBuf>,
         log_path: Option<std::path::PathBuf>,
-        confirm: Option<Arc<dyn Fn(i64) -> bool + Send + Sync>>,
+        adopt: Option<Arc<dyn Fn(i64) -> JobAssignment + Send + Sync>>,
         leader_start: Option<Option<String>>,
     }
 
@@ -490,7 +547,7 @@ mod tests {
                 Box::new(move || cancelled.store(true, Ordering::SeqCst))
             })),
             proof_ms: None,
-            confirm_member: extra.confirm,
+            adopt_member: extra.adopt,
         });
         Rig {
             _root: root,
@@ -773,15 +830,19 @@ mod tests {
 
     // ---- launch-enforcer-membership.test.ts ----
 
-    fn membership_rig(confirm: Option<Arc<dyn Fn(i64) -> bool + Send + Sync>>) -> Rig {
+    fn membership_rig(adopt: Option<Arc<dyn Fn(i64) -> JobAssignment + Send + Sync>>) -> Rig {
         rig(Extra {
-            confirm,
+            adopt,
             leader_start: Some(None),
             ..Extra::default()
         })
     }
 
-    fn membership_launch(launch_id: &str, containment: LaunchContainment) -> ChildToServer {
+    fn membership_launch(
+        launch_id: &str,
+        containment: LaunchContainment,
+        pid: Option<i64>,
+    ) -> ChildToServer {
         launch_with(
             launch_id,
             LaunchOrigin::Kernel,
@@ -792,7 +853,7 @@ mod tests {
             } else {
                 LaunchLifetime::Owned
             },
-            None,
+            pid,
         )
     }
 
@@ -806,66 +867,166 @@ mod tests {
         }
     }
 
+    async fn membership_records(rig: &Rig) -> Vec<serde_json::Value> {
+        records(rig)
+            .await
+            .into_iter()
+            .filter(|r| r["type"] == "job_membership")
+            .collect()
+    }
+
+    /// senpi#4230: silent breakaway means inheritance places nothing in the job, so a started job command is assigned
+    /// to it explicitly and a breakaway one never is.
     #[tokio::test]
-    async fn records_creation_time_membership_for_a_job_launch_and_non_membership_for_a_breakaway_one()
-     {
-        let rig = membership_rig(None);
+    async fn assigns_a_started_job_command_to_the_job_and_never_a_breakaway_one() {
+        let adopted = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&adopted);
+        let rig = membership_rig(Some(Arc::new(move |pid| {
+            lock(&sink).push(pid);
+            JobAssignment::Assigned
+        })));
         rig.enforcer
-            .on_launch(&membership_launch("in-job", LaunchContainment::Job))
+            .on_launch(&membership_launch("in-job", LaunchContainment::Job, None))
             .await
             .unwrap();
         rig.enforcer
-            .on_launch(&membership_launch("away", LaunchContainment::Breakaway))
+            .on_launch(&membership_launch(
+                "away",
+                LaunchContainment::Breakaway,
+                None,
+            ))
             .await
             .unwrap();
         rig.enforcer
             .on_command_started(&started("in-job", true, false));
         rig.enforcer
             .on_command_started(&started("away", true, true));
-        let memberships: Vec<serde_json::Value> = records(&rig)
-            .await
-            .into_iter()
-            .filter(|r| r["type"] == "job_membership")
-            .collect();
+        assert_eq!(*lock(&adopted), vec![7000]);
+        let memberships = membership_records(&rig).await;
         assert_eq!(memberships.len(), 2);
         assert_eq!(memberships[0]["launchId"], "in-job");
+        assert_eq!(memberships[0]["pid"], 7000);
         assert_eq!(memberships[0]["member"], true);
-        assert_eq!(memberships[0]["evidence"], "creation");
+        assert_eq!(memberships[0]["evidence"], "assigned");
         assert_eq!(memberships[1]["launchId"], "away");
+        assert_eq!(memberships[1]["pid"], 7000);
         assert_eq!(memberships[1]["member"], false);
-        assert_eq!(memberships[1]["evidence"], "creation");
+        assert_eq!(memberships[1]["evidence"], "breakaway");
         assert!(lock(&rig.violations).is_empty());
     }
 
+    /// senpi#4230: a launch that names its process before it runs joins the job before the ack releases it.
     #[tokio::test]
-    async fn adds_a_live_listing_as_confirmation_for_a_member_and_records_a_missing_listing_without_refuting_it()
-     {
-        for listed in [true, false] {
-            let rig = membership_rig(Some(Arc::new(move |_| listed)));
-            rig.enforcer
-                .on_launch(&membership_launch("l", LaunchContainment::Job))
-                .await
-                .unwrap();
-            rig.enforcer.on_command_started(&started("l", true, false));
-            let all = records(&rig).await;
-            let record = all.iter().find(|r| r["type"] == "job_membership").unwrap();
-            assert_eq!(record["member"], true);
-            assert_eq!(record["confirmed"], listed);
-            assert!(lock(&rig.violations).is_empty());
-        }
-    }
-
-    #[tokio::test]
-    async fn never_claims_membership_when_the_creator_itself_was_outside_the_job() {
-        let rig = membership_rig(None);
+    async fn assigns_a_launch_that_names_its_process_before_acknowledging_it() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let adopt_sink = Arc::clone(&order);
+        let ack_sink = Arc::clone(&order);
+        let rig = rig(Extra {
+            adopt: Some(Arc::new(move |pid| {
+                lock(&adopt_sink).push(format!("adopt:{pid}"));
+                JobAssignment::Assigned
+            })),
+            on_ack: Some(Arc::new(move |launch_id| {
+                lock(&ack_sink).push(format!("ack:{launch_id}"));
+            })),
+            leader_start: Some(None),
+            ..Extra::default()
+        });
         rig.enforcer
-            .on_launch(&membership_launch("l", LaunchContainment::Job))
+            .on_launch(&membership_launch(
+                "pty",
+                LaunchContainment::OwnGroup,
+                Some(4100),
+            ))
             .await
             .unwrap();
-        rig.enforcer.on_command_started(&started("l", false, false));
-        let all = records(&rig).await;
-        let record = all.iter().find(|r| r["type"] == "job_membership").unwrap();
+        rig.enforcer
+            .on_launch(&membership_launch(
+                "away",
+                LaunchContainment::Breakaway,
+                Some(4200),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            *lock(&order),
+            vec![
+                "adopt:4100".to_string(),
+                "ack:pty".to_string(),
+                "ack:away".to_string()
+            ]
+        );
+        assert!(lock(&rig.violations).is_empty());
+    }
+
+    /// senpi#4230: a command that already ended is recorded as exited and tolerated - a short one routinely ends before
+    /// its `command_started` reaches the server.
+    #[tokio::test]
+    async fn records_a_confirmed_exit_as_non_membership_and_keeps_the_generation() {
+        let rig = membership_rig(Some(Arc::new(|_| JobAssignment::Exited)));
+        rig.enforcer
+            .on_launch(&membership_launch("l", LaunchContainment::Job, None))
+            .await
+            .unwrap();
+        rig.enforcer.on_command_started(&started("l", true, false));
+        let memberships = membership_records(&rig).await;
+        let record = memberships.iter().find(|r| r["launchId"] == "l").unwrap();
         assert_eq!(record["member"], false);
+        assert_eq!(record["evidence"], "assigned");
+        assert_eq!(record["exited"], true);
+        assert!(lock(&rig.violations).is_empty());
+    }
+
+    /// senpi#4230: an assignment that fails while the process may still run leaves it outside the job, so teardown
+    /// could not reach it: the generation ends as a containment violation instead of recording a member.
+    #[tokio::test]
+    async fn ends_the_generation_when_a_command_that_may_still_run_cannot_be_assigned() {
+        let rig = membership_rig(Some(Arc::new(|_| {
+            JobAssignment::Failed(crate::windows_job::WindowsJobError::new("OpenProcess", 5))
+        })));
+        rig.enforcer
+            .on_launch(&membership_launch("l", LaunchContainment::Job, None))
+            .await
+            .unwrap();
+        rig.enforcer.on_command_started(&started("l", true, false));
+        let memberships = membership_records(&rig).await;
+        let record = memberships.iter().find(|r| r["launchId"] == "l").unwrap();
+        assert_eq!(record["member"], false);
+        assert_eq!(record["evidence"], "assigned");
+        assert_eq!(
+            record["error"],
+            "tool_child_job_assign_failed: OpenProcess failed (win32 error 5)"
+        );
+        assert_eq!(
+            *lock(&rig.violations),
+            vec![BarrierViolation {
+                launch_id: "l".to_owned(),
+                job_id: Some("j1".to_owned()),
+                reason: BarrierViolationReason::MembershipUnproven,
+                code: BarrierViolationCode::ToolChildContainmentViolation,
+            }]
+        );
+    }
+
+    /// senpi#4230: a launch whose process cannot be assigned is never acknowledged, so it can never run.
+    #[tokio::test]
+    async fn never_acknowledges_a_launch_it_could_not_assign() {
+        let rig = membership_rig(Some(Arc::new(|_| {
+            JobAssignment::Failed(crate::windows_job::WindowsJobError::new("OpenProcess", 5))
+        })));
+        rig.enforcer
+            .on_launch(&membership_launch(
+                "pty",
+                LaunchContainment::OwnGroup,
+                Some(4100),
+            ))
+            .await
+            .unwrap();
+        assert!(lock(&rig.acks).is_empty());
+        assert_eq!(
+            lock(&rig.violations)[0].reason,
+            BarrierViolationReason::MembershipUnproven
+        );
     }
 
     #[tokio::test]
@@ -877,7 +1038,7 @@ mod tests {
         ] {
             let rig = membership_rig(None);
             rig.enforcer
-                .on_launch(&membership_launch("l", containment))
+                .on_launch(&membership_launch("l", containment, None))
                 .await
                 .unwrap();
             rig.enforcer

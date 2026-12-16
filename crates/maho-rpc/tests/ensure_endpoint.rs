@@ -39,6 +39,7 @@ async fn early_spawn_failure_reaps_child_and_removes_its_registration() {
         launch_profile: None,
         started_by_us: false,
         platform: "linux".into(),
+        requires_no_extensions: false,
     };
     let mut prepared = maho_rpc::host_ensure::prepare_ensure_host(
         socket,
@@ -104,6 +105,7 @@ async fn ensure_preflight_probes_under_the_shared_ownership_lock() {
         launch_profile: None,
         started_by_us: false,
         platform: "linux".into(),
+        requires_no_extensions: false,
     };
     let serve = async {
         let (socket, _) = listener.accept().await.unwrap();
@@ -212,6 +214,7 @@ async fn host_runner_reuse_reports_identity_without_recording_spawn_environment(
         launch_profile: None,
         started_by_us: false,
         platform: "linux".into(),
+        requires_no_extensions: false,
     };
     let request = maho_rpc::host_runner::EnsureRequest {
         client,

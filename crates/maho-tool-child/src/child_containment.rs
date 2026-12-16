@@ -1,11 +1,14 @@
 //! How a tool child's whole tree is held and ended (senpi#3566, plan todo 4). POSIX: the child leads its own process
 //! group, signalled as one. Windows: the child is assigned to its generation's Job Object right after spawn - before it
-//! can send `hello` - and membership is confirmed with `IsProcessInJob`; ending the tree terminates the job.
+//! can send `hello` - and membership is confirmed with `IsProcessInJob`; ending the tree terminates the job. The job lets
+//! processes its members start leave silently (senpi#4230), so each command the child records is adopted explicitly.
 //!
 //! senpi `modes/rpc/tool-child/child-containment.ts`.
 use std::sync::Arc;
 
-use crate::windows_job::{Kernel32Job, WindowsJob, WindowsJobError, load_kernel32_job};
+use crate::windows_job::{
+    JobAssignment, Kernel32Job, WindowsJob, WindowsJobError, load_kernel32_job,
+};
 
 /// `TOOL_RUNTIME_UNSUPPORTED_HOST` from senpi `cli/tool-runtime.ts` (that module lives above this crate).
 pub const TOOL_RUNTIME_UNSUPPORTED_HOST: &str = "tool_runtime_unsupported_host";
@@ -30,8 +33,9 @@ pub struct ChildContainment {
     pub kind: ChildContainmentKind,
     kill: Box<dyn Fn() + Send + Sync>,
     close: Box<dyn Fn() + Send + Sync>,
-    /// Windows: whether a running pid is listed in the job right now (confirmation only, never a refutation).
-    is_member: Option<Box<dyn Fn(u64) -> bool + Send + Sync>>,
+    /// Windows: assigns a command this generation recorded to the job (senpi#4230); `None` on POSIX, where the
+    /// process group holds it.
+    adopt_member: Option<Box<dyn Fn(u64) -> JobAssignment + Send + Sync>>,
 }
 
 impl ChildContainment {
@@ -45,12 +49,14 @@ impl ChildContainment {
         (self.close)()
     }
 
-    pub fn has_is_member(&self) -> bool {
-        self.is_member.is_some()
+    /// Whether this containment can assign a recorded command explicitly (Windows jobs).
+    pub fn has_adopt(&self) -> bool {
+        self.adopt_member.is_some()
     }
 
-    pub fn is_member(&self, pid: u64) -> Option<bool> {
-        self.is_member.as_ref().map(|check| check(pid))
+    /// Assigns a recorded command to the containment; `None` when this platform has no such step (POSIX group).
+    pub fn adopt_member(&self, pid: u64) -> Option<JobAssignment> {
+        self.adopt_member.as_ref().map(|adopt| adopt(pid))
     }
 }
 
@@ -107,7 +113,7 @@ pub fn contain_child(
         ));
     };
     let job = Arc::new(WindowsJob::create(kernel).map_err(job_error)?);
-    if let Err(error) = job.assign(pid) {
+    if let JobAssignment::Failed(error) = job.assign(pid) {
         job.terminate(1);
         job.close();
         return Err(job_error(error));
@@ -117,8 +123,17 @@ pub fn contain_child(
         kind: ChildContainmentKind::Job,
         kill: Box::new(move || kill_job.terminate(1)),
         close: Box::new(move || close_job.close()),
-        is_member: Some(Box::new(move |pid| member_job.member_pids().contains(&pid))),
+        adopt_member: Some(Box::new(move |pid| adopt(&member_job, pid))),
     })
+}
+
+/// senpi#4230 `adoptMember`: a command this generation recorded, assigned to the job explicitly. Silent breakaway keeps
+/// everything a member starts outside the job, so a recorded command is a member only once it is assigned here.
+fn adopt(job: &WindowsJob, pid: u64) -> JobAssignment {
+    match u32::try_from(pid) {
+        Ok(pid) => job.assign(pid),
+        Err(_) => JobAssignment::Failed(WindowsJobError::new("OpenProcess", 87)),
+    }
 }
 
 fn job_error(error: WindowsJobError) -> ChildContainmentError {
@@ -130,7 +145,7 @@ fn process_group(pid: u32) -> ChildContainment {
         kind: ChildContainmentKind::ProcessGroup,
         kill: Box::new(move || kill_process_group(pid)),
         close: Box::new(|| {}),
-        is_member: None,
+        adopt_member: None,
     }
 }
 
@@ -156,6 +171,8 @@ mod tests {
         calls: Mutex<Vec<String>>,
         assign: bool,
         in_job: bool,
+        /// Whether the process handle reports an exit (`WaitForSingleObject`).
+        exited: bool,
     }
 
     impl Fake {
@@ -191,6 +208,10 @@ mod tests {
             self.push("terminate".into());
             1
         }
+        fn wait_for_single_object(&self, _h: usize, _ms: u32) -> i32 {
+            self.push("wait".into());
+            if self.exited { 0 } else { 258 }
+        }
         fn close_handle(&self, handle: usize) -> i32 {
             self.push(format!("close:{handle}"));
             1
@@ -208,6 +229,7 @@ mod tests {
             calls: Mutex::new(Vec::new()),
             assign,
             in_job,
+            exited: false,
         })
     }
 
@@ -236,7 +258,8 @@ mod tests {
         let held = contain_child(Some(4242), &host).unwrap();
         assert_eq!(held.kind.as_str(), "process-group");
         assert!(!loaded.load(Ordering::SeqCst));
-        assert!(!held.has_is_member());
+        assert!(!held.has_adopt());
+        assert_eq!(held.adopt_member(4242), None);
     }
 
     #[test]
@@ -264,6 +287,41 @@ mod tests {
             let all = calls(&kernel);
             assert_eq!(all[all.len() - 2..].to_vec(), vec!["terminate", "close:1"]);
         }
+    }
+
+    /// senpi#4230: silent breakaway keeps a member's own children outside the job, so a command the generation
+    /// recorded is a member only once it is adopted explicitly. A confirmed exit is tolerated; anything else is not.
+    #[test]
+    fn adopts_a_recorded_command_explicitly_and_tolerates_only_a_confirmed_exit() {
+        let kernel = fake_kernel(true, true);
+        let held = contain_child(Some(4242), &win32_host(kernel.clone())).unwrap();
+        assert!(held.has_adopt());
+        assert_eq!(held.adopt_member(500), Some(JobAssignment::Assigned));
+        assert_eq!(
+            calls(&kernel)[4..].to_vec(),
+            vec!["open:500", "assign", "close:2"]
+        );
+
+        let outside = fake_kernel(true, false);
+        let held = contain_child(Some(4242), &win32_host(outside.clone())).unwrap();
+        assert!(matches!(
+            held.adopt_member(500),
+            Some(JobAssignment::Failed(_))
+        ));
+        assert!(calls(&outside).contains(&"wait".to_string()));
+    }
+
+    /// senpi#4230: a short command that ended before the server could assign it is recorded as exited, not failed.
+    #[test]
+    fn a_recorded_command_that_already_ended_is_exited_not_a_failure() {
+        let kernel = Arc::new(Fake {
+            calls: Mutex::new(Vec::new()),
+            assign: true,
+            in_job: false,
+            exited: true,
+        });
+        let held = contain_child(Some(4242), &win32_host(kernel)).unwrap();
+        assert_eq!(held.adopt_member(500), Some(JobAssignment::Exited));
     }
 
     #[test]

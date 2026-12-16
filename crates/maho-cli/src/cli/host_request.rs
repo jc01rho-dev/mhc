@@ -154,6 +154,10 @@ fn ensure_request(
         launch_profile: launch_profile.clone(),
         started_by_us: false,
         platform: platform().into(),
+        // senpi#8586: an ensure whose spec asks for `core.no_extensions` requires isolation, under every policy.
+        requires_no_extensions: maho_rpc::host_ensure_client::requests_no_extensions(
+            &spec.host_args,
+        ),
     };
     let supervisor_args = ensure_supervisor_args(&target.socket, &agent_dir_text, &spec.host_args);
     let launch = default_host_launch(&supervisor_args)

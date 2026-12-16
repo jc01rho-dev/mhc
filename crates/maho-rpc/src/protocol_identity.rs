@@ -42,6 +42,7 @@ pub fn host_launch_profile(
     let mut session_runtime = None;
     let mut listen: Option<&str> = None;
     let mut rpc_mode = false;
+    let mut no_extensions = false;
     let mut index = 0;
     while index < argv.len() {
         match argv[index].as_str() {
@@ -51,6 +52,10 @@ pub fn host_launch_profile(
                 }
                 index += 2;
                 continue;
+            }
+            // senpi#8586: `--no-extensions`/`-ne` means the host discovers no extensions of its own.
+            "--no-extensions" | "-ne" => {
+                no_extensions = true;
             }
             "--multi-session" => {
                 multi_session = true;
@@ -96,6 +101,7 @@ pub fn host_launch_profile(
         extensions,
         multi_session,
         session_runtime,
+        no_extensions,
     })
 }
 /// The launch profile of the socket host the supervisor spawns from `host_args` (senpi `socketHostLaunchProfile`).
@@ -247,6 +253,7 @@ mod tests {
             extensions: vec!["b".into(), "a".into(), "a".into()],
             multi_session: true,
             session_runtime: SessionRuntimeKind::Worker,
+            no_extensions: false,
         })
         .unwrap();
         let canonical =
@@ -254,6 +261,40 @@ mod tests {
         assert_eq!(
             profile.profile_id,
             format!("{:x}", Sha256::digest(canonical))
+        );
+    }
+
+    /// senpi#8586: `no_extensions` enters the canonical JSON only when set, so a discovering profile keeps its id
+    /// and an isolation-asking spec gets a different one.
+    #[test]
+    fn no_extensions_is_hashed_only_when_set() {
+        use crate::host_protocol_info::SessionRuntimeKind;
+        let core = |no_extensions| RpcLaunchProfileCore {
+            extensions: vec!["/plugin".into()],
+            multi_session: true,
+            session_runtime: SessionRuntimeKind::InProcess,
+            no_extensions,
+        };
+        let discovering = launch_profile_from_core(core(false)).unwrap();
+        let isolated = launch_profile_from_core(core(true)).unwrap();
+        assert_ne!(discovering.profile_id, isolated.profile_id);
+        assert_eq!(
+            serde_json::to_string(&discovering.core).unwrap(),
+            r#"{"extensions":["/plugin"],"multi_session":true,"session_runtime":"in-process"}"#
+        );
+        assert!(isolated.core.no_extensions);
+        assert_eq!(
+            host_launch_profile(&["--no-extensions".to_owned()], "/root")
+                .unwrap()
+                .core
+                .no_extensions,
+            true
+        );
+        assert!(
+            !host_launch_profile(&["-e".to_owned(), "a.js".to_owned()], "/root")
+                .unwrap()
+                .core
+                .no_extensions
         );
     }
     #[test]

@@ -196,6 +196,7 @@ pub mod session_file_identity;
 pub mod session_file_replace;
 pub mod session_history_reduce;
 pub mod session_holder_records;
+pub mod session_holder_republish;
 pub mod session_holders;
 pub mod session_lifecycle;
 pub mod session_lifecycle_reducer;

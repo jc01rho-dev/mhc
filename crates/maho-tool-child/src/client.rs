@@ -771,14 +771,18 @@ async fn bootstrap(inner: &Arc<Inner>, generation: u64) -> Result<(), ToolChildE
         dir: options.dir.clone(),
         generation,
         channel: Arc::new(channel.clone()),
-        confirm_member: containment.has_is_member().then(|| {
+        adopt_member: containment.has_adopt().then(|| {
             let containment = containment.clone();
             Arc::new(move |pid: i64| {
                 u64::try_from(pid)
                     .ok()
-                    .and_then(|pid| containment.is_member(pid))
-                    .unwrap_or(true)
-            }) as Arc<dyn Fn(i64) -> bool + Send + Sync>
+                    .and_then(|pid| containment.adopt_member(pid))
+                    .unwrap_or_else(|| {
+                        crate::windows_job::JobAssignment::Failed(
+                            crate::windows_job::WindowsJobError::new("OpenProcess", 87),
+                        )
+                    })
+            }) as Arc<dyn Fn(i64) -> crate::windows_job::JobAssignment + Send + Sync>
         }),
         hold_ack: None,
         on_violation: {

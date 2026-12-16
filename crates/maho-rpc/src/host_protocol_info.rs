@@ -14,6 +14,14 @@ pub struct RpcLaunchProfileCore {
     pub extensions: Vec<String>,
     pub multi_session: bool,
     pub session_runtime: SessionRuntimeKind,
+    /// The host runs `--no-extensions`, so its sessions load only `extensions` (senpi#8586). Absent from the wire and
+    /// from the canonical profile JSON when false, so every existing `profile_id` is unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_extensions: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -84,12 +92,18 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
             "worker" => SessionRuntimeKind::Worker,
             _ => return None,
         };
+        // senpi#8586: only `true` is isolation; an absent or false flag leaves the host discovering extensions.
+        let no_extensions = core
+            .get("no_extensions")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         Some(RpcLaunchProfile {
             profile_id,
             core: RpcLaunchProfileCore {
                 extensions,
                 multi_session,
                 session_runtime,
+                no_extensions,
             },
         })
     });
@@ -210,6 +224,31 @@ mod tests {
             host.launch_profile.unwrap().core.session_runtime,
             SessionRuntimeKind::Worker
         );
+    }
+
+    /// senpi#8586: `core.no_extensions` is read only when it is a boolean `true`; absent or malformed is discovery on.
+    #[test]
+    fn a_launch_profile_reports_isolation_only_when_it_is_true() {
+        let parse = |core: Value| {
+            parse_host_protocol_info(&json!({"serverVersion":"v","capabilities":[],"launch_profile":{"profile_id":"p","core":core}}))
+                .unwrap()
+                .launch_profile
+                .unwrap()
+                .core
+                .no_extensions
+        };
+        assert!(parse(
+            json!({"extensions":[],"multi_session":true,"session_runtime":"worker","no_extensions":true})
+        ));
+        assert!(!parse(
+            json!({"extensions":[],"multi_session":true,"session_runtime":"worker","no_extensions":false})
+        ));
+        assert!(!parse(
+            json!({"extensions":[],"multi_session":true,"session_runtime":"worker"})
+        ));
+        assert!(!parse(
+            json!({"extensions":[],"multi_session":true,"session_runtime":"worker","no_extensions":"true"})
+        ));
     }
 
     #[test]
