@@ -4,6 +4,10 @@
 use std::sync::Arc;
 
 use maho_ext_api::ExtensionApi;
+use memory_core::locks::{
+    AcquireLockOptions, CreateLockRecordOptions, create_lock_record, memory_writer_lock_path,
+    with_lock,
+};
 use memory_core::{git::GitMemoryRepo, sync::MirrorSync};
 
 use super::args::{ParseCommandArgsOptions, parse_command_args_full};
@@ -25,6 +29,7 @@ const SUBCOMMANDS: [&str; 9] = [
 ];
 
 const SKILLS_USAGE_FILENAME: &str = "skills-usage.json";
+const RESET_WRITER_LOCK_WAIT_MS: u64 = 5_000;
 
 fn mirror_for<'a>(repo: &'a GitMemoryRepo, deps: &'a MemoryCommandDeps) -> MirrorSync<'a> {
     match &deps.exec {
@@ -244,21 +249,37 @@ fn memfs_reset<'a>(input: &'a MemfsSubcommandInput<'a>) -> BoxFuture<'a, Command
             );
         }
 
-        let backup = match create_repo_backup(input.deps, input.identity) {
-            Ok(backup) => backup,
-            Err(error) => return respond(input.ctx, error, NotifyLevel::Error),
+        // One critical section from the backup to the new store: a write landing in between would
+        // be in neither, and another session must not open or seed the half-replaced store.
+        let record = match create_lock_record(
+            &format!("/memfs reset ({})", input.identity.identity),
+            CreateLockRecordOptions::default(),
+        ) {
+            Ok(record) => record,
+            Err(error) => return respond(input.ctx, error.to_string(), NotifyLevel::Error),
         };
-        if let Err(error) = std::fs::remove_dir_all(&input.identity.identity_paths.repo)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            return respond(input.ctx, error.to_string(), NotifyLevel::Error);
-        }
-        let repo = match open_repo(input.deps, input.identity) {
-            Ok(repo) => repo,
-            Err(error) => return respond(input.ctx, error, NotifyLevel::Error),
+        let options = AcquireLockOptions {
+            wait_timeout_ms: Some(RESET_WRITER_LOCK_WAIT_MS),
+            ..Default::default()
         };
-        match repo.init(None) {
-            Ok(sha) => respond(
+        let outcome = with_lock(
+            &memory_writer_lock_path(&input.identity.identity_paths.locks),
+            &record,
+            &options,
+            || -> Result<(std::path::PathBuf, String), String> {
+                let backup = create_repo_backup(input.deps, input.identity)?;
+                if let Err(error) = std::fs::remove_dir_all(&input.identity.identity_paths.repo)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(error.to_string());
+                }
+                let repo = open_repo(input.deps, input.identity)?;
+                let sha = repo.init(None).map_err(|error| error.to_string())?;
+                Ok((backup, sha))
+            },
+        );
+        match outcome {
+            Ok((backup, sha)) => respond(
                 input.ctx,
                 format!(
                     "reset complete; backup at {}; new HEAD {}",
@@ -267,7 +288,11 @@ fn memfs_reset<'a>(input: &'a MemfsSubcommandInput<'a>) -> BoxFuture<'a, Command
                 ),
                 NotifyLevel::Info,
             ),
-            Err(error) => respond(input.ctx, error.to_string(), NotifyLevel::Error),
+            Err(error) => respond(
+                input.ctx,
+                format!("Reset failed, nothing changed: {error}"),
+                NotifyLevel::Error,
+            ),
         }
     })
 }
@@ -721,6 +746,62 @@ mod tests {
                 .join("persona.md")
                 .exists()
         );
+    }
+
+    /// Given another writer holding the memory-write lock, when `/memfs reset --force` runs, then
+    /// it changes nothing (no backup outside the lock) and reports an error; once the writer is gone
+    /// the reset backs up and reinitializes inside its own lock.
+    #[tokio::test]
+    async fn given_a_held_writer_lock_when_reset_runs_then_nothing_changes_until_the_lock_is_free()
+    {
+        let (root, identity) = temp_identity();
+        let repo = seeded_repo(&identity, seeds());
+        let persona = identity
+            .identity_paths
+            .repo
+            .join("system")
+            .join("persona.md");
+        let head_before = repo.head().expect("head");
+        let record = create_lock_record("another writer", CreateLockRecordOptions::default())
+            .expect("record");
+        let held_path = memory_writer_lock_path(&identity.identity_paths.locks);
+        memory_core::locks::acquire_lock(
+            &held_path,
+            &record,
+            &AcquireLockOptions {
+                wait_timeout_ms: Some(0),
+                ..Default::default()
+            },
+        )
+        .expect("hold writer lock");
+        let fake = fake_deps(Some(identity.clone()), FakeDepsOverrides::default());
+        let context = fake_command_context(FakeContextOptions {
+            has_ui: Some(false),
+            ..Default::default()
+        });
+
+        let refused = handle_memfs(&fake.deps, &context.ctx, "reset --force").await;
+
+        assert!(!refused.text.contains("reset complete"), "{}", refused.text);
+        assert_eq!(context.ui.last_level(), Some(NotifyLevel::Error));
+        assert!(
+            backup_names(root.path()).is_empty(),
+            "no backup outside the lock"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&persona).expect("persona"),
+            "---\ndescription: Persona\n---\nseeded persona\n"
+        );
+        assert_eq!(repo.head().expect("head"), head_before);
+
+        memory_core::locks::release_lock(&held_path, record.nonce.as_str()).expect("release");
+        let reset = handle_memfs(&fake.deps, &context.ctx, "reset --force").await;
+
+        assert!(reset.text.contains("reset complete"), "{}", reset.text);
+        assert_eq!(context.ui.last_level(), Some(NotifyLevel::Info));
+        assert_eq!(backup_names(root.path()).len(), 1);
+        assert!(!persona.exists());
+        assert!(!held_path.exists(), "reset released its own lock");
     }
 
     #[tokio::test]
