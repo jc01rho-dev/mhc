@@ -125,7 +125,16 @@ impl Drop for ProviderSettingsSubscription {
 
 /// Parse JSON or JSONC without changing comment-like text inside strings.
 pub fn parse_settings_json(content: &str) -> Result<Settings, String> {
-    let content: Vec<char> = strip_bom(content).chars().collect();
+    parse_settings_json_positioned(content).map_err(|error| error.to_string())
+}
+
+/// [`parse_settings_json`] keeping the position of a syntax error (senpi `settings-json-syntax-error.ts`):
+/// callers that must name `file:line:column` get it here, everyone else keeps the message.
+pub fn parse_settings_json_positioned(
+    content: &str,
+) -> Result<Settings, crate::settings_json_syntax_error::SettingsJsonSyntaxError> {
+    let content_text = strip_bom(content);
+    let content: Vec<char> = content_text.chars().collect();
     let mut without_comments: Vec<char> = Vec::with_capacity(content.len());
     let mut in_string = false;
     let mut escaped = false;
@@ -167,6 +176,10 @@ pub fn parse_settings_json(content: &str) -> Result<Settings, String> {
             continue;
         }
         if character == '/' && next == Some('*') {
+            let comment_start = content[..index]
+                .iter()
+                .map(|character| character.len_utf8())
+                .sum();
             without_comments.push(' ');
             without_comments.push(' ');
             index += 2;
@@ -187,7 +200,11 @@ pub fn parse_settings_json(content: &str) -> Result<Settings, String> {
                 index += 1;
             }
             if !closed {
-                return Err("Unterminated block comment in settings".to_owned());
+                return Err(crate::settings_json_syntax_error::settings_syntax_error_at(
+                    &content_text,
+                    comment_start,
+                    "Unterminated block comment in settings",
+                ));
             }
             continue;
         }
@@ -232,10 +249,17 @@ pub fn parse_settings_json(content: &str) -> Result<Settings, String> {
     }
 
     let text: String = normalized.into_iter().collect();
-    let parsed: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    let parsed: Value = serde_json::from_str(&text)
+        .map_err(|error| crate::settings_json_syntax_error::from_serde_json(&error))?;
     match parsed {
         Value::Object(object) => Ok(object),
-        _ => Err("Settings must contain a JSON object".to_owned()),
+        _ => Err(
+            crate::settings_json_syntax_error::SettingsJsonSyntaxError::new(
+                "Settings must contain a JSON object",
+                1,
+                1,
+            ),
+        ),
     }
 }
 
@@ -405,11 +429,54 @@ pub fn get_in_memory_settings_path(scope: SettingsScope) -> String {
     }
 }
 
+/// A diagnostic for a file that could not be loaded: nothing it declares was applied.
+fn load_failure(scope: SettingsScope, path: Option<String>, error: String) -> SettingsError {
+    let position = crate::settings_json_syntax_error::position_in_message(&error);
+    SettingsError {
+        scope,
+        path,
+        error,
+        position,
+        load_failure: true,
+    }
+}
+
+/// A diagnostic about a value that loaded but was dropped, ignored or gated: the file itself applied.
+fn warning(scope: SettingsScope, path: Option<String>, error: String) -> SettingsError {
+    SettingsError {
+        scope,
+        path,
+        error,
+        position: None,
+        load_failure: false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsError {
     pub scope: SettingsScope,
     pub path: Option<String>,
     pub error: String,
+    /// Where a syntax error stopped, when this diagnostic is one: the `line:column` a refusal names.
+    pub position: Option<(usize, usize)>,
+    /// Whether this diagnostic means the file's content was not applied at all (a load failure) rather than
+    /// a warning about a value that did load (a dropped resource list, a misplaced key, a gated key).
+    pub load_failure: bool,
+}
+
+impl SettingsError {
+    /// A load failure: the file could not be read as settings, so nothing it declares was applied.
+    pub fn is_load_failure(&self) -> bool {
+        self.load_failure
+    }
+
+    /// The message followed by its position when there is one: `message (line N, column M)`.
+    pub fn message_with_position(&self) -> String {
+        match self.position {
+            Some((line, column)) => format!("{} (line {line}, column {column})", self.error),
+            None => self.error.clone(),
+        }
+    }
 }
 
 pub trait SettingsStorage: Send + Sync {
@@ -832,29 +899,29 @@ impl SettingsManager {
 
         let mut errors = Vec::new();
         if let Some(error) = &global_load.1 {
-            errors.push(SettingsError {
-                scope: SettingsScope::Global,
-                path: settings_paths.get(&SettingsScope::Global).cloned(),
-                error: error.clone(),
-            });
+            errors.push(load_failure(
+                SettingsScope::Global,
+                settings_paths.get(&SettingsScope::Global).cloned(),
+                error.clone(),
+            ));
         }
         if let Some(error) = &project_load.1 {
-            errors.push(SettingsError {
-                scope: SettingsScope::Project,
-                path: settings_paths.get(&SettingsScope::Project).cloned(),
-                error: error.clone(),
-            });
+            errors.push(load_failure(
+                SettingsScope::Project,
+                settings_paths.get(&SettingsScope::Project).cloned(),
+                error.clone(),
+            ));
         }
         for (scope, warnings) in [
             (SettingsScope::Global, &global_load.2),
             (SettingsScope::Project, &project_load.2),
         ] {
             for warning in warnings {
-                errors.push(SettingsError {
+                errors.push(warning(
                     scope,
-                    path: settings_paths.get(&scope).cloned(),
-                    error: warning.clone(),
-                });
+                    settings_paths.get(&scope).cloned(),
+                    warning.clone(),
+                ));
             }
         }
 
@@ -990,17 +1057,14 @@ impl SettingsManager {
     fn record_load_error(&mut self, scope: SettingsScope, error: Option<String>) {
         if let Some(error) = error {
             let path = self.selected_path(scope);
-            self.errors.push(SettingsError { scope, path, error });
+            self.errors.push(load_failure(scope, path, error));
         }
     }
 
     fn record_warnings(&mut self, scope: SettingsScope, warnings: Vec<String>) {
         for warning in warnings {
-            self.errors.push(SettingsError {
-                scope,
-                path: self.selected_path(scope),
-                error: warning,
-            });
+            self.errors
+                .push(warning(scope, self.selected_path(scope), warning));
         }
     }
 
@@ -2434,14 +2498,14 @@ impl SettingsManager {
             std::path::Path::new(&settings_path),
             &ignored,
         ) {
-            self.errors.push(SettingsError {
-                scope: SettingsScope::Project,
-                path: Some(crate::project_executable_settings::project_relative_path(
+            self.errors.push(warning(
+                SettingsScope::Project,
+                Some(crate::project_executable_settings::project_relative_path(
                     std::path::Path::new(&cwd),
                     std::path::Path::new(&settings_path),
                 )),
-                error: notice,
-            });
+                notice,
+            ));
         }
     }
 }
@@ -2867,15 +2931,34 @@ mod tests {
 
     #[test]
     fn reports_an_unterminated_block_comment_and_a_non_object() {
+        // The message is unchanged; a syntax error now also carries where parsing stopped.
+        let error = parse_settings_json_positioned("{\"a\": 1 /* oops").expect_err("error");
         assert_eq!(
-            parse_settings_json("{\"a\": 1 /* oops").expect_err("error"),
-            "Unterminated block comment in settings"
+            error.to_string(),
+            "Unterminated block comment in settings (line 1, column 8)"
         );
+        assert_eq!((error.line(), error.column()), (1, 8));
         assert_eq!(
             parse_settings_json("[1]").expect_err("error"),
-            "Settings must contain a JSON object"
+            "Settings must contain a JSON object (line 1, column 1)"
         );
-        assert!(parse_settings_json("{oops}").is_err());
+        let error = parse_settings_json_positioned("{oops}").expect_err("error");
+        assert_eq!((error.line(), error.column()), (1, 2));
+    }
+
+    #[test]
+    fn a_syntax_error_names_its_line_and_column() {
+        for (content, expected) in [
+            ("{\n  \"a\": 1,\n  \"theme\":\n}\n", (4, 1)),
+            ("{\n  \"a\": 1\n", (3, 1)),
+            ("{\n  \"a\": 1,\n  theme: \"dark\"\n}", (3, 3)),
+            ("{\"a\": tru}", (1, 10)),
+            ("{\"a\": 1 \"b\": 2}", (1, 9)),
+            ("{\n  // note\n  /* two\n  lines */\n  \"a\": :\n}", (5, 8)),
+        ] {
+            let error = parse_settings_json_positioned(content).expect_err(content);
+            assert_eq!((error.line(), error.column()), expected, "{content}");
+        }
     }
 
     #[test]
@@ -3819,6 +3902,29 @@ mod tests {
         assert!(manager.global_settings_load_error().is_some());
         assert_eq!(manager.errors().len(), 1);
         assert_eq!(manager.errors()[0].scope, SettingsScope::Global);
+        // The diagnostic keeps where parsing stopped, so a refusal can name `file:line:column`.
+        assert!(manager.errors()[0].is_load_failure());
+        let (line, column) = manager.errors()[0].position.expect("position");
+        assert_eq!((line, column), (1, 3), "{}", manager.errors()[0].error);
+        assert!(
+            manager.errors()[0]
+                .message_with_position()
+                .ends_with(&format!("(line {line}, column {column})"))
+        );
+    }
+
+    #[test]
+    fn a_warning_about_a_loaded_value_is_not_a_load_failure() {
+        let (_tmp, home, agent, project) =
+            non_array_fixture("{\"extensions\":7}", "{\"prompts\":\"p.md\"}");
+        let manager = SettingsManager::create(&project, &agent, &home, true);
+        assert_eq!(manager.errors().len(), 2, "{:?}", manager.errors());
+        assert!(
+            manager
+                .errors()
+                .iter()
+                .all(|entry| !entry.is_load_failure())
+        );
     }
 
     #[test]
