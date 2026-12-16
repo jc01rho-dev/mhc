@@ -5809,6 +5809,9 @@ mod tests {
             let mut untrimmed =
                 SessionManager::open(&copy.to_string_lossy(), Some(&copies_dir), None, None)
                     .expect("open copy");
+            // `open` folds the mirror at the file's own last compaction (senpi#7762), so reload once
+            // without that trim: the reference is the whole history, as a fork must read it.
+            untrimmed.reload_from_disk().expect("reload copy untrimmed");
             assert!(!untrimmed.mirror_trimmed);
 
             let file = manager.create_branched_session(&leaf).expect("fork");

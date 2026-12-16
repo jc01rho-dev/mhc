@@ -16075,11 +16075,6 @@ impl AgentSession {
         }
         self.ensure_extension_recreation().await?;
         self.abort().await;
-        let leaf = if include_entry {
-            Some(entry_id)
-        } else {
-            entry.get("parentId").and_then(Value::as_str)
-        };
         // The path and the entry's parent come from the persisted history (senpi `getFullBranch`):
         // a compaction-trimmed mirror holds only the latest window, with `parentId` rewritten.
         let (leaf, entries) = self.with_session_manager(|manager| {
