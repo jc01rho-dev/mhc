@@ -96,7 +96,7 @@ fn parse_exit_result(exit: &Value) -> Option<Option<PtyExit>> {
     }
 }
 
-fn parse_background_wake(value: &Value) -> Option<TerminalBackgroundWake> {
+pub(crate) fn parse_background_wake(value: &Value) -> Option<TerminalBackgroundWake> {
     let object = value.as_object()?;
     let id = object.get("id")?.as_str()?;
     if !is_child_session_id(id) {

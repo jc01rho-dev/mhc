@@ -176,7 +176,7 @@ mod tests {
     ) {
         (
             std::sync::Arc::new(std::sync::Mutex::new(
-                TerminalManager::new(crate::manager::DEFAULT_MAX_SESSIONS)
+                TerminalManager::new(crate::shared::DEFAULT_MAX_SESSIONS)
                     .with_stop_graces(crate::manager::tests::immediate_graces()),
             )),
             std::sync::Arc::new(std::sync::Mutex::new(
@@ -194,7 +194,7 @@ mod tests {
             .unwrap()
             .create("sleeper", crate::shared::test_sh_options("read line"))
             .unwrap();
-        let mut exit = manager.lock().unwrap().get(&id).unwrap().subscribe_exit();
+        let exit = manager.lock().unwrap().get(&id).unwrap().subscribe_exit();
         let killed =
             execute_kill_bash_with_monitors(&manager, &monitors, None, Some(&id), false).await;
         assert_eq!(killed.content[0].text, format!("Killed {id}."));
