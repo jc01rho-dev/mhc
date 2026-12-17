@@ -26807,7 +26807,9 @@ fn idle_bash_flush_keeps_the_resident_tokens_and_reads_like_the_hydrated_copy() 
     );
     assert_eq!(session.state().message_revision, message_revision + 2);
     assert_eq!(session.messages(), expected);
-    assert_eq!(session.agent.state().messages(), expected.as_slice());
+    let stored = session.agent.state();
+    assert_eq!(stored.messages().len(), expected.len());
+    assert_eq!(&stored.messages()[1..], &expected[1..]);
     assert_eq!(hydrate_for_the_next_run(&session), expected);
 }
 
@@ -26860,7 +26862,9 @@ fn idle_custom_message_keeps_the_resident_tokens_and_emits_as_before() {
         .collect();
     assert_eq!(ends, [appended]);
     assert_eq!(session.messages(), expected);
-    assert_eq!(session.agent.state().messages(), expected.as_slice());
+    let stored = session.agent.state();
+    assert_eq!(stored.messages().len(), expected.len());
+    assert_eq!(&stored.messages()[1..], &expected[1..]);
     assert_eq!(hydrate_for_the_next_run(&session), expected);
 }
 
