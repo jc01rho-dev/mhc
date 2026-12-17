@@ -57,15 +57,16 @@ fn flags() -> &'static Flags {
                 r#"(?i)--([A-Za-z][A-Za-z0-9_-]{{0,63}})(=|{SEP}(?:\\(?:\r\n|\n)[ \t]*)?){VALUE}"#
             )),
             // Only the command's own program counts for the prompt exception, and a flag may not
-            // cross a command separator.
+            // cross a command separator. `sshpass -p` and `docker login -p` also take the value
+            // glued on (`-ppw`, `-p=pw`); only mysql's glued `-p` can be the start of `-password`.
             client: compile(&format!(
-                r"(\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[^;&|\n]*?{SEP}-p(?:\\(?:\r\n|\n))?|\bsshpass\b[^;&|\n]*?{SEP}-p{SEP}|\bredis-cli\b[^;&|\n]*?{SEP}-a{SEP}|\bdocker\b[^;&|\n]*?{SEP}login\b[^;&|\n]*?{SEP}-p{SEP})(?!assword){VALUE}"
+                r"(\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[^;&|\n]*?{SEP}-p(?:\\(?:\r\n|\n))?(?!assword)|\bsshpass\b[^;&|\n]*?{SEP}-p[ \t]*|\bredis-cli\b[^;&|\n]*?{SEP}-a{SEP}|\bdocker\b[^;&|\n]*?{SEP}login\b[^;&|\n]*?{SEP}-p(?:[ \t]+|=)?){VALUE}"
             )),
             env: compile(&format!(
                 r"\b((?:PGPASSWORD|MYSQL_PWD|REDISCLI_AUTH|SSHPASS)[ \t]*=[ \t]*){VALUE}"
             )),
             curl_user: compile(&format!(
-                r#"(\bcurl\b[^|;&\n]*?(?:[ \t]-u[ \t]*|[ \t]--user[ \t]+)(?:[^\s:'"]*:)?){VALUE}"#
+                r#"(\bcurl\b[^|;&\n]*?(?:[ \t]-u[ \t]*|[ \t]--user(?:[ \t]+|=))(?:[^\s:'"]*:)?){VALUE}"#
             )),
             prose: compile(&format!(
                 r"(?i)\b((?:password|passphrase|passwd|secret|token)[ \t]+(?:is|was)(?:[ \t]*:[ \t]*|[ \t]+)){VALUE}"
@@ -80,8 +81,9 @@ fn flags() -> &'static Flags {
 
 fn takes_no_value(name: &str) -> bool {
     let flags = flags();
-    flags.boolean_switch.is_match(name).unwrap_or(true)
-        || flags.from_elsewhere.is_match(name).unwrap_or(true)
+    // A match that fails to run counts as a flag that takes a value, so its value is redacted.
+    flags.boolean_switch.is_match(name).unwrap_or(false)
+        || flags.from_elsewhere.is_match(name).unwrap_or(false)
 }
 
 /// Whether the program of the command these words start (its first word past env assignments,
@@ -101,17 +103,9 @@ fn prompts_for_password(text: &str, offset: usize, flag: &str, separator: &str) 
         return false;
     }
     let before = &text[..offset];
-    let command_start = [
-        before.rfind(';'),
-        before.rfind("&&"),
-        before.rfind("||"),
-        before.rfind('|'),
-        before.rfind('\n'),
-    ]
-    .into_iter()
-    .flatten()
-    .max()
-    .map_or(0, |at| at + 1);
+    // Past the last byte of the nearest separator: `;`, `&` (also the second byte of `&&`), `|`
+    // (also of `||`) or a newline.
+    let command_start = before.rfind([';', '&', '|', '\n']).map_or(0, |at| at + 1);
     let words: Vec<&str> = before[command_start..]
         .split([' ', '\t'])
         .filter(|word| !word.is_empty())
@@ -306,9 +300,21 @@ mod tests {
             format!("migrate --db-host mysql.internal --password {PASSWORD}"),
             format!("deploy --driver psql --password {PASSWORD}"),
             format!("psql -c x; deploy --password {PASSWORD}"),
+            format!("psql -c x & deploy --password {PASSWORD}"),
         ] {
             let redacted = redact(&command);
             assert!(!redacted.contains(PASSWORD), "{command} -> {redacted}");
+        }
+    }
+
+    /// The command after `&&` or `||` starts past the whole operator, so its program is read.
+    #[test]
+    fn a_prompting_client_after_a_two_byte_operator_keeps_its_database() {
+        for command in [
+            "echo ok && psql --password mydb",
+            "false || psql --password mydb",
+        ] {
+            assert_eq!(redact(command), command);
         }
     }
 
@@ -331,6 +337,52 @@ mod tests {
             redact(&format!("curl -u alice:{PASSWORD} https://x")),
             "curl -u alice:<redacted> https://x"
         );
+    }
+
+    /// `--user=`, a value glued to `sshpass -p` or `docker login -p`, and a value that happens to
+    /// start with `assword` are redacted too.
+    #[test]
+    fn a_client_password_in_its_other_spellings_is_redacted() {
+        for (command, expected) in [
+            (
+                format!("curl --user=alice:{PASSWORD} https://x"),
+                "curl --user=alice:<redacted> https://x",
+            ),
+            (
+                format!("sshpass -p{PASSWORD} ssh host"),
+                "sshpass -p<redacted> ssh host",
+            ),
+            (
+                format!("docker login -p={PASSWORD} -u alice"),
+                "docker login -p=<redacted> -u alice",
+            ),
+            (
+                format!("docker login -p{PASSWORD} -u alice"),
+                "docker login -p<redacted> -u alice",
+            ),
+            (
+                format!("sshpass -p assword{PASSWORD} ssh host"),
+                "sshpass -p <redacted> ssh host",
+            ),
+            (
+                format!("redis-cli -a assword{PASSWORD} ping"),
+                "redis-cli -a <redacted> ping",
+            ),
+            (
+                format!("docker login -p assword{PASSWORD}"),
+                "docker login -p <redacted>",
+            ),
+        ] {
+            assert_eq!(redact(&command), expected, "{command}");
+        }
+        // A prompting mysql `-p` and other programs' `-p` keep what follows.
+        for command in [
+            "mysql -u root -p db",
+            "docker run -p 8080:80 img",
+            "docker login --password-stdin",
+        ] {
+            assert_eq!(redact(command), command);
+        }
     }
 
     #[test]
