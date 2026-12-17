@@ -1700,19 +1700,17 @@ fn model_profile_inside_a_native_block_selects_the_profile() {
 }
 
 #[test]
-fn canonical_category_name_renames_deep_to_deep_low() {
-    assert_eq!(omo_config_core::canonical_category_name("deep"), "deep-low");
+fn canonical_category_name_renames_either_retired_split_key_to_deep() {
+    assert_eq!(omo_config_core::canonical_category_name("deep-low"), "deep");
+    assert_eq!(
+        omo_config_core::canonical_category_name("deep-high"),
+        "deep"
+    );
 }
 
 #[test]
 fn canonical_category_name_keeps_live_names() {
-    for name in [
-        "deep-low",
-        "deep-high",
-        "quick",
-        "ultrabrain",
-        "my-custom-lane",
-    ] {
+    for name in ["deep", "quick", "ultrabrain", "my-custom-lane"] {
         assert_eq!(omo_config_core::canonical_category_name(name), name);
     }
 }
@@ -1720,14 +1718,14 @@ fn canonical_category_name_keeps_live_names() {
 #[test]
 fn canonicalize_legacy_category_names_renames_every_layer_and_reports() {
     let document = json!({
-        "categories": { "deep": { "model": "a/b" }, "quick": { "model": "c/d" } },
-        "[senpi]": { "categories": { "deep": { "reasoning": "high" } } },
-        "[opencode]": { "categories": { "deep": { "model": "e/f" } } },
-        "[codex]": { "categories": { "deep": { "model": "g/h" } } },
+        "categories": { "deep-low": { "model": "a/b" }, "quick": { "model": "c/d" } },
+        "[senpi]": { "categories": { "deep-high": { "reasoning": "high" } } },
+        "[opencode]": { "categories": { "deep-low": { "model": "e/f" } } },
+        "[codex]": { "categories": { "deep-high": { "model": "g/h" } } },
         "profiles": {
             "kimi": {
-                "categories": { "deep": { "model": "i/j" } },
-                "[senpi]": { "categories": { "deep": { "model": "k/l" } } },
+                "categories": { "deep-low": { "model": "i/j" } },
+                "[senpi]": { "categories": { "deep-high": { "model": "k/l" } } },
             },
         },
     });
@@ -1735,14 +1733,14 @@ fn canonicalize_legacy_category_names_renames_every_layer_and_reports() {
     assert_eq!(
         Value::Object(result.document.clone()),
         json!({
-            "categories": { "deep-low": { "model": "a/b" }, "quick": { "model": "c/d" } },
-            "[senpi]": { "categories": { "deep-low": { "reasoning": "high" } } },
-            "[opencode]": { "categories": { "deep-low": { "model": "e/f" } } },
-            "[codex]": { "categories": { "deep-low": { "model": "g/h" } } },
+            "categories": { "deep": { "model": "a/b" }, "quick": { "model": "c/d" } },
+            "[senpi]": { "categories": { "deep": { "reasoning": "high" } } },
+            "[opencode]": { "categories": { "deep": { "model": "e/f" } } },
+            "[codex]": { "categories": { "deep": { "model": "g/h" } } },
             "profiles": {
                 "kimi": {
-                    "categories": { "deep-low": { "model": "i/j" } },
-                    "[senpi]": { "categories": { "deep-low": { "model": "k/l" } } },
+                    "categories": { "deep": { "model": "i/j" } },
+                    "[senpi]": { "categories": { "deep": { "model": "k/l" } } },
                 },
             },
         })
@@ -1755,12 +1753,12 @@ fn canonicalize_legacy_category_names_renames_every_layer_and_reports() {
     assert_eq!(
         paths,
         vec![
-            "categories.deep",
-            "[senpi].categories.deep",
-            "[opencode].categories.deep",
-            "[codex].categories.deep",
-            "profiles.kimi.categories.deep",
-            "profiles.kimi.[senpi].categories.deep",
+            "categories.deep-low",
+            "[senpi].categories.deep-high",
+            "[opencode].categories.deep-low",
+            "[codex].categories.deep-high",
+            "profiles.kimi.categories.deep-low",
+            "profiles.kimi.[senpi].categories.deep-high",
         ]
     );
 }
@@ -1772,12 +1770,12 @@ fn canonicalize_legacy_category_names_renames_a_category_value() {
             "reviewers": {
                 "leadAgentId": "lead",
                 "members": [
-                    { "name": "one", "kind": "category", "category": "deep", "prompt": "go" },
+                    { "name": "one", "kind": "category", "category": "deep-high", "prompt": "go" },
                     { "name": "two", "kind": "category", "category": "quick", "prompt": "go" },
                 ],
             },
         },
-        "[senpi]": { "memory": { "reflection": { "category": "deep" } } },
+        "[senpi]": { "memory": { "reflection": { "category": "deep-low" } } },
     });
     let result = omo_config_core::canonicalize_legacy_category_names(&document);
     assert_eq!(
@@ -1787,12 +1785,12 @@ fn canonicalize_legacy_category_names_renames_a_category_value() {
                 "reviewers": {
                     "leadAgentId": "lead",
                     "members": [
-                        { "name": "one", "kind": "category", "category": "deep-low", "prompt": "go" },
+                        { "name": "one", "kind": "category", "category": "deep", "prompt": "go" },
                         { "name": "two", "kind": "category", "category": "quick", "prompt": "go" },
                     ],
                 },
             },
-            "[senpi]": { "memory": { "reflection": { "category": "deep-low" } } },
+            "[senpi]": { "memory": { "reflection": { "category": "deep" } } },
         })
     );
     let paths: Vec<&str> = result
@@ -1811,22 +1809,37 @@ fn canonicalize_legacy_category_names_renames_a_category_value() {
 
 #[test]
 fn canonicalize_legacy_category_names_keeps_the_canonical_entry() {
-    let document = json!({ "categories": { "deep": { "model": "legacy/model" }, "deep-low": { "model": "canonical/model" } } });
+    let document = json!({ "categories": { "deep-high": { "model": "legacy/model" }, "deep": { "model": "canonical/model" } } });
     let result = omo_config_core::canonicalize_legacy_category_names(&document);
     assert_eq!(
         Value::Object(result.document),
-        json!({ "categories": { "deep-low": { "model": "canonical/model" } } })
+        json!({ "categories": { "deep": { "model": "canonical/model" } } })
     );
     assert_eq!(result.renames.len(), 1);
     assert!(result.renames[0].dropped);
-    assert_eq!(result.renames[0].path, "categories.deep");
+    assert_eq!(result.renames[0].path, "categories.deep-high");
+}
+
+#[test]
+fn canonicalize_legacy_category_names_keeps_the_first_split_name_and_drops_the_later() {
+    let document = json!({ "categories": { "deep-high": { "model": "first/model" }, "deep-low": { "model": "second/model" } } });
+    let result = omo_config_core::canonicalize_legacy_category_names(&document);
+    assert_eq!(
+        Value::Object(result.document),
+        json!({ "categories": { "deep": { "model": "first/model" } } })
+    );
+    assert_eq!(result.renames.len(), 2);
+    assert!(!result.renames[0].dropped);
+    assert_eq!(result.renames[0].path, "categories.deep-high");
+    assert!(result.renames[1].dropped);
+    assert_eq!(result.renames[1].path, "categories.deep-low");
 }
 
 #[test]
 fn canonicalize_legacy_category_names_leaves_a_clean_document_untouched() {
     let document = json!({
-        "categories": { "deep-low": { "model": "a/b" }, "deep-high": { "model": "c/d" } },
-        "teams": { "r": { "members": [{ "name": "one", "kind": "category", "category": "deep-high", "prompt": "go" }] } },
+        "categories": { "deep": { "model": "a/b" }, "quick": { "model": "c/d" } },
+        "teams": { "r": { "members": [{ "name": "one", "kind": "category", "category": "deep", "prompt": "go" }] } },
     });
     let result = omo_config_core::canonicalize_legacy_category_names(&document);
     assert_eq!(Value::Object(result.document), document);
@@ -1836,7 +1849,7 @@ fn canonicalize_legacy_category_names_leaves_a_clean_document_untouched() {
 
 #[test]
 fn canonicalize_legacy_category_names_never_rewrites_free_text() {
-    let document = json!({ "categories": { "deep-low": { "prompt_append": "route deep work here; deep means deep" } } });
+    let document = json!({ "categories": { "deep": { "prompt_append": "deep-low and deep-high work lands here" } } });
     let result = omo_config_core::canonicalize_legacy_category_names(&document);
     assert_eq!(Value::Object(result.document), document);
     assert!(result.renames.is_empty());

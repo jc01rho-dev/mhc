@@ -21,15 +21,9 @@ fn deep_gpt_lanes_run_one_exact_rung_each_and_require_it() {
             "max",
         ),
         (
-            "deep-high",
+            "deep",
             &["openai", "chatgpt-subscription", "opencode"][..],
             "gpt-6.2-astra",
-            "high",
-        ),
-        (
-            "deep-low",
-            &["openai", "chatgpt-subscription"][..],
-            "gpt-6.2-sol",
             "medium",
         ),
     ] {
@@ -263,11 +257,7 @@ fn writing_leads_with_argon_low_then_opus_without_fable() {
 }
 
 #[test]
-fn the_deep_lanes_and_artistry_no_longer_hard_require_primary_models() {
-    assert_eq!(CATEGORY_MODEL_REQUIREMENTS["deep-low"].requires_model, None);
-    assert_eq!(
-        CATEGORY_MODEL_REQUIREMENTS["deep-high"].requires_model,
-        None
-    );
+fn deep_and_artistry_no_longer_hard_require_primary_models() {
+    assert_eq!(CATEGORY_MODEL_REQUIREMENTS["deep"].requires_model, None);
     assert_eq!(CATEGORY_MODEL_REQUIREMENTS["artistry"].requires_model, None);
 }

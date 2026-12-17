@@ -605,7 +605,7 @@ mod routing_tests {
     use serde_json::json;
 
     #[test]
-    fn doctor_counts_all_ten_builtins_and_only_exact_gpt_lanes() {
+    fn doctor_counts_all_nine_builtins_and_only_exact_gpt_lanes() {
         let report = |id| {
             category_coverage(
                 &json!({}),
@@ -615,13 +615,13 @@ mod routing_tests {
         };
         assert_eq!(
             report("gpt-6.2-astra")[0],
-            "WARN task categories: 2 of 10 usable with your connected providers (deep-high, ultrabrain)"
+            "WARN task categories: 2 of 9 usable with your connected providers (deep, ultrabrain)"
         );
         assert_eq!(
             report("gpt-6.2-sol")[0],
-            "WARN task categories: 2 of 10 usable with your connected providers (deep-low, unspecified-low)"
+            "WARN task categories: 1 of 9 usable with your connected providers (unspecified-low)"
         );
-        assert!(report("gpt-6.2-sol-fast")[0].starts_with("WARN task categories: 0 of 10 "));
+        assert!(report("gpt-6.2-sol-fast")[0].starts_with("WARN task categories: 0 of 9 "));
     }
 
     #[tokio::test]
