@@ -94,6 +94,19 @@ fn source_files(cwd: &str, agent_dir: &str, home_dir: &str, project_trusted: boo
     files
 }
 
+/// The stamps of every [`source_files`] entry, or `None` when one cannot be stamped.
+fn source_stamps(
+    cwd: &str,
+    agent_dir: &str,
+    home_dir: &str,
+    project_trusted: bool,
+) -> Option<Vec<(PathBuf, FileStamp)>> {
+    source_files(cwd, agent_dir, home_dir, project_trusted)
+        .into_iter()
+        .map(|path| file_stamp(&path).map(|stamp| (path, stamp)))
+        .collect()
+}
+
 /// A file modified this close to the load could be rewritten again within the same timestamp
 /// tick with the same length; such a load is not kept.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -113,6 +126,10 @@ type StampedSnapshot = (Vec<(PathBuf, FileStamp)>, Arc<SettingsSnapshot>);
 static SNAPSHOTS: LazyLock<Mutex<HashMap<SnapshotKey, StampedSnapshot>>> =
     LazyLock::new(Default::default);
 
+/// Distinct (cwd, agent dir, home dir, trust) loads kept at once; a long-running process that
+/// visits more working directories starts the cache over instead of growing it.
+const MAX_SNAPSHOTS: usize = 64;
+
 /// The settings `SettingsManager::create(cwd, agent_dir, home_dir, project_trusted)` would load.
 /// The files are read and parsed again only when one of them changed since the last load.
 // PERF-DIVERGENCE(packages/coding-agent/src/core/settings-manager.ts): per-prompt extension hooks
@@ -124,11 +141,21 @@ pub fn load_settings_snapshot(
     home_dir: &str,
     project_trusted: bool,
 ) -> Arc<SettingsSnapshot> {
+    load_settings_snapshot_with(cwd, agent_dir, home_dir, project_trusted, || {
+        SettingsManager::create(cwd, agent_dir, home_dir, project_trusted)
+    })
+}
+
+/// [`load_settings_snapshot`] with the read itself supplied by `create`.
+fn load_settings_snapshot_with(
+    cwd: &str,
+    agent_dir: &str,
+    home_dir: &str,
+    project_trusted: bool,
+    create: impl FnOnce() -> SettingsManager,
+) -> Arc<SettingsSnapshot> {
     let started = SystemTime::now();
-    let stamps = source_files(cwd, agent_dir, home_dir, project_trusted)
-        .into_iter()
-        .map(|path| file_stamp(&path).map(|stamp| (path, stamp)))
-        .collect::<Option<Vec<_>>>();
+    let stamps = source_stamps(cwd, agent_dir, home_dir, project_trusted);
     let key = (
         cwd.to_owned(),
         agent_dir.to_owned(),
@@ -144,7 +171,7 @@ pub fn load_settings_snapshot(
             return Arc::clone(snapshot);
         }
     }
-    let manager = SettingsManager::create(cwd, agent_dir, home_dir, project_trusted);
+    let manager = create();
     let snapshot = Arc::new(SettingsSnapshot {
         global: manager.get_global().clone(),
         project: manager.get_project().clone(),
@@ -154,9 +181,16 @@ pub fn load_settings_snapshot(
     });
     // A failed load is never kept: a lock or read error need not recur with unchanged stamps.
     let loaded = snapshot.global_load_error.is_none() && snapshot.project_load_error.is_none();
+    // A file created, replaced or removed while the load ran leaves stamps that no longer match the
+    // ones taken before it: the read may have seen either state, so it is not kept under either.
+    let unchanged =
+        stamps.is_some() && source_stamps(cwd, agent_dir, home_dir, project_trusted) == stamps;
     let mut cache = SNAPSHOTS.lock().unwrap_or_else(PoisonError::into_inner);
-    match stamps.filter(|stamps| loaded && settled(stamps, started)) {
+    match stamps.filter(|stamps| loaded && unchanged && settled(stamps, started)) {
         Some(stamps) => {
+            if cache.len() >= MAX_SNAPSHOTS && !cache.contains_key(&key) {
+                cache.clear();
+            }
             cache.insert(key, (stamps, Arc::clone(&snapshot)));
         }
         None => {
@@ -237,6 +271,21 @@ mod tests {
         assert_eq!(first.get(), fresh.get());
         let second = load_settings_snapshot(&agent, &agent, &agent, false);
         assert!(!Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn a_file_created_during_the_load_is_not_kept_under_its_absent_stamp() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent = tmp.path().to_string_lossy().into_owned();
+        let settings = tmp.path().join("settings.json");
+        let during = load_settings_snapshot_with(&agent, &agent, &agent, false, || {
+            write_aged(&settings, r#"{"theme":"dark"}"#, 60);
+            SettingsManager::create(&agent, &agent, &agent, false)
+        });
+        assert_eq!(during.get()["theme"], "dark");
+        std::fs::remove_file(&settings).expect("remove settings");
+        let removed = load_settings_snapshot(&agent, &agent, &agent, false);
+        assert!(removed.get().get("theme").is_none());
     }
 
     #[test]

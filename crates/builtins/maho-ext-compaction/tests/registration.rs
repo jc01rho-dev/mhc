@@ -2869,6 +2869,42 @@ fn live_lane_cwd_check_fails_exactly_when_the_lane_policy_fails() {
     );
 }
 
+#[tokio::test]
+async fn message_end_outside_the_post_compaction_window_still_refuses_a_relative_lane_cwd() {
+    let (temp, mut ctx) = lane_context(None);
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("compaction", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    maho_ext_compaction::CompactionExtension.register(&mut api);
+    // A fresh session is outside the post-compaction window, where MessageEnd skips the lane policy.
+    for cwd in [
+        temp.path().join("project"),
+        std::path::PathBuf::from("relative"),
+    ] {
+        ctx.cwd = cwd;
+        let mut errors = Vec::new();
+        for handler in &api.registered.handlers[&EventKind::MessageEnd] {
+            let mut event = ExtensionEvent::MessageEnd {
+                message: serde_json::from_value(
+                    serde_json::json!({"role":"user","content":"hi","timestamp":0}),
+                )
+                .expect("user message"),
+            };
+            if let Err(error) = handler(&mut event, &ctx).await {
+                errors.push(error.to_string());
+            }
+        }
+        let expected = maho_ext_compaction::lane_policy::live_lane_session_cwd_check(&ctx)
+            .err()
+            .map(|error| error.to_string());
+        assert_eq!(errors, Vec::from_iter(expected));
+        assert_eq!(errors.is_empty(), ctx.cwd.is_absolute());
+    }
+}
+
 #[cfg(test)]
 struct CwdCaptureRegistry {
     model: Model,

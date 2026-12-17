@@ -78,22 +78,36 @@ fn provider_blocks(settings: &maho_core::settings_manager::Settings) -> Value {
     )
 }
 
-/// Prefix of every environment variable `maho_ext_anthropic_subscription::settings::load` reads.
-const PROVIDER_ENV_PREFIX: &str = "SENPI_CLAUDE_SDK_OAUTH_";
+/// The variables of `vars` that `maho_ext_anthropic_subscription::settings::load` can read.
+fn provider_environment(
+    vars: impl IntoIterator<Item = (String, String)>,
+) -> std::collections::BTreeMap<String, String> {
+    vars.into_iter()
+        .filter(|(name, _)| {
+            name.starts_with(maho_ext_anthropic_subscription::settings::ENVIRONMENT_PREFIX)
+        })
+        .collect()
+}
+
+type LaneProviderSettings =
+    Result<maho_ext_anthropic_subscription::settings::ProviderSettings, String>;
 
 /// The resolved provider settings, with the environment read live on every call (only the
-/// settings files are cached by the snapshot).
+/// settings files are cached by the snapshot), or the load error of either settings scope.
 fn provider_settings(
     snapshot: &maho_core::settings_snapshot::SettingsSnapshot,
-) -> maho_ext_anthropic_subscription::settings::ProviderSettings {
-    let environment: std::collections::BTreeMap<String, String> = std::env::vars()
-        .filter(|(name, _)| name.starts_with(PROVIDER_ENV_PREFIX))
-        .collect();
-    maho_ext_anthropic_subscription::settings::load(
+) -> LaneProviderSettings {
+    if let Some(error) = snapshot
+        .global_settings_load_error()
+        .or(snapshot.project_settings_load_error())
+    {
+        return Err(error.to_owned());
+    }
+    Ok(maho_ext_anthropic_subscription::settings::load(
         &provider_blocks(snapshot.get_global()),
         &provider_blocks(snapshot.get_project()),
-        &environment,
-    )
+        &provider_environment(std::env::vars()),
+    ))
 }
 
 /// The settings `SettingsManager::create` would load for the session cwd.
@@ -119,11 +133,13 @@ fn is_lane_provider(provider: Option<&str>) -> bool {
         )
 }
 
+/// `settings` resolves [`provider_settings`] of `snapshot` once, and only when the policy reads it.
 fn disables_with(
     policy: &std::sync::Mutex<CompactionLanePolicy>,
     cwd: &str,
     provider: Option<&str>,
     snapshot: &maho_core::settings_snapshot::SettingsSnapshot,
+    settings: &std::cell::LazyCell<LaneProviderSettings, impl FnOnce() -> LaneProviderSettings>,
 ) -> bool {
     let compaction_model = snapshot
         .get()
@@ -134,14 +150,8 @@ fn disables_with(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .disables_senpi_compaction(cwd, provider, compaction_model, |_| {
-            if let Some(error) = snapshot
-                .global_settings_load_error()
-                .or(snapshot.project_settings_load_error())
-            {
-                return Err(error.to_owned());
-            }
-            let settings = provider_settings(snapshot);
-            Ok((
+            let settings = std::cell::LazyCell::force(settings).as_ref()?;
+            Ok::<_, &String>((
                 settings
                     .values
                     .get("resumeMode")
@@ -156,17 +166,10 @@ fn disables_with(
         })
 }
 
-fn append_only_with(snapshot: &maho_core::settings_snapshot::SettingsSnapshot) -> bool {
-    if snapshot.global_settings_load_error().is_some()
-        || snapshot.project_settings_load_error().is_some()
-    {
-        return false;
-    }
-    provider_settings(snapshot)
-        .values
-        .get("resumeMode")
-        .and_then(Value::as_str)
-        != Some("off")
+fn append_only_with(settings: &LaneProviderSettings) -> bool {
+    settings.as_ref().is_ok_and(|settings| {
+        settings.values.get("resumeMode").and_then(Value::as_str) != Some("off")
+    })
 }
 
 /// Live `lanePolicy.disablesSenpiCompaction(ctx)`: reads the configured `compaction.model`
@@ -184,12 +187,9 @@ pub fn live_disables_senpi_compaction(
         return Ok(false);
     }
     let cwd = require_session_cwd(context)?;
-    Ok(disables_with(
-        policy,
-        &cwd,
-        provider,
-        &lane_settings(context, &cwd),
-    ))
+    let snapshot = lane_settings(context, &cwd);
+    let settings = std::cell::LazyCell::new(|| provider_settings(&snapshot));
+    Ok(disables_with(policy, &cwd, provider, &snapshot, &settings))
 }
 
 /// The error `live_disables_senpi_compaction` would return, without reading any settings: a
@@ -228,9 +228,10 @@ pub fn live_context_lane_flags(
     }
     let cwd = require_session_cwd(context)?;
     let snapshot = lane_settings(context, &cwd);
+    let settings = std::cell::LazyCell::new(|| provider_settings(&snapshot));
     Ok((
-        disables_with(policy, &cwd, provider, &snapshot),
-        append_only_with(&snapshot),
+        disables_with(policy, &cwd, provider, &snapshot, &settings),
+        append_only_with(&settings),
     ))
 }
 pub const COLD_SEED_OVERFLOW_DIAGNOSTIC: &str = "claude_sdk_oauth_cold_seed_overflow";
@@ -399,9 +400,18 @@ mod tests {
             json!({"claudeSdkOauthProvider":{"resumeMode":"bad"},"compaction":{"model":"x"}}),
             json!({"contextFiles":{"agentDirOnly":true},"claudeSdkOauthProvider":{"compactionOwner":"sdk"}}),
         ];
-        let environments: [std::collections::BTreeMap<String, String>; 2] = [
+        let environments: [std::collections::BTreeMap<String, String>; 3] = [
             Default::default(),
             [("SENPI_CLAUDE_SDK_OAUTH_RESUME".into(), "off".into())].into(),
+            [
+                ("SENPI_CLAUDE_SDK_OAUTH_COMPACTION_OWNER", "sdk"),
+                ("SENPI_CLAUDE_SDK_OAUTH_ENABLED", "true"),
+                ("SENPI_CLAUDE_SDK_OAUTH_SETTING_SOURCES", "user,project"),
+                ("CLAUDE_SDK_OAUTH_RESUME", "off"),
+                ("PATH", "/bin"),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .into(),
         ];
         for global in &scopes {
             for project in &scopes {
@@ -414,7 +424,7 @@ mod tests {
                     let blocks = maho_ext_anthropic_subscription::settings::load(
                         &provider_blocks(global.as_object().expect("object")),
                         &provider_blocks(project.as_object().expect("object")),
-                        environment,
+                        &provider_environment(environment.clone()),
                     );
                     assert_eq!(whole.values, blocks.values);
                     assert_eq!(whole.prompt_mode_from_env, blocks.prompt_mode_from_env);

@@ -1359,6 +1359,95 @@ mod replay_boundary_tests {
         assert_eq!(reads.get(), 1);
         assert_eq!(boundary, Some(sealed_boundary()));
     }
+
+    /// The replay boundary `build_compaction_context` reports for a native request of `model`.
+    fn pipeline_boundary(
+        messages: &[Value],
+        entry_ids: &dyn Fn() -> Vec<Option<String>>,
+        model: &Model,
+        branch: &[Value],
+        window: u64,
+        latch: &mut crate::emergency_prune::EmergencyPruneLatch,
+    ) -> Option<OpenAiRemoteReplayBoundary> {
+        crate::context_pipeline::build_compaction_context(
+            crate::context_pipeline::CompactionContextInput {
+                messages,
+                entry_ids,
+                model: Some(model),
+                branch_entries: branch,
+                tools: &[],
+                context_window: window,
+                prompt_context_window: window,
+                usage_tokens: None,
+                provider_native_path: true,
+                tool_admission_enabled: false,
+                breaker_fallback: false,
+                lane_owns_compaction: false,
+                context_reduction_state: None,
+                unreduced_messages: None,
+                context_overhead_tokens: 0,
+                reduction_ceiling_tokens: None,
+                reduction_block_budget_ratio: None,
+                append_only_transcript: false,
+                emergency_prune_latch: latch,
+                reminder: None,
+                now: 0,
+            },
+        )
+        .expect("valid context")
+        .replay_boundary
+    }
+
+    #[test]
+    fn the_context_pipeline_stamps_through_the_prune_only_when_a_checkpoint_can_match() {
+        let branch = branch();
+        let (mut messages, mut entry_ids) = context(&branch);
+        messages.push(json!({"role":"user","content":"x".repeat(4000),"timestamp":9}));
+        entry_ids.push(None);
+        let unread = || -> Vec<Option<String>> { panic!("entry ids read") };
+        let mut local = model();
+        local.provider = "anthropic".into();
+        local.api = "anthropic-messages".into();
+        let mut latch = crate::emergency_prune::EmergencyPruneLatch::default();
+        for (model, branch) in [(&local, &branch[..]), (&model(), &branch[..2])] {
+            assert_eq!(
+                pipeline_boundary(&messages, &unread, model, branch, 100_000, &mut latch),
+                None
+            );
+        }
+
+        let eager = mark_openai_remote_replay_boundary(
+            messages.clone(),
+            |_| entry_ids.clone(),
+            Some(&model()),
+            &branch,
+            &[],
+        )
+        .1;
+        assert!(eager.is_some());
+        // An engaged latch keeps pruning above 85% of the window; below 95% nothing is dropped.
+        let total = crate::overflow_retry::estimate_total_tokens(&messages);
+        let prune_window = (total..)
+            .find(|window| {
+                let window = *window as f64;
+                ((window * 0.85).floor() as u64) < total && total <= (window * 0.95).floor() as u64
+            })
+            .expect("a window the engaged prune keeps whole");
+        for (window, engaged) in [(100_000, false), (prune_window, true)] {
+            let reads = std::cell::Cell::new(0);
+            let read = || {
+                reads.set(reads.get() + 1);
+                entry_ids.clone()
+            };
+            let mut latch = crate::emergency_prune::EmergencyPruneLatch { engaged };
+            assert_eq!(
+                pipeline_boundary(&messages, &read, &model(), &branch, window, &mut latch),
+                eager
+            );
+            assert_eq!(reads.get(), 1);
+            assert_eq!(latch.engaged, engaged);
+        }
+    }
 }
 
 #[cfg(test)]

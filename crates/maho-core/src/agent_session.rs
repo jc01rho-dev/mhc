@@ -21779,6 +21779,9 @@ impl AgentSession {
                     let transformed = match runner.as_mut() {
                         Some(runner) => {
                             // PERF-DIVERGENCE(senpi agent-session.ts): upstream looks up entry ids per message in O(1) via a WeakMap; the O(history) context rebuild runs only when a Context handler reads the ids.
+                            // The stamps come from the session context at that first read, not at dispatch. A handler
+                            // that changes the branch before it only loses stamps: `session_context_entry_ids` stamps a
+                            // message only where the context projects an equal message at the same position.
                             let stamp_session = Arc::downgrade(&session.inner);
                             let entry_ids = maho_ext_api::ContextEntryIds::lazy(Arc::new(
                                 move |messages: &[maho_ext_api::AgentMessage]| {

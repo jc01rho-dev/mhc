@@ -3861,11 +3861,16 @@ impl ContextEntryIds {
         })
     }
 
-    /// Records that a handler replaced `previous` with `next`.
+    /// Records that a handler replaced `previous` with `next`. The replaced lists are kept only
+    /// while a source still has to be replayed over them.
     pub fn replace(&mut self, previous: Vec<AgentMessage>, next: &[AgentMessage]) {
         match self.resolved.get_mut() {
-            Some(entry_ids) => *entry_ids = realign_context_entry_ids(&previous, entry_ids, next),
-            None => self.superseded.push(previous),
+            Some(entry_ids) => {
+                *entry_ids = realign_context_entry_ids(&previous, entry_ids, next);
+                self.superseded = Vec::new();
+            }
+            None if self.source.is_some() => self.superseded.push(previous),
+            None => {}
         }
     }
 }
