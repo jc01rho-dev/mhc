@@ -11,6 +11,9 @@ use std::task::{Context, Poll, Waker};
 
 mod stub;
 
+/// An explicit "not a delegated child": without a keyword policy the extension reads this
+/// process's environment, and a test run inside a task child carries the delegation variables,
+/// which suppress the directive.
 fn registered() -> ExtensionApi {
     let mut api = ExtensionApi::new(
         LoadedExtension::new("ultrawork", "/tmp".into(), SourceInfo::default()),
@@ -18,7 +21,9 @@ fn registered() -> ExtensionApi {
         EventBus::default(),
         ExtensionRuntime::default(),
     );
-    UltraworkExtension::default().register(&mut api);
+    UltraworkExtension::default()
+        .with_keyword_policy(|_| true, false)
+        .register(&mut api);
     api
 }
 
@@ -103,6 +108,49 @@ fn three_hundred_turns_deliver_one_directive_through_the_registered_handlers() {
     assert!(maho_ultrawork::snapshot("registration-300").armed);
 }
 
+/// Guards the hardening: a child process that carries the delegation variables must still arm,
+/// because the registration states "not a delegated child" instead of reading them.
+#[test]
+fn registration_hardens_against_a_delegated_process_environment() {
+    const CHILD: &str = "MAHO_ULTRAWORK_REGISTRATION_DELEGATED_CHILD";
+    const SESSION: &str = "registration-delegated";
+    let armed = || {
+        let api = registered();
+        let ctx: ExtensionContext = stub::context(SESSION);
+        let mut input = ExtensionEvent::Input(InputEvent {
+            input_id: "i-delegated".into(),
+            text: "ulw go".into(),
+            images: None,
+            source: InputSource::Interactive,
+            streaming_behavior: None,
+        });
+        for handler in &api.registered.handlers[&EventKind::Input] {
+            run(handler(&mut input, &ctx)).expect("input handler");
+        }
+        maho_ultrawork::snapshot(SESSION).armed
+    };
+    if std::env::var_os(CHILD).is_some() {
+        assert!(armed(), "the delegation variables suppressed the directive");
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "registration_hardens_against_a_delegated_process_environment",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("SENPI_TASK_MEMBER", "run-1::worker")
+        .env("OMO_SENPI_TASK_RPC_CHILD", "1")
+        .output()
+        .expect("child test run");
+    assert!(
+        output.status.success(),
+        "child failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn keyword_disabled_predicate_turns_off_arming_for_matching_cwd() {
     let mut api = ExtensionApi::new(
@@ -112,6 +160,7 @@ fn keyword_disabled_predicate_turns_off_arming_for_matching_cwd() {
         ExtensionRuntime::default(),
     );
     UltraworkExtension::default()
+        .with_keyword_policy(|_| true, false)
         .with_keyword_disabled(|cwd| cwd.ends_with("denied"))
         .register(&mut api);
 
@@ -146,6 +195,7 @@ fn model_contract_selects_the_delivered_contract_per_model() {
         ExtensionRuntime::default(),
     );
     UltraworkExtension::default()
+        .with_keyword_policy(|_| true, false)
         .with_model_contract(|model| model.starts_with("gpt-").then_some("GPT CONTRACT"))
         .register(&mut api);
     let handlers = &api.registered.handlers;
