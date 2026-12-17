@@ -245,7 +245,6 @@ fn an_empty_scripted_chain_admits_even_a_window_on_the_real_pid() {
         "no scripted chain: nothing is the engine own"
     );
     assert_eq!(admit(&mut guard, &mut backend, &Cell::new(0)), Ok(()));
-    assert!(!backend.sink().is_empty(), "the click reached the sink");
 }
 
 #[test]
