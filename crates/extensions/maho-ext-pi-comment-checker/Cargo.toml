@@ -17,6 +17,7 @@ maho-comment-checker = { path = "../../maho-comment-checker" }
 # SUL (crates/omo); only the `omo-core` feature (enabled by maho-cli `omo`) links it.
 maho-comment-checker-core = { path = "../../omo/comment-checker-core", optional = true }
 serde_json = "=1.0.157"
+sha2 = "=0.10.9"
 tokio = { version = "=1.52.3", features = ["process", "io-util", "time", "macros", "rt"] }
 
 [dev-dependencies]
