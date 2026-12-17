@@ -111,6 +111,28 @@ fn scan_reports_an_entry_it_could_not_stat() {
 }
 
 #[test]
+#[cfg(unix)]
+fn scan_reports_a_link_it_followed_into_a_directory() {
+    // Given a rule directory whose subdirectory is a link to an empty directory elsewhere
+    let root = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let link = root.path().join("sub");
+    std::os::unix::fs::symlink(elsewhere.path(), &link).unwrap();
+    // When
+    let (files, read) = scan_rule_tree(root.path(), None, None);
+    // Then the link itself is reported beside the directory it led to
+    assert!(files.is_empty());
+    assert_eq!(
+        read,
+        BTreeSet::from([
+            fs::canonicalize(root.path()).unwrap(),
+            fs::canonicalize(elsewhere.path()).unwrap(),
+            link,
+        ])
+    );
+}
+
+#[test]
 fn discovery_walks_target_ancestors_and_keeps_both_home_single_files() {
     // Given
     let root = tempfile::tempdir().unwrap();

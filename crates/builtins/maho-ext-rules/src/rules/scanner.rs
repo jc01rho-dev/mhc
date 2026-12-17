@@ -20,8 +20,10 @@ pub fn scan_rule_files(
 }
 
 /// `scan_rule_files` plus the paths the scan depended on besides the files it returned: the
-/// canonical path of every directory it read and every entry it could not stat. A rule file
-/// added, removed or renamed anywhere under `root` changes the mtime of one of them.
+/// canonical path of every directory it read, every link it followed into a directory and every
+/// entry it could not stat. A rule file added, removed or renamed anywhere under `root` changes
+/// the mtime of one of them, and a followed link that is pointed elsewhere stats as another
+/// directory.
 pub fn scan_rule_tree(
     root: &Path,
     excluded_dirs: Option<&[&str]>,
@@ -84,6 +86,11 @@ fn scan_directory(
         };
         if metadata.is_dir() {
             if depth < max_depth && !excluded.contains(&name.as_ref()) {
+                if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                    // Where the link leads can change without anything it led to changing. A
+                    // link is never canonical, so this cannot end a later directory's visit.
+                    visited.insert(path.clone());
+                }
                 scan_directory(
                     &path,
                     depth.saturating_add(1),

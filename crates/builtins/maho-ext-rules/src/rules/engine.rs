@@ -235,25 +235,39 @@ impl Engine {
             result.rules.push(rule);
         }
         let stamps = self.stamps(&candidates, &discovery);
-        self.static_load = self.settled(&stamps, scanned_at).then(|| StaticLoad {
-            root,
-            disabled_sources: disabled,
-            stamps,
-            result: result.clone(),
-        });
+        self.static_load = self
+            .settled(&stamps, &candidates, scanned_at)
+            .then(|| StaticLoad {
+                root,
+                disabled_sources: disabled,
+                stamps,
+                result: result.clone(),
+            });
         self.store(result)
     }
     /// Whether every stamped path last changed at least `SETTLED_AFTER` before `scanned_at`: only
     /// then does a later change to it have to show in its fingerprint. A path that cannot be
-    /// stat'ed fingerprints as missing, and appearing is a change of its own.
-    fn settled(&self, stamps: &[(PathBuf, String)], scanned_at: SystemTime) -> bool {
-        stamps.iter().all(|(path, _)| {
-            self.deps.last_change(path).is_none_or(|changed| {
-                scanned_at
+    /// stat'ed fingerprints as missing, and appearing is a change of its own, unless it is a
+    /// candidate: discovery saw that one, so it went away while the scan ran, after its contents
+    /// may have been read.
+    fn settled(
+        &self,
+        stamps: &[(PathBuf, String)],
+        candidates: &[RuleCandidate],
+        scanned_at: SystemTime,
+    ) -> bool {
+        let discovered: BTreeSet<&Path> = candidates
+            .iter()
+            .map(|candidate| Path::new(&candidate.path))
+            .collect();
+        stamps
+            .iter()
+            .all(|(path, _)| match self.deps.last_change(path) {
+                Some(changed) => scanned_at
                     .duration_since(changed)
-                    .is_ok_and(|age| age >= SETTLED_AFTER)
+                    .is_ok_and(|age| age >= SETTLED_AFTER),
+                None => !discovered.contains(path.as_path()),
             })
-        })
     }
     /// `file_fingerprint` of every path a discovery depended on: the directories and single files
     /// it probed (absent ones too), what its scans read, and the candidates it found.
