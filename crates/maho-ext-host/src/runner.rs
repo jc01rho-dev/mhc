@@ -158,6 +158,9 @@ type ReloadState = Arc<std::sync::Mutex<Option<Arc<ReloadRequest>>>>;
 struct CommandActions {
     inner: Arc<dyn ExtensionCommandContextActions>,
     reload: ReloadState,
+    /// The models-only slot: separate from `reload` so a catalog refresh never waits on (or is
+    /// answered by) a full reload that rebuilds the runtime.
+    models_reload: ReloadState,
     runtime: ExtensionRuntime,
     replaced: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -269,6 +272,20 @@ impl ExtensionCommandContextActions for CommandActions {
             self.replaced
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
+        })
+    }
+    fn reload_models(&self) -> ExtensionFuture<'_, ()> {
+        let actions = self.inner.clone();
+        Box::pin(async move {
+            self.runtime.assert_active()?;
+            // The runtime survives a catalog reload, so `replaced` stays clear: the command's own
+            // runtime is still the live one and the caller keeps using it.
+            coalesced_reload(
+                self.models_reload.clone(),
+                Box::pin(async move { actions.reload_models().await }),
+            )
+            .await?;
+            self.runtime.assert_active()
         })
     }
 }
@@ -409,6 +426,7 @@ struct ContextSessionManager {
     actions: Arc<dyn ExtensionContextActions>,
     runtime: ExtensionRuntime,
     reload: ReloadState,
+    models_reload: ReloadState,
     provider_runner: Option<ExtensionRunner>,
     /// The runner's error listeners, for failures raised outside a dispatch (`runner.emitError`).
     errors: ErrorListener,
@@ -777,6 +795,18 @@ impl ExtensionContextActions for ContextSessionManager {
             self.runtime.assert_active()
         })
     }
+    fn request_models_reload(&self) -> ExtensionFuture<'_, ()> {
+        let actions = self.actions.clone();
+        Box::pin(async move {
+            self.runtime.assert_active()?;
+            coalesced_reload(
+                self.models_reload.clone(),
+                Box::pin(async move { actions.request_models_reload().await }),
+            )
+            .await?;
+            self.runtime.assert_active()
+        })
+    }
     fn is_compacting(&self) -> bool {
         self.active();
         self.actions.is_compacting()
@@ -1124,6 +1154,9 @@ pub struct ExtensionRunner {
     next_hook_index: u64,
     context_actions: Option<Arc<dyn ExtensionContextActions>>,
     reload: ReloadState,
+    /// Shared by every clone, like `reload`; a recreated runner starts fresh (a models-only
+    /// reload never recreates one).
+    models_reload: ReloadState,
     shutdown_budget: Option<Arc<dyn Fn() -> (u64, u64) + Send + Sync>>,
     /// Total wait across every `session_shutdown` handler of a quit that exits the process (senpi#3711); 0 disables.
     shutdown_quit_budget: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
@@ -1240,6 +1273,7 @@ impl ExtensionRunner {
             next_hook_index: 0,
             context_actions: None,
             reload: Arc::new(std::sync::Mutex::new(None)),
+            models_reload: Arc::new(std::sync::Mutex::new(None)),
             shutdown_budget: None,
             shutdown_quit_budget: None,
             process_exit_requested_at: Arc::new(std::sync::Mutex::new(None)),
@@ -1416,6 +1450,7 @@ impl ExtensionRunner {
             actions,
             runtime: self.runtime.clone(),
             reload: Arc::clone(&self.reload),
+            models_reload: Arc::clone(&self.models_reload),
             provider_runner: None,
             errors: self.error_sink(),
         });
@@ -1520,6 +1555,7 @@ impl ExtensionRunner {
             actions: Arc::new(CommandActions {
                 inner: actions,
                 reload: self.reload.clone(),
+                models_reload: self.models_reload.clone(),
                 runtime: self.runtime.clone(),
                 replaced: Arc::default(),
             }),
@@ -1595,6 +1631,7 @@ impl ExtensionRunner {
             actions: Arc::new(CommandActions {
                 inner: context.actions.clone(),
                 reload: Arc::default(),
+                models_reload: Arc::default(),
                 runtime: self.runtime.clone(),
                 replaced: Arc::clone(&replaced),
             }),
@@ -1826,6 +1863,7 @@ impl ExtensionRunner {
                         actions: Arc::clone(actions),
                         runtime: self.runtime.clone(),
                         reload: Arc::clone(&self.reload),
+                        models_reload: Arc::clone(&self.models_reload),
                         provider_runner: Some(provider_runner),
                         errors: self.error_sink(),
                     }) as Arc<dyn SessionManager>
@@ -4390,6 +4428,7 @@ mod stop_session_tests {
             actions: Arc::new(NoopActions),
             runtime: ExtensionRuntime::default(),
             reload: ReloadState::default(),
+            models_reload: ReloadState::default(),
             provider_runner: None,
             errors: Arc::new(|_| {}),
         };
