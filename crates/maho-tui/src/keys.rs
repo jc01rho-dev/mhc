@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::LocalKey;
 
 use regex::Regex;
 
@@ -405,14 +406,14 @@ pub enum KeyEventType {
     Release,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ParsedKittySequence {
     codepoint: i64,
     base_layout_key: Option<i64>,
     modifier: i64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ParsedModifyOtherKeysSequence {
     codepoint: i64,
     modifier: i64,
@@ -458,24 +459,45 @@ static MODIFY_OTHER_KEYS_REGEX: LazyLock<Regex> =
 
 // Both data parsers are pure functions of the string, and one key event checks its data against many
 // bindings, so each keeps its last result and returns it while the data repeats. senpi `lastKittyData`
-// / `lastModifyOtherKeysData`; the caches are thread-local so a parser needs no lock.
+// / `lastModifyOtherKeysData`; the caches are thread-local so a parser needs no lock. JS keeps a
+// reference to the string; a cache here copies it, so it only keeps data no longer than a key
+// sequence can be, and a paste or an OSC reply neither grows the buffer nor is compared per binding.
+const LAST_PARSE_MAX_LEN: usize = 64;
+
+type LastParse<T> = RefCell<(String, Option<T>)>;
+
 thread_local! {
-    static LAST_KITTY_PARSE: RefCell<(String, Option<ParsedKittySequence>)> =
+    static LAST_KITTY_PARSE: LastParse<ParsedKittySequence> =
         const { RefCell::new((String::new(), None)) };
-    static LAST_MODIFY_OTHER_KEYS_PARSE: RefCell<(String, Option<ParsedModifyOtherKeysSequence>)> =
+    static LAST_MODIFY_OTHER_KEYS_PARSE: LastParse<ParsedModifyOtherKeysSequence> =
         const { RefCell::new((String::new(), None)) };
 }
 
-fn parse_kitty_sequence(data: &str) -> Option<ParsedKittySequence> {
-    LAST_KITTY_PARSE.with(|cell| {
+fn parse_with_last<T: Copy + 'static>(
+    cache: &'static LocalKey<LastParse<T>>,
+    data: &str,
+    parse: fn(&str) -> Option<T>,
+) -> Option<T> {
+    if data.len() > LAST_PARSE_MAX_LEN {
+        return parse(data);
+    }
+    cache.with(|cell| {
         let mut last = cell.borrow_mut();
         if last.0 != data {
-            last.1 = parse_kitty_sequence_uncached(data);
+            last.1 = parse(data);
             last.0.clear();
             last.0.push_str(data);
         }
         last.1
     })
+}
+
+fn parse_kitty_sequence(data: &str) -> Option<ParsedKittySequence> {
+    // Every form `parse_kitty_sequence_uncached` accepts is a CSI sequence.
+    if !data.starts_with("\x1b[") {
+        return None;
+    }
+    parse_with_last(&LAST_KITTY_PARSE, data, parse_kitty_sequence_uncached)
 }
 
 fn parse_kitty_sequence_uncached(data: &str) -> Option<ParsedKittySequence> {
@@ -570,15 +592,15 @@ fn matches_kitty_sequence(data: &str, expected_codepoint: i64, expected_modifier
 }
 
 fn parse_modify_other_keys_sequence(data: &str) -> Option<ParsedModifyOtherKeysSequence> {
-    LAST_MODIFY_OTHER_KEYS_PARSE.with(|cell| {
-        let mut last = cell.borrow_mut();
-        if last.0 != data {
-            last.1 = parse_modify_other_keys_sequence_uncached(data);
-            last.0.clear();
-            last.0.push_str(data);
-        }
-        last.1
-    })
+    // `MODIFY_OTHER_KEYS_REGEX` is anchored on this prefix.
+    if !data.starts_with("\x1b[27;") {
+        return None;
+    }
+    parse_with_last(
+        &LAST_MODIFY_OTHER_KEYS_PARSE,
+        data,
+        parse_modify_other_keys_sequence_uncached,
+    )
 }
 
 fn parse_modify_other_keys_sequence_uncached(data: &str) -> Option<ParsedModifyOtherKeysSequence> {

@@ -757,6 +757,8 @@ const PARITY_KEY_IDS: &[&str] = &[
 
 /// The memoized lookup must return what a fresh parse of the same key id returns, whatever order
 /// the key ids and data arrive in: a key event checks one data string against every binding.
+/// The Kitty flag it toggles and the `with_overrides` environment are per-thread under cfg(test)
+/// (`KITTY_PROTOCOL_ACTIVE`, `process_env::OVERRIDES`), so no other test observes the toggle.
 fn assert_parse_parity(inputs: &[&str]) {
     let mut mismatches: Vec<String> = Vec::new();
     let mut check = |data: &str, key_id: &str| {
@@ -808,11 +810,78 @@ fn matches_key_returns_the_same_result_for_raw_backspace_bytes() {
 
 #[test]
 fn the_key_id_memo_bounds_itself_without_changing_a_result() {
-    // More distinct key ids than the memo holds: the memo clears and refills, and the result for a
-    // key id asked again afterwards is still its own parse.
-    for index in 0..(PARSED_KEY_ID_LIMIT + 8) {
-        assert!(!matches_key("a", &format!("ctrl+k{index}")));
-    }
-    assert!(matches_key("\x1b[1089::99;5u", "ctrl+c"));
-    assert_parse_parity(&["\x1b[1089::99;5u", "a", "\x1b"]);
+    // A fresh thread starts with an empty memo. More distinct key ids than the memo holds: the memo
+    // stays within its limit, and the result for a key id asked again afterwards is its own parse.
+    std::thread::spawn(|| {
+        for index in 0..(PARSED_KEY_ID_LIMIT + 8) {
+            assert!(!matches_key("a", &format!("ctrl+k{index}")));
+            let held = PARSED_KEY_IDS.with(|cache| cache.borrow().len());
+            assert!(
+                held <= PARSED_KEY_ID_LIMIT,
+                "memo holds {held} key ids after {} lookups",
+                index + 1
+            );
+        }
+        assert!(matches_key("\x1b[1089::99;5u", "ctrl+c"));
+        assert_parse_parity(&["\x1b[1089::99;5u", "a", "\x1b"]);
+    })
+    .join()
+    .expect("memo test thread");
+}
+
+#[test]
+fn the_last_parse_caches_return_a_fresh_parse_for_every_data_in_order() {
+    // A fresh thread starts with empty caches. The order covers the first call, repeats, switches
+    // between Kitty forms and modifyOtherKeys, valid and invalid data, and valid sequences longer
+    // than a cache keeps, before and after which the cached data must still answer correctly.
+    std::thread::spawn(|| {
+        let padding = "0".repeat(LAST_PARSE_MAX_LEN);
+        let long_kitty = format!("\x1b[{padding}99;5u");
+        let long_modify_other_keys = format!("\x1b[27;5;{padding}99~");
+        let sequence = [
+            "",
+            "",
+            "\x1b[99;5u",
+            "\x1b[99;5u",
+            "\x1b[1089::99;5u",
+            "\x1b[1;5A",
+            "\x1b[3;2~",
+            "\x1b[1;2H",
+            "a",
+            "\x1b[99;5u",
+            "\x1b[27;5;99~",
+            "\x1b[27;5;99~",
+            "\x1b[27;2;13~",
+            "\x1b[27;5;99",
+            long_kitty.as_str(),
+            long_kitty.as_str(),
+            "\x1b[27;5;99",
+            long_modify_other_keys.as_str(),
+            "\x1b[27;2;13~",
+            "\x1b[99;5u",
+        ];
+        for data in sequence {
+            assert_eq!(
+                parse_kitty_sequence(data),
+                parse_kitty_sequence_uncached(data),
+                "Kitty parse of {data:?}"
+            );
+            assert_eq!(
+                parse_modify_other_keys_sequence(data),
+                parse_modify_other_keys_sequence_uncached(data),
+                "modifyOtherKeys parse of {data:?}"
+            );
+            let kept = LAST_KITTY_PARSE
+                .with(|last| last.borrow().0.len())
+                .max(LAST_MODIFY_OTHER_KEYS_PARSE.with(|last| last.borrow().0.len()));
+            assert!(
+                kept <= LAST_PARSE_MAX_LEN,
+                "a cache kept {kept} bytes after {data:?}"
+            );
+        }
+        assert!(parse_kitty_sequence(&long_kitty).is_some());
+        assert!(parse_modify_other_keys_sequence(&long_modify_other_keys).is_some());
+    })
+    .join()
+    .expect("last-parse test thread");
 }
