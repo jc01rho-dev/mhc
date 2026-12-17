@@ -5,7 +5,7 @@ use crate::lsp::{LspFormat, NoLsp};
 use crate::paths::{collect_paths, display_relative, normalize, resolve};
 use crate::run::{Host, RunOutcome, SharedRuns};
 use crate::settings::{Mode, Settings, language_of};
-use futures::stream::{self, StreamExt};
+use futures::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -336,23 +336,35 @@ impl FormatEngine {
         // after the other; this port keeps up to FORMAT_CONCURRENCY lanes in flight. A lane is one
         // file or, for rustfmt (which also formats the modules a file declares), every rustfmt run;
         // it formats its files in file order, so a run still sees what earlier runs left behind.
-        let mut lanes: Vec<(Option<&Path>, Vec<usize>)> = Vec::new();
+        let mut lanes: Vec<(Option<PathBuf>, Vec<usize>)> = Vec::new();
         for (index, job) in jobs.iter().enumerate() {
-            let lane = (job.kind != FormatterKind::Rustfmt).then_some(job.file.as_path());
-            let position = lanes.iter().position(|(existing, _)| *existing == lane);
-            match position {
-                Some(position) => lanes[position].1.push(index),
-                None => lanes.push((lane, vec![index])),
+            let lane = if job.kind == FormatterKind::Rustfmt {
+                None
+            } else {
+                Some(job.file.clone())
+            };
+            if let Some(existing) = lanes.iter_mut().find(|(key, _)| *key == lane) {
+                existing.1.push(index);
+            } else {
+                lanes.push((lane, vec![index]));
             }
         }
-        let mut outcomes: Vec<(usize, RunOutcome)> = stream::iter(&lanes)
-            .map(|(_, members)| self.format_lane(&jobs, members, &cwd, settings.timeout))
-            .buffered(FORMAT_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
+        // Lanes are pushed here and only polled once the loop awaits, so a future holds references
+        // whose lifetimes span the whole loop; a stream of borrowed items would not be general
+        // enough over lifetimes for the boxed hook future.
+        let mut running = FuturesUnordered::new();
+        let mut outcomes: Vec<(usize, RunOutcome)> = Vec::new();
+        for (_, members) in &lanes {
+            running.push(self.format_lane(&jobs, members, &cwd, settings.timeout));
+            if running.len() >= FORMAT_CONCURRENCY
+                && let Some(finished) = running.next().await
+            {
+                outcomes.extend(finished);
+            }
+        }
+        while let Some(finished) = running.next().await {
+            outcomes.extend(finished);
+        }
         outcomes.sort_by_key(|(index, _)| *index);
         for (index, outcome) in outcomes {
             self.record(&mut report, request, &cwd, &jobs[index], outcome);
