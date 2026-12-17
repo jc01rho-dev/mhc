@@ -127,6 +127,27 @@ fn a_fake_window_on_the_real_pid_is_not_self() {
     assert!(!sink.is_empty(), "the type reached the sink");
 }
 
+#[test]
+fn an_empty_self_set_admits_a_window_on_the_real_pid() {
+    let sink = RecordingSink::default();
+    let real = std::process::id();
+    let windows = format!(
+        r#"{{"windows":[{{"id":"101","title":"t","app":"Notes","pid":{real},"x":0,"y":0,"width":800,"height":600,"focused":true,"elevated":null}}],"self_set":[]}}"#
+    );
+    let scenario = FakeScenario::from_json(&windows).expect("scenario");
+    let backend = FakeBackend::with_parts(scenario, FakeClock::default(), sink.clone());
+    let mut session = Session::new(Box::new(backend.with_stop_path(StopPathScript::Live)));
+    session.open(params(json!({}))).expect("open");
+    session.stop_path_start(params(json!({})));
+    let typed = session.type_text(params(json!({ "target": "101", "text": "hi" })));
+    assert!(
+        typed.is_ok(),
+        "admitted: {:?}",
+        typed.err().map(|r| wire(r.refusal))
+    );
+    assert!(!sink.is_empty(), "the type reached the sink");
+}
+
 fn stop_path(session: &Session) -> Value {
     serde_json::to_value(session.capabilities()).expect("serializes")["stopPath"].clone()
 }

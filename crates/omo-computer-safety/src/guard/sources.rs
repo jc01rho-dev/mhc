@@ -81,20 +81,41 @@ impl ProcessSource for OwnProcess {
 /// The engine's chain as a backend's own world numbers it (`Backend::self_chain`), root first
 /// and the engine last: each pid the parent of the next. Its world has no other process, so no
 /// real pid and no real lock file is ever one of its members.
+///
+/// The chain is the scenario's `self_set`, an invented list: `0` (no pid's parent) and a pid
+/// repeated in the list are not a process in anyone's ancestry, so they are dropped here,
+/// keeping the first occurrence of each pid and the order of the rest. A `0` mid-list would
+/// otherwise cut the ancestors before it out of the snapshot (their `ppid` chain ends at `0`),
+/// and a repeat would enter one pid twice under two parents, each claiming the others as
+/// children in both directions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScriptedChain {
     pub chain: Vec<u32>,
 }
 
+impl ScriptedChain {
+    /// The chain as a process table: `0` and repeated pids dropped, first occurrence kept.
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        let mut chain: Vec<u32> = Vec::with_capacity(self.chain.len());
+        for &pid in &self.chain {
+            if pid != 0 && !chain.contains(&pid) {
+                chain.push(pid);
+            }
+        }
+        Self { chain }
+    }
+}
+
 impl ProcessSource for ScriptedChain {
     fn own_pid(&self) -> Option<u32> {
-        self.chain.last().copied()
+        self.sanitized().chain.last().copied()
     }
 
     fn snapshot(&self) -> ProcessSnapshot {
-        let parents = std::iter::once(0).chain(self.chain.iter().copied());
-        let processes = self
-            .chain
+        let chain = self.sanitized().chain;
+        let parents = std::iter::once(0).chain(chain.iter().copied());
+        let processes = chain
             .iter()
             .zip(parents)
             .zip(0..)

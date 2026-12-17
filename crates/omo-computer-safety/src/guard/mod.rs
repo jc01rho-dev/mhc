@@ -123,6 +123,7 @@ impl Guard {
     pub fn in_world_of(mut self, backend: &dyn Backend) -> Self {
         if let Some(chain) = backend.self_chain() {
             self.source = Box::new(ScriptedChain { chain });
+            self.recompute();
         }
         self
     }

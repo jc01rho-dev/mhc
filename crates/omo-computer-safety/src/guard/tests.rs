@@ -10,7 +10,7 @@ use omo_computer_core::backend::WindowFilter;
 use omo_computer_core::listing::WindowInfo;
 use omo_computer_core::params::Point;
 
-use super::{Call, Guard, MonotonicClock, Observed, OwnProcess, ProcessSource};
+use super::{Call, Guard, MonotonicClock, Observed, OwnProcess, ProcessSource, ScriptedChain};
 use crate::gate::{Gate, VerbKind};
 use crate::marker::MemoryMarker;
 use crate::resolve::TargetRef;
@@ -185,6 +185,119 @@ fn a_self_set_window_is_refused_on_every_fake_persona() {
             "{persona:?}: another app is admitted"
         );
     }
+}
+
+fn fake_with(pid: u32, self_set: &[u32]) -> FakeBackend {
+    let chain = self_set
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let json = format!(
+        r#"{{"windows":[{{"id":"101","title":"t","app":"Notes","pid":{pid},"x":0,"y":0,"width":800,"height":600,"focused":true,"elevated":null}}],"self_set":[{chain}]}}"#
+    );
+    FakeBackend::new(FakeScenario::from_json(&json).expect("scenario"))
+        .with_stop_path(StopPathScript::Live)
+}
+
+#[test]
+fn every_window_of_a_multi_element_scripted_chain_is_self_target() {
+    for pid in [100, 200, 300] {
+        let mut backend = fake_with(pid, &[100, 200, 300]);
+        let mut guard = guard(Box::new(OwnProcess::default())).in_world_of(&backend);
+        guard
+            .open(
+                StopPolicy::default_for(Transport::Local),
+                HostAdditions::default(),
+            )
+            .expect("open");
+        guard.start(backend.stop_listener(), None);
+        for member in [100, 200, 300] {
+            assert!(
+                guard.self_set().contains_pid(member),
+                "chain member {member} is in the self set"
+            );
+        }
+        let refused = admit(&mut guard, &mut backend, &Cell::new(0)).expect_err("self target");
+        assert_eq!(
+            (refused.refusal.code.wire(), refused.refusal.reason),
+            ("ProtectedProcess", Some(Reason::SelfTarget)),
+            "pid {pid}"
+        );
+        assert!(backend.sink().is_empty(), "pid {pid}");
+    }
+}
+
+#[test]
+fn an_empty_scripted_chain_admits_even_a_window_on_the_real_pid() {
+    let real = std::process::id();
+    let mut backend = fake_with(real, &[]);
+    let mut guard = guard(Box::new(OwnProcess::default())).in_world_of(&backend);
+    guard
+        .open(
+            StopPolicy::default_for(Transport::Local),
+            HostAdditions::default(),
+        )
+        .expect("open");
+    guard.start(backend.stop_listener(), None);
+    assert!(
+        guard.self_set().is_empty(),
+        "no scripted chain: nothing is the engine own"
+    );
+    assert_eq!(admit(&mut guard, &mut backend, &Cell::new(0)), Ok(()));
+    assert!(!backend.sink().is_empty(), "the click reached the sink");
+}
+
+#[test]
+fn in_world_of_recomputes_the_self_set_immediately() {
+    let backend = fake_with(4242, &[100, 200, 300]);
+    let guard = guard(Box::new(OwnProcess::default())).in_world_of(&backend);
+    for member in [100, 200, 300] {
+        assert!(
+            guard.self_set().contains_pid(member),
+            "chain member {member}"
+        );
+    }
+    assert!(
+        !guard.self_set().contains_pid(std::process::id()),
+        "the host pid leaves the self set"
+    );
+}
+
+/// A backend that numbers no processes of its own: the trait default self_chain.
+struct HostWorld;
+
+impl Backend for HostWorld {}
+
+#[test]
+fn without_a_self_chain_the_guard_keeps_the_host_source() {
+    let mut guard = guard(Box::new(OwnProcess::default())).in_world_of(&HostWorld);
+    guard
+        .open(
+            StopPolicy::default_for(Transport::Local),
+            HostAdditions::default(),
+        )
+        .expect("open");
+    assert!(
+        guard.self_set().contains_pid(std::process::id()),
+        "the host source still computes the self set"
+    );
+}
+
+#[test]
+fn a_chain_with_zero_and_repeated_pids_is_sanitized() {
+    let source = ScriptedChain {
+        chain: vec![0, 100, 200, 100, 0, 300, 200],
+    };
+    assert_eq!(source.sanitized().chain, vec![100, 200, 300]);
+    assert_eq!(source.own_pid(), Some(300));
+    let snapshot = source.snapshot();
+    let pids: Vec<u32> = snapshot.processes.iter().map(|p| p.pid).collect();
+    let ppids: Vec<u32> = snapshot.processes.iter().map(|p| p.ppid).collect();
+    assert_eq!(pids, vec![100, 200, 300]);
+    assert_eq!(ppids, vec![0, 100, 200]);
+    assert!(snapshot.processes[0].session_leader);
+    assert!(!snapshot.processes[1].session_leader);
 }
 
 #[test]

@@ -78,6 +78,29 @@ fn self_set_includes_sibling_engine_host_chain_and_tty() {
     assert!(!set.is_empty(), "the engine-computed set is never empty");
 }
 
+#[test]
+fn no_own_pid_means_no_baseline_chain() {
+    let snapshot = ProcessSnapshot {
+        processes: vec![process(50, 1, 20, "omo-computer-engine", None, None, false)],
+        tty_owners: Vec::new(),
+    };
+    let set = SelfSet::compute(&SelfSetInputs {
+        own_pid: None,
+        snapshot: &snapshot,
+        brain_locks: &[],
+        brain_names: &[],
+        additions: &HostAdditions::default(),
+    });
+    assert!(
+        !set.contains_pid(std::process::id()),
+        "the real pid enters no baseline"
+    );
+    assert!(
+        set.contains_pid(50),
+        "a named sibling engine is still a member"
+    );
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FixtureProcess {
