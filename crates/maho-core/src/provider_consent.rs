@@ -77,47 +77,85 @@ pub fn consent_recorded(settings: &SettingsManager, provider: &str) -> bool {
     consent_in(settings.get_global(), provider)
 }
 
-/// (modification time, length, parsed settings) of a global settings file.
-type GlobalSettingsStamp = (std::time::SystemTime, u64, Option<Settings>);
+/// One version of a global settings file: its length and modification time and, on Unix, its
+/// device, inode and status-change time, so a same-length file renamed into place within one
+/// modification-time tick still reads as a different version.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SettingsFileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
 
-/// Parsed global settings per settings path with the file stamp they were read at.
-static GLOBAL_SETTINGS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, GlobalSettingsStamp>>,
-> = std::sync::LazyLock::new(Default::default);
+impl SettingsFileStamp {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        }
+    }
+}
+
+/// Parsed global settings per settings path with the stamp of the file they were read from;
+/// `None` is a file that did not parse.
+type GlobalSettingsCache = std::collections::HashMap<String, (SettingsFileStamp, Option<Settings>)>;
+
+static GLOBAL_SETTINGS: std::sync::LazyLock<std::sync::Mutex<GlobalSettingsCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Settings paths cached at once; a process that visits more agent dirs starts the cache over.
+const GLOBAL_SETTINGS_CACHE_LIMIT: usize = 16;
+
+fn global_settings_cache() -> std::sync::MutexGuard<'static, GlobalSettingsCache> {
+    GLOBAL_SETTINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Runs `check` against the global settings file under `agent_dir`. The file is read and parsed
-/// again only when its modification time or length changed since the last read.
+/// again only when its stamp changed since the last read.
 // PERF-DIVERGENCE(packages/coding-agent/src/core/model-runtime.ts): the consent gate (mhc-only)
 // read and parsed settings.json on every provider request; it now reuses the parse per file stamp.
 fn check_global_settings(agent_dir: &str, check: impl FnOnce(&Settings) -> bool) -> bool {
     let path = get_settings_path("", agent_dir, SettingsScope::Global, "");
-    let read = || {
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|content| parse_settings_json(&content).ok())
+    let Ok(metadata) = std::fs::metadata(&path) else {
+        // No file holds no consent; forgetting it makes a file created later read anew.
+        global_settings_cache().remove(&path);
+        return false;
     };
-    let Some((modified, len)) = std::fs::metadata(&path)
-        .ok()
-        .and_then(|metadata| Some((metadata.modified().ok()?, metadata.len())))
-    else {
-        return read().is_some_and(|settings| check(&settings));
-    };
-    let mut cache = GLOBAL_SETTINGS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !cache
-        .get(&path)
-        .is_some_and(|(cached_modified, cached_len, _)| {
-            *cached_modified == modified && *cached_len == len
-        })
+    if let Some((stamp, settings)) = global_settings_cache().get(&path)
+        && *stamp == SettingsFileStamp::of(&metadata)
     {
-        let settings = read();
-        cache.insert(path.clone(), (modified, len, settings));
+        return settings.as_ref().is_some_and(check);
     }
-    cache
-        .get(&path)
-        .and_then(|(_, _, settings)| settings.as_ref())
-        .is_some_and(check)
+    // The stamp and the content come from one open handle, so they describe the same file. An
+    // I/O error is not cached: the next check reads the file again.
+    let Some((stamp, content)) = std::fs::File::open(&path).ok().and_then(|mut file| {
+        let stamp = SettingsFileStamp::of(&file.metadata().ok()?);
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut file, &mut content).ok()?;
+        Some((stamp, content))
+    }) else {
+        return false;
+    };
+    let settings = parse_settings_json(&content).ok();
+    let allowed = settings.as_ref().is_some_and(check);
+    let mut cache = global_settings_cache();
+    if cache.len() >= GLOBAL_SETTINGS_CACHE_LIMIT && !cache.contains_key(&path) {
+        cache.clear();
+    }
+    cache.insert(path, (stamp, settings));
+    allowed
 }
 
 /// Same check against the global settings file under `agent_dir`, current with the file on disk.
@@ -337,6 +375,61 @@ mod tests {
         assert!(consent_recorded_in_agent_dir(&agent_dir, "devin"));
         assert!(!rotation_consented_in_agent_dir(&agent_dir, "devin"));
         std::fs::write(&path, r#"{"providerRiskConsent":{}}"#).expect("write");
+        assert!(!consent_recorded_in_agent_dir(&agent_dir, "devin"));
+    }
+
+    #[test]
+    fn consent_read_from_disk_follows_a_same_length_delete_and_recreate() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let agent_dir = agent.path().to_string_lossy().into_owned();
+        let path = agent.path().join("settings.json");
+        let granted = r#"{"providerRiskConsent":{"devin":"2026-12-12T00:00:00.000Z"}}"#;
+        let other = r#"{"providerRiskConsent":{"other":"2026-12-12T00:00:00.000Z"}}"#;
+        assert_eq!(granted.len(), other.len());
+        std::fs::write(&path, other).expect("write");
+        assert!(!consent_recorded_in_agent_dir(&agent_dir, "devin"));
+        let modified = std::fs::metadata(&path)
+            .expect("stat")
+            .modified()
+            .expect("mtime");
+        std::fs::remove_file(&path).expect("remove");
+        assert!(!consent_recorded_in_agent_dir(&agent_dir, "devin"));
+        // Re-created with the same length and modification time
+        std::fs::write(&path, granted).expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(modified)
+            .expect("set mtime");
+        assert!(consent_recorded_in_agent_dir(&agent_dir, "devin"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn consent_read_from_disk_follows_a_same_length_rename_in_the_same_tick() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let agent_dir = agent.path().to_string_lossy().into_owned();
+        let path = agent.path().join("settings.json");
+        let granted = r#"{"providerRiskConsent":{"devin":"2026-12-12T00:00:00.000Z"}}"#;
+        let revoked = r#"{"providerRiskConsent":{"other":"2026-12-12T00:00:00.000Z"}}"#;
+        assert_eq!(granted.len(), revoked.len());
+        std::fs::write(&path, granted).expect("write");
+        assert!(consent_recorded_in_agent_dir(&agent_dir, "devin"));
+        let modified = std::fs::metadata(&path)
+            .expect("stat")
+            .modified()
+            .expect("mtime");
+        // An atomic save renames a same-length file with the same modification time into place
+        let staged = agent.path().join("settings.json.tmp");
+        std::fs::write(&staged, revoked).expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(&staged)
+            .expect("open")
+            .set_modified(modified)
+            .expect("set mtime");
+        std::fs::rename(&staged, &path).expect("rename");
         assert!(!consent_recorded_in_agent_dir(&agent_dir, "devin"));
     }
 
