@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use comment_checker_core::{COMMENT_CHECKER_RELEASE_VERSION, COMMENT_CHECKER_VERSION_MARKER};
 use maho_ext_api::ComponentLogger;
-use maho_omo_comment_checker::downloader::download_senpi_comment_checker_binary;
+use maho_omo_comment_checker::downloader::{
+    PinnedAsset, download_senpi_comment_checker_binary, hex_digest,
+};
 use maho_omo_comment_checker::resolver::resolve_with_options_cache;
 use maho_omo_comment_checker::types::SenpiCommentCheckerDownloadOptions;
 use tempfile::tempdir;
@@ -28,7 +30,12 @@ impl ComponentLogger for TestLogger {
     fn error(&self, _: &str, _: Option<&serde_json::Value>) {}
 }
 
-async fn serve_release() -> (String, Arc<Mutex<usize>>, tokio::sync::oneshot::Sender<()>) {
+async fn serve_release() -> (
+    String,
+    Arc<Mutex<usize>>,
+    tokio::sync::oneshot::Sender<()>,
+    String,
+) {
     let stage = tempdir().expect("stage");
     let script = stage.path().join("comment-checker");
     fs::write(&script, FRESH_BINARY).expect("write script");
@@ -46,6 +53,7 @@ async fn serve_release() -> (String, Arc<Mutex<usize>>, tokio::sync::oneshot::Se
     assert!(status_tar.success());
 
     let bytes = fs::read(&archive).expect("read archive");
+    let digest = hex_digest(&bytes);
     let requests = Arc::new(Mutex::new(0));
     let requests_clone = requests.clone();
 
@@ -81,6 +89,7 @@ async fn serve_release() -> (String, Arc<Mutex<usize>>, tokio::sync::oneshot::Se
         format!("http://127.0.0.1:{port}/release.tar.gz"),
         requests,
         tx,
+        digest,
     )
 }
 
@@ -134,7 +143,7 @@ async fn given_cached_checker_with_no_version_marker_when_downloading_then_pinne
  {
     let temp = tempdir().expect("test assertion");
     let cache_dir = cache_with_binary(temp.path(), None);
-    let (url, requests, _shutdown) = serve_release().await;
+    let (url, requests, _shutdown, digest) = serve_release().await;
 
     let binary = download_senpi_comment_checker_binary(&SenpiCommentCheckerDownloadOptions {
         logger: Some(Arc::new(TestLogger)),
@@ -142,6 +151,11 @@ async fn given_cached_checker_with_no_version_marker_when_downloading_then_pinne
         arch: Some("x64".to_string()),
         cache_dir: Some(cache_dir.clone()),
         resolve_asset_url: Some(Arc::new(move |_| url.clone())),
+        // The served archive is this test's own fixture, so it is pinned by its digest.
+        pins: Some(vec![PinnedAsset {
+            asset: "comment-checker_v0.8.0_linux_amd64.tar.gz",
+            sha256: Box::leak(digest.into_boxed_str()),
+        }]),
     })
     .await;
 

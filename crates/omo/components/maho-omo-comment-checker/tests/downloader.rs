@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use comment_checker_core::{COMMENT_CHECKER_RELEASE_VERSION, COMMENT_CHECKER_VERSION_MARKER};
 use maho_ext_api::ComponentLogger;
 use maho_omo_comment_checker::constants::COMMENT_CHECKER_CACHE_DIR_NAME;
-use maho_omo_comment_checker::downloader::download_senpi_comment_checker_binary;
+use maho_omo_comment_checker::downloader::{
+    PINNED_ASSETS, PinnedAsset, download_senpi_comment_checker_binary, hex_digest,
+};
 use maho_omo_comment_checker::types::SenpiCommentCheckerDownloadOptions;
 use tempfile::tempdir;
 
@@ -40,6 +42,19 @@ impl ComponentLogger for RecordingLogger {
 async fn serve_archive(
     status: u16,
 ) -> (String, Arc<Mutex<usize>>, tokio::sync::oneshot::Sender<()>) {
+    let (url, requests, tx, _archive, _digest) = serve_archive_with_bytes(status).await;
+    (url, requests, tx)
+}
+
+async fn serve_archive_with_bytes(
+    status: u16,
+) -> (
+    String,
+    Arc<Mutex<usize>>,
+    tokio::sync::oneshot::Sender<()>,
+    Vec<u8>,
+    String,
+) {
     let stage = tempdir().expect("stage");
     let script = stage.path().join("comment-checker");
     fs::write(
@@ -63,6 +78,8 @@ echo fixture-checker
     assert!(status_tar.success());
 
     let bytes = fs::read(&archive).expect("read archive");
+    let served = bytes.clone();
+    let digest = hex_digest(&served);
     let requests = Arc::new(Mutex::new(0));
     let requests_clone = requests.clone();
 
@@ -85,10 +102,10 @@ echo fixture-checker
                     if status == 200 {
                         let header = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            bytes.len()
+                            served.len()
                         );
                         let _ = socket.write_all(header.as_bytes()).await;
-                        let _ = socket.write_all(&bytes).await;
+                        let _ = socket.write_all(&served).await;
                     } else {
                         let header = format!("HTTP/1.1 {status} Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         let _ = socket.write_all(header.as_bytes()).await;
@@ -103,6 +120,8 @@ echo fixture-checker
         format!("http://127.0.0.1:{port}/asset.tar.gz"),
         requests,
         tx,
+        bytes,
+        digest,
     )
 }
 
@@ -117,7 +136,7 @@ async fn given_empty_cache_and_reachable_release_when_downloading_then_binary_la
     let temp = tempdir().expect("temp");
     let cache_dir = temp.path().join("bin");
     let logger = Arc::new(RecordingLogger::default());
-    let (url, requests, _shutdown) = serve_archive(200).await;
+    let (url, requests, _shutdown, _archive, digest) = serve_archive_with_bytes(200).await;
 
     let binary_path = download_senpi_comment_checker_binary(&SenpiCommentCheckerDownloadOptions {
         logger: Some(logger.clone()),
@@ -125,6 +144,11 @@ async fn given_empty_cache_and_reachable_release_when_downloading_then_binary_la
         arch: Some("x64".to_string()),
         cache_dir: Some(cache_dir.clone()),
         resolve_asset_url: Some(Arc::new(move |_| url.clone())),
+        // The served archive is this test's own fixture, so it is pinned by its digest.
+        pins: Some(vec![PinnedAsset {
+            asset: "comment-checker_v0.8.0_linux_amd64.tar.gz",
+            sha256: Box::leak(digest.into_boxed_str()),
+        }]),
     })
     .await;
 
@@ -187,7 +211,7 @@ async fn given_cached_binary_recorded_at_pinned_release_when_downloading_again_t
     .expect("test assertion");
 
     let logger = Arc::new(RecordingLogger::default());
-    let (url, requests, _shutdown) = serve_archive(200).await;
+    let (url, requests, _shutdown, _archive, _digest) = serve_archive_with_bytes(200).await;
 
     let binary_path = download_senpi_comment_checker_binary(&SenpiCommentCheckerDownloadOptions {
         logger: Some(logger.clone()),
@@ -195,6 +219,7 @@ async fn given_cached_binary_recorded_at_pinned_release_when_downloading_again_t
         arch: Some("x64".to_string()),
         cache_dir: Some(cache_dir.clone()),
         resolve_asset_url: Some(Arc::new(move |_| url.clone())),
+        pins: None,
     })
     .await;
 
@@ -217,6 +242,7 @@ async fn given_release_endpoint_fails_when_downloading_then_returns_none_with_wa
         arch: Some("x64".to_string()),
         cache_dir: Some(cache_dir.clone()),
         resolve_asset_url: Some(Arc::new(move |_| url.clone())),
+        pins: None,
     })
     .await;
 
@@ -241,7 +267,7 @@ async fn given_unsupported_platform_when_downloading_then_returns_none_without_c
     let temp = tempdir().expect("temp");
     let cache_dir = temp.path().join("bin");
     let logger = Arc::new(RecordingLogger::default());
-    let (url, requests, _shutdown) = serve_archive(200).await;
+    let (url, requests, _shutdown, _archive, _digest) = serve_archive_with_bytes(200).await;
 
     let binary_path = download_senpi_comment_checker_binary(&SenpiCommentCheckerDownloadOptions {
         logger: Some(logger.clone()),
@@ -249,6 +275,7 @@ async fn given_unsupported_platform_when_downloading_then_returns_none_without_c
         arch: Some("x64".to_string()),
         cache_dir: Some(cache_dir),
         resolve_asset_url: Some(Arc::new(move |_| url.clone())),
+        pins: None,
     })
     .await;
 
@@ -257,4 +284,94 @@ async fn given_unsupported_platform_when_downloading_then_returns_none_without_c
     let entries = logger.entries.lock().expect("test assertion").clone();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].0, "warn");
+}
+
+#[tokio::test]
+async fn given_an_archive_whose_digest_differs_from_the_pin_when_downloading_then_nothing_is_installed()
+ {
+    let temp = tempdir().expect("temp");
+    let cache_dir = temp.path().join("bin");
+    let logger = Arc::new(RecordingLogger::default());
+    let (url, _requests, _shutdown) = serve_archive(200).await;
+
+    let binary_path = download_senpi_comment_checker_binary(&SenpiCommentCheckerDownloadOptions {
+        logger: Some(logger.clone()),
+        platform: Some("linux".to_string()),
+        arch: Some("x64".to_string()),
+        cache_dir: Some(cache_dir.clone()),
+        resolve_asset_url: Some(Arc::new(move |_| url.clone())),
+        pins: Some(vec![PinnedAsset {
+            asset: "comment-checker_v0.8.0_linux_amd64.tar.gz",
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        }]),
+    })
+    .await;
+
+    assert!(binary_path.is_none());
+    assert!(!cache_dir.join("comment-checker").exists());
+    let entries = logger.entries.lock().expect("test assertion").clone();
+    assert_eq!(entries.len(), 2);
+    assert!(entries[1].1.contains("download failed"));
+}
+
+#[tokio::test]
+async fn given_a_server_that_never_answers_when_downloading_then_the_fetch_fails_on_its_own() {
+    use maho_omo_comment_checker::downloader::{CONNECT_TIMEOUT, IDLE_TIMEOUT, TOTAL_TIMEOUT};
+    assert!(IDLE_TIMEOUT < TOTAL_TIMEOUT && CONNECT_TIMEOUT <= TOTAL_TIMEOUT);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let holder = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            open.push(socket);
+        }
+    });
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(2))
+        .read_timeout(std::time::Duration::from_millis(100))
+        .timeout(std::time::Duration::from_millis(300))
+        .build()
+        .expect("client");
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        client.get(format!("http://{address}/asset.tar.gz")).send(),
+    )
+    .await
+    .expect("a stalled download must end without the caller's own deadline");
+    assert!(outcome.is_err(), "{outcome:?}");
+    holder.abort();
+}
+
+#[test]
+fn the_pin_table_covers_every_release_asset() {
+    let expected: Vec<String> = [
+        ("darwin", "x64"),
+        ("darwin", "arm64"),
+        ("linux", "x64"),
+        ("linux", "arm64"),
+        ("win32", "x64"),
+    ]
+    .into_iter()
+    .filter_map(|(platform, arch)| {
+        comment_checker_core::resolve_comment_checker_release_asset(platform, arch, None)
+            .map(|asset| asset.asset_name)
+    })
+    .collect();
+    let pinned: Vec<&str> = PINNED_ASSETS.iter().map(|pin| pin.asset).collect();
+    assert_eq!(pinned, expected);
+    assert!(
+        PINNED_ASSETS
+            .iter()
+            .all(|pin| pin.sha256.len() == 64 && pin.sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+    );
+}
+
+#[test]
+fn hex_digest_is_the_lowercase_sha256() {
+    assert_eq!(
+        hex_digest(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
 }
