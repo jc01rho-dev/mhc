@@ -923,18 +923,45 @@ pub fn session_identity(profile: &RpcSessionLaunchProfile) -> SessionIdentity {
 pub fn frozen_profile(profile: &RpcSessionLaunchProfile) -> RpcSessionLaunchProfile {
     profile.clone()
 }
-/// node `realpathSync` spelling: on Windows without the `\\?\` verbatim prefix `canonicalize` adds.
+/// senpi `canonicalSessionPath` (`session-path-key.ts`, senpi#2206): one key for every spelling of one file. A path
+/// whose directories do not exist yet keeps its missing tail verbatim under the deepest ancestor that exists, so a
+/// task child's session path under a not-yet-created `sessions/<task>/` directory opens instead of failing as
+/// `invalid_path`. The real ancestor is spelled like node `realpathSync` (no Windows `\\?\` verbatim prefix).
 pub fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
     use maho_core::paths::strip_verbatim_prefix;
-    if path.exists() {
-        path.canonicalize().map(strip_verbatim_prefix)
-    } else {
-        let parent = path.parent().unwrap_or(Path::new("."));
-        Ok(
-            strip_verbatim_prefix(parent.canonicalize()?)
-                .join(path.file_name().unwrap_or_default()),
-        )
+    // node `path.resolve` is lexical: `.` and `..` fold before any lookup, so a `..` inside a missing tail never
+    // survives as a name (`std::path::absolute` keeps `..` on Unix).
+    let mut absolute = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                absolute.pop();
+            }
+            other => absolute.push(other),
+        }
     }
+    // Only a component that does not exist is kept verbatim; any other failure (a file used as a directory, a
+    // symlink loop, no permission) is the caller's `invalid_path`, not a key spelled past it.
+    let mut missing = Vec::new();
+    let mut existing = absolute.as_path();
+    let real = loop {
+        match existing.canonicalize() {
+            Ok(real) => break real,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = existing.parent() else {
+                    return Ok(absolute);
+                };
+                missing.push(existing.file_name().unwrap_or_default().to_owned());
+                existing = parent;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    Ok(missing
+        .into_iter()
+        .rev()
+        .fold(strip_verbatim_prefix(real), |key, part| key.join(part)))
 }
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error("{code}{suffix}")]
@@ -1233,7 +1260,48 @@ mod tests {
                 canonical_path(&alias.join("missing.jsonl")).unwrap(),
                 parent.join("missing.jsonl")
             );
+            assert_eq!(
+                canonical_path(&alias.join("sessions/st_1/child.jsonl")).unwrap(),
+                parent.join("sessions/st_1/child.jsonl")
+            );
         }
+    }
+    #[test]
+    fn canonical_path_keeps_a_missing_directory_tail_under_the_real_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = maho_core::paths::strip_verbatim_prefix(temp.path().canonicalize().unwrap());
+        let path = root.join("sessions").join("st_1").join("child.jsonl");
+        assert_eq!(canonical_path(&path).unwrap(), path);
+        assert!(!root.join("sessions").exists());
+    }
+    // Windows reports a path through a file as not found, so only POSIX names this `ENOTDIR`.
+    #[cfg(unix)]
+    #[test]
+    fn canonical_path_refuses_a_path_through_a_regular_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(canonical_path(&file.join("a").join("child.jsonl")).is_err());
+    }
+    #[test]
+    fn canonical_path_folds_parent_steps_before_resolving_like_node_resolve() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = maho_core::paths::strip_verbatim_prefix(temp.path().canonicalize().unwrap());
+        let parent_step = root.join("missing").join("..").join("child.jsonl");
+        assert_eq!(
+            canonical_path(&parent_step).unwrap(),
+            root.join("child.jsonl")
+        );
+        let mixed = root
+            .join("a")
+            .join(".")
+            .join("b")
+            .join("..")
+            .join("c.jsonl");
+        assert_eq!(
+            canonical_path(&mixed).unwrap(),
+            root.join("a").join("c.jsonl")
+        );
     }
     fn opening_profile(dir: &Path, name: &str) -> RpcSessionLaunchProfile {
         let mut profile = RpcSessionLaunchProfile::default();
