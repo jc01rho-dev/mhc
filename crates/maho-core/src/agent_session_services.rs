@@ -237,6 +237,16 @@ pub fn apply_extension_flag_values(
                 )
             });
         if let (Some(base), Some(loaded)) = (negated, extensions) {
+            // The values arrive keyed by name, not in command-line order, so neither can win.
+            if extension_flag_values.contains_key(base) {
+                diagnostics.push(AgentSessionRuntimeDiagnostic {
+                    kind: AgentSessionRuntimeDiagnosticType::Error,
+                    message: format!(
+                        "Extension flags \"--{base}\" and \"--{name}\" were both given; pass only one"
+                    ),
+                });
+                continue;
+            }
             match switch_value(value) {
                 Some(on) => loaded.runtime.set_flag(base, FlagValue::Boolean(!on)),
                 None => diagnostics.push(switch_value_error(name, value)),
@@ -460,6 +470,24 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_switch_given_both_on_and_off_is_refused() {
+        // Given a registered switch
+        let loaded = loaded_with_flag("omo-task", boolean(true));
+        // When the command line carries both `--omo-task` and `--no-omo-task`
+        let flags = BTreeMap::from([
+            ("omo-task".to_owned(), FlagValue::Boolean(true)),
+            ("no-omo-task".to_owned(), FlagValue::Boolean(true)),
+        ]);
+        let diagnostics = apply_extension_flag_values(Some(&loaded), Some(&flags));
+        // Then one error is reported instead of an order-dependent winner
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(
+            diagnostics[0].kind,
+            AgentSessionRuntimeDiagnosticType::Error
+        );
     }
 
     #[test]
