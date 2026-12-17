@@ -363,8 +363,8 @@ fn merge_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 /// then that value: upstream `QUOTED_KEY_QUOTED_VALUE = /^([^"'\r\n]*["']\s*[:=]\s*)(["'])[^\r\n]*\2$/`.
 /// The backreference is the only place upstream relies on a regex capture repeating, so the
 /// pattern is read here as a plain walk: the first quote or line break ends the key, the
-/// separator follows optional whitespace, and the value must stay on the line, be non-empty and
-/// end with the same quote it opened with (an interior escaped quote is just another unit).
+/// separator follows optional whitespace, and the value stays on the line and ends with the same
+/// quote it opened with (an interior escaped quote is just another unit).
 fn quoted_key_quoted_value(units: &[u16]) -> Option<(usize, u16)> {
     let prefix_end = units
         .iter()
@@ -390,7 +390,7 @@ fn quoted_key_quoted_value(units: &[u16]) -> Option<(usize, u16)> {
         return None;
     }
     let rest = units.get(quote_end + 1..)?;
-    let closes = rest.len() >= 2
+    let closes = !rest.is_empty()
         && rest.last() == Some(&quote)
         && !rest.iter().any(|unit| matches!(*unit, 0x0D | 0x0A));
     closes.then_some((quote_end, quote))
@@ -403,7 +403,9 @@ fn mask_span(units: &[u16]) -> Vec<u16> {
     let Some((quote_end, quote)) = quoted_key_quoted_value(units) else {
         return MASK.encode_utf16().collect();
     };
-    let mut masked = units[..=quote_end].to_vec();
+    // Everything before the opening quote (`key":`), then that quote once, the mask and the
+    // closing quote, as upstream `maskSpan` returns `${key}${quote}${MASK}${quote}`.
+    let mut masked = units[..quote_end].to_vec();
     masked.push(quote);
     masked.extend(MASK.encode_utf16());
     masked.push(quote);
@@ -1032,7 +1034,7 @@ mod quoted_value_tests {
 
     #[test]
     fn escaped_quote_stays_inside_the_masked_value() {
-        let json = r#"{"password":"abc"SuffixExample9","user":"keepme"}"#;
+        let json = r#"{"password":"abc\"SuffixExample9","user":"keepme"}"#;
         let masked = redact_secret_like_material(json);
         assert_eq!(masked, "{\"password\":\"***\",\"user\":\"keepme\"}");
         assert!(!masked.contains("SuffixExample9"));
@@ -1040,12 +1042,12 @@ mod quoted_value_tests {
 
     #[test]
     fn even_backslash_run_closes_the_value_and_odd_run_does_not() {
-        let even = r#"{"password":"abcdef\","user":"keepme"}"#;
+        let even = r#"{"password":"abcdef\\","user":"keepme"}"#;
         assert_eq!(
             redact_secret_like_material(even),
             "{\"password\":\"***\",\"user\":\"keepme\"}"
         );
-        let odd = r#"token = "a\"bcSuffix9" next"#;
+        let odd = r#"token = "a\\\"bcSuffix9" next"#;
         assert_eq!(redact_secret_like_material(odd), "*** next");
     }
 

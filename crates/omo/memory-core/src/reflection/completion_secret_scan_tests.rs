@@ -241,10 +241,14 @@ fn given_a_non_markdown_blob_with_an_api_key_when_scanned_then_the_content_is_re
     let found = failures(&fixture, &sha);
 
     assert_eq!(found.len(), 1);
-    assert!(
-        found[0].detail.contains("(openai_key)"),
-        "{}",
-        found[0].detail
+    // The refusal names the earliest hit's class: the quoted JSON key makes this a
+    // credential_assignment (#16438), which starts before the openai_key span inside it.
+    assert_eq!(
+        found[0].detail,
+        format!(
+            "secret_like_content: reference/data.json (credential_assignment) @{}",
+            &sha[..7]
+        )
     );
     assert!(!found[0].detail.contains("sk-proj-AAAABBBBCCCCDDDD"));
 }
