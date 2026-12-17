@@ -29,6 +29,19 @@ impl std::fmt::Display for SandboxError {
     }
 }
 impl std::error::Error for SandboxError {}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SandboxRule {
+    Writable,
+    ReadOnly,
+}
+
+/// One path rule; rules apply deepest last, so a deeper rule wins over its ancestor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SandboxPathRule {
+    pub path: PathBuf,
+    pub rule: SandboxRule,
+}
+
 pub struct SandboxTransform {
     pub was_sandboxed: bool,
     pub warning: Option<String>,
@@ -38,12 +51,7 @@ pub struct SandboxTransform {
     pub(crate) inner_command: String,
     pub(crate) profile: Option<String>,
     pub(crate) temp_dir: Option<PathBuf>,
-    pub(crate) writable_dirs: Vec<PathBuf>,
-    /// Read-only paths granted after the writable binds (the facts lock broker).
-    pub(crate) readonly_dirs: Vec<PathBuf>,
-    /// Writable paths made read-only again after the writable binds (the memory root, the agent's
-    /// code and configuration).
-    pub(crate) protected_dirs: Vec<PathBuf>,
+    pub(crate) rules: Vec<SandboxPathRule>,
     pub(crate) writable_files: Vec<PathBuf>,
 }
 impl SandboxTransform {
@@ -64,40 +72,18 @@ impl SandboxTransform {
                 "--tmpfs".into(),
                 "/tmp".into(),
             ];
-            for dir in &self.writable_dirs {
+            // Deepest last: run paths stay writable inside a read-only store and a read-only
+            // broker stays read-only inside a writable run directory.
+            for rule in &self.rules {
+                let flag = match rule.rule {
+                    SandboxRule::Writable => "--bind",
+                    SandboxRule::ReadOnly => "--ro-bind",
+                };
                 prefix.extend([
-                    "--bind".into(),
-                    dir.to_string_lossy().into_owned(),
-                    dir.to_string_lossy().into_owned(),
+                    flag.into(),
+                    rule.path.to_string_lossy().into_owned(),
+                    rule.path.to_string_lossy().into_owned(),
                 ]);
-            }
-            for dir in &self.readonly_dirs {
-                prefix.extend([
-                    "--ro-bind".into(),
-                    dir.to_string_lossy().into_owned(),
-                    dir.to_string_lossy().into_owned(),
-                ]);
-            }
-            for dir in &self.protected_dirs {
-                prefix.extend([
-                    "--ro-bind".into(),
-                    dir.to_string_lossy().into_owned(),
-                    dir.to_string_lossy().into_owned(),
-                ]);
-            }
-            // The run paths stay writable even when they sit inside a protected root.
-            for dir in &self.writable_dirs {
-                if self
-                    .protected_dirs
-                    .iter()
-                    .any(|protected| dir.starts_with(protected) && dir != protected)
-                {
-                    prefix.extend([
-                        "--bind".into(),
-                        dir.to_string_lossy().into_owned(),
-                        dir.to_string_lossy().into_owned(),
-                    ]);
-                }
             }
             for file in &self.writable_files {
                 prefix.extend([

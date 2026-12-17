@@ -153,8 +153,8 @@ async fn given_cached_checker_with_no_version_marker_when_downloading_then_pinne
         resolve_asset_url: Some(Arc::new(move |_| url.clone())),
         // The served archive is this test's own fixture, so it is pinned by its digest.
         pins: Some(vec![PinnedAsset {
-            asset: "comment-checker_v0.8.0_linux_amd64.tar.gz",
-            sha256: Box::leak(digest.into_boxed_str()),
+            asset: "comment-checker_v0.8.0_linux_amd64.tar.gz".into(),
+            sha256: digest.into(),
         }]),
     })
     .await;

@@ -332,15 +332,45 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let _ = git_commits_since(t.path(), &base);
-        let _ = git_tracked_file_count(t.path());
-        let _ = git_touched_files_since(t.path(), &base);
-        let _ = git_churn_loc(t.path(), &base);
-        let _ = git_total_loc(t.path());
+        git_commits_since(t.path(), &base).unwrap();
+        git_tracked_file_count(t.path()).unwrap();
+        git_touched_files_since(t.path(), &base).unwrap();
+        git_churn_loc(t.path(), &base).unwrap();
+        git_total_loc(t.path()).unwrap();
         assert!(
             !marker.exists(),
             "the repository-configured fsmonitor hook ran during an advisor read"
         );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn planted_external_diff_and_textconv_never_run_during_advisor_diffs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (t, _) = repo();
+        fs::write(t.path().join(".gitattributes"), "*.ts diff=evil\n").unwrap();
+        let base = commit(t.path());
+        fs::write(t.path().join("src/a.ts"), "x\n".repeat(32)).unwrap();
+        commit(t.path());
+
+        let outside = tempfile::tempdir().unwrap();
+        let marker = outside.path().join("diff-driver-ran");
+        let hook = outside.path().join("driver.sh");
+        fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        for key in ["diff.external", "diff.evil.textconv"] {
+            run(t.path(), &["config", key, &hook.display().to_string()]).unwrap();
+        }
+        assert_eq!(
+            git_touched_files_since(t.path(), &base).unwrap(),
+            vec!["src/a.ts"]
+        );
+        assert!(git_churn_loc(t.path(), &base).unwrap() > 0);
+        assert!(!marker.exists());
     }
     #[test]
     fn churn() {

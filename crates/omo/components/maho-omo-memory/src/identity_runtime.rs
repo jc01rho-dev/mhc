@@ -8,6 +8,7 @@ use std::sync::Arc;
 #[derive(Default)]
 pub struct IdentitySandbox {
     built: Option<crate::sandbox::SandboxTransform>,
+    built_broker: Option<std::path::PathBuf>,
     /// A bwrap probe can degrade one spawn and not the next, so the state is reported per spawn,
     /// but only when it changes: a run of degraded spawns logs once (omo #12378).
     reported_warning: Option<String>,
@@ -36,28 +37,34 @@ impl IdentitySandbox {
             platform,
             probe,
         } = input;
-        if self.built.as_ref().is_none_or(|built| built.probe_degraded) {
+        let broker_dir = args
+            .env
+            .get("MAHO_FACTS_LOCK_BROKER")
+            .and_then(|endpoint| std::path::Path::new(endpoint).parent())
+            .map(std::path::Path::to_path_buf);
+        if self.built.as_ref().is_none_or(|built| built.probe_degraded)
+            || self.built_broker != broker_dir
+        {
             let mut writes = vec![
                 identity.identity_paths.reflection_sessions.clone(),
                 identity.identity_paths.reflection.clone(),
-                agent_dir.into(),
             ];
-            if let Some(config) = args.env.get("XDG_CONFIG_HOME") {
-                writes.push(config.into());
-            }
-            if let Some(cache) = args
+            writes.extend(crate::sandbox::agent_state_dirs(agent_dir));
+            writes.extend(crate::sandbox::omo_state_dirs(agent_dir));
+            if let Some(config) = args
                 .env
-                .get("XDG_CACHE_HOME")
+                .get("XDG_CONFIG_HOME")
+                .filter(|value| !value.is_empty())
                 .map(std::path::PathBuf::from)
-                .filter(|cache| cache.exists())
+                .filter(|config| config.is_absolute())
             {
-                writes.push(cache);
+                writes.push(config);
             }
-            // The child writes its home and state, but not the agent's code and configuration.
-            let mut protected: Vec<std::path::PathBuf> =
-                crate::sandbox::protected_agent_paths(agent_dir);
-            protected.sort();
-            protected.dedup();
+            writes.extend(
+                crate::sandbox::agent_cache_dir(&args.env, platform).filter(|cache| cache.exists()),
+            );
+            let protected = crate::sandbox::protected_agent_paths(agent_dir);
+            let broker_dirs = broker_dir.as_ref().map(std::slice::from_ref).unwrap_or(&[]);
             let transform = crate::sandbox::build_sandbox_transform(
                 &crate::sandbox::ReflectionSandboxInput {
                     policy,
@@ -71,11 +78,13 @@ impl IdentitySandbox {
                     platform,
                     probe,
                     protected_dirs: &protected,
+                    readonly_dirs: broker_dirs,
                 },
                 which,
             )
             .map_err(|error| error.to_string())?;
             self.built = Some(transform);
+            self.built_broker = broker_dir;
         }
         let built = self.built.as_ref().ok_or("Missing identity sandbox")?;
         if built.warning != self.reported_warning {
@@ -1338,5 +1347,65 @@ mod tests {
             "owner, claimer retry and late retry each drove exactly one pass"
         );
         assert!(!flight_open(), "flight cleared");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reflection_sandbox_protects_memory_root_under_a_writable_ancestor() {
+        let root = tempfile::tempdir().unwrap();
+        let canonical = root.path().canonicalize().unwrap();
+        let omo = canonical.join("home/.omo");
+        let memory_root = omo.join("memory");
+        let paths = memory_core::identity::layout::build_identity_paths(&memory_root, "agent");
+        let agent_dir = omo.join("agent");
+        for dir in [
+            &agent_dir,
+            &paths.worktrees,
+            &paths.repo,
+            &paths.reflection,
+            &paths.reflection_sessions,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let context = MemoryIdentityContext::new(
+            "agent".into(),
+            paths.clone(),
+            crate::binding::MemorySessionBinding {
+                identity: "agent".into(),
+                repo_path_hash: "hash".into(),
+                bound_at: 0.0,
+            },
+        );
+        let mut sandbox = IdentitySandbox::default();
+        let mut args = reflection_spawn_args(&canonical);
+        args.env
+            .insert("XDG_CONFIG_HOME".into(), omo.to_string_lossy().into_owned());
+        let result = sandbox
+            .apply(
+                IdentitySandboxInput {
+                    identity: &context,
+                    policy: crate::sandbox::SandboxPolicy::Required,
+                    agent_dir: &agent_dir,
+                    platform: "linux",
+                    probe: None,
+                },
+                args,
+                &|_| Some("/usr/bin/bwrap".into()),
+                |_| {},
+            )
+            .unwrap();
+        let canonical = |path: &std::path::Path| {
+            memory_core::support::paths::strip_verbatim_prefix(&path.canonicalize().unwrap())
+        };
+        let args = result.args.join(" ");
+        let at = |flag: &str, path: &std::path::Path| {
+            let path = canonical(path).to_string_lossy().into_owned();
+            args.find(&format!("{flag} {path} {path}"))
+        };
+        let home = at("--bind", &omo).expect("writable ancestor");
+        let store = at("--ro-bind", &memory_root).expect("memory root");
+        let run = at("--bind", &paths.worktrees).expect("worktrees");
+        assert!(home < store && store < run, "{args}");
+        assert!(at("--bind", &agent_dir).is_none(), "{args}");
     }
 }

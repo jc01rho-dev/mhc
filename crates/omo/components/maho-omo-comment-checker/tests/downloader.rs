@@ -8,9 +8,11 @@ use comment_checker_core::{COMMENT_CHECKER_RELEASE_VERSION, COMMENT_CHECKER_VERS
 use maho_ext_api::ComponentLogger;
 use maho_omo_comment_checker::constants::COMMENT_CHECKER_CACHE_DIR_NAME;
 use maho_omo_comment_checker::downloader::{
-    PINNED_ASSETS, PinnedAsset, download_senpi_comment_checker_binary, hex_digest,
+    DownloadTimeouts, PINNED_ASSETS, PinnedAsset, download_archive_with_timeouts,
+    download_senpi_comment_checker_binary, hex_digest,
 };
 use maho_omo_comment_checker::types::SenpiCommentCheckerDownloadOptions;
+use std::time::Duration;
 use tempfile::tempdir;
 
 #[derive(Default)]
@@ -146,8 +148,8 @@ async fn given_empty_cache_and_reachable_release_when_downloading_then_binary_la
         resolve_asset_url: Some(Arc::new(move |_| url.clone())),
         // The served archive is this test's own fixture, so it is pinned by its digest.
         pins: Some(vec![PinnedAsset {
-            asset: "comment-checker_v0.8.0_linux_amd64.tar.gz",
-            sha256: Box::leak(digest.into_boxed_str()),
+            asset: "comment-checker_v0.8.0_linux_amd64.tar.gz".into(),
+            sha256: digest.into(),
         }]),
     })
     .await;
@@ -301,47 +303,173 @@ async fn given_an_archive_whose_digest_differs_from_the_pin_when_downloading_the
         cache_dir: Some(cache_dir.clone()),
         resolve_asset_url: Some(Arc::new(move |_| url.clone())),
         pins: Some(vec![PinnedAsset {
-            asset: "comment-checker_v0.8.0_linux_amd64.tar.gz",
-            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            asset: "comment-checker_v0.8.0_linux_amd64.tar.gz".into(),
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000".into(),
         }]),
     })
     .await;
 
     assert!(binary_path.is_none());
     assert!(!cache_dir.join("comment-checker").exists());
+    assert!(
+        fs::read_dir(&cache_dir)
+            .expect("read cache")
+            .next()
+            .is_none()
+    );
     let entries = logger.entries.lock().expect("test assertion").clone();
     assert_eq!(entries.len(), 2);
     assert!(entries[1].1.contains("download failed"));
 }
 
-#[tokio::test]
-async fn given_a_server_that_never_answers_when_downloading_then_the_fetch_fails_on_its_own() {
-    use maho_omo_comment_checker::downloader::{CONNECT_TIMEOUT, IDLE_TIMEOUT, TOTAL_TIMEOUT};
-    assert!(IDLE_TIMEOUT < TOTAL_TIMEOUT && CONNECT_TIMEOUT <= TOTAL_TIMEOUT);
+const ZERO_DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+const OVER_LIMIT: &[u8] = &[b'z'; 4096];
+fn limits(idle_ms: u64, total_ms: u64, max_bytes: u64) -> DownloadTimeouts {
+    DownloadTimeouts {
+        connect: Duration::from_secs(2),
+        idle: Duration::from_millis(idle_ms),
+        total: Duration::from_millis(total_ms),
+        max_bytes,
+    }
+}
+async fn serve_raw(
+    header: &'static str,
+    body: &'static [u8],
+    close: bool,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let address = listener.local_addr().expect("address");
-    let holder = tokio::spawn(async move {
-        let mut open = Vec::new();
-        while let Ok((socket, _)) = listener.accept().await {
-            open.push(socket);
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 1024];
+        let _ = socket.read(&mut buf).await;
+        let _ = socket.write_all(header.as_bytes()).await;
+        let _ = socket.write_all(body).await;
+        if close {
+            let _ = socket.shutdown().await;
+        } else {
+            std::future::pending::<()>().await;
         }
     });
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(2))
-        .read_timeout(std::time::Duration::from_millis(100))
-        .timeout(std::time::Duration::from_millis(300))
-        .build()
-        .expect("client");
+    (format!("http://{address}/asset.tar.gz"), server)
+}
+async fn stalled_download(url: &str, idle_ms: u64, total_ms: u64) -> (bool, Duration) {
+    let temp = tempdir().expect("temp");
+    let destination = temp.path().join("asset.tar.gz");
+    let started = std::time::Instant::now();
     let outcome = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        client.get(format!("http://{address}/asset.tar.gz")).send(),
+        Duration::from_secs(10),
+        download_archive_with_timeouts(
+            url,
+            &destination,
+            ZERO_DIGEST,
+            limits(idle_ms, total_ms, 1024),
+        ),
     )
     .await
-    .expect("a stalled download must end without the caller's own deadline");
+    .expect("the download must end on its own deadline");
+    assert!(!destination.exists());
+    assert!(
+        fs::read_dir(temp.path())
+            .expect("read temp")
+            .next()
+            .is_none()
+    );
+    (outcome.is_err(), started.elapsed())
+}
+
+#[tokio::test]
+async fn stalled_headers_or_body_hit_the_idle_timeout() {
+    for (header, body) in [
+        ("", &b""[..]),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+            &b"partial"[..],
+        ),
+    ] {
+        let (url, server) = serve_raw(header, body, false).await;
+        let (failed, elapsed) = stalled_download(&url, 250, 5000).await;
+        assert!(failed && elapsed < Duration::from_secs(4), "{elapsed:?}");
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn trickling_download_hits_the_total_timeout() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 1024];
+        let _ = socket.read(&mut buf).await;
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n")
+            .await;
+        while socket.write_all(b"x").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let (failed, elapsed) =
+        stalled_download(&format!("http://{address}/asset.tar.gz"), 5000, 400).await;
+    assert!(failed && elapsed < Duration::from_secs(4), "{elapsed:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn oversized_download_keeps_nothing() {
+    let (url, server) = serve_raw(
+        "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n",
+        OVER_LIMIT,
+        true,
+    )
+    .await;
+    let temp = tempdir().expect("temp");
+    let destination = temp.path().join("asset.tar.gz");
+    let outcome = download_archive_with_timeouts(
+        &url,
+        &destination,
+        &hex_digest(OVER_LIMIT),
+        limits(30_000, 180_000, 1024),
+    )
+    .await;
     assert!(outcome.is_err(), "{outcome:?}");
-    holder.abort();
+    assert!(!destination.exists());
+    assert!(
+        fs::read_dir(temp.path())
+            .expect("read temp")
+            .next()
+            .is_none()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn unpinned_asset_returns_none_without_a_request() {
+    let temp = tempdir().unwrap();
+    let logger = Arc::new(RecordingLogger::default());
+    let (url, requests, _shutdown, _archive, _digest) = serve_archive_with_bytes(200).await;
+    let binary_path = download_senpi_comment_checker_binary(&SenpiCommentCheckerDownloadOptions {
+        logger: Some(logger.clone()),
+        platform: Some("linux".to_string()),
+        arch: Some("x64".to_string()),
+        cache_dir: Some(temp.path().join("bin")),
+        resolve_asset_url: Some(Arc::new(move |_| url.clone())),
+        pins: Some(vec![]),
+    })
+    .await;
+    assert!(binary_path.is_none());
+    assert_eq!(*requests.lock().expect("test assertion"), 0);
+    let entries = logger.entries.lock().expect("test assertion").clone();
+    assert_eq!(
+        entries.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+        ["info", "warn"]
+    );
 }
 
 #[test]
@@ -359,7 +487,7 @@ fn the_pin_table_covers_every_release_asset() {
             .map(|asset| asset.asset_name)
     })
     .collect();
-    let pinned: Vec<&str> = PINNED_ASSETS.iter().map(|pin| pin.asset).collect();
+    let pinned: Vec<&str> = PINNED_ASSETS.iter().map(|pin| pin.asset.as_ref()).collect();
     assert_eq!(pinned, expected);
     assert!(
         PINNED_ASSETS

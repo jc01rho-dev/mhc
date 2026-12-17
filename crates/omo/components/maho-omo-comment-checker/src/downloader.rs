@@ -1,9 +1,11 @@
 //! Release downloader and extractor (port of `src/downloader.ts`).
 
+use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -18,34 +20,35 @@ use utils::archive_entry_validator::{ArchiveEntry, ArchiveEntryType, validate_ar
 use crate::resolver::default_comment_checker_cache_dir;
 use crate::types::SenpiCommentCheckerDownloadOptions;
 
-/// One release asset and the lowercase hex SHA-256 it must have.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One release asset and the lowercase hex SHA-256 it must have. The fields borrow the static
+/// table entries and accept owned digests from callers that pin another release.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedAsset {
-    pub asset: &'static str,
-    pub sha256: &'static str,
+    pub asset: Cow<'static, str>,
+    pub sha256: Cow<'static, str>,
 }
 
 /// Digests of the v0.8.0 assets published with the release (`checksums.txt`).
 pub const PINNED_ASSETS: [PinnedAsset; 5] = [
     PinnedAsset {
-        asset: "comment-checker_v0.8.0_darwin_amd64.tar.gz",
-        sha256: "7408f026ece59fcc90fb7e598364e3c947e1cab277e59c639bf59096822ee4dc",
+        asset: Cow::Borrowed("comment-checker_v0.8.0_darwin_amd64.tar.gz"),
+        sha256: Cow::Borrowed("7408f026ece59fcc90fb7e598364e3c947e1cab277e59c639bf59096822ee4dc"),
     },
     PinnedAsset {
-        asset: "comment-checker_v0.8.0_darwin_arm64.tar.gz",
-        sha256: "ac73b76f1ecf9615e859a0a7a00e76f25305563f87a7ee168cdd2e76c8e3855a",
+        asset: Cow::Borrowed("comment-checker_v0.8.0_darwin_arm64.tar.gz"),
+        sha256: Cow::Borrowed("ac73b76f1ecf9615e859a0a7a00e76f25305563f87a7ee168cdd2e76c8e3855a"),
     },
     PinnedAsset {
-        asset: "comment-checker_v0.8.0_linux_amd64.tar.gz",
-        sha256: "0ff026fe244aa0af9567d53b0461c97abf5a50f86ce1ceb5531fd5419497dd4f",
+        asset: Cow::Borrowed("comment-checker_v0.8.0_linux_amd64.tar.gz"),
+        sha256: Cow::Borrowed("0ff026fe244aa0af9567d53b0461c97abf5a50f86ce1ceb5531fd5419497dd4f"),
     },
     PinnedAsset {
-        asset: "comment-checker_v0.8.0_linux_arm64.tar.gz",
-        sha256: "213e6d06c3d93c0614cc81ff52d542ad0fb59bc66af9d93c532981e098f18ae6",
+        asset: Cow::Borrowed("comment-checker_v0.8.0_linux_arm64.tar.gz"),
+        sha256: Cow::Borrowed("213e6d06c3d93c0614cc81ff52d542ad0fb59bc66af9d93c532981e098f18ae6"),
     },
     PinnedAsset {
-        asset: "comment-checker_v0.8.0_windows_amd64.zip",
-        sha256: "6f69120be60b64bc25f8e36666b23bc4c2c62769b4da0a19b3b533f6c824ce95",
+        asset: Cow::Borrowed("comment-checker_v0.8.0_windows_amd64.zip"),
+        sha256: Cow::Borrowed("6f69120be60b64bc25f8e36666b23bc4c2c62769b4da0a19b3b533f6c824ce95"),
     },
 ];
 
@@ -55,6 +58,25 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound for the whole download (the archive is about 50 MB).
 pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[derive(Clone, Copy, Debug)]
+pub struct DownloadTimeouts {
+    pub connect: Duration,
+    pub idle: Duration,
+    pub total: Duration,
+    pub max_bytes: u64,
+}
+impl Default for DownloadTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: CONNECT_TIMEOUT,
+            idle: IDLE_TIMEOUT,
+            total: TOTAL_TIMEOUT,
+            max_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+static TEMP_FILE_INDEX: AtomicU64 = AtomicU64::new(0);
 
 /// Lowercase hex SHA-256 of `bytes`.
 pub fn hex_digest(bytes: &[u8]) -> String {
@@ -132,15 +154,16 @@ pub async fn download_senpi_comment_checker_binary(
             .unwrap_or_else(|| PINNED_ASSETS.to_vec());
         let Some(expected) = pins
             .iter()
-            .find(|pin| pin.asset == asset.asset_name)
-            .map(|pin| pin.sha256)
+            .find(|pin| pin.asset.as_ref() == asset.asset_name.as_str())
+            .map(|pin| pin.sha256.as_ref())
         else {
             return Err(io::Error::other(format!(
                 "no pinned checksum for {}; install comment-checker yourself",
                 asset.asset_name
             )));
         };
-        download_archive(&url, &archive_path, expected).await?;
+        download_archive_with_timeouts(&url, &archive_path, expected, DownloadTimeouts::default())
+            .await?;
         let extension = asset.ext;
         let extract_archive = archive_path.clone();
         let extract_dir = cache_dir.clone();
@@ -186,14 +209,20 @@ pub async fn download_senpi_comment_checker_binary(
     }
 }
 
-async fn download_archive(url: &str, destination: &Path, expected_sha256: &str) -> io::Result<()> {
+/// Streams into a temporary file, checks byte cap and digest, then renames to `destination`.
+pub async fn download_archive_with_timeouts(
+    url: &str,
+    destination: &Path,
+    expected_sha256: &str,
+    timeouts: DownloadTimeouts,
+) -> io::Result<()> {
     let client = reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(IDLE_TIMEOUT)
-        .timeout(TOTAL_TIMEOUT)
+        .connect_timeout(timeouts.connect)
+        .read_timeout(timeouts.idle)
+        .timeout(timeouts.total)
         .build()
         .map_err(|e| io::Error::other(format!("download client failed: {e}")))?;
-    let response = client
+    let mut response = client
         .get(url)
         .send()
         .await
@@ -207,19 +236,61 @@ async fn download_archive(url: &str, destination: &Path, expected_sha256: &str) 
         )));
     }
 
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| io::Error::other(format!("failed to read response bytes: {e}")))?;
-
-    let actual = hex_digest(&bytes);
-    if actual != expected_sha256 {
-        return Err(io::Error::other(format!(
-            "checksum mismatch: expected {expected_sha256}, got {actual}"
-        )));
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let name = destination
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".into());
+    let temporary = parent.join(format!(
+        ".{name}.{}.{}.part",
+        std::process::id(),
+        TEMP_FILE_INDEX.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = async {
+        use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::File::create(&temporary).await?;
+        let mut hasher = Sha256::new();
+        let mut total: u64 = 0;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| io::Error::other(format!("failed to read response body: {e}")))?
+        {
+            total += chunk.len() as u64;
+            if total > timeouts.max_bytes {
+                return Err(io::Error::other(
+                    "archive exceeds the download byte limit".to_owned(),
+                ));
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        let actual: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if actual != expected_sha256 {
+            return Err(io::Error::other(format!(
+                "checksum mismatch: expected {expected_sha256}, got {actual}"
+            )));
+        }
+        Ok(())
     }
-
-    fs::write(destination, &bytes)?;
+    .await;
+    if let Err(error) = result {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error);
+    }
+    #[cfg(windows)]
+    if destination.exists() {
+        tokio::fs::remove_file(destination).await?;
+    }
+    if let Err(error) = tokio::fs::rename(&temporary, destination).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error);
+    }
     Ok(())
 }
 
