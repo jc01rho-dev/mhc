@@ -436,6 +436,14 @@ fn the_view_has_no_exclude_models_when_no_layer_sets_it() {
 }
 
 #[test]
+fn exclude_models_of_blank_entries_only_reads_as_an_empty_list() {
+    let t = Tree::new();
+    t.write("home/.omo/omo.jsonc", r#"{"exclude_models": ["", "  "]}"#);
+    let r = t.load("home/p");
+    assert_eq!(r.view["exclude_models"], json!([]));
+}
+
+#[test]
 fn exclude_models_in_harness_blocks_and_profiles_joins_the_union() {
     let t = Tree::new();
     t.write(
@@ -484,12 +492,15 @@ fn exclude_models_in_harness_blocks_and_profiles_joins_the_union() {
 #[test]
 fn schema_accepts_exclude_models_in_every_section_container() {
     use maho_config::schema::{Field, Rule, document_rule};
+    // Exactly one field of that name: a second entry would leave the container ambiguous.
     fn field<'a>(rule: &'a Rule, name: &str) -> &'a Field {
         match rule {
-            Rule::Object(fields) => fields
-                .iter()
-                .find(|f| f.name == name)
-                .unwrap_or_else(|| panic!("field {name}")),
+            Rule::Object(fields) => {
+                let mut named = fields.iter().filter(|f| f.name == name);
+                let found = named.next().unwrap_or_else(|| panic!("field {name}"));
+                assert!(named.next().is_none(), "field {name} is listed twice");
+                found
+            }
             other => panic!("not an object rule: {other:?}"),
         }
     }

@@ -416,10 +416,10 @@ Entries are trimmed; empty strings and non-strings are ignored. A later layer **
 re-enable a skill an earlier layer disabled. Other harnesses' blocks are ignored.
 
 `exclude_models` follows the same rule, gathered the same way, but into the view: once the view is
-composed (§6.3), its `exclude_models` is replaced by the union of every raw layer's list when that
-union is not empty. A later layer **cannot** make delegation pick a model an earlier layer
-excludes, and a project layer can only add patterns. An empty union leaves the view as composed, so
-a key no layer sets stays absent.
+composed (§6.3), its `exclude_models` is replaced by the union of every raw layer's list whenever
+the union is not empty or the composed view has the key. A later layer **cannot** make delegation
+pick a model an earlier layer excludes, and a project layer can only add patterns. Lists of blank
+entries only read as `[]`; a key no layer sets stays absent.
 
 ---
 
@@ -918,7 +918,8 @@ Union lists
 60. Given `exclude_models` in the user file and in two project files (farthest, nearest), then the
     view holds the union in first-seen order without duplicates; given a project file sets
     `exclude_models: []` or other patterns, then the user's patterns stay in the view; given no
-    layer sets it, then the view has no `exclude_models` key.
+    layer sets it, then the view has no `exclude_models` key; given only blank entries, then the
+    view holds `[]`.
 61. Given `exclude_models` in a `[native]` block, in the active profile's body and in that body's
     `[native]` block, then the schema accepts each without an unknown-key diagnostic and all of them
     join the union with the base list, in layer order; given it in a `[codex]` block or in a profile

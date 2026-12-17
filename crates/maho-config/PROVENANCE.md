@@ -36,13 +36,15 @@
 - Method: **C** (clean room). Read of upstream commit messages and diffs only; the Rust here is
   written against `docs/cleanroom/specs/config.md` §5/§9/§17 and `config-keys.md`.
 - Change: `exclude_models` is a section key, so the root, the three typed harness blocks, a profile
-  body and the blocks inside it accept it (it moved from `root()` into `sections()`); `load` puts
-  the union of every raw layer's list into the view (`collect_exclude_models`, the same
+  body and the blocks inside it accept it (upstream moved it from `root()` into `sections()`; this
+  fork's `schema.rs` had no `exclude_models` field, so it is added to `sections()` only); `load`
+  puts the union of every raw layer's list into the view (`collect_exclude_models`, the same
   `collect_union` helper `disabled_skills` uses), so a project layer can add patterns and never
-  remove the user's. A key no layer sets stays absent from the view.
+  remove the user's. A list of blank entries only reads as `[]`; a key no layer sets stays absent.
 - Tests: `tests/load.rs` (`exclude_models_is_the_union_of_every_layer_in_first_seen_order`,
   `a_project_file_cannot_take_a_pattern_off_the_users_exclude_models`,
   `the_view_has_no_exclude_models_when_no_layer_sets_it`,
+  `exclude_models_of_blank_entries_only_reads_as_an_empty_list`,
   `exclude_models_in_harness_blocks_and_profiles_joins_the_union`,
   `schema_accepts_exclude_models_in_every_section_container`).
 - No SUL source was opened.
@@ -56,11 +58,14 @@
   of a `cwd` while the whole environment, the account home, the candidate list from the loader's
   own path walk and each candidate's modification time, length, permissions and (unix) device,
   inode and status-change time match. A load is kept only when every file's modification and
-  status-change times are at least 2 s old (coarse file times) and the load read exactly the
-  stamped candidates. `load_native_cached_at` takes the judging time so a test can settle files it
-  just wrote.
+  status-change times are at least 2 s old (coarse file times), the load read exactly the stamped
+  candidates, each present or absent as stamped, and a stamp taken after the load still matches
+  (no file created, edited or removed while it ran). At most 64 cwds are kept; a new one past that
+  starts the cache over. `load_native_cached_at` takes the judging time so a test can settle files
+  it just wrote.
 - Callers: `maho-skills::disabled_skills` (the `before_agent_start` reader) and
   `maho-format::Settings::load` (every tool result) read through the cache.
 - Tests: `tests/load.rs` (`load_native_cached_*`, eight cases: reuse, edit, same-length swap
-  with the old time, recent status change, create, delete, per-cwd, another environment).
+  with the old time, recent status change, create, delete, per-cwd, another environment) and
+  `src/load.rs` unit tests (a user file created or removed while loading is not kept; the cap).
 - No SUL source was opened.
