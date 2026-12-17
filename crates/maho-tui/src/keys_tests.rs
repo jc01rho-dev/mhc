@@ -759,7 +759,7 @@ const PARITY_KEY_IDS: &[&str] = &[
 /// the key ids and data arrive in: a key event checks one data string against every binding.
 fn assert_parse_parity(inputs: &[&str]) {
     let mut mismatches: Vec<String> = Vec::new();
-    let check = |data: &str, key_id: &str| {
+    let mut check = |data: &str, key_id: &str| {
         let expected = parse_key_id(key_id).is_some_and(|parsed| matches_parsed_key(data, &parsed));
         let actual = matches_key(data, key_id);
         if actual != expected {
