@@ -49,6 +49,8 @@ mod tests {
         chains: FallbackChains,
         events: Vec<FallbackEvent>,
         revert_policy: FallbackRevertPolicy,
+        /// `(level, event, selector)` for every decision line the controller wrote.
+        logs: Vec<(FallbackLogLevel, String, Option<String>)>,
     }
     impl RetryFallbackDeps for Deps {
         fn settings(&self) -> ResolvedRetryFallbackSettings {
@@ -81,6 +83,14 @@ mod tests {
         fn emit(&mut self, event: FallbackEvent) {
             self.events.push(event);
         }
+        fn log(&mut self, level: FallbackLogLevel, event: &str, data: &[(&str, Option<&str>)]) {
+            let selector = data
+                .iter()
+                .find_map(|(key, value)| (*key == "selector").then_some(*value))
+                .flatten()
+                .map(str::to_owned);
+            self.logs.push((level, event.to_owned(), selector));
+        }
     }
     fn controller() -> RetryFallbackController<Deps> {
         controller_with(FallbackRevertPolicy::Turn)
@@ -100,6 +110,7 @@ mod tests {
             chains: FallbackChains::from([("p/a".into(), vec!["p/b".into()])]),
             events: Vec::new(),
             revert_policy: policy,
+            logs: Vec::new(),
         };
         RetryFallbackController::new(
             deps,
@@ -124,6 +135,23 @@ mod tests {
                 .maybe_restore_primary(FallbackBoundary::Turn)
                 .await
                 .expect("restore")
+        );
+    }
+    /// senpi#8758: the walk stops at a debug-only `no_chain` when nothing governs the model, so an operator needs
+    /// the warn line this note writes to `logs/fallback.log`.
+    #[test]
+    fn a_limit_on_a_model_no_chain_governs_writes_a_warn_line() {
+        let mut controller = controller_with(FallbackRevertPolicy::Turn);
+        controller.deps.chains = FallbackChains::new();
+        assert!(!controller.has_configured_chain());
+        controller.note_unavailable("p/a");
+        assert_eq!(
+            controller.deps.logs,
+            vec![(
+                FallbackLogLevel::Warn,
+                "no_fallback_for_limit".to_owned(),
+                Some("p/a".to_owned())
+            )]
         );
     }
     #[tokio::test]
@@ -325,6 +353,7 @@ mod tests {
             )]),
             events: Vec::new(),
             revert_policy: FallbackRevertPolicy::Turn,
+            logs: Vec::new(),
         };
         let mut controller = RetryFallbackController::new(
             deps,
@@ -403,6 +432,7 @@ pub trait RetryFallbackDeps {
 pub enum FallbackLogLevel {
     Debug,
     Info,
+    Warn,
 }
 pub struct RetryFallbackController<D> {
     pub deps: D,
@@ -570,6 +600,15 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
     /// senpi `tryFallback(.., {refusedProvider})`: records the refused provider for the rest of the turn.
     pub fn note_refused_provider(&mut self, provider: &str) {
         self.refused_providers.insert(provider.to_owned());
+    }
+    /// senpi `noteUnavailable(selector)`: a usage limit ended a turn on a model no chain governs, so an
+    /// operator must hear it, not only a debug line (senpi#8758).
+    pub fn note_unavailable(&mut self, selector: &str) {
+        self.deps.log(
+            FallbackLogLevel::Warn,
+            "no_fallback_for_limit",
+            &[("selector", Some(selector))],
+        );
     }
     pub fn has_configured_chain(&mut self) -> bool {
         let Some((model, thinking)) = self.deps.current() else {

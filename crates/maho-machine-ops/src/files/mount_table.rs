@@ -42,7 +42,7 @@ impl MountView {
     }
 }
 
-fn unescape_octal(text: &str) -> String {
+pub(crate) fn unescape_octal(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut index = 0;

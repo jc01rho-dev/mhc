@@ -622,4 +622,62 @@ mod tests {
         // An explicit decline still carries text, so it is distinguishable from an empty reply.
         assert!(title_text(&assistant_with_text("<title>none</title>")).is_some());
     }
+
+    #[tokio::test]
+    async fn retries_the_title_with_reasoning_when_the_endpoint_refuses_in_its_own_words() {
+        use std::sync::Mutex;
+
+        // senpi#6552: a gateway model that always thinks refused the thinking-off title request in
+        // Chinese, which the English-only pattern missed, so the title was lost with no retry.
+        let mut model = test_model();
+        model.reasoning = true;
+        model.thinking_level_map = None;
+        assert_eq!(initial_title_reasoning(&model), None);
+
+        let sent: Arc<Mutex<Vec<Option<ThinkingLevel>>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&sent);
+        let stream_fn: TitleStreamFn = Arc::new(move |_, _, options| {
+            recorder
+                .lock()
+                .expect("sent reasoning")
+                .push(options.reasoning);
+            let stream = AssistantMessageEventStream::assistant();
+            if options.reasoning.is_none() {
+                let mut error = assistant_with_text("");
+                error.stop_reason = StopReason::Error;
+                error.error_message =
+                    Some("该模型始终思考，不支持关闭思考；请使用 low、high 或 max。".to_owned());
+                stream.push(maho_ai::types::AssistantMessageEvent::Error {
+                    reason: maho_ai::types::ErrorReason::Error,
+                    error,
+                });
+            } else {
+                stream.push(maho_ai::types::AssistantMessageEvent::Done {
+                    reason: maho_ai::types::DoneReason::Stop,
+                    message: assistant_with_text("<title>Fix Login Bug</title>"),
+                });
+            }
+            stream.end(None);
+            stream
+        });
+
+        let title = generate_session_title(&GenerateSessionTitleOptions {
+            first_prompt: "fix the login bug".to_owned(),
+            model,
+            auth: SessionTitleAuth::default(),
+            session_id: "session-1".to_owned(),
+            base_options: None,
+            retry: None,
+            signal: None,
+            stream_fn,
+        })
+        .await
+        .expect("title request");
+
+        assert_eq!(title.as_deref(), Some("Fix Login Bug"));
+        assert_eq!(
+            *sent.lock().expect("sent reasoning"),
+            vec![None, Some(ThinkingLevel::Low)]
+        );
+    }
 }

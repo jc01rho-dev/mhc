@@ -121,7 +121,6 @@ fn wait_for_receipt<F>(
     });
 }
 
-pub const NON_INTERACTIVE_MODES: [&str; 2] = ["print", "json"];
 pub const TERMINAL_NOTIFICATION_CUSTOM_TYPE: &str = "senpi-terminal:notification";
 pub const NOTICE_TAIL_MAX_CHARS: usize = 2000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,8 +136,7 @@ pub fn get_terminal_notification_delivery(
     has_model: bool,
     force_wake: bool,
 ) -> Option<NotificationDelivery> {
-    let mode = context_mode?;
-    if notify_mode == NotifyMode::Off || NON_INTERACTIVE_MODES.contains(&mode) || !has_model {
+    if notify_mode == NotifyMode::Off || context_mode.is_none() || !has_model {
         return None;
     }
     Some(if notify_mode == NotifyMode::Wake || force_wake {
@@ -303,12 +301,22 @@ mod tests {
     }
     #[test]
     fn guards_and_modes() {
-        for mode in NON_INTERACTIVE_MODES {
+        // A one-shot print/json run is woken like an interactive one: its runner waits for the
+        // terminal wake sources instead of exiting on them (maho-rpc print_mode.rs).
+        for mode in ["print", "json"] {
             assert_eq!(
                 get_terminal_notification_delivery(NotifyMode::Wake, Some(mode), true, false),
-                None
+                Some(NotificationDelivery::Steer)
             );
         }
+        assert_eq!(
+            get_terminal_notification_delivery(NotifyMode::NextTurn, Some("print"), true, false),
+            Some(NotificationDelivery::FollowUp)
+        );
+        assert_eq!(
+            get_terminal_notification_delivery(NotifyMode::Wake, None, true, false),
+            None
+        );
         assert_eq!(
             get_terminal_notification_delivery(NotifyMode::Off, Some("interactive"), true, true),
             None
