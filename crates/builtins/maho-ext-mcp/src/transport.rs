@@ -441,9 +441,11 @@ mod tests {
             server,
             &config(),
             None,
-            Arc::new(Mutex::new(McpLogger::new(server, root, None).unwrap())),
+            Arc::new(Mutex::new(
+                McpLogger::new(server, root, None).expect("a temporary log directory"),
+            )),
         )
-        .unwrap()
+        .expect("a valid stdio transport config")
     }
 
     async fn materialize_client(server: &str, root: &std::path::Path) -> Arc<McpClient> {
@@ -456,17 +458,19 @@ mod tests {
         McpClient::materialize(
             server,
             &spec,
-            Arc::new(Mutex::new(McpLogger::new(server, root, None).unwrap())),
+            Arc::new(Mutex::new(
+                McpLogger::new(server, root, None).expect("a temporary log directory"),
+            )),
         )
         .await
-        .unwrap()
+        .expect("a sleeping stdio child")
     }
 
     // A stdio client whose root pid was cleared: shutdown takes the no-process branch, where close()
     // (still waiting on the child) is capped at the 500 ms grace plus close wait.
     #[tokio::test(start_paused = true)]
     async fn shutdown_without_a_root_pid_caps_an_unresponsive_close_at_500_ms() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().expect("a temporary directory");
         let mut client = materialize_client("cap", root.path()).await;
         let pid = Arc::get_mut(&mut client)
             .expect("the just-materialized client is uniquely owned")
@@ -476,7 +480,9 @@ mod tests {
         let connection = connection_for("cap", root.path());
         assert!(connection.client.set(client).is_ok());
         let started = tokio::time::Instant::now();
-        shutdown_mcp_transport(&connection).await.unwrap();
+        shutdown_mcp_transport(&connection)
+            .await
+            .expect("the capped close reports no error");
         assert_eq!(started.elapsed(), Duration::from_millis(500));
         tokio::time::resume();
         crate::process_tree::reap_process_tree(
@@ -491,13 +497,15 @@ mod tests {
     // A stdio client keeps the 100 ms grace before the process tree is reaped.
     #[tokio::test(start_paused = true)]
     async fn shutdown_with_a_root_pid_keeps_the_100_ms_grace() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().expect("a temporary directory");
         let client = materialize_client("grace", root.path()).await;
         let pid = client.root_pid.expect("a stdio client has a root pid");
         let connection = connection_for("grace", root.path());
         assert!(connection.client.set(client).is_ok());
         let started = tokio::time::Instant::now();
-        shutdown_mcp_transport(&connection).await.unwrap();
+        shutdown_mcp_transport(&connection)
+            .await
+            .expect("shutdown succeeds after the grace");
         assert!(started.elapsed() >= Duration::from_millis(100));
         tokio::time::resume();
         crate::process_tree::reap_process_tree(
