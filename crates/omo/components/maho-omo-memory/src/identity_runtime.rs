@@ -45,6 +45,19 @@ impl IdentitySandbox {
             if let Some(config) = args.env.get("XDG_CONFIG_HOME") {
                 writes.push(config.into());
             }
+            if let Some(cache) = args
+                .env
+                .get("XDG_CACHE_HOME")
+                .map(std::path::PathBuf::from)
+                .filter(|cache| cache.exists())
+            {
+                writes.push(cache);
+            }
+            // The child writes its home and state, but not the agent's code and configuration.
+            let mut protected: Vec<std::path::PathBuf> =
+                crate::sandbox::protected_agent_paths(agent_dir);
+            protected.sort();
+            protected.dedup();
             let transform = crate::sandbox::build_sandbox_transform(
                 &crate::sandbox::ReflectionSandboxInput {
                     policy,
@@ -57,6 +70,7 @@ impl IdentitySandbox {
                     env: &args.env,
                     platform,
                     probe,
+                    protected_dirs: &protected,
                 },
                 which,
             )
