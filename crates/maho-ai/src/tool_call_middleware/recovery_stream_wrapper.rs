@@ -217,7 +217,8 @@ pub fn wrap_stream_with_invoke_recovery(
                         )
                 );
                 if starts_content {
-                    let _ = finish_text!();
+                    // Upstream's `finishText()` folds the result back into `sawToolCall`.
+                    saw_tool_call = finish_text!() || saw_tool_call;
                 }
             }
             match next {
@@ -334,9 +335,12 @@ pub fn wrap_stream_with_invoke_recovery(
                             if !prepare_content_event!(&partial, content_index) {
                                 terminate_for_failure!(&partial, RecoveryStreamFailure::Collision);
                             }
-                            saw_tool_call =
-                                finish_text!(protocol != RecoveryProtocol::GoogleReplay)
-                                    || saw_tool_call;
+                            // Upstream (`recovery-stream-wrapper.ts`) leaves the projection open here for
+                            // the replay protocol: a text_end can still be followed by a native call, an
+                            // error, or a length stop, and only the terminal event knows which.
+                            if protocol != RecoveryProtocol::GoogleReplay {
+                                saw_tool_call = finish_text!() || saw_tool_call;
+                            }
                             content_lifecycle.end(content_index, RecoveryContentKind::Text);
                         }
                         AssistantMessageEvent::ThinkingStart {

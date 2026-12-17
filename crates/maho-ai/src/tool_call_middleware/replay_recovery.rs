@@ -239,24 +239,37 @@ mod tests {
         let mut events = feed_all(parser.as_mut(), text);
         events.extend(parser.finish());
         assert_eq!(text_of(&events), "I will check the file.\n\n");
-        let StreamParserEvent::ToolcallStart { index, name, .. } = &events[1] else {
-            panic!("expected a tool call start, got {events:?}")
-        };
+        // `feed_all` feeds one character at a time, so the prose arrives as one text event per
+        // character; locate the tool events by type instead of by position.
+        let (index, name) = events
+            .iter()
+            .find_map(|event| match event {
+                StreamParserEvent::ToolcallStart { index, name, .. } => Some((index, name)),
+                _ => None,
+            })
+            .expect("a tool call start");
         assert_eq!(*index, 0);
         assert_eq!(name, "read");
-        let StreamParserEvent::ToolcallDelta {
-            arguments_delta, ..
-        } = &events[2]
-        else {
-            panic!("expected a tool call delta")
-        };
+        let arguments_delta = events
+            .iter()
+            .find_map(|event| match event {
+                StreamParserEvent::ToolcallDelta {
+                    arguments_delta, ..
+                } => Some(arguments_delta),
+                _ => None,
+            })
+            .expect("a tool call delta");
         assert_eq!(
             arguments_delta,
             "{\n  \"path\": \"a}b\",\n  \"offset\": 1,\n  \"limit\": 5\n}"
         );
-        let StreamParserEvent::ToolcallEnd { arguments, .. } = &events[3] else {
-            panic!("expected a tool call end")
-        };
+        let arguments = events
+            .iter()
+            .find_map(|event| match event {
+                StreamParserEvent::ToolcallEnd { arguments, .. } => Some(arguments),
+                _ => None,
+            })
+            .expect("a tool call end");
         assert_eq!(
             arguments,
             &json!({ "path": "a}b", "offset": 1, "limit": 5 })
