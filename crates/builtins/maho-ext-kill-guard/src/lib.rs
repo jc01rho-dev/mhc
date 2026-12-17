@@ -444,7 +444,7 @@ impl Extension for KillGuardExtension {
                     // `ps -A`, plus `pgrep` runs with a deadline each) runs on tokio's blocking pool
                     // and is awaited, so the single runtime thread keeps drawing the TUI. The verdict
                     // still comes from a fresh read of the table.
-                    let refused = if command.contains("kill") {
+                    let refused = if maho_core::kill_guard::command_may_name_kill(&command) {
                         match tokio::task::spawn_blocking(move || refusal(&command)).await {
                             Ok(refused) => refused,
                             Err(error) if error.is_panic() => {
