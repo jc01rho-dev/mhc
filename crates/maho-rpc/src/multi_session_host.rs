@@ -49,7 +49,8 @@ impl ListingMemory {
         )
     }
 
-    /// senpi `sessionMemory`: one row's heap split out of that reading; a session holding no kernel reports zeros.
+    /// senpi `sessionMemory`: one row's heap split out of that reading. A session holding no kernel reports
+    /// `kernel_heap_bytes` 0 and `kernel_count` 0, while `main_heap_bytes` stays the snapshot's figure.
     pub fn row(&self, session_id: &str) -> serde_json::Value {
         let (count, bytes) = self.by_session.get(session_id).copied().unwrap_or((0, 0));
         serde_json::json!({
@@ -58,6 +59,14 @@ impl ListingMemory {
             "kernel_count": count,
         })
     }
+}
+/// Compatibility wrapper for the pre-#8657 free function: one row's heap split out of a fresh kernel
+/// grouping (production `main_heap_bytes` is 0; see [`ListingMemory::read`]).
+pub fn session_memory(
+    kernels: &[maho_core::memory_report::kernel_registry_read::HostKernelMemoryRow],
+    session_id: &str,
+) -> serde_json::Value {
+    ListingMemory::from_kernels(0, kernels).row(session_id)
 }
 /// senpi `createZeroSessionTrim` + the trim half of `startHostObservers`: a host that drops to zero sessions (or one
 /// that grew 2 GiB past its last collection) reports one `host_trimmed` record. NATIVE-DIVERGENCE: a native process
@@ -308,6 +317,10 @@ pub struct HostCore {
     /// The handles this generation gave the parked sessions it listed (senpi `dormantHandles`): a listed dormant
     /// row's handle is the one the open that loads it uses, so the session keeps the handle it was listed under.
     dormant_handles: std::sync::Mutex<crate::session_dormant::DormantHandles>,
+    /// The one host reading a `list_sessions` reply is built from (senpi#8657); `ListingMemory::read` unless a
+    /// test installs its own reader to count readings.
+    listing_memory_reader:
+        std::sync::Mutex<std::sync::Arc<dyn Fn() -> ListingMemory + Send + Sync>>,
 }
 /// senpi `HostCoreGate`'s state: the idle handover, this host's endpoint (a `begin_handover` naming another agent
 /// dir is refused), and the runtime build id `get_protocol_info` reports.
@@ -507,6 +520,9 @@ impl HostCore {
             dormant_handles: std::sync::Mutex::new(
                 crate::session_dormant::DormantHandles::default(),
             ),
+            listing_memory_reader: std::sync::Mutex::new(std::sync::Arc::new(
+                ListingMemory::read as fn() -> ListingMemory,
+            )),
         }
     }
     fn parks(self: &std::sync::Arc<Self>) -> &crate::host_park_ledger::HostParkLedger<String> {
@@ -2873,7 +2889,10 @@ impl HostCore {
                 sessions.extend(dormant);
                 // senpi#8657: one snapshot for the whole listing; a heap walk per row would block every session on
                 // the host loop and could report two sizes for the same heap in one reply.
-                let memory = ListingMemory::read();
+                let memory =
+                    self.listing_memory_reader
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)();
                 let generation =
                     crate::protocol_identity::host_generation(&std::env::vars().collect());
                 let instance_id = crate::protocol_identity::host_instance_id();
@@ -13536,6 +13555,109 @@ mod tests {
             next.row("second"),
             serde_json::json!({"main_heap_bytes":8192,"kernel_heap_bytes":0,"kernel_count":0})
         );
+    }
+    /// Review MEDIUM (senpi#8657): through the real `HostCore` `list_sessions` path, one request reads the host
+    /// exactly once for every row (kernels or none), and the next request reads it again for a fresh snapshot.
+    #[tokio::test]
+    async fn list_sessions_reads_the_host_once_per_request_and_refreshes() {
+        use tokio::io::AsyncBufReadExt;
+        let (core, client_read, directory) = test_core();
+        let kernel = |session: &str, bytes| {
+            maho_core::memory_report::kernel_registry_read::HostKernelMemoryRow {
+                session_id: session.into(),
+                language: "js".into(),
+                live_bytes: bytes,
+                measure: "heap".into(),
+            }
+        };
+        // Two admitted sessions: the first will hold kernels, the second holds none.
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let mut profile = crate::session_registry::RpcSessionLaunchProfile::default();
+            profile.runtime.cwd = directory.path().to_string_lossy().into_owned();
+            let admission = core
+                .registry
+                .lock()
+                .await
+                .admit_open(profile, false, 0.0)
+                .unwrap();
+            let crate::session_registry::OpenAdmission::Create(handle) = admission else {
+                panic!("a new session should be admitted");
+            };
+            handles.push(handle);
+        }
+        let (first, second) = (handles[0].clone(), handles[1].clone());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            ListingMemory::from_kernels(4_096, &[kernel(&first, 10), kernel(&first, 12)]),
+            ListingMemory::from_kernels(8_192, &[kernel(&first, 3), kernel(&second, 5)]),
+        ])));
+        {
+            let calls = std::sync::Arc::clone(&calls);
+            let queue = std::sync::Arc::clone(&queue);
+            *core
+                .listing_memory_reader
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                std::sync::Arc::new(move || {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    queue
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .expect("one snapshot per request")
+                });
+        }
+        let mut lines = tokio::io::BufReader::new(client_read);
+        macro_rules! read_reply {
+            () => {{
+                let mut line = String::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    lines.read_line(&mut line),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                serde_json::from_str::<serde_json::Value>(&line).unwrap()
+            }};
+        }
+        let by_id = |rows: &[serde_json::Value]| {
+            rows.iter()
+                .map(|row| (row["sessionId"].as_str().unwrap().to_owned(), row.clone()))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        core.handle(None, r#"{"id":"list1","type":"list_sessions"}"#)
+            .await
+            .unwrap();
+        let first_reply: serde_json::Value = read_reply!();
+        assert_eq!(first_reply["success"], true, "{first_reply}");
+        let rows = by_id(first_reply["data"]["sessions"].as_array().unwrap());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[&first]["memory"],
+            serde_json::json!({"main_heap_bytes":4096,"kernel_heap_bytes":22,"kernel_count":2})
+        );
+        assert_eq!(
+            rows[&second]["memory"],
+            serde_json::json!({"main_heap_bytes":4096,"kernel_heap_bytes":0,"kernel_count":0})
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        core.handle(None, r#"{"id":"list2","type":"list_sessions"}"#)
+            .await
+            .unwrap();
+        let second_reply: serde_json::Value = read_reply!();
+        assert_eq!(second_reply["success"], true, "{second_reply}");
+        let rows = by_id(second_reply["data"]["sessions"].as_array().unwrap());
+        assert_eq!(
+            rows[&first]["memory"],
+            serde_json::json!({"main_heap_bytes":8192,"kernel_heap_bytes":3,"kernel_count":1})
+        );
+        assert_eq!(
+            rows[&second]["memory"],
+            serde_json::json!({"main_heap_bytes":8192,"kernel_heap_bytes":5,"kernel_count":1})
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
     /// senpi `createZeroSessionTrim`: a drop to zero is answered by one `host_trimmed` record on the next tick;
     /// with no collector the record says `collected: false`.
