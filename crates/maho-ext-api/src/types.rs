@@ -7939,6 +7939,15 @@ pub enum AgentSessionEvent {
         chain_key: String,
         last_error: String,
     },
+    /// senpi `retry_fallback_unavailable` (senpi#8758): a usage limit or spent account ended the turn and no
+    /// fallback chain governs the model (none configured, an empty chain, or `modelFallback` off), so every later
+    /// turn fails the same way until the limit resets or the model changes. `reset_at` is the epoch ms the provider
+    /// named, when it named one.
+    RetryFallbackUnavailable {
+        model: String,
+        error: String,
+        reset_at: Option<u64>,
+    },
     ServerFallbackAborted {
         from: String,
         to: String,

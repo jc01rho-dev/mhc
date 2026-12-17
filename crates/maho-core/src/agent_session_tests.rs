@@ -23938,6 +23938,183 @@ mod model_switch_marker {
         .expect("prompt");
     }
 
+    /// senpi#8758: a usage limit on a model no chain governs is reported once as an event carrying the
+    /// reset the provider named, instead of staying a controller debug line.
+    #[tokio::test]
+    async fn a_usage_limit_without_a_chain_emits_one_unavailable_event_with_its_reset() {
+        let now_ms = 1_700_000_000_000_i64;
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({"fallbackChains": {}})),
+            Some(Arc::new(move || now_ms as f64)),
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![FauxResponseStep::from(
+            maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some(
+                        r#"429 {"error":{"type":"rate_limit_error","message":"You have hit your session limit; resets in 5 hours"}}"#
+                            .to_owned(),
+                    ),
+                    ..Default::default()
+                },
+            ),
+        )]);
+        // (model, error, reset_at epoch ms) of each RetryFallbackUnavailable event.
+        type Observed = Vec<(String, String, Option<u64>)>;
+        let observed: Arc<Mutex<Observed>> = Arc::default();
+        let captured = observed.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::RetryFallbackUnavailable {
+                model,
+                error,
+                reset_at,
+            } = event
+            {
+                lock(&captured).push((model.clone(), error.clone(), *reset_at));
+            }
+        }));
+        prompt(&session, "hit the limit with no chain").await;
+
+        let events = lock(&observed);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, PRIMARY);
+        assert!(events[0].1.contains("session limit"));
+        assert_eq!(events[0].2, Some(now_ms as u64 + 5 * 3600 * 1000));
+    }
+
+    /// The same terminal turn on an error that is not a usage limit reports nothing.
+    #[tokio::test]
+    async fn a_non_limit_error_without_a_chain_emits_no_unavailable_event() {
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({"fallbackChains": {}})),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![FauxResponseStep::from(
+            maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some("HTTP 503: upstream unavailable".to_owned()),
+                    ..Default::default()
+                },
+            ),
+        )]);
+        let observed = Arc::new(Mutex::new(0_usize));
+        let captured = observed.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::RetryFallbackUnavailable { .. }) {
+                *lock(&captured) += 1;
+            }
+        }));
+        prompt(&session, "fail without a usage limit").await;
+
+        assert_eq!(*lock(&observed), 0);
+    }
+
+    /// A billing error names no reset, so the event carries `reset_at: None`.
+    #[tokio::test]
+    async fn a_billing_error_without_a_chain_emits_one_unavailable_event_without_a_reset() {
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({"fallbackChains": {}})),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![FauxResponseStep::from(
+            maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some("402 billing: credit balance exhausted".to_owned()),
+                    ..Default::default()
+                },
+            ),
+        )]);
+        type Observed = Vec<(String, String, Option<u64>)>;
+        let observed: Arc<Mutex<Observed>> = Arc::default();
+        let captured = observed.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::RetryFallbackUnavailable {
+                model,
+                error,
+                reset_at,
+            } = event
+            {
+                lock(&captured).push((model.clone(), error.clone(), *reset_at));
+            }
+        }));
+        prompt(&session, "hit the billing limit with no chain").await;
+
+        let events = lock(&observed);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, PRIMARY);
+        assert!(events[0].1.contains("billing"));
+        assert_eq!(events[0].2, None);
+    }
+
+    /// A model a chain governs never reports unavailable, even on a usage limit.
+    #[tokio::test]
+    async fn a_usage_limit_with_a_chain_emits_no_unavailable_event() {
+        let (session, _calls, core) =
+            fallback_session(retry_settings(json!({})), None, BTreeMap::new());
+        core.set_responses(vec![FauxResponseStep::from(
+            maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some(
+                        r#"429 {"error":{"type":"rate_limit_error","message":"You have hit your session limit; resets in 5 hours"}}"#.to_owned(),
+                    ),
+                    ..Default::default()
+                },
+            ),
+        )]);
+        let observed = Arc::new(Mutex::new(0_usize));
+        let captured = observed.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::RetryFallbackUnavailable { .. }) {
+                *lock(&captured) += 1;
+            }
+        }));
+        prompt(&session, "hit the limit with a configured chain").await;
+
+        assert_eq!(*lock(&observed), 0);
+    }
+
+    /// A local failure (the session's own journal or file) never reports unavailable.
+    #[tokio::test]
+    async fn a_local_limit_failure_without_a_chain_emits_no_unavailable_event() {
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({"fallbackChains": {}})),
+            None,
+            BTreeMap::new(),
+        );
+        let mut message = maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some(
+                    r#"429 {"error":{"type":"rate_limit_error","message":"You have hit your session limit; resets in 5 hours"}}"#.to_owned(),
+                ),
+                ..Default::default()
+            },
+        );
+        message.failure_source = Some(maho_ai::types::AssistantFailureSource::Local);
+        core.set_responses(vec![FauxResponseStep::from(message)]);
+        let observed = Arc::new(Mutex::new(0_usize));
+        let captured = observed.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::RetryFallbackUnavailable { .. }) {
+                *lock(&captured) += 1;
+            }
+        }));
+        prompt(&session, "hit a local limit failure with no chain").await;
+
+        assert_eq!(*lock(&observed), 0);
+    }
+
     #[tokio::test]
     async fn a_fallback_switch_writes_one_marker_before_the_fallback_model_answers() {
         let (session, calls, core) =
