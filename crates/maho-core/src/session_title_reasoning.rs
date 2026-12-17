@@ -7,8 +7,12 @@ use maho_ai::models::{clamp_thinking_level, get_supported_thinking_levels};
 use maho_ai::types::{ModelThinkingLevel, ThinkingLevel};
 use regex::Regex;
 
+/// Refusals of a reasoning-free request, as endpoints word them: OpenRouter's English line (#2163)
+/// and the Chinese line an always-thinking gateway model returns ("always thinks; thinking cannot
+/// be disabled", #6548).
 static REASONING_MANDATORY_ERROR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)reasoning is mandatory").unwrap_or_else(|e| panic!("reasoning mandatory: {e}"))
+    Regex::new(r"(?i)reasoning is mandatory|始终思考|不支持关闭思考")
+        .unwrap_or_else(|e| panic!("reasoning mandatory: {e}"))
 });
 
 fn as_reasoning_level(level: Option<ModelThinkingLevel>) -> Option<ThinkingLevel> {
@@ -110,5 +114,34 @@ mod tests {
             None
         );
         assert_eq!(mandatory_reasoning_retry_level(&model, None, None), None);
+    }
+
+    #[test]
+    fn an_always_thinking_refusal_in_its_own_words_also_retries_at_low() {
+        // senpi#6552: a gateway model that always thinks refuses the thinking-off request in
+        // Chinese instead of OpenRouter's English line, and the title was lost without a retry.
+        let model = model(true, None);
+        assert_eq!(
+            mandatory_reasoning_retry_level(
+                &model,
+                None,
+                Some("该模型始终思考，不支持关闭思考；请使用 low、high 或 max。")
+            ),
+            Some(ThinkingLevel::Low)
+        );
+        // Each half of the refusal matches on its own, so a shorter wording still retries.
+        assert_eq!(
+            mandatory_reasoning_retry_level(&model, None, Some("400: 始终思考")),
+            Some(ThinkingLevel::Low)
+        );
+        assert_eq!(
+            mandatory_reasoning_retry_level(&model, None, Some("400: 不支持关闭思考")),
+            Some(ThinkingLevel::Low)
+        );
+        // A reasoning level was already sent, so there is no second retry.
+        assert_eq!(
+            mandatory_reasoning_retry_level(&model, Some(ThinkingLevel::Low), Some("始终思考")),
+            None
+        );
     }
 }
