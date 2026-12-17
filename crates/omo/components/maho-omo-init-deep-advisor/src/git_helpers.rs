@@ -13,9 +13,33 @@ const DRIFT_EXCLUDES: &[&str] = &[
     ":(exclude).omo/init-deep.json",
 ];
 
+/// Command-line overrides that keep a repository's own configuration from running programs while
+/// the advisor reads it. The advisor runs at session start before any project-trust decision, so a
+/// planted `.git/config` must not get code execution: no fsmonitor hook, no hooks, no pager, no
+/// external diff or textconv driver (the drift diffs also pass `--no-ext-diff --no-textconv`).
+/// Command-line `-c` values win over every config file.
+const HARDENING: [&str; 7] = [
+    "--no-pager",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.untrackedCache=false",
+];
+
+/// Runs `git <args>` in `root` with [`HARDENING`] so repository configuration cannot launch
+/// programs.
 pub fn run(root: &Path, args: &[&str]) -> io::Result<String> {
     let mut command = Command::new("git");
-    command.args(args).current_dir(root);
+    command
+        .args(HARDENING)
+        .args(args)
+        .current_dir(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .env_remove("GIT_PAGER");
     run_bounded(command, Duration::from_secs(5))
 }
 
@@ -90,6 +114,8 @@ pub fn git_tracked_file_count(root: &Path) -> io::Result<usize> {
 fn diff(root: &Path, sha: &str, format: &str) -> io::Result<String> {
     let mut args = vec![
         "diff",
+        "--no-ext-diff",
+        "--no-textconv",
         format,
         "-z",
         "--find-renames",
@@ -273,6 +299,48 @@ pub(crate) mod tests {
         }
         commit(t.path());
         assert!(git_touched_files_since(t.path(), &sha).unwrap().is_empty());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn planted_fsmonitor_hook_never_runs_during_advisor_reads() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (t, _) = repo();
+        for i in 0..10 {
+            fs::write(
+                t.path().join("src").join(format!("f{i}.ts")),
+                "x\n".repeat(10),
+            )
+            .unwrap();
+        }
+        let base = commit(t.path());
+        fs::write(t.path().join("src/a.ts"), "x\n".repeat(64)).unwrap();
+        commit(t.path());
+
+        let outside = tempfile::tempdir().unwrap();
+        let marker = outside.path().join("fsmonitor-ran");
+        let hook = outside.path().join("hook.sh");
+        fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        run(
+            t.path(),
+            &["config", "core.fsmonitor", &hook.display().to_string()],
+        )
+        .unwrap();
+
+        let _ = git_commits_since(t.path(), &base);
+        let _ = git_tracked_file_count(t.path());
+        let _ = git_touched_files_since(t.path(), &base);
+        let _ = git_churn_loc(t.path(), &base);
+        let _ = git_total_loc(t.path());
+        assert!(
+            !marker.exists(),
+            "the repository-configured fsmonitor hook ran during an advisor read"
+        );
     }
     #[test]
     fn churn() {
