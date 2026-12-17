@@ -14291,6 +14291,21 @@ impl AgentSession {
         self.state().pending_model_switch.clone()
     }
 
+    /// The system prompt and tool definitions as a message-free estimator context, read under one
+    /// agent-state lock.
+    // PERF-DIVERGENCE(senpi agent-session.ts _getModelBudget, _getDownswitchLiveContextTokens):
+    // upstream reads `agent.state.tools` in place; the port deep-cloned the whole `AgentState`,
+    // transcript included, for every budget and live-token estimate of a model switch. Only the
+    // prompt and the tool definitions the estimator reads are cloned now.
+    fn prompt_and_tools_context(&self) -> maho_ai::types::Context {
+        self.agent.with_state(|state| maho_ai::types::Context {
+            active_tool_names: None,
+            system_prompt: Some(state.system_prompt.clone()),
+            messages: Vec::new(),
+            tools: Some(state.tools().iter().map(|tool| tool.tool.clone()).collect()),
+        })
+    }
+
     fn model_budget(
         &self,
         model: &Model,
@@ -14328,21 +14343,10 @@ impl AgentSession {
             128_001..=512_000 => 0.7,
             _ => 0.8,
         };
-        let mut context = maho_ai::types::Context {
-            active_tool_names: None,
-            system_prompt: Some(self.system_prompt()),
-            messages: Vec::new(),
-            tools: None,
-        };
+        let mut context = self.prompt_and_tools_context();
+        let tool_definitions = context.tools.take();
         let prompt_tokens = maho_ai::utils::estimate::estimate_context_tokens(&context).tokens;
-        context.tools = Some(
-            self.agent
-                .state()
-                .tools()
-                .iter()
-                .map(|tool| tool.tool.clone())
-                .collect(),
-        );
+        context.tools = tool_definitions;
         let tools = maho_ai::utils::estimate::estimate_context_tokens(&context)
             .tokens
             .saturating_sub(prompt_tokens);
@@ -14484,20 +14488,9 @@ impl AgentSession {
         {
             return Ok(SwitchFitCharge::default());
         }
-        let prefix = maho_ai::utils::estimate::estimate_context_tokens(&maho_ai::types::Context {
-            active_tool_names: None,
-            system_prompt: Some(self.system_prompt()),
-            messages: Vec::new(),
-            tools: Some(
-                self.agent
-                    .state()
-                    .tools()
-                    .iter()
-                    .map(|tool| tool.tool.clone())
-                    .collect(),
-            ),
-        })
-        .tokens;
+        let prefix =
+            maho_ai::utils::estimate::estimate_context_tokens(&self.prompt_and_tools_context())
+                .tokens;
         Ok(SwitchFitCharge {
             downswitch: true,
             token_scale: None,
