@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -67,6 +67,9 @@ fn write_atomic(dir: &Path, name: &str, value: &impl Serialize) -> std::io::Resu
 pub(crate) struct DirWake {
     changes: watch::Receiver<u64>,
     watcher: Option<notify::RecommendedWatcher>,
+    /// The directory this wake watches, by (device, inode) where the platform exposes it, so a
+    /// directory removed and recreated at the same path is not mistaken for the watched one.
+    dir_id: Option<(u64, u64)>,
 }
 
 impl std::fmt::Debug for DirWake {
@@ -95,11 +98,44 @@ impl DirWake {
             Ok(watcher)
         })
         .ok();
-        Self { changes, watcher }
+        Self {
+            changes,
+            watcher,
+            dir_id: dir_identity(dir),
+        }
     }
 
     pub(crate) fn is_watching(&self) -> bool {
         self.watcher.is_some()
+    }
+
+    /// Tests only: a wake with a live watcher whose change channel is closed, so the
+    /// closed-channel paths of [`DirWake::wait`] and [`wait_for_work`] can be exercised.
+    #[cfg(test)]
+    pub(crate) fn with_closed_channel(dir: &Path) -> Self {
+        use notify::Watcher;
+        let watcher = notify::recommended_watcher(|_: notify::Result<notify::Event>| {})
+            .and_then(|mut watcher| {
+                watcher.watch(dir, notify::RecursiveMode::NonRecursive)?;
+                Ok(watcher)
+            })
+            .ok();
+        let (sender, changes) = watch::channel(0_u64);
+        drop(sender);
+        Self {
+            changes,
+            watcher,
+            dir_id: dir_identity(dir),
+        }
+    }
+
+    /// Whether the directory currently at `dir`'s path is still the one this wake watches.
+    fn watches(&self, dir: &Path) -> bool {
+        self.watcher.is_some()
+            && match (self.dir_id, dir_identity(dir)) {
+                (Some(stored), Some(current)) => stored == current,
+                _ => true,
+            }
     }
 
     /// A receiver that reports the changes after this call; take it before checking the directory.
@@ -123,20 +159,41 @@ impl DirWake {
 }
 
 /// The wake of a worker's calls directory, shared by all its calls (one watcher per directory).
-fn answer_wake(dir: &Path) -> Arc<DirWake> {
-    static WAKES: OnceLock<Mutex<HashMap<PathBuf, Arc<DirWake>>>> = OnceLock::new();
+///
+/// The cache holds weak references only: the watcher (an OS thread and a platform instance)
+/// lives while a call is waiting on it and is released with the last waiter, so distinct
+/// directories used in sequence do not leak watchers for the rest of the process. A cached wake
+/// that no longer watches the directory now at the path (removed and recreated) is replaced.
+pub(crate) fn answer_wake(dir: &Path) -> Arc<DirWake> {
+    static WAKES: OnceLock<Mutex<HashMap<PathBuf, Weak<DirWake>>>> = OnceLock::new();
     let mut wakes = WAKES
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if let Some(wake) = wakes.get(dir) {
-        return Arc::clone(wake);
+    wakes.retain(|_, wake| wake.strong_count() > 0);
+    if let Some(wake) = wakes.get(dir).and_then(Weak::upgrade)
+        && wake.watches(dir)
+    {
+        return wake;
     }
     let wake = Arc::new(DirWake::watch(dir, false));
     if wake.is_watching() {
-        wakes.insert(dir.to_path_buf(), Arc::clone(&wake));
+        wakes.insert(dir.to_path_buf(), Arc::downgrade(&wake));
     }
     wake
+}
+
+#[cfg(unix)]
+fn dir_identity(dir: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(dir)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn dir_identity(_dir: &Path) -> Option<(u64, u64)> {
+    None
 }
 
 /// Worker side: sends one call and waits for the answer.
@@ -198,15 +255,31 @@ pub(crate) async fn wait_for_work(
     records: &DirWake,
     records_seen: &mut watch::Receiver<u64>,
 ) -> bool {
-    if !calls.is_watching() || !records.is_watching() {
+    // A closed channel means a watcher stopped reporting: fall back to the plain check interval
+    // instead of waiting out the 1 s fallback.
+    if !calls.is_watching()
+        || !records.is_watching()
+        || calls_seen.has_changed().is_err()
+        || records_seen.has_changed().is_err()
+    {
         tokio::time::sleep(CALL_CHECK).await;
         let changed = records.is_watching() && records_seen.has_changed().unwrap_or(false);
         records_seen.mark_unchanged();
         return changed;
     }
     tokio::select! {
-        Ok(()) = calls_seen.changed() => false,
-        Ok(()) = records_seen.changed() => true,
+        result = calls_seen.changed() => {
+            if result.is_err() {
+                tokio::time::sleep(CALL_CHECK).await;
+            }
+            false
+        }
+        result = records_seen.changed() => {
+            if result.is_err() {
+                tokio::time::sleep(CALL_CHECK).await;
+            }
+            true
+        }
         () = tokio::time::sleep(CALL_FALLBACK) => false,
     }
 }

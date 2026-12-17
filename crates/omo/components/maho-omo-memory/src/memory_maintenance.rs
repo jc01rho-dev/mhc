@@ -397,6 +397,11 @@ fn maintain_locked(
     }
     let now = (options.now)() as i64;
     let runtime_dir = &context.identity_paths.runtime;
+    // Upstream checks the abort signal on entering the locked pass (`signal.throwIfAborted()`), so
+    // a cancelled pass never stamps `maintenanceAt` and the repo pass stays due.
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let last = memory_core::retention::read_maintenance_stamp(
         runtime_dir,
         memory_core::retention::MaintenanceStamp::MaintenanceAt,
@@ -529,6 +534,36 @@ mod tests {
 
     fn logger() -> Logger {
         Logger::default()
+    }
+
+    #[tokio::test]
+    async fn cancelled_pass_writes_no_stamp_and_stays_due() {
+        let (_root, context) = history(3);
+        let options = MemoryMaintenanceOptions {
+            delay: Duration::ZERO,
+            now: Arc::new(|| 4242),
+            ..Default::default()
+        };
+        let cancelled = AtomicBool::new(true);
+        maintain(&context, &options, &cancelled).unwrap();
+        assert_eq!(
+            memory_core::retention::read_maintenance_stamp(
+                &context.identity_paths.runtime,
+                memory_core::retention::MaintenanceStamp::MaintenanceAt,
+            ),
+            None,
+            "a pass cancelled on entry writes no maintenance stamp"
+        );
+        // The pass stays due: with the token cleared, the same moment runs and stamps.
+        let cleared = AtomicBool::new(false);
+        maintain(&context, &options, &cleared).unwrap();
+        assert_eq!(
+            memory_core::retention::read_maintenance_stamp(
+                &context.identity_paths.runtime,
+                memory_core::retention::MaintenanceStamp::MaintenanceAt,
+            ),
+            Some(4242)
+        );
     }
 
     #[tokio::test]
