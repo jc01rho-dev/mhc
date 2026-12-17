@@ -28,9 +28,10 @@ impl SettingsJsonSyntaxError {
         self.column
     }
 
-    /// `path:line:column (message)`, the form the permission system's refusal uses.
-    pub fn at_path(&self, path: &str) -> String {
-        format!("{path}:{}:{} ({})", self.line, self.column, self.message)
+    /// The message alone, without the position: diagnostics that name the path and position
+    /// separately print this, as senpi prints `error.message`.
+    pub fn message(&self) -> &str {
+        &self.message
     }
 }
 
@@ -54,8 +55,14 @@ pub fn settings_syntax_error_at(
 ) -> SettingsJsonSyntaxError {
     let mut line = 1;
     let mut column = 1;
-    // A CRLF pair is one line break, as the file shows it.
-    let mut chars = text[..offset.min(text.len())].chars().peekable();
+    // A CRLF pair is one line break, as the file shows it. Counting by char keeps a byte offset
+    // that falls inside a multi-byte character from panicking: it counts the characters before it.
+    let end = offset.min(text.len());
+    let mut chars = text
+        .char_indices()
+        .take_while(|(index, _)| *index < end)
+        .map(|(_, character)| character)
+        .peekable();
     while let Some(character) = chars.next() {
         match character {
             '\r' => {
@@ -88,17 +95,6 @@ pub fn from_serde_json(error: &serde_json::Error) -> SettingsJsonSyntaxError {
     SettingsJsonSyntaxError::new(message, error.line(), error.column().max(1))
 }
 
-/// The `(line, column)` a load error names, when its message carries one: the fork records a failed load as
-/// its message, so a caller that rebuilds a diagnostic from that string still gets the position back.
-pub fn position_in_message(message: &str) -> Option<(usize, usize)> {
-    let marker = "(line ";
-    let start = message.rfind(marker)? + marker.len();
-    let rest = &message[start..];
-    let (line, rest) = rest.split_once(", column ")?;
-    let column = rest.strip_suffix(')')?;
-    Some((line.parse().ok()?, column.parse().ok()?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,15 +105,19 @@ mod tests {
         let error = settings_syntax_error_at(text, 9, "boom");
         assert_eq!((error.line(), error.column()), (3, 1));
         assert_eq!(error.to_string(), "boom (line 3, column 1)");
-        assert_eq!(
-            error.at_path("/x/settings.json"),
-            "/x/settings.json:3:1 (boom)"
-        );
+        assert_eq!(error.message(), "boom");
     }
 
     #[test]
     fn crlf_breaks_count_once() {
         let error = settings_syntax_error_at("{\r\n  \"a\":\r\n}", 8, "boom");
         assert_eq!((error.line(), error.column()), (2, 6));
+    }
+
+    #[test]
+    fn an_offset_inside_a_multibyte_character_counts_whole_characters() {
+        // "é" is two bytes: offset 1 falls inside it.
+        let error = settings_syntax_error_at("é", 1, "boom");
+        assert_eq!((error.line(), error.column()), (1, 2));
     }
 }

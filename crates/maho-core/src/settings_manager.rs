@@ -124,8 +124,17 @@ impl Drop for ProviderSettingsSubscription {
 }
 
 /// Parse JSON or JSONC without changing comment-like text inside strings.
+///
+/// The message keeps the shape callers pinned before positions existed (senpi's fork reported these
+/// strings): a positioned caller uses [`parse_settings_json_positioned`] and names the position itself.
 pub fn parse_settings_json(content: &str) -> Result<Settings, String> {
-    parse_settings_json_positioned(content).map_err(|error| error.to_string())
+    parse_settings_json_inner(content).map_err(|error| match error {
+        SettingsParseError::UnterminatedBlockComment { .. } => {
+            "Unterminated block comment in settings".to_owned()
+        }
+        SettingsParseError::Serde(error) => error.to_string(),
+        SettingsParseError::NotAnObject => "Settings must contain a JSON object".to_owned(),
+    })
 }
 
 /// [`parse_settings_json`] keeping the position of a syntax error (senpi `settings-json-syntax-error.ts`):
@@ -133,6 +142,44 @@ pub fn parse_settings_json(content: &str) -> Result<Settings, String> {
 pub fn parse_settings_json_positioned(
     content: &str,
 ) -> Result<Settings, crate::settings_json_syntax_error::SettingsJsonSyntaxError> {
+    let content_text = strip_bom(content);
+    parse_settings_json_inner(content).map_err(|error| match error {
+        SettingsParseError::UnterminatedBlockComment { char_index } => {
+            let offset = content_text
+                .chars()
+                .take(char_index)
+                .map(char::len_utf8)
+                .sum();
+            crate::settings_json_syntax_error::settings_syntax_error_at(
+                content_text,
+                offset,
+                "Unterminated block comment in settings",
+            )
+        }
+        SettingsParseError::Serde(error) => {
+            crate::settings_json_syntax_error::from_serde_json(&error)
+        }
+        SettingsParseError::NotAnObject => {
+            crate::settings_json_syntax_error::SettingsJsonSyntaxError::new(
+                "Settings must contain a JSON object",
+                1,
+                1,
+            )
+        }
+    })
+}
+
+/// Why a settings text is not settings: kept apart from its message so each caller can name it its own way.
+enum SettingsParseError {
+    /// The `/*` that was never closed, as a character index into the text.
+    UnterminatedBlockComment {
+        char_index: usize,
+    },
+    Serde(serde_json::Error),
+    NotAnObject,
+}
+
+fn parse_settings_json_inner(content: &str) -> Result<Settings, SettingsParseError> {
     let content_text = strip_bom(content);
     let content: Vec<char> = content_text.chars().collect();
     let mut without_comments: Vec<char> = Vec::with_capacity(content.len());
@@ -176,10 +223,7 @@ pub fn parse_settings_json_positioned(
             continue;
         }
         if character == '/' && next == Some('*') {
-            let comment_start = content[..index]
-                .iter()
-                .map(|character| character.len_utf8())
-                .sum();
+            let comment_start = index;
             without_comments.push(' ');
             without_comments.push(' ');
             index += 2;
@@ -200,11 +244,9 @@ pub fn parse_settings_json_positioned(
                 index += 1;
             }
             if !closed {
-                return Err(crate::settings_json_syntax_error::settings_syntax_error_at(
-                    content_text,
-                    comment_start,
-                    "Unterminated block comment in settings",
-                ));
+                return Err(SettingsParseError::UnterminatedBlockComment {
+                    char_index: comment_start,
+                });
             }
             continue;
         }
@@ -249,17 +291,10 @@ pub fn parse_settings_json_positioned(
     }
 
     let text: String = normalized.into_iter().collect();
-    let parsed: Value = serde_json::from_str(&text)
-        .map_err(|error| crate::settings_json_syntax_error::from_serde_json(&error))?;
+    let parsed: Value = serde_json::from_str(&text).map_err(SettingsParseError::Serde)?;
     match parsed {
         Value::Object(object) => Ok(object),
-        _ => Err(
-            crate::settings_json_syntax_error::SettingsJsonSyntaxError::new(
-                "Settings must contain a JSON object",
-                1,
-                1,
-            ),
-        ),
+        _ => Err(SettingsParseError::NotAnObject),
     }
 }
 
@@ -430,14 +465,45 @@ pub fn get_in_memory_settings_path(scope: SettingsScope) -> String {
 }
 
 /// A diagnostic for a file that could not be loaded: nothing it declares was applied.
-fn load_failure(scope: SettingsScope, path: Option<String>, error: String) -> SettingsError {
-    let position = crate::settings_json_syntax_error::position_in_message(&error);
+fn load_failure(
+    scope: SettingsScope,
+    path: Option<String>,
+    failure: SettingsLoadFailure,
+) -> SettingsError {
     SettingsError {
         scope,
         path,
-        error,
-        position,
+        error: failure.message,
+        position: failure.position,
         load_failure: true,
+    }
+}
+
+/// Why a settings file could not be loaded: the message alone, and where parsing stopped when a syntax
+/// error was the reason. senpi keeps them apart (`error.message` and `error.line`/`error.column`), so a
+/// refusal can name `path:line:column` once instead of repeating the position inside the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsLoadFailure {
+    pub message: String,
+    pub position: Option<(usize, usize)>,
+}
+
+impl SettingsLoadFailure {
+    /// A failure that is not a syntax error (an unreadable file, say): nothing to name but the path.
+    pub fn message(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            position: None,
+        }
+    }
+}
+
+impl From<crate::settings_json_syntax_error::SettingsJsonSyntaxError> for SettingsLoadFailure {
+    fn from(error: crate::settings_json_syntax_error::SettingsJsonSyntaxError) -> Self {
+        Self {
+            message: error.message().to_owned(),
+            position: Some((error.line(), error.column())),
+        }
     }
 }
 
@@ -608,6 +674,15 @@ impl SettingsStorage for FileSettingsStorage {
     }
 }
 
+/// Reads a settings file for a locked update: absent is `None`, any other error is the load failure.
+fn read_settings_file(path: &str) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("Failed to read settings {path}: {error}")),
+    }
+}
+
 fn with_path_lock(
     path: &str,
     update: &mut dyn FnMut(Option<&str>) -> Option<String>,
@@ -619,7 +694,10 @@ fn with_path_lock(
 
     // Read without the lock: writers publish atomically via temp+rename below, so a reader can
     // never observe partial content, and read-only callers skip lock acquisition entirely.
-    let current = std::fs::read_to_string(path).ok();
+    // An absent file is empty settings, but any other read error (a directory, no permission, bad
+    // encoding) is a failed load: upstream `readFileSync` throws it, and treating it as absent would
+    // silently drop every rule the file declares.
+    let current = read_settings_file(path)?;
     let mut next = update(current.as_deref());
     if next.is_none() {
         return Ok(());
@@ -632,7 +710,7 @@ fn with_path_lock(
     }
     let mut guard = acquire_lock_sync(path, FILE_STORAGE_SYNC_LOCK_BUDGET_MS)
         .map_err(|error: CredentialStoreBusyError| error.message())?;
-    let under_lock = std::fs::read_to_string(path).ok();
+    let under_lock = read_settings_file(path)?;
     if under_lock != current {
         // Lost a write race: re-merge against the winner's content under the lock.
         next = update(under_lock.as_deref());
@@ -855,8 +933,8 @@ pub struct SettingsManager {
     project_agent_dir: Option<String>,
     /// senpi `projectTrustLocked`: the launch named the project trust, so a "Do not trust" saved later never withdraws it.
     project_trust_locked: bool,
-    global_settings_load_error: Option<String>,
-    project_settings_load_error: Option<String>,
+    global_settings_load_error: Option<SettingsLoadFailure>,
+    project_settings_load_error: Option<SettingsLoadFailure>,
     /// Load diagnostics only (parse errors and misplaced-key warnings per scope); a reload rebuilds them and
     /// `set_project_trusted` drops the project scope's. Write failures are returned to the caller, never kept here.
     errors: Vec<SettingsError>,
@@ -992,19 +1070,19 @@ impl SettingsManager {
         SettingsManager::from_storage(Box::new(storage), project_trusted)
     }
 
-    /// Loads one scope; the third value holds the warnings for what the load dropped or ignored (senpi#6673, #8439),
-    /// each naming `path` (the selected file), else the scope.
+    /// Loads one scope with the reason it could not be loaded, and the warnings for what the load dropped or
+    /// ignored (senpi#6673, #8439), each naming `path` (the selected file), else the scope.
     fn try_load_from_storage(
         storage: &dyn SettingsStorage,
         scope: SettingsScope,
         trusted: bool,
         path: Option<&str>,
-    ) -> (Settings, Option<String>, Vec<String>) {
+    ) -> (Settings, Option<SettingsLoadFailure>, Vec<String>) {
         if !trusted {
             return (Settings::new(), None, Vec::new());
         }
         let mut loaded: Settings = Settings::new();
-        let mut error: Option<String> = None;
+        let mut error: Option<SettingsLoadFailure> = None;
         let mut apply = |current: Option<&str>| -> Option<String> {
             match current {
                 None => {
@@ -1012,8 +1090,8 @@ impl SettingsManager {
                 }
                 Some(content) => match parse_settings_json_positioned(content) {
                     Ok(parsed) => loaded = parsed,
-                    // The message stays what `parse_settings_json` returns: the position rides along.
-                    Err(parse_error) => error = Some(parse_error.to_string()),
+                    // The message and the position stay apart, so a refusal names the position once.
+                    Err(parse_error) => error = Some(parse_error.into()),
                 },
             }
             None
@@ -1021,7 +1099,7 @@ impl SettingsManager {
         if let Err(storage_error) = storage.with_lock(scope, &mut apply)
             && error.is_none()
         {
-            error = Some(storage_error);
+            error = Some(SettingsLoadFailure::message(storage_error));
         }
         if error.is_some() {
             return (Settings::new(), error, Vec::new());
@@ -1057,7 +1135,7 @@ impl SettingsManager {
             .or_else(|| self.settings_paths.get(&scope).cloned())
     }
 
-    fn record_load_error(&mut self, scope: SettingsScope, error: Option<String>) {
+    fn record_load_error(&mut self, scope: SettingsScope, error: Option<SettingsLoadFailure>) {
         if let Some(error) = error {
             let path = self.selected_path(scope);
             self.errors.push(load_failure(scope, path, error));
@@ -1228,11 +1306,15 @@ impl SettingsManager {
     }
 
     pub fn global_settings_load_error(&self) -> Option<&str> {
-        self.global_settings_load_error.as_deref()
+        self.global_settings_load_error
+            .as_ref()
+            .map(|failure| failure.message.as_str())
     }
 
     pub fn project_settings_load_error(&self) -> Option<&str> {
-        self.project_settings_load_error.as_deref()
+        self.project_settings_load_error
+            .as_ref()
+            .map(|failure| failure.message.as_str())
     }
 
     pub fn settings_path(&self, scope: SettingsScope) -> Option<&str> {
@@ -2934,16 +3016,25 @@ mod tests {
 
     #[test]
     fn reports_an_unterminated_block_comment_and_a_non_object() {
-        // The message is unchanged; a syntax error now also carries where parsing stopped.
+        // A positioned caller names line and column itself; the plain message stays as callers pinned it.
         let error = parse_settings_json_positioned("{\"a\": 1 /* oops").expect_err("error");
-        assert_eq!(
-            error.to_string(),
-            "Unterminated block comment in settings (line 1, column 9)"
-        );
+        assert_eq!(error.message(), "Unterminated block comment in settings");
         assert_eq!((error.line(), error.column()), (1, 9));
         assert_eq!(
+            parse_settings_json("{\"a\": 1 /* oops").expect_err("error"),
+            "Unterminated block comment in settings"
+        );
+        assert_eq!(
             parse_settings_json("[1]").expect_err("error"),
-            "Settings must contain a JSON object (line 1, column 1)"
+            "Settings must contain a JSON object"
+        );
+        // serde's own wording is what callers saw before positions were parsed out of it.
+        let serde_message = serde_json::from_str::<Value>("{oops}")
+            .expect_err("serde error")
+            .to_string();
+        assert_eq!(
+            parse_settings_json("{oops}").expect_err("error"),
+            serde_message
         );
         let error = parse_settings_json_positioned("{oops}").expect_err("error");
         assert_eq!((error.line(), error.column()), (1, 2));
@@ -3909,8 +4000,27 @@ mod tests {
         assert!(manager.errors()[0].is_load_failure());
         let (line, column) = manager.errors()[0].position().expect("position");
         assert_eq!((line, column), (1, 3), "{}", manager.errors()[0].message());
-        // The position is reported beside the message, as `path:line:column`, not only inside it.
-        assert!(manager.errors()[0].position().is_some());
+        // The message stays as it was: the position is reported beside it, not inside it.
+        assert!(!manager.errors()[0].message().contains("line "));
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_is_a_load_failure_without_a_position() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent = tmp.path().join("agent");
+        // A directory where the file should be: `read_to_string` fails with EISDIR, which used to read as
+        // "no settings file" and silently dropped every rule the scope declares.
+        std::fs::create_dir_all(agent.join("settings.json")).expect("mkdir");
+        let agent = agent.to_string_lossy().into_owned();
+        let manager = SettingsManager::create(&agent, &agent, &agent, true);
+        let error = manager.global_settings_load_error().expect("load error");
+        assert!(
+            error.starts_with(&format!("Failed to read settings {agent}/settings.json")),
+            "{error}"
+        );
+        assert_eq!(manager.errors().len(), 1, "{:?}", manager.errors());
+        assert!(manager.errors()[0].is_load_failure());
+        assert_eq!(manager.errors()[0].position(), None);
     }
 
     #[test]
