@@ -1,6 +1,8 @@
 //! The local implementation of the file operations (senpi `files/local-files.ts`). Every operation resolves
 //! its path against the scope root, checks containment through [`check_path`] before any effect, and runs
-//! inside [`gated`].
+//! inside [`gated`]. A file effect also refuses the device identity files (senpi#7528,
+//! [`check_identity_access`]): reads and writes go through an authorized descriptor, a walk never enters
+//! an identity directory.
 
 use std::fs::Metadata;
 use std::future::Future;
@@ -12,9 +14,14 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use crate::errors::{MachineOpError, OpErrorCode};
 use crate::files::glob::local_glob;
 use crate::files::grep::local_grep;
+use crate::files::identity_access::{
+    FileIdentity, IdentitySnapshot, ToolFileOpen, check_identity_access,
+    check_identity_access_with_identity, is_symlink_loop_error, open_tool_file, write_whole,
+};
+use crate::files::identity_walk::identity_walk;
 use crate::files::path_lock::acquire_file_mutation_lock;
 use crate::node_path::{is_absolute_pattern, resolve};
-use crate::policy::filesystem::FilesystemOperation;
+use crate::policy::filesystem::{FilesystemOperation, canonicalize_filesystem_path};
 use crate::policy::gate::{check_path, gated, resolve_op_path};
 use crate::types::{
     AccessMode, EditRequest, EditResult, EntryType, GlobRequest, GlobResult, GrepRequest,
@@ -60,14 +67,17 @@ async fn with_path_lock<T>(
 }
 
 async fn read_within_limit(path: &Path, limit: u64) -> Result<Vec<u8>, MachineOpError> {
+    let mut file = open_tool_file(path, ToolFileOpen::read()).await?;
     // An unbounded limit (the tool path) reads exactly as `fs::read` always has, with no extra stat.
     if limit != u64::MAX {
-        let info = tokio::fs::metadata(path).await?;
+        let info = file.metadata().await?;
         if info.len() > limit {
             return Err(read_limit_error(path, info.len(), limit));
         }
     }
-    Ok(tokio::fs::read(path).await?)
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).await?;
+    Ok(bytes)
 }
 
 async fn read_range(
@@ -75,7 +85,7 @@ async fn read_range(
     req: &ReadRequest,
     limit: u64,
 ) -> Result<ReadResult, MachineOpError> {
-    let mut file = tokio::fs::File::open(path).await?;
+    let mut file = open_tool_file(path, ToolFileOpen::read()).await?;
     let size = file.metadata().await?.len();
     let offset = req.offset.unwrap_or(0);
     let available = size.saturating_sub(offset);
@@ -105,13 +115,7 @@ async fn write_range(path: &Path, req: &WriteRequest, offset: u64) -> Result<(),
         ));
     }
     // A ranged write keeps the bytes outside its range: the file is created when missing but never truncated.
-    let mut file = tokio::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .await?;
+    let mut file = open_tool_file(path, ToolFileOpen::read_write()).await?;
     file.seek(SeekFrom::Start(offset)).await?;
     file.write_all(&req.bytes).await?;
     file.flush().await?;
@@ -222,13 +226,14 @@ impl LocalFileOps {
             &path,
             ctx,
             gated(OpName::FilesWrite, OpArgs::Write(req), ctx, async {
+                check_identity_access(&path).await?;
                 if req.create_parent_dirs
                     && let Some(parent) = path.parent()
                 {
                     tokio::fs::create_dir_all(parent).await?;
                 }
                 match req.offset {
-                    None => tokio::fs::write(&path, &req.bytes).await?,
+                    None => write_whole(&path, &req.bytes).await?,
                     Some(offset) => write_range(&path, req, offset).await?,
                 }
                 Ok(WriteResult {
@@ -267,7 +272,7 @@ impl LocalFileOps {
                     ));
                 }
                 let next = content.replace(req.exact.as_str(), &req.replacement);
-                tokio::fs::write(&path, next.as_bytes()).await?;
+                write_whole(&path, next.as_bytes()).await?;
                 let write_result = WriteResult {
                     path: path.clone(),
                     written_bytes: next.len() as u64,
@@ -304,12 +309,10 @@ impl LocalFileOps {
             pattern = rest;
         }
         check_path(&cwd, FilesystemOperation::Enumerate, OpName::FilesGlob, ctx).await?;
-        gated(
-            OpName::FilesGlob,
-            OpArgs::Glob(req),
-            ctx,
-            local_glob(&pattern, &cwd, req.limit, &ctx.signal),
-        )
+        gated(OpName::FilesGlob, OpArgs::Glob(req), ctx, async {
+            check_identity_access(&cwd).await?;
+            local_glob(&pattern, &cwd, req.limit, &ctx.signal).await
+        })
         .await
     }
 
@@ -349,7 +352,9 @@ impl LocalFileOps {
         let path = resolve_op_path(&req.path, ctx);
         check_path(&path, FilesystemOperation::Read, OpName::FilesStat, ctx).await?;
         gated(OpName::FilesStat, OpArgs::Stat(req), ctx, async {
+            check_identity_access(&path).await?;
             let info = tokio::fs::metadata(&path).await?;
+            check_identity_access_with_identity(&path, FileIdentity::from_metadata(&info)).await?;
             if let Some(mode) = req.access {
                 check_access(&path, mode, &info).await?;
             }
@@ -378,12 +383,39 @@ impl LocalFileOps {
         )
         .await?;
         gated(OpName::FilesList, OpArgs::List(req), ctx, async {
-            let mut read_dir = tokio::fs::read_dir(&path).await?;
+            let snapshot = IdentitySnapshot::load().await?;
+            snapshot.check_path(&path).await?;
+            let walk = identity_walk(&path).await?;
+            let mut read_dir = tokio::fs::read_dir(&walk.start).await?;
             let mut entries = Vec::new();
             while let Some(dirent) = read_dir.next_entry().await? {
                 let kind = dirent.file_type().await?;
+                let name = dirent.file_name();
+                let file = resolve(&walk.start, Path::new(&name));
+                if walk.hidden(&file) {
+                    continue;
+                }
+                let mut symlink_loop = false;
+                if kind.is_symlink() {
+                    match canonicalize_filesystem_path(&file).await {
+                        Ok(target) if walk.hidden(&target) => continue,
+                        Ok(_) => {}
+                        Err(error) if is_symlink_loop_error(&error) => {
+                            symlink_loop = true;
+                        }
+                        Err(_) => continue,
+                    }
+                }
+                if !symlink_loop {
+                    match snapshot.check_path(&file).await {
+                        Ok(()) => {}
+                        Err(error) if error.code == OpErrorCode::PolicyDenied => return Err(error),
+                        Err(error) if is_symlink_loop_error(&error) => {}
+                        Err(_) => continue,
+                    }
+                }
                 entries.push(ListEntry {
-                    name: dirent.file_name().to_string_lossy().into_owned(),
+                    name: name.to_string_lossy().into_owned(),
                     entry_type: entry_type_of(kind),
                 });
             }
