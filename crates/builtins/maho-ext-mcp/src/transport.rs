@@ -419,3 +419,93 @@ impl Drop for McpTransportConnection {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    const CHILD: &str = "sleep";
+    const CHILD_ARG: &str = "600";
+
+    fn config() -> McpServerConfig {
+        McpServerConfig {
+            transport: Some(Transport::Stdio),
+            command: Some(CHILD.into()),
+            args: Some(vec![CHILD_ARG.into()]),
+            ..Default::default()
+        }
+    }
+
+    fn connection_for(server: &str, root: &std::path::Path) -> McpTransportConnection {
+        create_mcp_transport(
+            server,
+            &config(),
+            None,
+            Arc::new(Mutex::new(McpLogger::new(server, root, None).unwrap())),
+        )
+        .unwrap()
+    }
+
+    async fn materialize_client(server: &str, root: &std::path::Path) -> Arc<McpClient> {
+        let spec = McpTransportSpec::Stdio {
+            command: CHILD.into(),
+            args: vec![CHILD_ARG.into()],
+            cwd: None,
+            env: BTreeMap::new(),
+        };
+        McpClient::materialize(
+            server,
+            &spec,
+            Arc::new(Mutex::new(McpLogger::new(server, root, None).unwrap())),
+        )
+        .await
+        .unwrap()
+    }
+
+    // A stdio client whose root pid was cleared: shutdown takes the no-process branch, where close()
+    // (still waiting on the child) is capped at the 500 ms grace plus close wait.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_without_a_root_pid_caps_an_unresponsive_close_at_500_ms() {
+        let root = tempfile::tempdir().unwrap();
+        let mut client = materialize_client("cap", root.path()).await;
+        let pid = Arc::get_mut(&mut client)
+            .expect("the just-materialized client is uniquely owned")
+            .root_pid
+            .take()
+            .expect("a stdio client has a root pid");
+        let connection = connection_for("cap", root.path());
+        assert!(connection.client.set(client).is_ok());
+        let started = tokio::time::Instant::now();
+        shutdown_mcp_transport(&connection).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(500));
+        tokio::time::resume();
+        crate::process_tree::reap_process_tree(
+            pid,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(!crate::process_tree::is_process_alive(pid).await);
+    }
+
+    // A stdio client keeps the 100 ms grace before the process tree is reaped.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_with_a_root_pid_keeps_the_100_ms_grace() {
+        let root = tempfile::tempdir().unwrap();
+        let client = materialize_client("grace", root.path()).await;
+        let pid = client.root_pid.expect("a stdio client has a root pid");
+        let connection = connection_for("grace", root.path());
+        assert!(connection.client.set(client).is_ok());
+        let started = tokio::time::Instant::now();
+        shutdown_mcp_transport(&connection).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        tokio::time::resume();
+        crate::process_tree::reap_process_tree(
+            pid,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(!crate::process_tree::is_process_alive(pid).await);
+    }
+}
