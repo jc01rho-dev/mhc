@@ -13,9 +13,10 @@ pub struct HookSecretPattern {
 /// its own match (`token=$FOO,api_key=hunter2` refuses on `api_key`) and is never read as part
 /// of the value. A balanced reference that itself holds a closing delimiter (`${X}`, `{{x}}`,
 /// `[FILTERED]`) is taken whole, with any literal glued after it, so `${X}hunter2` is still one
-/// value. The exclusion is anchored to the match's OWN keyword and separator, allows one opening
-/// quote, and must consume the whole value; the token list mirrors `REFERENCE_TOKEN` in
-/// `sync/redact.ts`. A value opening with a quote or a delimiter is still screened (#11130).
+/// value. The exclusion is anchored to the match's OWN keyword and separator, allows a closing
+/// quote on the key (a quoted JSON or YAML key) and one opening quote on the value, and must
+/// consume the whole value; the token list mirrors `REFERENCE_TOKEN` in `sync/redact.ts`. A value
+/// opening with a quote or a delimiter is still screened (#11130).
 /// `[^]"'<>,})[:space:]]` — the scanner's value-tail char class as an ERE bracket expression.
 const VALUE_TAIL_ERE: &str = "[^]\"'<>,})[:space:]]";
 const BALANCED_REFERENCE: &str =
@@ -75,14 +76,14 @@ fn quoted_reference_expr() -> String {
 
 fn credential_assignment_ere() -> String {
     format!(
-        "(^|[^A-Za-z0-9_])([Bb][Ee][Aa][Rr][Ee][Rr]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Ww][Dd])[[:space:]]*[=:][[:space:]]*{}",
+        "(^|[^A-Za-z0-9_])([Bb][Ee][Aa][Rr][Ee][Rr]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Ww][Dd])[\"']?[[:space:]]*[=:][[:space:]]*{}",
         value_expr()
     )
 }
 
 fn credential_assignment_exclude() -> String {
     format!(
-        "{MATCH_START}[A-Za-z_-]+[[:space:]]*[=:][[:space:]]*{}",
+        "{MATCH_START}[A-Za-z_-]+[\"']?[[:space:]]*[=:][[:space:]]*{}",
         quoted_reference_expr()
     )
 }
@@ -349,7 +350,7 @@ secret_failed=$(
       if printf '%s' "$blob" | grep -E -q -e '(^|[^A-Za-z0-9_])AKIA[0-9A-Z]{16}([^A-Za-z0-9_]|$)'; then
         printf 'memory pre-commit: %s contains secret-like content (aws_access_key)\n' "$p"
       fi
-      if printf '%s' "$blob" | grep -E -o -e '(^|[^A-Za-z0-9_])([Bb][Ee][Aa][Rr][Ee][Rr]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Ww][Dd])[[:space:]]*[=:][[:space:]]*(([^[:space:]"'\''<>,})](\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\])?|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\]))[^]"'\''<>,})[:space:]]{0,255}|["'\''][^]"'\''<>,})[:space:]]{1,255})' | grep -E -v -i -e '^[^A-Za-z0-9_]?[A-Za-z_-]+[[:space:]]*[=:][[:space:]]*["'\'']?(process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]*\}\}|\[(redacted|filtered)\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false))$' | grep -q .; then
+      if printf '%s' "$blob" | grep -E -o -e '(^|[^A-Za-z0-9_])([Bb][Ee][Aa][Rr][Ee][Rr]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Ww][Dd])["'\'']?[[:space:]]*[=:][[:space:]]*(([^[:space:]"'\''<>,})](\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\])?|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\]))[^]"'\''<>,})[:space:]]{0,255}|["'\''][^]"'\''<>,})[:space:]]{1,255})' | grep -E -v -i -e '^[^A-Za-z0-9_]?[A-Za-z_-]+["'\'']?[[:space:]]*[=:][[:space:]]*["'\'']?(process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]*\}\}|\[(redacted|filtered)\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false))$' | grep -q .; then
         printf 'memory pre-commit: %s contains secret-like content (credential_assignment)\n' "$p"
       fi
       if printf '%s' "$blob" | grep -E -o -e '(^|[^A-Za-z0-9_])[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn][[:space:]]*:[[:space:]]*[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+(([^[:space:]"'\''<>,})](\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\])?|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\]))[^]"'\''<>,})[:space:]]{0,255}|["'\''][^]"'\''<>,})[:space:]]{1,255})' | grep -E -v -i -e '^[^A-Za-z0-9_]?authorization[[:space:]]*:[[:space:]]*bearer[[:space:]]+(([]"'\''<>,})]|["'\'']?(process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]*\}\}|\[(redacted|filtered)\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false)))$)' | grep -q .; then
