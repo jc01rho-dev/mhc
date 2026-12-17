@@ -20894,6 +20894,37 @@ async fn opening_an_interrupted_session_holds_it_for_a_person_before_session_sta
     assert!(!session.requires_human_continuation());
 }
 
+/// senpi#8500 wiring: `add_interrupted_run_hold` reads the drain hold. A person's run that ended on a provider error is
+/// held with that reason when the drain planned the change over, and with no reason when nothing planned it (a crash).
+#[tokio::test]
+async fn the_interrupted_run_hold_records_the_verdict_the_drain_hold_decides() {
+    for (planned, expected) in [
+        (true, Some(json!({ "reason": "ended_on_provider_error" }))),
+        (false, None),
+    ] {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        manager.append_message(json!({ "role": "user", "content": "go", "timestamp": 0 }));
+        manager.append_message(json!({
+            "role": "assistant", "content": [], "api": "faux", "provider": "faux", "model": "faux-1",
+            "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 } },
+            "stopReason": "error", "timestamp": 1
+        }));
+        let session = test_session_with_manager(manager);
+        session.set_continued_start(true);
+        if planned {
+            session.hold_automatic_turns();
+        }
+        session.add_interrupted_run_hold();
+        let hold = session
+            .holds()
+            .into_iter()
+            .find(|hold| hold.key == crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY)
+            .expect("interrupted-run hold");
+        assert_eq!(hold.data, expected, "planned={planned}");
+    }
+}
+
 /// senpi test/suite/regressions/5612-lifecycle-record-bounded-background.test.ts: the session's own waits builder names
 /// at most 32 open background sources, always the first 32 in custody key order, and counts the rest, so the snapshot
 /// (and the record written from it) does not grow with the run's queued deliveries.
