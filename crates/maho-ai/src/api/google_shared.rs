@@ -428,7 +428,11 @@ pub fn convert_messages(
                             ));
                         }
                         crate::types::ContentBlock::Thinking(thinking) => {
-                            // transform_messages drops foreign thinking. Empty signed parts still carry replay state.
+                            // transform_messages drops foreign thinking; never emit it unsigned here.
+                            if !is_same_provider_and_model {
+                                continue;
+                            }
+                            // Empty signed parts still carry replay state.
                             let thought_signature = resolve_thought_signature(
                                 is_same_provider_and_model,
                                 thinking.thinking_signature.as_deref(),
@@ -1668,7 +1672,7 @@ mod tests {
         assert!(!is_valid_thought_signature(Some("")));
         assert!(!is_valid_thought_signature(None));
         assert!(!is_valid_thought_signature(Some("opaque.signature")));
-        // senpi#8812: Google bytes fields also accept URL-safe base64.
+        // senpi#8813: Google bytes fields also accept URL-safe base64.
         assert!(is_valid_thought_signature(Some("-_8=")));
         assert!(is_valid_thought_signature(Some("opaque-signature")));
         assert!(!is_valid_thought_signature(Some("-_8")));

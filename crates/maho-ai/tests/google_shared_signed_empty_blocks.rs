@@ -54,7 +54,7 @@ fn signed_parts_with(turn: &Value, signature: &str) -> Vec<Value> {
         .collect()
 }
 
-// senpi#8812: foreign thinking must not become a visible reply, even with a valid-looking signature.
+// senpi#8813: foreign thinking must not become a visible reply, even with a valid-looking signature.
 #[test]
 fn keeps_only_the_visible_claude_reply_on_google_targets() {
     let claude = text_model("anthropic-messages", "anthropic", "claude");
@@ -88,7 +88,7 @@ fn keeps_only_the_visible_claude_reply_on_google_targets() {
 
 #[test]
 fn echoes_the_same_models_signed_empty_thinking_block() {
-    // senpi#8812: URL-safe base64 signatures are valid Google bytes too.
+    // senpi#8813: URL-safe base64 signatures are valid Google bytes too.
     for signature in [VALID_SIG, "-_8="] {
         let model = model("gemini-3-pro-preview");
         let contents = contents_for(
