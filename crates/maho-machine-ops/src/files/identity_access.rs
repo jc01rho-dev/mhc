@@ -3,12 +3,14 @@
 //! The identity is private key material: reading, listing, editing or overwriting it - directly, through a
 //! symlink or hard link, or by a rotation or backup sibling of its name - is `policy_denied` with
 //! `IDENTITY_FILE_REFUSED {name}`. The check is metadata only: a name is compared after canonicalization,
-//! and an opened descriptor is compared by device and inode, so no identity byte is read to decide.
+//! and an opened descriptor is compared by platform file identity, so no identity byte is read to decide.
 //!
 //! The file effect opens first and truncates only afterwards: a descriptor must be authorized before even a
 //! destructive write.
 
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -16,8 +18,9 @@ use regex::Regex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task_local;
 
-use crate::errors::MachineOpError;
+use crate::errors::{MachineOpError, OpErrorCode};
 use crate::files::bounded_realpath::is_missing_path_error;
+use crate::files::identity_walk::{mounted_directory_aliases, path_equals};
 use crate::policy::filesystem::canonicalize_filesystem_path;
 
 /// Set by the device service on every process it launches: the absolute state dir it runs with.
@@ -47,28 +50,45 @@ fn service_directory() -> Option<PathBuf> {
     SERVICE_DIRECTORY.try_with(PathBuf::clone).ok()
 }
 
-/// A home directory: `$HOME`, else the account's own.
-fn home_directory() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(home);
-    }
-    std::env::var_os("USERPROFILE")
+fn home_directory_from(
+    env_home: Option<OsString>,
+    env_userprofile: Option<OsString>,
+    os_home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let env = env_userprofile
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+        .or_else(|| env_home.filter(|value| !value.is_empty()));
+    #[cfg(not(windows))]
+    let env = env_home
+        .filter(|value| !value.is_empty())
+        .or_else(|| env_userprofile.filter(|value| !value.is_empty()));
+    env.map(PathBuf::from).or(os_home)
+}
+
+/// A home directory: `$HOME` (or `$USERPROFILE` on Windows), else the OS account's own home.
+/// Never falls back to `"."`, which would drop the account's protection and misclassify `./.omo`.
+fn home_directory() -> Option<PathBuf> {
+    home_directory_from(
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+        dirs::home_dir(),
+    )
 }
 
 /// Every spelling of an identity file for this process: the home config, the vault config, the device
 /// service state dir and the task-local service dir.
 pub fn identity_names() -> Vec<PathBuf> {
-    let home = home_directory();
-    let mut names = vec![
-        home.join(".omo").join("device-identity.json"),
-        home.join(".omo")
-            .join("device-service")
-            .join("device-identity.json"),
-        home.join(".config").join("typevault").join("identity.json"),
-    ];
+    let mut names = Vec::new();
+    if let Some(home) = home_directory() {
+        names.push(home.join(".omo").join("device-identity.json"));
+        names.push(
+            home.join(".omo")
+                .join("device-service")
+                .join("device-identity.json"),
+        );
+        names.push(home.join(".config").join("typevault").join("identity.json"));
+    }
     if let Some(xdg) = std::env::var_os(XDG_CONFIG_HOME_ENV).filter(|value| !value.is_empty()) {
         names.push(PathBuf::from(xdg).join("typevault").join("identity.json"));
     }
@@ -87,10 +107,13 @@ pub fn identity_names() -> Vec<PathBuf> {
 pub fn identity_directories() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     for name in identity_names() {
-        let dir = crate::node_path::resolve(Path::new(""), &name)
+        let Some(dir) = crate::node_path::resolve(Path::new(""), &name)
             .parent()
             .map(Path::to_path_buf)
-            .unwrap_or_default();
+            .filter(|dir| !dir.as_os_str().is_empty())
+        else {
+            continue;
+        };
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
@@ -119,7 +142,10 @@ fn variant_regexes() -> &'static (Regex, Regex, Regex) {
 }
 
 /// Whether `name` is a rotation, backup or temporary sibling of an identity file called `base`.
+/// Compared ASCII-case-insensitively so differently cased siblings on APFS/NTFS never slip past.
 fn variant(name: &str, base: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let base = base.to_ascii_lowercase();
     let device = base == "device-identity.json";
     let stem = if device {
         "device-identity"
@@ -141,49 +167,97 @@ fn variant(name: &str, base: &str) -> bool {
         || name == format!("{base}~")
 }
 
-/// Every name that must be refused for `target`, the identity files themselves, the pending file, the
-/// target's own identity-shaped spelling, and - when `include_rotations` - every rotation sibling found by
-/// directory entry (a hard link need not resemble the identity at all).
-async fn protected_names(
-    target: &Path,
-    include_rotations: bool,
+async fn read_linux_mountinfo() -> Option<String> {
+    if cfg!(target_os = "linux") {
+        tokio::fs::read_to_string("/proc/self/mountinfo").await.ok()
+    } else {
+        None
+    }
+}
+
+async fn identity_bases_with_mounts(
+    mountinfo: Option<&str>,
 ) -> Result<Vec<PathBuf>, MachineOpError> {
-    let requested = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut names: Vec<PathBuf> = Vec::new();
     let mut bases: Vec<PathBuf> = Vec::new();
     for base in identity_names() {
         if !bases.contains(&base) {
             bases.push(base);
         }
     }
-    for base in bases {
+    let Some(mountinfo) = mountinfo.filter(|text| !text.is_empty()) else {
+        return Ok(bases);
+    };
+    let originals = bases.clone();
+    for base in originals {
+        let (Some(dir), Some(file_name)) = (base.parent(), base.file_name()) else {
+            continue;
+        };
+        let canonical_dir = match canonicalize_filesystem_path(dir).await {
+            Ok(path) => path,
+            Err(error)
+                if error.code == OpErrorCode::PermissionDenied || is_symlink_loop_error(&error) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        for alias_dir in mounted_directory_aliases(&canonical_dir, mountinfo) {
+            let alias_base = alias_dir.join(file_name);
+            if !bases.contains(&alias_base) {
+                bases.push(alias_base);
+            }
+        }
+    }
+    Ok(bases)
+}
+
+/// Every name that must be refused for `target`, the identity files themselves, the pending file, the
+/// target's own identity-shaped spelling, bind-mount coordinates on Linux, and - when
+/// `include_rotations` - every rotation sibling found by directory entry (a hard link need not
+/// resemble the identity at all).
+async fn protected_names_with_mountinfo(
+    target: &Path,
+    include_rotations: bool,
+    mountinfo: Option<&str>,
+) -> Result<Vec<PathBuf>, MachineOpError> {
+    let requested_os: Option<&OsStr> = target.file_name();
+    let requested_lossy = requested_os
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut names: Vec<PathBuf> = Vec::new();
+    for base in identity_bases_with_mounts(mountinfo).await? {
         names.push(base.clone());
         let dir = base.parent().map(Path::to_path_buf).unwrap_or_default();
         let name = base
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if name == "device-identity.json" {
+        if name.eq_ignore_ascii_case("device-identity.json") {
             names.push(dir.join("device-identity.pending"));
         }
-        if variant(&requested, &name) {
-            names.push(dir.join(&requested));
+        if let Some(requested_os) = requested_os
+            && variant(&requested_lossy, &name)
+        {
+            names.push(dir.join(requested_os));
         }
         if !include_rotations {
             continue;
         }
         let mut entries = match tokio::fs::read_dir(&dir).await {
             Ok(entries) => entries,
-            Err(error) if is_missing_path_error(&error) => continue,
+            Err(error)
+                if is_missing_path_error(&error)
+                    || error.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                continue;
+            }
             Err(error) => return Err(error.into()),
         };
         while let Some(entry) = entries.next_entry().await? {
-            let entry = entry.file_name().to_string_lossy().into_owned();
-            if entry != requested && variant(&entry, &name) {
-                names.push(dir.join(entry));
+            let entry_os = entry.file_name();
+            let entry_lossy = entry_os.to_string_lossy();
+            if requested_os != Some(entry_os.as_os_str()) && variant(&entry_lossy, &name) {
+                names.push(dir.join(entry_os));
             }
         }
     }
@@ -192,69 +266,334 @@ async fn protected_names(
 
 /// Every identity-shaped name, for a native search helper that takes path globs.
 pub async fn identity_files_for_native_search() -> Result<Vec<PathBuf>, MachineOpError> {
-    protected_names(Path::new(""), true).await
+    let mountinfo = read_linux_mountinfo().await;
+    protected_names_with_mountinfo(Path::new(""), true, mountinfo.as_deref()).await
 }
 
-/// The metadata of `path`, `None` when it is missing (senpi `metadata`).
-async fn metadata(path: &Path) -> Result<Option<std::fs::Metadata>, MachineOpError> {
+/// Platform file identity: `(dev, ino)` on Unix, `(volume_serial_number, file_index)` via
+/// `GetFileInformationByHandle` on Windows. Never compared by length or timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    volume: u64,
+    index: u64,
+}
+
+impl FileIdentity {
+    #[cfg(unix)]
+    pub(crate) fn from_metadata(info: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            volume: info.dev(),
+            index: info.ino(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn from_metadata(_info: &std::fs::Metadata) -> Option<Self> {
+        None
+    }
+}
+
+#[cfg(unix)]
+async fn file_identity_of_path(path: &Path) -> Result<Option<FileIdentity>, MachineOpError> {
     match tokio::fs::metadata(path).await {
-        Ok(info) => Ok(Some(info)),
-        Err(error) if is_missing_path_error(&error) => Ok(None),
+        Ok(info) => Ok(FileIdentity::from_metadata(&info)),
+        Err(error)
+            if is_missing_path_error(&error) || error.kind() == io::ErrorKind::PermissionDenied =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error.into()),
     }
 }
 
-/// Whether two metadata describe one file on this platform.
 #[cfg(unix)]
-fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    left.dev() == right.dev() && left.ino() == right.ino()
+async fn file_identity_of_open(
+    file: &tokio::fs::File,
+) -> Result<Option<FileIdentity>, MachineOpError> {
+    let info = file.metadata().await?;
+    Ok(FileIdentity::from_metadata(&info))
 }
 
-#[cfg(not(unix))]
-fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
-    // Windows has no stable metadata identity in std (`volume_serial_number` is unstable), so a file
-    // system that does not answer with one is compared by the metadata it does expose.
-    left.is_file() == right.is_file()
-        && left.len() == right.len()
-        && left.modified().ok() == right.modified().ok()
+#[cfg(windows)]
+fn windows_identity_for_file(file: &std::fs::File) -> io::Result<FileIdentity> {
+    let info = winapi_util::file::information(file)?;
+    Ok(FileIdentity {
+        volume: info.volume_serial_number(),
+        index: info.file_index(),
+    })
+}
+
+#[cfg(windows)]
+fn windows_identity_for_path(path: &Path) -> io::Result<FileIdentity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Metadata-only access (0) with FILE_FLAG_BACKUP_SEMANTICS opens files and directories without
+    // requiring read/write rights, sharing full access so concurrent operations are unaffected.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    windows_identity_for_file(&file)
+}
+
+#[cfg(windows)]
+async fn file_identity_of_path(path: &Path) -> Result<Option<FileIdentity>, MachineOpError> {
+    let owned = path.to_path_buf();
+    let result = tokio::task::spawn_blocking(move || windows_identity_for_path(&owned))
+        .await
+        .map_err(|error| {
+            MachineOpError::new(
+                OpErrorCode::IoError,
+                format!("file identity lookup failed: {error}"),
+            )
+        })?;
+    match result {
+        Ok(identity) => Ok(Some(identity)),
+        Err(error)
+            if is_missing_path_error(&error) || error.kind() == io::ErrorKind::PermissionDenied =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(windows)]
+async fn file_identity_of_open(
+    file: &tokio::fs::File,
+) -> Result<Option<FileIdentity>, MachineOpError> {
+    let std_file = file.try_clone().await?.into_std().await;
+    let identity = tokio::task::spawn_blocking(move || windows_identity_for_file(&std_file))
+        .await
+        .map_err(|error| {
+            MachineOpError::new(
+                OpErrorCode::IoError,
+                format!("file identity lookup failed: {error}"),
+            )
+        })??;
+    Ok(Some(identity))
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn file_identity_of_path(_path: &Path) -> Result<Option<FileIdentity>, MachineOpError> {
+    Ok(None)
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn file_identity_of_open(
+    _file: &tokio::fs::File,
+) -> Result<Option<FileIdentity>, MachineOpError> {
+    Ok(None)
 }
 
 pub(crate) fn refused(name: &Path) -> MachineOpError {
     MachineOpError::policy_denied(format!("IDENTITY_FILE_REFUSED {}", name.display()))
 }
 
+pub(crate) fn is_symlink_loop_error(error: &MachineOpError) -> bool {
+    if error.code != OpErrorCode::IoError {
+        return false;
+    }
+    let lower = error.message.to_ascii_lowercase();
+    lower.contains("eloop") || lower.contains("too many levels of symbolic links")
+}
+
+struct ProtectedBase {
+    dir: PathBuf,
+    base_name: String,
+    resolved_dir: PathBuf,
+    canonical_dir: Option<PathBuf>,
+}
+
+struct ProtectedEntry {
+    name: PathBuf,
+    resolved: PathBuf,
+    canonical: Option<PathBuf>,
+    identity: Option<FileIdentity>,
+}
+
+/// One loaded view of the protected identity files (names, canonical spellings, and platform file
+/// identities), reused across every entry of a single `glob`, `list`, or `grep` call.
+pub(crate) struct IdentitySnapshot {
+    bases: Vec<ProtectedBase>,
+    entries: Vec<ProtectedEntry>,
+}
+
+impl IdentitySnapshot {
+    pub(crate) async fn load() -> Result<Self, MachineOpError> {
+        let mountinfo = read_linux_mountinfo().await;
+        Self::load_with_mountinfo(true, mountinfo.as_deref()).await
+    }
+
+    async fn load_with_mountinfo(
+        include_rotations: bool,
+        mountinfo: Option<&str>,
+    ) -> Result<Self, MachineOpError> {
+        let raw_bases = identity_bases_with_mounts(mountinfo).await?;
+        let mut bases = Vec::with_capacity(raw_bases.len());
+        let mut entries = Vec::new();
+        for base in raw_bases {
+            let dir = base.parent().map(Path::to_path_buf).unwrap_or_default();
+            let base_name = base
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let resolved_dir = crate::node_path::resolve(Path::new(""), &dir);
+            let canonical_dir = match canonicalize_filesystem_path(&dir).await {
+                Ok(path) => Some(path),
+                Err(error)
+                    if error.code == OpErrorCode::PermissionDenied
+                        || is_symlink_loop_error(&error) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            bases.push(ProtectedBase {
+                dir: dir.clone(),
+                base_name: base_name.clone(),
+                resolved_dir,
+                canonical_dir,
+            });
+            let mut dir_names = vec![base];
+            if base_name.eq_ignore_ascii_case("device-identity.json") {
+                dir_names.push(dir.join("device-identity.pending"));
+            }
+            if include_rotations {
+                match tokio::fs::read_dir(&dir).await {
+                    Ok(mut dir_entries) => {
+                        while let Some(entry) = dir_entries.next_entry().await? {
+                            let entry_os = entry.file_name();
+                            if variant(&entry_os.to_string_lossy(), &base_name) {
+                                let path = dir.join(entry_os);
+                                if !dir_names.contains(&path) {
+                                    dir_names.push(path);
+                                }
+                            }
+                        }
+                    }
+                    Err(error)
+                        if is_missing_path_error(&error)
+                            || error.kind() == io::ErrorKind::PermissionDenied => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            for name in dir_names {
+                let resolved = crate::node_path::resolve(Path::new(""), &name);
+                let canonical = match canonicalize_filesystem_path(&name).await {
+                    Ok(path) => Some(path),
+                    Err(error)
+                        if error.code == OpErrorCode::PermissionDenied
+                            || is_symlink_loop_error(&error) =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                };
+                let identity = file_identity_of_path(&name).await?;
+                entries.push(ProtectedEntry {
+                    name,
+                    resolved,
+                    canonical,
+                    identity,
+                });
+            }
+        }
+        Ok(Self { bases, entries })
+    }
+
+    async fn check_canonical(
+        &self,
+        canonical: &Path,
+        target_identity: Option<FileIdentity>,
+    ) -> Result<(), MachineOpError> {
+        if let Some(requested_os) = canonical.file_name() {
+            let requested_lossy = requested_os.to_string_lossy();
+            for base in &self.bases {
+                if !variant(&requested_lossy, &base.base_name) {
+                    continue;
+                }
+                let candidate = base.dir.join(requested_os);
+                if path_equals(&base.resolved_dir.join(requested_os), canonical)
+                    || base
+                        .canonical_dir
+                        .as_ref()
+                        .is_some_and(|dir| path_equals(&dir.join(requested_os), canonical))
+                {
+                    return Err(refused(&candidate));
+                }
+                match canonicalize_filesystem_path(&candidate).await {
+                    Ok(candidate_canonical) if path_equals(&candidate_canonical, canonical) => {
+                        return Err(refused(&candidate));
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if error.code == OpErrorCode::PermissionDenied
+                            || is_symlink_loop_error(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        for entry in &self.entries {
+            if path_equals(&entry.resolved, canonical)
+                || entry
+                    .canonical
+                    .as_ref()
+                    .is_some_and(|entry_canonical| path_equals(entry_canonical, canonical))
+            {
+                return Err(refused(&entry.name));
+            }
+            if let (Some(target_id), Some(entry_id)) = (target_identity, entry.identity)
+                && target_id == entry_id
+            {
+                return Err(refused(&entry.name));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn check_path_with_identity(
+        &self,
+        path: &Path,
+        opened: Option<FileIdentity>,
+    ) -> Result<(), MachineOpError> {
+        let canonical = canonicalize_filesystem_path(path).await?;
+        let target_identity = match opened {
+            Some(identity) => Some(identity),
+            None => file_identity_of_path(&canonical).await?,
+        };
+        self.check_canonical(&canonical, target_identity).await
+    }
+
+    pub(crate) async fn check_path(&self, path: &Path) -> Result<(), MachineOpError> {
+        self.check_path_with_identity(path, None).await
+    }
+}
+
 /// Metadata only. Volume semantics, not the platform name, decide case and aliases: the target and every
 /// protected name are canonicalized before they are compared
 /// (senpi `checkIdentityAccess(path, opened?)`).
 pub async fn check_identity_access(path: &Path) -> Result<(), MachineOpError> {
-    check_identity_access_with_metadata(path, None).await
+    check_identity_access_with_identity(path, None).await
 }
 
-pub(crate) async fn check_identity_access_with_metadata(
+pub(crate) async fn check_identity_access_with_identity(
     path: &Path,
-    opened: Option<&std::fs::Metadata>,
+    opened: Option<FileIdentity>,
 ) -> Result<(), MachineOpError> {
     let canonical = canonicalize_filesystem_path(path).await?;
-    let info = match opened {
-        Some(info) => Some(info.clone()),
-        None => metadata(&canonical).await?,
+    let target_identity = match opened {
+        Some(identity) => Some(identity),
+        None => file_identity_of_path(&canonical).await?,
     };
-    for name in protected_names(&canonical, info.is_some()).await? {
-        let resolved = crate::node_path::resolve(Path::new(""), &name);
-        if resolved == canonical
-            || (info.is_none() && canonicalize_filesystem_path(&name).await? == canonical)
-        {
-            return Err(refused(&name));
-        }
-        if let Some(info) = &info
-            && let Some(identity) = metadata(&name).await?
-            && same_file(&identity, info)
-        {
-            return Err(refused(&name));
-        }
-    }
-    Ok(())
+    let mountinfo = read_linux_mountinfo().await;
+    let snapshot =
+        IdentitySnapshot::load_with_mountinfo(target_identity.is_some(), mountinfo.as_deref())
+            .await?;
+    snapshot.check_canonical(&canonical, target_identity).await
 }
 
 /// Read a whole file as UTF-8 text, through an authorized descriptor.
@@ -317,8 +656,31 @@ pub async fn open_tool_file(
         .truncate(false)
         .open(path)
         .await?;
-    let info = file.metadata().await?;
-    match check_identity_access_with_metadata(path, Some(&info)).await {
+    let identity = file_identity_of_open(&file).await?;
+    match check_identity_access_with_identity(path, identity).await {
+        Ok(()) => Ok(file),
+        Err(error) => {
+            drop(file);
+            Err(error)
+        }
+    }
+}
+
+pub(crate) async fn open_tool_file_with_snapshot(
+    path: &Path,
+    options: ToolFileOpen,
+    snapshot: &IdentitySnapshot,
+) -> Result<tokio::fs::File, MachineOpError> {
+    snapshot.check_path(path).await?;
+    let file = tokio::fs::OpenOptions::new()
+        .read(options.read)
+        .write(options.write)
+        .create(options.create)
+        .truncate(false)
+        .open(path)
+        .await?;
+    let identity = file_identity_of_open(&file).await?;
+    match snapshot.check_path_with_identity(path, identity).await {
         Ok(()) => Ok(file),
         Err(error) => {
             drop(file);
@@ -336,4 +698,172 @@ pub async fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), MachineOpError
     file.write_all(bytes).await?;
     file.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_directory_falls_back_to_os_home_and_never_dot() {
+        assert_eq!(
+            home_directory_from(
+                Some(OsString::from("/env/home")),
+                None,
+                Some(PathBuf::from("/os/home")),
+            ),
+            Some(PathBuf::from("/env/home"))
+        );
+        assert_eq!(
+            home_directory_from(Some(OsString::new()), None, Some(PathBuf::from("/os/home")),),
+            Some(PathBuf::from("/os/home"))
+        );
+        assert_eq!(home_directory_from(None, None, None), None);
+    }
+
+    #[test]
+    fn variant_matches_rotation_backup_and_temp_siblings_case_insensitively() {
+        for name in [
+            "device-identity.pending",
+            "Device-Identity.Pending",
+            "device-identity.json.bak",
+            "device-identity.json.BAK",
+            "device-identity.json.TMP",
+            "device-identity.json.backup-1",
+            "device-identity.json.12345.tmp",
+            "device-identity.json.12345-abc.tmp",
+            "device-identity.json~",
+            "DEVICE-IDENTITY.JSON~",
+            "device-identity.old",
+            "device-identity.rotated.2",
+        ] {
+            assert!(
+                variant(name, "device-identity.json"),
+                "{name} must be classified as an identity variant"
+            );
+        }
+        assert!(variant("identity.json.BAK", "identity.json"));
+        assert!(!variant("device-identity.pending", "identity.json"));
+        assert!(!variant("settings.json", "device-identity.json"));
+        assert!(!variant(
+            "device-identity.json.notes",
+            "device-identity.json"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_identity_access_refuses_symlinked_root_even_when_file_identity_differs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_state = dir.path().join("real-state");
+        let link_state = dir.path().join("link-state");
+        std::fs::create_dir_all(&real_state).expect("create real state dir");
+        std::os::unix::fs::symlink(&real_state, &link_state).expect("symlink state dir");
+        let id_file = real_state.join("device-identity.json");
+        std::fs::write(&id_file, "secret").expect("write identity");
+
+        let stale_identity = FileIdentity {
+            volume: u64::MAX,
+            index: u64::MAX,
+        };
+        let error = with_device_identity_directory(
+            Some(link_state),
+            check_identity_access_with_identity(&id_file, Some(stale_identity)),
+        )
+        .await
+        .expect_err("canonical match must refuse even when opened metadata differs");
+        assert_eq!(error.code, OpErrorCode::PolicyDenied);
+        assert!(error.message.contains("IDENTITY_FILE_REFUSED"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_mount_alias_is_refused_before_open_when_file_is_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+        let state = base.join("state");
+        let mirror = base.join("mirror");
+        std::fs::create_dir_all(&state).expect("create state");
+        std::fs::create_dir_all(&mirror).expect("create mirror");
+        let mountinfo = format!(
+            "1 1 0:2 / / rw - rootfs rootfs rw\n\
+             25 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+             26 25 8:1 {} {} rw - ext4 /dev/sda1 rw\n",
+            state.display(),
+            mirror.display()
+        );
+        let missing_via_mirror = mirror.join("device-identity.json");
+        let missing_rotation_via_mirror = mirror.join("device-identity.json.bak");
+        with_device_identity_directory(Some(state), async {
+            let snapshot = IdentitySnapshot::load_with_mountinfo(false, Some(&mountinfo))
+                .await
+                .expect("load snapshot");
+            let err_direct = snapshot
+                .check_path(&missing_via_mirror)
+                .await
+                .expect_err("bind-mount alias must be refused before open");
+            assert_eq!(err_direct.code, OpErrorCode::PolicyDenied);
+            let err_variant = snapshot
+                .check_path(&missing_rotation_via_mirror)
+                .await
+                .expect_err("bind-mount rotation variant must be refused before open");
+            assert_eq!(err_variant.code, OpErrorCode::PolicyDenied);
+        })
+        .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn non_utf8_rotation_sibling_is_preserved_and_refused() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).expect("create state");
+        let raw_name = OsString::from_vec(b"device-identity.json.tmp.\xff".to_vec());
+        let target = state.join(&raw_name);
+        let hard = dir.path().join("innocent.txt");
+        std::fs::write(&target, "secret").expect("write non-utf8 rotation file");
+        std::fs::hard_link(&target, &hard).expect("hard link to non-utf8 rotation file");
+
+        with_device_identity_directory(Some(state), async {
+            let direct = check_identity_access(&target)
+                .await
+                .expect_err("non-utf8 rotation sibling must be refused");
+            assert_eq!(direct.code, OpErrorCode::PolicyDenied);
+            let linked = check_identity_access(&hard)
+                .await
+                .expect_err("hard link to non-utf8 rotation sibling must be refused");
+            assert_eq!(linked.code, OpErrorCode::PolicyDenied);
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_identity_directory_does_not_fail_unrelated_workspace_check() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let locked = dir.path().join("locked-state");
+        let workspace_file = dir.path().join("hello.txt");
+        std::fs::create_dir_all(&locked).expect("create locked dir");
+        std::fs::write(&workspace_file, "ok").expect("write workspace file");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let _restore = RestoreMode(locked.clone());
+        if std::fs::read_dir(&locked).is_ok() {
+            return;
+        }
+        with_device_identity_directory(Some(locked), check_identity_access(&workspace_file))
+            .await
+            .expect("unrelated workspace file must not fail on another account's 0000 dir");
+    }
 }

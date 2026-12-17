@@ -15,8 +15,8 @@ use crate::errors::{MachineOpError, OpErrorCode};
 use crate::files::glob::local_glob;
 use crate::files::grep::local_grep;
 use crate::files::identity_access::{
-    ToolFileOpen, check_identity_access, check_identity_access_with_metadata, open_tool_file,
-    write_whole,
+    FileIdentity, IdentitySnapshot, ToolFileOpen, check_identity_access,
+    check_identity_access_with_identity, is_symlink_loop_error, open_tool_file, write_whole,
 };
 use crate::files::identity_walk::identity_walk;
 use crate::files::path_lock::acquire_file_mutation_lock;
@@ -226,6 +226,7 @@ impl LocalFileOps {
             &path,
             ctx,
             gated(OpName::FilesWrite, OpArgs::Write(req), ctx, async {
+                check_identity_access(&path).await?;
                 if req.create_parent_dirs
                     && let Some(parent) = path.parent()
                 {
@@ -310,11 +311,7 @@ impl LocalFileOps {
         check_path(&cwd, FilesystemOperation::Enumerate, OpName::FilesGlob, ctx).await?;
         gated(OpName::FilesGlob, OpArgs::Glob(req), ctx, async {
             check_identity_access(&cwd).await?;
-            let result = local_glob(&pattern, &cwd, req.limit, &ctx.signal).await?;
-            for entry in &result.entries {
-                check_identity_access(&resolve(&cwd, &entry.path)).await?;
-            }
-            Ok(result)
+            local_glob(&pattern, &cwd, req.limit, &ctx.signal).await
         })
         .await
     }
@@ -357,10 +354,10 @@ impl LocalFileOps {
         gated(OpName::FilesStat, OpArgs::Stat(req), ctx, async {
             check_identity_access(&path).await?;
             let info = tokio::fs::metadata(&path).await?;
+            check_identity_access_with_identity(&path, FileIdentity::from_metadata(&info)).await?;
             if let Some(mode) = req.access {
                 check_access(&path, mode, &info).await?;
             }
-            check_identity_access_with_metadata(&path, Some(&info)).await?;
             Ok(StatResult {
                 path: path.clone(),
                 entry_type: entry_type_of(info.file_type()),
@@ -386,21 +383,37 @@ impl LocalFileOps {
         )
         .await?;
         gated(OpName::FilesList, OpArgs::List(req), ctx, async {
-            check_identity_access(&path).await?;
+            let snapshot = IdentitySnapshot::load().await?;
+            snapshot.check_path(&path).await?;
             let walk = identity_walk(&path).await?;
-            let mut read_dir = tokio::fs::read_dir(&path).await?;
+            let mut read_dir = tokio::fs::read_dir(&walk.start).await?;
             let mut entries = Vec::new();
             while let Some(dirent) = read_dir.next_entry().await? {
                 let kind = dirent.file_type().await?;
                 let name = dirent.file_name();
                 let file = resolve(&walk.start, Path::new(&name));
-                if walk.hidden(&file)
-                    || (kind.is_symlink()
-                        && walk.hidden(&canonicalize_filesystem_path(&file).await?))
-                {
+                if walk.hidden(&file) {
                     continue;
                 }
-                check_identity_access(&file).await?;
+                let mut symlink_loop = false;
+                if kind.is_symlink() {
+                    match canonicalize_filesystem_path(&file).await {
+                        Ok(target) if walk.hidden(&target) => continue,
+                        Ok(_) => {}
+                        Err(error) if is_symlink_loop_error(&error) => {
+                            symlink_loop = true;
+                        }
+                        Err(_) => continue,
+                    }
+                }
+                if !symlink_loop {
+                    match snapshot.check_path(&file).await {
+                        Ok(()) => {}
+                        Err(error) if error.code == OpErrorCode::PolicyDenied => return Err(error),
+                        Err(error) if is_symlink_loop_error(&error) => {}
+                        Err(_) => continue,
+                    }
+                }
                 entries.push(ListEntry {
                     name: name.to_string_lossy().into_owned(),
                     entry_type: entry_type_of(kind),

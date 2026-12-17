@@ -9,6 +9,7 @@ use regex::Regex;
 
 use crate::cancel::CancellationToken;
 use crate::errors::{MachineOpError, OpErrorCode};
+use crate::files::identity_access::{IdentitySnapshot, is_symlink_loop_error};
 use crate::files::identity_walk::{identity_walk, walked};
 use crate::policy::filesystem::canonicalize_filesystem_path;
 use crate::types::{GlobEntry, GlobResult};
@@ -127,6 +128,7 @@ pub async fn local_glob_guarded(
     let mut entries: Vec<GlobEntry> = Vec::new();
     let mut pending = VecDeque::from([search_path.to_path_buf()]);
     let walk = identity_walk(search_path).await?;
+    let snapshot = IdentitySnapshot::load().await?;
     tokio::fs::metadata(search_path).await?;
     'walk: while entries.len() < effective_limit {
         let Some(dir) = pending.pop_front() else {
@@ -150,8 +152,16 @@ pub async fn local_glob_guarded(
             let Ok(kind) = dirent.file_type().await else {
                 continue;
             };
-            if kind.is_symlink() && walk.hidden(&canonicalize_filesystem_path(&full).await?) {
-                continue;
+            let mut symlink_loop = false;
+            if kind.is_symlink() {
+                match canonicalize_filesystem_path(&full).await {
+                    Ok(target) if walk.hidden(&target) => continue,
+                    Ok(_) => {}
+                    Err(error) if is_symlink_loop_error(&error) => {
+                        symlink_loop = true;
+                    }
+                    Err(_) => continue,
+                }
             }
             let candidate = if match_basename {
                 name.to_string_lossy().into_owned()
@@ -159,6 +169,14 @@ pub async fn local_glob_guarded(
                 relative_slash_path(search_path, &full)
             };
             if matcher.is_match(&candidate) {
+                if !symlink_loop {
+                    match snapshot.check_path(&full).await {
+                        Ok(()) => {}
+                        Err(error) if error.code == OpErrorCode::PolicyDenied => return Err(error),
+                        Err(error) if is_symlink_loop_error(&error) => {}
+                        Err(_) => continue,
+                    }
+                }
                 entries.push(GlobEntry { path: full.clone() });
                 if entries.len() >= effective_limit {
                     break 'walk;

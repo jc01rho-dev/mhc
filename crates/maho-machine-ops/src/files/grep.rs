@@ -10,7 +10,7 @@ use tokio::io::AsyncReadExt;
 use crate::cancel::CancellationToken;
 use crate::errors::{MachineOpError, OpErrorCode};
 use crate::files::glob::WALK_SKIP;
-use crate::files::identity_access::{ToolFileOpen, check_identity_access, open_tool_file};
+use crate::files::identity_access::{IdentitySnapshot, ToolFileOpen, open_tool_file_with_snapshot};
 use crate::files::identity_walk::{IdentityWalk, identity_walk, walked};
 use crate::files::privacy_protected::WalkGuard;
 use crate::types::{GrepMatch, GrepResult};
@@ -104,9 +104,10 @@ pub async fn local_grep_guarded(
             "limit must be a positive integer",
         ));
     }
-    let info = tokio::fs::metadata(root).await?;
-    check_identity_access(root).await?;
+    let snapshot = IdentitySnapshot::load().await?;
+    snapshot.check_path(root).await?;
     let walk = identity_walk(root).await?;
+    let info = tokio::fs::metadata(root).await?;
     let files = if info.is_file() {
         if info.len() > read_max_bytes {
             return Err(read_limit_error(root, info.len(), read_max_bytes));
@@ -125,7 +126,8 @@ pub async fn local_grep_guarded(
         if signal.is_cancelled() {
             return Err(MachineOpError::aborted());
         }
-        let mut handle = open_tool_file(&file, ToolFileOpen::read()).await?;
+        let mut handle =
+            open_tool_file_with_snapshot(&file, ToolFileOpen::read(), &snapshot).await?;
         if file != root && handle.metadata().await?.len() > read_max_bytes {
             continue;
         }
