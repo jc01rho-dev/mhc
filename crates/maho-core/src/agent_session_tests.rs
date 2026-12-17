@@ -16989,9 +16989,20 @@ fn a_typed_assistant_stream_keeps_one_recovery_carrier() {
             streaming: Some(true),
         })
         .expect("start mints");
+    let partial = maho_ai::providers::faux::faux_assistant_message("reply", Default::default());
+    let update = session
+        .observe_recovery(&maho_agent::types::AgentEvent::MessageUpdate {
+            message: message.clone(),
+            assistant_message_event: maho_ai::types::AssistantMessageEvent::Done {
+                reason: maho_ai::types::DoneReason::Stop,
+                message: partial,
+            },
+        })
+        .expect("update carries the start carrier");
     let end = session
         .observe_recovery(&maho_agent::types::AgentEvent::MessageEnd { message })
         .expect("end carries");
+    assert_eq!(start, update);
     assert_eq!(start, end);
     assert_eq!(start.epoch, "epoch-1");
 }

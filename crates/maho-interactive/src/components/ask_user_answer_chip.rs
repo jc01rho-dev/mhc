@@ -259,9 +259,13 @@ mod tests {
         let history = vec![
             serde_json::json!({"type": "message", "customType": ASK_USER_QUESTION_ENTRY, "data": {"requestId": "r1", "headers": ["Wrong"]}}),
             ask("r1", &["First"]),
-            serde_json::json!({"type": "custom_message", "customType": ASK_USER_QUESTION_ENTRY, "data": {"requestId": "r1", "headers": ["Late"]}}),
             ask("r2", &["Other"]),
             ask("r1", &["Second", "Third"]),
+            // Non-custom decoys after the newest custom match: the newest-first scan must skip
+            // them, so only the final `custom` entry above can win for `r1`.
+            serde_json::json!({"type": "custom_message", "customType": ASK_USER_QUESTION_ENTRY, "data": {"requestId": "r1", "headers": ["Late"]}}),
+            // No `custom` match for `r3`: both views must ignore this decoy and return empty.
+            serde_json::json!({"type": "message", "customType": ASK_USER_QUESTION_ENTRY, "data": {"requestId": "r3", "headers": ["Decoy"]}}),
             serde_json::json!({"type": "model_change"}),
         ];
         let custom: Vec<Value> = history
