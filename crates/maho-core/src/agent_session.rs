@@ -8963,11 +8963,15 @@ impl AgentSession {
 
     fn add_interrupted_run_hold(&self) {
         let branch = self.with_session_manager(|manager| manager.current_branch());
-        let data = crate::host_restart_continuation::restart_hold_data(
-            self.continued_start.load(Ordering::SeqCst),
-            &branch,
-        );
-        lock(&self.engine_turn_hold).add_hold(
+        // The drain hold says the superseded generation changed over on purpose, so a run a person started continues
+        // on the successor too (senpi#8500). One lock covers reading it and adding the hold it decides.
+        let continued = self.continued_start.load(Ordering::SeqCst);
+        let mut holds = lock(&self.engine_turn_hold);
+        let planned = holds
+            .get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
+            .is_some();
+        let data = crate::host_restart_continuation::restart_hold_data(continued, &branch, planned);
+        holds.add_hold(
             crate::engine_turn_hold::HoldKind::SessionHold,
             Some(crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY),
             data,
@@ -9962,6 +9966,11 @@ impl AgentSession {
         let required_compaction_error = self.state().required_compaction_admission_error.take();
         session_work.release();
         drop(_admission);
+        // senpi `prompt()` calls `releaseStart` before the run starts, so input submitted while
+        // `agent_settled` handlers run claims and starts its own turn. Held across the settle, the
+        // claim makes a Steer/FollowUp prompt look like it is joining a pending start: it is queued
+        // with no run left to drain it, and the turn never starts.
+        drop(_prompt_start);
         heap_future(|| self.emit_agent_settled()).await;
         // senpi `_promptAgent`: the stored admission rejection surfaces as the prompt rejecting.
         if let Some(error) = required_compaction_error {

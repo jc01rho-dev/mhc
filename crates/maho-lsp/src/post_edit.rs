@@ -1,6 +1,6 @@
 //! Post-edit LSP diagnostics: after `write`/`edit`/`apply_patch`, report errors in the touched files.
 use crate::hooks::{HookFuture, Mutation, PostMutationHook};
-use crate::tools::LspTools;
+use crate::tools::{LspTools, in_file_order};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -86,17 +86,22 @@ impl PostMutationHook for LspDiagnosticsHook {
             if !MUTATION_TOOLS.contains(&mutation.tool_name.as_str()) {
                 return None;
             }
+            // PERF-DIVERGENCE(pi-lsp-client src/lsp/post-edit-diagnostics.ts): checks one file at
+            // a time; this port keeps up to DIAGNOSTICS_CONCURRENCY files in flight and appends
+            // the blocks in file order.
+            let reports = in_file_order(mutation.files.len(), |index| {
+                let file = &mutation.files[index];
+                let tools = &self.tools;
+                let cwd = &mutation.cwd;
+                async move { tools.diagnostics(cwd, file, Some("error")).await }
+            })
+            .await;
             let mut blocks = String::new();
-            for file in &mutation.files {
-                let report = match self
-                    .tools
-                    .diagnostics(&mutation.cwd, file, Some("error"))
-                    .await
-                {
-                    Ok(output) => output.text,
-                    Err(_) => continue,
+            for (file, report) in mutation.files.iter().zip(reports) {
+                let Ok(output) = report else {
+                    continue;
                 };
-                let report = report.trim();
+                let report = output.text.trim();
                 if !is_clean(report) {
                     blocks.push_str(&error_block(file, report));
                 }
