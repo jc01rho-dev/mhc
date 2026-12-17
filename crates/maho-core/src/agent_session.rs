@@ -18128,10 +18128,13 @@ impl AgentSession {
         };
         let mut cache_friendly = None;
         if crate::experimental::are_experimental_features_enabled() {
-            let (tools, state_messages) = self
-                .agent
-                .with_state(|state| (state.tools().to_vec(), state.messages().to_vec()));
-            let system_prompt = self.agent.system_prompt();
+            let (system_prompt, tools, state_messages) = self.agent.with_state(|state| {
+                (
+                    state.system_prompt.clone(),
+                    state.tools().to_vec(),
+                    state.messages().to_vec(),
+                )
+            });
             let build_source_context = |messages: Vec<AgentMessage>| {
                 let context = maho_agent::types::AgentContext {
                     declared_tools: None,

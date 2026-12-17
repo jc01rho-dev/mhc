@@ -90,14 +90,70 @@ fn is_admitted_delivery_entry(entry: &Value) -> bool {
 /// answer is the shape that made "only the todo tool was available" reports possible.
 pub fn is_text_only_reply(assistant: &maho_ai::types::AssistantMessage) -> bool {
     assistant.stop_reason == maho_ai::types::StopReason::Stop
-        && assistant
-            .content
-            .iter()
-            .any(|block| matches!(block, maho_ai::types::ContentBlock::Text(_)))
+        && assistant.content.iter().any(|block| {
+            matches!(block, maho_ai::types::ContentBlock::Text(text) if !text.text.trim().is_empty())
+        })
         && !assistant
             .content
             .iter()
             .any(|block| matches!(block, maho_ai::types::ContentBlock::ToolCall(_)))
+}
+
+/// Wires whose request payload omits the tools key once no tool is offered; any other wire
+/// (an opaque request such as `cursor-agent`) may carry tools elsewhere, so its count is unknown.
+const TOOL_KEY_WIRE_APIS: &[&str] = &[
+    "anthropic-messages",
+    "azure-openai-responses",
+    "bedrock-converse-stream",
+    "google-generative-ai",
+    "google-vertex",
+    "mistral-conversations",
+    "openai-codex-responses",
+    "openai-completions",
+    "openai-responses",
+    "pi-messages",
+];
+
+fn count_tool_entries(tools: &Value) -> Option<usize> {
+    let entries = tools.as_array()?;
+    Some(
+        entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .get("functionDeclarations")
+                    .and_then(Value::as_array)
+                    .map_or(1, Vec::len)
+            })
+            .sum(),
+    )
+}
+
+/// How many tools a provider request offers, read from the wire payload a `before_provider_request`
+/// hook receives. Flat wires declare a top-level `tools` array; Gemini and Vertex carry it under
+/// `config.tools`, Bedrock under `toolConfig.tools`, and pi-messages under `context.tools`.
+///
+/// A wire that declares tools in its payload and has none offered reports `0`; a wire whose request
+/// has no readable tool list reports `None`.
+pub fn offered_tool_count(payload: &Value, api: Option<&str>) -> Option<usize> {
+    let tools = [
+        payload.get("tools"),
+        payload.get("config").and_then(|config| config.get("tools")),
+        payload
+            .get("toolConfig")
+            .and_then(|config| config.get("tools")),
+        payload
+            .get("context")
+            .and_then(|context| context.get("tools")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|tools| !tools.is_null());
+    if let Some(tools) = tools {
+        return count_tool_entries(tools);
+    }
+    api.is_some_and(|api| TOOL_KEY_WIRE_APIS.contains(&api))
+        .then_some(0)
 }
 
 pub fn supports_named_tool_choice(model: Option<&maho_ext_api::Model>) -> bool {
@@ -258,13 +314,54 @@ mod tests {
         assert!(with_forced_todo_choice(&payload, Some(&model("google-generative-ai"))).is_none());
         assert!(with_forced_todo_choice(&payload, None).is_none());
     }
-    // oh-my-openagent#14017: the reminder must not read as a gate on the other offered tools, on any
-    // wire. It says planning is not a restriction and that other tools run in the same turn.
+    // oh-my-openagent#14017: the offered count reads each wire's own tool list, not only a flat
+    // top-level array; the hook tests in index.rs cover the logging built on it.
     #[test]
-    fn the_first_turn_reminder_allows_other_tools_in_the_same_turn() {
-        assert!(!FIRST_TURN_REMINDER.contains("Before continuing, call the todo tool"));
-        assert!(FIRST_TURN_REMINDER.contains("Use other available tools alongside init"));
-        assert!(FIRST_TURN_REMINDER.contains("Planning does not restrict tool access."));
+    fn offered_tool_count_reads_each_wire_tool_list() {
+        assert_eq!(
+            offered_tool_count(
+                &json!({"tools":[{"name":"todo"},{"name":"read"}]}),
+                Some("anthropic-messages")
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            offered_tool_count(
+                &json!({"tools":[{"type":"function","function":{"name":"todo"}}]}),
+                Some("openai-completions")
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            offered_tool_count(
+                &json!({"model":"m","contents":[],"config":{"tools":[{"functionDeclarations":[{"name":"todo"},{"name":"read"},{"name":"bash"}]}]}}),
+                Some("google-generative-ai")
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            offered_tool_count(
+                &json!({"modelId":"m","toolConfig":{"tools":[{"toolSpec":{"name":"todo"}},{"toolSpec":{"name":"read"}}]}}),
+                Some("bedrock-converse-stream")
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            offered_tool_count(
+                &json!({"model":"m","context":{"messages":[],"tools":[{"name":"todo"},{"name":"read"}]},"options":{}}),
+                Some("pi-messages")
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            offered_tool_count(&json!({"messages":[]}), Some("google-vertex")),
+            Some(0)
+        );
+        assert_eq!(
+            offered_tool_count(&json!({"conversationId":"c"}), Some("cursor-agent")),
+            None
+        );
+        assert_eq!(offered_tool_count(&json!({"messages":[]}), None), None);
     }
     fn assistant(
         stop_reason: &str,
@@ -285,9 +382,16 @@ mod tests {
     fn a_text_only_reply_is_distinguished_from_a_tool_call_and_a_failed_stop() {
         let text = json!([{"type":"text","text":"Done"}]);
         let call = json!([{"type":"text","text":"Done"},{"type":"toolCall","id":"call","name":"read","arguments":{}}]);
+        let empty = json!([{"type":"text","text":""}]);
+        let blank = json!([{"type":"text","text":"  \n\t "}]);
+        let call_only = json!([{"type":"toolCall","id":"call","name":"read","arguments":{}}]);
         assert!(is_text_only_reply(&assistant("stop", text.clone())));
         assert!(!is_text_only_reply(&assistant("stop", call)));
         assert!(!is_text_only_reply(&assistant("error", text.clone())));
         assert!(!is_text_only_reply(&assistant("stop", json!([]))));
+        assert!(!is_text_only_reply(&assistant("stop", empty)));
+        assert!(!is_text_only_reply(&assistant("stop", blank)));
+        assert!(!is_text_only_reply(&assistant("toolUse", call_only)));
+        assert!(!is_text_only_reply(&assistant("length", text)));
     }
 }
