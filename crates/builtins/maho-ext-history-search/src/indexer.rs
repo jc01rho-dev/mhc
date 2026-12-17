@@ -148,6 +148,9 @@ fn parse_file(path: &Path, text: &str) -> Vec<HistoryEntry> {
             cwd: cwd.into(),
             timestamp,
         });
+        if entries.len() >= MAX_ENTRIES {
+            break;
+        }
     }
     entries
 }
@@ -163,20 +166,21 @@ pub fn index_sessions(root: &Path) -> io::Result<Vec<HistoryEntry>> {
     }
     discovered.sort_by(|(left, _), (right, _)| right.file_name().cmp(&left.file_name()));
     let mut entries = Vec::new();
+    let mut visited: HashSet<&Path> = HashSet::new();
     for (path, meta) in &discovered {
         let parsed = file_entries(path, meta)?;
+        visited.insert(path.as_path());
         entries.extend(parsed.iter().take(MAX_ENTRIES - entries.len()).cloned());
         if entries.len() >= MAX_ENTRIES {
             break;
         }
     }
-    // Drop cached files under this root that no longer exist so the cache cannot grow without
-    // bound as sessions are deleted.
-    let present: HashSet<&Path> = discovered.iter().map(|(path, _)| path.as_path()).collect();
+    // Drop cached files under this root that this scan did not visit: deleted files and files
+    // pushed past the MAX_ENTRIES window, so the cache cannot grow without bound.
     FILE_CACHE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .retain(|path, _| !path.starts_with(root) || present.contains(path.as_path()));
+        .retain(|path, _| !path.starts_with(root) || visited.contains(path.as_path()));
     let mut unique: Vec<HistoryEntry> = Vec::new();
     let mut positions: HashMap<String, usize> = HashMap::new();
     for entry in entries {
@@ -191,4 +195,192 @@ pub fn index_sessions(root: &Path) -> io::Result<Vec<HistoryEntry>> {
     }
     unique.sort_by_key(|entry| std::cmp::Reverse(entry.timestamp));
     Ok(unique)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    fn mtime(seconds: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+    fn set_modified(path: &Path, modified: SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open for mtime")
+            .set_modified(modified)
+            .expect("set mtime");
+    }
+    fn write_file(root: &Path, name: &str, texts: &[(&str, i64)]) -> PathBuf {
+        fs::create_dir_all(root).expect("mkdir");
+        let mut lines = vec![json!({"type": "session", "id": name, "cwd": "/repo"}).to_string()];
+        for (text, time) in texts {
+            lines.push(
+                json!({
+                    "type": "message",
+                    "timestamp": chrono::DateTime::from_timestamp_millis(*time)
+                        .expect("timestamp")
+                        .to_rfc3339(),
+                    "message": {"role": "user", "content": [{"type": "text", "text": text}]}
+                })
+                .to_string(),
+            );
+        }
+        let path = root.join(name);
+        fs::write(&path, lines.join("\n")).expect("fixture");
+        path
+    }
+    fn cached_meta(path: &Path) -> Option<(SystemTime, u64)> {
+        FILE_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+            .map(|cached| (cached.modified, cached.len))
+    }
+    fn cached_paths_under(root: &Path) -> Vec<PathBuf> {
+        let cache = FILE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut paths: Vec<PathBuf> = cache
+            .keys()
+            .filter(|path| path.starts_with(root))
+            .cloned()
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn reuses_cached_entries_for_unchanged_files() {
+        let root = tempfile::tempdir().expect("root");
+        let a = write_file(root.path(), "a.jsonl", &[("alpha", 1)]);
+        let b = write_file(root.path(), "b.jsonl", &[("beta", 2)]);
+        set_modified(&a, mtime(1_700_000_000));
+        set_modified(&b, mtime(1_700_000_000));
+        let first = file_entries(&a, &fs::metadata(&a).expect("meta")).expect("first read");
+        let repeated = file_entries(&a, &fs::metadata(&a).expect("meta")).expect("repeat read");
+        assert!(Arc::ptr_eq(&first, &repeated));
+        index_sessions(root.path()).expect("first scan");
+        let after_scan = file_entries(&a, &fs::metadata(&a).expect("meta")).expect("after scan");
+        assert!(Arc::ptr_eq(&first, &after_scan));
+        write_file(root.path(), "b.jsonl", &[("beta", 2), ("gamma", 3)]);
+        set_modified(&b, mtime(1_700_000_060));
+        index_sessions(root.path()).expect("second scan");
+        let after_sibling_edit =
+            file_entries(&a, &fs::metadata(&a).expect("meta")).expect("after sibling edit");
+        assert!(Arc::ptr_eq(&first, &after_sibling_edit));
+    }
+
+    #[test]
+    fn deleted_file_is_evicted_and_other_roots_survive() {
+        let root = tempfile::tempdir().expect("root");
+        let other = tempfile::tempdir().expect("other");
+        let a = write_file(root.path(), "a.jsonl", &[("alpha", 1)]);
+        let b = write_file(root.path(), "b.jsonl", &[("beta", 2)]);
+        let c = write_file(other.path(), "c.jsonl", &[("gamma", 3)]);
+        index_sessions(root.path()).expect("index root");
+        index_sessions(other.path()).expect("index other");
+        assert_eq!(cached_paths_under(root.path()), vec![a.clone(), b.clone()]);
+        assert_eq!(cached_paths_under(other.path()), vec![c.clone()]);
+        fs::remove_file(&b).expect("remove");
+        index_sessions(root.path()).expect("reindex root");
+        assert_eq!(cached_paths_under(root.path()), vec![a]);
+        assert_eq!(cached_paths_under(other.path()), vec![c]);
+    }
+
+    #[test]
+    fn file_pushed_outside_entry_window_is_evicted_from_cache() {
+        let root = tempfile::tempdir().expect("root");
+        let stale = write_file(root.path(), "a.jsonl", &[("alpha", 1)]);
+        index_sessions(root.path()).expect("index stale");
+        assert_eq!(cached_paths_under(root.path()), vec![stale]);
+        let prompts: Vec<String> = (0..MAX_ENTRIES)
+            .map(|index| format!("bulk {index}"))
+            .collect();
+        let texts: Vec<(&str, i64)> = prompts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| (text.as_str(), i64::try_from(index).expect("small index")))
+            .collect();
+        let bulk = write_file(root.path(), "bulk.jsonl", &texts);
+        let result = index_sessions(root.path()).expect("index bulk");
+        assert_eq!(result.len(), MAX_ENTRIES);
+        assert_eq!(cached_paths_under(root.path()), vec![bulk]);
+    }
+
+    #[test]
+    fn rereads_file_when_only_mtime_changes() {
+        let root = tempfile::tempdir().expect("root");
+        let path = write_file(root.path(), "a.jsonl", &[("alpha", 1)]);
+        let first_modified = mtime(1_700_000_000);
+        set_modified(&path, first_modified);
+        let first_meta = fs::metadata(&path).expect("first meta");
+        assert_eq!(first_meta.modified().expect("mtime"), first_modified);
+        let first = file_entries(&path, &first_meta).expect("first read");
+        assert_eq!(first.first().expect("first entry").text, "alpha");
+        write_file(root.path(), "a.jsonl", &[("omega", 1)]);
+        let second_modified = mtime(1_700_000_060);
+        set_modified(&path, second_modified);
+        let second_meta = fs::metadata(&path).expect("second meta");
+        assert_eq!(second_meta.len(), first_meta.len());
+        assert_eq!(second_meta.modified().expect("mtime"), second_modified);
+        let second = file_entries(&path, &second_meta).expect("second read");
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second.first().expect("second entry").text, "omega");
+        assert_eq!(
+            cached_meta(&path),
+            Some((second_modified, second_meta.len()))
+        );
+    }
+
+    #[test]
+    fn rereads_file_when_only_len_changes() {
+        let root = tempfile::tempdir().expect("root");
+        let path = write_file(root.path(), "a.jsonl", &[("alpha", 1)]);
+        let modified = mtime(1_700_000_000);
+        set_modified(&path, modified);
+        let first_meta = fs::metadata(&path).expect("first meta");
+        let first = file_entries(&path, &first_meta).expect("first read");
+        assert_eq!(first.len(), 1);
+        write_file(root.path(), "a.jsonl", &[("alpha", 1), ("beta", 2)]);
+        set_modified(&path, modified);
+        let second_meta = fs::metadata(&path).expect("second meta");
+        assert_eq!(second_meta.modified().expect("mtime"), modified);
+        assert_ne!(second_meta.len(), first_meta.len());
+        let second = file_entries(&path, &second_meta).expect("second read");
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second.len(), 2);
+        assert_eq!(cached_meta(&path), Some((modified, second_meta.len())));
+    }
+
+    #[test]
+    fn parse_file_stops_at_max_entries() {
+        let count = MAX_ENTRIES + 3;
+        let mut lines = vec![json!({"type": "session", "id": "bulk", "cwd": "/repo"}).to_string()];
+        for index in 0..count {
+            lines.push(
+                json!({
+                    "type": "message",
+                    "timestamp": chrono::DateTime::from_timestamp_millis(
+                        i64::try_from(index).expect("small index")
+                    )
+                    .expect("timestamp")
+                    .to_rfc3339(),
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": format!("prompt {index}")}]
+                    }
+                })
+                .to_string(),
+            );
+        }
+        let entries = parse_file(Path::new("bulk.jsonl"), &lines.join("\n"));
+        assert_eq!(entries.len(), MAX_ENTRIES);
+        assert_eq!(
+            entries.first().expect("newest").text,
+            format!("prompt {}", count - 1)
+        );
+        assert_eq!(entries.last().expect("oldest").text, "prompt 3");
+    }
 }
