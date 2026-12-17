@@ -18642,6 +18642,9 @@ impl AgentSession {
     // deep-clone the whole agent state and then the transcript for each of these reads. Resident
     // tokens are hydrated on the one message returned, so the value is identical.
     fn last_runtime_assistant(&self) -> Option<AssistantMessage> {
+        // Read before the list: a hydration stores `false` only after it set the hydrated list, so a
+        // flag that was still set when the read began may cover a copy taken before that `set`.
+        let tokenized = self.runtime_messages_tokenized.load(Ordering::SeqCst);
         let (latest, empty) = self.agent.with_messages(|messages| {
             (
                 messages
@@ -18652,7 +18655,7 @@ impl AgentSession {
                 messages.is_empty(),
             )
         });
-        if !self.runtime_messages_tokenized.load(Ordering::SeqCst) {
+        if !(tokenized || self.runtime_messages_tokenized.load(Ordering::SeqCst)) {
             return latest
                 .as_ref()
                 .and_then(AgentMessage::as_assistant)
@@ -20412,15 +20415,24 @@ impl AgentSession {
             options.signal,
             on_update,
         );
+        // Whether the tool's future was ever polled: an abort that lands before its first poll drops
+        // it unstarted, so the grace never starts a cancelled tool.
+        let mut started = false;
         let mut result = if let Some(signal) = execution_signal {
             tokio::select! {
                 biased;
                 () = signal.cancelled() => {
-                    let _ = tokio::time::timeout(TOOL_CANCEL_GRACE, &mut execution).await;
+                    if started {
+                        // Only the tool's own cancellation is awaited; its result is discarded.
+                        let _ = tokio::time::timeout(TOOL_CANCEL_GRACE, &mut execution).await;
+                    }
                     return Err(ExecuteToolError { code: "blocked".into(), tool_name: tool_name.into(),
                         message: "Tool execution cancelled".into(), active_tools });
                 }
-                result = &mut execution => result,
+                result = std::future::poll_fn(|context| {
+                    started = true;
+                    execution.as_mut().poll(context)
+                }) => result,
             }
         } else { execution.await };
         if let Some(stage) = &stage {
