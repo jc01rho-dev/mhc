@@ -231,7 +231,7 @@ fn visit_allowlists(value: &Value, at: &[String], issue_paths: &mut Vec<String>)
     }
     for (key, child) in map {
         if key.as_str() == "profiles" {
-            if let Some(Value::Object(profiles)) = child {
+            if let Value::Object(profiles) = child {
                 let mut replaced = Map::new();
                 for (name, profile) in profiles {
                     let mut child_at = at.to_vec();
