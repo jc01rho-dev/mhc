@@ -1107,3 +1107,84 @@ async fn acceptance_25_extra_tool_checks() {
     e.push(S, &pool, items(&["a"])).unwrap();
     assert_eq!(fake.s().started[0].1.tools, vec!["lookup".to_owned()]);
 }
+
+// ---- extra-tool bridge (§6) -------------------------------------------------------------------
+
+mod bridge_calls {
+    use super::*;
+    use crate::bridge::{self, CallRequest, CallResponse};
+
+    fn granting_pool(dir: &tempfile::TempDir) -> (PoolEngine, Arc<Fake>, String) {
+        let fake = Fake::with(|s| {
+            s.catalog = ToolCatalog {
+                parent: vec!["lookup".into()],
+                worker: Vec::new(),
+                denied: Vec::new(),
+            }
+        });
+        let e = engine(dir, &fake);
+        let ok = call(
+            &e,
+            &parent(),
+            json!({"op": "create", "name": "t", "agent": {"category": "quick", "prompt": "go"}, "tools": ["lookup"]}),
+        );
+        assert!(!ok.is_error, "{}", ok.text);
+        let pool = ok.details["pool_id"].as_str().unwrap().to_owned();
+        e.push(S, &pool, items(&["a"])).unwrap();
+        (e, fake, pool)
+    }
+
+    #[tokio::test]
+    async fn blocking_runs_file_work_off_the_calling_thread() {
+        let caller = std::thread::current().id();
+        let worker = bridge::blocking(|| {
+            Ok::<_, std::io::Error>((std::thread::current().id(), std::fs::read_dir(".")?.count()))
+        })
+        .await
+        .unwrap();
+        assert_ne!(worker.0, caller);
+        let failed = bridge::blocking(|| Err::<(), _>(std::io::Error::other("disk gone"))).await;
+        assert_eq!(failed.unwrap_err().to_string(), "disk gone");
+        let panicked = bridge::blocking::<()>(|| panic!("boom")).await;
+        assert!(panicked.is_err());
+    }
+
+    #[tokio::test]
+    async fn serve_once_answers_a_request_file_through_the_blocking_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, fake, pool) = granting_pool(&dir);
+        let task = fake.started_ids()[0].clone();
+        let calls = bridge::calls_dir(e.store());
+        std::fs::create_dir_all(&calls).unwrap();
+        let request = CallRequest {
+            pool_id: pool.clone(),
+            task_id: task,
+            tool: "lookup".into(),
+            params: json!({"q": 1}),
+        };
+        let req_path = calls.join("call-1.req.json");
+        std::fs::write(&req_path, serde_json::to_vec(&request).unwrap()).unwrap();
+        std::fs::write(calls.join("call-2.req.json"), b"not json").unwrap();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let record = Arc::clone(&seen);
+        let execute: bridge::Executor = Arc::new(move |name: String, _params: Value| {
+            record.lock().unwrap().push(name);
+            Box::pin(async {
+                CallResponse {
+                    text: "ok".into(),
+                    is_error: false,
+                }
+            })
+        });
+        bridge::serve_once(e.store(), &execute).await;
+        assert_eq!(*seen.lock().unwrap(), vec!["lookup".to_owned()]);
+        assert!(!req_path.exists());
+        let answer: CallResponse =
+            serde_json::from_slice(&std::fs::read(calls.join("call-1.res.json")).unwrap()).unwrap();
+        assert_eq!(answer.text, "ok");
+        let refused: CallResponse =
+            serde_json::from_slice(&std::fs::read(calls.join("call-2.res.json")).unwrap()).unwrap();
+        assert!(refused.is_error);
+        assert!(refused.text.starts_with(codes::INVALID_INPUT));
+    }
+}
