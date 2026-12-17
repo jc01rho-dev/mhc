@@ -21,7 +21,6 @@ use maho_lsp::hooks::HookChain;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -41,6 +40,26 @@ pub const RESULT_MESSAGE_TYPE: &str = "task-result";
 
 pub type ModelLister = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
+/// Whether the session's project is trusted, asked again at each use, so work that outlives the
+/// call that started it (a workflow node, a pool worker) follows a later `/trust` change.
+pub type TrustSource = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The host's live trust answer for the session `context` belongs to: what
+/// [`maho_ext_api::ExtensionContext::is_project_trusted`] reads, without its check that the context
+/// is still active, so a source kept past the call stays readable.
+pub fn session_trust(context: &maho_ext_api::ExtensionContext) -> TrustSource {
+    let session = Arc::clone(&context.session_manager);
+    let fallback = Arc::clone(&context.is_project_trusted_fn);
+    Arc::new(move || match session.extension_context_actions() {
+        Some(actions) => actions.is_project_trusted(),
+        None => fallback(),
+    })
+}
+
+fn fixed_trust(trusted: bool) -> TrustSource {
+    Arc::new(move || trusted)
+}
+
 /// Host-provided pieces of the delegation extension.
 #[derive(Clone)]
 pub struct TaskExtension {
@@ -55,6 +74,10 @@ pub struct TaskExtension {
     /// Tools and commands layered on the task machinery (e.g. team tools), registered with the
     /// task tools under the same depth gate.
     pub addons: Vec<Arc<dyn TaskAddon>>,
+    /// Whether the host trusted the session's project when it built this extension (it builds its
+    /// extensions again when the trust changes). It decides the agents the `task` tool description
+    /// lists; the session's live answer replaces it once a session context reaches the extension.
+    pub project_trusted: bool,
 }
 
 /// Sends a displayed follow-up message (`custom_type`, text, details) to the session that owns
@@ -86,8 +109,8 @@ impl TaskScope {
         caller(&self.shared, &self.info)
     }
     /// A scope outside a live session (embedding, tests): `session_id` calls from `cwd` with the
-    /// configuration `view`. Background results are not delivered anywhere, and the project is
-    /// untrusted until [`TaskScope::set_project_trusted`] says otherwise.
+    /// configuration `view`. Background results are not delivered anywhere, and the project's trust
+    /// is `config.project_trusted` until [`TaskScope::bind_project_trust`] binds a live answer.
     pub fn detached(config: TaskExtension, cwd: PathBuf, session_id: &str, view: Value) -> Self {
         Self::detached_in(config, cwd, session_id, view, Lineage::current())
     }
@@ -106,6 +129,7 @@ impl TaskScope {
             discover(&cwd, config.agent_dir.as_deref(), view.get("agents"), false),
         );
         let steer = steer_channel(config.agent_dir.as_deref(), &view);
+        let project_trust = Mutex::new(fixed_trust(config.project_trusted));
         let shared = Arc::new(Shared {
             config,
             cwd: cwd.clone(),
@@ -113,7 +137,7 @@ impl TaskScope {
             settings,
             discovery,
             without_project,
-            project_trusted: AtomicBool::new(false),
+            project_trust,
             lineage,
             available: OnceLock::new(),
             sender: None,
@@ -159,12 +183,11 @@ impl TaskScope {
     pub fn project_trusted(&self) -> bool {
         self.shared.project_trusted()
     }
-    /// Records the trust of a scope that no session context reaches (embedding, tests; untrusted
-    /// until set). A live session's tool calls, commands and events record it themselves.
-    pub fn set_project_trusted(&self, trusted: bool) {
-        self.shared
-            .project_trusted
-            .store(trusted, Ordering::Relaxed);
+    /// Reads the project's trust from `source` from now on, for every scope of this session's
+    /// extension (a pool worker's scope, embedding, tests). A live session binds its own answer at
+    /// session start and on each tool call and command.
+    pub fn bind_project_trust(&self, source: TrustSource) {
+        self.shared.bind_trust(source);
     }
     /// The merged configuration view.
     pub fn view(&self) -> &Value {
@@ -271,11 +294,11 @@ struct Shared {
     discovery: Discovery,
     /// The agents of an untrusted project: the user's and the bundled ones only.
     without_project: Discovery,
-    /// Whether the host trusts the session's project, as last reported by a tool call, command or
-    /// event that carried the session's context; `false` until then and in a detached scope
-    /// ([`TaskScope::set_project_trusted`]). Only a trusted project's own agents and skills apply
-    /// to the tasks the session starts.
-    project_trusted: AtomicBool,
+    /// Whether the host trusts the session's project, asked at each use: the session's live answer
+    /// once session start, a tool call or a command carried its context (or
+    /// [`TaskScope::bind_project_trust`] bound one), the host's answer at build time until then.
+    /// Only a trusted project's own agents and skills apply to the tasks the session starts.
+    project_trust: Mutex<TrustSource>,
     /// Depth and root session of this process.
     lineage: Lineage,
     available: OnceLock<Vec<String>>,
@@ -285,13 +308,14 @@ struct Shared {
 }
 
 impl Shared {
-    /// Records the project trust the host reports for this session.
-    fn observe_trust(&self, trusted: bool) {
-        self.project_trusted.store(trusted, Ordering::Relaxed);
+    /// Reads the project trust from `source` from now on.
+    fn bind_trust(&self, source: TrustSource) {
+        *lock(&self.project_trust) = source;
     }
 
     fn project_trusted(&self) -> bool {
-        self.project_trusted.load(Ordering::Relaxed)
+        let source = Arc::clone(&lock(&self.project_trust));
+        source()
     }
 
     /// The agents this session may start: a project's own only once it is trusted.
@@ -383,12 +407,13 @@ struct CallInfo {
     parent_model: Option<String>,
 }
 
-/// The project trust a tool context reports, when it is the session's extension context.
-fn project_trust_of(context: &dyn ToolContext) -> Option<bool> {
+/// The live project trust of the session a tool context belongs to, when it is the session's
+/// extension context.
+fn project_trust_of(context: &dyn ToolContext) -> Option<TrustSource> {
     context
         .as_any()?
         .downcast_ref::<maho_ext_api::ExtensionContext>()
-        .map(maho_ext_api::ExtensionContext::is_project_trusted)
+        .map(session_trust)
 }
 
 fn call_info(call: &ToolCall<'_>, fallback_cwd: &Path) -> CallInfo {
@@ -696,10 +721,10 @@ fn define(
         parameters,
         Arc::new(move |call: ToolCall<'_>| {
             let shared = Arc::clone(&shared);
-            // Every tool call carries the session's context, so its trust is recorded here, before
-            // the agent list is read.
-            if let Some(trusted) = call.context.and_then(project_trust_of) {
-                shared.observe_trust(trusted);
+            // Every tool call carries the session's context, so its live trust is bound here,
+            // before the agent list is read.
+            if let Some(source) = call.context.and_then(project_trust_of) {
+                shared.bind_trust(source);
             }
             let info = call_info(&call, &shared.cwd);
             let params = call.params.clone();
@@ -752,8 +777,10 @@ impl TaskExtension {
             settings,
             discovery,
             without_project,
-            // Recorded again by every tool call that carries the session's context.
-            project_trusted: AtomicBool::new(false),
+            // The host's answer when it built this extension (it builds it again when the trust
+            // changes), so the `task` description lists a trusted project's agents. Session start
+            // binds the session's live answer.
+            project_trust: Mutex::new(fixed_trust(self.project_trusted)),
             lineage,
             available: OnceLock::new(),
             steer,
@@ -938,6 +965,16 @@ impl Extension for TaskExtension {
         let Some(shared) = self.shared(api) else {
             return;
         };
+        // From session start on, the agents and skills of the tasks this session starts (also by
+        // a workflow node started later) follow the session's current trust.
+        let start_shared = Arc::clone(&shared);
+        api.on(
+            maho_ext_api::EventKind::SessionStart,
+            Arc::new(move |_event, ctx| {
+                start_shared.bind_trust(session_trust(ctx));
+                Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+            }),
+        );
         for definition in definitions(&shared) {
             if let Err(error) = api.try_register_tool(definition) {
                 maho_ext_api::diagnostic(&format!("task: {error}"));
@@ -949,7 +986,7 @@ impl Extension for TaskExtension {
             Some("List delegated tasks of this session".to_owned()),
             None,
             Arc::new(move |_raw, ctx| {
-                command_shared.observe_trust(ctx.is_project_trusted());
+                command_shared.bind_trust(session_trust(ctx));
                 let manager = command_shared.manager(ctx.session_manager.session_id());
                 Box::pin(async move {
                     ctx.ui.notify(&list_text(&manager), NotificationType::Info);
@@ -963,7 +1000,7 @@ impl Extension for TaskExtension {
             Some("Cancel one of this session's delegated tasks".to_owned()),
             None,
             Arc::new(move |_raw, ctx| {
-                kill_shared.observe_trust(ctx.is_project_trusted());
+                kill_shared.bind_trust(session_trust(ctx));
                 let manager = kill_shared.manager(ctx.session_manager.session_id());
                 let session_id = ctx.session_manager.session_id().to_owned();
                 let root_session = kill_shared.lineage.root_of(&session_id);
@@ -986,7 +1023,7 @@ impl Extension for TaskExtension {
                     Some(command.description.clone()),
                     None,
                     Arc::new(move |raw, ctx| {
-                        command_addon_shared.observe_trust(ctx.is_project_trusted());
+                        command_addon_shared.bind_trust(session_trust(ctx));
                         let scope = TaskScope {
                             info: Arc::new(CallInfo {
                                 cwd: command_addon_shared.cwd.clone(),
@@ -1004,5 +1041,94 @@ impl Extension for TaskExtension {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::AgentSource;
+    use crate::runner::{BoxFuture, RunOutcome, RunSpec};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct IdleRunner;
+
+    impl TaskRunner for IdleRunner {
+        fn run<'a>(
+            &'a self,
+            _spec: &'a RunSpec,
+            _cancel: CancelToken,
+            _on_start: Box<dyn FnOnce(Option<u32>) + Send + 'a>,
+        ) -> BoxFuture<'a, RunOutcome> {
+            Box::pin(async { RunOutcome::default() })
+        }
+    }
+
+    /// A project with its own `reviewer` agent, seen from a scope the host built with
+    /// `project_trusted`.
+    fn project(project_trusted: bool) -> (tempfile::TempDir, TaskScope) {
+        let dir = tempfile::tempdir().expect("tmp");
+        let agents = dir.path().join(".omo/agents");
+        std::fs::create_dir_all(&agents).expect("agents dir");
+        std::fs::write(
+            agents.join("reviewer.md"),
+            "---\nname: reviewer\ndescription: project reviewer\n---\nP",
+        )
+        .expect("agent");
+        let scope = TaskScope::detached(
+            TaskExtension {
+                agent_dir: None,
+                runner: Arc::new(IdleRunner),
+                available_models: Arc::new(Vec::<String>::new),
+                isolation: None,
+                observers: Vec::new(),
+                hooks: HookChain::default(),
+                addons: Vec::new(),
+                project_trusted,
+            },
+            dir.path().to_path_buf(),
+            "S",
+            json!({}),
+        );
+        (dir, scope)
+    }
+
+    /// Whether a `task` request for the project's own agent is accepted.
+    fn starts_project_agent(scope: &TaskScope) -> bool {
+        scope
+            .request(&json!({"task": "t", "agent": "reviewer"}), None)
+            .is_ok_and(|request| request.agent.source == AgentSource::Project)
+    }
+
+    /// The host's trust when it built the extension decides the `task` description and the
+    /// agents a request may name, before any session context arrives.
+    #[test]
+    fn the_hosts_trust_at_build_decides_the_listed_and_startable_agents() {
+        let (_trusted_dir, trusted) = project(true);
+        assert!(tool_description(&trusted.shared).contains("`reviewer`"));
+        assert!(starts_project_agent(&trusted));
+
+        let (_untrusted_dir, untrusted) = project(false);
+        assert!(!tool_description(&untrusted.shared).contains("`reviewer`"));
+        assert!(!starts_project_agent(&untrusted));
+    }
+
+    /// A bound trust source is asked at each use: a trust withdrawn or granted later applies to
+    /// the next request without another tool call or command.
+    #[test]
+    fn a_bound_trust_source_is_read_at_each_request() {
+        let (_dir, scope) = project(true);
+        let trusted = Arc::new(AtomicBool::new(false));
+        let source = Arc::clone(&trusted);
+        scope.bind_project_trust(Arc::new(move || source.load(Ordering::SeqCst)));
+        assert!(!scope.project_trusted());
+        assert!(!starts_project_agent(&scope));
+
+        trusted.store(true, Ordering::SeqCst);
+        assert!(scope.project_trusted());
+        assert!(starts_project_agent(&scope));
+
+        trusted.store(false, Ordering::SeqCst);
+        assert!(!starts_project_agent(&scope));
     }
 }

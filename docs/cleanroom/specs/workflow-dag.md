@@ -246,12 +246,14 @@ override notice appears at most once in the process.
 
 `load_skills` searches the project's own roots (`<cwd>/.omo/skills`, `<cwd>/.agents/skills`) only
 while the session's project is trusted (`TaskScope::project_trusted`); an untrusted project's skill
-neither loads nor shadows the user's. The roots are resolved at each lookup, so a scheduler that
-outlives the call creating it follows a later change of trust.
+neither loads nor shadows the user's. The roots are resolved at each lookup from the session's
+live trust, so a scheduler that outlives the call creating it follows a later change of trust.
+Each session has its own scheduler, also when sessions share a `task.state_dir`.
 
 Test: with a skill `s` under both `<cwd>/.omo/skills` and an extra root, `s` resolves from the
-extra root while the project is untrusted, from the project once `set_project_trusted(true)`, and
-from the extra root again after `set_project_trusted(false)`.
+extra root while the session's trust answers untrusted, from the project once it answers trusted,
+and from the extra root again after it answers untrusted. Two sessions sharing a state directory
+get two schedulers, each resolving `s` under its own session's trust.
 
 ### D3. Mapping
 
