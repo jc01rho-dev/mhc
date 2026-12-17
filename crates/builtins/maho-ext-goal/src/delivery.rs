@@ -560,15 +560,14 @@ impl GoalDelivery {
                             let monitor = monitor
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let branch = context.session_manager.get_branch();
                             match crate::turn_end_liveness_report::collect_turn_end_liveness_input(
                                 &context,
-                                end_event,
+                                (end_event, &branch),
                                 goal.as_ref(),
                                 todo_outcome.as_deref(),
                                 (
-                                    crate::turn_end_liveness_report::deadline_stop_pending(
-                                        &context,
-                                    ),
+                                    crate::turn_end_liveness_report::deadline_stop_pending(&branch),
                                     pending.load(Ordering::Acquire),
                                 ),
                                 &monitor,
@@ -756,6 +755,13 @@ impl GoalDelivery {
                     .lock()
                     .map_err(failure)?
                     .live_wake_sources();
+                // PERF-DIVERGENCE(goal/todo-owed-backstop.ts, goal/turn-end-liveness-report.ts):
+                // upstream reads the branch separately for the backstop, the deadline-stop check,
+                // the open-todo count and the repeated-stall check; this port reads it once here.
+                // Nothing between those reads appends to the session synchronously: the backstop
+                // reminder is a trigger-turn follow-up that is queued or spawned, never appended
+                // inline, and entries the liveness event may add are skipped by the stall scan.
+                let branch = ctx.session_manager.get_branch();
                 let outcome = self
                     .todo_backstop
                     .lock()
@@ -763,24 +769,26 @@ impl GoalDelivery {
                     .after_agent_end(
                         &self.api,
                         ctx,
-                        &ended,
+                        (&ended, &branch),
                         goal,
                         (self.pending.load(Ordering::Acquire), &sources),
                         ctx.todo_turn_end_backstop_enabled()?,
                     )?;
                 let input = crate::turn_end_liveness_report::collect_turn_end_liveness_input(
                     ctx,
-                    &ended,
+                    (&ended, &branch),
                     goal,
                     Some(&outcome),
                     (
-                        crate::turn_end_liveness_report::deadline_stop_pending(ctx),
+                        crate::turn_end_liveness_report::deadline_stop_pending(&branch),
                         self.pending.load(Ordering::Acquire),
                     ),
                     &*self.runtime.monitor.lock().map_err(failure)?,
                     (self.now)() as i64,
                 )?;
-                crate::turn_end_liveness_report::report_turn_end_liveness(&self.api, ctx, &input);
+                crate::turn_end_liveness_report::report_turn_end_liveness(
+                    &self.api, ctx, &input, &branch,
+                );
                 if let Some(service) = self.neutral_lifecycle.lock().map_err(failure)?.as_ref() {
                     service.turn_end(serde_json::to_value(&input).map_err(failure)?);
                 }
@@ -969,52 +977,72 @@ mod tests {
             Ok(Vec::new())
         }
     }
-    #[tokio::test]
-    async fn backstop_real_branch_delivers_caps_and_resets_on_progress() {
-        use maho_ext_api::*;
-        struct Branch {
-            entries: Mutex<Vec<SessionEntry>>,
-            actions: Arc<dyn ExtensionContextActions>,
+    /// Serves a fixed branch to the context and counts its `get_branch()` reads.
+    struct CountingBranch {
+        entries: Vec<maho_ext_api::SessionEntry>,
+        reads: std::sync::atomic::AtomicUsize,
+        actions: Arc<dyn maho_ext_api::ExtensionContextActions>,
+    }
+    impl CountingBranch {
+        fn new(
+            entries: Vec<maho_ext_api::SessionEntry>,
+            actions: Arc<dyn maho_ext_api::ExtensionContextActions>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                entries,
+                reads: Default::default(),
+                actions,
+            })
         }
-        impl ToolSessionManager for Branch {
-            fn session_id(&self) -> &str {
-                "backstop"
-            }
-            fn session_file(&self) -> Option<&std::path::Path> {
-                None
-            }
+        fn reads(&self) -> usize {
+            self.reads.load(Ordering::SeqCst)
         }
-        impl SessionManager for Branch {
-            fn get_entries(&self) -> Vec<SessionEntry> {
-                self.entries.lock().unwrap().clone()
-            }
-            fn get_branch(&self) -> Vec<SessionEntry> {
-                self.get_entries()
-            }
-            fn get_leaf_id(&self) -> Option<String> {
-                None
-            }
-            fn get_session_name(&self) -> Option<String> {
-                None
-            }
-            fn extension_context_actions(&self) -> Option<&dyn ExtensionContextActions> {
-                Some(self.actions.as_ref())
-            }
+    }
+    impl maho_ext_api::ToolSessionManager for CountingBranch {
+        fn session_id(&self) -> &str {
+            "backstop"
         }
-        let mut ctx = crate::test_context::context();
-        let session = crate::test_context::bind_session(&mut ctx);
-        let entry = |remaining: bool| SessionEntry {
+        fn session_file(&self) -> Option<&std::path::Path> {
+            None
+        }
+    }
+    impl maho_ext_api::SessionManager for CountingBranch {
+        fn get_entries(&self) -> Vec<maho_ext_api::SessionEntry> {
+            self.entries.clone()
+        }
+        fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.entries.clone()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+        fn extension_context_actions(&self) -> Option<&dyn maho_ext_api::ExtensionContextActions> {
+            Some(self.actions.as_ref())
+        }
+    }
+    fn todo_entry(remaining: bool) -> maho_ext_api::SessionEntry {
+        maho_ext_api::SessionEntry {
             id: "todo".into(),
             parent_id: None,
             timestamp: String::new(),
             kind: "message".into(),
             data: serde_json::json!({"message":{"role":"toolResult","toolName":"todo","details":{"op":"init","phases":[{"name":"Build","tasks":[{"content":"Write parser","status":if remaining {"in_progress"}else{"completed"}},{"content":"Wire parser","status":"pending"}]}],"storage":"memory"}}}),
-        };
-        let branch = Arc::new(Branch {
-            entries: Mutex::new(vec![entry(true)]),
-            actions: session.extension_context_actions(),
-        });
+        }
+    }
+    #[tokio::test]
+    async fn backstop_real_branch_delivers_caps_and_resets_on_progress() {
+        use maho_ext_api::*;
+        let mut ctx = crate::test_context::context();
+        let session = crate::test_context::bind_session(&mut ctx);
+        // The context serves an empty branch: every verdict below comes from the branch passed in,
+        // and the backstop never reads the session's own.
+        let branch = CountingBranch::new(Vec::new(), session.extension_context_actions());
         ctx.session_manager = branch.clone();
+        let mut todos = vec![todo_entry(true)];
         let capture = Arc::new(Capture::new());
         let transport = ExtensionRuntime::default();
         transport.bind(capture.clone());
@@ -1040,7 +1068,14 @@ mod tests {
         let mut backstop = crate::todo_owed_backstop::TodoOwedBackstop::default();
         assert_eq!(
             backstop
-                .after_agent_end(&api, &ctx, &event, None, (false, &["child".into()]), true)
+                .after_agent_end(
+                    &api,
+                    &ctx,
+                    (&event, &todos),
+                    None,
+                    (false, &["child".into()]),
+                    true
+                )
                 .unwrap(),
             "waiting"
         );
@@ -1048,16 +1083,16 @@ mod tests {
         for expected in ["delivered", "delivered", "capped", "cap"] {
             assert_eq!(
                 backstop
-                    .after_agent_end(&api, &ctx, &event, None, (false, &[]), true)
+                    .after_agent_end(&api, &ctx, (&event, &todos), None, (false, &[]), true)
                     .unwrap(),
                 expected
             );
         }
         assert_eq!(capture.messages.lock().unwrap().len(), 2);
-        branch.entries.lock().unwrap()[0] = entry(false);
+        todos[0] = todo_entry(false);
         assert_eq!(
             backstop
-                .after_agent_end(&api, &ctx, &event, None, (false, &[]), true)
+                .after_agent_end(&api, &ctx, (&event, &todos), None, (false, &[]), true)
                 .unwrap(),
             "delivered"
         );
@@ -1065,7 +1100,7 @@ mod tests {
         backstop.reset_chain();
         assert_eq!(
             backstop
-                .after_agent_end(&api, &ctx, &event, None, (false, &[]), false)
+                .after_agent_end(&api, &ctx, (&event, &todos), None, (false, &[]), false)
                 .unwrap(),
             "disabled"
         );
@@ -1073,7 +1108,7 @@ mod tests {
         aborted.aborted = true;
         assert_eq!(
             backstop
-                .after_agent_end(&api, &ctx, &aborted, None, (false, &[]), true)
+                .after_agent_end(&api, &ctx, (&aborted, &todos), None, (false, &[]), true)
                 .unwrap(),
             "not-clean"
         );
@@ -1088,25 +1123,104 @@ mod tests {
         )];
         assert_eq!(
             backstop
-                .after_agent_end(&api, &ctx, &question, None, (false, &[]), true)
+                .after_agent_end(&api, &ctx, (&question, &todos), None, (false, &[]), true)
                 .unwrap(),
             "question"
         );
         ctx.mode = ExtensionMode::Print;
         assert_eq!(
             backstop
-                .after_agent_end(&api, &ctx, &event, None, (false, &[]), true)
+                .after_agent_end(&api, &ctx, (&event, &todos), None, (false, &[]), true)
                 .unwrap(),
             "non-interactive"
         );
         ctx.mode = ExtensionMode::Tui;
-        branch.entries.lock().unwrap().clear();
+        todos.clear();
         assert_eq!(
             backstop
-                .after_agent_end(&api, &ctx, &event, None, (false, &[]), true)
+                .after_agent_end(&api, &ctx, (&event, &todos), None, (false, &[]), true)
                 .unwrap(),
             "no-open-tasks"
         );
+        assert_eq!(branch.reads(), 0);
+        session.dispose().await;
+    }
+    /// One `agent_end` reads the branch once and hands that read to the backstop and the liveness
+    /// report.
+    #[tokio::test]
+    async fn agent_end_reads_the_branch_once() {
+        use maho_ext_api::*;
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = crate::test_context::context();
+        ctx.cwd = dir.path().into();
+        ctx.agent_dir = dir.path().join("agent");
+        let session = crate::test_context::bind_session(&mut ctx);
+        ctx.goal_store_file = Some(dir.path().join("goal.json"));
+        let branch =
+            CountingBranch::new(vec![todo_entry(true)], session.extension_context_actions());
+        ctx.session_manager = branch.clone();
+        let reference_dir = dir.path().to_path_buf();
+        let reference: crate::accounting_hooks::GoalStoreReference =
+            Arc::new(move |_| crate::types::GoalStoreRef {
+                base_dir: reference_dir.clone(),
+                thread_id: "delivery-test".into(),
+            });
+        let runtime = Arc::new(GoalRuntime::new(reference.clone(), Arc::new(|| 1000.0)));
+        let capture = Arc::new(Capture::new());
+        let transport = ExtensionRuntime::default();
+        transport.bind(capture.clone());
+        let api = ExtensionApi::new(
+            LoadedExtension::new("goal", dir.path().into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            transport,
+        );
+        let delivery = Arc::new(GoalDelivery::new(
+            runtime,
+            reference,
+            Arc::new(|| 1000.0),
+            &api,
+        ));
+        delivery
+            .event(
+                &ExtensionEvent::AgentEnd {
+                    messages: vec![maho_agent::types::AgentMessage::Llm(
+                        maho_ai::types::Message::Assistant(Arc::new(
+                            maho_ai::providers::faux::faux_assistant_message(
+                                "Continuing parser work.",
+                                Default::default(),
+                            ),
+                        )),
+                    )],
+                    aborted: Some(false),
+                    abort_source: None,
+                    will_retry: Some(false),
+                },
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(branch.reads(), 1);
+        // The backstop judged the open todo of that one read and queued its reminder.
+        assert_eq!(
+            delivery.last_todo_outcome.lock().unwrap().as_deref(),
+            Some("delivered")
+        );
+        assert_eq!(capture.messages.lock().unwrap().len(), 1);
+        delivery
+            .event(
+                &ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+                    closed: false,
+                    reason: SessionReason::Quit,
+                    target_session_file: None,
+                    signal: None,
+                }),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
         session.dispose().await;
     }
     #[tokio::test]

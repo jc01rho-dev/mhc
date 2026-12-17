@@ -71,8 +71,17 @@ pub struct HostAssembly {
     pub runtime: tokio::runtime::Handle,
     pub agent_dir: PathBuf,
     pub parent: Arc<dyn Fn() -> Option<maho_core::agent_session::AgentSession> + Send + Sync>,
+    /// The parent's `-e`/`--extension` entries (`RpcHostRunner` `inheritedExtensions`): the host a child
+    /// opens on is launched with them, so a provider only an extension registers is served there too.
+    pub inherited_extensions: Vec<String>,
 }
 impl HostAssembly {
+    /// `rpc-host.ts` `start`: a child without its own extension list launches its host with the parent's.
+    fn launch_extensions(&self, spec: &senpi_task::runners::types::RpcRunnerSpec) -> Vec<String> {
+        spec.extensions
+            .clone()
+            .unwrap_or_else(|| self.inherited_extensions.clone())
+    }
     fn recorded_socket(
         &self,
         spec: &senpi_task::runners::types::RpcRunnerSpec,
@@ -143,7 +152,7 @@ impl HostAssembly {
         let ensure = self.clone();
         let open = self.clone();
         let store = spec.state_dir.clone();
-        let extensions = spec.extensions.clone().unwrap_or_default();
+        let extensions = self.launch_extensions(&spec);
         reattach_port::ReattachPortInput {
             delays: [500, 1000, 2000, 4000, 8000]
                 .into_iter()
@@ -390,14 +399,14 @@ impl maho_omo_task::host_prewarm::HostPrewarmHost for PrewarmHost {
     }
     fn ensure_endpoint(&self, socket: &str) -> Result<(), String> {
         self.0
-            .ensure(socket.into(), Vec::new())
+            .ensure(socket.into(), self.0.inherited_extensions.clone())
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
     fn warm_host(&self, socket: &str, cwd: &str, agent_dir: Option<&str>) -> Result<(), String> {
         let socket = self
             .0
-            .ensure(socket.into(), Vec::new())
+            .ensure(socket.into(), self.0.inherited_extensions.clone())
             .map_err(|e| e.to_string())?;
         let cwd = cwd.to_owned();
         let root = agent_dir.map(PathBuf::from);
@@ -551,7 +560,7 @@ fn build_host_runner(
                     open_assembly
                         .recorded_socket(spec)
                         .map_err(HostSessionOpenError::from)?,
-                    spec.extensions.clone().unwrap_or_default(),
+                    open_assembly.launch_extensions(spec),
                 )
                 .map_err(HostSessionOpenError::from)?;
             let path = spec.resume_session_path.clone().unwrap_or_else(|| {
@@ -603,6 +612,7 @@ mod blocking_tests {
             runtime: tokio::runtime::Handle::current(),
             agent_dir: Default::default(),
             parent: std::sync::Arc::new(|| None),
+            inherited_extensions: Vec::new(),
         };
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
@@ -624,6 +634,31 @@ mod blocking_tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("host I/O must not need the blocked caller's driver")
             .expect("host I/O succeeds");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_child_without_its_own_extensions_launches_its_host_with_the_parents() {
+        let assembly = super::HostAssembly {
+            session_context: Default::default(),
+            turns: Default::default(),
+            runtime: tokio::runtime::Handle::current(),
+            agent_dir: Default::default(),
+            parent: std::sync::Arc::new(|| None),
+            inherited_extensions: vec!["/parent/provider.ts".into()],
+        };
+        let inherited = senpi_task::runners::types::RpcRunnerSpec::default();
+        assert_eq!(
+            assembly.launch_extensions(&inherited),
+            vec!["/parent/provider.ts".to_string()]
+        );
+        let own = senpi_task::runners::types::RpcRunnerSpec {
+            extensions: Some(vec!["/member/entry.ts".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            assembly.launch_extensions(&own),
+            vec!["/member/entry.ts".to_string()]
+        );
     }
 
     #[test]

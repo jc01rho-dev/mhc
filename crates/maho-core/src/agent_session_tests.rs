@@ -20929,6 +20929,37 @@ async fn opening_an_interrupted_session_holds_it_for_a_person_before_session_sta
     assert!(!session.requires_human_continuation());
 }
 
+/// senpi#8500 wiring: `add_interrupted_run_hold` reads the drain hold. A person's run that ended on a provider error is
+/// held with that reason when the drain planned the change over, and with no reason when nothing planned it (a crash).
+#[tokio::test]
+async fn the_interrupted_run_hold_records_the_verdict_the_drain_hold_decides() {
+    for (planned, expected) in [
+        (true, Some(json!({ "reason": "ended_on_provider_error" }))),
+        (false, None),
+    ] {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        manager.append_message(json!({ "role": "user", "content": "go", "timestamp": 0 }));
+        manager.append_message(json!({
+            "role": "assistant", "content": [], "api": "faux", "provider": "faux", "model": "faux-1",
+            "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 } },
+            "stopReason": "error", "timestamp": 1
+        }));
+        let session = test_session_with_manager(manager);
+        session.set_continued_start(true);
+        if planned {
+            session.hold_automatic_turns();
+        }
+        session.add_interrupted_run_hold();
+        let hold = session
+            .holds()
+            .into_iter()
+            .find(|hold| hold.key == crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY)
+            .expect("interrupted-run hold");
+        assert_eq!(hold.data, expected, "planned={planned}");
+    }
+}
+
 /// senpi test/suite/regressions/5612-lifecycle-record-bounded-background.test.ts: the session's own waits builder names
 /// at most 32 open background sources, always the first 32 in custody key order, and counts the rest, so the snapshot
 /// (and the record written from it) does not grow with the run's queued deliveries.
@@ -23043,6 +23074,127 @@ async fn second_interactive_steer_prompt_queues_while_first_prompt_prepares() {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), first)
         .await
         .expect("first prompt settles");
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn steer_prompt_submitted_during_agent_settled_starts_its_own_turn() {
+    use maho_ai::providers::faux::{
+        FauxResponseStep, RegisterFauxProviderOptions, faux_assistant_message, faux_provider,
+        faux_streams,
+    };
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    let (request_tx, request_rx) = tokio::sync::oneshot::channel::<String>();
+    let request_tx = Mutex::new(Some(request_tx));
+    provider.set_responses(vec![
+        faux_assistant_message("first reply", Default::default()).into(),
+        FauxResponseStep::Factory(Arc::new(move |context, _options, _state, _model| {
+            if let Some(sender) = lock(&request_tx).take() {
+                let _ = sender
+                    .send(serde_json::to_string(&context.messages).expect("serialize request"));
+            }
+            Box::pin(std::future::ready(faux_assistant_message(
+                "second reply",
+                Default::default(),
+            )))
+        })),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let session = test_session_with_stream_function(false);
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+
+    // The first agent_settled stays pending until the test releases it, the way a handler that
+    // awaits blocking-pool work yields; later settles return at once.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let settle_gate = Arc::new(Mutex::new(Some((entered_tx, release_rx))));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:slow-agent-settled>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::AgentSettled,
+        vec![Arc::new(move |_event, _| {
+            let gate = lock(&settle_gate).take();
+            Box::pin(async move {
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.await;
+                }
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+
+    let first_session = session.clone();
+    let first =
+        tokio::spawn(async move { first_session.prompt("first", Default::default()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("first prompt reached agent_settled")
+        .expect("settle handler entered");
+
+    // The interactive UI passes Steer when it parks an enqueue behind its previous turn future.
+    let second_session = session.clone();
+    let second = tokio::spawn(async move {
+        second_session
+            .prompt(
+                "second",
+                PromptOptions {
+                    streaming_behavior: Some(StreamingBehavior::Steer),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    let request = tokio::time::timeout(std::time::Duration::from_secs(5), request_rx)
+        .await
+        .expect("a prompt submitted during agent_settled must reach the provider")
+        .expect("second request captured");
+    assert!(
+        request.contains("second"),
+        "second request must carry the second prompt: {request}"
+    );
+
+    let _ = release_tx.send(());
+    let second = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+        .await
+        .expect("second prompt settles")
+        .expect("join")
+        .expect("second prompt");
+    assert_eq!(second, PromptDisposition::Started);
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+        .await
+        .expect("first prompt settles")
+        .expect("join")
+        .expect("first prompt");
+    assert_eq!(first, PromptDisposition::Started);
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("second reply")
+    );
     session.dispose().await;
 }
 
