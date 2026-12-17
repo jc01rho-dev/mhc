@@ -1530,6 +1530,8 @@ pub struct ForkProvenance {
     pub parent_session: String,
     pub inherited_through_entry_id: Option<String>,
 }
+/// A keep predicate over an entry's resident form (`SessionManager::for_each_entry_where`).
+pub type SessionEntryFilter<'a> = dyn Fn(&JsonValue) -> bool + 'a;
 pub trait SessionManager: ToolSessionManager {
     fn get_session_dir(&self) -> Option<PathBuf> {
         None
@@ -1553,6 +1555,23 @@ pub trait SessionManager: ToolSessionManager {
     /// own visit, so a full scan never holds a copy of the whole history.
     fn for_each_entry(&self, visit: &mut dyn FnMut(SessionEntry)) {
         self.get_entries().into_iter().for_each(visit);
+    }
+    /// Visits the entries of `for_each_entry()` that `keep` accepts, in order. Hosts call `keep` on
+    /// an entry's resident form before materializing it, so rejected entries are never copied. In
+    /// that form a large string may be a resident token (the session resident store replaces a
+    /// string of 32 KiB and more with a content-hash token): `keep` must read only short
+    /// identifying fields (`type`, `customType`, `message.role`), or also accept every entry that
+    /// holds a token when it inspects content.
+    fn for_each_entry_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        visit: &mut dyn FnMut(SessionEntry),
+    ) {
+        self.for_each_entry(&mut |entry| {
+            if keep(&entry.data) {
+                visit(entry);
+            }
+        });
     }
     /// senpi `buildSessionContext().messages`: the LLM-facing messages from the current leaf, or
     /// `None` when the host cannot build them and the caller should project `get_entries()` itself.
