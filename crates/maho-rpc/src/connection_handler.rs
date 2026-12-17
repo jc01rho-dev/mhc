@@ -2713,6 +2713,30 @@ impl maho_ext_api::ExtensionUi for RpcExtensionUi {
 }
 
 /**
+ * Re-registers this connection's dialog table after its session was replaced in place (senpi's rebind
+ * subscriber calls `unregisterDialogBinding?.()` and then `registerSessionDialogBinding`).
+ *
+ * A slot `release` already took means this connection is gone: an event still in flight must not put its dead
+ * binding back into the session index.
+ */
+fn reregister_dialog_binding(
+    slot: &mut Option<crate::session_extension_ui_requests::DialogBindingRegistration>,
+    session_id: &str,
+    dialogs: &crate::session_extension_ui_requests::DialogTable,
+) {
+    if slot.is_none() {
+        return;
+    }
+    slot.take();
+    *slot = Some(
+        crate::session_extension_ui_requests::register_session_dialog_binding(
+            session_id,
+            dialogs.clone(),
+        ),
+    );
+}
+
+/**
  * Per-connection RPC handler: one session, one output sink, and the JSONL command loop.
  *
  * It owns exactly one session and speaks the protocol over an injected sink; process signals,
@@ -2935,13 +2959,7 @@ impl RpcConnectionHandler {
                     let mut slot = rebind_dialog_binding
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    slot.take();
-                    *slot = Some(
-                        crate::session_extension_ui_requests::register_session_dialog_binding(
-                            &session.session_id(),
-                            rebind_dialogs.clone(),
-                        ),
-                    );
+                    reregister_dialog_binding(&mut slot, &session.session_id(), &rebind_dialogs);
                 }
                 // A replacement driven by this connection's own command is acknowledged by its response.
                 if data["reason"] != "reload"
@@ -6556,6 +6574,63 @@ mod connection_events_tests {
             .unwrap_or_default();
         assert_eq!(listed, vec![id.as_str()]);
         handler.release().await;
+    }
+
+    // senpi#6535: a rebind event already in flight when the connection goes away must not resurrect its dead
+    // binding in the session index, or `get_state` of a later binding lists a dialog nobody can answer.
+    #[tokio::test]
+    async fn a_rebind_after_release_leaves_the_session_index_alone() {
+        let dialogs: crate::session_extension_ui_requests::DialogTable = Default::default();
+        let (sender, _receiver) = tokio::sync::oneshot::channel();
+        dialogs.lock().unwrap().set_with_frame(
+            "stale".into(),
+            sender,
+            serde_json::json!({"id":"stale"}),
+        );
+        let mut slot = Some(
+            crate::session_extension_ui_requests::register_session_dialog_binding(
+                "session-rebind-after-release",
+                dialogs.clone(),
+            ),
+        );
+        // `release` takes the slot, exactly as it does when the connection closes.
+        slot.take();
+        reregister_dialog_binding(&mut slot, "session-rebind-after-release", &dialogs);
+        assert!(
+            crate::session_extension_ui_requests::session_pending_dialogs(
+                "session-rebind-after-release"
+            )
+            .is_empty()
+        );
+    }
+
+    // senpi#6535: a live binding re-registers on rebind, so its dialogs stay listed under the session id it
+    // moved to.
+    #[tokio::test]
+    async fn a_rebind_of_a_live_binding_keeps_it_registered() {
+        let dialogs: crate::session_extension_ui_requests::DialogTable = Default::default();
+        let (sender, _receiver) = tokio::sync::oneshot::channel();
+        dialogs.lock().unwrap().set_with_frame(
+            "kept".into(),
+            sender,
+            serde_json::json!({"id":"kept"}),
+        );
+        let mut slot = Some(
+            crate::session_extension_ui_requests::register_session_dialog_binding(
+                "session-rebind-live",
+                dialogs.clone(),
+            ),
+        );
+        reregister_dialog_binding(&mut slot, "session-rebind-live", &dialogs);
+        assert_eq!(
+            crate::session_extension_ui_requests::session_pending_dialogs("session-rebind-live"),
+            vec![serde_json::json!({"id":"kept"})]
+        );
+        slot.take();
+        assert!(
+            crate::session_extension_ui_requests::session_pending_dialogs("session-rebind-live")
+                .is_empty()
+        );
     }
 
     #[tokio::test]
