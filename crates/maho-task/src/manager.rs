@@ -103,33 +103,103 @@ pub struct TaskManager {
     on_settled: Mutex<Option<SettledCallback>>,
     on_settled_ack: Mutex<Option<SettledAckCallback>>,
     /// Tool calls waiting to return a task's result themselves (`task_output` with `wait`), by id.
-    readers: Mutex<HashMap<String, usize>>,
+    readers: Mutex<HashMap<String, ReaderSlot>>,
+}
+
+/// Waiting `task_output` calls of one task, and the settled background result handed to them
+/// instead of a message.
+#[derive(Default)]
+struct ReaderSlot {
+    /// Waiting readers; the entry goes away once the last one leaves.
+    count: usize,
+    /// A settled background result whose message delivery was skipped because readers wait on it.
+    /// The reader that returns it takes it here; a reader that ends without returning it (the wait
+    /// timed out or was cancelled) hands it back to delivery.
+    handoff: Option<TaskRecord>,
+    /// The settle path decided about delivery for the current settle: it either handed the result
+    /// over or delivered it. A reader that loads the settled record after that returns it without
+    /// claiming the decision.
+    decided: bool,
+    /// A reader returned the settled result before the settle path decided about delivery: the
+    /// settle path then skips the message.
+    returned: bool,
 }
 
 /// One registered reader of a task's result; dropping it (also when the waiting call is
-/// cancelled) unregisters it.
-struct Reader<'a> {
-    readers: &'a Mutex<HashMap<String, usize>>,
+/// cancelled) unregisters it and delivers a result it did not return.
+struct Reader {
+    manager: Arc<TaskManager>,
     id: String,
+    /// This reader took the settled result handed over for it.
+    taken: bool,
 }
 
-impl<'a> Reader<'a> {
-    fn new(readers: &'a Mutex<HashMap<String, usize>>, id: &str) -> Self {
-        *lock(readers).entry(id.to_owned()).or_default() += 1;
+impl Reader {
+    fn new(manager: &Arc<TaskManager>, id: &str) -> Self {
+        lock(&manager.readers)
+            .entry(id.to_owned())
+            .or_default()
+            .count += 1;
         Self {
-            readers,
+            manager: Arc::clone(manager),
             id: id.to_owned(),
+            taken: false,
+        }
+    }
+
+    /// Takes the settled result the settle path handed over; `None` when there is none (the task
+    /// is not a background task with a message, or it was already delivered).
+    fn take_handoff(&mut self) -> Option<TaskRecord> {
+        let mut readers = lock(&self.manager.readers);
+        let record = readers.get_mut(&self.id)?.handoff.take()?;
+        self.taken = true;
+        Some(record)
+    }
+
+    /// Records that this reader returns the settled result the settle path has not decided about
+    /// yet, so that the settle path skips the message.
+    fn claim_returned(&mut self) {
+        let mut readers = lock(&self.manager.readers);
+        if let Some(slot) = readers.get_mut(&self.id)
+            && !slot.decided
+            && lock(&self.manager.live).contains_key(&self.id)
+        {
+            slot.returned = true;
+            self.taken = true;
         }
     }
 }
 
-impl Drop for Reader<'_> {
+impl Drop for Reader {
     fn drop(&mut self) {
-        let mut readers = lock(self.readers);
-        if let Some(count) = readers.get_mut(&self.id) {
-            *count -= 1;
-            if *count == 0 {
-                readers.remove(&self.id);
+        let deliver = {
+            let mut readers = lock(&self.manager.readers);
+            let Some(slot) = readers.get_mut(&self.id) else {
+                return;
+            };
+            slot.count -= 1;
+            if slot.count > 0 {
+                return;
+            }
+            if slot.returned {
+                // The settle path still has to see that a reader returned the result; it removes
+                // the entry.
+                return;
+            }
+            let handoff = if self.taken {
+                None
+            } else {
+                slot.handoff.take()
+            };
+            readers.remove(&self.id);
+            handoff
+        };
+        if let Some(record) = deliver {
+            let manager = Arc::clone(&self.manager);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    manager.deliver(&record).await;
+                });
             }
         }
     }
@@ -604,10 +674,25 @@ impl TaskManager {
             };
             // Keep the task live until delivery finishes so waiters still wait on done. A
             // `task_output` call waiting on this task returns the result as its tool result, so a
-            // message as well would show the parent the same result twice.
-            let read_by_caller =
-                settled.background && !settled.quiet && lock(&manager.readers).contains_key(&id);
-            if !read_by_caller {
+            // message as well would show the parent the same result twice. The decision is taken
+            // under the readers lock: a reader that already returned the result skips the message,
+            // one that still waits receives the result as a handoff, and one that ends without
+            // returning it hands it back for delivery.
+            let deliver = {
+                let mut readers = lock(&manager.readers);
+                let slot = readers.entry(id.clone()).or_default();
+                slot.decided = true;
+                if slot.returned {
+                    slot.returned = false;
+                    false
+                } else if slot.count > 0 && settled.background && !settled.quiet {
+                    slot.handoff = Some(settled.clone());
+                    false
+                } else {
+                    true
+                }
+            };
+            if deliver {
                 manager.deliver(&settled).await;
             }
             lock(&manager.cancelling).remove(&id);
@@ -621,6 +706,13 @@ impl TaskManager {
                 }
             }
             let _ = done_tx.send(true);
+            let mut readers = lock(&manager.readers);
+            if readers
+                .get(&id)
+                .is_some_and(|slot| slot.count == 0 && !slot.returned && slot.handoff.is_none())
+            {
+                readers.remove(&id);
+            }
         });
     }
 
@@ -921,9 +1013,8 @@ impl TaskManager {
         (!texts.is_empty()).then(|| (record, texts.join("\n\n")))
     }
 
-    /// Waits until `id` settles or `timeout` passes (`None` = no limit); returns the current
-    /// record.
-    pub async fn wait(&self, id: &str, timeout: Option<Duration>) -> Option<TaskRecord> {
+    /// Waits until `id` settles or `timeout` passes (`None` = no limit).
+    async fn wait_until_done(&self, id: &str, timeout: Option<Duration>) {
         let receiver = lock(&self.live).get(id).map(|live| live.done.clone());
         if let Some(mut receiver) = receiver {
             let settled = receiver.wait_for(|done| *done);
@@ -936,15 +1027,39 @@ impl TaskManager {
                 }
             }
         }
+    }
+
+    /// Waits until `id` settles or `timeout` passes (`None` = no limit); returns the current
+    /// record.
+    pub async fn wait(&self, id: &str, timeout: Option<Duration>) -> Option<TaskRecord> {
+        self.wait_until_done(id, timeout).await;
         self.get(id)
     }
 
     /// [`TaskManager::wait`] for a caller that returns the settled result itself (`task_output`
     /// with `wait`): if the run settles while it waits, the result is not also delivered to the
-    /// parent as a message.
-    pub async fn wait_for_reader(&self, id: &str, timeout: Option<Duration>) -> Option<TaskRecord> {
-        let _reader = Reader::new(&self.readers, id);
-        self.wait(id, timeout).await
+    /// parent as a message. A wait that ends without returning the settled result (timeout,
+    /// cancelled call) leaves it to that delivery.
+    pub async fn wait_for_reader(
+        self: &Arc<Self>,
+        id: &str,
+        timeout: Option<Duration>,
+    ) -> Option<TaskRecord> {
+        let mut reader = Reader::new(self, id);
+        self.wait_until_done(id, timeout).await;
+        // Load the record while still registered: a settle that saved its result but has not
+        // decided about delivery yet sees this reader and hands the result over instead of
+        // delivering it.
+        let record = self.get(id);
+        if let Some(record) = &record
+            && !record.status.is_active()
+            && record.background
+            && !record.quiet
+            && reader.take_handoff().is_none()
+        {
+            reader.claim_returned();
+        }
+        record
     }
 
     /// Starts a foreground task and waits for its envelope.
@@ -1045,6 +1160,7 @@ mod tests {
     use super::*;
     use crate::agents::bundled_agents;
     use crate::runner::BoxFuture;
+    use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Writes `echo:<prompt>` as the output; prompts starting with `fail` exit 3, `wait` blocks
@@ -1079,8 +1195,8 @@ mod tests {
                 } else {
                     let gate = lock(&self.gate).clone();
                     if let Some(gate) = gate {
-                        // Wait for the test to open the gate; the permit is not held for the run.
-                        drop(gate.acquire().await.expect("gate permit"));
+                        // Wait for the test to open the gate; the permit is consumed, not returned.
+                        gate.acquire().await.expect("gate permit").forget();
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     std::fs::write(&spec.output_path, format!("echo:{}", spec.prompt))
@@ -1272,12 +1388,16 @@ mod tests {
             .start(request(dir.path(), "read by task_output", true))
             .expect("start")
             .id;
-        // `join!` polls the reader first, so it is registered before the run may settle.
-        let (record, ()) = tokio::join!(
-            manager.wait_for_reader(&read, Some(Duration::from_secs(5))),
-            async { gate.add_permits(1) }
-        );
-        let record = record.expect("record");
+        let reader = manager.wait_for_reader(&read, Some(Duration::from_secs(5)));
+        tokio::pin!(reader);
+        // Poll the waiting call once so its reader is registered before the run may settle.
+        std::future::poll_fn(|cx| {
+            assert!(reader.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        gate.add_permits(1);
+        let record = reader.await.expect("record");
         assert_eq!(record.status, TaskStatus::Completed);
         assert!(lock(&delivered).is_empty(), "{:?}", lock(&delivered));
 
@@ -1291,6 +1411,151 @@ mod tests {
             .await
             .expect("record");
         assert_eq!(*lock(&delivered), [unread]);
+    }
+
+    /// A wait that times out before the run settles does not swallow the result: the run still
+    /// delivers it as a message once it settles.
+    #[tokio::test]
+    async fn a_reader_that_times_out_leaves_the_result_to_delivery() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (manager, runner) = manager(dir.path(), 2);
+        let delivered: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&delivered);
+        manager.set_on_settled(Some(Arc::new(move |record, _| {
+            lock(&sink).push(record.id.clone());
+        })));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *lock(&runner.gate) = Some(Arc::clone(&gate));
+        let read = manager
+            .start(request(dir.path(), "times out first", true))
+            .expect("start")
+            .id;
+        let record = manager
+            .wait_for_reader(&read, Some(Duration::from_millis(10)))
+            .await
+            .expect("record");
+        assert!(record.status.is_active(), "{:?}", record.status);
+        gate.add_permits(1);
+        let settled = manager
+            .wait(&read, Some(Duration::from_secs(5)))
+            .await
+            .expect("record");
+        assert_eq!(settled.status, TaskStatus::Completed);
+        assert_eq!(*lock(&delivered), [read]);
+    }
+
+    /// A waiting call cancelled before the run settles does not swallow the result either.
+    #[tokio::test]
+    async fn a_cancelled_reader_leaves_the_result_to_delivery() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (manager, runner) = manager(dir.path(), 2);
+        let delivered: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&delivered);
+        manager.set_on_settled(Some(Arc::new(move |record, _| {
+            lock(&sink).push(record.id.clone());
+        })));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *lock(&runner.gate) = Some(Arc::clone(&gate));
+        let read = manager
+            .start(request(dir.path(), "reader cancelled", true))
+            .expect("start")
+            .id;
+        let mut reader = Box::pin(manager.wait_for_reader(&read, Some(Duration::from_secs(5))));
+        std::future::poll_fn(|cx| {
+            assert!(reader.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(reader);
+        gate.add_permits(1);
+        let settled = manager
+            .wait(&read, Some(Duration::from_secs(5)))
+            .await
+            .expect("record");
+        assert_eq!(settled.status, TaskStatus::Completed);
+        assert_eq!(*lock(&delivered), [read]);
+    }
+
+    /// A wait cancelled after the settle handed the result over but before the call returned it
+    /// delivers the result instead of losing it.
+    #[tokio::test]
+    async fn a_reader_cancelled_after_the_settle_delivers_the_handoff() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (manager, runner) = manager(dir.path(), 2);
+        let delivered: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&delivered);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&notify);
+        manager.set_on_settled(Some(Arc::new(move |record, _| {
+            lock(&sink).push(record.id.clone());
+            signal.notify_one();
+        })));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *lock(&runner.gate) = Some(Arc::clone(&gate));
+        let read = manager
+            .start(request(dir.path(), "handed over", true))
+            .expect("start")
+            .id;
+        let mut reader = Box::pin(manager.wait_for_reader(&read, Some(Duration::from_secs(5))));
+        std::future::poll_fn(|cx| {
+            assert!(reader.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        gate.add_permits(1);
+        // `wait` returns once the run settled, after the settle handed the result to the reader.
+        let settled = manager
+            .wait(&read, Some(Duration::from_secs(5)))
+            .await
+            .expect("record");
+        assert_eq!(settled.status, TaskStatus::Completed);
+        assert!(lock(&delivered).is_empty(), "{:?}", lock(&delivered));
+        drop(reader);
+        tokio::time::timeout(Duration::from_secs(5), notify.notified())
+            .await
+            .expect("delivery");
+        assert_eq!(*lock(&delivered), [read]);
+    }
+
+    /// Waiting readers share a result: it stays undelivered while one of them still waits, and
+    /// the reader entry goes away once the last one leaves.
+    #[tokio::test]
+    async fn two_readers_share_one_result_and_the_last_reader_removes_the_entry() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (manager, runner) = manager(dir.path(), 2);
+        let delivered: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&delivered);
+        manager.set_on_settled(Some(Arc::new(move |record, _| {
+            lock(&sink).push(record.id.clone());
+        })));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *lock(&runner.gate) = Some(Arc::clone(&gate));
+        let read = manager
+            .start(request(dir.path(), "two readers", true))
+            .expect("start")
+            .id;
+        let mut first = Box::pin(manager.wait_for_reader(&read, Some(Duration::from_secs(5))));
+        let mut second = Box::pin(manager.wait_for_reader(&read, Some(Duration::from_secs(5))));
+        std::future::poll_fn(|cx| {
+            assert!(first.as_mut().poll(cx).is_pending());
+            assert!(second.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(
+            lock(&manager.readers).get(&read).map(|slot| slot.count),
+            Some(2)
+        );
+        drop(first);
+        assert_eq!(
+            lock(&manager.readers).get(&read).map(|slot| slot.count),
+            Some(1)
+        );
+        gate.add_permits(1);
+        let record = second.await.expect("record");
+        assert_eq!(record.status, TaskStatus::Completed);
+        assert!(lock(&delivered).is_empty(), "{:?}", lock(&delivered));
+        assert!(lock(&manager.readers).is_empty());
     }
 
     #[tokio::test]
