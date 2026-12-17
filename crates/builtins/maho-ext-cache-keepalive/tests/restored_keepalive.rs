@@ -15,8 +15,12 @@ struct Host {
     entries: Mutex<Vec<SessionEntry>>,
     /// `promptCache.keepAlive.enabled`, read live like the settings manager.
     keep_alive: AtomicBool,
-    /// Whole-history reads (`get_entries`), the transcript read `session_start` restores from.
+    /// Whole-history reads (`get_entries`), the slow transcript read.
     entry_reads: AtomicUsize,
+    /// Live context reads (`get_context_agent_messages`), the fast transcript read.
+    context_reads: AtomicUsize,
+    /// Error notifications; `None` makes any notification fail the test.
+    notices: Mutex<Option<Vec<String>>>,
     activity: Arc<Mutex<Vec<(u64, UserActivityListener)>>>,
     next_listener: std::sync::atomic::AtomicU64,
 }
@@ -28,12 +32,27 @@ impl Host {
             model,
             keep_alive: keep_alive.into(),
             entry_reads: AtomicUsize::new(0),
+            context_reads: AtomicUsize::new(0),
+            notices: Mutex::new(None),
             activity: Arc::default(),
             next_listener: Default::default(),
         })
     }
     fn push(&self, entry: SessionEntry) {
         self.entries.lock().expect("entries").push(entry);
+    }
+    fn reads(&self) -> (usize, usize) {
+        (
+            self.context_reads.load(Ordering::SeqCst),
+            self.entry_reads.load(Ordering::SeqCst),
+        )
+    }
+    fn notices(&self) -> Vec<String> {
+        self.notices
+            .lock()
+            .expect("notices")
+            .clone()
+            .expect("notices recorded")
     }
     fn record_user_activity(&self, kind: UserActivityKind) {
         let listeners: Vec<_> = self
@@ -63,6 +82,22 @@ impl SessionManager for Host {
     }
     fn get_branch(&self) -> Vec<SessionEntry> {
         self.entries.lock().expect("entries").clone()
+    }
+    /// The host's hydrated context at the current leaf; `None` (fall back to the entries) when a
+    /// message does not decode, like a host without a hydrated view.
+    fn get_context_agent_messages(&self) -> Option<Vec<AgentMessage>> {
+        self.context_reads.fetch_add(1, Ordering::SeqCst);
+        let entries = self.entries.lock().expect("entries");
+        let data = entries
+            .iter()
+            .map(|entry| entry.data.clone())
+            .collect::<Vec<_>>();
+        let leaf = entries.last().map(|entry| entry.id.as_str());
+        maho_core::session_manager::build_session_context(&data, leaf)
+            .messages
+            .into_iter()
+            .map(|message| serde_json::from_value(message).ok())
+            .collect()
     }
     fn get_branch_tail(
         &self,
@@ -259,7 +294,7 @@ impl ModelRegistry for Registry {
         Box::pin(async { Ok(None) })
     }
 }
-struct Ui;
+struct Ui(Arc<Host>);
 impl ExtensionUi for Ui {
     fn select<'a>(
         &'a self,
@@ -286,7 +321,13 @@ impl ExtensionUi for Ui {
         Box::pin(async { None })
     }
     fn notify(&self, message: &str, _: NotificationType) {
-        panic!("unexpected notification: {message}")
+        self.0
+            .notices
+            .lock()
+            .expect("notices")
+            .as_mut()
+            .unwrap_or_else(|| panic!("unexpected notification: {message}"))
+            .push(message.into());
     }
     fn set_status(&self, _: &str, _: Option<&str>) {}
     fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
@@ -357,9 +398,20 @@ fn custom_entry(id: &str, parent: &str) -> SessionEntry {
     }
 }
 
+/// A message entry whose message reaches the context but does not decode as an `AgentMessage`.
+fn undecodable_entry(id: &str, parent: &str) -> SessionEntry {
+    SessionEntry {
+        id: id.into(),
+        parent_id: Some(parent.into()),
+        timestamp: "2026-10-31T00:00:02.000Z".into(),
+        kind: "message".into(),
+        data: serde_json::json!({"type":"message","id":id,"parentId":parent,"timestamp":"2026-10-31T00:00:02.000Z","message":{"role":"undecodable"}}),
+    }
+}
+
 fn context(host: &Arc<Host>) -> ExtensionContext {
     ExtensionContext {
-        ui: Arc::new(Ui),
+        ui: Arc::new(Ui(host.clone())),
         mode: ExtensionMode::Print,
         has_ui: false,
         cwd: "/fixture".into(),
@@ -561,23 +613,21 @@ async fn session_start_reads_the_transcript_only_with_the_keepalive_on() {
         let (mut runner, mut warms) = keepalive_runner(&host);
         runner.emit(session_start()).await.expect("session start");
         assert!(runner.errors.is_empty(), "{:?}", runner.errors);
-        assert_eq!(
-            host.entry_reads.load(Ordering::SeqCst) > 0,
-            keep_alive,
-            "keep-alive {keep_alive}"
-        );
+        // (context reads, entry reads): an enabled start reads the live context once.
+        let expected = if keep_alive { (1, 0) } else { (0, 0) };
+        assert_eq!(host.reads(), expected, "keep-alive {keep_alive}");
         if !keep_alive {
             host.record_user_activity(UserActivityKind::Draft);
             assert!(warms.try_recv().is_err(), "a disabled keep-alive warmed");
-            assert_eq!(host.entry_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(host.reads(), (0, 0));
         }
     }
 }
 
 /// Turning the keep-alive on after a disabled `session_start` warms with exactly the messages that
-/// start restored before (one cached turn, whose elapsed wait fires the ping at once), whether the
-/// branch since grew only by `custom` entries or by a later message that a read at the current
-/// leaf would include.
+/// start restored before (one cached turn, whose elapsed wait fires the ping at once). When the
+/// branch since grew only by `custom` entries they come from the live context, otherwise from the
+/// entries rebuilt at the remembered leaf, not the two messages of the current context.
 #[tokio::test]
 async fn keepalive_enabled_mid_session_warms_with_the_session_start_messages() {
     for later_message in [false, true] {
@@ -585,7 +635,7 @@ async fn keepalive_enabled_mid_session_warms_with_the_session_start_messages() {
         let (mut runner, mut warms) = keepalive_runner(&host);
         runner.emit(session_start()).await.expect("session start");
         assert!(runner.errors.is_empty(), "{:?}", runner.errors);
-        assert_eq!(host.entry_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(host.reads(), (0, 0));
 
         host.push(custom_entry("note", "cached"));
         if later_message {
@@ -603,7 +653,76 @@ async fn keepalive_enabled_mid_session_warms_with_the_session_start_messages() {
             .expect("activity arms the enabled keep-alive at the restored timestamp")
             .expect("warm request");
         assert_eq!(warmed, 1, "later message {later_message}");
+        let expected = if later_message { (0, 1) } else { (1, 0) };
+        assert_eq!(host.reads(), expected, "later message {later_message}");
         assert!(runner.errors.is_empty(), "{:?}", runner.errors);
+    }
+}
+
+/// A pending restore whose transcript does not decode fails once and is dropped: the next arm
+/// (here a resumed session) neither reads the transcript again nor reports the error again.
+#[tokio::test]
+async fn failed_pending_restore_is_not_read_again() {
+    let host = Host::new(false);
+    host.push(undecodable_entry("broken", "cached"));
+    *host.notices.lock().expect("notices") = Some(Vec::new());
+    let (mut runner, mut warms) = keepalive_runner(&host);
+    runner.emit(session_start()).await.expect("session start");
+    assert!(runner.errors.is_empty(), "{:?}", runner.errors);
+
+    host.keep_alive.store(true, Ordering::SeqCst);
+    host.record_user_activity(UserActivityKind::Draft);
+    assert_eq!(host.notices().len(), 1, "the failed read is reported");
+    // The live context does not decode either, so the read falls back to the entries.
+    assert_eq!(host.reads(), (1, 1));
+
+    runner
+        .emit(ExtensionEvent::SessionResumed)
+        .await
+        .expect("session resumed");
+    assert!(runner.errors.is_empty(), "{:?}", runner.errors);
+    assert_eq!(host.reads(), (1, 1), "the dropped restore was read again");
+    assert_eq!(host.notices().len(), 1);
+    assert!(warms.try_recv().is_err(), "an unrestored session warmed");
+}
+
+/// A later `session_start` replaces the pending restore of the one before, also when its own
+/// eager read fails: activity then neither warms nor reads the earlier leaf.
+#[tokio::test]
+async fn later_session_start_drops_the_earlier_pending_restore() {
+    for decodable in [true, false] {
+        let host = Host::new(false);
+        let (mut runner, mut warms) = keepalive_runner(&host);
+        runner.emit(session_start()).await.expect("first start");
+        assert!(runner.errors.is_empty(), "{:?}", runner.errors);
+
+        // The next session holds two cached turns; enabled, its start reads them at once.
+        let completed_at =
+            maho_ai::utils::diagnostics::now_ms() - (SAFE_WAIT_SECONDS as i64) * 1000;
+        let mut next = vec![
+            assistant_entry(&host.model, "first", None, completed_at),
+            assistant_entry(&host.model, "second", Some("first"), completed_at),
+        ];
+        if !decodable {
+            next.push(undecodable_entry("broken", "second"));
+        }
+        *host.entries.lock().expect("entries") = next;
+        host.keep_alive.store(true, Ordering::SeqCst);
+        runner.emit(session_start()).await.expect("second start");
+        assert_eq!(runner.errors.is_empty(), decodable, "{:?}", runner.errors);
+        let reads = host.reads();
+
+        host.record_user_activity(UserActivityKind::Draft);
+        if decodable {
+            let warmed = tokio::time::timeout(std::time::Duration::from_secs(5), warms.recv())
+                .await
+                .expect("activity arms the keep-alive")
+                .expect("warm request");
+            assert_eq!(warmed, 2, "warmed with the earlier session's restore");
+        } else {
+            assert!(warms.try_recv().is_err(), "warmed without a restore");
+        }
+        assert_eq!(host.reads(), reads, "decodable {decodable}");
     }
 }
 
@@ -645,5 +764,5 @@ async fn completed_turn_replaces_the_pending_restore() {
     .expect("the settled turn arms the keep-alive")
     .expect("warm request");
     assert_eq!(warmed, 2);
-    assert_eq!(host.entry_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(host.reads(), (0, 0));
 }

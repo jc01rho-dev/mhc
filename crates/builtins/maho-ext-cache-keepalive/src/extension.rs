@@ -178,33 +178,42 @@ struct State {
     retired: Vec<tokio::task::JoinHandle<()>>,
     entries: Vec<serde_json::Value>,
 }
-/// The session leaf at a `session_start` that did not read the transcript.
+/// The session leaf at a `session_start` that did not read the transcript, with the `generation`
+/// that start left: every start bumps it, so a later start at the same leaf is a different restore.
 #[derive(Clone, PartialEq)]
-struct PendingRestore(String);
+struct PendingRestore {
+    leaf: String,
+    generation: u64,
+}
 impl PendingRestore {
     /// The messages `session_start` would have restored at this leaf. When the branch only grew by
     /// `custom` entries since then (they never reach the context), the current context is that
     /// context and is read the way `session_start` reads it; otherwise the context is rebuilt at the
     /// remembered leaf.
     fn read(&self, session: &dyn SessionManager) -> Result<Vec<AgentMessage>, ExtensionFailure> {
-        let mut unchanged = false;
+        // Newest first, the first entry that is the leaf or reaches the context decides.
+        let mut unchanged = None;
         let _tail = session.get_branch_tail(0, &mut |entry| {
-            if entry.get("id").and_then(serde_json::Value::as_str) == Some(self.0.as_str()) {
-                unchanged = true;
-                return true;
+            if unchanged.is_none() {
+                let leaf =
+                    entry.get("id").and_then(serde_json::Value::as_str) == Some(self.leaf.as_str());
+                if leaf || entry.get("type").and_then(serde_json::Value::as_str) != Some("custom") {
+                    unchanged = Some(leaf);
+                }
             }
-            entry.get("type").and_then(serde_json::Value::as_str) != Some("custom")
+            unchanged.is_some()
         });
-        if unchanged {
+        if unchanged == Some(true) {
             context_messages(session)
         } else {
-            messages_at_leaf(session, Some(self.0.as_str()))
+            messages_at_leaf(session, Some(self.leaf.as_str()))
         }
     }
 }
 enum Restored {
     Loaded(Result<Vec<AgentMessage>, ExtensionFailure>),
-    Pending(PendingRestore),
+    /// The leaf to read later.
+    Pending(String),
 }
 /// The `session_start` restoration. PERF-DIVERGENCE(senpi cache-keepalive): upstream builds the
 /// session context on every `session_start`; with the keep-alive off (the default) this port only
@@ -216,7 +225,7 @@ fn restore_at_start(ctx: &ExtensionContext) -> Restored {
         .is_ok_and(|settings| !settings.enabled)
         && let Some(leaf) = ctx.session_manager.get_leaf_id()
     {
-        return Restored::Pending(PendingRestore(leaf));
+        return Restored::Pending(leaf);
     }
     Restored::Loaded(context_messages(ctx.session_manager.as_ref()))
 }
@@ -259,7 +268,8 @@ fn restore_messages(state: &mut State, messages: Vec<AgentMessage>) {
     state.messages = messages;
 }
 /// Reads the transcript a disabled `session_start` skipped, unless a newer start or a completed
-/// turn replaced the pending restore meanwhile.
+/// turn replaced the pending restore meanwhile. A failed read drops the pending restore: it fails
+/// only on a message that does not decode, which every retry would read again.
 fn resolve_restore(
     state: &Mutex<State>,
     session: &dyn SessionManager,
@@ -272,14 +282,23 @@ fn resolve_restore(
     else {
         return Ok(());
     };
-    let messages = pending.read(session)?;
+    let read = pending.read(session);
     let mut state = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.restore.as_ref() == Some(&pending) {
-        restore_messages(&mut state, messages);
+    if state.restore.as_ref() != Some(&pending) {
+        return Ok(());
     }
-    Ok(())
+    match read {
+        Ok(messages) => {
+            restore_messages(&mut state, messages);
+            Ok(())
+        }
+        Err(error) => {
+            state.restore = None;
+            Err(error)
+        }
+    }
 }
 async fn retire(tasks: Vec<tokio::task::JoinHandle<()>>) {
     for task in tasks {
@@ -334,7 +353,6 @@ fn arm(
     if !settings.enabled || !is_warm_supported_model(&model) {
         return Ok(());
     }
-    resolve_restore(&state, ctx.session_manager.as_ref())?;
     let idle = ctx.is_idle();
     let pending = ctx.has_pending_messages()?;
     let Some(wait) = ctx
@@ -343,6 +361,11 @@ fn arm(
     else {
         return Ok(());
     };
+    // A busy or queued session cannot warm, and the turn it runs replaces a pending restore; with
+    // one pending, `last` is unset and nothing is active yet, so there is nothing to stop either.
+    if idle && !pending {
+        resolve_restore(&state, ctx.session_manager.as_ref())?;
+    }
     let mut current = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -714,8 +737,11 @@ impl Extension for CacheKeepalive {
                                                 state.restore = None;
                                                 restore_messages(&mut state, messages?);
                                             }
-                                            Restored::Pending(pending) => {
-                                                state.restore = Some(pending);
+                                            Restored::Pending(leaf) => {
+                                                state.restore = Some(PendingRestore {
+                                                    leaf,
+                                                    generation: state.generation,
+                                                });
                                                 state.messages.clear();
                                                 state.usage = None;
                                                 state.last = None;
