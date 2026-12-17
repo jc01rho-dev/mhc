@@ -497,6 +497,14 @@ impl SessionManager for ContextSessionManager {
         self.active();
         self.session.get_branch_tail(min_entries, satisfied)
     }
+    fn get_branch_tail_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        satisfied: &mut dyn FnMut(&JsonValue) -> bool,
+    ) -> Vec<SessionEntry> {
+        self.active();
+        self.session.get_branch_tail_where(keep, satisfied)
+    }
     fn get_leaf_id(&self) -> Option<String> {
         self.active();
         self.session.get_leaf_id()

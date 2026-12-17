@@ -2214,6 +2214,21 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
             },
         )
     }
+    fn get_branch_tail_where(
+        &self,
+        keep: &maho_ext_api::SessionEntryFilter<'_>,
+        satisfied: &mut dyn FnMut(&Value) -> bool,
+    ) -> Vec<maho_ext_api::SessionEntry> {
+        self.session.upgrade().map_or_else(Vec::new, |inner| {
+            AgentSession { inner }.with_session_manager(|manager| {
+                manager
+                    .current_branch_tail_where(keep, satisfied)
+                    .into_iter()
+                    .map(session_entry_from_value)
+                    .collect()
+            })
+        })
+    }
     fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&Value)) {
         if let Some(inner) = self.session.upgrade() {
             AgentSession { inner }
