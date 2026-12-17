@@ -2137,6 +2137,52 @@ fn exclude_models_empty_project_list_cannot_reenable_a_user_exclusion() {
     assert_eq!(excluded_models_of(&result.config), vec!["*".to_string()]);
 }
 
+fn allowed_providers_of(config: &Map<String, Value>) -> Option<Vec<String>> {
+    config
+        .get("task")
+        .and_then(|task| task.get("allowedProviders"))
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+}
+
+#[test]
+fn allowed_providers_intersects_layers_and_harness_blocks() {
+    let (_root, home, cwd) = exclude_models_fixture(
+        r#"{ "task": { "allowedProviders": ["opencodex", "anthropic"] } }"#,
+        r#"{ "[senpi]": { "task": { "allowedProviders": ["opencodex", "opengateway"] } } }"#,
+    );
+
+    let result = load_senpi(&home, &cwd, None);
+
+    assert_eq!(
+        allowed_providers_of(&result.config),
+        Some(vec!["opencodex".to_string()])
+    );
+}
+
+#[test]
+fn allowed_providers_malformed_or_empty_allows_nothing_and_reports_the_path() {
+    let (_root, home, cwd) = exclude_models_fixture(
+        r#"{ "task": { "allowedProviders": ["opencodex"] } }"#,
+        r#"{ "task": { "allowedProviders": "opencodex" } }"#,
+    );
+
+    let result = load_senpi(&home, &cwd, None);
+
+    assert_eq!(allowed_providers_of(&result.config), Some(Vec::new()));
+    assert!(result.diagnostics.iter().any(|diagnostic| {
+        diagnostic
+            .issue_paths
+            .contains(&"task.allowedProviders".to_string())
+    }));
+}
+
 /// Fixture keys for the retired sections; the digest test pins them to the loader's constants.
 const RETIRED_SECTIONS: [&str; 2] = ["dori", "gateway"];
 

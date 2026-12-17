@@ -48,6 +48,7 @@ fn live_parent_tools_are_resolved_for_each_child_launch() {
         max_depth: 2,
         parent_registry: Arc::new(|| None),
         exclude_models: Vec::new(),
+        allowed_providers: None,
         create_session: Arc::new(move |options| {
             sink.lock().expect("captures").push(
                 options
@@ -100,6 +101,7 @@ fn live_parent_tools_are_resolved_when_resuming_existing_session() {
             max_depth: 2,
             parent_registry: Arc::new(|| Some(Arc::new(ResumeRegistry))),
             exclude_models: Vec::new(),
+            allowed_providers: None,
             create_session: Arc::new(move |options| {
                 *sink.lock().expect("capture") = Some((
                     options.session_manager.session_file().to_path_buf(),
@@ -182,6 +184,7 @@ fn factory_filters_memory_and_task_family_tools_before_child_creation() {
         max_depth: 2,
         parent_registry: Arc::new(|| None),
         exclude_models: Vec::new(),
+        allowed_providers: None,
         create_session: Arc::new(move |options| {
             *tools.lock().expect("tools") = options
                 .custom_tools
@@ -211,6 +214,7 @@ fn factory_adds_one_to_parent_depth_limit() {
         max_depth: 2,
         parent_registry: Arc::new(|| None),
         exclude_models: Vec::new(),
+        allowed_providers: None,
         create_session: Arc::new(|_| panic!("depth rejected before create")),
     });
     let result = runner.start(&ManagedStartSpec {

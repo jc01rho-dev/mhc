@@ -977,8 +977,19 @@ impl Extension for Task {
                 };
                 let mut native = super::task_runners::with_inherited_permission_preset(native, explicit_preset);
                 let (config, live_config) = super::task_runners::live_omo_config(&ctx.cwd, &environment);
+                let allowed_config = live_config.clone();
+                let allowed_providers: senpi_task::child_model_scope::AllowedProvidersGetter = Arc::new(move || {
+                    senpi_task::child_model_scope::allowed_providers_from_config(&allowed_config())
+                });
                 // omo.json `task.parent_model_fallback: false` holds process children to their designated chain (omo #12006).
                 native.designated_chain_only = config["task"]["parent_model_fallback"].as_bool() == Some(false);
+                native.allowed_providers = Some(allowed_providers.clone());
+                let scope_registry = parent_registry.clone();
+                native.model_scope_source = Some(Arc::new(move || {
+                    scope_registry()
+                        .map(|registry| registry.available_models())
+                        .unwrap_or_default()
+                }));
                 let process = super::task_runners::authenticated_rpc_options(native, weak.clone());
                 // pin `engine-runners.ts:62`: the in-process cap derives from the resolved `task.max_depth` (default 1, as `engine.rs`).
                 let max_depth = config["task"]["max_depth"].as_u64().and_then(|depth| u32::try_from(depth).ok()).unwrap_or(1);
@@ -987,8 +998,9 @@ impl Extension for Task {
                     create_session: super::task_session::factory_with_workpool_events(executor.clone(), parent.weak_accessor(), Some(workpool_events.clone())), parent_registry, rpc_options: process.clone(),
                     // omo.json `exclude_models` reaches every in-process and process child from here.
                     exclude_models: config["exclude_models"].as_array().map(|patterns| patterns.iter().filter_map(|pattern| pattern.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
+                    allowed_providers: Some(allowed_providers.clone()),
                 });
-                let host_assembly = super::task_host::HostAssembly { session_context: registration.lock().unwrap_or_else(std::sync::PoisonError::into_inner).profile.session_context.clone(), turns: Default::default(), runtime: executor.clone(), agent_dir: ctx.agent_dir.clone(), parent: parent.weak_accessor(), inherited_extensions };
+                let host_assembly = super::task_host::HostAssembly { session_context: registration.lock().unwrap_or_else(std::sync::PoisonError::into_inner).profile.session_context.clone(), turns: Default::default(), runtime: executor.clone(), agent_dir: ctx.agent_dir.clone(), parent: parent.weak_accessor(), inherited_extensions, allowed_providers: Some(allowed_providers.clone()) };
                 runners.process = super::task_host::select_runner(host_assembly.clone(), &config, runners.process);
                 let registry: Arc<dyn senpi_task::host::SenpiModelRegistry> = Arc::new(Registry(ctx.model_registry.clone()));
                 let routing_registry = registry.clone();

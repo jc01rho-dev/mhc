@@ -1,8 +1,8 @@
 use serde_json::{Value, json};
 
 use crate::internal::validate::{
-    Node, boolean, defaulted, enumeration, integer_between, literal, nonnegative_integer, optional,
-    positive_integer, record, strict_object, string, union,
+    Node, array, boolean, defaulted, enumeration, integer_between, literal, non_empty_string,
+    nonnegative_integer, optional, positive_integer, record, strict_object, string, union,
 };
 use crate::issue::Issues;
 
@@ -246,6 +246,10 @@ pub fn omo_task_settings_schema() -> Node {
         optional("provider_concurrency", record(nonnegative_integer())),
         optional("model_concurrency", record(nonnegative_integer())),
         defaulted("max_depth", nonnegative_integer(), default_max_depth),
+        // omo#10378: the providers a task child may run on (category, subagent, model override and
+        // every fallback). Unset keeps today's behavior; set, anything else is refused. Layers only
+        // narrow it (loader).
+        optional("allowedProviders", array(non_empty_string())),
         defaulted(
             "residency_max_children",
             residency_max_children_schema(),
@@ -334,6 +338,7 @@ pub fn omo_task_settings_layer_schema() -> Node {
         optional("provider_concurrency", record(nonnegative_integer())),
         optional("model_concurrency", record(nonnegative_integer())),
         optional("max_depth", nonnegative_integer()),
+        optional("allowedProviders", array(non_empty_string())),
         optional("residency_max_children", residency_max_children_schema()),
         optional("ttl_ms", positive_integer()),
         optional(

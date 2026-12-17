@@ -11,6 +11,16 @@ use senpi_task::runners::rpc_process::RpcProcessRunnerOptions;
 
 pub struct NativeChildModelRegistry(pub maho_core::model_registry::ModelRegistry);
 
+pub fn available_model_values(
+    registry: &maho_core::model_registry::ModelRegistry,
+) -> Vec<serde_json::Value> {
+    registry
+        .get_available()
+        .into_iter()
+        .filter_map(|model| serde_json::to_value(model).ok())
+        .collect()
+}
+
 pub fn resolved_omo_config(
     cwd: &std::path::Path,
     env: &BTreeMap<String, String>,
@@ -180,6 +190,10 @@ impl senpi_task::manager::parent_registry_context::ChildModelRegistry for Native
     fn model_runtime(&self) -> Option<senpi_task::runners::in_process::child_options::HostHandle> {
         Some(Arc::new(self.0.model_runtime.clone()))
     }
+
+    fn available_models(&self) -> Vec<serde_json::Value> {
+        available_model_values(&self.0)
+    }
 }
 
 pub fn live_parent_registry(
@@ -345,6 +359,19 @@ pub fn native_child_sdk_options(
     let minimal_resources = match child.resource_loader {
         senpi_task::runners::in_process::child_options::ChildResourceLoader::Minimal => true,
     };
+    let mut scoped_models = Vec::new();
+    if let Some(models) = &child.scoped_models {
+        for entry in models {
+            let model = serde_json::from_value::<maho_ai::types::Model>(entry.model.clone())
+                .map_err(|error| failure(format!("Invalid child scoped model: {error}")))?;
+            scoped_models.push(maho_core::agent_session::SessionModelEntry {
+                model,
+                thinking_level: None,
+                thinking_selection: None,
+                service_tier: None,
+            });
+        }
+    }
     Ok(maho_core::sdk::CreateAgentSessionOptions {
         cwd: Some(child.cwd.clone()),
         agent_dir: child.agent_dir.clone(),
@@ -353,6 +380,7 @@ pub fn native_child_sdk_options(
         model_registry,
         model,
         thinking_selection,
+        scoped_models,
         custom_tools,
         minimal_resources,
         session_manager: Some(native_child_session_manager(child)?),

@@ -111,7 +111,8 @@ impl RpcHostRunner {
             .map(|(provider, id)| {
                 crate::runners::pinned_model_equivalence::CatalogModelIdentity::new(provider, id)
             });
-        let opened = open_session::open_task_host_session(client.clone(), opened, pin.as_ref())?;
+        let opened =
+            open_session::open_task_host_session(client.clone(), opened, pin.as_ref(), spec)?;
         let attached = opened.attached;
         let input_store = spec.task_store_dir.as_ref().map(|dir| {
             crate::store::TaskRecordStore::new(&crate::store::StateDirConfig {

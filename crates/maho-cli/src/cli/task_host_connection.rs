@@ -193,6 +193,7 @@ impl HostRpcClient for LiveClient {
                     })?;
                     client.set_session_context(patch).await.map(|_| ())
                 }
+                "set_scoped_models" => client.set_scoped_models(command["models"].clone()).await,
                 _ => Err(std::io::Error::other("unsupported hosted command").into()),
             }
         })

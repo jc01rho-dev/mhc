@@ -2,7 +2,9 @@ use serde_json::{Map, Value, json};
 
 use crate::internal::jsonc::parse_jsonc_safe;
 use crate::internal::validate::safe_parse;
-use crate::loader::disabled_skills::{CollectDisabledSkillsOptions, collect_excluded_models};
+use crate::loader::disabled_skills::{
+    CollectDisabledSkillsOptions, collect_allowed_providers, collect_excluded_models,
+};
 use crate::loader::layer_validation::{
     OmoConfigLayerValidation, invalid_value_diagnostics, validate_config_layer,
     validation_diagnostic,
@@ -53,6 +55,28 @@ fn with_excluded_models(
         "exclude_models".into(),
         Value::Array(exclude_models.iter().cloned().map(Value::String).collect()),
     );
+    config
+}
+
+fn with_allowed_providers(
+    mut config: Map<String, Value>,
+    allowed_providers: Option<&[String]>,
+) -> Map<String, Value> {
+    let Some(allowed) = allowed_providers else {
+        return config;
+    };
+    let mut task = match config.remove("task") {
+        Some(Value::Object(task)) => task,
+        _ => match resolve_omo_task_settings_default(&json!({})) {
+            Ok(Value::Object(task)) => task,
+            _ => Map::new(),
+        },
+    };
+    task.insert(
+        "allowedProviders".into(),
+        Value::Array(allowed.iter().cloned().map(Value::String).collect()),
+    );
+    config.insert("task".into(), Value::Object(task));
     config
 }
 
@@ -282,6 +306,11 @@ pub fn load_omo_config(options: &LoadOmoConfigOptions<'_>) -> LoadOmoConfigResul
         layers: &layers,
         profile: resolved.profile.as_deref(),
     });
+    let allowed_providers = collect_allowed_providers(&CollectDisabledSkillsOptions {
+        harness: options.harness.as_deref(),
+        layers: &layers,
+        profile: resolved.profile.as_deref(),
+    });
 
     match safe_parse(&omo_config_schema(), &Value::Object(with_defaults.clone())) {
         Ok(validated) => {
@@ -290,9 +319,9 @@ pub fn load_omo_config(options: &LoadOmoConfigOptions<'_>) -> LoadOmoConfigResul
                 _ => Map::new(),
             };
             LoadOmoConfigResult {
-                config: with_excluded_models(
-                    strip_resolution_control_keys(config),
-                    &exclude_models,
+                config: with_allowed_providers(
+                    with_excluded_models(strip_resolution_control_keys(config), &exclude_models),
+                    allowed_providers.as_deref(),
                 ),
                 diagnostics: all_diagnostics,
                 layers,
@@ -318,9 +347,12 @@ pub fn load_omo_config(options: &LoadOmoConfigOptions<'_>) -> LoadOmoConfigResul
                     all_diagnostics
                         .extend(invalid_value_diagnostics(MERGED_OMO_CONFIG_PATH, &dropped));
                     LoadOmoConfigResult {
-                        config: with_excluded_models(
-                            strip_resolution_control_keys(config),
-                            &exclude_models,
+                        config: with_allowed_providers(
+                            with_excluded_models(
+                                strip_resolution_control_keys(config),
+                                &exclude_models,
+                            ),
+                            allowed_providers.as_deref(),
                         ),
                         diagnostics: all_diagnostics,
                         layers,
@@ -337,7 +369,10 @@ pub fn load_omo_config(options: &LoadOmoConfigOptions<'_>) -> LoadOmoConfigResul
                     };
                     all_diagnostics.push(validation_diagnostic(MERGED_OMO_CONFIG_PATH, &issues));
                     LoadOmoConfigResult {
-                        config: strip_resolution_control_keys(fallback),
+                        config: with_allowed_providers(
+                            strip_resolution_control_keys(fallback),
+                            allowed_providers.as_deref(),
+                        ),
                         diagnostics: all_diagnostics,
                         layers,
                         profile: resolved.profile,

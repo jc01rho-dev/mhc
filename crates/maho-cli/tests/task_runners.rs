@@ -135,7 +135,8 @@ fn native_child_transcript_preserves_exact_locator_on_create_and_resume() {
     };
     let locator = ChildSessionManager::create(&cwd, &session_dir).expect("child locator");
     let path = locator.session_file().to_path_buf();
-    let options = build_child_session_options(&spec, locator, &[], &[]);
+    let options =
+        build_child_session_options(&spec, locator, &[], &[], None).expect("child options");
 
     let mut manager =
         maho_cli::cli::task_runners::native_child_session_manager(&options).expect("child manager");
@@ -150,7 +151,9 @@ fn native_child_transcript_preserves_exact_locator_on_create_and_resume() {
         ChildSessionManager::open(&path, &session_dir, &cwd),
         &[],
         &[],
-    );
+        None,
+    )
+    .expect("child options");
 
     let resumed = maho_cli::cli::task_runners::native_child_session_manager(&resumed_options)
         .expect("child manager");
@@ -267,7 +270,9 @@ fn native_child_options_preserve_parent_handles_and_isolated_policy() {
         ChildSessionManager::create(&cwd, &cwd).expect("locator"),
         &[],
         &[],
-    );
+        None,
+    )
+    .expect("child options");
 
     let options = maho_cli::cli::task_runners::native_child_sdk_options(&child, Vec::new())
         .expect("native options");
@@ -483,7 +488,7 @@ async fn converted_child_options_drive_native_provider_and_restore_exact_transcr
     };
     let locator = ChildSessionManager::create(&cwd, &session_dir).expect("locator");
     let path = locator.session_file().to_path_buf();
-    let child = build_child_session_options(&spec, locator, &[], &[]);
+    let child = build_child_session_options(&spec, locator, &[], &[], None).expect("child options");
     let options = maho_cli::cli::task_runners::native_child_sdk_options(&child, Vec::new())
         .expect("child SDK options");
 
@@ -511,7 +516,9 @@ async fn converted_child_options_drive_native_provider_and_restore_exact_transcr
         ChildSessionManager::open(&path, &session_dir, &cwd),
         &[],
         &[],
-    );
+        None,
+    )
+    .expect("child options");
     let restored = maho_cli::cli::task_runners::native_child_session_manager(&restored_child)
         .expect("child manager");
 
@@ -1285,7 +1292,8 @@ async fn completed_in_process_child_parks_idle_memory_and_rehydrates_on_follow_u
         ..Default::default()
     };
     let locator = ChildSessionManager::create(&cwd, &session_dir).expect("locator");
-    let child_opts = build_child_session_options(&spec, locator, &[], &[]);
+    let child_opts =
+        build_child_session_options(&spec, locator, &[], &[], None).expect("child options");
     let sdk_opts = maho_cli::cli::task_runners::native_child_sdk_options(&child_opts, Vec::new())
         .expect("sdk options");
     let created = maho_core::sdk::create_agent_session(sdk_opts)

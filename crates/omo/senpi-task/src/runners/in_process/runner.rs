@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use crate::child_model_scope::{AllowedProvidersGetter, ChildModelScopeRegistry};
 use crate::host::HostError;
 use crate::runners::in_process::child_handle::{
     ChildCompletionPolicy, ChildSession, InProcessChildHandle, RunnerFailureKind,
@@ -45,6 +46,7 @@ pub struct ChildSpec {
     pub agent_dir: Option<String>,
     pub auth_storage: Option<HostHandle>,
     pub model_registry: Option<HostHandle>,
+    pub model_scope_source: Option<Arc<dyn ChildModelScopeRegistry>>,
     pub model_runtime: Option<HostHandle>,
     pub model: Option<HostHandle>,
     pub thinking_level: Option<String>,
@@ -91,6 +93,7 @@ pub struct InProcessRunnerOptions {
     pub ui_only_tool_names: Vec<String>,
     pub max_depth: Option<u32>,
     pub create_session: CreateChildSession,
+    pub allowed_providers: Option<AllowedProvidersGetter>,
 }
 
 pub struct StagedChild {
@@ -108,6 +111,7 @@ pub struct InProcessRunner {
     ui_only_tool_names: Vec<String>,
     max_depth: u32,
     create_session: CreateChildSession,
+    allowed_providers: Option<AllowedProvidersGetter>,
 }
 
 impl InProcessRunner {
@@ -117,6 +121,7 @@ impl InProcessRunner {
             ui_only_tool_names: options.ui_only_tool_names,
             max_depth: options.max_depth.unwrap_or(DEFAULT_MAX_CHILD_DEPTH),
             create_session: options.create_session,
+            allowed_providers: options.allowed_providers,
         }
     }
 
@@ -181,12 +186,14 @@ impl InProcessRunner {
                     message: error.to_string(),
                 })
             })?;
+        let allowed_providers = self.allowed_providers.as_ref().and_then(|getter| getter());
         let options = build_child_session_options(
             spec,
             session_manager,
             &self.shared_parent_tools,
             &self.ui_only_tool_names,
-        );
+            allowed_providers.as_deref(),
+        )?;
         let session = (self.create_session)(options).map_err(create_failed)?;
         if let Err(error) = super::pin_check::assert_pinned_model_honoured(spec, session.as_ref()) {
             super::child_handle::dispose_rejected_session(session.as_ref());
@@ -234,12 +241,14 @@ impl InProcessRunner {
             member_scoped_tools: Some(member_scoped_tools),
             ..spec.clone()
         };
+        let allowed_providers = self.allowed_providers.as_ref().and_then(|getter| getter());
         let options = build_child_session_options(
             &spec,
             ChildSessionManager::open(session_path, session_dir, &spec.cwd),
             &self.shared_parent_tools,
             &self.ui_only_tool_names,
-        );
+            allowed_providers.as_deref(),
+        )?;
         let session = (self.create_session)(options).map_err(|error| {
             RunnerError::caused_by(
                 RunnerFailureKind::SessionUnavailable,

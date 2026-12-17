@@ -1491,6 +1491,7 @@ mod tests {
             model_runtime: Some(Arc::new(model_runtime)),
             model: Some(Arc::new(model)),
             thinking_level: None,
+            scoped_models: None,
             settings: Default::default(),
             tools: Some(vec!["write".into()]),
             exclude_tools: None,
