@@ -12202,7 +12202,7 @@ impl AgentSession {
     /// senpi `_emitFallbackUnavailable` (senpi#8758): a usage limit or spent account ended the turn and no
     /// fallback chain governs the model, so every later turn fails the same way until the limit resets. That
     /// is an operator-facing warning plus a session event, not only the controller's debug `no_chain` line.
-    fn emit_fallback_unavailable(&self, message: &maho_ai::types::AssistantMessage) {
+    async fn emit_fallback_unavailable(&self, message: &maho_ai::types::AssistantMessage) {
         if message.stop_reason != StopReason::Error || Self::is_local_failure(message) {
             return;
         }
@@ -12224,12 +12224,13 @@ impl AgentSession {
         let reset_at = crate::credential_pool::reset_time::usage_limit_reset_ms(&error, now)
             .filter(|ms| *ms > 0)
             .map(|ms| ms.saturating_add(u64::try_from(now.max(0)).unwrap_or(u64::MAX)));
-        if let Ok(mut controller) = self.retry_fallback.try_lock()
-            && let Some(controller) = controller.as_mut()
-        {
-            controller.note_unavailable(&selector);
-        }
         self.state().fallback_unavailable_emitted = true;
+        {
+            let mut controller = self.retry_fallback.lock().await;
+            if let Some(controller) = controller.as_mut() {
+                controller.note_unavailable(&selector);
+            }
+        }
         self.emit(AgentSessionEvent::RetryFallbackUnavailable {
             model: selector,
             error,
@@ -13058,7 +13059,7 @@ impl AgentSession {
                     .agent
                     .with_last_message(|last| last.and_then(AgentMessage::as_assistant).cloned());
                 if let Some(message) = tail {
-                    self.emit_fallback_unavailable(&message);
+                    self.emit_fallback_unavailable(&message).await;
                 }
             }
             let had_pending_title = self.state().pending_session_title_prompt.is_some();
