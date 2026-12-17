@@ -31,7 +31,8 @@ const PROBE_TIMEOUT_MS: u64 = 3000;
 const JS_COMMAND: &str = "bun";
 
 /// senpi#8110: session start only peeks (resolves the command on PATH, reads a cached version);
-/// the `--version` probe runs on [`Self::detect`] and is cached per host process by `(path, mtime)`.
+/// the `--version` probe runs on [`Self::detect`] and is cached per host process by the executable's
+/// identity on disk (`mtime:size`, plus a content digest for a small wrapper — omo#16743).
 pub struct InterpreterDetector {
     detected: Option<InterpreterDetection>,
     probe: InterpreterProbe,
@@ -113,8 +114,9 @@ impl InterpreterDetector {
         }
     }
 
-    /// Probes `--version` at most once per `(path, mtime)` in this host process; a failed probe is
-    /// not remembered, so a later call retries it.
+    /// Probes `--version` at most once per executable identity (its path, `mtime:size`, and for a
+    /// small wrapper a digest of its contents) in this host process; a failed probe is not
+    /// remembered, so a later call retries it.
     pub async fn detect(&mut self, language: EvalLanguage) -> InterpreterDetection {
         if let Some(detected) = &self.detected {
             return detected.clone();
