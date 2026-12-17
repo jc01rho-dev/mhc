@@ -151,7 +151,7 @@ pub fn render_submit_line(t: &Theme, s: &AskUserQuestionState) -> String {
         t.fg(
             C::Muted,
             if s.focus == QuestionFocus::Options && s.active_question().multi_select {
-                " — Enter toggles; Tab to Submit"
+                " — Space toggles; Enter advances"
             } else {
                 " — Enter advances"
             }
@@ -198,14 +198,7 @@ pub fn render_hints_line(t: &Theme, s: &AskUserQuestionState) -> String {
                     "select"
                 },
             ),
-            (
-                "enter",
-                if s.active_question().multi_select {
-                    "toggle"
-                } else {
-                    "next"
-                },
-            ),
+            ("enter", "next"),
             (
                 "tab",
                 if s.active_question().multi_select {
