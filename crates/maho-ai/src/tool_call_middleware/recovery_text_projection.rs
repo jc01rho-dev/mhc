@@ -238,8 +238,7 @@ mod tests {
             source.clone(),
             StreamMessageProjectionOptions::default(),
         );
-        let mut native_projection =
-            RecoveryNativeProjection::new(stream, ToolCallFormat::Antml.into());
+        let mut native_projection = RecoveryNativeProjection::new(stream, ToolCallFormat::Antml);
         let mut text_projection = RecoveryTextProjection::new(
             vec![tool("get_weather")],
             0,
