@@ -14,6 +14,9 @@ pub struct BackgroundSession {
     pub id: String,
     pub description: String,
     pub started_at_ms: f64,
+    /// The session is a foreground command that auto-detached (the model was told to end its turn
+    /// and wait for the completion notice), not an explicit `run_in_background` launch.
+    pub auto_detached: bool,
 }
 #[derive(Clone)]
 pub struct TerminalEventSinks {
@@ -28,6 +31,22 @@ struct Routing {
     sink: Option<MonitorSink>,
     parked: std::collections::VecDeque<MonitorEvent>,
     torndown: bool,
+    /// The live bundle that adopted this one on a reload (senpi rebinds one bundle; `adopt` moves
+    /// the state): a retired clone forwards starts and exits here, not to its stale sinks.
+    successor: Option<TerminalSessionBundle>,
+    /// Background exits that arrived while no exit sink was bound, under the same lock as
+    /// `successor`: an exit is forwarded or parked, never lost.
+    parked_exits: indexmap::IndexSet<String>,
+    /// The lifecycle sinks, under the same lock as the handoff state so a rebind cannot race a
+    /// park or a teardown.
+    sinks: SinkState,
+}
+/// The bundle's lifecycle sinks: monitor state and background state/exit.
+#[derive(Default)]
+struct SinkState {
+    state: Option<StateSink>,
+    background_state: Option<BackgroundStateSink>,
+    background_exit: Option<BackgroundExitSink>,
 }
 #[derive(Default)]
 struct EndedRouting {
@@ -41,10 +60,6 @@ pub struct TerminalSessionBundle {
     pub backgrounds: Arc<Mutex<indexmap::IndexMap<String, BackgroundSession>>>,
     routing: Arc<Mutex<Routing>>,
     ended_routing: Arc<Mutex<EndedRouting>>,
-    parked_exits: Arc<Mutex<indexmap::IndexSet<String>>>,
-    state_sink: Option<StateSink>,
-    background_state: Option<BackgroundStateSink>,
-    background_exit: Option<BackgroundExitSink>,
 }
 fn parked_bundles() -> &'static Mutex<std::collections::BTreeMap<String, TerminalSessionBundle>> {
     static BUNDLES: std::sync::OnceLock<
@@ -152,10 +167,6 @@ impl TerminalSessionBundle {
             backgrounds,
             routing,
             ended_routing,
-            parked_exits: Arc::new(Mutex::new(indexmap::IndexSet::new())),
-            state_sink: None,
-            background_state: None,
-            background_exit: None,
         }
     }
     pub fn from_parts(
@@ -169,10 +180,6 @@ impl TerminalSessionBundle {
             backgrounds,
             routing: Arc::new(Mutex::new(Routing::default())),
             ended_routing: Arc::new(Mutex::new(EndedRouting::default())),
-            parked_exits: Arc::new(Mutex::new(indexmap::IndexSet::new())),
-            state_sink: None,
-            background_state: None,
-            background_exit: None,
         }
     }
     pub fn adopt(&self, source: &TerminalSessionBundle) {
@@ -182,15 +189,7 @@ impl TerminalSessionBundle {
         if Arc::ptr_eq(&self.manager, &source.manager) {
             return;
         }
-        *self
-            .manager
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = std::mem::take(
-            &mut *source
-                .manager
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        // The registry moves outside the routing lock: its dispatch takes that lock.
         *self
             .monitors
             .lock()
@@ -201,8 +200,29 @@ impl TerminalSessionBundle {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             MonitorRegistry::new(|_| {}),
         );
-        *self.backgrounds.lock().expect("terminal backgrounds") =
-            std::mem::take(&mut *source.backgrounds.lock().expect("terminal backgrounds"));
+        // One critical section under the source's routing lock (then `manager`/`backgrounds`): a
+        // retired start or exit lands wholly before the handoff or forwards after it. The retired
+        // sinks are dropped; an unbound successor parks what it is forwarded until it binds.
+        let parked = {
+            let mut routing = source.routing.lock().expect("terminal routing");
+            *self
+                .manager
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = std::mem::take(
+                &mut *source
+                    .manager
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            *self.backgrounds.lock().expect("terminal backgrounds") =
+                std::mem::take(&mut *source.backgrounds.lock().expect("terminal backgrounds"));
+            routing.successor = Some(self.clone());
+            routing.sinks = SinkState::default();
+            std::mem::take(&mut routing.parked_exits)
+        };
+        for id in parked {
+            self.clone().notify_background_exit(&id);
+        }
     }
     pub fn bind(&mut self, sink: MonitorSink) {
         let events = {
@@ -218,15 +238,20 @@ impl TerminalSessionBundle {
         }
     }
     pub fn bind_sinks(&mut self, sinks: TerminalEventSinks) {
-        if self.routing.lock().expect("terminal routing").torndown {
-            return;
+        {
+            let mut routing = self.routing.lock().expect("terminal routing");
+            if routing.torndown {
+                return;
+            }
+            routing.sinks.state = Some(sinks.on_monitor_state.clone());
+            routing.sinks.background_state = Some(sinks.on_background_state.clone());
+            routing.sinks.background_exit = Some(sinks.on_background_exit.clone());
         }
         self.bind(sinks.on_monitor_event.clone());
         {
             let mut routing = self.ended_routing.lock().expect("terminal ended routing");
             routing.sink = Some(sinks.on_monitor_ended.clone());
         }
-        self.state_sink = Some(sinks.on_monitor_state.clone());
         self.bind_backgrounds(sinks.on_background_state, sinks.on_background_exit);
         let events = std::mem::take(
             &mut self
@@ -240,13 +265,22 @@ impl TerminalSessionBundle {
         }
     }
     pub fn bind_backgrounds(&mut self, state: BackgroundStateSink, exit: BackgroundExitSink) {
-        if self.routing.lock().expect("terminal routing").torndown {
-            return;
+        {
+            let mut routing = self.routing.lock().expect("terminal routing");
+            if routing.torndown {
+                return;
+            }
+            routing.sinks.background_state = Some(state.clone());
+            routing.sinks.background_exit = Some(exit.clone());
         }
-        self.background_state = Some(state.clone());
-        self.background_exit = Some(exit.clone());
         state(&self.background_snapshot());
-        let parked = std::mem::take(&mut *self.parked_exits.lock().expect("parked exits"));
+        let parked = {
+            let mut routing = self.routing.lock().expect("terminal routing");
+            if routing.torndown {
+                return;
+            }
+            std::mem::take(&mut routing.parked_exits)
+        };
         for id in parked {
             let view = self
                 .manager
@@ -260,7 +294,14 @@ impl TerminalSessionBundle {
         }
     }
     pub fn publish_state(&self, snapshot: &[MonitorSnapshotEntry], transition: bool) {
-        if let Some(sink) = &self.state_sink {
+        let sink = self
+            .routing
+            .lock()
+            .expect("terminal routing")
+            .sinks
+            .state
+            .clone();
+        if let Some(sink) = sink {
             sink(snapshot, transition);
         }
     }
@@ -272,64 +313,105 @@ impl TerminalSessionBundle {
             .cloned()
             .collect()
     }
-    pub fn notify_background_start(&mut self, id: &str, description: &str, started_at_ms: f64) {
-        if self.routing.lock().expect("terminal routing").torndown {
-            return;
-        }
-        self.backgrounds
-            .lock()
-            .expect("terminal backgrounds")
-            .insert(
+    pub fn notify_background_start(
+        &mut self,
+        id: &str,
+        description: &str,
+        started_at_ms: f64,
+        auto_detached: bool,
+    ) {
+        // Under the routing lock `adopt` moves the set under.
+        let state = {
+            let routing = self.routing.lock().expect("terminal routing");
+            if let Some(mut live) = routing.successor.clone() {
+                drop(routing);
+                live.notify_background_start(id, description, started_at_ms, auto_detached);
+                return;
+            }
+            if routing.torndown {
+                return;
+            }
+            let mut backgrounds = self.backgrounds.lock().expect("terminal backgrounds");
+            backgrounds.insert(
                 id.to_owned(),
                 BackgroundSession {
                     id: id.to_owned(),
                     description: description.to_owned(),
                     started_at_ms,
+                    auto_detached,
                 },
             );
-        if let Some(state) = &self.background_state {
-            state(&self.background_snapshot());
+            routing.sinks.background_state.clone().map(|state| {
+                let snapshot = backgrounds.values().cloned().collect::<Vec<_>>();
+                (state, snapshot)
+            })
+        };
+        if let Some((state, snapshot)) = state {
+            state(&snapshot);
         }
     }
     pub fn notify_background_exit(&mut self, id: &str) {
-        if self.routing.lock().expect("terminal routing").torndown {
-            return;
-        }
-        let removed = self
-            .backgrounds
-            .lock()
-            .expect("terminal backgrounds")
-            .shift_remove(id)
-            .is_some();
-        if removed && let Some(state) = &self.background_state {
-            state(&self.background_snapshot());
-        }
-        if let Some(exit) = &self.background_exit {
-            let view = self
-                .manager
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(id)
-                .map(|runtime| crate::tools::context::TerminalExitView::of_runtime(runtime));
-            if let Some(view) = view {
-                exit(id, &view);
+        // Settled under the routing lock `adopt` moves the set and manager under.
+        let (state, exit) = {
+            let mut routing = self.routing.lock().expect("terminal routing");
+            if let Some(mut live) = routing.successor.clone() {
+                drop(routing);
+                live.notify_background_exit(id);
+                return;
             }
-            return;
+            if routing.torndown {
+                return;
+            }
+            let state = {
+                let mut backgrounds = self.backgrounds.lock().expect("terminal backgrounds");
+                if backgrounds.shift_remove(id).is_some() {
+                    routing.sinks.background_state.clone().map(|state| {
+                        let snapshot = backgrounds.values().cloned().collect::<Vec<_>>();
+                        (state, snapshot)
+                    })
+                } else {
+                    None
+                }
+            };
+            let exit = match routing.sinks.background_exit.clone() {
+                Some(exit) => self
+                    .manager
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(id)
+                    .map(|runtime| {
+                        (
+                            exit,
+                            crate::tools::context::TerminalExitView::of_runtime(runtime),
+                        )
+                    }),
+                None => {
+                    // No sink yet (parked, or unbound after adopt): keep it for the binding.
+                    if routing.parked_exits.len() < 32 {
+                        routing.parked_exits.insert(id.to_owned());
+                    }
+                    None
+                }
+            };
+            (state, exit)
+        };
+        if let Some((state, snapshot)) = state {
+            state(&snapshot);
         }
-        let mut parked = self.parked_exits.lock().expect("parked exits");
-        if parked.len() < 32 {
-            parked.insert(id.to_owned());
+        if let Some((exit, view)) = exit {
+            exit(id, &view);
         }
     }
     pub fn park(&mut self) {
-        self.routing.lock().expect("terminal routing").sink = None;
+        {
+            let mut routing = self.routing.lock().expect("terminal routing");
+            routing.sink = None;
+            routing.sinks = SinkState::default();
+        }
         self.ended_routing
             .lock()
             .expect("terminal ended routing")
             .sink = None;
-        self.state_sink = None;
-        self.background_state = None;
-        self.background_exit = None;
     }
     pub fn teardown(&mut self) -> Result<(), crate::runtime_session::RuntimeError> {
         if !self.begin_teardown()? {
@@ -357,30 +439,33 @@ impl TerminalSessionBundle {
             routing.torndown = true;
             routing.sink = None;
             routing.parked.clear();
+            routing.parked_exits.clear();
         }
         self.ended_routing
             .lock()
             .expect("terminal ended routing")
             .parked
             .clear();
-        self.parked_exits.lock().expect("parked exits").clear();
         let had_backgrounds = !self
             .backgrounds
             .lock()
             .expect("terminal backgrounds")
             .is_empty();
+        let state = {
+            let mut routing = self.routing.lock().expect("terminal routing");
+            let state = routing.sinks.background_state.clone();
+            routing.sinks = SinkState::default();
+            state
+        };
         if had_backgrounds {
             self.backgrounds
                 .lock()
                 .expect("terminal backgrounds")
                 .clear();
-            if let Some(state) = &self.background_state {
+            if let Some(state) = state {
                 state(&[]);
             }
         }
-        self.state_sink = None;
-        self.background_state = None;
-        self.background_exit = None;
         self.monitors
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -411,7 +496,7 @@ mod tests {
             .unwrap()
             .wait(std::time::Duration::from_secs(5))
             .unwrap();
-        bundle.notify_background_start(&id, "command", 1.0);
+        bundle.notify_background_start(&id, "command", 1.0, false);
         assert_eq!(bundle.background_snapshot()[0].id, id);
         bundle.park();
         bundle.notify_background_exit(&id);
@@ -431,8 +516,219 @@ mod tests {
         assert_eq!(receiver.try_recv().unwrap(), "state 0");
         assert_eq!(receiver.try_recv().unwrap(), format!("exit {id} ready"));
         assert!(receiver.try_recv().is_err());
-        assert!(bundle.parked_exits.lock().unwrap().is_empty());
+        assert!(bundle.routing.lock().unwrap().parked_exits.is_empty());
         bundle.teardown().unwrap();
+    }
+    /// An exit that arrives in the reload window (successor not yet set) is flushed to the new
+    /// owner instead of being stranded on the retired generation.
+    #[test]
+    fn an_exit_parked_before_the_handoff_is_flushed_to_the_successor() {
+        let mut source = TerminalSessionBundle::new(1);
+        let id = source
+            .manager
+            .lock()
+            .unwrap()
+            .create("sleeper", crate::shared::test_sh_options("read line"))
+            .unwrap();
+        source.notify_background_start(&id, "command", 1.0, false);
+        source.park();
+        source.notify_background_exit(&id);
+        assert_eq!(
+            source
+                .routing
+                .lock()
+                .unwrap()
+                .parked_exits
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            std::slice::from_ref(&id)
+        );
+        let exited: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = exited.clone();
+        let mut target = TerminalSessionBundle::new(4);
+        target.bind_backgrounds(
+            Arc::new(|_| {}),
+            Arc::new(move |id, _| {
+                sink.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(id.to_owned())
+            }),
+        );
+        target.adopt(&source);
+        assert_eq!(
+            *exited
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            [id]
+        );
+        target.teardown().unwrap();
+    }
+    /// A clone the retired generation still holds forwards both the start and the exit, so the
+    /// successor's view never gains a session it is never told about the end of.
+    #[test]
+    fn a_retired_generation_forwards_starts_and_exits_to_its_successor() {
+        let source = TerminalSessionBundle::new(1);
+        // The generation's own clone, as its tool context holds it: `&mut` because the hooks take
+        // `&mut self`.
+        let mut retired = source.clone();
+        let mut target = TerminalSessionBundle::new(4);
+        let states: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let seen = states.clone();
+        target.bind_backgrounds(
+            Arc::new(move |snapshot| {
+                seen.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(snapshot.len())
+            }),
+            Arc::new(|_, _| {}),
+        );
+        target.adopt(&source);
+        let id = target
+            .manager
+            .lock()
+            .unwrap()
+            .create("sleeper", crate::shared::test_sh_options("read line"))
+            .unwrap();
+        retired.notify_background_start(&id, "late", 1.0, true);
+        assert_eq!(target.background_snapshot()[0].id, id);
+        assert!(target.background_snapshot()[0].auto_detached);
+        assert!(source.background_snapshot().is_empty());
+        retired.notify_background_exit(&id);
+        assert!(target.background_snapshot().is_empty());
+        assert_eq!(
+            *states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            [0, 1, 0]
+        );
+        target.teardown().unwrap();
+    }
+    /// Rebinding after a park restores the sinks: the parked generation is not left deaf.
+    #[test]
+    fn rebinding_after_a_park_restores_the_background_sinks() {
+        let mut bundle = TerminalSessionBundle::new(1);
+        let id = bundle
+            .manager
+            .lock()
+            .unwrap()
+            .create("sleeper", crate::shared::test_sh_options("read line"))
+            .unwrap();
+        bundle.bind_backgrounds(Arc::new(|_| {}), Arc::new(|_, _| {}));
+        bundle.park();
+        let states: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let seen = states.clone();
+        bundle.bind_backgrounds(
+            Arc::new(move |snapshot| {
+                seen.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(snapshot.len())
+            }),
+            Arc::new(|_, _| {}),
+        );
+        bundle.notify_background_start(&id, "command", 1.0, false);
+        assert_eq!(
+            *states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            [0, 1]
+        );
+        bundle.teardown().unwrap();
+    }
+    fn sleeper(bundle: &TerminalSessionBundle) -> String {
+        let options = crate::shared::test_sh_options("read line");
+        bundle.manager.lock().unwrap().create("s", options).unwrap()
+    }
+    /// An unbound successor does not inherit the retired sinks: an exit forwarded to it parks
+    /// until its own generation binds, and the retired sinks never see it.
+    #[test]
+    fn adopt_drops_the_retired_sinks_and_parks_exits_until_the_successor_binds() {
+        let mut source = TerminalSessionBundle::new(1);
+        let id = sleeper(&source);
+        let stale: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (stale_state, stale_exit) = (stale.clone(), stale.clone());
+        source.bind_backgrounds(
+            Arc::new(move |snapshot| {
+                stale_state
+                    .lock()
+                    .unwrap()
+                    .push(format!("state {}", snapshot.len()))
+            }),
+            Arc::new(move |id, _| stale_exit.lock().unwrap().push(format!("exit {id}"))),
+        );
+        source.notify_background_start(&id, "command", 1.0, true);
+        let mut retired = source.clone();
+        let mut target = TerminalSessionBundle::new(4);
+        target.adopt(&source);
+        retired.notify_background_exit(&id);
+        assert!(target.background_snapshot().is_empty());
+        assert_eq!(*stale.lock().unwrap(), ["state 0", "state 1"]);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        target.bind_backgrounds(
+            Arc::new(|_| {}),
+            Arc::new(move |id, _| sender.send(id.to_owned()).unwrap()),
+        );
+        assert_eq!(receiver.try_recv().unwrap(), id);
+        target.teardown().unwrap();
+    }
+    /// An adopt that lands mid-exit (from the state sink, after the exit settled here) cannot
+    /// strand it: its view was read before the manager moved.
+    #[test]
+    fn an_adopt_that_lands_mid_exit_cannot_strand_the_exit() {
+        let mut source = TerminalSessionBundle::new(1);
+        let id = sleeper(&source);
+        source.notify_background_start(&id, "command", 1.0, false);
+        let mut target = TerminalSessionBundle::new(4);
+        let (adopter, adopted) = (target.clone(), source.clone());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        source.bind_backgrounds(
+            Arc::new(move |snapshot| {
+                if snapshot.is_empty() {
+                    adopter.adopt(&adopted);
+                }
+            }),
+            Arc::new(move |id, _| sender.send(id.to_owned()).unwrap()),
+        );
+        source.notify_background_exit(&id);
+        assert_eq!(receiver.try_recv().unwrap(), id);
+        assert!(target.background_snapshot().is_empty());
+        assert_eq!(target.manager.lock().unwrap().size(), 1);
+        target.teardown().unwrap();
+    }
+    /// Retired starts and exits racing the handoff all settle on the successor, none on a moved set.
+    #[test]
+    fn starts_and_exits_racing_an_adopt_all_settle_on_the_successor() {
+        const SESSIONS: usize = 64;
+        for _ in 0..32 {
+            let mut source = TerminalSessionBundle::new(1);
+            for index in 0..SESSIONS {
+                source.notify_background_start(&format!("old-{index}"), "old", 1.0, false);
+            }
+            let mut retired = source.clone();
+            let target = TerminalSessionBundle::new(1);
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for index in 0..SESSIONS {
+                        retired.notify_background_start(&format!("new-{index}"), "new", 2.0, true);
+                        retired.notify_background_exit(&format!("old-{index}"));
+                    }
+                });
+                barrier.wait();
+                target.adopt(&source);
+            });
+            let ids = target
+                .background_snapshot()
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>();
+            let expected = (0..SESSIONS)
+                .map(|index| format!("new-{index}"))
+                .collect::<Vec<_>>();
+            assert_eq!(ids, expected);
+            assert!(source.background_snapshot().is_empty());
+        }
     }
     #[test]
     fn claim_transfers_the_same_bundle_only_once() {
@@ -456,7 +752,7 @@ mod tests {
                 crate::shared::test_sh_options("stty -echo; printf 'ready\\n'"),
             )
             .unwrap();
-        source.notify_background_start(&id, "command", 1.0);
+        source.notify_background_start(&id, "command", 1.0, false);
         let mut target = TerminalSessionBundle::new(4);
         target.adopt(&source);
         assert_eq!(target.manager.lock().unwrap().size(), 1);
