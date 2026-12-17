@@ -350,7 +350,7 @@ fn arm(
                 return;
             }
             state.attempts += 1;
-            (model, state.messages.clone(), ctx, state.attempts)
+            (model, state.messages.clone(), ctx.clone(), state.attempts)
         };
         // senpi `lastMessages ?? (await current.sessionManager.buildSessionContext()).messages`: a ping
         // before any turn this session ran builds the context when it fires instead of holding a copy.
