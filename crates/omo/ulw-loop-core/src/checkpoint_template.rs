@@ -87,7 +87,7 @@ fn gate_template(surface: UlwLoopToolkitSurface, base: &str) -> Value {
     });
 
     let gate_review_by = if surface == UlwLoopToolkitSurface::OmoSenpi {
-        "category:deep"
+        "category:deep-high"
     } else {
         "main-session"
     };
@@ -158,12 +158,12 @@ pub fn checkpoint_template(
         "codex-goal-json requires goal.objective to equal the plan's codexObjective verbatim; do not paraphrase it.",
         "Fill every <replace:...> value with plausible non-empty evidence and use real, non-empty artifact files.",
         "Passing codex-goal-json example: {\"goal\":{\"objective\":\"<plan codexObjective verbatim>\",\"status\":\"complete\"}}.",
-        "Passing quality-gate-json example requires gateReview {\"by\":\"category:deep\",\"recommendation\":\"APPROVE\",\"evidence\":\"review passed\",\"reportPath\":\"<attemptDir>/gate-review.md\",\"blockers\":[],\"notes\":[]}, manualQa.artifactRefs objects, iteration, and criteriaCoverage.",
+        "Passing quality-gate-json example requires gateReview {\"by\":\"category:deep-high\",\"recommendation\":\"APPROVE\",\"evidence\":\"review passed\",\"reportPath\":\"<attemptDir>/gate-review.md\",\"blockers\":[],\"notes\":[]}, manualQa.artifactRefs objects, iteration, and criteriaCoverage.",
     ];
 
     if surface == UlwLoopToolkitSurface::LazyCodex {
         guidance_parts.push(
-            "Self-review defaults: manualQa.by and gateReview.by are main-session. Alternatives: manualQa.by accepts lazycodex-qa-executor; gateReview.by accepts lazycodex-gate-reviewer, category:deep, category:unspecified-high, or category:unspecified-low. Optional codeReview.by accepts lazycodex-code-reviewer or main-session."
+            "Self-review defaults: manualQa.by and gateReview.by are main-session. Alternatives: manualQa.by accepts lazycodex-qa-executor; gateReview.by accepts lazycodex-gate-reviewer, category:deep-high, category:deep-low, category:unspecified-high, or category:unspecified-low. Optional codeReview.by accepts lazycodex-code-reviewer or main-session."
         );
     }
     if !has_attempt {

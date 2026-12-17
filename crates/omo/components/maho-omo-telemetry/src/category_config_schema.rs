@@ -17,6 +17,8 @@ pub static CATEGORY_CONFIG_SCHEMA: std::sync::LazyLock<serde_json::Value> =
             "builtin_overridden_count": {"type":"number"},
             "cat_architect": {"type":"string"},
             "cat_artistry": {"type":"string"},
+            "cat_deep": {"type":"string"},
+            // Retired with the deep split (#16620): no longer emitted, kept so stored snapshots still validate.
             "cat_deep_high": {"type":"string"},
             "cat_deep_low": {"type":"string"},
             "cat_quick": {"type":"string"},
