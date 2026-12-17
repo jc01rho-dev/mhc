@@ -145,6 +145,9 @@ fn collect_files(directory: &Path, extension: &str, max: usize) -> Vec<PathBuf> 
 pub struct LspTools {
     pub manager: Arc<LspManager>,
     pub config: ConfigPaths,
+    /// The trusted project directory (`None` = untrusted): only its own `node_modules/.bin` may
+    /// supply a server program.
+    pub trusted_project: Option<PathBuf>,
 }
 
 const READ_ONLY_RETRY: [&str; 6] = [
@@ -158,7 +161,17 @@ const READ_ONLY_RETRY: [&str; 6] = [
 
 impl LspTools {
     pub fn new(manager: Arc<LspManager>, config: ConfigPaths) -> Self {
-        Self { manager, config }
+        Self {
+            manager,
+            config,
+            trusted_project: None,
+        }
+    }
+
+    /// Binds the session's project trust, read once when the tools are built.
+    pub fn with_trusted_project(mut self, trusted_project: Option<PathBuf>) -> Self {
+        self.trusted_project = trusted_project;
+        self
     }
 
     fn resolve(&self, cwd: &Path, file_path: &str) -> PathBuf {
@@ -174,8 +187,9 @@ impl LspTools {
         &self,
         extension: &str,
         cwd: &Path,
+        trusted_project: Option<&Path>,
     ) -> Result<crate::config::ResolvedServer, LspError> {
-        match find_server_for_extension(&self.config, extension, cwd) {
+        match find_server_for_extension(&self.config, extension, cwd, trusted_project) {
             ServerLookup::Found(server) => Ok(server),
             other => Err(LspError::ServerLookup(format_lookup_error(&other))),
         }
@@ -200,13 +214,17 @@ impl LspTools {
                     .to_owned(),
             ));
         }
-        let server = self.lookup(&dotted_extension(path), cwd)?;
+        let server = self.lookup(
+            &dotted_extension(path),
+            cwd,
+            self.trusted_project.as_deref(),
+        )?;
         let root = find_workspace_root(path);
         let mut allow_retry = true;
         loop {
             let client = self.manager.get_client(&root, &server).await?;
             let outcome = operation(Arc::clone(&client)).await;
-            self.manager.release_client(&root, &server.id);
+            self.manager.release_client(&root, &server);
             match outcome {
                 Err(error)
                     if allow_retry
@@ -214,11 +232,11 @@ impl LspTools {
                         && error.is_dead_connection() =>
                 {
                     self.manager
-                        .invalidate_client(&root, &server.id, Some(&client));
+                        .invalidate_client(&root, &server, Some(&client));
                     allow_retry = false;
                 }
                 Err(error @ LspError::RequestTimeout { .. })
-                    if self.manager.is_server_initializing(&root, &server.id) =>
+                    if self.manager.is_server_initializing(&root, &server) =>
                 {
                     return Err(LspError::Initializing(error.to_string()));
                 }
@@ -295,7 +313,7 @@ impl LspTools {
                 directory.display()
             )));
         }
-        let server = self.lookup(extension, cwd)?;
+        let server = self.lookup(extension, cwd, self.trusted_project.as_deref())?;
         let mut files = collect_files(directory, extension, max_files + 1);
         let capped = files.len() > max_files;
         files.truncate(max_files);
@@ -326,7 +344,7 @@ impl LspTools {
                 Err(error) => errors.push((file.clone(), error.to_string())),
             }
         }
-        self.manager.release_client(&root, &server.id);
+        self.manager.release_client(&root, &server);
         let mut lines = vec![
             format!("Directory: {}", directory.display()),
             format!("Extension: {extension}"),

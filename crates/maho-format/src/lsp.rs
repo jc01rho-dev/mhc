@@ -56,9 +56,12 @@ const METHOD_NOT_FOUND: i64 = -32601;
 /// starts a cold server; that would delay every edit by the server's start-up).
 fn server_running(tools: &LspTools, cwd: &Path, path: &Path) -> bool {
     let extension = maho_lsp::client::dotted_extension(path);
-    let maho_lsp::config::ServerLookup::Found(server) =
-        maho_lsp::config::find_server_for_extension(&tools.config, &extension, cwd)
-    else {
+    let maho_lsp::config::ServerLookup::Found(server) = maho_lsp::config::find_server_for_extension(
+        &tools.config,
+        &extension,
+        cwd,
+        tools.trusted_project.as_deref(),
+    ) else {
         return false;
     };
     let root = maho_lsp::tools::find_workspace_root(path);

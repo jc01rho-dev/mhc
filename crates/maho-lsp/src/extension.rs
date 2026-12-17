@@ -494,11 +494,17 @@ impl Extension for LspExtension {
                     }
                     if args == "status" {
                         let mut seen = Vec::new();
+                        // Only a trusted project may supply a server from its own node_modules/.bin.
+                        let trusted_project = ctx
+                            .actions()
+                            .is_ok_and(|actions| actions.is_project_trusted())
+                            .then_some(ctx.cwd.as_path());
                         for merged in merged_servers(&config) {
                             if !seen.contains(&merged.server.id)
                                 && crate::config::is_server_installed(
                                     &merged.server.command,
                                     &ctx.cwd,
+                                    trusted_project,
                                 )
                             {
                                 seen.push(merged.server.id);

@@ -55,7 +55,9 @@ async fn out_of_range_formatter_edits_leave_the_file_unchanged() {
     std::fs::write(&bad, "BADFMT\n").expect("bad");
 
     // Formatting only uses a server that is already running: start it first.
-    let ServerLookup::Found(server) = find_server_for_extension(&tools.config, ".zig", &cwd) else {
+    let ServerLookup::Found(server) =
+        find_server_for_extension(&tools.config, ".zig", &cwd, Some(&cwd))
+    else {
         panic!("fake server must be configured");
     };
     let root = find_workspace_root(&good);
@@ -64,7 +66,7 @@ async fn out_of_range_formatter_edits_leave_the_file_unchanged() {
         .get_client(&root, &server)
         .await
         .expect("server starts");
-    tools.manager.release_client(&root, &server.id);
+    tools.manager.release_client(&root, &server);
 
     let formatter = LspPoolFormatter {
         tools: tools.clone(),

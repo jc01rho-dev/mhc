@@ -1,5 +1,5 @@
 //! One language server: a local child process or a link through the `mhc-lsp` daemon.
-use crate::config::{ResolvedServer, additional_path_bases};
+use crate::config::ResolvedServer;
 use crate::error::LspError;
 use crate::limits;
 use crate::rpc::{Connection, RequestError};
@@ -167,14 +167,14 @@ impl LspClient {
     }
 
     /// Environment the server is spawned with: ours, the server's overlay, `PATH` extended with
-    /// `<root>/node_modules/.bin`.
+    /// `<root>/node_modules/.bin` when `root` is the trusted project directory.
     pub fn spawn_env(&self) -> Vec<(String, String)> {
         let base = std::env::var("PATH")
             .or_else(|_| std::env::var("Path"))
             .unwrap_or_default();
         let base = self.server.env.get("PATH").cloned().unwrap_or(base);
         let mut parts: Vec<PathBuf> = std::env::split_paths(&base).collect();
-        parts.extend(additional_path_bases(&self.root));
+        parts.extend(self.server.project_bin_dirs(&self.root));
         let path = std::env::join_paths(parts.iter().filter(|part| !part.as_os_str().is_empty()))
             .map(|joined| joined.to_string_lossy().into_owned())
             .unwrap_or(base);
@@ -636,5 +636,33 @@ pub fn absolute(path: &Path) -> PathBuf {
         std::env::current_dir()
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spawn_path(server: ResolvedServer, root: &Path) -> Vec<PathBuf> {
+        let client = LspClient::new(root.to_path_buf(), server, ClientTimings::immediate());
+        client
+            .spawn_env()
+            .into_iter()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| std::env::split_paths(&value).collect())
+            .unwrap_or_default()
+    }
+
+    // RevSecurity #3: only the trusted project folder's own `node_modules/.bin` joins the PATH.
+    #[test]
+    fn given_project_trust_when_spawning_then_only_the_project_folder_bin_is_on_path() {
+        let project = Path::new("/work/app");
+        let mut server = ResolvedServer::new("zls", &["zls"], &[".zig"]);
+        let bin = project.join("node_modules").join(".bin");
+        assert!(!spawn_path(server.clone(), project).contains(&bin));
+        server.trusted_project = Some(project.to_path_buf());
+        assert!(spawn_path(server.clone(), project).contains(&bin));
+        let nested = project.join("sub");
+        assert!(!spawn_path(server, &nested).contains(&nested.join("node_modules").join(".bin")));
     }
 }
