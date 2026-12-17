@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Largest accepted frame body.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -116,6 +116,15 @@ pub enum RequestError {
 
 type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, RpcFailure>>>>>;
 
+/// Diagnostics a server published for one URI.
+struct Published {
+    /// Position of this publish in the connection's publish sequence (from 1).
+    seq: u64,
+    /// Document version the server tagged them with, when it did.
+    version: Option<i64>,
+    items: Vec<Diagnostic>,
+}
+
 /// A live JSON-RPC peer. Server-initiated requests get the minimal client answers; published
 /// diagnostics are stored per URI.
 pub struct Connection {
@@ -127,7 +136,11 @@ pub struct Connection {
     eof: Arc<tokio::sync::Notify>,
     /// Fires on [`Connection::close`]: stops before the next frame, never inside the current one.
     closing: Arc<tokio::sync::Notify>,
-    diagnostics: Arc<Mutex<HashMap<String, Vec<Diagnostic>>>>,
+    /// Fires once the peer is closed, from every path that sets `closed`.
+    closed_signal: Arc<tokio::sync::Notify>,
+    diagnostics: Arc<Mutex<HashMap<String, Published>>>,
+    /// Sequence number of the latest `publishDiagnostics`; bumped after it is stored.
+    published: Arc<watch::Sender<u64>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -160,9 +173,12 @@ impl Connection {
             closed: Arc::new(AtomicBool::new(false)),
             eof: Arc::new(tokio::sync::Notify::new()),
             closing: Arc::new(tokio::sync::Notify::new()),
+            closed_signal: Arc::new(tokio::sync::Notify::new()),
             diagnostics: Arc::default(),
+            published: Arc::new(watch::Sender::new(0)),
         });
         let closed = Arc::clone(&connection.closed);
+        let closed_signal = Arc::clone(&connection.closed_signal);
         let pending = Arc::clone(&connection.pending);
         let eof = Arc::clone(&connection.eof);
         let closing = Arc::clone(&connection.closing);
@@ -206,23 +222,27 @@ impl Connection {
             }
             drop(writer);
             closed.store(true, Ordering::SeqCst);
+            closed_signal.notify_waiters();
             lock(&pending).clear();
         });
         let closed = Arc::clone(&connection.closed);
+        let closed_signal = Arc::clone(&connection.closed_signal);
         let pending = Arc::clone(&connection.pending);
         let diagnostics = Arc::clone(&connection.diagnostics);
+        let published = Arc::clone(&connection.published);
         let eof = Arc::clone(&connection.eof);
         tokio::spawn(async move {
             while let Ok(Some(body)) = read_frame(&mut reader).await {
                 let Ok(message) = serde_json::from_slice::<Value>(&body) else {
                     continue;
                 };
-                dispatch(message, &pending, &diagnostics, &outgoing);
+                dispatch(message, &pending, &diagnostics, &published, &outgoing);
             }
             // The peer is gone: close the write half and wake every waiting request with `Closed`
             // instead of leaving them parked until their timeouts fire.
             eof.notify_one();
             closed.store(true, Ordering::SeqCst);
+            closed_signal.notify_waiters();
             lock(&pending).clear();
         });
         connection
@@ -235,11 +255,25 @@ impl Connection {
     /// the whole message before EOF. Only reader EOF aborts a blocked write.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.closed_signal.notify_waiters();
         self.closing.notify_one();
     }
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst) || self.outgoing.is_closed()
+    }
+
+    /// Resolves once the peer is closed. The flag is checked before parking so a close that already
+    /// happened is never missed.
+    pub async fn wait_closed(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let notified = self.closed_signal.notified();
+        if self.is_closed() {
+            return;
+        }
+        notified.await;
     }
 
     /// Sends a request and waits up to `timeout` for its response.
@@ -300,8 +334,44 @@ impl Connection {
     pub fn stored_diagnostics(&self, uri: &str) -> Vec<Diagnostic> {
         lock(&self.diagnostics)
             .get(uri)
-            .cloned()
+            .map(|published| published.items.clone())
             .unwrap_or_default()
+    }
+
+    /// Sequence number of the latest `publishDiagnostics` (0 before the first).
+    pub fn diagnostics_generation(&self) -> u64 {
+        *self.published.borrow()
+    }
+
+    /// Waits until the server publishes diagnostics for `uri` after publish number `after`,
+    /// skipping ones tagged with a document version older than `min_version`. Gives up after
+    /// `timeout` or when the connection closes.
+    pub async fn wait_for_diagnostics(
+        &self,
+        uri: &str,
+        after: u64,
+        min_version: i64,
+        timeout: Duration,
+    ) {
+        // Subscribed before the first check, so a publish between check and park is not missed.
+        let mut changes = self.published.subscribe();
+        let arrived = async {
+            loop {
+                let fresh = lock(&self.diagnostics).get(uri).is_some_and(|published| {
+                    published.seq > after
+                        && published
+                            .version
+                            .is_none_or(|version| version >= min_version)
+                });
+                if fresh || changes.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            _ = tokio::time::timeout(timeout, arrived) => {}
+            () = self.wait_closed() => {}
+        }
     }
 
     pub fn clear_diagnostics(&self) {
@@ -312,7 +382,8 @@ impl Connection {
 fn dispatch(
     message: Value,
     pending: &Pending,
-    diagnostics: &Mutex<HashMap<String, Vec<Diagnostic>>>,
+    diagnostics: &Mutex<HashMap<String, Published>>,
+    published: &watch::Sender<u64>,
     outgoing: &mpsc::UnboundedSender<Vec<u8>>,
 ) {
     let method = message.get("method").and_then(Value::as_str);
@@ -356,7 +427,17 @@ fn dispatch(
                 .get("diagnostics")
                 .and_then(|value| serde_json::from_value::<Vec<Diagnostic>>(value.clone()).ok())
                 .unwrap_or_default();
-            lock(diagnostics).insert(uri.to_owned(), items);
+            let version = params.get("version").and_then(Value::as_i64);
+            let seq = *published.borrow() + 1;
+            lock(diagnostics).insert(
+                uri.to_owned(),
+                Published {
+                    seq,
+                    version,
+                    items,
+                },
+            );
+            published.send_replace(seq);
         }
         _ => {}
     }
@@ -452,6 +533,55 @@ mod tests {
         assert_eq!(answer["id"], "s1");
         assert_eq!(answer["result"], json!([{"validate":{"enable":true}}, {}]));
         assert_eq!(connection.stored_diagnostics("file:///a").len(), 1);
+    }
+
+    // A publish is numbered and remembered with the version the server tagged it with, so a wait
+    // only returns for a publish after its mark and never for an older document version.
+    #[tokio::test]
+    async fn published_diagnostics_carry_a_sequence_and_a_version() {
+        let (client_in, mut server_out) = tokio::io::duplex(1 << 16);
+        let (client_out, _server_in) = tokio::io::duplex(1 << 16);
+        let connection = Connection::start(client_in, client_out);
+        assert_eq!(connection.diagnostics_generation(), 0);
+
+        let publish = |version: i64| json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///a","version":version,"diagnostics":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"m","severity":1}]}});
+        for version in [1_i64, 2] {
+            write_frame(&mut server_out, publish(version).to_string().as_bytes())
+                .await
+                .expect("publish");
+        }
+        // The second publish is the one the sequence settles on.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while connection.diagnostics_generation() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both publishes are counted");
+        assert_eq!(connection.stored_diagnostics("file:///a").len(), 1);
+
+        // Already published after the mark and at the synced version: no waiting.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            connection.wait_for_diagnostics("file:///a", 0, 2, Duration::from_secs(5)),
+        )
+        .await
+        .expect("a stored publish satisfies the wait");
+        // The stored publish is older than the requested version, so the wait is not satisfied and
+        // runs out its bound instead.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            connection.wait_for_diagnostics("file:///a", 0, 3, Duration::from_millis(50)),
+        )
+        .await
+        .expect("the bound ends the wait");
+        // A publish at or before the mark is not new either.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            connection.wait_for_diagnostics("file:///a", 2, 1, Duration::from_millis(50)),
+        )
+        .await
+        .expect("the bound ends the wait");
     }
 
     #[tokio::test]
