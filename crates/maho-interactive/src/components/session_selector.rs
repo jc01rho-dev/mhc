@@ -66,18 +66,36 @@ enum LoadUpdate {
 #[derive(Clone)]
 struct LoadedSession {
     info: SessionInfo,
-    search_text: String,
+    search_text: Arc<str>,
 }
 
-impl LoadedSession {
-    fn new(info: SessionInfo) -> Self {
-        let search_text = get_session_search_text(&info);
-        Self { info, search_text }
+/// Search texts the loader thread built, keyed by `(path, modified_ms)`.
+///
+/// A row published through `on_progress` comes back in the loader's final list; the cache reuses
+/// its text there instead of building it again. Rows never published, or changed since, are
+/// built on first sight.
+#[derive(Default)]
+struct SearchTextCache {
+    text_by_row: HashMap<(String, i64), Arc<str>>,
+}
+
+impl SearchTextCache {
+    fn loaded_session(&mut self, info: SessionInfo) -> LoadedSession {
+        let key = (info.path.clone(), info.modified_ms);
+        let search_text = Arc::clone(
+            self.text_by_row
+                .entry(key)
+                .or_insert_with(|| Arc::from(get_session_search_text(&info))),
+        );
+        LoadedSession { info, search_text }
     }
-}
 
-fn loaded_sessions(sessions: Vec<SessionInfo>) -> Vec<LoadedSession> {
-    sessions.into_iter().map(LoadedSession::new).collect()
+    fn loaded_sessions(&mut self, sessions: Vec<SessionInfo>) -> Vec<LoadedSession> {
+        sessions
+            .into_iter()
+            .map(|info| self.loaded_session(info))
+            .collect()
+    }
 }
 
 fn idle_loader() -> SessionsLoader {
@@ -531,7 +549,7 @@ pub struct SessionList {
     canonical_paths: HashMap<String, String>,
     /// Search text of each session in `all_sessions`: built by the loader thread for loaded rows,
     /// else on the first non-empty query.
-    search_texts: Option<Vec<String>>,
+    search_texts: Option<Vec<Arc<str>>>,
     filtered_sessions: Vec<FlatSessionNode>,
     selected_index: usize,
     search_input: Input,
@@ -647,7 +665,7 @@ impl SessionList {
 
     /// [`Self::set_sessions`] with the search texts the loader thread already built.
     fn set_loaded_sessions(&mut self, sessions: Vec<LoadedSession>, show_cwd: bool) {
-        let (sessions, search_texts): (Vec<Rc<SessionInfo>>, Vec<String>) = sessions
+        let (sessions, search_texts): (Vec<Rc<SessionInfo>>, Vec<Arc<str>>) = sessions
             .into_iter()
             .map(|session| (Rc::new(session.info), session.search_text))
             .unzip();
@@ -657,7 +675,7 @@ impl SessionList {
     fn install_sessions(
         &mut self,
         sessions: Vec<Rc<SessionInfo>>,
-        search_texts: Option<Vec<String>>,
+        search_texts: Option<Vec<Arc<str>>>,
         show_cwd: bool,
     ) {
         self.canonical_paths = canonical_session_paths(&sessions);
@@ -695,7 +713,7 @@ impl SessionList {
                 self.search_texts = Some(
                     self.all_sessions
                         .iter()
-                        .map(|session| get_session_search_text(session))
+                        .map(|session| Arc::from(get_session_search_text(session)))
                         .collect(),
                 );
             }
@@ -713,7 +731,7 @@ impl SessionList {
                         session,
                         search_texts
                             .and_then(|texts| texts.get(index))
-                            .map_or("", String::as_str),
+                            .map_or("", |text| text.as_ref()),
                     )
                 })
                 .collect();
@@ -1313,17 +1331,18 @@ impl SessionSelectorComponent {
         let finished = take_load_finished_hook();
         spawn_session_load(move || {
             let progress_tx = tx.clone();
-            let mut on_progress =
-                move |loaded: usize, total: usize, rows: Option<Vec<SessionInfo>>| {
-                    let _ = progress_tx.send(LoadUpdate::Progress {
-                        scope,
-                        seq,
-                        loaded,
-                        total,
-                        rows: rows.map(loaded_sessions),
-                    });
-                };
-            let sessions = loaded_sessions(loader(Some(&mut on_progress)));
+            let search_text_cache = RefCell::new(SearchTextCache::default());
+            let mut on_progress = |loaded: usize, total: usize, rows: Option<Vec<SessionInfo>>| {
+                let _ = progress_tx.send(LoadUpdate::Progress {
+                    scope,
+                    seq,
+                    loaded,
+                    total,
+                    rows: rows.map(|rows| search_text_cache.borrow_mut().loaded_sessions(rows)),
+                });
+            };
+            let loaded = loader(Some(&mut on_progress));
+            let sessions = search_text_cache.borrow_mut().loaded_sessions(loaded);
             let _ = tx.send(LoadUpdate::Finished {
                 scope,
                 seq,
@@ -1756,7 +1775,7 @@ mod tests {
         let _entered = runtime.enter();
         let mut session = loaded_session();
         session.all_messages_text = "Needle in the transcript".to_owned();
-        let expected = get_session_search_text(&session);
+        let expected: Arc<str> = Arc::from(get_session_search_text(&session));
         let loader: SessionsLoader = Box::new(move |_progress| vec![session.clone()]);
         let mut component = SessionSelectorComponent::new(
             &theme(),
@@ -1777,7 +1796,7 @@ mod tests {
         let list = component.session_list();
         assert_eq!(
             list.borrow().search_texts.as_deref(),
-            Some(&[expected][..]),
+            Some(&[Arc::clone(&expected)][..]),
             "loaded rows must arrive with their search text"
         );
         list.borrow_mut().filter_sessions("needle");
@@ -1787,5 +1806,193 @@ mod tests {
         );
         list.borrow_mut().filter_sessions("absent-token");
         assert!(list.borrow().filtered_session_paths().is_empty());
+    }
+
+    /// A published progress batch is sorted by `modified_ms`; the search texts built for its rows
+    /// must follow that order, and a query on the partial list must find the right session.
+    #[test]
+    fn progress_batches_keep_search_texts_aligned_with_the_sorted_rows() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let _entered = runtime.enter();
+        let row = |name: &str, modified_ms: i64| SessionInfo {
+            path: format!("/s/{name}.jsonl"),
+            id: name.to_owned(),
+            cwd: "/work".to_owned(),
+            name: None,
+            parent_session_path: None,
+            modified_ms,
+            message_count: 1,
+            first_message: format!("first {name}"),
+            all_messages_text: format!("needle in {name}"),
+        };
+        let newest = row("newest", 3_000);
+        let middle = row("middle", 2_000);
+        let oldest = row("oldest", 1_000);
+        let newest_text: Arc<str> = Arc::from(get_session_search_text(&newest));
+        let middle_text: Arc<str> = Arc::from(get_session_search_text(&middle));
+        let oldest_text: Arc<str> = Arc::from(get_session_search_text(&oldest));
+        let (step_tx, step_rx) = mpsc::sync_channel(0);
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let loader_newest = newest.clone();
+        let loader_middle = middle.clone();
+        let loader_oldest = oldest.clone();
+        let loader: SessionsLoader = Box::new(move |on_progress| {
+            let progress = on_progress.expect("selector passes a progress callback");
+            step_tx.send("ready").expect("step");
+            go_rx.recv().expect("go");
+            progress(
+                2,
+                3,
+                Some(vec![loader_middle.clone(), loader_newest.clone()]),
+            );
+            step_tx.send("p1").expect("step");
+            go_rx.recv().expect("go");
+            progress(3, 3, Some(vec![loader_oldest.clone()]));
+            step_tx.send("p2").expect("step");
+            go_rx.recv().expect("go");
+            vec![loader_newest, loader_middle, loader_oldest]
+        });
+        let mut component = SessionSelectorComponent::new(
+            &theme(),
+            keybindings(),
+            loader,
+            idle_loader(),
+            Box::new(|_| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(step_rx.recv().expect("step"), "ready");
+        go_tx.send(()).expect("go");
+        assert_eq!(step_rx.recv().expect("step"), "p1");
+        component.render(120);
+        let list = component.session_list().clone();
+        assert_eq!(
+            list.borrow().filtered_session_paths(),
+            vec!["/s/newest.jsonl".to_owned(), "/s/middle.jsonl".to_owned()],
+            "a published batch is re-sorted by modified_ms"
+        );
+        assert_eq!(
+            list.borrow().search_texts.as_deref(),
+            Some(&[Arc::clone(&newest_text), Arc::clone(&middle_text)][..]),
+            "progress search texts follow the sorted rows, not the batch order"
+        );
+        let progressed_text = Arc::clone(&list.borrow().search_texts.as_deref().expect("texts")[0]);
+        list.borrow_mut().filter_sessions("needle newest");
+        assert_eq!(
+            list.borrow().filtered_session_paths(),
+            vec!["/s/newest.jsonl".to_owned()],
+            "the filter reads the prebuilt text of the sorted row"
+        );
+
+        go_tx.send(()).expect("go");
+        assert_eq!(step_rx.recv().expect("step"), "p2");
+        component.render(120);
+        assert_eq!(
+            list.borrow().search_texts.as_deref(),
+            Some(
+                &[
+                    Arc::clone(&newest_text),
+                    Arc::clone(&middle_text),
+                    Arc::clone(&oldest_text),
+                ][..]
+            ),
+            "the next batch keeps the aligned texts"
+        );
+
+        go_tx.send(()).expect("go");
+        component.wait_for_load();
+        component.render(120);
+        let finished_texts = list.borrow().search_texts.clone().expect("texts");
+        assert_eq!(
+            finished_texts,
+            vec![
+                Arc::clone(&newest_text),
+                Arc::clone(&middle_text),
+                Arc::clone(&oldest_text),
+            ],
+            "the finished list reuses the texts built for the same rows"
+        );
+        assert!(
+            Arc::ptr_eq(&progressed_text, &finished_texts[0]),
+            "the finished list reuses the progress batch's search text allocation"
+        );
+        list.borrow_mut().filter_sessions("needle oldest");
+        assert_eq!(
+            list.borrow().filtered_session_paths(),
+            vec!["/s/oldest.jsonl".to_owned()]
+        );
+    }
+
+    /// `Current` and `All` scope switches reuse the loaded rows, so the prebuilt search texts
+    /// stay attached instead of falling back to a build on the first query.
+    #[test]
+    fn scope_switch_keeps_the_loaded_search_texts() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let _entered = runtime.enter();
+        let mut current = loaded_session();
+        current.path = "/s/current.jsonl".to_owned();
+        current.id = "current".to_owned();
+        current.all_messages_text = "current needle".to_owned();
+        let mut all = loaded_session();
+        all.path = "/s/all.jsonl".to_owned();
+        all.id = "all".to_owned();
+        all.all_messages_text = "all needle".to_owned();
+        let current_text: Arc<str> = Arc::from(get_session_search_text(&current));
+        let all_text: Arc<str> = Arc::from(get_session_search_text(&all));
+        let current_loader: SessionsLoader = Box::new(move |_progress| vec![current.clone()]);
+        let all_loader: SessionsLoader = Box::new(move |_progress| vec![all.clone()]);
+        let mut component = SessionSelectorComponent::new(
+            &theme(),
+            keybindings(),
+            current_loader,
+            all_loader,
+            Box::new(|_| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            None,
+            None,
+            None,
+            None,
+        );
+        component.wait_for_load();
+        component.render(120);
+        let list = component.session_list().clone();
+        assert_eq!(
+            list.borrow().search_texts.as_deref(),
+            Some(&[Arc::clone(&current_text)][..])
+        );
+
+        component.toggle_scope();
+        assert_eq!(component.scope(), SessionScope::All);
+        component.wait_for_load();
+        component.render(120);
+        assert_eq!(
+            list.borrow().search_texts.as_deref(),
+            Some(&[Arc::clone(&all_text)][..])
+        );
+
+        component.toggle_scope();
+        assert_eq!(component.scope(), SessionScope::Current);
+        assert_eq!(
+            list.borrow().search_texts.as_deref(),
+            Some(&[Arc::clone(&current_text)][..])
+        );
+
+        component.toggle_scope();
+        assert_eq!(component.scope(), SessionScope::All);
+        assert_eq!(
+            list.borrow().search_texts.as_deref(),
+            Some(&[Arc::clone(&all_text)][..])
+        );
     }
 }
