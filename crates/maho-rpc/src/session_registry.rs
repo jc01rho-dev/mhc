@@ -443,7 +443,7 @@ impl RpcSessionRegistry {
     pub fn reserve_switch_target(
         &mut self,
         handle: &str,
-        key: &str,
+        key: &crate::session_registry_claims::SwitchTargetKey,
     ) -> Result<Option<String>, RpcSessionRegistryError> {
         let Some(entry) = self.entries.get(handle) else {
             return Ok(None);

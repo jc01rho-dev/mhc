@@ -60,24 +60,43 @@ pub fn canonical_session_path(path: &Path) -> PathBuf {
 }
 
 /// [`canonical_session_path`] resolved off the caller's thread (senpi `canonicalSessionPathAsync`, senpi#4565):
-/// the same key, with every check bounded by the resolution deadline. A component that does not answer counts as
-/// missing, so a hung mount yields the given spelling's key instead of parking the caller.
+/// the same key, with every check bounded by the resolution deadline, so a hung mount yields the given spelling's key
+/// instead of parking the caller.
 pub async fn canonical_session_path_async(path: &Path) -> PathBuf {
+    canonical_session_path_probed(path, |candidate| async move {
+        tokio::fs::metadata(candidate).await.map(|_| ())
+    })
+    .await
+}
+
+/// [`canonical_session_path_async`] over `probe`, which answers whether one component exists and is raced against the
+/// resolution deadline.
+///
+/// NATIVE-DIVERGENCE(senpi `canonicalSessionPathAsync` reads a probe that missed the deadline as a missing component
+/// and probes its parent next): the first component that does not answer ends the walk with the given spelling. Every
+/// parent under a hung mount hangs the same way, and a timed-out probe keeps its blocking `stat` thread, so walking on
+/// would cost one deadline and one parked thread per component instead of a single deadline.
+async fn canonical_session_path_probed<P, F>(path: &Path, probe: P) -> PathBuf
+where
+    P: Fn(PathBuf) -> F,
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
     let absolute_path = absolute(path);
     let mut missing: Vec<std::ffi::OsString> = Vec::new();
     let mut existing = absolute_path.clone();
     loop {
-        let present = maho_machine_ops::automount_trigger_path_sync(&existing).is_none()
-            && matches!(
-                maho_machine_ops::with_resolution_deadline(
-                    tokio::fs::metadata(&existing),
-                    RESOLUTION_DEADLINE
-                )
-                .await,
-                Ok(Ok(_))
-            );
-        if present {
-            break;
+        // A component under an unmounted automount trigger names nothing on this machine: it is missing, unprobed.
+        if maho_machine_ops::automount_trigger_path_sync(&existing).is_none() {
+            match maho_machine_ops::with_resolution_deadline(
+                probe(existing.clone()),
+                RESOLUTION_DEADLINE,
+            )
+            .await
+            {
+                Ok(Ok(())) => break,
+                Ok(Err(_)) => {}
+                Err(_) => return absolute_path,
+            }
         }
         let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
             return absolute_path;
@@ -85,7 +104,7 @@ pub async fn canonical_session_path_async(path: &Path) -> PathBuf {
         missing.insert(0, name.to_owned());
         existing = parent.to_path_buf();
     }
-    // A component that does not answer inside the deadline reads as missing, so the given spelling stands alone.
+    // A realpath that does not answer inside the deadline leaves the given spelling standing alone.
     let real = maho_machine_ops::with_resolution_deadline(
         tokio::fs::canonicalize(&existing),
         RESOLUTION_DEADLINE,
@@ -166,6 +185,27 @@ mod tests {
         assert_eq!(
             canonical_session_path_async(&gone).await,
             canonical_session_path(&gone)
+        );
+    }
+
+    // A hung mount costs one deadline, not one per component: the first probe that never answers ends the walk with the
+    // given spelling, and no parent is probed after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_component_that_never_answers_ends_the_walk_after_one_deadline() {
+        let path = Path::new("/hung-mount/a/b/s.jsonl");
+        let probes = std::cell::Cell::new(0_usize);
+        let started = tokio::time::Instant::now();
+        let key = canonical_session_path_probed(path, |_| {
+            probes.set(probes.get() + 1);
+            std::future::pending::<std::io::Result<()>>()
+        })
+        .await;
+        assert_eq!(key, absolute(path));
+        assert_eq!(probes.get(), 1);
+        let waited = started.elapsed();
+        assert!(
+            waited >= RESOLUTION_DEADLINE && waited < RESOLUTION_DEADLINE * 2,
+            "{waited:?}"
         );
     }
 

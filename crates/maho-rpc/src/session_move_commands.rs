@@ -812,7 +812,8 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
                 }))
             }
             "revoke" => {
-                let path = &ordered_real_path(text(command, "sessionPath")?).await;                let guard = || closed(hosted_paths, &path.to_string_lossy());
+                let path = &ordered_real_path(text(command, "sessionPath")?).await;
+                let guard = || closed(hosted_paths, &path.to_string_lossy());
                 maho_core::session_move::revoke::revoke_imported_move(
                     maho_core::session_move::revoke::RevokeMoveOptions {
                         session_file: path,
@@ -1584,5 +1585,96 @@ mod tests {
         ] {
             assert!(validate_move_request(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// A session file at `folder/name` holding `entries`, one per line.
+    fn session_file(folder: &Path, name: &str, entries: &[Value]) -> PathBuf {
+        std::fs::create_dir_all(folder).unwrap();
+        let path = folder.join(name);
+        let text: String = entries.iter().map(|entry| format!("{entry}\n")).collect();
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    // senpi#6484: `sealed_for_move` and `held_this_move` part once the move settles. A file the move carried away is
+    // `moved` and one taken back is `writable`: neither is sealed, both were held. A copy that inherited the release
+    // under another session id was never held; a release with no `session_id` seals the file but is never counted as
+    // held (`held_by_move` NATIVE-DIVERGENCE).
+    #[tokio::test]
+    async fn ownership_tells_a_sealed_file_from_one_the_move_held() {
+        let temp = tempfile::tempdir().unwrap();
+        let (agent_dir, repo) = (temp.path().join("agent"), temp.path().join("repo"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let settled = |custom_type: &str| {
+            let path = sealed_session(&temp.path().join(custom_type), &repo, "move-x");
+            let entry = json!({"type":"custom","customType":custom_type,"id":"e3","parentId":"e2","timestamp":"2026-11-11T00:00:03.000Z","data":{"move_id":"move-x","session_id":"s2","target":"dev-b"}});
+            let mut text = std::fs::read_to_string(&path).unwrap();
+            text.push_str(&entry.to_string());
+            text.push('\n');
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let release = |session_id: Option<&str>| {
+            let mut data = json!({"reason":"move","move_id":"move-x","target":"dev-b"});
+            if let Some(session_id) = session_id {
+                data["session_id"] = json!(session_id);
+            }
+            json!({"type":"custom","customType":"session_released","id":"e2","parentId":null,"timestamp":"2026-11-11T00:00:02.000Z","data":data})
+        };
+        let header =
+            |id: &str| json!({"type":"session","version":3,"id":id,"cwd":repo.to_string_lossy()});
+        let copy = session_file(
+            &temp.path().join("copy"),
+            "2026-11-11T00-00-00-000Z_s9.jsonl",
+            &[header("s9"), release(Some("s2"))],
+        );
+        let unnamed = session_file(
+            &temp.path().join("unnamed"),
+            "2026-11-11T00-00-00-000Z_s2.jsonl",
+            &[header("s2"), release(None)],
+        );
+
+        for (session_path, expected) in [
+            (
+                settled("session_moved"),
+                json!({"ownership":"moved","sealed_for_move":false,"held_this_move":true}),
+            ),
+            (
+                settled("session_reclaimed"),
+                json!({"ownership":"writable","sealed_for_move":false,"held_this_move":true}),
+            ),
+            (
+                copy,
+                json!({"ownership":"writable","sealed_for_move":false,"held_this_move":false}),
+            ),
+            (
+                unnamed,
+                json!({"ownership":"moving","sealed_for_move":true,"held_this_move":false}),
+            ),
+        ] {
+            let command = json!({"id":"ask","op":"ownership","sessionPath":session_path.to_string_lossy(),"moveId":"move-x"});
+            let answer = move_session(&agent_dir.to_string_lossy(), &[], &command).await;
+            assert_eq!(answer["success"], true, "{answer}");
+            assert_eq!(answer["data"], expected, "{}", session_path.display());
+        }
+    }
+
+    #[test]
+    fn the_ownership_op_decodes_into_its_wire_command_and_needs_its_move_id() {
+        use crate::session_move_wire::RpcMoveSessionCommand;
+        let wire = json!({"op":"ownership","sessionPath":"/s.jsonl","moveId":"m1"});
+        let command: RpcMoveSessionCommand = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            command,
+            RpcMoveSessionCommand::Ownership {
+                session_path: "/s.jsonl".into(),
+                move_id: "m1".into(),
+            }
+        );
+        assert_eq!(serde_json::to_value(&command).unwrap(), wire);
+        let without_move = serde_json::from_value::<RpcMoveSessionCommand>(
+            json!({"op":"ownership","sessionPath":"/s.jsonl"}),
+        );
+        assert!(without_move.is_err());
     }
 }

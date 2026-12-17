@@ -332,6 +332,27 @@ mod tests {
         );
     }
 
+    // senpi `heldByMove`: only an ownership entry of that move that the file's own session wrote counts. An entry a copy
+    // inherited names another session, and one with no `session_id` is refused (NATIVE-DIVERGENCE above).
+    #[test]
+    fn held_by_move_counts_only_the_files_own_entries_for_that_move() {
+        let released = |data: Value| custom(SESSION_RELEASED, data);
+        let own = released(json!({"reason":"move","move_id":"m1","session_id":"s"}));
+        assert!(held_by_move(&[header("s"), own.clone()], "m1"));
+        assert!(!held_by_move(&[header("s"), own], "m2"));
+        let inherited = released(json!({"reason":"move","move_id":"m1","session_id":"parent"}));
+        assert!(!held_by_move(&[header("s"), inherited], "m1"));
+        let unnamed = released(json!({"reason":"move","move_id":"m1"}));
+        assert!(!held_by_move(&[header("s"), unnamed], "m1"));
+        let note = custom("note", json!({"move_id":"m1","session_id":"s"}));
+        assert!(!held_by_move(&[header("s"), note], "m1"));
+        // Settled moves still held the file: moved away, or taken back.
+        for settled in [SESSION_MOVED, SESSION_RECLAIMED] {
+            let entry = custom(settled, json!({"move_id":"m1","session_id":"s"}));
+            assert!(held_by_move(&[header("s"), entry], "m1"), "{settled}");
+        }
+    }
+
     #[test]
     fn the_error_names_the_state_and_target() {
         let moving = SessionMovedAwayError::new(
