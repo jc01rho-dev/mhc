@@ -63,8 +63,9 @@
   (no file created, edited or removed while it ran). At most 64 cwds are kept; a new one past that
   starts the cache over. `load_native_cached_at` takes the judging time so a test can settle files
   it just wrote.
-- Callers: `maho-skills::disabled_skills` (the `before_agent_start` reader) and
-  `maho-format::Settings::load` (every tool result) read through the cache.
+- Callers: `maho-skills::disabled_skills` (the `before_agent_start`, skill tool and `/skill`
+  reader) reads through the cache. `maho-format::Settings::load` keeps the cache of its own that
+  main took first (`docs/perf-divergences.md` format/lat-3), so it is not routed here.
 - Tests: `tests/load.rs` (`load_native_cached_*`, eight cases: reuse, edit, same-length swap
   with the old time, recent status change, create, delete, per-cwd, another environment) and
   `src/load.rs` unit tests (a user file created or removed while loading is not kept; the cap).

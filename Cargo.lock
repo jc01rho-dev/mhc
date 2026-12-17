@@ -5265,6 +5265,7 @@ dependencies = [
 name = "maho-lsp"
 version = "0.0.0"
 dependencies = [
+ "futures",
  "maho-ext-api",
  "nix 0.28.0",
  "serde",
@@ -5315,11 +5316,13 @@ dependencies = [
 name = "maho-machine-ops"
 version = "0.0.0"
 dependencies = [
+ "dirs",
  "regex",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "unicode-normalization",
+ "winapi-util",
 ]
 
 [[package]]
