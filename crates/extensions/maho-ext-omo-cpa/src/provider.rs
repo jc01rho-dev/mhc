@@ -46,9 +46,9 @@ pub const STABLE_LAST_RESORT_CONTEXT_WINDOW: u64 = 196_608;
 pub const STABLE_LAST_RESORT_MAX_TOKENS: u64 = 65_536;
 
 pub const MAX_TOKENS_CEIL: u64 = 250_000;
-/// Owner, 2026-12-15: every Gemini model is capped at a 205k context window, matching the OmOMeow
+/// Owner, 2026-12-15: every Gemini model is capped at a 495k context window, matching the OmOMeow
 /// registry and omo-cpa PR #14.
-pub const GEMINI_CONTEXT_CAP: u64 = 205_000;
+pub const GEMINI_CONTEXT_CAP: u64 = 495_000;
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 8_192;
 pub const DEFAULT_MAX_TOKENS: u64 = 4_096;
 pub const DEFAULT_MAX_TOKENS_FOR_DEFAULT_CONTEXT: u64 = 2_048;
@@ -1292,7 +1292,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gemini_model_is_capped_at_205k_and_others_are_untouched() {
+    fn a_gemini_model_is_capped_at_495k_and_others_are_untouched() {
         let mut neon = catalog(&[("gemini-4-neon-xhigh", Some("1048576"))]).remove(0);
         neon.max_tokens = Some(250_000);
         let pro = catalog(&[("gemini-3.1-pro", Some("200000"))]).remove(0);
