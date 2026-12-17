@@ -23774,7 +23774,9 @@ mod model_switch_marker {
                 },
             ),
         )]);
-        let observed: Arc<Mutex<Vec<(String, String, Option<u64>)>>> = Arc::default();
+        // (model, error, retry-after seconds) of each RetryFallbackUnavailable event.
+        type Observed = Vec<(String, String, Option<u64>)>;
+        let observed: Arc<Mutex<Observed>> = Arc::default();
         let captured = observed.clone();
         let _subscription = session.subscribe(Arc::new(move |event| {
             if let AgentSessionEvent::RetryFallbackUnavailable {
