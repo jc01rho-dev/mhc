@@ -19,7 +19,12 @@ pub fn register_mcp_lifecycle_with_tool_search(
 ) -> Arc<tokio::sync::Mutex<McpService>> {
     // The published registration snapshot the reveal hooks read: never the service mutex, so an input or a
     // `read` never queues behind an in-flight attach (upstream reads `binding.registration` synchronously).
-    let mcp = McpService::new(registry, owner);
+    let mut mcp = McpService::new(registry, owner);
+    // A restricted session role (memory_write/effect_tools denied) loads only the builtin MCP
+    // extension's read-only servers, whatever names other configs declare.
+    if crate::config::role_restricted(&api.profile.session_context) {
+        mcp.restrict_to_builtin_servers();
+    }
     let skill_access = mcp.skill_reveal_access();
     let service = Arc::new(tokio::sync::Mutex::new(mcp));
     let publish_events = api.events.clone();
