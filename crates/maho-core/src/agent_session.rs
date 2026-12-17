@@ -18823,10 +18823,18 @@ impl AgentSession {
     /// turns goes through here so a sentinel never reaches a consumer.
     fn runtime_messages(&self) -> Vec<AgentMessage> {
         if !self.agent_run_active.load(Ordering::SeqCst) {
-            if self.runtime_messages_tokenized.load(Ordering::SeqCst) {
-                return self.materialize_resident_messages(self.agent.state().messages().to_vec());
+            // Read the flag under the same lock as the transcript it describes, so a commit that
+            // flips it beside a tokenized transcript cannot be missed.
+            let (messages, tokenized) = self.agent.with_messages(|messages| {
+                (
+                    messages.to_vec(),
+                    self.runtime_messages_tokenized.load(Ordering::SeqCst),
+                )
+            });
+            if tokenized {
+                return self.materialize_resident_messages(messages);
             }
-            return self.agent.state().messages().to_vec();
+            return messages;
         }
         if self
             .runtime_messages_tokenized
@@ -19118,11 +19126,11 @@ impl AgentSession {
             let parked = self.with_session_manager_mut(|manager| manager.park_idle_memory());
             if parked {
                 *generation += 1;
-                // Flag first: a reader may see it beside the full transcript, never miss it beside
-                // the emptied one.
-                self.runtime_messages_tokenized
-                    .store(true, Ordering::SeqCst);
-                self.agent.set_messages(Vec::new());
+                // The flag flips under the agent state lock with the transcript it describes.
+                self.agent.set_messages_with(Vec::new(), || {
+                    self.runtime_messages_tokenized
+                        .store(true, Ordering::SeqCst);
+                });
             }
             parked
         };
@@ -26490,17 +26498,21 @@ impl AgentSession {
         };
         let store = tokenized
             .then(|| self.with_session_manager(|manager| manager.resident_store().clone()));
-        let trailing_tokens: u64 = tail
+        let values: Vec<Value> = tail
             .trailing
             .into_iter()
-            .map(|message| {
+            .filter_map(|message| {
                 let message = match &store {
                     Some(store) => materialize_resident_message(store, message),
                     None => message,
                 };
-                serde_json::to_value(&message)
-                    .map_or(0, |value| crate::compaction::estimate_tokens(&value))
+                serde_json::to_value(&message).ok()
             })
+            .collect();
+        // The same whole-context filter as `runtime_context_values()`.
+        let trailing_tokens: u64 = crate::messages::filter_context_excluded_messages(values)
+            .iter()
+            .map(crate::compaction::estimate_tokens)
             .sum();
         tail.usage_tokens + trailing_tokens
     }

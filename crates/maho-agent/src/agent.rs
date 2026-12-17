@@ -733,6 +733,14 @@ impl Agent {
         true
     }
 
+    /// Assign `state.messages` and run `publish` under the same state lock, so a reader that reads
+    /// what `publish` changes inside `with_messages` sees it beside the assignment.
+    pub fn set_messages_with(&self, messages: Vec<AgentMessage>, publish: impl FnOnce()) {
+        let mut state = lock(&self.inner.state);
+        publish();
+        state.set_messages(messages);
+    }
+
     pub fn set_system_prompt(&self, system_prompt: impl Into<String>) {
         lock(&self.inner.state).system_prompt = system_prompt.into();
     }
