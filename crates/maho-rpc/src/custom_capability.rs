@@ -88,18 +88,21 @@ pub const RECLAIM_SESSION_CAPABILITY: &str = "reclaim_session";
 pub const MEMORY_WRITE_DENY_CAPABILITY: &str = "memory_write_deny";
 /// A `memory_write = "deny"` session never registers the effect set (maho-omo-memory
 /// `MEMORY_WRITE_DENY_EXCLUDED_TOOL_NAMES`: shells and process steering, `eval`, `apply_patch`, the
-/// LSP/ast-grep writers, `generate_image`, `computer`, the child-session spawners) nor the
-/// `task_*`/`team_*` tool families. It refuses every MCP tool outside the remote read-only
+/// LSP/ast-grep writers, `generate_image`, `computer`, `computer_actions`, `omo_desktop_toolkit`,
+/// `omo_browser_bridge`, `onboarding_understand`, the child-session spawners) nor the
+/// `task_*`/`team_*`/`thread_*`/`desktop_*` tool families, and withholds the memory write tools
+/// (`onboarding_memory_apply` included). It refuses every MCP tool outside the remote read-only
 /// allowlist, prompt-dispatched extension commands outside a builtin read-only allowlist, and
 /// client-submitted user bash. Not covered: `write`/`edit` stay registered unless the client
 /// excludes them (`tools_exclude`; the memory root is guarded either way), and non-MCP tools of
 /// user-installed third-party extensions are not refused.
 pub const MEMORY_WRITE_DENY_EFFECTS_CAPABILITY: &str = "memory_write_deny_effects";
 /// The host honors `context.effect_tools = "deny"`: the session never registers that same effect set
-/// (the `task_*`/`team_*` families included) while its memory writes stay allowed; sticky across
-/// resume like `memory_write`. It refuses every MCP tool outside the remote read-only allowlist and
-/// the `omo-memory` memory tools, prompt-dispatched extension commands outside the builtin read-only
-/// allowlist and the memory commands, and client-submitted user bash; the open requires memory.
+/// (the `task_*`/`team_*`/`thread_*`/`desktop_*` families included) while its memory writes stay
+/// allowed; sticky across resume like `memory_write`. It refuses every MCP tool outside the remote
+/// read-only allowlist and the `omo-memory` memory tools, prompt-dispatched extension commands
+/// outside the builtin read-only allowlist and the memory commands, and client-submitted user bash;
+/// the open requires memory.
 /// Not covered: `write`/`edit` stay registered unless the client excludes them (`tools_exclude`),
 /// and non-MCP tools of user-installed third-party extensions are not refused.
 pub const EFFECT_TOOLS_DENY_CAPABILITY: &str = "effect_tools_deny";
