@@ -5,6 +5,7 @@ use crate::types::{ExecutableHookHandler, SupportedHookEvent};
 use maho_tools::definition::AbortSignal;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
@@ -92,22 +93,14 @@ pub async fn run_command_hook(
     // a console window from flashing on screen for every hook run, since hook output is captured.
     #[cfg(windows)]
     process.creation_flags(0x0000_0200 | 0x0800_0000);
-    let mut child = process.spawn()?;
+    let child = process.spawn()?;
     let pid = child.id();
     let tracked_pid = pid.and_then(|pid| i32::try_from(pid).ok());
     if let Some(pid) = tracked_pid {
         maho_tools::shell::track_detached_child_pid(pid);
     }
-    let result = run_spawned_hook(
-        command,
-        input,
-        &options,
-        start,
-        timeout_seconds,
-        &mut child,
-        pid,
-    )
-    .await;
+    let result =
+        run_spawned_hook(command, input, &options, start, timeout_seconds, child, pid).await;
     if let Some(pid) = tracked_pid {
         maho_tools::shell::untrack_detached_child_pid(pid);
     }
@@ -120,7 +113,7 @@ async fn run_spawned_hook(
     options: &CommandHookRunOptions<'_>,
     start: Instant,
     timeout_seconds: f64,
-    child: &mut tokio::process::Child,
+    mut child: tokio::process::Child,
     pid: Option<u32>,
 ) -> std::io::Result<CommandHookRunResult> {
     let stdout = child
@@ -139,8 +132,18 @@ async fn run_spawned_hook(
         .output_policy
         .and_then(|p| p.max_stderr_bytes)
         .unwrap_or(DEFAULT_STDERR_LIMIT_BYTES);
-    let out = tokio::spawn(capture_stream(stdout, stdout_limit));
-    let err = tokio::spawn(capture_stream(stderr, stderr_limit));
+    let stdout_capture = SharedCapture::default();
+    let stderr_capture = SharedCapture::default();
+    let out = tokio::spawn(capture_stream(
+        stdout,
+        stdout_limit,
+        Arc::clone(&stdout_capture),
+    ));
+    let err = tokio::spawn(capture_stream(
+        stderr,
+        stderr_limit,
+        Arc::clone(&stderr_capture),
+    ));
     let payload = serde_json::to_vec(input).map_err(std::io::Error::other)?;
     let mut stdin = child.stdin.take();
     let write = async move {
@@ -165,33 +168,39 @@ async fn run_spawned_hook(
     tokio::pin!(cancel);
     let (status, timed_out, aborted) = loop {
         tokio::select! {
-            result=&mut write,if !written=>{written=true;if let Err(error)=result&&error.kind()!=std::io::ErrorKind::BrokenPipe {kill_child_tree(child,pid).await?;child.wait().await?;return Err(error);}}
+            result=&mut write,if !written=>{written=true;if let Err(error)=result&&error.kind()!=std::io::ErrorKind::BrokenPipe {kill_child_tree(&mut child,pid).await?;child.wait().await?;return Err(error);}}
             status=child.wait()=>break (Some(status?),false,false),
             _=&mut timeout=>{
                 #[cfg(windows)]
                 if let Some(pid) = pid {
                     // Upstream #14727: a timed-out hook returns its timeout result without waiting
-                    // for the tree cleanup. The owned process is ended at once; the explicit-PID
-                    // `taskkill` for its creation-time-checked descendants runs on a detached task.
-                    let _ = child.start_kill();
-                    detach_windows_tree_cleanup(pid);
+                    // for the tree cleanup, which owns the child until its tree is gone.
+                    drop(detach_windows_tree_cleanup(child, pid));
                     break (None, true, false);
                 }
-                kill_child_tree(child,pid).await?;break (Some(child.wait().await?),true,false)
+                kill_child_tree(&mut child,pid).await?;break (Some(child.wait().await?),true,false)
             }
             _=&mut cancel=>{
                 #[cfg(windows)]
                 if let Some(pid) = pid {
-                    let _ = child.start_kill();
-                    detach_windows_tree_cleanup(pid);
+                    drop(detach_windows_tree_cleanup(child, pid));
                     break (None, false, true);
                 }
-                kill_child_tree(child,pid).await?;break (Some(child.wait().await?),false,true)
+                kill_child_tree(&mut child,pid).await?;break (Some(child.wait().await?),false,true)
             }
         }
     };
-    let stdout = out.await.map_err(std::io::Error::other)??;
-    let stderr = err.await.map_err(std::io::Error::other)??;
+    if status.is_some() {
+        out.await.map_err(std::io::Error::other)??;
+        err.await.map_err(std::io::Error::other)??;
+    } else {
+        // The tree cleanup was detached: a descendant still holding an inherited output handle
+        // would keep the pipes open, so the result carries what was read so far (upstream #14727).
+        out.abort();
+        err.abort();
+    }
+    let stdout = take_capture(&stdout_capture);
+    let stderr = take_capture(&stderr_capture);
     #[cfg(unix)]
     let signal = {
         use std::os::unix::process::ExitStatusExt;
@@ -223,22 +232,33 @@ async fn run_spawned_hook(
 }
 
 /// Upstream #14727: the cleanup of a timed-out hook's process tree runs after the caller already
-/// has its result. The process list is read on the blocking pool (never on the runtime thread) and
-/// the explicit-PID `taskkill` runs on a detached task, so a hook that timed out returns at once.
+/// has its result. The task owns the child until it is reaped: the open handle keeps its pid from
+/// being recycled while the explicit-PID `taskkill` runs. Callers drop the handle; tests await it.
 #[cfg(windows)]
-fn detach_windows_tree_cleanup(pid: u32) {
+fn detach_windows_tree_cleanup(
+    mut child: tokio::process::Child,
+    pid: u32,
+) -> tokio::task::JoinHandle<std::io::Result<()>> {
     tokio::spawn(async move {
-        // The process listing is a synchronous Win32 snapshot, so it runs on the blocking pool.
-        let Ok(args) = tokio::task::spawn_blocking(move || {
-            maho_tools::shell::windows_tree_kill_taskkill_args(pid)
-        })
-        .await
-        else {
-            return;
-        };
-        if args.is_empty() {
-            return;
-        }
+        kill_windows_tree(&mut child, pid).await?;
+        child.wait().await?;
+        Ok(())
+    })
+}
+
+/// Ends `pid` and its creation-time-checked descendants by explicit `/PID` (upstream #14727).
+/// `taskkill /T` also ends an older unrelated process whose recorded parent pid was recycled, so
+/// it is never used. The process list is read while the owned process is still alive, since the
+/// root's creation time is what proves a descendant is its own.
+#[cfg(windows)]
+async fn kill_windows_tree(child: &mut tokio::process::Child, pid: u32) -> std::io::Result<()> {
+    // The listing is a synchronous Win32 snapshot, so it runs on the blocking pool.
+    let args = tokio::task::spawn_blocking(move || {
+        maho_tools::shell::windows_tree_kill_taskkill_args(pid)
+    })
+    .await
+    .map_err(std::io::Error::other)?;
+    if !args.is_empty() {
         let env = std::env::vars().collect();
         for taskkill in maho_tools::shell::windows_taskkill_candidates(&env) {
             let status = tokio::process::Command::new(taskkill)
@@ -249,10 +269,13 @@ fn detach_windows_tree_cleanup(pid: u32) {
                 .status()
                 .await;
             if matches!(status, Ok(status) if status.success() || status.code()==Some(128)) {
-                break;
+                return Ok(());
             }
         }
-    });
+    }
+    // Without a checked plan no descendant is signalled; the owned process is still ended through
+    // its own handle, which cannot name a recycled pid.
+    child.start_kill()
 }
 
 async fn kill_child_tree(
@@ -274,30 +297,7 @@ async fn kill_child_tree(
     }
     #[cfg(windows)]
     if let Some(pid) = pid {
-        // Upstream #14727: only the owned process and its creation-time-checked descendants are
-        // ended, by explicit `/PID`. `taskkill /T` also ends an older unrelated process whose
-        // recorded parent pid was recycled, so it is never used here.
-        let args = maho_tools::shell::windows_tree_kill_taskkill_args(pid);
-        if args.is_empty() {
-            // The process list could not be read (or names nothing safe): signal nothing.
-            child.start_kill()?;
-            return Ok(());
-        }
-        let env = std::env::vars().collect();
-        for taskkill in maho_tools::shell::windows_taskkill_candidates(&env) {
-            let status = tokio::process::Command::new(taskkill)
-                .args(&args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .await;
-            if matches!(status, Ok(status) if status.success() || status.code()==Some(128)) {
-                return Ok(());
-            }
-        }
-        child.start_kill()?;
-        return Ok(());
+        return kill_windows_tree(child, pid).await;
     }
     child.start_kill()
 }
@@ -308,25 +308,29 @@ struct Captured {
     total_bytes: usize,
     kept_bytes: usize,
 }
+/// Shared with the reader task so a result can carry the output read so far without its EOF.
+type SharedCapture = Arc<Mutex<Captured>>;
+fn take_capture(captured: &SharedCapture) -> Captured {
+    std::mem::take(&mut *captured.lock().unwrap_or_else(PoisonError::into_inner))
+}
 async fn capture_stream(
     mut stream: impl AsyncRead + Unpin,
     limit: usize,
-) -> std::io::Result<Captured> {
-    let mut captured = Captured::default();
+    captured: SharedCapture,
+) -> std::io::Result<()> {
     let mut buffer = [0; 8192];
     loop {
         let bytes = stream.read(&mut buffer).await?;
         if bytes == 0 {
-            break;
+            return Ok(());
         }
-        captured.total_bytes += bytes;
-        let keep = bytes.min(limit.saturating_sub(captured.kept_bytes));
-        captured
-            .text
+        let mut kept = captured.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.total_bytes += bytes;
+        let keep = bytes.min(limit.saturating_sub(kept.kept_bytes));
+        kept.text
             .push_str(&String::from_utf8_lossy(&buffer[..keep]));
-        captured.kept_bytes += keep;
+        kept.kept_bytes += keep;
     }
-    Ok(captured)
 }
 
 #[expect(
@@ -489,7 +493,9 @@ mod tests {
     }
     #[tokio::test]
     async fn capture_caps_before_concatenation() -> std::io::Result<()> {
-        let captured = capture_stream(&vec![b'x'; 4096][..], 128).await?;
+        let shared = SharedCapture::default();
+        capture_stream(&vec![b'x'; 4096][..], 128, Arc::clone(&shared)).await?;
+        let captured = take_capture(&shared);
         assert_eq!(captured.total_bytes, 4096);
         assert_eq!(captured.kept_bytes, 128);
         assert_eq!(captured.text.len(), 128);
@@ -501,5 +507,121 @@ mod tests {
         hook.config.command_windows = Some("windows".to_owned());
         assert_eq!(select_hook_command_for_platform(&hook, "win32"), "windows");
         assert_eq!(select_hook_command_for_platform(&hook, "darwin"), "posix");
+    }
+
+    /// Upstream #14727 on Windows: a hook tree is ended by explicit, creation-time-checked pids.
+    /// Every process of the tree inherits the shell's stdout, so that pipe reaching end of file
+    /// proves no descendant survived.
+    #[cfg(windows)]
+    mod windows_tree {
+        use super::*;
+
+        const BOUND: Duration = Duration::from_secs(60);
+
+        /// A shell whose background descendant inherits its stdout, returned once that
+        /// descendant was started, with the stdout pipe the caller watches for end of file.
+        async fn shell_with_descendant()
+        -> std::io::Result<(tokio::process::Child, u32, tokio::process::ChildStdout)> {
+            let shell = maho_tools::shell::get_shell_config(None).map_err(std::io::Error::other)?;
+            let mut child = tokio::process::Command::new(shell.shell)
+                .args(shell.args)
+                .arg("sleep 120 & echo ready; wait")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?;
+            let pid = child
+                .id()
+                .ok_or_else(|| std::io::Error::other("shell pid unavailable"))?;
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| std::io::Error::other("shell stdout unavailable"))?;
+            let mut ready = [0; 5];
+            tokio::time::timeout(BOUND, stdout.read_exact(&mut ready))
+                .await
+                .map_err(std::io::Error::other)??;
+            assert_eq!(&ready, b"ready");
+            Ok((child, pid, stdout))
+        }
+
+        async fn assert_pipe_closes(
+            mut stdout: tokio::process::ChildStdout,
+        ) -> std::io::Result<()> {
+            let mut rest = Vec::new();
+            tokio::time::timeout(BOUND, stdout.read_to_end(&mut rest))
+                .await
+                .map_err(std::io::Error::other)??;
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn detached_cleanup_ends_the_root_and_its_descendants() -> std::io::Result<()> {
+            // Given: a live tree whose descendant holds the inherited stdout.
+            let (child, pid, stdout) = shell_with_descendant().await?;
+            // When: the detached cleanup that a timed-out hook leaves behind runs to its end.
+            tokio::time::timeout(BOUND, detach_windows_tree_cleanup(child, pid))
+                .await
+                .map_err(std::io::Error::other)?
+                .map_err(std::io::Error::other)??;
+            // Then: the root was listed before it ended, so its descendant was ended too.
+            assert_pipe_closes(stdout).await
+        }
+
+        #[tokio::test]
+        async fn kill_child_tree_ends_descendants_by_explicit_pid() -> std::io::Result<()> {
+            // Given: a live tree whose descendant holds the inherited stdout.
+            let (mut child, pid, stdout) = shell_with_descendant().await?;
+            // When: the tree is ended in line, as after a failed stdin write.
+            kill_child_tree(&mut child, Some(pid)).await?;
+            tokio::time::timeout(BOUND, child.wait())
+                .await
+                .map_err(std::io::Error::other)??;
+            // Then: no process of the tree keeps the pipe open.
+            assert_pipe_closes(stdout).await
+        }
+
+        #[tokio::test]
+        async fn an_unlisted_root_still_ends_the_owned_process() -> std::io::Result<()> {
+            // Given: an owned process and a root pid absent from the process list, so the plan
+            // names nothing.
+            let mut child = tokio::process::Command::new("ping")
+                .args(["-n", "120", "127.0.0.1"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?;
+            // When: the tree kill runs with that empty plan.
+            kill_windows_tree(&mut child, u32::MAX).await?;
+            // Then: no pid was signalled, but the owned process ended through its own handle.
+            let status = tokio::time::timeout(BOUND, child.wait())
+                .await
+                .map_err(std::io::Error::other)??;
+            assert!(!status.success());
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn timed_out_hook_returns_while_a_descendant_holds_its_output() -> std::io::Result<()>
+        {
+            // Given: a hook whose background descendant outlives the hook timeout and holds the
+            // inherited stdout and stderr.
+            let mut hook = handler("sleep 120 & wait");
+            hook.config.timeout = Some(1.0);
+            let dir = tempfile::tempdir()?;
+            // When: the hook times out.
+            let result = tokio::time::timeout(
+                BOUND,
+                run_command_hook(&hook, &json!({"event":"SessionStart"}), options(dir.path())),
+            )
+            .await
+            .map_err(std::io::Error::other)??;
+            // Then: the timeout result arrives without waiting for the pipes to close.
+            assert!(result.timed_out);
+            assert_eq!(result.exit_code, None);
+            Ok(())
+        }
     }
 }
