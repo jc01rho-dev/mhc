@@ -403,6 +403,41 @@ async fn ast_grep_provision_runtime_dir_matches_the_resolver_candidate() {
     );
 }
 
+#[cfg(feature = "omo")]
+#[test]
+fn a_server_that_never_answers_ends_the_ast_grep_download_on_its_own() {
+    use std::io::BufRead;
+    let listener =
+        std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind stalled download fixture");
+    let address = listener.local_addr().expect("fixture address");
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let peer = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("stalled download request");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("bound request");
+        let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone stream"));
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).expect("read HTTP header") > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        // Accept the request and answer nothing until the download has given up.
+        released.recv().expect("stalled peer release");
+        drop(stream);
+    });
+    let fetch = maho_cli::cli::ast_grep_provision::fetch_with(
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_millis(500),
+    );
+    let outcome = fetch(&format!("http://{address}/app.zip"));
+    assert!(outcome.is_err(), "{outcome:?}");
+    release.send(()).expect("release stalled peer");
+    peer.join().expect("join stalled HTTP peer");
+}
+
 #[test]
 fn the_resolved_isolation_block_reaches_the_task_tool_config() {
     use maho_cli::cli::default_extensions::task_omo_isolation_config;
