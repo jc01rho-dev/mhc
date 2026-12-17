@@ -1296,8 +1296,9 @@ mod tests {
         let mut neon = catalog(&[("gemini-4-neon-xhigh", Some("1048576"))]).remove(0);
         neon.max_tokens = Some(250_000);
         let pro = catalog(&[("gemini-3.1-pro", Some("200000"))]).remove(0);
+        let mid = catalog(&[("gemini-3.8-flash-high", Some("300000"))]).remove(0);
         let gpt = catalog(&[("gpt-5.6-sol", Some("1048576"))]).remove(0);
-        let tiered = build_provider_registration(&data(vec![neon, pro, gpt]));
+        let tiered = build_provider_registration(&data(vec![neon, pro, mid, gpt]));
         let window = |id: &str| {
             tiered
                 .primary_models
@@ -1308,9 +1309,11 @@ mod tests {
                 .expect("model")
         };
         let (neon_window, neon_max) = window("gemini-4-neon-xhigh");
-        assert_eq!(neon_window, GEMINI_CONTEXT_CAP);
-        assert!(neon_max < GEMINI_CONTEXT_CAP);
+        assert_eq!(neon_window, 495_000);
+        assert!(neon_max < neon_window);
         assert_eq!(window("gemini-3.1-pro").0, 200_000);
+        // A reported window between the old 205k cap and the new cap passes through unchanged.
+        assert_eq!(window("gemini-3.8-flash-high").0, 300_000);
         assert_eq!(window("gpt-5.6-sol").0, 1_048_576);
     }
 
