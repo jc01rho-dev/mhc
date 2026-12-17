@@ -18,7 +18,7 @@ fn builtin(provider: &str, id: &str) -> Model {
 fn catalog_matches_senpi_generated_counts_and_order() {
     assert_eq!(get_builtin_providers().len(), 43);
     // models.json rows plus the `meta` provider inserted from providers/data/meta.json at load.
-    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 1996);
+    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 1999);
     assert_eq!(
         get_builtin_providers().first().copied(),
         Some("alibaba-token-plan")

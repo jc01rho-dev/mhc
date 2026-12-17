@@ -100,6 +100,23 @@ fn deep_gpt_6_2_lanes_resolve_only_their_exact_model() {
 }
 
 #[test]
+fn deep_gpt_lanes_fall_back_to_gpt_6_2_astra_when_gpt_6_3_is_absent() {
+    for (category, variant) in [("ultrabrain", "max"), ("deep-high", "high")] {
+        let registry = [
+            "chatgpt-subscription/gpt-6.2-astra".to_string(),
+            "chatgpt-subscription/gpt-6-astra".to_string(),
+            "openai/gpt-6.1-sol".to_string(),
+        ];
+        let refs: Vec<&str> = registry.iter().map(String::as_str).collect();
+        assert_eq!(
+            model_and_variant(resolve_category(category, &refs)),
+            pair("chatgpt-subscription/gpt-6.2-astra", variant),
+            "{category}"
+        );
+    }
+}
+
+#[test]
 fn deep_gpt_6_2_lanes_find_no_rung_on_older_gpt_and_copilot_models() {
     let registry = [
         "openai/gpt-6-astra",

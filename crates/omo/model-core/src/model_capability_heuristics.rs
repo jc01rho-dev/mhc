@@ -61,7 +61,7 @@ fn openai_reasoning_pattern(model_id: &str) -> bool {
 }
 
 /// `gpt-6-(?:2|3)-(?:astra|sol)` anywhere in the normalized id.
-fn gpt_6_2_pattern(model_id: &str) -> bool {
+fn gpt_6_late_pattern(model_id: &str) -> bool {
     static PATTERN: LazyLock<Regex> = LazyLock::new(|| regex(r"gpt-6-(?:2|3)-(?:astra|sol)"));
     PATTERN.is_match(model_id)
 }
@@ -133,10 +133,11 @@ pub static HEURISTIC_MODEL_FAMILY_REGISTRY: [HeuristicModelFamilyDefinition; 20]
         supports_temperature: Some(false),
         ..HeuristicModelFamilyDefinition::named("gpt-6.1-sol")
     },
-    // GPT-6.2 Astra and Sol (2026-11-17): the API rejects `none` on both, so they share the low..max
-    // ladder with the downgrade. Matched on the normalized id (`gpt-6.2-sol` -> `gpt-6-2-sol`).
+    // GPT-6.2/6.3 Astra and Sol (2026-11-17, 2026-12-12): the API rejects `none` on them, so they
+    // share the low..max ladder with the downgrade. Matched on the normalized id
+    // (`gpt-6.3-sol` -> `gpt-6-3-sol`).
     HeuristicModelFamilyDefinition {
-        pattern: Some(gpt_6_2_pattern),
+        pattern: Some(gpt_6_late_pattern),
         variants: Some(&["low", "medium", "high", "xhigh", "max"]),
         reasoning_efforts: Some(&["low", "medium", "high", "xhigh", "max"]),
         reasoning_effort_aliases: Some(&[("none", "low"), ("minimal", "low")]),
@@ -260,6 +261,8 @@ mod tests {
             ("openai/gpt-6.1-sol-fast (high)", "gpt-6.1-sol"),
             ("gpt-6.2-astra", "gpt-6.2"),
             ("openai/gpt-6.2-sol-fast:max", "gpt-6.2"),
+            ("gpt-6.3-astra", "gpt-6.2"),
+            ("openai/gpt-6.3-astra-fast", "gpt-6.2"),
             ("gpt-6-sol", "gpt-6"),
             ("gpt-6-luna-fast", "gpt-6"),
         ] {
@@ -282,6 +285,8 @@ mod tests {
             "gpt-6.2-astra",
             "gpt-6.2-sol",
             "gpt-6.2-sol-fast",
+            "gpt-6.3-astra",
+            "gpt-6.3-astra-fast",
         ] {
             let result =
                 detect_heuristic_model_family(model).expect("specific GPT six family exists");

@@ -44,6 +44,33 @@ fn the_gpt_6_3_astra_effort_ladder_runs_low_to_max_and_off_clamps_to_low() {
 }
 
 #[test]
+fn custom_gpt_6_3_astra_without_a_catalog_map_still_infers_the_full_ladder() {
+    for id in ["gpt-6.3-astra", "gpt-6.3-astra-fast"] {
+        let mut model = builtin("openai", id);
+        model.thinking_level_map = None;
+        let inferred = maho_ai::models::infer_openai_thinking_level_map(&model)
+            .unwrap_or_else(|| panic!("{id}: expected inferred thinking level map"));
+        assert_eq!(
+            inferred.get(&L::Xhigh),
+            Some(&Some("xhigh".to_string())),
+            "{id}"
+        );
+        assert_eq!(
+            inferred.get(&L::Max),
+            Some(&Some("max".to_string())),
+            "{id}"
+        );
+        assert!(supports_xhigh(&model), "{id}");
+        assert!(supports_max(&model), "{id}");
+        assert_eq!(
+            get_supported_thinking_levels(&model),
+            vec![L::Low, L::Medium, L::High, L::Xhigh, L::Max],
+            "{id}"
+        );
+    }
+}
+
+#[test]
 fn the_gpt_6_3_astra_rows_opt_into_configuration_updates() {
     for id in ["gpt-6.3-astra", "gpt-6.3-astra-fast"] {
         assert!(

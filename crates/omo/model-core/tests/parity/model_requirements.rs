@@ -470,7 +470,7 @@ fn writing_only_activates_when_one_of_its_own_chain_models_is_available() {
 }
 
 #[test]
-fn deep_gpt_lanes_run_one_exact_rung_each_and_require_it() {
+fn deep_gpt_lanes_keep_gpt_6_2_astra_behind_the_latest_and_require_one() {
     for (category, providers, model, variant) in [
         (
             "ultrabrain",
@@ -492,19 +492,17 @@ fn deep_gpt_lanes_run_one_exact_rung_each_and_require_it() {
         ),
     ] {
         let requirement = &CATEGORY_MODEL_REQUIREMENTS[category];
-        // Each lane runs one exact rung for its model; a lane that also keeps an older Astra
-        // rung behind the latest one lists that rung after it.
-        let first = entry(providers, model, Some(variant));
-        assert_eq!(
-            requirement.fallback_chain.first(),
-            Some(&first),
-            "{category}"
-        );
-        assert_eq!(
-            requirement.fallback_chain.len(),
-            if category == "deep-low" { 1 } else { 2 },
-            "{category}"
-        );
+        // The Astra lanes run the latest Astra first and the kept GPT-6.2 Astra rung behind it;
+        // deep-low runs only its exact Sol rung.
+        let expected_chain = if category == "deep-low" {
+            vec![entry(providers, model, Some(variant))]
+        } else {
+            vec![
+                entry(providers, model, Some(variant)),
+                entry(providers, "gpt-6.2-astra", Some(variant)),
+            ]
+        };
+        assert_eq!(requirement.fallback_chain, expected_chain, "{category}");
         assert_eq!(requirement.requires_any_model, Some(true), "{category}");
     }
 }

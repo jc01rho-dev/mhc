@@ -176,8 +176,18 @@ pub static AGENT_FALLBACK_CHAINS: LazyLock<Vec<(&'static str, Vec<DelegateFallba
                         Some("xhigh"),
                     ),
                     entry(
+                        &["chatgpt-subscription", "openai"],
+                        "gpt-6.2-astra",
+                        Some("xhigh"),
+                    ),
+                    entry(
                         &["chatgpt-subscription", "openai", "opencode"],
                         "gpt-6.3-astra",
+                        Some("high"),
+                    ),
+                    entry(
+                        &["chatgpt-subscription", "openai", "opencode"],
+                        "gpt-6.2-astra",
                         Some("high"),
                     ),
                     entry(&claude, "claude-opus-5-5", Some("max")),

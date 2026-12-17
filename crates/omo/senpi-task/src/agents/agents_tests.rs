@@ -551,7 +551,7 @@ fn fallback_chain_lengths_match_transcription() {
             ("explore", 6),
             ("librarian", 6),
             ("plan-consultant", 5),
-            ("plan-reviewer", 6)
+            ("plan-reviewer", 8)
         ]
     );
 }

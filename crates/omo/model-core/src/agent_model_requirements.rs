@@ -293,8 +293,18 @@ pub static AGENT_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelRequir
                             Some("xhigh"),
                         ),
                         entry(
+                            &["openai", "chatgpt-subscription"],
+                            "gpt-6.2-astra",
+                            Some("xhigh"),
+                        ),
+                        entry(
                             &["openai", "chatgpt-subscription", "opencode"],
                             "gpt-6.3-astra",
+                            Some("high"),
+                        ),
+                        entry(
+                            &["openai", "chatgpt-subscription", "opencode"],
+                            "gpt-6.2-astra",
                             Some("high"),
                         ),
                         entry(

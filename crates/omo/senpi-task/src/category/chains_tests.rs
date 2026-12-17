@@ -1021,7 +1021,7 @@ fn the_subscription_lane_wins_when_both_gpt_lanes_serve_the_model() {
 }
 
 #[test]
-fn the_subscription_lane_wins_even_when_the_api_lane_is_listed_first_and_no_lane_carries_cross_model_fallback()
+fn the_subscription_lane_wins_even_when_the_api_lane_is_listed_first_and_no_lane_carries_cross_model_fallback_except_the_kept_gpt_6_2_astra_rung()
  {
     let models = models_of(&[
         ("openai", "gpt-6.3-astra"),
@@ -1103,6 +1103,23 @@ fn deep_high_on_the_subscription_lane_requests_gpt_6_3_astra() {
             .map(|record| record.display.as_str()),
         Some("chatgpt-subscription/gpt-6.3-astra")
     );
+}
+
+#[test]
+fn deep_gpt_lanes_fall_back_to_gpt_6_2_astra_when_gpt_6_3_is_absent() {
+    for (category, variant) in [("ultrabrain", "max"), ("deep-high", "high")] {
+        let resolved = expect_resolved(resolve(
+            category,
+            json!({}),
+            &models_of(&[("chatgpt-subscription", "gpt-6.2-astra")]),
+        ));
+        assert_eq!(
+            spec_triple(&resolved),
+            ("chatgpt-subscription", "gpt-6.2-astra", Some(variant)),
+            "{category}"
+        );
+        assert!(contains(&resolved.available_categories, category));
+    }
 }
 
 // ---- category/gpt-5.6-sol-routing.test.ts ----
