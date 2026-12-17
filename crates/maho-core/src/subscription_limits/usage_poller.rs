@@ -535,4 +535,79 @@ mod tests {
         assert_eq!(store.snapshot()[0].windows, vec![turn_window()]);
         assert!(reports.lock().expect("lock").is_empty());
     }
+
+    /// A placeholder cached while no credential was usable must not strand the account: once a later poll can
+    /// ask, its real reading replaces the placeholder (`pending: false`) and the store adopts the new windows.
+    #[tokio::test]
+    async fn a_placeholder_replaced_by_a_real_reading_is_adopted_not_stranded() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("subscription-usage.json");
+        let available = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gated = Arc::clone(&available);
+        let account = PollAccount {
+            provider: UsageProvider::AnthropicSubscription,
+            account: "cli".into(),
+            access: Arc::new(move |_| {
+                let gated = Arc::clone(&gated);
+                Box::pin(async move {
+                    if gated.load(Ordering::SeqCst) {
+                        Some(Ok("token".to_owned()))
+                    } else {
+                        None
+                    }
+                })
+            }),
+        };
+        let access_clone = Arc::clone(&account.access);
+        let reports: Arc<Mutex<Vec<PollReport>>> = Arc::default();
+        let sink = Arc::clone(&reports);
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(2_000));
+        let ticking = Arc::clone(&clock);
+        let fetch: UsageFetch = Arc::new(|_url, _headers| {
+            Box::pin(async { Ok(json!({"limits": [{"kind": "session", "percent": 42}]})) })
+        });
+        let poller = UsagePoller::new(UsagePollerDeps {
+            report: Arc::new(move |_, _, report| sink.lock().expect("lock").push(report)),
+            cache_path: path.clone(),
+            list_accounts: Arc::new(move || {
+                let account = PollAccount {
+                    provider: UsageProvider::AnthropicSubscription,
+                    account: "cli".into(),
+                    access: Arc::clone(&access_clone),
+                };
+                Box::pin(async move { vec![account] })
+            }),
+            fetch,
+            now: Arc::new(move || ticking.load(Ordering::SeqCst)),
+        });
+        let (_stop, signal) = tokio::sync::watch::channel(false);
+        // First poll: no credential yet, so the cache holds a pending placeholder and nothing is reported.
+        poller.poll_once(signal.clone()).await;
+        let first = read_usage_cache(&path).accounts["anthropic-subscription/cli"].clone();
+        assert!(first.pending);
+        assert!(first.windows.is_empty());
+        assert!(reports.lock().expect("lock").is_empty());
+        // Next poll after the interval, now with a credential: the real reading replaces the placeholder.
+        clock.store(2_000 + 300_000, Ordering::SeqCst);
+        available.store(true, Ordering::SeqCst);
+        poller.poll_once(signal).await;
+        let second = read_usage_cache(&path).accounts["anthropic-subscription/cli"].clone();
+        assert!(!second.pending);
+        assert_eq!(second.windows.len(), 1);
+        assert_eq!(second.windows[0].id, "claude:5h");
+        assert_eq!(second.windows[0].used_percent, 42.0);
+        let reports = reports.lock().expect("lock");
+        assert_eq!(reports.len(), 1);
+        match &reports[0] {
+            PollReport::Windows {
+                windows,
+                reported_at_ms,
+            } => {
+                assert_eq!(*reported_at_ms, 2_000 + 300_000);
+                assert_eq!(windows.len(), 1);
+                assert_eq!(windows[0].used_percent, 42.0);
+            }
+            PollReport::Error { .. } => panic!("a real reading must report windows, not an error"),
+        }
+    }
 }

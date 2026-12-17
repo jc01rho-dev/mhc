@@ -27,12 +27,16 @@ unicode-normalization = "=0.1.25"
 url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "=0.28.0", features = ["signal", "process", "fs"] }
+nix = { version = "=0.28.0", features = ["signal", "process"] }
 
 [dev-dependencies]
 maho-ext-host = { path = "../../maho-ext-host" }
 maho-test-support = { path = "../../maho-test-support", features = ["sdk"] }
 tokio = { version = "=1.52.3", features = ["macros", "rt", "sync", "time", "test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# `fs` for `sys::stat::Mode`: only the FIFO credential test creates a fifo, so the feature stays test-only.
+nix = { version = "=0.28.0", features = ["fs"] }
 
 [lints]
 workspace = true
