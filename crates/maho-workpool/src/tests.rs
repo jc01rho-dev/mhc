@@ -1112,7 +1112,7 @@ async fn acceptance_25_extra_tool_checks() {
 
 mod bridge_calls {
     use super::*;
-    use crate::bridge::{self, CallRequest, CallResponse};
+    use crate::bridge::{self, CallRequest, CallResponse, GrantScan};
 
     fn granting_pool(dir: &tempfile::TempDir) -> (PoolEngine, Arc<Fake>, String) {
         let fake = Fake::with(|s| {
@@ -1186,5 +1186,49 @@ mod bridge_calls {
             serde_json::from_slice(&std::fs::read(calls.join("call-2.res.json")).unwrap()).unwrap();
         assert!(refused.is_error);
         assert!(refused.text.starts_with(codes::INVALID_INPUT));
+    }
+
+    #[tokio::test]
+    async fn grant_scan_rereads_a_rewritten_record_and_reuses_a_settled_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, _fake, pool) = granting_pool(&dir);
+        let path = e.store().record_path(&pool);
+        let mut scan = GrantScan::default();
+        assert!(scan.has_granting_pools(e.store()));
+        // A record last written long ago is answered from the cache on the next scan.
+        let settled = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(settled)
+            .unwrap();
+        assert!(scan.has_granting_pools(e.store()));
+        // A rewrite that leaves the stamp and the length alone is not seen: the answer comes
+        // from the cache, not from a second parse.
+        let length = std::fs::metadata(&path).unwrap().len() as usize;
+        let mut rewritten = e.store().load(&pool).unwrap().unwrap();
+        rewritten.tools.clear();
+        let mut bytes = serde_json::to_vec(&rewritten).unwrap();
+        assert!(
+            bytes.len() <= length,
+            "the shorter record is padded to the cached length"
+        );
+        bytes.resize(length, b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(settled)
+            .unwrap();
+        assert!(scan.has_granting_pools(e.store()));
+        assert!(
+            !GrantScan::default().has_granting_pools(e.store()),
+            "a fresh scan reads the record on disk"
+        );
+        // Cancelling the pool writes the record again, so the next scan reads it.
+        e.cancel(S, &pool).unwrap();
+        assert!(!scan.has_granting_pools(e.store()));
     }
 }
