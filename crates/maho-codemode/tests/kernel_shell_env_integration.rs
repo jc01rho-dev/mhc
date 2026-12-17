@@ -350,19 +350,29 @@ async fn session_start_cell_with(fixture: Fixture, code: &str) -> JsonValue {
     // (kernel_path_env.rs consults only SENPI_GIT_BASH_PATH), so the only way a cell can see
     // the resolved value is the init frame applied by worker-core applySessionEnvironment.
     let root = tempfile::tempdir().expect("tempdir");
-    let project = root.path().join("project");
-    let agent = root.path().join("agent");
+    // The user's configuration home is `<home>/.omo/agent`, kept apart from the project tree so a
+    // project file is never read as the user's own.
+    let home = root.path().join("home");
+    let project = home.join("project");
+    let agent = home.join(".omo/agent");
     std::fs::create_dir_all(project.join(".omo")).expect("project config dir");
     if with_settings {
         write_settings(&agent, r"C:\global\bash.exe");
         write_settings(&project.join(".omo"), r"C:\project\bash.exe");
     }
-    // load_codemode_settings reads <cwd>/.omo/codemode.json (config/settings.rs:144) and the
-    // session cwd is `project`; isolation js:process selects process-entry.js
-    // (worker_startup.rs:57 -> process_worker.rs:17), whose Worker comes from the CJS object.
+    // load_codemode_settings reads <cwd>/.omo/codemode.json (config/settings.rs:162) for the
+    // project and <home>/.omo/agent/codemode.json for the user; isolation js:process selects
+    // process-entry.js (worker_startup.rs:57 -> process_worker.rs:17), whose Worker comes from the
+    // CJS object. Isolation is a user-only setting, so the user's file has to carry it.
+    std::fs::create_dir_all(&agent).expect("agent config dir");
+    std::fs::write(
+        agent.join("codemode.json"),
+        r#"{"isolation":{"js":"process"}}"#,
+    )
+    .expect("user codemode settings file");
     std::fs::write(
         project.join(".omo/codemode.json"),
-        r#"{"languages":{"js":true},"isolation":{"js":"process"}}"#,
+        r#"{"languages":{"js":true}}"#,
     )
     .expect("codemode settings file");
     let host = Arc::new(Host::default());
@@ -380,7 +390,7 @@ async fn session_start_cell_with(fixture: Fixture, code: &str) -> JsonValue {
         maho_codemode::CodemodeExtensionOptions {
             image_sdk: Arc::new(Images),
             complete: Arc::new(|_, _| Box::pin(async { panic!("unexpected completion") })),
-            home_dir: root.path().into(),
+            home_dir: home.clone(),
             environment: Default::default(),
             js_runtime: maho_codemode::tool::types::EvalRuntimeInfo {
                 name: "bun".into(),
