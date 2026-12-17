@@ -800,7 +800,12 @@ mod tests {
 
     /// Wraps `leaf` in `DEEP` arrays `[level, child]`, outermost level first.
     fn nest(leaf: Value) -> Value {
-        (0..DEEP).fold(leaf, |child, level| serde_json::json!([level, child]))
+        // Direct `Value::Array` assembly, not `json!([level, child])`: the macro
+        // routes a variable through `to_value`, whose serializer recurses per level,
+        // so at `DEEP` levels building the fixture alone overflows the stack.
+        (0..DEEP).fold(leaf, |child, level| {
+            Value::Array(vec![Value::from(level), child])
+        })
     }
 
     fn innermost(mut value: &Value) -> &Value {
