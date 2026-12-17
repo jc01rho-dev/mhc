@@ -64,7 +64,7 @@ impl IdentitySandbox {
                 crate::sandbox::agent_cache_dir(&args.env, platform).filter(|cache| cache.exists()),
             );
             let protected = crate::sandbox::protected_agent_paths(agent_dir);
-            let broker_dirs = broker_dir.as_ref().map(std::slice::from_ref).unwrap_or(&[]);
+            let broker_dirs = broker_dir.as_slice();
             let transform = crate::sandbox::build_sandbox_transform(
                 &crate::sandbox::ReflectionSandboxInput {
                     policy,
