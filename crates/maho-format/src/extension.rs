@@ -11,9 +11,7 @@ use maho_ext_api::{
     EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, ToolContent,
     ToolResultEventResult,
 };
-use maho_lsp::config::ConfigPaths;
 use maho_lsp::manager::LspManagerOptions;
-use maho_lsp::tools::LspTools;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -46,12 +44,9 @@ impl FormatExtension {
 impl Extension for FormatExtension {
     fn register(&self, api: &mut ExtensionApi) {
         let lsp: Arc<dyn LspFormat> = if self.use_lsp {
-            // Each call resolves the config for its own cwd and project trust.
-            let config =
-                ConfigPaths::standard(&api.cwd, self.agent_dir.as_deref(), self.home.as_deref());
-            let manager = maho_lsp::extension::shared_manager(&LspManagerOptions::default());
+            // Each call resolves the config files for its own cwd and project trust.
             Arc::new(LspPoolFormatter {
-                tools: LspTools::new(manager, config),
+                manager: maho_lsp::extension::shared_manager(&LspManagerOptions::default()),
                 agent_dir: self.agent_dir.clone(),
                 home: self.home.clone(),
             })

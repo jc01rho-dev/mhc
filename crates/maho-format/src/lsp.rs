@@ -1,12 +1,13 @@
 //! Spec §5 step 1: the optional language-server formatting path.
 use crate::run::{RunOutcome, line_delta};
-use maho_lsp::LspError;
 use maho_lsp::config::ConfigPaths;
 use maho_lsp::edit::apply_text_edits;
 use maho_lsp::tools::LspTools;
 use maho_lsp::types::TextEdit;
+use maho_lsp::{LspError, LspManager};
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// What a language server answered to a formatting request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,7 +24,7 @@ pub enum LspAnswer {
 pub const LSP_FORMATTER_NAME: &str = "language server";
 
 /// Formats a file through a language server. `project_trusted` says whether the person trusts
-/// the project in `cwd` (its LSP settings and `node_modules/.bin` apply only then).
+/// the project in `cwd` (its `lsp-client.json` files apply only then).
 pub trait LspFormat: Send + Sync {
     fn format<'a>(
         &'a self,
@@ -51,7 +52,7 @@ impl LspAnswer {
 /// `textDocument/formatting` through the shared LSP pool, with the config files of the call's
 /// `cwd` resolved for that project's trust.
 pub struct LspPoolFormatter {
-    pub tools: LspTools,
+    pub manager: Arc<LspManager>,
     /// User config directory holding `lsp-client.json` (mhc's agent dir).
     pub agent_dir: Option<PathBuf>,
     pub home: Option<PathBuf>,
@@ -66,10 +67,7 @@ impl LspPoolFormatter {
         if !project_trusted {
             config.project.clear();
         }
-        LspTools {
-            manager: std::sync::Arc::clone(&self.tools.manager),
-            config,
-        }
+        LspTools::new(Arc::clone(&self.manager), config)
     }
 }
 

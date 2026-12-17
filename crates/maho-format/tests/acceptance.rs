@@ -598,3 +598,43 @@ async fn given_a_formatter_only_in_node_modules_bin_when_formatting_then_only_a_
         }
     }
 }
+
+/// A `bun` installed only in a Bun project's `node_modules/.bin` is not even probed while choosing
+/// between prettier and `bun format` for an untrusted project; a trusted project probes it and
+/// formats with Bun.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_bun_only_in_node_modules_bin_when_choosing_the_formatter_then_only_a_trusted_project_runs_it()
+ {
+    use std::os::unix::fs::PermissionsExt;
+    for trusted in [false, true] {
+        let project = Project::new();
+        project.file(".prettierrc", "{}");
+        project.file("bun.lock", "");
+        project.file("a.ts", "let a\n");
+        project.tool("prettier", ADD_TWO);
+        let ran = project.cwd().join("bun-ran");
+        let bun = project.cwd().join("node_modules/.bin/bun");
+        write(
+            &bun,
+            &format!(
+                "#!/bin/sh\ntouch '{}'\nif [ \"$2\" = \"--help\" ]; then exit 0; fi\n{ADD_TWO}\n",
+                ran.display()
+            ),
+        );
+        std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut request = project.request("write", json!({"path": "a.ts"}), Settings::default());
+        request.project_trusted = trusted;
+        let report = engine(project.host()).process(&request).await;
+        let block = single_block(&report);
+        assert_eq!(ran.exists(), trusted, "{block}");
+        if trusted {
+            assert!(block.contains("bun format"), "{block}");
+        } else {
+            assert!(
+                block.contains("prettier") && !block.contains("bun format"),
+                "{block}"
+            );
+        }
+    }
+}

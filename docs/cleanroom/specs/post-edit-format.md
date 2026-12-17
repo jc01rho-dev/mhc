@@ -74,7 +74,7 @@ command lines are interface facts: conventions of the external formatters):
   trusts the project; for an untrusted project only `PATH` is used. A project that holds a
   `node_modules/.bin` directory needs a trust decision itself (`has_trust_requiring_project_resources`),
   so it is asked about instead of being trusted by default. The language-server formatting path
-  likewise resolves servers for the project's trust.
+  reads the project's `lsp-client.json` files only when the project is trusted.
 
 ## 4. Configuration
 

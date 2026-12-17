@@ -226,27 +226,9 @@ pub fn with_trust_file_lock<T>(path: &str, action: impl FnOnce() -> T) -> Result
     Ok(action())
 }
 
-/// The project-root MCP file the agent dir's MCP settings import when `importConfigs` names `"claude"`.
+/// Claude Code's MCP file name: in the project root and in the project's `.claude` folder it declares servers the MCP
+/// loader starts, so either one asks for a trust decision whatever the user's `importConfigs` says.
 pub const CLAUDE_MCP_FILE: &str = ".mcp.json";
-
-/// True when the user's MCP settings (`<agentDir>/mcp.json`) import Claude configs, so the MCP loader reads a project's
-/// root `.mcp.json`: `settings.importConfigs` is a non-empty array of `"claude"` only. A file that cannot be read or
-/// parsed imports nothing.
-fn imports_claude_mcp_config(agent_dir: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(Path::new(agent_dir).join("mcp.json")) else {
-        return false;
-    };
-    let Ok(parsed) = serde_json::from_str::<Value>(strip_bom(&text)) else {
-        return false;
-    };
-    parsed
-        .get("settings")
-        .and_then(|settings| settings.get("importConfigs"))
-        .and_then(Value::as_array)
-        .is_some_and(|entries| {
-            !entries.is_empty() && entries.iter().all(|entry| entry.as_str() == Some("claude"))
-        })
-}
 
 /// True when cwd has project-local resources that must be gated by project trust.
 pub fn has_trust_requiring_project_resources(cwd: &str, home_dir: Option<&str>) -> bool {
@@ -290,10 +272,12 @@ fn is_home_or_above_dir(dir: &str, home_dir: &str) -> bool {
 ///
 /// The cwd's config folders are checked for [`TRUST_GATED_PROJECT_FILES`] and
 /// [`TRUST_GATED_PROJECT_DIRECTORIES`], the nearest ancestor config folder for its settings file (the same
-/// source the settings manager reads), Claude Code's project commands, skills and MCP files, a root
-/// `.mcp.json` when the agent dir's MCP settings import Claude configs, and every `.agents/skills` folder
-/// from the cwd up to (excluding) home. The home folder itself and folders above it are never a project,
-/// so none of those checks fire for them.
+/// source the settings manager reads), Claude Code's project `.claude/commands` and `.claude/skills` folders,
+/// the project's `.mcp.json` and `.claude/.mcp.json` (whatever the agent dir's MCP settings import), and, from
+/// the cwd up to (excluding) home, every `.agents/skills` and `node_modules/.bin` folder. The home folder
+/// itself and folders above it are never a project, so none of those checks fire for them.
+///
+/// `agent_dir` locates the user settings file the project settings source is resolved against.
 pub fn list_trust_gated_project_content(
     cwd: &str,
     agent_dir: &str,
@@ -345,16 +329,12 @@ pub fn list_trust_gated_project_content(
             }
         }
         for path in [
-            Path::new(&current_dir).join(".mcp.json"),
-            claude_dir.join(".mcp.json"),
+            Path::new(&current_dir).join(CLAUDE_MCP_FILE),
+            claude_dir.join(CLAUDE_MCP_FILE),
         ] {
             if path.is_file() {
                 found.insert(path.to_string_lossy().into_owned());
             }
-        }
-        let claude_mcp = Path::new(&current_dir).join(CLAUDE_MCP_FILE);
-        if claude_mcp.exists() && imports_claude_mcp_config(agent_dir) {
-            found.insert(claude_mcp.to_string_lossy().into_owned());
         }
     }
 
@@ -776,8 +756,8 @@ mod tests {
         let cwd_string = cwd.to_string_lossy().into_owned();
         let agent_string = agent_dir.to_string_lossy().into_owned();
         let home_string = home.to_string_lossy().into_owned();
-        // With no mcp.json in the agent dir, nothing is imported, so the root .mcp.json does not
-        // gate: it is reported once, below, as a SAFETY-DIVERGENCE path.
+        // The root .mcp.json gates on its own (SAFETY-DIVERGENCE), even with no mcp.json in the
+        // agent dir to import it.
         let found =
             list_trust_gated_project_content(&cwd_string, &agent_string, Some(&home_string));
         assert_eq!(found.len(), 1, "{found:?}");
@@ -799,7 +779,7 @@ mod tests {
                 .ends_with(std::path::Path::new("proj").join(CLAUDE_MCP_FILE)),
             "{found:?}"
         );
-        // Any other importConfigs entries import nothing, so nothing gates.
+        // An import list without "claude" changes nothing either.
         std::fs::write(
             agent_dir.join("mcp.json"),
             r#"{"settings":{"importConfigs":["cursor"]}}"#,
@@ -957,14 +937,63 @@ mod tests {
         assert!(!has_trust_requiring_project_resources(&cwd, Some(&home)));
 
         for dir in [".omo", ".pi"] {
+            let config_dir = project.join(dir);
             for entry in TRUST_GATED_PROJECT_FILES {
-                std::fs::create_dir_all(project.join(dir).join(entry)).expect("mkdir");
+                std::fs::create_dir_all(&config_dir).expect("mkdir");
+                std::fs::write(config_dir.join(entry), "{}").expect("write");
                 assert!(
                     has_trust_requiring_project_resources(&cwd, Some(&home)),
                     "{dir}/{entry}"
                 );
-                std::fs::remove_dir_all(project.join(dir)).expect("remove");
+                std::fs::remove_dir_all(&config_dir).expect("remove");
+                assert!(
+                    !has_trust_requiring_project_resources(&cwd, Some(&home)),
+                    "{dir}/{entry} removed"
+                );
             }
+            for entry in TRUST_GATED_PROJECT_DIRECTORIES {
+                std::fs::create_dir_all(config_dir.join(entry)).expect("mkdir");
+                assert!(
+                    has_trust_requiring_project_resources(&cwd, Some(&home)),
+                    "{dir}/{entry}/"
+                );
+                std::fs::remove_dir_all(&config_dir).expect("remove");
+                assert!(
+                    !has_trust_requiring_project_resources(&cwd, Some(&home)),
+                    "{dir}/{entry}/ removed"
+                );
+            }
+        }
+    }
+
+    // Claude Code's project commands and skills become prompts, so a project holding either asks
+    // for a trust decision; the home directory's own `~/.claude/{commands,skills}` are the user's
+    // and gate neither the home directory nor a project below it.
+    #[test]
+    fn project_claude_commands_and_skills_require_trust_but_the_home_directorys_own_do_not() {
+        let tmp = crate::test_support::isolated_tempdir();
+        let home = tmp.path().to_string_lossy().into_owned();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        for entry in ["commands", "skills"] {
+            std::fs::create_dir_all(tmp.path().join(".claude").join(entry)).expect("mkdir");
+        }
+        let cwd = project.to_string_lossy().into_owned();
+        assert!(!has_trust_requiring_project_resources(&home, Some(&home)));
+        assert!(!has_trust_requiring_project_resources(&cwd, Some(&home)));
+
+        for entry in ["commands", "skills"] {
+            let path = project.join(".claude").join(entry);
+            std::fs::create_dir_all(&path).expect("mkdir");
+            assert!(
+                has_trust_requiring_project_resources(&cwd, Some(&home)),
+                ".claude/{entry}"
+            );
+            std::fs::remove_dir_all(&path).expect("remove");
+            assert!(
+                !has_trust_requiring_project_resources(&cwd, Some(&home)),
+                ".claude/{entry} removed"
+            );
         }
     }
 

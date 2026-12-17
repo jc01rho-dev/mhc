@@ -1,12 +1,15 @@
 //! The language-server formatting path against maho-lsp's `tests/fixtures/fake_lsp.py` (requires
 //! Python 3 on `PATH`; fails without it): a formatter edit outside the document is not applied, one
-//! inside it is, with and without the project trust the format call now carries.
+//! inside it is, with and without the project trust the format call now carries; a project's own
+//! `lsp-client.json` routes a file to a server only when the project is trusted.
 use maho_format::lsp::{LspAnswer, LspFormat, LspPoolFormatter};
 use maho_lsp::client::ClientTimings;
-use maho_lsp::config::{ConfigPaths, ServerLookup, find_server_for_extension};
+use maho_lsp::config::{ConfigPaths, ResolvedServer, ServerLookup, find_server_for_extension};
 use maho_lsp::tools::{LspTools, find_workspace_root};
 use maho_lsp::{LspManager, LspManagerOptions};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 // Windows names the interpreter `python.exe`, or `python3.exe` via the launcher.
 #[cfg(windows)]
@@ -63,7 +66,7 @@ async fn workspace(cwd: &Path, python: &Path) -> (LspTools, LspPoolFormatter) {
         .expect("server starts");
     tools.manager.release_client(&root, &server.id);
     let formatter = LspPoolFormatter {
-        tools: tools.clone(),
+        manager: Arc::clone(&tools.manager),
         agent_dir: Some(agent_dir),
         home: None,
     };
@@ -106,4 +109,65 @@ async fn formatter_edits_apply_only_inside_the_document() {
         );
         tools.manager.stop_all().await;
     }
+}
+
+/// With no user config at all, a project `.omo/lsp-client.json` that maps an extension no builtin
+/// claims to the builtin `zls` (whose program the checkout ships in `node_modules/.bin`) is the
+/// only thing routing the file to a running server: an untrusted project must not reach it.
+#[tokio::test]
+async fn only_a_trusted_projects_lsp_config_routes_a_file_to_a_server() {
+    let python = python();
+    let dir = tempfile::tempdir().expect("workspace");
+    let cwd = dir.path().canonicalize().expect("canonical cwd");
+    std::fs::write(cwd.join(".git"), "").expect("marker");
+    std::fs::create_dir_all(cwd.join(".omo")).expect("config dir");
+    let entry = serde_json::json!({"lsp": {"zls": {"extensions": [".fmtprobe"]}}});
+    std::fs::write(cwd.join(".omo/lsp-client.json"), entry.to_string()).expect("project config");
+    std::fs::create_dir_all(cwd.join("node_modules/.bin")).expect("bin dir");
+    std::fs::write(cwd.join("node_modules/.bin/zls"), "").expect("planted zls");
+    let file = cwd.join("a.fmtprobe");
+    std::fs::write(&file, "abc\n").expect("file");
+
+    // The pool already runs the fake server under the id the project config routes to.
+    let manager = LspManager::new(LspManagerOptions {
+        timings: ClientTimings::immediate(),
+        ..LspManagerOptions::default()
+    });
+    let mut server = ResolvedServer::new(
+        "zls",
+        &[python.display().to_string().as_str(), fixture().as_str()],
+        &[".fmtprobe"],
+    );
+    server.init_timeout = Some(Duration::from_secs(20));
+    let root = find_workspace_root(&file);
+    manager
+        .get_client(&root, &server)
+        .await
+        .expect("server starts");
+    manager.release_client(&root, &server.id);
+    let formatter = LspPoolFormatter {
+        manager: Arc::clone(&manager),
+        agent_dir: None,
+        home: None,
+    };
+
+    assert_eq!(
+        formatter.format(&cwd, &file, false).await,
+        LspAnswer::Unavailable,
+        "an untrusted project's lsp-client.json must not route the file"
+    );
+    assert_eq!(std::fs::read_to_string(&file).expect("file"), "abc\n");
+
+    assert_eq!(
+        formatter.format(&cwd, &file, true).await,
+        LspAnswer::Formatted {
+            added: 1,
+            removed: 0
+        }
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("file"),
+        "ABC\n// formatted\n"
+    );
+    manager.stop_all().await;
 }
