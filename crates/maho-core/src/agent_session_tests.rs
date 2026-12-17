@@ -2260,9 +2260,10 @@ async fn a_tool_aborted_before_its_first_poll_never_runs() {
     let second = execute_abort_fixture(&session, controller.signal()).await;
     session.dispose().await;
 
-    // Then both calls are cancelled and the tool body never ran
+    // Then the in-flight abort is blocked, the already-aborted call is rejected before it starts
+    // (`aborted`), and neither runs the tool body
     assert_eq!(first.expect_err("cancelled").code, "blocked");
-    assert_eq!(second.expect_err("cancelled").code, "blocked");
+    assert_eq!(second.expect_err("cancelled").code, "aborted");
     assert!(!ran.load(Ordering::SeqCst));
 }
 
