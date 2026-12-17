@@ -602,6 +602,7 @@ mod tests {
             PollReport::Windows {
                 windows,
                 reported_at_ms,
+                ..
             } => {
                 assert_eq!(*reported_at_ms, 2_000 + 300_000);
                 assert_eq!(windows.len(), 1);
