@@ -3673,24 +3673,29 @@ impl HostCore {
         }
     }
     /// Resident `list_sessions` rows report a live mark (senpi#7577): `retirement: { retiredAt, reason }`. A fault
-    /// refuses the whole listing with its typed code, never a row read as unmarked.
+    /// refuses the whole listing with its typed code, never a row read as unmarked. The store is read once per
+    /// listing, not once per row (senpi#8801 `readSessionRetirements`).
     async fn list_rows_with_retirement(
         &self,
         include_workers: bool,
     ) -> Result<Vec<serde_json::Value>, maho_core::session_retirement::RetirementFault> {
         let mut rows = self.list_rows(include_workers).await;
-        for row in &mut rows {
-            let (id, path) = (
-                row["durableSessionId"].as_str().map(str::to_owned),
-                row["sessionPath"].as_str().map(str::to_owned),
-            );
-            let (Some(id), Some(_path)) = (id, path) else {
-                continue;
-            };
-            if let Some(retirement) = maho_core::session_retirement::read_session_retirement(
-                &self.options.agent_dir,
-                &id,
-            )? {
+        // Only a row with a session file names a marker.
+        let ids: Vec<Option<String>> = rows
+            .iter()
+            .map(|row| {
+                row["sessionPath"]
+                    .as_str()
+                    .and(row["durableSessionId"].as_str())
+                    .map(str::to_owned)
+            })
+            .collect();
+        let retirements = maho_core::session_retirement::read_session_retirements(
+            &self.options.agent_dir,
+            ids.iter().flatten().map(String::as_str),
+        )?;
+        for (row, id) in rows.iter_mut().zip(ids) {
+            if let Some(retirement) = id.and_then(|id| retirements.get(&id)) {
                 row["retirement"] =
                     serde_json::to_value(retirement).unwrap_or_else(|_| serde_json::json!(null));
             }
