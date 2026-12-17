@@ -11215,6 +11215,41 @@ fn all_tools_includes_inactive_definitions_and_preserves_labels() {
 }
 
 #[test]
+fn all_tools_adds_agent_only_tools_from_the_borrowed_tool_list() {
+    let session = test_session();
+    let mut definition = test_definition("read");
+    definition.label = "Read files".into();
+    session.register_tool_definition(definition, empty_source_info(), test_tool("read"));
+    session
+        .agent
+        .set_tools(vec![test_tool("read"), test_tool("agent_only")]);
+    let tools = session.get_all_tools();
+    let names = tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["agent_only", "read"]);
+    // The registered definition wins over the agent's copy of the same name.
+    assert_eq!(tools[1].label, "Read files");
+    // An agent-only tool is described exactly from the agent state, as the cloned snapshot did.
+    let state = session.agent.state();
+    let expected = state
+        .tools()
+        .iter()
+        .find(|tool| tool.name() == "agent_only")
+        .unwrap();
+    let info = &tools[0];
+    assert_eq!(info.label, expected.label);
+    assert_eq!(info.description, expected.tool.description);
+    assert_eq!(info.parameters, expected.tool.parameters);
+    assert_eq!(info.source_info.scope, SourceScope::Temporary);
+    assert_eq!(info.source_info.origin, SourceOrigin::TopLevel);
+    assert_eq!(info.exposure, ToolExposure::Direct);
+    assert!(info.search_keywords.is_empty());
+    assert!(!info.allow_lazy_activation);
+}
+
+#[test]
 fn late_search_tool_registration_does_not_expose_it_as_direct() {
     use maho_ext_api::ExtensionSessionActions;
     let session = test_session();
@@ -21403,6 +21438,37 @@ async fn opening_an_interrupted_session_holds_it_for_a_person_before_session_sta
     assert!(!session.requires_human_continuation());
 }
 
+/// senpi#8500 wiring: `add_interrupted_run_hold` reads the drain hold. A person's run that ended on a provider error is
+/// held with that reason when the drain planned the change over, and with no reason when nothing planned it (a crash).
+#[tokio::test]
+async fn the_interrupted_run_hold_records_the_verdict_the_drain_hold_decides() {
+    for (planned, expected) in [
+        (true, Some(json!({ "reason": "ended_on_provider_error" }))),
+        (false, None),
+    ] {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        manager.append_message(json!({ "role": "user", "content": "go", "timestamp": 0 }));
+        manager.append_message(json!({
+            "role": "assistant", "content": [], "api": "faux", "provider": "faux", "model": "faux-1",
+            "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 } },
+            "stopReason": "error", "timestamp": 1
+        }));
+        let session = test_session_with_manager(manager);
+        session.set_continued_start(true);
+        if planned {
+            session.hold_automatic_turns();
+        }
+        session.add_interrupted_run_hold();
+        let hold = session
+            .holds()
+            .into_iter()
+            .find(|hold| hold.key == crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY)
+            .expect("interrupted-run hold");
+        assert_eq!(hold.data, expected, "planned={planned}");
+    }
+}
+
 /// senpi test/suite/regressions/5612-lifecycle-record-bounded-background.test.ts: the session's own waits builder names
 /// at most 32 open background sources, always the first 32 in custody key order, and counts the rest, so the snapshot
 /// (and the record written from it) does not grow with the run's queued deliveries.
@@ -23521,6 +23587,127 @@ async fn second_interactive_steer_prompt_queues_while_first_prompt_prepares() {
 }
 
 #[tokio::test]
+async fn steer_prompt_submitted_during_agent_settled_starts_its_own_turn() {
+    use maho_ai::providers::faux::{
+        FauxResponseStep, RegisterFauxProviderOptions, faux_assistant_message, faux_provider,
+        faux_streams,
+    };
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    let (request_tx, request_rx) = tokio::sync::oneshot::channel::<String>();
+    let request_tx = Mutex::new(Some(request_tx));
+    provider.set_responses(vec![
+        faux_assistant_message("first reply", Default::default()).into(),
+        FauxResponseStep::Factory(Arc::new(move |context, _options, _state, _model| {
+            if let Some(sender) = lock(&request_tx).take() {
+                let _ = sender
+                    .send(serde_json::to_string(&context.messages).expect("serialize request"));
+            }
+            Box::pin(std::future::ready(faux_assistant_message(
+                "second reply",
+                Default::default(),
+            )))
+        })),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let session = test_session_with_stream_function(false);
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+
+    // The first agent_settled stays pending until the test releases it, the way a handler that
+    // awaits blocking-pool work yields; later settles return at once.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let settle_gate = Arc::new(Mutex::new(Some((entered_tx, release_rx))));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:slow-agent-settled>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::AgentSettled,
+        vec![Arc::new(move |_event, _| {
+            let gate = lock(&settle_gate).take();
+            Box::pin(async move {
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.await;
+                }
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+
+    let first_session = session.clone();
+    let first =
+        tokio::spawn(async move { first_session.prompt("first", Default::default()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("first prompt reached agent_settled")
+        .expect("settle handler entered");
+
+    // The interactive UI passes Steer when it parks an enqueue behind its previous turn future.
+    let second_session = session.clone();
+    let second = tokio::spawn(async move {
+        second_session
+            .prompt(
+                "second",
+                PromptOptions {
+                    streaming_behavior: Some(StreamingBehavior::Steer),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    let request = tokio::time::timeout(std::time::Duration::from_secs(5), request_rx)
+        .await
+        .expect("a prompt submitted during agent_settled must reach the provider")
+        .expect("second request captured");
+    assert!(
+        request.contains("second"),
+        "second request must carry the second prompt: {request}"
+    );
+
+    let _ = release_tx.send(());
+    let second = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+        .await
+        .expect("second prompt settles")
+        .expect("join")
+        .expect("second prompt");
+    assert_eq!(second, PromptDisposition::Started);
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+        .await
+        .expect("first prompt settles")
+        .expect("join")
+        .expect("first prompt");
+    assert_eq!(first, PromptDisposition::Started);
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("second reply")
+    );
+    session.dispose().await;
+}
+
+#[tokio::test]
 async fn prompt_size_prefix_request_does_not_hold_extension_runner_lock_across_await() {
     let session = test_session();
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -24258,6 +24445,183 @@ mod model_switch_marker {
         .await
         .expect("bounded prompt")
         .expect("prompt");
+    }
+
+    /// senpi#8758: a usage limit on a model no chain governs is reported once as an event carrying the
+    /// reset the provider named, instead of staying a controller debug line.
+    #[tokio::test]
+    async fn a_usage_limit_without_a_chain_emits_one_unavailable_event_with_its_reset() {
+        let now_ms = 1_700_000_000_000_i64;
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({"fallbackChains": {}})),
+            Some(Arc::new(move || now_ms as f64)),
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![FauxResponseStep::from(
+            maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some(
+                        r#"429 {"error":{"type":"rate_limit_error","message":"You have hit your session limit; resets in 5 hours"}}"#
+                            .to_owned(),
+                    ),
+                    ..Default::default()
+                },
+            ),
+        )]);
+        // (model, error, reset_at epoch ms) of each RetryFallbackUnavailable event.
+        type Observed = Vec<(String, String, Option<u64>)>;
+        let observed: Arc<Mutex<Observed>> = Arc::default();
+        let captured = observed.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::RetryFallbackUnavailable {
+                model,
+                error,
+                reset_at,
+            } = event
+            {
+                lock(&captured).push((model.clone(), error.clone(), *reset_at));
+            }
+        }));
+        prompt(&session, "hit the limit with no chain").await;
+
+        let events = lock(&observed);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, PRIMARY);
+        assert!(events[0].1.contains("session limit"));
+        assert_eq!(events[0].2, Some(now_ms as u64 + 5 * 3600 * 1000));
+    }
+
+    /// The same terminal turn on an error that is not a usage limit reports nothing.
+    #[tokio::test]
+    async fn a_non_limit_error_without_a_chain_emits_no_unavailable_event() {
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({"fallbackChains": {}})),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![FauxResponseStep::from(
+            maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some("HTTP 503: upstream unavailable".to_owned()),
+                    ..Default::default()
+                },
+            ),
+        )]);
+        let observed = Arc::new(Mutex::new(0_usize));
+        let captured = observed.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::RetryFallbackUnavailable { .. }) {
+                *lock(&captured) += 1;
+            }
+        }));
+        prompt(&session, "fail without a usage limit").await;
+
+        assert_eq!(*lock(&observed), 0);
+    }
+
+    /// A billing error names no reset, so the event carries `reset_at: None`.
+    #[tokio::test]
+    async fn a_billing_error_without_a_chain_emits_one_unavailable_event_without_a_reset() {
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({"fallbackChains": {}})),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![FauxResponseStep::from(
+            maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some("402 billing: credit balance exhausted".to_owned()),
+                    ..Default::default()
+                },
+            ),
+        )]);
+        type Observed = Vec<(String, String, Option<u64>)>;
+        let observed: Arc<Mutex<Observed>> = Arc::default();
+        let captured = observed.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::RetryFallbackUnavailable {
+                model,
+                error,
+                reset_at,
+            } = event
+            {
+                lock(&captured).push((model.clone(), error.clone(), *reset_at));
+            }
+        }));
+        prompt(&session, "hit the billing limit with no chain").await;
+
+        let events = lock(&observed);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, PRIMARY);
+        assert!(events[0].1.contains("billing"));
+        assert_eq!(events[0].2, None);
+    }
+
+    /// A model a chain governs never reports unavailable, even on a usage limit.
+    #[tokio::test]
+    async fn a_usage_limit_with_a_chain_emits_no_unavailable_event() {
+        let (session, _calls, core) =
+            fallback_session(retry_settings(json!({})), None, BTreeMap::new());
+        core.set_responses(vec![FauxResponseStep::from(
+            maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some(
+                        r#"429 {"error":{"type":"rate_limit_error","message":"You have hit your session limit; resets in 5 hours"}}"#.to_owned(),
+                    ),
+                    ..Default::default()
+                },
+            ),
+        )]);
+        let observed = Arc::new(Mutex::new(0_usize));
+        let captured = observed.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::RetryFallbackUnavailable { .. }) {
+                *lock(&captured) += 1;
+            }
+        }));
+        prompt(&session, "hit the limit with a configured chain").await;
+
+        assert_eq!(*lock(&observed), 0);
+    }
+
+    /// A local failure (the session's own journal or file) never reports unavailable.
+    #[tokio::test]
+    async fn a_local_limit_failure_without_a_chain_emits_no_unavailable_event() {
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({"fallbackChains": {}})),
+            None,
+            BTreeMap::new(),
+        );
+        let mut message = maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some(
+                    r#"429 {"error":{"type":"rate_limit_error","message":"You have hit your session limit; resets in 5 hours"}}"#.to_owned(),
+                ),
+                ..Default::default()
+            },
+        );
+        message.failure_source = Some(maho_ai::types::AssistantFailureSource::Local);
+        core.set_responses(vec![FauxResponseStep::from(message)]);
+        let observed = Arc::new(Mutex::new(0_usize));
+        let captured = observed.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::RetryFallbackUnavailable { .. }) {
+                *lock(&captured) += 1;
+            }
+        }));
+        prompt(&session, "hit a local limit failure with no chain").await;
+
+        assert_eq!(*lock(&observed), 0);
     }
 
     #[tokio::test]
