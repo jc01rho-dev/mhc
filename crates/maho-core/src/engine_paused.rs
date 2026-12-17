@@ -29,8 +29,9 @@ fn is_engine_paused_entry(entry: &Value) -> bool {
 }
 
 /// Whether `engine_pause_since_last_turn`'s newest-first scan decides at `entry`: a user message, a
-/// user-directed custom message, an engine turn start or a pause. A branch tail extended back to the
-/// first such entry therefore answers `engine_pause_since_last_turn` exactly as the whole branch does.
+/// user-directed custom message, an engine turn start or a pause. Every other entry is skipped by
+/// that scan, so a caller that keeps only these entries answers it exactly as the whole history
+/// does.
 pub fn ends_engine_pause_scan(entry: &Value) -> bool {
     is_user_message(entry)
         || is_user_directed_custom_message(entry)
@@ -105,8 +106,6 @@ mod tests {
         assert!(!engine_pause_since_last_turn(&spoke));
     }
 
-    /// The find-based scan answers as the early-return loop it replaced, for every sequence of up
-    /// to four markers.
     #[test]
     fn the_pause_scan_matches_the_early_return_loop() {
         fn loop_scan(entries: &[Value]) -> bool {
@@ -152,6 +151,50 @@ mod tests {
             assert_eq!(
                 engine_pause_since_last_turn(entries),
                 loop_scan(entries),
+                "{entries:?}"
+            );
+        }
+    }
+
+    /// A caller that keeps only `ends_engine_pause_scan` entries answers the scan the same as the
+    /// whole history, for every sequence of up to four sample entries.
+    #[test]
+    fn the_kept_entries_answer_the_pause_scan_like_the_whole_history() {
+        let markers = [
+            custom(ENGINE_PAUSED_ENTRY_TYPE, json!({})),
+            custom(ENGINE_TURN_START_ENTRY_TYPE, json!({})),
+            custom("todo-state", json!({})),
+            json!({"type": "message", "message": {"role": "user"}}),
+            json!({"type": "message", "message": {"role": "assistant"}}),
+            json!({"type": "message", "message": {"role": "toolResult"}}),
+            json!({"type": "custom_message", "customType": "session-resumed"}),
+            json!({"type": "custom_message", "customType": "manual-continue"}),
+            json!({"type": "custom_message", "customType": "goal-continuation"}),
+        ];
+        let mut sequences: Vec<Vec<Value>> = vec![Vec::new()];
+        let mut frontier = sequences.clone();
+        for _ in 0..4 {
+            frontier = frontier
+                .iter()
+                .flat_map(|prefix| {
+                    markers.iter().map(move |marker| {
+                        let mut next = prefix.clone();
+                        next.push(marker.clone());
+                        next
+                    })
+                })
+                .collect();
+            sequences.extend(frontier.iter().cloned());
+        }
+        for entries in &sequences {
+            let kept: Vec<Value> = entries
+                .iter()
+                .filter(|entry| ends_engine_pause_scan(entry))
+                .cloned()
+                .collect();
+            assert_eq!(
+                engine_pause_since_last_turn(&kept),
+                engine_pause_since_last_turn(entries),
                 "{entries:?}"
             );
         }
