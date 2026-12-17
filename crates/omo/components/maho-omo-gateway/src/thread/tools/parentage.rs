@@ -116,7 +116,7 @@ pub fn children_of_refusal(reason: &str) -> serde_json::Value {
     json!({
         "kind": "error",
         "error": thread_tool_failure(
-            "host_unavailable",
+            "device_unavailable",
             format!(
                 "children_of needs this device's record of who opened each thread, and it could not be read: {reason}"
             ),

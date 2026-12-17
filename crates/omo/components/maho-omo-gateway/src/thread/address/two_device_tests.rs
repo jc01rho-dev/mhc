@@ -657,7 +657,7 @@ fn the_refusal_table_answers_each_condition_with_its_code_and_details() {
                 plan: Some("offline".to_owned()),
                 ..Setup::default()
             },
-            "host_unavailable",
+            "device_unavailable",
             Some(("state", json!("offline"))),
         ),
         (
@@ -668,7 +668,7 @@ fn the_refusal_table_answers_each_condition_with_its_code_and_details() {
                 incomplete: true,
                 ..Setup::default()
             },
-            "host_unavailable",
+            "device_unavailable",
             Some(("devices", json!([B_ID]))),
         ),
         (
@@ -679,7 +679,7 @@ fn the_refusal_table_answers_each_condition_with_its_code_and_details() {
                 incomplete: true,
                 ..Setup::default()
             },
-            "host_unavailable",
+            "device_unavailable",
             Some(("reason", json!("listing_incomplete"))),
         ),
         (
@@ -755,7 +755,7 @@ fn a_miss_while_b_missed_the_round_names_the_devices_that_did_not_answer() {
         ..Setup::default()
     });
     let missed = refused(two.resolve("no thread is named so", &plain()), "miss");
-    assert_eq!(code(&missed), "host_unavailable");
+    assert_eq!(code(&missed), "device_unavailable");
     assert_eq!(detail(&missed, "devices"), Some(&json!([B_ID])));
     assert!(missed.message.contains(B_ID));
     assert!(missed.next_action.contains("thread_list"));
@@ -770,7 +770,7 @@ fn a_device_that_answered_one_round_and_missed_the_next_is_remembered_for_its_th
     let first = hit(two.resolve(B_LIVE, &plain()), B_LIVE);
     assert_eq!(first.thread, B_LIVE);
     let second = refused(two.resolve(B_LIVE, &plain()), B_LIVE);
-    assert_eq!(code(&second), "host_unavailable");
+    assert_eq!(code(&second), "device_unavailable");
     assert_eq!(text_detail(&second, "reason"), Some("listing_incomplete"));
     assert_eq!(detail(&second, "devices"), Some(&json!([B_ID])));
 }
@@ -835,7 +835,7 @@ fn the_per_device_probe_decides_a_thread_id_nothing_lists() {
         ..with_probe()
     });
     let unanswered = refused(silent.resolve(NOWHERE, &probing()), NOWHERE);
-    assert_eq!(code(&unanswered), "host_unavailable");
+    assert_eq!(code(&unanswered), "device_unavailable");
     assert_eq!(
         text_detail(&unanswered, "reason"),
         Some("device_unanswered")
@@ -888,7 +888,7 @@ fn an_approved_reply_pinned_to_its_senders_device_asks_only_that_device() {
         ..with_probe()
     });
     let unanswered = refused(silent.resolve(NOWHERE, &nowhere), "silent");
-    assert_eq!(code(&unanswered), "host_unavailable");
+    assert_eq!(code(&unanswered), "device_unavailable");
     assert_eq!(
         text_detail(&unanswered, "reason"),
         Some("host_not_answering")
@@ -902,7 +902,7 @@ fn an_approved_reply_pinned_to_its_senders_device_asks_only_that_device() {
 
     let no_wake = TwoDevices::new(Setup::default());
     let cannot = refused(no_wake.resolve(NOWHERE, &nowhere), "no wake");
-    assert_eq!(code(&cannot), "host_unavailable");
+    assert_eq!(code(&cannot), "device_unavailable");
     assert_eq!(text_detail(&cannot, "reason"), Some("wake_unavailable"));
     assert_eq!(text_detail(&cannot, "thread"), Some(NOWHERE));
 }
@@ -922,13 +922,13 @@ fn a_device_qualified_id_b_does_not_list_is_asked_of_b_as_a_pinned_reply_is() {
                 silent: vec![B_ID.to_owned()],
                 ..with_probe()
             },
-            "host_unavailable",
+            "device_unavailable",
             "host_not_answering",
         ),
         (
             "this device's service carries no wake",
             Setup::default(),
-            "host_unavailable",
+            "device_unavailable",
             "wake_unavailable",
         ),
         (
@@ -937,7 +937,7 @@ fn a_device_qualified_id_b_does_not_list_is_asked_of_b_as_a_pinned_reply_is() {
                 incomplete: true,
                 ..with_probe()
             },
-            "host_unavailable",
+            "device_unavailable",
             "listing_incomplete",
         ),
     ];
@@ -947,7 +947,7 @@ fn a_device_qualified_id_b_does_not_list_is_asked_of_b_as_a_pinned_reply_is() {
         let refusal = refused(two.resolve(&text, &plain()), label);
         assert_eq!(code(&refusal), expected_code, "{label}");
         assert_eq!(text_detail(&refusal, "device"), Some(B_ID), "{label}");
-        if expected_code == "host_unavailable" {
+        if expected_code == "device_unavailable" {
             assert_eq!(
                 text_detail(&refusal, "reason"),
                 Some(expected_reason),
