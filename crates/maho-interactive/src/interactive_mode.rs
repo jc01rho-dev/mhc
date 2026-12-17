@@ -1315,7 +1315,8 @@ pub struct InteractiveMode {
     refused_unknown_command_text: Option<String>,
     /// `/model <term>` whose cached selector is on screen while a catalog refresh is parked.
     model_search_term: Option<String>,
-    /// Default-model writes deferred off the UI thread. See [`PendingSettingsWrite`].
+    /// User-interaction settings writes (the selector's default model, recorded tips) deferred off
+    /// the UI thread. See [`PendingSettingsWrite`].
     pending_settings_writes: Rc<RefCell<std::collections::VecDeque<PendingSettingsWrite>>>,
     /// The newest `tipsHistory` record queued for the settings writer, read by tip resolution until
     /// that write settles, and the count of those writes queued so far.
@@ -2185,8 +2186,12 @@ impl InteractiveMode {
     }
     /// senpi `getTipsHistory`: the recorded `tipId -> timestamp` map (the tip persistence seam).
     pub fn tips_history(&self) -> std::collections::HashMap<String, u64> {
-        self.session
-            .with_settings_manager(|settings| self.current_tips_history(settings))
+        // The queued record is the newest value, and the settings lock may be held by the
+        // background write that will persist it, so read the queue before taking the lock.
+        if let Some(history) = &self.queued_tips_history {
+            return history.clone();
+        }
+        self.session.with_settings_manager(tips_history)
     }
 
     /// The `tipsHistory` tips resolve against: the newest record still queued for the settings
@@ -2418,9 +2423,7 @@ impl InteractiveMode {
     // for the settings writer after paint, and tip resolution reads the queued record until the
     // write settles.
     fn set_tip_shown(&mut self, tip_id: &str, now_ms: u64) {
-        let history = self
-            .session
-            .with_settings_manager(|settings| self.current_tips_history(settings));
+        let history = self.tips_history();
         let next = crate::tips::history_writer::record_tip_shown(&history, tip_id, now_ms);
         let values: maho_core::settings_manager::Settings = [(
             "tipsHistory".to_owned(),
