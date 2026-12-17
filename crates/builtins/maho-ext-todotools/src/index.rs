@@ -206,13 +206,6 @@ impl maho_ext_api::Extension for NativeTodotoolsExtension {
                                 maho_ext_prompt_preset::active_preset::resolve_active_preset_name(
                                     ctx, None,
                                 ),
-                                ctx.model.as_ref().map(|model| {
-                                    maho_ext_prompt_preset::contract::ContractModel {
-                                        provider_id: model.provider.as_str(),
-                                        model_id: &model.id,
-                                        name: Some(&model.name),
-                                    }
-                                }),
                             );
                         Ok(maho_ext_api::EventResult::None)
                     })
@@ -567,16 +560,8 @@ pub fn prompt_hook_result_with_context(
             } else {
                 crate::prompt::TASK_MANAGEMENT_SECTION
             };
-            let system_prompt = if maho_ext_prompt_preset::contract::preset_owns_todo_rules(
-                preset,
-                ctx.and_then(|ctx| ctx.model.as_ref()).map(|model| {
-                    maho_ext_prompt_preset::contract::ContractModel {
-                        provider_id: model.provider.as_str(),
-                        model_id: &model.id,
-                        name: Some(&model.name),
-                    }
-                }),
-            ) {
+            let system_prompt = if maho_ext_prompt_preset::contract::preset_owns_todo_rules(preset)
+            {
                 event.system_prompt.clone()
             } else {
                 format!("{}\n{}", event.system_prompt, section)

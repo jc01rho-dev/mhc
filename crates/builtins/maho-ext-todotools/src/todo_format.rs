@@ -368,13 +368,6 @@ mod tests {
             presets::{ModelMetadata, resolve_preset},
             settings::PromptPresetName,
         };
-        let contract_model = |id: &'static str, provider: &'static str| {
-            maho_ext_prompt_preset::contract::ContractModel {
-                provider_id: provider,
-                model_id: id,
-                name: None,
-            }
-        };
         for case in PROMPT_PRESET_MODEL_CASES {
             let prompt = resolve_preset(
                 ModelMetadata {
@@ -396,20 +389,16 @@ mod tests {
                 HandoffCueKind::None
             };
             assert_eq!(
-                preset_handoff_cue_kind(
-                    Some(case.preset),
-                    Some(contract_model(case.model_id, case.provider_id))
-                ),
+                preset_handoff_cue_kind(Some(case.preset)),
                 expected,
                 "{}",
                 case.preset.as_str()
             );
         }
-        assert_eq!(preset_handoff_cue_kind(None, None), HandoffCueKind::Default);
+        assert_eq!(preset_handoff_cue_kind(None), HandoffCueKind::Default);
         let labels: Vec<&str> = GPT_HANDOFF_LABELS.split(" / ").collect();
         assert_eq!(labels, vec!["Outcome so far", "You need", "Now", "Next"]);
-        // The GPT-6 family baseline still shipped for Sol, after Astra moved to the 6.2 core.
-        for id in ["gpt-5.5", "gpt-5.6", "gpt-6-sol"] {
+        for id in ["gpt-5.5", "gpt-5.6", "gpt-6-astra"] {
             let prompt = resolve_preset(
                 ModelMetadata {
                     id,
