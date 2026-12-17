@@ -68,15 +68,31 @@ pub struct PermissionService {
     /// `Deny`, while `Allow` and `Deny` stay unchanged so a refusing session can still run allowed tools.
     refuse_approvals: bool,
 }
-/// The last matching rule of a layer that may hold an untrusted project's narrow-only rules (senpi#8333): those
-/// count only where they are stricter than the layers before them, so a project ask never loosens the person's deny.
-fn narrowed_last_match(permission: &str, targets: &[&str], rules: &[Rule]) -> Option<Rule> {
+/// The last matching rule of `rules`, where `rules` may hold an untrusted project's narrow-only rules (senpi#8333).
+/// A narrow-only rule counts only where it is at least as strict as `floor`, what the layers this slice does not hold
+/// already decided for the target: it can never relax an earlier deny nor widen the fail-closed default. A rule the
+/// person wrote (`!narrow_only`) decides exactly as it always did.
+fn narrowed_last_match(
+    permission: &str,
+    targets: &[&str],
+    rules: &[Rule],
+    floor: Option<Action>,
+) -> Option<Rule> {
     crate::config::last_match_narrowed(rules, |rules| {
         evaluate_last_match(permission, targets, &[rules], None)
             .and_then(|decided| rules.iter().rposition(|rule| *rule == decided))
     })
     .map(|index| rules[index].clone())
+    .filter(|rule| {
+        !rule.narrow_only
+            || (rule.action != Action::Allow
+                && floor.is_none_or(|floor| {
+                    crate::config::restrictiveness(rule.action)
+                        >= crate::config::restrictiveness(floor)
+                }))
+    })
 }
+
 fn target_is_protected_store(target: &str, store: &Path) -> bool {
     let target = Path::new(target);
     fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf())
@@ -268,7 +284,10 @@ impl PermissionService {
             }
         } else if options.preset_bound {
             let preset_rule = evaluate_last_match(permission, targets, &[&preset_rules], None);
-            let user_rule = narrowed_last_match(permission, targets, &user_rules);
+            // The slice is the person's layer alone, so the preset layer is its floor: a narrow-only project rule
+            // may tighten what the preset decided, never loosen it.
+            let floor = preset_rule.as_ref().map(|rule| rule.action);
+            let user_rule = narrowed_last_match(permission, targets, &user_rules, floor);
             let blanket = matches!(
                 (
                     &preset_rule,
@@ -319,7 +338,9 @@ impl PermissionService {
                 rules,
             }
         } else {
-            let user_rule = narrowed_last_match(permission, targets, &user_rules);
+            // Every static rule, the preset layer and the project's own narrowing included, already reached this
+            // `configured` decision (and a configured `Deny` returned above), so the slice needs no floor of its own.
+            let user_rule = narrowed_last_match(permission, targets, &user_rules, None);
             let user_ask = matches!(&user_rule, Some(rule) if rule.action == Action::Ask);
             let decided_action = if user_ask {
                 Action::Ask

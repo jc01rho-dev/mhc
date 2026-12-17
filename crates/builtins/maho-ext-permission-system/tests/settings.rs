@@ -3,12 +3,14 @@ use maho_core::settings_manager::{
 };
 use maho_ext_permission_system::{
     evaluate::evaluate,
+    events::PermissionEventEmitter,
+    service::{DecisionOptions, PermissionService},
     settings::{
         ApprovalSummary, ResolvedPermissionConfig, effective_approval_summary,
         load_permission_settings, load_permission_settings_for, resolve_permission_config,
         resolve_permission_config_for,
     },
-    types::{Action, PermissionPresetName, Rule},
+    types::{Action, ActivePermissionPreset, PermissionPresetLayer, PermissionPresetName, Rule},
 };
 use serde_json::json;
 fn manager(global: serde_json::Value, project: serde_json::Value) -> SettingsManager {
@@ -628,20 +630,21 @@ fn the_persons_cli_rules_still_decide_over_an_untrusted_projects_deny() {
 #[test]
 fn a_non_canonical_action_fails_closed_to_ask_with_a_notice() {
     for value in [json!("Allow"), json!(true), json!("allow ")] {
-        let loaded = clamped(
-            // The same value as a top-level action and as a pattern action, so both shapes are covered.
+        // Both shapes a settings `permission` entry can take: a bare action and a pattern map.
+        for global in [
             json!({"permissionPreset":"read-only","permission":{"bash":value}}),
-            json!({}),
-            true,
-        );
-        assert_eq!(
-            evaluate("bash", "ls", &[&loaded.rules]).action,
-            Action::Ask,
-            "{value}"
-        );
-        let notice = loaded.notice.expect("notice");
-        assert!(notice.contains("global bash"), "{notice}");
-        assert!(notice.contains(&value.to_string()), "{notice}");
+            json!({"permissionPreset":"read-only","permission":{"bash":{"*":value}}}),
+        ] {
+            let loaded = clamped(global, json!({}), true);
+            assert_eq!(
+                evaluate("bash", "ls", &[&loaded.rules]).action,
+                Action::Ask,
+                "{value}"
+            );
+            let notice = loaded.notice.expect("notice");
+            assert!(notice.contains("global bash"), "{notice}");
+            assert!(notice.contains(&value.to_string()), "{notice}");
+        }
     }
 }
 #[test]
@@ -679,4 +682,156 @@ fn a_trusted_projects_canonical_rules_keep_their_actions() {
         Action::Ask
     );
     assert_eq!(loaded.notice, None);
+}
+
+/// senpi#8333: an untrusted project's allow rules are dropped and named `permission: pattern`, and the notice says
+/// only that allow rules cannot run anything without a prompt.
+#[test]
+fn an_untrusted_projects_allow_rules_are_ignored_and_named() {
+    let loaded = clamped(
+        json!({}),
+        json!({"permission":{"webfetch":"allow","bash":{"rm *":"allow"}}}),
+        false,
+    );
+    let notice = loaded.notice.expect("notice");
+    assert!(
+        notice.starts_with(
+            "Project permission rules ignored: the project is not trusted, so its allow rules ("
+        ),
+        "{notice}"
+    );
+    assert!(notice.contains("webfetch: \"*\""), "{notice}");
+    assert!(notice.contains("bash: \"rm *\""), "{notice}");
+    assert!(
+        notice.ends_with(") cannot run anything without a prompt."),
+        "{notice}"
+    );
+    assert!(
+        loaded
+            .rules
+            .iter()
+            .all(|rule| !rule.narrow_only || rule.action != Action::Allow),
+        "no project allow survives as a narrow-only rule"
+    );
+    assert!(
+        !loaded
+            .rules
+            .iter()
+            .any(|rule| rule.permission == "bash" && rule.pattern == "rm *"),
+        "the dropped allow is not in the ruleset at all"
+    );
+}
+/// An untrusted project's allow never lifts the person's deny.
+#[test]
+fn an_untrusted_projects_allow_does_not_lift_a_persons_deny() {
+    let loaded = clamped(
+        json!({"permissionPreset":"ask","permission":{"webfetch":"deny"}}),
+        json!({"permission":{"webfetch":"allow"}}),
+        false,
+    );
+    assert_eq!(
+        evaluate("webfetch", "target-1", &[&loaded.rules]).action,
+        Action::Deny
+    );
+}
+/// senpi#8338: an untrusted project's non-canonical action becomes a narrow-only `ask`, so it cannot loosen a deny.
+#[test]
+fn an_untrusted_projects_non_canonical_action_cannot_loosen_a_deny() {
+    let loaded = clamped(
+        json!({"permissionPreset":"workspace","permission":{"bash":"deny"}}),
+        json!({"permission":{"bash":"Allow"}}),
+        false,
+    );
+    assert_eq!(
+        evaluate("bash", "ls", &[&loaded.rules]).action,
+        Action::Deny,
+        "the project's unreadable action fails closed to ask, which is still weaker than the person's deny"
+    );
+    assert!(
+        maho_ext_permission_system::config::disabled(&["bash".to_string()], &loaded.rules)
+            .contains("bash")
+    );
+    assert!(
+        loaded
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("project bash")),
+        "the unreadable action is still named"
+    );
+}
+/// MEDIUM: a project-wide deny disables the tool even when the person's rules end with a pattern deny.
+#[test]
+fn an_untrusted_projects_tool_wide_deny_disables_under_a_pattern_deny() {
+    let loaded = clamped(
+        json!({"permissionPreset":"workspace","permission":{"bash":{"*":"allow","rm *":"deny"}}}),
+        json!({"permission":{"bash":"deny"}}),
+        false,
+    );
+    assert_eq!(
+        evaluate("bash", "ls", &[&loaded.rules]).action,
+        Action::Deny
+    );
+    assert!(
+        maho_ext_permission_system::config::disabled(&["bash".to_string()], &loaded.rules)
+            .contains("bash")
+    );
+}
+/// HIGH: through the whole settings pipeline, the person's deny stands against a project ask on every decision path,
+/// including a bound `auto` preset whose `autoApproveAsk` would approve a preset ask.
+#[test]
+fn the_persons_deny_stands_against_a_project_ask() {
+    let loaded = clamped(
+        json!({"permissionPreset":"auto","permission":{"bash":"deny"}}),
+        json!({"permission":{"bash":"ask"}}),
+        false,
+    );
+    let service = PermissionService::with_preset(
+        loaded.rules,
+        vec![],
+        PermissionEventEmitter::default(),
+        Some(ActivePermissionPreset {
+            name: PermissionPresetName::Auto,
+            layer: PermissionPresetLayer::Global,
+        }),
+    );
+    for options in [
+        DecisionOptions::default(),
+        DecisionOptions {
+            auto_approve_ask: true,
+            ..Default::default()
+        },
+        DecisionOptions {
+            preset_bound: true,
+            approve_blanket_ask: true,
+            ..Default::default()
+        },
+        DecisionOptions {
+            preset_bound: true,
+            auto_approve_ask: true,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            service.decide("bash", "ls", &options).action,
+            Action::Deny,
+            "{options:?}"
+        );
+    }
+}
+/// LOW: `null` is malformed in every position, so both shapes still fail the parse instead of becoming `ask`.
+#[test]
+fn a_null_action_fails_the_parse_in_both_positions() {
+    for project in [
+        json!({"permission":{"bash":null}}),
+        json!({"permission":{"bash":{"*":null}}}),
+    ] {
+        let resolved = resolve_permission_config_for(
+            &manager(json!({}), project.clone()),
+            &[],
+            "/home/user",
+            None,
+            true,
+        );
+        assert!(resolved.is_err(), "{project} should fail the parse");
+    }
 }
