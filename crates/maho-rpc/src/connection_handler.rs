@@ -6511,7 +6511,7 @@ mod connection_events_tests {
             (reply["success"].as_bool(), reply["disposition"].as_str()),
             (Some(true), Some("applied"))
         );
-        assert_eq!(answer.await.unwrap(), true);
+        assert!(answer.await.unwrap());
         for (line, owner) in [("settled-first", &first), ("settled-second", &second)] {
             let line = format!(r#"{{"id":"{line}","type":"get_state"}}"#);
             let state = state_of(owner, &line).await;

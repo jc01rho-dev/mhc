@@ -309,16 +309,6 @@ impl SessionDialogRequests {
         })
     }
 
-    /// Drops every binding of this session.
-    pub fn forget(&mut self) {
-        self.bindings.clear();
-    }
-
-    /// Whether no connection of this session is bound any more.
-    pub fn is_empty(&self) -> bool {
-        self.bindings.is_empty()
-    }
-
     /// Removes one table; `true` when nothing is bound any more.
     fn remove(&mut self, dialogs: &DialogTable) -> bool {
         self.bindings
@@ -327,6 +317,9 @@ impl SessionDialogRequests {
     }
 }
 
+/// The dialog indexes of every session, keyed by session id (senpi `sessionDialogRequests`, a `WeakMap` keyed by
+/// session): an entry lives exactly as long as one of its bindings, like
+/// [`crate::ui_answer_ledger::session_ui_answer_ledger`].
 fn dialog_indexes() -> &'static std::sync::Mutex<
     HashMap<String, std::sync::Arc<std::sync::Mutex<SessionDialogRequests>>>,
 > {
@@ -336,29 +329,23 @@ fn dialog_indexes() -> &'static std::sync::Mutex<
     INDEXES.get_or_init(Default::default)
 }
 
-/// The dialog index of one session (senpi `sessionDialogRequests`, a `WeakMap` keyed by session): keyed by
-/// session id here, like [`crate::ui_answer_ledger::session_ui_answer_ledger`], and dropped again once its last
-/// binding leaves.
-pub fn session_dialog_requests(
-    session_id: &str,
-) -> std::sync::Arc<std::sync::Mutex<SessionDialogRequests>> {
-    dialog_indexes()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(session_id.to_owned())
-        .or_default()
-        .clone()
-}
-
-/// Registers one connection's dialog table on its session (senpi `registerSessionDialogBinding`).
+/// Registers one connection's dialog table on its session (senpi `registerSessionDialogBinding`). The index
+/// entry and the table's place in it move together under the registry lock, so a concurrent unregistration of
+/// another binding of the same session can never drop the entry the table just joined.
 pub fn register_session_dialog_binding(
     session_id: &str,
     dialogs: DialogTable,
 ) -> DialogBindingRegistration {
-    session_dialog_requests(session_id)
+    let mut indexes = dialog_indexes()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    indexes
+        .entry(session_id.to_owned())
+        .or_default()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .register(dialogs.clone());
+    drop(indexes);
     DialogBindingRegistration {
         session_id: session_id.to_owned(),
         dialogs,
@@ -615,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn registering_a_binding_twice_keeps_one_entry_when_the_first_registration_ends() {
+    fn registering_the_same_binding_twice_keeps_one_entry() {
         let dialogs: DialogTable = Default::default();
         let (sender, _receiver) = oneshot::channel();
         dialogs
@@ -624,14 +611,12 @@ mod tests {
             .set_with_frame("reloaded".into(), sender, json!({"id":"reloaded"}));
         let first_registration =
             register_session_dialog_binding("session-index-reload", dialogs.clone());
-        // A rebind to the same session registers again before the previous registration is dropped.
+        // A `Set<DialogBinding>` holds one entry per table, so a second registration adds nothing and the
+        // first unregistration is the one that takes it out.
         let second_registration =
             register_session_dialog_binding("session-index-reload", dialogs.clone());
         drop(first_registration);
-        assert_eq!(
-            session_pending_dialogs("session-index-reload"),
-            vec![json!({"id":"reloaded"})]
-        );
+        assert!(session_pending_dialogs("session-index-reload").is_empty());
         drop(second_registration);
         assert!(session_pending_dialogs("session-index-reload").is_empty());
     }
