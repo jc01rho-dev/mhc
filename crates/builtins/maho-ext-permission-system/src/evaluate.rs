@@ -34,16 +34,20 @@ fn evaluate_with(
     external: Option<&ExternalPathMatcher<'_>>,
 ) -> Rule {
     // An untrusted project's rules only narrow the layers before them (senpi#8333). With no narrow-only rule the
-    // decision over the flattened layers is exactly `evaluate_last_match` over `rulesets`.
-    let flattened: Vec<Rule> = rulesets
+    // decision is exactly `evaluate_last_match` over `rulesets`, so only a ruleset holding one pays for the copy.
+    let narrowing = rulesets
         .iter()
-        .flat_map(|rules| rules.iter().cloned())
-        .collect();
-    let matched = crate::config::last_match_narrowed(&flattened, |rules| {
-        evaluate_last_match(permission, patterns, &[rules], external)
-            .and_then(|decided| rules.iter().rposition(|rule| *rule == decided))
-    })
-    .map(|index| flattened[index].clone());
+        .any(|rules| rules.iter().any(|rule| rule.narrow_only));
+    let matched = if narrowing {
+        let flattened = crate::config::merge(rulesets);
+        crate::config::last_match_narrowed(&flattened, |rules| {
+            evaluate_last_match(permission, patterns, &[rules], external)
+                .and_then(|decided| rules.iter().rposition(|rule| *rule == decided))
+        })
+        .map(|index| flattened[index].clone())
+    } else {
+        evaluate_last_match(permission, patterns, rulesets, external)
+    };
     // When the path-identity worker was unavailable, identity-based deny rules could not be checked:
     // fail closed to Deny if any deny rule exists for this permission, and never return Allow.
     if external.is_some_and(ExternalPathMatcher::worker_unavailable) {

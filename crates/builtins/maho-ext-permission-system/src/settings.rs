@@ -73,8 +73,6 @@ fn scope_config_rules(
         .iter()
         .map(|(permission, value)| {
             let value = match value {
-                // A `null` is malformed, not an action: it still fails the parse, as it always did.
-                Value::Null => Value::Null,
                 Value::Object(patterns) => Value::Object(
                     patterns
                         .iter()

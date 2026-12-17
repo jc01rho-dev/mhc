@@ -288,6 +288,14 @@ fn a_narrow_allow_does_not_reenable_a_disabled_tool() {
         narrow("bash", "*", Action::Allow),
     ];
     assert!(disabled(&["bash".to_string()], &kept_off).contains("bash"));
+    // `evaluate` skips a narrow `Allow` and denies every command here, so the tool is off.
+    let narrow_deny_then_allow = vec![
+        rule("bash", "*", Action::Allow),
+        narrow("bash", "*", Action::Deny),
+        narrow("bash", "*", Action::Allow),
+    ];
+    assert_eq!(evaluate_action(&narrow_deny_then_allow), Action::Deny);
+    assert!(disabled(&["bash".to_string()], &narrow_deny_then_allow).contains("bash"));
     let re_enabled = vec![
         narrow("bash", "*", Action::Deny),
         rule("bash", "*", Action::Allow),

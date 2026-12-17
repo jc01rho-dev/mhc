@@ -267,7 +267,8 @@ pub fn last_match_narrowed(
 
 /// The tools a whole-tool `Deny` (`pattern: "*"`) leaves with nothing to ask for. The decision is per run, over
 /// every rule matching the tool (its pattern is not filtered, so a pattern `Deny` is seen too): a plain run decides
-/// as it always did, and a narrow-only run (an untrusted project's) may only turn a still-enabled tool off.
+/// as it always did, and a narrow-only run (an untrusted project's) may only turn a still-enabled tool off. As in
+/// [`last_match_narrowed`], a narrow `Allow` decides nothing, so it never hides the narrow `Deny` before it.
 pub fn disabled(tools: &[String], ruleset: &[Rule]) -> BTreeSet<String> {
     let mut disabled = BTreeSet::new();
     for tool in tools {
@@ -281,11 +282,10 @@ pub fn disabled(tools: &[String], ruleset: &[Rule]) -> BTreeSet<String> {
         while start < ruleset.len() {
             let narrow = ruleset[start].narrow_only;
             let end = run_end(ruleset, start);
-            if let Some(rule) = ruleset[start..end]
-                .iter()
-                .rev()
-                .find(|rule| wildcard::matches(permission, &rule.permission))
-            {
+            if let Some(rule) = ruleset[start..end].iter().rev().find(|rule| {
+                (!narrow || rule.action != Action::Allow)
+                    && wildcard::matches(permission, &rule.permission)
+            }) {
                 let denies_all = rule.pattern == "*" && rule.action == Action::Deny;
                 if narrow {
                     off = off || denies_all;
