@@ -471,14 +471,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn shutdown_without_a_root_pid_caps_an_unresponsive_close_at_500_ms() {
         let root = tempfile::tempdir().expect("a temporary directory");
-        let mut client = materialize_client("cap", root.path()).await;
-        let pid = Arc::get_mut(&mut client)
-            .expect("the just-materialized client is uniquely owned")
+        // The client keeps Weak handles to itself (`this`, the stderr reader), so `Arc::get_mut` never
+        // succeeds; it still has a single strong owner, so take the value out to clear its root pid
+        // (close() does not go through `this`).
+        let mut client = Arc::into_inner(materialize_client("cap", root.path()).await)
+            .expect("the just-materialized client has a single strong owner");
+        let pid = client
             .root_pid
             .take()
             .expect("a stdio client has a root pid");
         let connection = connection_for("cap", root.path());
-        assert!(connection.client.set(client).is_ok());
+        assert!(connection.client.set(Arc::new(client)).is_ok());
         let started = tokio::time::Instant::now();
         shutdown_mcp_transport(&connection)
             .await
