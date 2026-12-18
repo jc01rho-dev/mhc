@@ -15,6 +15,7 @@ use std::{
 fn rule(permission: &str, pattern: &str, action: Action) -> Rule {
     Rule {
         preset: false,
+        narrow_only: false,
         permission: permission.into(),
         pattern: pattern.into(),
         action,
@@ -61,6 +62,7 @@ fn bundled_resource_reads_are_auto_approved_but_still_deniable() {
     // approves the bundled read without prompting.
     let preset_ask = || Rule {
         preset: true,
+        narrow_only: false,
         ..rule("*", "*", Action::Ask)
     };
     let ask = |rules: Vec<Rule>| {

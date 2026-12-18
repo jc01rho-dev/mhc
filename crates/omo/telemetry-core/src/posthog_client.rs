@@ -107,6 +107,12 @@ impl TelemetryClient {
         properties.insert("$process_person_profile".into(), false.into());
         properties.insert("day_utc".into(), input.day_utc.clone().into());
         properties.insert("reason".into(), input.reason.clone().into());
+        if let Some(install_hash) = &input.install_hash {
+            properties.insert("install_hash".into(), install_hash.clone().into());
+        }
+        if let Some(id_scheme) = input.id_scheme {
+            properties.insert("id_scheme".into(), id_scheme.as_str().into());
+        }
         let message = TelemetryCaptureMessage {
             uuid: Some(uuid::Uuid::new_v4().to_string()),
             timestamp: Some(crate::diagnostics::to_iso_string(chrono::Utc::now())),

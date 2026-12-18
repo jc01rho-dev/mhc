@@ -816,6 +816,30 @@ mod tests {
             ["bash_9", "bash_2"]
         );
     }
+    /// senpi#8522: the terminal sidecar holds nothing per session outside its writer, so another writer of the same
+    /// session reads the file as it is now, and a removed manifest reads as absent.
+    #[tokio::test]
+    async fn the_manifest_is_read_from_disk_not_from_a_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = TerminalManifestWriter::new(dir.path(), "s");
+        writer
+            .record_background_start("bash_1", "one", 1.0, 1.0)
+            .await;
+        let reader = TerminalManifestWriter::new(dir.path(), "s");
+        assert_eq!(
+            reader
+                .read_restore_state()
+                .await
+                .unwrap()
+                .unwrap()
+                .background_sessions
+                .len(),
+            1
+        );
+        std::fs::remove_file(writer.store.file_path()).unwrap();
+        assert!(reader.read_restore_state().await.unwrap().is_none());
+        assert!(writer.read_restore_state().await.unwrap().is_none());
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn expired_and_ephemeral_store_entries_never_spawn_or_adopt() {

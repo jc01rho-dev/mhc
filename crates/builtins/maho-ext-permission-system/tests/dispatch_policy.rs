@@ -22,6 +22,7 @@ use std::{path::Path, sync::Arc};
 fn rule(permission: &str, pattern: &str, action: Action) -> Rule {
     Rule {
         preset: false,
+        narrow_only: false,
         permission: permission.into(),
         pattern: pattern.into(),
         action,

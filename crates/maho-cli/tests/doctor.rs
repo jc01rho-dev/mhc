@@ -71,6 +71,45 @@ fn invalid_config_is_reported_without_values() {
 }
 
 #[test]
+fn unresolvable_prompt_append_file_reference_is_reported_and_a_resolvable_one_is_not() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let home = root.path().to_string_lossy().into_owned();
+    std::fs::create_dir_all(root.path().join(".omo")).expect("mkdir");
+    std::fs::write(
+        root.path().join("append.md"),
+        "Review the diff, then report.\n",
+    )
+    .expect("append");
+    std::fs::write(
+        root.path().join(".omo").join("omo.jsonc"),
+        r#"{"agents":{"explore":{"prompt_append":"file://./append.md"},"librarian":{"prompt_append":"file://./missing.md"}}}"#,
+    )
+    .expect("write");
+    let env = BTreeMap::from([
+        (String::from("HOME"), home.clone()),
+        (String::from("USERPROFILE"), home.clone()),
+    ]);
+    let agent_dir = root
+        .path()
+        .join(".omo")
+        .join("agent")
+        .to_string_lossy()
+        .into_owned();
+    let lines = doctor_lines(root.path(), &env, &agent_dir);
+    let prompt_append_lines: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains(".prompt_append could not be resolved"))
+        .collect();
+    assert_eq!(prompt_append_lines.len(), 1, "{lines:?}");
+    let line = prompt_append_lines[0];
+    assert!(
+        line.starts_with("WARN config: ~/.omo/omo.jsonc: agents.librarian.prompt_append could not be resolved (file does not exist: "),
+        "{line}"
+    );
+    assert!(line.ends_with("): file://./missing.md"), "{line}");
+}
+
+#[test]
 fn malformed_config_is_reported_as_not_loaded() {
     let root = tempfile::tempdir().expect("tempdir");
     let home = root.path().to_string_lossy().into_owned();

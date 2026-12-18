@@ -7,6 +7,7 @@ use maho_ext_permission_system::{
 fn rule(p: &str, v: &str, a: Action) -> Rule {
     Rule {
         preset: false,
+        narrow_only: false,
         permission: p.into(),
         pattern: v.into(),
         action: a,
@@ -245,4 +246,26 @@ fn preset_trim() {
 #[test]
 fn preset_invalid() {
     assert!(parse_permission_preset_flag("dangerous").is_none());
+}
+
+/// MEDIUM: `Rule` round-trips through serde without lifting an untrusted project's narrowing, while `preset`
+/// keeps failing closed (a serialized `preset: true` must not come back as a preset rule).
+#[test]
+fn narrow_only_round_trips_and_preset_still_fails_closed() {
+    let narrow = Rule {
+        narrow_only: true,
+        ..rule("bash", "*", Action::Ask)
+    };
+    let preset = Rule {
+        preset: true,
+        ..rule("bash", "*", Action::Deny)
+    };
+    let text = serde_json::to_string(&vec![narrow.clone(), preset]).expect("serialize");
+    assert!(text.contains("\"narrow_only\":true"), "{text}");
+    let back: Vec<Rule> = serde_json::from_str(&text).expect("deserialize");
+    assert_eq!(back[0], narrow, "the narrowing survived the round trip");
+    assert!(
+        !back[1].preset,
+        "`preset` still does not survive it, so a rule never becomes a preset rule"
+    );
 }

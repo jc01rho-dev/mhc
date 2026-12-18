@@ -403,6 +403,41 @@ async fn ast_grep_provision_runtime_dir_matches_the_resolver_candidate() {
     );
 }
 
+#[cfg(feature = "omo")]
+#[test]
+fn a_server_that_never_answers_ends_the_ast_grep_download_on_its_own() {
+    use std::io::BufRead;
+    let listener =
+        std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind stalled download fixture");
+    let address = listener.local_addr().expect("fixture address");
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let peer = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("stalled download request");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("bound request");
+        let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone stream"));
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).expect("read HTTP header") > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        // Accept the request and answer nothing until the download has given up.
+        released.recv().expect("stalled peer release");
+        drop(stream);
+    });
+    let fetch = maho_cli::cli::ast_grep_provision::fetch_with(
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_millis(500),
+    );
+    let outcome = fetch(&format!("http://{address}/app.zip"));
+    assert!(outcome.is_err(), "{outcome:?}");
+    release.send(()).expect("release stalled peer");
+    peer.join().expect("join stalled HTTP peer");
+}
+
 #[test]
 fn the_resolved_isolation_block_reaches_the_task_tool_config() {
     use maho_cli::cli::default_extensions::task_omo_isolation_config;
@@ -433,4 +468,148 @@ fn the_resolved_isolation_block_reaches_the_task_tool_config() {
         None
     );
     assert_eq!(task_omo_isolation_config(&serde_json::json!({})), None);
+}
+
+struct NativePackageCase<'a> {
+    global: &'a str,
+    project: Option<&'a str>,
+    project_trusted: bool,
+    no_extensions: bool,
+    extension_file: bool,
+}
+
+impl Default for NativePackageCase<'_> {
+    fn default() -> Self {
+        Self {
+            global: r#"{"packages":["omo-cpa"]}"#,
+            project: None,
+            project_trusted: false,
+            no_extensions: false,
+            extension_file: false,
+        }
+    }
+}
+
+/// How many factories for the `omo-cpa` port the assembled session loads, under any path.
+async fn omo_cpa_factory_count(case: NativePackageCase<'_>) -> usize {
+    let root = tempfile::tempdir().expect("isolated root");
+    let project_dir = root.path().join("project");
+    let agent_dir = root.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).expect("agent directory");
+    std::fs::create_dir_all(&project_dir).expect("project directory");
+    std::fs::write(agent_dir.join("settings.json"), case.global).expect("global settings");
+    if let Some(project) = case.project {
+        let config_dir = project_dir.join(maho_core::config::config_dir_name());
+        std::fs::create_dir_all(&config_dir).expect("project config directory");
+        std::fs::write(config_dir.join("settings.json"), project).expect("project settings");
+    }
+    if case.extension_file {
+        std::fs::create_dir_all(agent_dir.join("extensions")).expect("extensions directory");
+        std::fs::write(agent_dir.join("extensions/omo-cpa.ts"), "").expect("extension file");
+    }
+    let cwd = project_dir.to_string_lossy().into_owned();
+    let home = root.path().to_string_lossy().into_owned();
+    let agent = agent_dir.to_string_lossy().into_owned();
+    let mut settings = maho_core::settings_manager::SettingsManager::create(
+        &cwd,
+        &agent,
+        &home,
+        case.project_trusted,
+    );
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    let factories = maho_cli::cli::default_extensions::assembled_factories(
+        sender,
+        std::sync::Arc::new(std::sync::OnceLock::new()),
+        &settings,
+        &project_dir,
+        &agent,
+    );
+    let (factories, errors) = maho_cli::cli::default_extensions::with_user_extensions(
+        factories,
+        &mut settings,
+        &cwd,
+        &agent,
+        &[],
+        case.no_extensions,
+    )
+    .await
+    .expect("resolve native package extension");
+    assert!(errors.is_empty(), "{errors:?}");
+    factories
+        .iter()
+        .filter(|factory| factory.path.contains("omo-cpa"))
+        .count()
+}
+
+#[tokio::test]
+async fn native_package_name_loads_its_linked_extension_without_a_path() {
+    assert_eq!(omo_cpa_factory_count(NativePackageCase::default()).await, 1);
+    let object_entry = NativePackageCase {
+        global: r#"{"packages":[{"source":"omo-cpa"}]}"#,
+        ..NativePackageCase::default()
+    };
+    assert_eq!(omo_cpa_factory_count(object_entry).await, 1);
+}
+
+#[tokio::test]
+async fn native_package_name_is_skipped_by_no_extensions() {
+    let case = NativePackageCase {
+        no_extensions: true,
+        ..NativePackageCase::default()
+    };
+    assert_eq!(omo_cpa_factory_count(case).await, 0);
+}
+
+#[tokio::test]
+async fn native_package_name_reads_project_settings_only_when_trusted() {
+    let project_only = |project_trusted| NativePackageCase {
+        global: "{}",
+        project: Some(r#"{"packages":["omo-cpa"]}"#),
+        project_trusted,
+        ..NativePackageCase::default()
+    };
+    assert_eq!(omo_cpa_factory_count(project_only(false)).await, 0);
+    assert_eq!(omo_cpa_factory_count(project_only(true)).await, 1);
+    let both_scopes = NativePackageCase {
+        project: Some(r#"{"packages":["omo-cpa"]}"#),
+        project_trusted: true,
+        ..NativePackageCase::default()
+    };
+    assert_eq!(omo_cpa_factory_count(both_scopes).await, 1);
+}
+
+#[tokio::test]
+async fn native_package_filter_disables_it_and_a_project_entry_overrides_the_user_entry() {
+    let disabled = NativePackageCase {
+        global: r#"{"packages":[{"source":"omo-cpa","extensions":[]}]}"#,
+        ..NativePackageCase::default()
+    };
+    assert_eq!(omo_cpa_factory_count(disabled).await, 0);
+    let project_disables = NativePackageCase {
+        project: Some(r#"{"packages":[{"source":"omo-cpa","extensions":[]}]}"#),
+        project_trusted: true,
+        ..NativePackageCase::default()
+    };
+    assert_eq!(omo_cpa_factory_count(project_disables).await, 0);
+    let project_autoload_off = NativePackageCase {
+        project: Some(r#"{"packages":[{"source":"omo-cpa","autoload":false}]}"#),
+        project_trusted: true,
+        ..NativePackageCase::default()
+    };
+    assert_eq!(omo_cpa_factory_count(project_autoload_off).await, 1);
+}
+
+#[tokio::test]
+async fn native_package_name_and_extension_file_register_it_once() {
+    let file_only = NativePackageCase {
+        global: "{}",
+        extension_file: true,
+        ..NativePackageCase::default()
+    };
+    assert_eq!(omo_cpa_factory_count(file_only).await, 1);
+    let both = NativePackageCase {
+        extension_file: true,
+        ..NativePackageCase::default()
+    };
+    assert_eq!(omo_cpa_factory_count(both).await, 1);
 }

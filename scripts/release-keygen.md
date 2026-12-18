@@ -12,8 +12,8 @@ openssl rand -base64 24 | tr -d '\n' > ~/.config/mhc-release/password
 chmod 600 ~/.config/mhc-release/password
 minisign -G -p mhc-release.pub -s ~/.config/mhc-release/mhc-release.key   # enter the password from the file
 chmod 600 ~/.config/mhc-release/mhc-release.key
-gh secret set MINISIGN_SECRET_KEY --repo Indosaram/mhc < ~/.config/mhc-release/mhc-release.key
-gh secret set MINISIGN_PASSWORD   --repo Indosaram/mhc < ~/.config/mhc-release/password
+gh secret set MINISIGN_SECRET_KEY --repo jc01rho-dev/mhc < ~/.config/mhc-release/mhc-release.key
+gh secret set MINISIGN_PASSWORD   --repo jc01rho-dev/mhc < ~/.config/mhc-release/password
 ```
 
 Commit only `mhc-release.pub`. The secret key and password stay in `~/.config/mhc-release/` (the owner's backup)

@@ -211,9 +211,16 @@ fn judge_unparsed(command: &str) -> KillGuardVerdict {
     ALLOW
 }
 
+/// Whether `command` can name a kill-family process at all. [`judge_command`] allows any other
+/// command before it reads the process table, so callers that move the judgement off the runtime
+/// thread share this test instead of repeating it.
+pub fn command_may_name_kill(command: &str) -> bool {
+    command.contains("kill")
+}
+
 /// Judges every kill-family invocation a command line would run (L1, DESIGN-12096 §4').
 pub fn judge_command(command: &str, context: &KillGuardContext) -> KillGuardVerdict {
-    if !command.contains("kill") {
+    if !command_may_name_kill(command) {
         return ALLOW;
     }
     match analyze_bash_command_words(command) {
@@ -229,7 +236,7 @@ pub fn judge_command(command: &str, context: &KillGuardContext) -> KillGuardVerd
 
 /// Judges a spawn argv (no shell reads it); `["sh", "-c", script]` is read through the script.
 pub fn judge_argv(argv: &[String], context: &KillGuardContext) -> KillGuardVerdict {
-    if !argv.iter().any(|word| word.contains("kill")) {
+    if !argv.iter().map(String::as_str).any(command_may_name_kill) {
         return ALLOW;
     }
     let command = argv.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ");
