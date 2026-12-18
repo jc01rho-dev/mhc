@@ -4252,6 +4252,62 @@ async fn cycling_the_model_on_an_idle_session_keeps_the_resident_tokens() {
 }
 
 #[test]
+fn a_downswitch_subtracts_the_prompt_and_tools_prefix_of_the_cloned_state() {
+    let session = test_session();
+    session.agent.set_model(test_model());
+    session
+        .agent
+        .set_system_prompt("downswitch system prompt ".repeat(200));
+    session
+        .agent
+        .set_tools(vec![test_tool("read"), test_tool("write")]);
+    session
+        .agent
+        .set_messages(vec![make_user_message(&"d".repeat(40 * 1024), None, None)]);
+    let mut target = test_model();
+    target.id = "half".to_owned();
+    target.context_window = 64_000;
+    // The prefix the downswitch estimate built from `agent.state()` before.
+    let cloned = session.agent.state();
+    let expected_prefix =
+        maho_ai::utils::estimate::estimate_context_tokens(&maho_ai::types::Context {
+            active_tool_names: None,
+            system_prompt: Some(cloned.system_prompt.clone()),
+            messages: Vec::new(),
+            tools: Some(
+                cloned
+                    .tools()
+                    .iter()
+                    .map(|tool| tool.tool.clone())
+                    .collect(),
+            ),
+        })
+        .tokens;
+    let usage = session
+        .get_context_usage()
+        .and_then(|usage| usage.tokens)
+        .expect("context usage");
+    assert!(
+        usage > expected_prefix,
+        "the transcript outweighs the prefix: {usage} <= {expected_prefix}"
+    );
+
+    let charge = session.get_switch_fit_charge(&target).expect("charge");
+
+    assert!(charge.downswitch, "128k -> 64k is a downswitch");
+    assert_eq!(charge.token_scale, None);
+    assert_eq!(charge.live_context_tokens, usage - expected_prefix);
+    let tool_names = session
+        .prompt_and_tools_context()
+        .tools
+        .map(|tools| tools.into_iter().map(|tool| tool.name).collect::<Vec<_>>());
+    assert_eq!(
+        tool_names,
+        Some(vec!["read".to_owned(), "write".to_owned()])
+    );
+}
+
+#[test]
 fn park_idle_child_memory_spills_resident_store_and_rehydrates_on_read() {
     let temp = tempfile::tempdir().expect("tempdir");
     let dir = temp.path().to_str().expect("utf8 dir").to_owned();
