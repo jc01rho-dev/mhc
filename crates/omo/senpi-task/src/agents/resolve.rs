@@ -370,10 +370,18 @@ pub fn resolve_agent(
     }
 }
 
+fn compose_persona_instructions(definition: &AgentDefinition) -> Option<String> {
+    let prompt = definition.prompt.as_ref()?;
+    match definition.prompt_append.as_deref() {
+        Some(append) if !append.is_empty() => Some(format!("{prompt}\n{append}")),
+        _ => Some(prompt.clone()),
+    }
+}
+
 fn agent_persona(name: &str, definition: &AgentDefinition) -> AgentPersona {
     AgentPersona {
         agent_type: name.to_string(),
-        instructions: definition.prompt.clone(),
+        instructions: compose_persona_instructions(definition),
         tool_allowlist: definition.tools.as_ref().map(|rules| {
             rules
                 .iter()

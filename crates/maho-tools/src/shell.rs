@@ -382,6 +382,19 @@ pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub fn kill_windows_process_tree(pid: u32, taskkill_paths: &[String]) {
     maho_agent::harness::env::nodejs::kill_windows_process_tree(pid, taskkill_paths);
 }
+/// `taskkill` arguments ending only `root_pid` and its creation-time-checked descendants by
+/// explicit `/PID` (upstream #14727): `/T` is never used, because Windows keeps a recycled
+/// `ParentProcessId` and `/T` would also end an older unrelated process. Empty when the process
+/// list cannot be read, which signals nothing rather than falling back to a recursive kill.
+pub fn windows_tree_kill_taskkill_args(root_pid: u32) -> Vec<String> {
+    let rows = maho_agent::harness::env::windows_process_tree::list_windows_process_rows_sync(5000);
+    maho_agent::harness::env::windows_process_tree::windows_taskkill_args(
+        rows.as_deref(),
+        root_pid,
+        std::process::id(),
+        true,
+    )
+}
 
 /// Kill a process and all its children (cross-platform).
 pub fn kill_process_tree(pid: i32) {

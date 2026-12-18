@@ -1,6 +1,6 @@
 use maho_cli::cli::runtime::{
     ResolvedSession, find_local_session_by_exact_id, fork_session, resolve_session_dir,
-    resolve_session_path,
+    resolve_session_path, session_not_found_message,
 };
 use maho_core::session_manager::SessionManager;
 
@@ -182,7 +182,10 @@ fn session_argument_resolves_paths_then_local_then_global_ids() {
     );
     assert_eq!(
         resolve_session_path("absent", &here, Some(&session_dir)),
-        ResolvedSession::NotFound("absent".to_owned())
+        ResolvedSession::NotFound {
+            arg: "absent".to_owned(),
+            path: None,
+        }
     );
     assert_eq!(
         find_local_session_by_exact_id("local-session", &here, Some(&session_dir)),
@@ -192,6 +195,47 @@ fn session_argument_resolves_paths_then_local_then_global_ids() {
         find_local_session_by_exact_id("local", &here, Some(&session_dir)),
         None
     );
+}
+
+/// senpi#2889: a path-shaped argument must name an existing file; the session manager would
+/// otherwise start a new session at the typo path.
+#[test]
+fn missing_session_file_path_is_reported_and_fork_never_creates_it() {
+    let directory = tempfile::tempdir().expect("directory");
+    let session_dir = directory
+        .path()
+        .join("sessions")
+        .to_string_lossy()
+        .into_owned();
+    let here = directory.path().join("here").to_string_lossy().into_owned();
+    let missing = directory
+        .path()
+        .join("sessions")
+        .join("typo-does-not-exist.jsonl");
+    let missing_text = missing.to_string_lossy().into_owned();
+
+    let resolved = resolve_session_path(&missing_text, &here, Some(&session_dir));
+    assert_eq!(
+        resolved,
+        ResolvedSession::NotFound {
+            arg: missing_text.clone(),
+            path: Some(missing_text.clone()),
+        }
+    );
+    assert_eq!(
+        session_not_found_message(&missing_text, Some(&missing_text)),
+        format!("No session file at {missing_text}")
+    );
+    assert_eq!(
+        session_not_found_message("absent", None),
+        "No session found matching 'absent'"
+    );
+    assert!(!missing.exists());
+
+    let error = fork_session(&missing_text, &here, Some(&session_dir), None)
+        .expect_err("missing fork path");
+    assert_eq!(error, format!("No session file at {missing_text}"));
+    assert!(!missing.exists());
 }
 
 #[test]

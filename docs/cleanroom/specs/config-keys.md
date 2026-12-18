@@ -19,8 +19,8 @@ whole string must match.
   `legacy_migrations`. Unknown keys are removed with a diagnostic (config.md §4.4).
 - `[native]` / `[senpi]` / `[codex]`: may contain `side_panel`, `formatOnMutation`, `gateway`,
   `categories`, `agents`, `git_master`, `task`, `teams`, `models`, `model_profiles`,
-  `model_profile`, `memory`, `telemetry`, `computer`, `disabled_skills`, `mcp` (same shapes as top level,
-  all optional, no defaults inside the block).
+  `model_profile`, `memory`, `telemetry`, `computer`, `disabled_skills`, `mcp`, `exclude_models`
+  (same shapes as top level, all optional, no defaults inside the block).
 - `[opencode]`: object with arbitrary content (never interpreted by mhc).
 - User-only keys: `computer.engine_path`, `git_master.git_env_prefix`, `memory.sync.remote`,
   `memory.agents.<name>.sync.remote` and the safety controls listed in config.md §4.7 are accepted
@@ -170,6 +170,15 @@ Owner: Phase 3 skill/MCP step (mcp.md §3). Added by the MIT profile; not presen
 - `mcp` : object
 - `mcp.builtins` : boolean [default=true]
 - `mcp.disabled_builtins` : array<string>
+
+## `exclude_models`
+
+Owner: Phase 2 task (task-integration.md §16); union rule config.md §9
+
+- `exclude_models` : array<string> (a section key: accepted at the top level, in the typed harness
+  blocks and in the profile bodies; `provider/model` patterns where `*` matches any run of
+  characters, case-sensitive; delegated model choice never picks a match; the view holds the union
+  of every layer's list)
 
 ## `profiles`
 

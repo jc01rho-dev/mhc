@@ -14,6 +14,7 @@ pub mod recovery_stream_failure;
 pub mod recovery_stream_terminal;
 pub mod recovery_stream_wrapper;
 pub mod recovery_text_projection;
+pub mod replay_recovery;
 pub mod stream_message_metadata;
 pub mod stream_thinking_projection;
 pub mod stream_wrapper;
@@ -29,7 +30,8 @@ use crate::types::{AssistantMessageEventStream, Tool};
 use protocols::kimi_xtml::recovery_stream::create_xtml_recovery_stream_parser;
 use protocols::kimi_xtml::thinking_recovery_stream::wrap_stream_with_kimi_thinking_recovery;
 use recovery_stream_wrapper::{InvokeRecoveryOptions, wrap_stream_with_invoke_recovery};
-use types::ToolCallFormat;
+use replay_recovery::create_replay_recovery_parser;
+use types::{RecoveryProtocol, ToolCallFormat};
 
 pub use context_transformer::{get_protocol, transform_context};
 pub use recovery_stream_failure::is_tool_call_recovery_stream_failure;
@@ -69,6 +71,14 @@ pub fn get_tool_call_format(model: &Model) -> Option<ToolCallFormat> {
     }
 }
 
+/// Gemini 3+ strict-validates thought signatures on replayed tool calls, so the converter
+/// replays unsigned history as prose; a copied call the model appends at the end of its answer
+/// can therefore be recovered as a tool event.
+fn uses_unsigned_replay(model: &Model) -> bool {
+    (model.api == "google-generative-ai" || model.api == "google-vertex")
+        && crate::models::google_thinking_generation::requires_thought_signature_replay(&model.id)
+}
+
 pub fn should_recover_text_tool_calls(model: &Model) -> bool {
     if get_tool_call_format(model).is_some() {
         return false;
@@ -79,7 +89,9 @@ pub fn should_recover_text_tool_calls(model: &Model) -> bool {
     if model.api == "cursor-agent" {
         return false;
     }
-    CLAUDE_MODEL_ID_PATTERN.is_match(&model.id) || KIMI_MODEL_ID_PATTERN.is_match(&model.id)
+    uses_unsigned_replay(model)
+        || CLAUDE_MODEL_ID_PATTERN.is_match(&model.id)
+        || KIMI_MODEL_ID_PATTERN.is_match(&model.id)
 }
 
 /// Whether the model leaks Kimi XTML channel markers when tool calling fails,
@@ -101,12 +113,22 @@ pub fn wrap_stream_with_model_recovery(
     if !should_recover_text_tool_calls(model) || tools.is_empty() {
         return recovered_stream;
     }
+    if uses_unsigned_replay(model) {
+        return wrap_stream_with_invoke_recovery(
+            recovered_stream,
+            tools.to_vec(),
+            InvokeRecoveryOptions {
+                create_parser: Some(std::sync::Arc::new(create_replay_recovery_parser)),
+                protocol: RecoveryProtocol::GoogleReplay,
+            },
+        );
+    }
     let options = if has_kimi_text_tool_call_recovery(model) {
         InvokeRecoveryOptions {
             create_parser: Some(std::sync::Arc::new(|tools| {
                 create_xtml_recovery_stream_parser(tools, None)
             })),
-            protocol: ToolCallFormat::KimiXtml,
+            protocol: ToolCallFormat::KimiXtml.into(),
         }
     } else {
         InvokeRecoveryOptions::default()
