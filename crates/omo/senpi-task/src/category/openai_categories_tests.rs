@@ -245,6 +245,28 @@ fn astra_resolves_ultrabrain_and_deep_with_their_appends_on_either_lane() {
 }
 
 #[test]
+fn deep_selects_gpt_6_2_astra_with_no_older_astra_fallback() {
+    let models = models_of(&[
+        ("chatgpt-subscription", "gpt-6-astra"),
+        ("chatgpt-subscription", "gpt-6.1-astra"),
+        ("chatgpt-subscription", "gpt-6.2-astra"),
+    ]);
+    let resolved = expect_resolved(resolve("deep", json!({}), &models));
+    assert_eq!(
+        spec_triple(&resolved),
+        ("chatgpt-subscription", "gpt-6.2-astra", Some("medium"))
+    );
+    assert_eq!(
+        resolved.spec.prompt_append.as_deref(),
+        Some(prompts::DEEP_PROMPT_APPEND_GPT)
+    );
+    assert_eq!(
+        served_models(&resolved.spec),
+        vec!["chatgpt-subscription/gpt-6.2-astra".to_string()]
+    );
+}
+
+#[test]
 fn fast_on_preferred_provider_never_blocks_exact_model_on_secondary() {
     for (category, fast, exact, secondary) in [
         ("deep", "gpt-6.2-astra-fast", "gpt-6.2-astra", "openai"),
@@ -275,6 +297,23 @@ fn fast_on_preferred_provider_never_blocks_exact_model_on_secondary() {
             );
         }
     }
+}
+
+#[test]
+fn subscription_exact_model_wins_over_fast_and_api_lane() {
+    let resolved = expect_resolved(resolve(
+        "deep",
+        json!({}),
+        &models_of(&[
+            ("openai", "gpt-6.2-astra"),
+            ("chatgpt-subscription", "gpt-6.2-astra-fast"),
+            ("chatgpt-subscription", "gpt-6.2-astra"),
+        ]),
+    ));
+    assert_eq!(
+        served_models(&resolved.spec),
+        vec!["chatgpt-subscription/gpt-6.2-astra".to_string()]
+    );
 }
 
 #[test]

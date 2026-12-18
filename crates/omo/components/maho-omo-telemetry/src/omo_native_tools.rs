@@ -177,7 +177,7 @@ impl ToolTelemetry {
                     .collect(),
                 None => target(input, input).into_iter().collect(),
             };
-            return targets.into_iter().map(|(kind,name)| {let known=if kind=="category" {senpi_task::category::BUILTIN_CATEGORY_DEFAULTS.iter().any(|c|c.name==name)} else {senpi_task::agents::curated_readonly_agent_names().contains(name.as_str())};("delegation_started",json!({"$session_id":hash,"kind":kind,"name":if known {name.as_str()} else {"custom"},"background":input.get("run_in_background").and_then(Value::as_bool)==Some(true),"batch_size_bucket":if size<=1 {"1"} else if size<=4 {"2_4"} else {"5_plus"}}))}).collect();
+            return targets.into_iter().map(|(kind,name)| {let name=if kind=="category" {omo_config_core::canonical_category_name(&name)} else {name};let known=if kind=="category" {senpi_task::category::BUILTIN_CATEGORY_DEFAULTS.iter().any(|c|c.name==name)} else {senpi_task::agents::curated_readonly_agent_names().contains(name.as_str())};("delegation_started",json!({"$session_id":hash,"kind":kind,"name":if known {name.as_str()} else {"custom"},"background":input.get("run_in_background").and_then(Value::as_bool)==Some(true),"batch_size_bucket":if size<=1 {"1"} else if size<=4 {"2_4"} else {"5_plus"}}))}).collect();
         }
         let feature = if matches_tool_name(name, "create_goal") {
             Some("goal_tool")
@@ -443,6 +443,8 @@ mod tests {
         for (input, expected) in [
             (json!({"subagent_type":"explore"}), "explore"),
             (json!({"category":"private-category"}), "custom"),
+            (json!({"category":"deep-low"}), "deep"),
+            (json!({"category":"deep-high"}), "deep"),
         ] {
             let e = json!({"type":"tool_result","toolName":"task","input":input});
             let events = t.record(&e, "s", "hash", Path::new("/"), Path::new("/"));

@@ -1836,6 +1836,35 @@ fn canonicalize_legacy_category_names_keeps_the_first_split_name_and_drops_the_l
 }
 
 #[test]
+fn canonicalize_legacy_category_names_follows_document_order_not_key_order() {
+    let document = json!({ "categories": { "deep-low": { "model": "first/model" }, "deep-high": { "model": "second/model" } } });
+    let result = omo_config_core::canonicalize_legacy_category_names(&document);
+    assert_eq!(
+        Value::Object(result.document),
+        json!({ "categories": { "deep": { "model": "first/model" } } })
+    );
+    assert_eq!(result.renames.len(), 2);
+    assert!(!result.renames[0].dropped);
+    assert_eq!(result.renames[0].path, "categories.deep-low");
+    assert!(result.renames[1].dropped);
+    assert_eq!(result.renames[1].path, "categories.deep-high");
+}
+
+#[test]
+fn canonicalize_legacy_category_names_keeps_a_later_canonical_entry_over_both_split_names() {
+    let document = json!({ "categories": { "deep-low": { "model": "low/model" }, "deep-high": { "model": "high/model" }, "deep": { "model": "canonical/model" } } });
+    let result = omo_config_core::canonicalize_legacy_category_names(&document);
+    assert_eq!(
+        Value::Object(result.document),
+        json!({ "categories": { "deep": { "model": "canonical/model" } } })
+    );
+    assert_eq!(result.renames.len(), 2);
+    assert!(result.renames.iter().all(|rename| rename.dropped));
+    assert_eq!(result.renames[0].path, "categories.deep-low");
+    assert_eq!(result.renames[1].path, "categories.deep-high");
+}
+
+#[test]
 fn canonicalize_legacy_category_names_leaves_a_clean_document_untouched() {
     let document = json!({
         "categories": { "deep": { "model": "a/b" }, "quick": { "model": "c/d" } },

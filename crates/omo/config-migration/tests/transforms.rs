@@ -575,6 +575,40 @@ fn category_deep_merge_keeps_the_first_split_entry_and_removes_the_later() {
 }
 
 #[test]
+fn category_deep_merge_follows_document_order_not_key_order() {
+    let document = json!({ "categories": { "deep-low": { "model": "first/model" }, "deep-high": { "model": "second/model" } } });
+    let result = config_migration::transform_category_deep_merge(&document);
+    assert_eq!(
+        Value::Object(result.document),
+        json!({ "categories": { "deep": { "model": "first/model" } } })
+    );
+    assert_eq!(
+        result.diagnostics,
+        vec![
+            "categories.deep-low renamed to deep".to_string(),
+            "categories.deep-high removed: deep is already configured".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn category_deep_merge_keeps_a_later_canonical_entry_over_both_split_names() {
+    let document = json!({ "categories": { "deep-low": { "model": "low/model" }, "deep-high": { "model": "high/model" }, "deep": { "model": "canonical/model" } } });
+    let result = config_migration::transform_category_deep_merge(&document);
+    assert_eq!(
+        Value::Object(result.document),
+        json!({ "categories": { "deep": { "model": "canonical/model" } } })
+    );
+    assert_eq!(
+        result.diagnostics,
+        vec![
+            "categories.deep-low removed: deep is already configured".to_string(),
+            "categories.deep-high removed: deep is already configured".to_string(),
+        ]
+    );
+}
+
+#[test]
 fn category_deep_merge_keeps_the_canonical_entry_and_reports_the_drop() {
     let document = json!({ "categories": { "deep-low": { "model": "legacy/model" }, "deep": { "model": "canonical/model" } } });
     let result = config_migration::transform_category_deep_merge(&document);

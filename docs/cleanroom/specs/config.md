@@ -220,9 +220,10 @@ Reasoning levels: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, plu
 
 After a layer validates, and before it is merged:
 
-- **Category rename**: a category named `deep` (as a key of any `categories` map at any depth,
-  or as the string value of any `category` field at any depth) is renamed to `deep-low`. If the
-  same `categories` map already has `deep-low`, the `deep` entry is dropped instead.
+- **Category rename**: a category named `deep-low` or `deep-high` (as a key of any `categories`
+  map at any depth, or as the string value of any `category` field at any depth) is renamed to
+  `deep`. If the same `categories` map already has `deep`, or an earlier legacy key in document
+  order was already renamed to it, the entry is dropped instead.
 - **Harness rename**: a `[senpi]` block (top level or inside a profile) is renamed to `[native]`;
   if `[native]` already exists alongside it, `[senpi]` is dropped.
 - Each rename set yields one **deprecated-keys** diagnostic for the file naming each path and
@@ -589,7 +590,7 @@ files and are therefore **interface facts that must be reproduced exactly**:
      the first in that order and add a diagnostic "conflict: <path> dropped … kept …";
    - an entry that cannot be normalised into a valid model reference aborts the batch with an
      error naming the issues.
-2. `2026-09-category-deep-split` — predicate: the file contains a legacy category name (§4.6).
+2. `2026-12-category-deep-merge` — predicate: the file contains a legacy category name (§4.6).
    Transform: the §4.6 category rename, with one diagnostic per rename.
 3. `2026-09-harness-native-rename` — predicate: the file contains a `[senpi]` block (top level or
    in a profile). Transform: the §4.6 harness rename.
@@ -798,9 +799,10 @@ Format and validation
 20. Given `"gpt-x:max"` (no provider), then the string is kept unchanged.
 
 Legacy names
-21. Given `categories.deep`, then the view has `categories.deep-low` and a deprecated-keys
-    diagnostic; given both `deep` and `deep-low`, then `deep-low` is kept unchanged and `deep`
-    reported as ignored.
+21. Given `categories.deep-low`, then the view has `categories.deep` and a deprecated-keys
+    diagnostic; given both `deep` and `deep-high`, then `deep` is kept unchanged and `deep-high`
+    reported as ignored; given `deep-low` and `deep-high` only, the first in document order
+    becomes `deep` and the other is reported as ignored.
 22. Given `[senpi]: {"categories": {...}}` only, then it applies for harness `native`; given both
     `[senpi]` and `[native]` setting the same key, then `[native]` wins.
 

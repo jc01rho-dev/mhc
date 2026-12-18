@@ -609,3 +609,34 @@ fn category_deep_merge_plan_rewrites_an_existing_target_through_the_engine() {
         json!([config_migration::CATEGORY_DEEP_MERGE_MIGRATION_ID])
     );
 }
+
+#[test]
+fn category_deep_merge_plan_reruns_on_a_config_that_already_ran_the_split() {
+    let fixture_root = tempfile::tempdir().expect("tempdir");
+    let home = fixture_root.path().join("home");
+    let target = home.join(".omo/omo.jsonc");
+    write(
+        &target,
+        r#"{"categories":{"deep-low":{"model":"legacy/low"},"deep-high":{"model":"legacy/high"}},"_migrations":["2026-09-category-deep-split"]}"#,
+    );
+    let home_dir = text(&home);
+    let plans = plans_for(&home_dir, &home_dir, None, "2026-12-06T00-00-00-000Z");
+    let plan = plans
+        .iter()
+        .find(|plan| plan.id == config_migration::CATEGORY_DEEP_MERGE_MIGRATION_ID)
+        .expect("category plan");
+    let result = execute(plan, &home_dir, false);
+    assert_eq!(result.status, MigrationStatus::Migrated);
+    let document = parse_jsonc(&target);
+    assert_eq!(
+        document["categories"],
+        json!({ "deep": { "model": "legacy/low" } })
+    );
+    assert_eq!(
+        document["_migrations"],
+        json!([
+            "2026-09-category-deep-split",
+            config_migration::CATEGORY_DEEP_MERGE_MIGRATION_ID
+        ])
+    );
+}
