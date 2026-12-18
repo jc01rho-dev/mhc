@@ -178,6 +178,36 @@ struct State {
     retired: Vec<tokio::task::JoinHandle<()>>,
     entries: Vec<serde_json::Value>,
 }
+/// senpi `(await sessionManager.buildSessionContext()).messages`, shared by `session_start` and a
+/// ping that fires before any turn ended: the host agent's live messages when it holds them, else
+/// the context the host builds itself, else a projection of every session entry.
+fn build_context_agent_messages(
+    session_manager: &dyn SessionManager,
+) -> Result<Vec<AgentMessage>, ExtensionFailure> {
+    if let Some(messages) = session_manager.get_context_agent_messages() {
+        return Ok(messages);
+    }
+    // PERF-DIVERGENCE(senpi cache-keepalive): same `buildSessionContext().messages`, but built by the host from its own view instead of from a copy of every session entry.
+    let messages = session_manager.build_context_messages().unwrap_or_else(|| {
+        let entries = session_manager
+            .get_entries()
+            .into_iter()
+            .map(|entry| entry.data)
+            .collect::<Vec<_>>();
+        maho_core::session_manager::build_session_context(
+            &entries,
+            session_manager.get_leaf_id().as_deref(),
+        )
+        .messages
+    });
+    messages
+        .into_iter()
+        .map(|value| {
+            serde_json::from_value::<AgentMessage>(value)
+                .map_err(|error| ExtensionFailure::new(error.to_string()))
+        })
+        .collect()
+}
 async fn retire(tasks: Vec<tokio::task::JoinHandle<()>>) {
     for task in tasks {
         let _result = task.await;
@@ -356,34 +386,11 @@ fn arm(
         // before any turn this session ran builds the context when it fires instead of holding a copy.
         let messages = match request.1 {
             Some(messages) => messages,
-            None => match ctx.session_manager.get_context_agent_messages() {
-                Some(messages) => messages,
-                None => {
-                    let entries = ctx
-                        .session_manager
-                        .get_entries()
-                        .into_iter()
-                        .map(|entry| entry.data)
-                        .collect::<Vec<_>>();
-                    let built = maho_core::session_manager::build_session_context(
-                        &entries,
-                        ctx.session_manager.get_leaf_id().as_deref(),
-                    );
-                    match built
-                        .messages
-                        .into_iter()
-                        .map(serde_json::from_value::<AgentMessage>)
-                        .collect::<Result<Vec<_>, _>>()
-                    {
-                        Ok(messages) => messages,
-                        Err(error) => {
-                            request
-                                .2
-                                .ui
-                                .notify(&error.to_string(), NotificationType::Error);
-                            return;
-                        }
-                    }
+            None => match build_context_agent_messages(ctx.session_manager.as_ref()) {
+                Ok(messages) => messages,
+                Err(error) => {
+                    request.2.ui.notify(&error.message, NotificationType::Error);
+                    return;
                 }
             },
         };
@@ -616,38 +623,7 @@ impl Extension for CacheKeepalive {
                             _ => {}
                         }
                         let restored = if kind == EventKind::SessionStart {
-                            if let Some(messages) = ctx.session_manager.get_context_agent_messages()
-                            {
-                                Some(Ok(messages))
-                            } else {
-                                // PERF-DIVERGENCE(senpi cache-keepalive): same `buildSessionContext().messages`, but built by the host from its own view instead of from a copy of every session entry.
-                                let messages = ctx
-                                    .session_manager
-                                    .build_context_messages()
-                                    .unwrap_or_else(|| {
-                                        let entries = ctx
-                                            .session_manager
-                                            .get_entries()
-                                            .into_iter()
-                                            .map(|entry| entry.data)
-                                            .collect::<Vec<_>>();
-                                        maho_core::session_manager::build_session_context(
-                                            &entries,
-                                            ctx.session_manager.get_leaf_id().as_deref(),
-                                        )
-                                        .messages
-                                    });
-                                Some(
-                                    messages
-                                        .into_iter()
-                                        .map(|value| {
-                                            serde_json::from_value::<AgentMessage>(value).map_err(
-                                                |error| ExtensionFailure::new(error.to_string()),
-                                            )
-                                        })
-                                        .collect::<Result<Vec<_>, _>>(),
-                                )
-                            }
+                            Some(build_context_agent_messages(ctx.session_manager.as_ref()))
                         } else {
                             None
                         };
