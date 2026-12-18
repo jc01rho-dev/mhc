@@ -2881,8 +2881,9 @@ impl DefaultPackageManager<'_> {
                     Some(SkillDiscoveryMode::Agents),
                 ));
             }
-            // The pinned legacy .pi discovery is independent of the current config-dir trust gate.
-            if legacy != project_base {
+            // The legacy .pi folder belongs to the checkout like the config folder: the pinned
+            // senpi discovers it only for a trusted project (`projectTrusted && ...`).
+            if trusted && legacy != project_base {
                 locations.push((legacy, SourceScope::Project, None));
             }
             locations.push((agent_dir, SourceScope::User, None));
