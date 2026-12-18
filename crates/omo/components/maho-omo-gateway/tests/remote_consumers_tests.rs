@@ -910,7 +910,7 @@ async fn thread_create_on_unrouted_device_unloads_session_sends_no_prompt_and_re
 
         let first = run_tool(&component, "thread_create", args.clone()).await;
         assert_eq!(first["kind"], "error", "{first}");
-        assert_eq!(first["error"]["code"], "host_unavailable");
+        assert_eq!(first["error"]["code"], "device_unavailable");
         assert_eq!(first["error"]["details"]["device"], "b");
         assert_eq!(first["error"]["details"]["reason"], "route_unlisted");
         assert_eq!(first["error"]["details"]["created"], false);
@@ -960,7 +960,7 @@ async fn thread_create_on_unrouted_device_with_no_routing_id_reports_no_routing_
         )
         .await;
         assert_eq!(result["kind"], "error", "{result}");
-        assert_eq!(result["error"]["code"], "host_unavailable");
+        assert_eq!(result["error"]["code"], "device_unavailable");
         assert_eq!(result["error"]["details"]["created"], true);
         assert_eq!(result["error"]["details"]["reason"], "route_unlisted");
         assert_eq!(result["error"]["details"]["unload"], "no_routing_id");
@@ -1082,7 +1082,7 @@ async fn thread_create_unrouted_with_worktree_removes_worktree_only_after_confir
         )
         .await;
         assert_eq!(result["kind"], "error", "{result}");
-        assert_eq!(result["error"]["code"], "host_unavailable");
+        assert_eq!(result["error"]["code"], "device_unavailable");
         assert_eq!(result["error"]["details"]["created"], false);
         assert!(result["error"]["details"].get("worktree").is_none());
         assert_eq!(git_branch_list(&repo, "far-unrouted"), "");
@@ -1165,7 +1165,7 @@ async fn thread_create_unrouted_with_worktree_removes_worktree_only_after_confir
         )
         .await;
         assert_eq!(result["kind"], "error", "{result}");
-        assert_eq!(result["error"]["code"], "host_unavailable");
+        assert_eq!(result["error"]["code"], "device_unavailable");
         assert!(
             result["error"]["message"]
                 .as_str()
@@ -1765,7 +1765,7 @@ async fn thread_create_same_key_recovery_14569_keeps_worktree_first_cause_and_un
         assert_eq!(first["error"]["code"], "idempotency_uncertain", "{first}");
 
         let second = run_tool(&component, "thread_create", args.clone()).await;
-        assert_eq!(second["error"]["code"], "host_unavailable", "{second}");
+        assert_eq!(second["error"]["code"], "device_unavailable", "{second}");
         assert_eq!(second["error"]["details"]["reason"], "route_unlisted");
         assert_eq!(second["error"]["details"]["created"], false);
         let unloads = rpc_commands(&daemon, "unload_session");

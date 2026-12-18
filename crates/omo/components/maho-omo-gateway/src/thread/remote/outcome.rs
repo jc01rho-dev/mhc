@@ -247,7 +247,7 @@ pub fn command_not_ready(outcome: &CommandOutcome) -> Option<&str> {
 
 fn not_ready_failure(device: &str, cause: &str) -> ThreadToolFailure {
     thread_tool_failure(
-        "host_unavailable",
+        "device_unavailable",
         format!("Device {device} did not take the command now ({cause}); nothing ran there."),
         if cause == "daemon_unavailable" {
             "Start omo on that device, then retry."
@@ -288,7 +288,7 @@ pub fn endpoint_outcome_failure(
     if matches!(outcome, RemoteCommandOutcome::Refused { reason, .. } if reason == "route_unlisted")
     {
         return Box::new(thread_tool_failure(
-            "host_unavailable",
+            "device_unavailable",
             format!(
                 "Device {device} no longer lists the engine it named (route_unlisted); nothing was sent there."
             ),
@@ -316,7 +316,7 @@ pub const ROUTE_UNLISTED: &str = "route_unlisted";
 pub fn undispatched(failure: &ThreadToolFailure) -> bool {
     matches!(
         failure.code.as_str(),
-        "overloaded" | "host_unavailable" | "not_resumable"
+        "overloaded" | "device_unavailable" | "not_resumable"
     ) && failure
         .details
         .as_ref()
@@ -362,7 +362,7 @@ pub fn relay_outcome_failure(
     }
     if raw_reason == AGENTD_REFUSAL.reason {
         return Box::new(thread_tool_failure(
-            "host_unavailable",
+            "device_unavailable",
             format!(
                 "Device {device} is not configured for agentd, so this op cannot be reached; the relay does not serve it."
             ),
@@ -399,13 +399,13 @@ pub fn relay_outcome_failure(
             Some(json!({ "device": device, "reason": reason })),
         )),
         "host_detached" => Box::new(thread_tool_failure(
-            "host_unavailable",
+            "device_unavailable",
             format!("Device {device} is not attached to the relay."),
             "Retry when that device is signed in and online.",
             Some(json!({ "device": device, "reason": reason })),
         )),
         "no_primary_endpoint" => Box::new(thread_tool_failure(
-            "host_unavailable",
+            "device_unavailable",
             format!(
                 "Device {device} does not list its own engine, so nothing was opened (no_primary_endpoint)."
             ),
@@ -417,7 +417,7 @@ pub fn relay_outcome_failure(
             })),
         )),
         r if UNANSWERED_REMOTE_REASONS.contains(&r) => Box::new(thread_tool_failure(
-            "host_unavailable",
+            "device_unavailable",
             format!("Device {device} did not answer ({reason}); this call changed nothing there."),
             "Retry; nothing needs to be checked first.",
             Some(json!({ "device": device, "reason": reason })),
@@ -621,7 +621,7 @@ pub fn outcome_failure(
             ),
         },
         "not delivered: never_sent" | "not confirmed" => remote_failure(
-            "host_unavailable",
+            "device_unavailable",
             format!("{} did not answer; nothing was sent", address.device),
             "Start this device's device service (mhc remote daemon) and retry.",
             None,
@@ -1053,10 +1053,10 @@ mod tests {
     // #14358: a cause that passes on its own (an attach the device does not count even after this device re-attached,
     // no omo engine up there) is a retry, never an "update omo" unsupported device.
     #[test]
-    fn an_engine_capability_missing_refusal_naming_a_transient_cause_is_host_unavailable() {
+    fn an_engine_capability_missing_refusal_naming_a_transient_cause_is_device_unavailable() {
         for cause in ["attach_required", "daemon_unavailable"] {
             let failure = relay_outcome_failure(&capability_missing(Some(cause)), "b");
-            assert_eq!(failure.code.as_str(), "host_unavailable");
+            assert_eq!(failure.code.as_str(), "device_unavailable");
             assert_eq!(
                 failure.details,
                 Some(
@@ -1102,7 +1102,7 @@ mod tests {
                 "start",
                 None,
             );
-            assert_eq!(failure["error"]["code"], "host_unavailable");
+            assert_eq!(failure["error"]["code"], "device_unavailable");
             assert_eq!(
                 failure["error"]["details"],
                 json!({ "device": "b", "reason": "engine_capability_missing", "cause": cause })
