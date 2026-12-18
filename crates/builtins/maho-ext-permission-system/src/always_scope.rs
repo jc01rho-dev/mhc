@@ -130,6 +130,7 @@ mod tests {
             .iter()
             .map(|pattern| Rule {
                 preset: false,
+                narrow_only: false,
                 permission: "fetch_fixture".into(),
                 pattern: pattern.clone(),
                 action: Action::Allow,
