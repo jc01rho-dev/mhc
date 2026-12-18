@@ -210,9 +210,10 @@ mod tests {
     async fn falls_back_to_second_port_when_the_holder_will_not_let_go() {
         let (held, primary) = stubborn_listener().await;
         let signal = AbortController::new().signal();
-        let (fallback_guard, fallback) = stubborn_listener().await;
-        drop(fallback_guard);
-        let ports = [primary, fallback];
+        // Port 0 lets the OS pick a free fallback port at bind time; reserving and
+        // releasing a fixed port here races other test processes during the
+        // primary's retry window.
+        let ports = [primary, 0];
         let (login, ()) = tokio::time::timeout(Duration::from_secs(6), async {
             tokio::join!(
                 start_chat_gpt_callback(HOST, "next", &signal, Some(&ports)),
@@ -222,6 +223,9 @@ mod tests {
         .await
         .unwrap();
         let login = login.unwrap().unwrap();
+        let url = url::Url::parse(&login.redirect_uri).unwrap();
+        let fallback = url.port().unwrap();
+        assert_ne!(fallback, primary);
         assert_eq!(
             login.redirect_uri,
             format!("http://localhost:{fallback}/auth/callback")
