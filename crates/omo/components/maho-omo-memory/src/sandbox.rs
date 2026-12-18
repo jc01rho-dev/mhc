@@ -522,7 +522,7 @@ mod tests {
         assert_eq!(memory_root_of(Path::new("/tmp/x/repo")), None);
         assert_eq!(
             omo_home_of(&root.join("agents/agent")),
-            Some(root.to_path_buf())
+            Some(PathBuf::from("/home/p/.omo"))
         );
         assert_eq!(omo_home_of(Path::new("/tmp/agent")), None);
         let win = BTreeMap::from([
