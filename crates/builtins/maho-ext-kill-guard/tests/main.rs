@@ -670,3 +670,41 @@ async fn bash_input_hook_refuses_meta_bytes_under_the_c_locale_and_judges_text_u
 
     h.shutdown().await;
 }
+
+/// The judgement runs on tokio's blocking pool when the command names a kill (upstream judges it
+/// inline on the event loop). The verdict must not change with the thread it runs on. The commands
+/// below are decided from their text alone, so the comparison cannot race a live process table.
+#[tokio::test(flavor = "current_thread")]
+async fn kill_commands_judged_on_the_blocking_pool_keep_the_inline_verdict() {
+    use maho_core::kill_guard::{
+        KillGuardShell, KillGuardVantage, KillGuardVerdict, host_kill_guard_context, judge_command,
+    };
+
+    let h = ExtHarness::start(None, None).await;
+    let context = host_kill_guard_context(KillGuardVantage::FreshSession, KillGuardShell::Bash);
+    let mut refused_any = false;
+    for (command, expected_refusal) in [
+        ("kill -9 -1", true),
+        ("kill -1", true),
+        (REPORTER, true),
+        ("echo kill -9 -1", false),
+        ("kill -0 12345", false),
+        ("docker kill web", false),
+        ("echo ok", false),
+    ] {
+        let inline = match judge_command(command, &context) {
+            KillGuardVerdict::Refuse { message, .. } => Some(message),
+            KillGuardVerdict::Allow | KillGuardVerdict::Defer { .. } => None,
+        };
+        assert_eq!(inline.is_some(), expected_refusal, "{command}");
+        refused_any |= inline.is_some();
+        let hooked = h
+            .call("bash", json!({ "command": command }))
+            .await
+            .expect("call ok");
+        assert_eq!(hooked, inline, "{command}");
+    }
+    // The blocking-pool branch only runs for a command naming a kill; keep it covered.
+    assert!(refused_any);
+    h.shutdown().await;
+}

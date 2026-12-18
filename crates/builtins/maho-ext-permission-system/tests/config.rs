@@ -3,6 +3,7 @@ use serde_json::json;
 fn rule(permission: &str, pattern: &str, action: Action) -> Rule {
     Rule {
         preset: false,
+        narrow_only: false,
         permission: permission.into(),
         pattern: pattern.into(),
         action,
@@ -12,6 +13,7 @@ fn rule(permission: &str, pattern: &str, action: Action) -> Rule {
 fn preset_rule(permission: &str, pattern: &str, action: Action) -> Rule {
     Rule {
         preset: true,
+        narrow_only: false,
         ..rule(permission, pattern, action)
     }
 }

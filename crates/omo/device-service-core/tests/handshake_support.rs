@@ -177,6 +177,43 @@ pub(crate) fn fake_owner(
                         ok_response(&id, json!({ "batch_id": "batch" }))
                     }
                 }
+                Some("sessions.list") if request["filter"]["device"] == "stall" => {
+                    let answer = ok_response(&id, json!({ "query_id": "query-stall" }));
+                    let started = event_message("test.listing_started", json!({}));
+                    for line in [answer, started] {
+                        write
+                            .write_all(&encode_line(&line).expect("line"))
+                            .await
+                            .expect("write");
+                    }
+                    continue;
+                }
+                Some("sessions.list") => {
+                    let query_id = "query-list";
+                    let mut round = json!({ "query_id": query_id, "state": "done", "devices": { "dev-1": "answered" } });
+                    if request["unlisted"] == true {
+                        round["unlisted"] = json!({ "dev-1": 3 });
+                    }
+                    let lines = [
+                        ok_response(&id, json!({ "query_id": query_id })),
+                        event_message(
+                            "sessions.listing_begin",
+                            json!({ "query_id": query_id, "revision": 1 }),
+                        ),
+                        event_message(
+                            "sessions.listing_end",
+                            json!({ "query_id": query_id, "revision": 1, "incomplete": [] }),
+                        ),
+                        event_message("sessions.round", round),
+                    ];
+                    for line in lines {
+                        write
+                            .write_all(&encode_line(&line).expect("line"))
+                            .await
+                            .expect("write");
+                    }
+                    continue;
+                }
                 Some("session.read") if request["attach"] == "stall" => {
                     let answer = ok_response(&id, json!({ "query_id": "query-1" }));
                     let started = event_message("test.read_started", json!({}));

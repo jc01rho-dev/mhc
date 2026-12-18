@@ -391,16 +391,24 @@ impl Extension for KillGuardExtension {
             EventKind::ToolCall,
             Arc::new(move |event, ctx| {
                 let state = Arc::clone(&tool_state);
-                let result = (|| -> Result<EventResult, ExtensionFailure> {
+                // What the call is judged on, or `None` when it is not judged. Everything that needs
+                // the event, the session and the shared state is read here, before the future moves
+                // them.
+                enum Pending {
+                    /// A refusal already decided before any process table is read.
+                    Refused(ToolCallEventResult),
+                    Command(String),
+                }
+                let pending = (|| -> Result<Option<Pending>, ExtensionFailure> {
                     let enabled = state
                         .lock()
                         .map_err(|error| ExtensionFailure::new(error.to_string()))?
                         .enabled;
                     if !enabled {
-                        return Ok(EventResult::None);
+                        return Ok(None);
                     }
                     let ExtensionEvent::ToolCall(call) = event else {
-                        return Ok(EventResult::None);
+                        return Ok(None);
                     };
                     if call.tool_name == "bash_input" {
                         // Each submitted line runs, each line break a command separator; a refused call writes nothing.
@@ -410,25 +418,46 @@ impl Extension for KillGuardExtension {
                             ctx.session_env(),
                         );
                         if let Some(refused) = meta_bytes {
-                            return Ok(EventResult::ToolCall(refused));
+                            return Ok(Some(Pending::Refused(refused)));
                         }
                         let Some(lines) = plain_submitted_lines(&call.input) else {
-                            return Ok(EventResult::None);
+                            return Ok(None);
                         };
                         if lines.is_empty() {
-                            return Ok(EventResult::None);
+                            return Ok(None);
                         }
-                        let joined = lines.join("\n");
-                        return Ok(
-                            refusal(&joined).map_or(EventResult::None, EventResult::ToolCall)
-                        );
+                        return Ok(Some(Pending::Command(lines.join("\n"))));
                     }
-                    let Some(command) = command_of(&call.tool_name, &call.input) else {
-                        return Ok(EventResult::None);
-                    };
-                    Ok(refusal(command).map_or(EventResult::None, EventResult::ToolCall))
+                    Ok(command_of(&call.tool_name, &call.input)
+                        .map(|command| Pending::Command(command.to_owned())))
                 })();
-                Box::pin(async move { result })
+                Box::pin(async move {
+                    let command = match pending? {
+                        None => return Ok(EventResult::None),
+                        Some(Pending::Refused(refused)) => {
+                            return Ok(EventResult::ToolCall(refused));
+                        }
+                        Some(Pending::Command(command)) => command,
+                    };
+                    // PERF-DIVERGENCE(crates/builtins/maho-ext-kill-guard/src/lib.rs): upstream judges
+                    // the command inline on the runtime thread; the judgement (a /proc scan or
+                    // `ps -A`, plus `pgrep` runs with a deadline each) runs on tokio's blocking pool
+                    // and is awaited, so the single runtime thread keeps drawing the TUI. The verdict
+                    // still comes from a fresh read of the table.
+                    let refused = if maho_core::kill_guard::command_may_name_kill(&command) {
+                        match tokio::task::spawn_blocking(move || refusal(&command)).await {
+                            Ok(refused) => refused,
+                            Err(error) if error.is_panic() => {
+                                std::panic::resume_unwind(error.into_panic())
+                            }
+                            Err(error) => return Err(ExtensionFailure::new(error.to_string())),
+                        }
+                    } else {
+                        // `judge_command` allows a command without "kill" before it reads anything.
+                        refusal(&command)
+                    };
+                    Ok(refused.map_or(EventResult::None, EventResult::ToolCall))
+                })
             }),
         );
     }

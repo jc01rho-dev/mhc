@@ -177,7 +177,7 @@ impl SessionControl for RelayControl {
                     .map(|entry| relay_address_entry(entry, &[]))
                     .collect()),
                 Err(error) => Err(refuse(
-                    "host_unavailable",
+                    "device_unavailable",
                     "The target device's thread names could not be listed.",
                     "Retry when the device service is reachable.",
                     Some(json!({ "device": device, "reason": error })),

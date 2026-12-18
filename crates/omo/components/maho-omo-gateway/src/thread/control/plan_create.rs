@@ -347,7 +347,7 @@ pub async fn plan_create(
                     Err(err) if err.code != "alias_not_found" => {
                         if value.thread.is_some() || !err.signed_out() {
                             let code = if err.signed_out() {
-                                "host_unavailable"
+                                "device_unavailable"
                             } else {
                                 err.code.as_str()
                             };
@@ -365,7 +365,7 @@ pub async fn plan_create(
             } else {
                 if value.thread.is_some() {
                     return CreatePlan::done(error_json(thread_tool_failure(
-                        "host_unavailable",
+                        "device_unavailable",
                         "Thread aliases need the account's alias registry, which this device cannot reach.",
                         "Create or address the thread by its id; retry the alias later.",
                         None,
@@ -449,7 +449,7 @@ pub async fn plan_create(
                             }
                             Err(ControlError::Transport(message)) => {
                                 return CreatePlan::done(error_json(thread_tool_failure(
-                                    "host_unavailable",
+                                    "device_unavailable",
                                     message,
                                     "Retry when that device answers.",
                                     None,
@@ -583,7 +583,7 @@ pub async fn plan_create(
     } else {
         if value.device.is_some() || (value.alias.is_some() && value.thread.is_some()) {
             return CreatePlan::done(error_json(thread_tool_failure(
-                "host_unavailable",
+                "device_unavailable",
                 "Aliases and other devices need this device signed in to the account's device service.",
                 "Sign in, or create the thread on this device without an alias.",
                 None,
