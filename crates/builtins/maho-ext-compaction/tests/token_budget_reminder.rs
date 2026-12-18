@@ -149,3 +149,44 @@ fn persisted_epoch_is_the_last_compaction_and_ignores_earlier_notices() {
     other.push(entry("n4", "custom", serde_json::json!({})));
     assert!(!get_persisted_reminder_epoch(&other).delivered);
 }
+// lat-turn/F5a: `before_agent_start` reads the epoch from `get_branch_tail(0, <compaction>)`, the
+// branch back to its newest compaction (the whole branch without one), instead of the whole branch.
+#[test]
+fn persisted_epoch_of_the_compaction_tail_matches_the_whole_branch() {
+    let typed = |id: &str, kind: &str, epoch: Option<&str>| {
+        let mut data = serde_json::json!({ "type": kind });
+        if let Some(epoch) = epoch {
+            data["details"] = serde_json::json!({ "tokenBudgetReminderEpoch": epoch });
+        }
+        entry(id, kind, data)
+    };
+    let branches = [
+        vec![
+            typed("u", "message", None),
+            typed("n", "custom_message", Some("initial")),
+        ],
+        vec![
+            typed("n1", "custom_message", Some("initial")),
+            typed("c1", "compaction", None),
+            typed("u", "message", None),
+        ],
+        vec![
+            typed("c1", "compaction", None),
+            typed("n1", "custom_message", Some("c1")),
+            typed("c2", "compaction", None),
+            typed("n2", "custom_message", Some("c2")),
+        ],
+    ];
+    for branch in branches {
+        let start = branch
+            .iter()
+            .rposition(|entry| {
+                entry.data.get("type").and_then(serde_json::Value::as_str) == Some("compaction")
+            })
+            .unwrap_or(0);
+        assert_eq!(
+            get_persisted_reminder_epoch(&branch[start..]),
+            get_persisted_reminder_epoch(&branch)
+        );
+    }
+}

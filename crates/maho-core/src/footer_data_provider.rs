@@ -117,12 +117,14 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 }
 
 /// The files a reftable branch switch rewrites: HEAD and the `tables.list` of the shared and the
-/// worktree's own reftable stacks (senpi watches the shared one).
+/// worktree's own reftable stacks (senpi watches the shared one). A `tables.list` is stamped by its
+/// contents: every reftable write (a ref update or a compaction) lists a newly named table, while a
+/// rewrite within one mtime tick can keep its modification time and length.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProbeStamp {
     head: Option<FileStamp>,
-    tables: Option<FileStamp>,
-    worktree_tables: Option<FileStamp>,
+    tables: Option<Vec<u8>>,
+    worktree_tables: Option<Vec<u8>>,
 }
 
 impl ProbeStamp {
@@ -130,10 +132,11 @@ impl ProbeStamp {
         let head_path = Path::new(&paths.head_path);
         Self {
             head: file_stamp(head_path),
-            tables: file_stamp(&Path::new(&paths.common_git_dir).join("reftable/tables.list")),
+            tables: std::fs::read(Path::new(&paths.common_git_dir).join("reftable/tables.list"))
+                .ok(),
             worktree_tables: head_path
                 .parent()
-                .and_then(|git_dir| file_stamp(&git_dir.join("reftable/tables.list"))),
+                .and_then(|git_dir| std::fs::read(git_dir.join("reftable/tables.list")).ok()),
         }
     }
 
@@ -372,9 +375,9 @@ impl FooterDataProvider {
     ///
     /// PERF-DIVERGENCE(packages/coding-agent/src/core/footer-data-provider.ts): senpi runs
     /// `git symbolic-ref` when its reftable watchers fire; this port is polled instead, and used to
-    /// spawn git on the UI thread at every footer poll. It now reuses the last probe while HEAD and
-    /// the `reftable/tables.list` files senpi watches keep their modification time and length (a
-    /// branch switch rewrites `tables.list`), and without a `tables.list` for at most
+    /// spawn git on the UI thread at every footer poll. It now reuses the last probe while HEAD keeps
+    /// its modification time and length and the `reftable/tables.list` files senpi watches keep
+    /// their contents (a branch switch lists a new table), and without a `tables.list` for at most
     /// [`GIT_PROBE_MAX_AGE`]. The stamp is read before git runs, so a switch during the probe is
     /// seen at the next poll.
     fn probed_branch(&self) -> Option<String> {
@@ -513,8 +516,14 @@ mod tests {
         let provider = FooterDataProvider::new(&tmp.path().to_string_lossy());
         provider.refresh_branch();
         assert_eq!(provider.git_branch().as_deref(), Some("feature"));
+        // An unchanged stamp answers from the last probe without running git: the planted answer
+        // is what the next poll reports.
+        FooterDataProvider::lock(&provider.git_probe)
+            .as_mut()
+            .expect("the reftable HEAD was probed")
+            .branch = Some("cached".to_owned());
         provider.refresh_branch();
-        assert_eq!(provider.git_branch().as_deref(), Some("feature"));
+        assert_eq!(provider.git_branch().as_deref(), Some("cached"));
         assert!(
             git(&["symbolic-ref", "HEAD", "refs/heads/other"])
                 .status
@@ -522,6 +531,33 @@ mod tests {
         );
         provider.refresh_branch();
         assert_eq!(provider.git_branch().as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn a_probe_without_tables_list_is_reused_only_until_it_ages_out() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        init_repo(tmp.path());
+        std::fs::write(tmp.path().join(".git/HEAD"), "ref: refs/heads/.invalid\n").expect("write");
+        let provider = FooterDataProvider::new(&tmp.path().to_string_lossy());
+        provider.refresh_branch();
+        let probed = provider.git_branch();
+        let plant = |at: std::time::Instant| {
+            let mut probe = FooterDataProvider::lock(&provider.git_probe);
+            let probe = probe.as_mut().expect("the .invalid HEAD was probed");
+            assert!(!probe.stamp.has_tables());
+            probe.branch = Some("cached".to_owned());
+            probe.at = at;
+        };
+        plant(std::time::Instant::now());
+        provider.refresh_branch();
+        assert_eq!(provider.git_branch().as_deref(), Some("cached"));
+        plant(
+            std::time::Instant::now()
+                .checked_sub(GIT_PROBE_MAX_AGE)
+                .expect("an instant one max age ago"),
+        );
+        provider.refresh_branch();
+        assert_eq!(provider.git_branch(), probed);
     }
 }
 

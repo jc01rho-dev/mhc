@@ -14616,6 +14616,118 @@ async fn title_request_overlaps_the_turn_it_titles() {
 }
 
 #[tokio::test]
+async fn a_title_request_no_run_applies_frees_the_slot_for_the_next_turn() {
+    let session = test_session_with_stream_function(false);
+    session.agent.set_model(test_model());
+    route_agent_stream_to_model_runtime(&session);
+    // An abort that ran before the turn started its request leaves that request in the slot; a
+    // settle with no prompt left to title, or a refused turn, must free the slot as it cancels.
+    for (pending, user_aborted) in [(Some("Inspect the workspace"), true), (None, false)] {
+        let job = session
+            .start_session_title("Inspect the workspace")
+            .expect("the turn starts its title request");
+        let controller = job.controller.clone();
+        {
+            let mut state = session.state();
+            state.pending_session_title_prompt = pending.map(str::to_owned);
+            state.session_title_job = Some(job);
+            state.user_aborted = user_aborted;
+        }
+        session.settle_session_title().await;
+        assert!(controller.signal().aborted());
+        assert!(session.state().session_title_abort_controller.is_none());
+    }
+    let job = session
+        .start_session_title("Inspect the workspace")
+        .expect("a later turn starts its own title request");
+    let controller = job.controller.clone();
+    session.state().session_title_job = Some(job);
+    session.cancel_session_title_job();
+    assert!(controller.signal().aborted());
+    assert!(session.state().session_title_abort_controller.is_none());
+    // A cancelled request leaves alone a slot another request holds.
+    let held = session
+        .start_session_title("Inspect the workspace")
+        .expect("the slot is free again");
+    let stale = SessionTitleJob {
+        controller: maho_ai::utils::abort::AbortController::new(),
+        session_id: session.session_id(),
+        generation: tokio::spawn(async { Ok(None) }),
+    };
+    session.discard_session_title_job(stale);
+    assert!(
+        session
+            .state()
+            .session_title_abort_controller
+            .as_ref()
+            .is_some_and(|controller| controller.signal().same_signal(&held.controller.signal()))
+    );
+    session.discard_session_title_job(held);
+    assert!(session.state().session_title_abort_controller.is_none());
+}
+
+#[tokio::test]
+async fn a_settle_payload_is_built_only_for_a_runner_that_receives_it() {
+    let session = test_session();
+    let built = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let settle = |built: Arc<std::sync::atomic::AtomicUsize>| {
+        move || {
+            built.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            maho_ext_api::ExtensionEvent::AgentBeforeSettle {
+                entries: Vec::new(),
+                should_continue: false,
+                context: serde_json::json!({}),
+            }
+        }
+    };
+    let unheard = session
+        .emit_boundary_with(
+            maho_ext_api::EventKind::AgentBeforeSettle,
+            settle(built.clone()),
+        )
+        .await
+        .expect("no runner");
+    assert!(!unheard);
+    assert_eq!(built.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:settle>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::AgentBeforeSettle,
+        vec![Arc::new(|_, _| {
+            Box::pin(async {
+                Ok(maho_ext_api::EventResult::Boundary(
+                    maho_ext_api::BoundaryResult {
+                        entries: None,
+                        should_continue: Some(true),
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let heard = session
+        .emit_boundary_with(
+            maho_ext_api::EventKind::AgentBeforeSettle,
+            settle(built.clone()),
+        )
+        .await
+        .expect("the handler answers");
+    assert!(heard);
+    assert_eq!(built.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn title_failure_is_reported_as_runtime_extension_error() {
     let session = test_session_with_stream_function(false);
     session.agent.set_model(test_model());

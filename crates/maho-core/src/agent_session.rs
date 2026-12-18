@@ -16841,16 +16841,11 @@ impl AgentSession {
                 state.user_aborted,
             )
         };
-        if user_aborted {
-            if let Some(job) = job
-                && !job.controller.signal().aborted()
-            {
-                job.controller.abort(None);
+        // An abort drops the title; a request it raced past still holds the request slot.
+        let Some(first_prompt) = first_prompt.filter(|_| !user_aborted) else {
+            if let Some(job) = job {
+                self.discard_session_title_job(job);
             }
-            return;
-        }
-        let Some(first_prompt) = first_prompt else {
-            // A dropped title (an abort) already cancelled its request.
             return;
         };
         match job {
@@ -16863,13 +16858,26 @@ impl AgentSession {
     /// refused, or a newer turn starts before it reached its `agent_end`.
     fn cancel_session_title_job(&self) {
         let job = self.state().session_title_job.take();
-        // An aborted controller was already taken from the state by the abort that fired it.
-        if let Some(job) = job
-            && !job.controller.signal().aborted()
-        {
-            job.controller.abort(None);
-            self.state().session_title_abort_controller = None;
+        if let Some(job) = job {
+            self.discard_session_title_job(job);
         }
+    }
+
+    /// Cancels a title request no turn will apply and frees the request slot when it still holds
+    /// this request's controller, so a later turn can start its own title.
+    fn discard_session_title_job(&self, job: SessionTitleJob) {
+        let signal = job.controller.signal();
+        {
+            let mut state = self.state();
+            if state
+                .session_title_abort_controller
+                .as_ref()
+                .is_some_and(|controller| controller.signal().same_signal(&signal))
+            {
+                state.session_title_abort_controller = None;
+            }
+        }
+        job.controller.abort(None);
     }
 
     pub async fn generate_session_title_if_needed(&self, prompt: &str) {
