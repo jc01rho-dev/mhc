@@ -839,14 +839,14 @@ fn an_alias_with_no_account_is_only_the_local_name_and_a_given_name_wins() {
     assert_eq!(both["alias_scope"], "local");
 
     let reopening = run(&fixture, json!({ "thread": LOCAL, "alias": "bee" }));
-    assert_eq!(failure_code(&reopening), "host_unavailable");
+    assert_eq!(failure_code(&reopening), "device_unavailable");
 }
 
 #[test]
 fn another_device_a_fork_and_a_worktree_are_refused_before_anything_opens() {
     let fixture = fixture();
     let device = run(&fixture, json!({ "name": "d", "device": "studio" }));
-    assert_eq!(failure_code(&device), "host_unavailable");
+    assert_eq!(failure_code(&device), "device_unavailable");
     let with_device = run(&fixture, json!({ "thread": LOCAL, "device": "b" }));
     assert_eq!(failure_code(&with_device), "invalid_arguments");
     let both = run(&fixture, json!({ "thread": LOCAL, "fork_from": LOCAL }));

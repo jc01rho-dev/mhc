@@ -169,6 +169,48 @@ async fn clamps_explicit_max_tokens_to_remaining_context() {
 }
 
 #[tokio::test]
+async fn omits_even_an_empty_tools_array_on_tool_history_when_the_caller_opts_out() {
+    let model = base_model(&[]);
+    let mut call = assistant(
+        vec![tool_call("t1", "noop", json!({}))],
+        StopReason::ToolUse,
+    );
+    if let maho_ai::types::Message::Assistant(assistant) = &mut call {
+        let assistant = std::sync::Arc::make_mut(assistant);
+        assistant.api = "openai-completions".to_owned();
+        assistant.provider = "openai".to_owned();
+        assistant.model = "gpt-4o-mini".to_owned();
+    }
+    let messages = context(
+        vec![
+            user_message("use the tool"),
+            call,
+            tool_result("t1", vec![text_block("done")]),
+        ],
+        Some(Vec::new()),
+    );
+    let transport = ScriptedTransport::success([chunk(json!({}), Some("stop"))]);
+    let mut options = options("test");
+    options.omit_empty_tools = Some(true);
+
+    let message = finish(&run(&model, &messages, options, transport.clone())).await;
+
+    assert_eq!(message.stop_reason, StopReason::Stop);
+    let payload = transport.last_request().body;
+    let payload = payload.as_object().expect("payload object");
+    assert!(!payload.contains_key("tools"));
+    assert!(!payload.contains_key("tool_choice"));
+    assert_eq!(
+        payload
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(3),
+        "the tool history itself is still replayed"
+    );
+}
+
+#[tokio::test]
 async fn still_emits_tools_empty_for_anthropic_lite_llm_proxy_when_conversation_has_tool_history() {
     let model = base_model(&[]);
     let mut call = assistant(

@@ -559,7 +559,7 @@ async fn a_notice_relayed_without_a_device_service_is_refused_and_takes_its_mark
     let refused = originate_subsession_notice(&child.notices, &outside)
         .await
         .expect_err("no port reaches dev-b");
-    assert!(refused.starts_with("host_unavailable"), "{refused}");
+    assert!(refused.starts_with("device_unavailable"), "{refused}");
     assert!(
         store
             .mark_notice_seen(CHILD, "dlv-2", store.now())

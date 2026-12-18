@@ -1010,6 +1010,8 @@ pub type FetchModels = Arc<
         + Sync,
 >;
 pub type RestoreModels = Arc<dyn Fn(Vec<Model>) -> Result<Vec<Model>, ModelsError> + Send + Sync>;
+/// Each queried provider's id with its auth check, in provider order.
+pub type ProviderAuthChecks = Vec<(String, Option<crate::auth::types::AuthCheck>)>;
 pub type FilterModels = Arc<dyn Fn(Vec<Model>, Option<&Credential>) -> Vec<Model> + Send + Sync>;
 
 /// `ProviderStreams | Partial<Record<TApi, ProviderStreams>>`.
@@ -1897,6 +1899,18 @@ impl Models {
         provider_id: Option<&str>,
         signal: Option<AbortSignal>,
     ) -> Result<Vec<Model>, ModelsError> {
+        self.get_available_with_auth(provider_id, signal)
+            .await
+            .map(|(models, _)| models)
+    }
+
+    /// `get_available` together with the auth check of every queried provider (in provider
+    /// order) from the same pass, so a caller that needs both checks each provider once.
+    pub async fn get_available_with_auth(
+        &self,
+        provider_id: Option<&str>,
+        signal: Option<AbortSignal>,
+    ) -> Result<(Vec<Model>, ProviderAuthChecks), ModelsError> {
         let providers: Vec<Arc<dyn Provider>> = match provider_id {
             Some(id) => self.get_provider(id).into_iter().collect(),
             None => self.get_providers(),
@@ -1916,13 +1930,16 @@ impl Models {
                 }
             });
             let authenticated = futures::future::try_join_all(checks).await?;
-            Ok(authenticated
-                .into_iter()
-                .filter(|(_, _, auth)| auth.is_some())
-                .flat_map(|(provider, credential, _)| {
-                    provider.filter_models(provider.get_models(), credential.as_ref())
-                })
-                .collect())
+            let mut models = Vec::new();
+            let mut auth = Vec::with_capacity(authenticated.len());
+            for (provider, credential, check) in authenticated {
+                if check.is_some() {
+                    models
+                        .extend(provider.filter_models(provider.get_models(), credential.as_ref()));
+                }
+                auth.push((provider.id().to_owned(), check));
+            }
+            Ok((models, auth))
         };
         race_with_abort_signal(available, &signal)
             .await
@@ -2222,6 +2239,36 @@ impl Models {
         signal: Option<AbortSignal>,
     ) -> LogoutStreamLink {
         self.link_logout_signals(provider_id, slot_id, signal)
+    }
+
+    /// `signOutSignal(providerId, slotName)`: the abort signal of the sign-out scope a request resolved
+    /// to `slot_name` (or to no account) belongs to. It aborts when a sign-out covering that request
+    /// starts, before any token is revoked. `None` when the provider cannot revoke a sign-in.
+    ///
+    /// `stream`/`complete` attach it themselves; a caller that dispatches with [`Models::get_auth`]
+    /// attaches it to the request it sends (senpi#8391).
+    pub fn sign_out_signal(
+        &self,
+        provider_id: &str,
+        slot_name: Option<&str>,
+    ) -> Option<AbortSignal> {
+        let can_revoke = self
+            .get_provider(provider_id)
+            .and_then(|provider| provider.auth().and_then(|auth| auth.oauth.clone()))
+            .is_some_and(|oauth| oauth.has_revoke());
+        if !can_revoke {
+            return None;
+        }
+        let mut states = self
+            .inner
+            .oauth_logout
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let state = states.entry(provider_id.to_owned()).or_default();
+        Some(match slot_name {
+            Some(slot) => state.slots.entry(slot.to_owned()).or_default().signal(),
+            None => state.unnamed.signal(),
+        })
     }
 
     fn link_logout_signals<'a>(

@@ -24,8 +24,8 @@ pub mod types;
 pub use harness::env::nodejs::NodeExecutionEnv;
 pub use harness::env::windows_process_tree::{
     WINDOWS_PROCESS_TREE_ROWS, WindowsProcessRow, WindowsTreeKillPlan, WindowsTreeKillRefusal,
-    list_windows_process_rows_sync, parse_windows_process_tree_rows, windows_tree_kill_args,
-    windows_tree_kill_plan,
+    list_windows_process_rows_sync, parse_windows_process_tree_rows, windows_taskkill_args,
+    windows_tree_kill_args, windows_tree_kill_plan,
 };
 
 pub use agent::{

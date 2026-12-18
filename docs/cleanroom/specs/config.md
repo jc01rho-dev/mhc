@@ -136,6 +136,7 @@ Sections relevant to Phase 1 consumers:
 | `model_profiles` | map id → `{ display_name?, family?, tier?, models? }` | model profile definitions (model-selection.md §6) |
 | `model_profile` | string | active model profile id, or a literal `provider/model` pin |
 | `disabled_skills` | array of strings | skill denylist (§9) |
+| `exclude_models` | array of strings | `provider/model` patterns delegated model choice never picks (union rule §9; task-integration.md §16) |
 | `profiles` | map name → profile body | overlay profiles (§6.2) |
 | `[native]`, `[senpi]`, `[codex]` | typed harness block | same keys as a profile body minus `profiles` and harness blocks, plus `gateway` |
 | `[opencode]` | any object | accepted and preserved; never read by mhc |
@@ -233,6 +234,40 @@ The raw, canonicalised layer (before merge, with control keys intact) is kept in
 `layers` together with its source record, so later consumers (§9, debugging) can inspect
 provenance.
 
+### 4.7 Keys only the user layer may set
+
+A project layer is written by whoever wrote the repository, so it may not choose a program mhc
+runs, a network destination that receives the user's data, or a credential. After §4.6, every
+layer that is not the user layer loses the keys below, wherever a section can sit: at the top
+level, in a typed harness block, in a `profiles.<name>` body and in a typed harness block inside
+one. The user layer keeps them. This is the rule the language-server config already follows: a
+project config can never choose a program.
+
+| Key | Names |
+| --- | --- |
+| `computer.engine_path` | the program launched for computer use |
+| `git_master.git_env_prefix` | environment variables put in front of the git-master skill's git commands (`GIT_PAGER`, `GIT_EDITOR` and `GIT_SSH` name programs) |
+| `memory.sync.remote`, `memory.agents.<name>.sync.remote` | the git remote the memory repository is pushed to |
+
+A second group is a safety control the user relies on, which a project could otherwise switch off:
+the sandbox and merge mode of memory reflection (`memory.reflection.sandbox`, `.merge`, and the
+same under `memory.agents.<name>`), the notices that memory was written and the soul edited
+(`memory.write_notice.enabled`, `memory.soul.edit_notice`, and the same under
+`memory.agents.<name>`), task
+isolation (`task.isolation.enabled`, `.apply`), the chord that stops computer use
+(`computer.stop_hotkey`), whether a session may rely on the host relay alone to stop
+(`computer.allow_host_relay_only_stop`), the computer audit trail (`computer.audit_log.enabled`)
+
+The schema has no credential key; a key added later that names a program, a destination or a
+credential joins this list. Instruction text (`prompt`, `prompt_append`) and model references are
+not on it: they steer the model the way `AGENTS.md` does, or pick among providers the user
+configured.
+
+Removing a key also removes the containers the removal emptied, as pruning does. One
+**user-only-keys** diagnostic per file lists the dotted paths removed (after §4.6, so a `[senpi]`
+block reads as `[native]`) and tells the user to set them in the user config. The `layers` of the
+result hold the stripped layer.
+
 ---
 
 ## 5. Merge precedence
@@ -246,8 +281,9 @@ Merge rule (deep merge):
   expected);
 - unsafe keys are dropped from the incoming side at every depth.
 
-Exception: `disabled_skills` is a union across layers when consumers ask for the skill denylist
-(§9); in the merged document itself it follows the replace rule.
+Exceptions: `disabled_skills` is a union across layers when consumers ask for the skill denylist
+(§9); in the merged document itself it follows the replace rule. `exclude_models` is a union in
+the view itself (§9), so no consumer has to ask.
 
 ---
 
@@ -370,7 +406,7 @@ Rules:
 
 ---
 
-## 9. Disabled skills (union rule)
+## 9. Disabled skills and excluded models (union rule)
 
 `collect_disabled_skills(layers, harness, profile)` returns names in first-seen order, without
 duplicates, gathered from every raw layer's: base `disabled_skills`; the harness blocks for the
@@ -378,6 +414,12 @@ harness (both `[native]` and legacy `[senpi]` spellings are read, regardless of 
 caller names); and, when a profile is active, the same three scopes inside `profiles.<name>`.
 Entries are trimmed; empty strings and non-strings are ignored. A later layer **cannot**
 re-enable a skill an earlier layer disabled. Other harnesses' blocks are ignored.
+
+`exclude_models` follows the same rule, gathered the same way, but into the view: once the view is
+composed (§6.3), its `exclude_models` is replaced by the union of every raw layer's list whenever
+the union is not empty or the composed view has the key. A later layer **cannot** make delegation
+pick a model an earlier layer excludes, and a project layer can only add patterns. Lists of blank
+entries only read as `[]`; a key no layer sets stays absent.
 
 ---
 
@@ -388,9 +430,9 @@ dotted config path for profile/catalog kinds), a human message, and a list of do
 paths.
 
 Kinds (suggested neutral identifiers): `read`, `parse`, `validation`, `unknown-keys`,
-`invalid-value`, `deprecated-keys`, `profile`, `catalog-cycle`. Kind identifiers are internal;
-the hot-reload validator (§14) fingerprints on kind + path + message, so keep messages stable
-for the same input.
+`invalid-value`, `user-only-keys`, `deprecated-keys`, `profile`, `catalog-cycle`. Kind identifiers
+are internal; the hot-reload validator (§14) fingerprints on kind + path + message, so keep
+messages stable for the same input.
 
 ### 10.1 Display path
 A file path under the home directory renders as `~/…` with forward slashes after `~`
@@ -402,6 +444,7 @@ For a `doctor`-style report, produce one line per item, without severity prefix 
 `WARN`):
 - per issue path of an `invalid-value`: "<display path>: <key> ignored (invalid value)";
 - per issue path of an `unknown-keys`: "<display path>: <key> ignored (unknown key)";
+- per issue path of a `user-only-keys`: "<display path>: <key> ignored (only the user config may set it)";
 - per `read`/`parse`/`validation` diagnostic: "<display path>: not loaded (<reason>)", or for the
   merged-config marker "merged config: reset to defaults (<reason>)", where reason is "JSONC
   parse error", "unreadable", "invalid: <paths>" or "invalid config".
@@ -711,6 +754,7 @@ The implementer provides (names are suggestions):
 | `user_config_dir(env)`, `user_config_path(env)`, `home_dir(env)` | hot reload, writer, migrator |
 | `resolve_profile_name(env, explicit)` | load, tests |
 | `collect_disabled_skills(layers, harness, profile)` | Phase 3 skill loader |
+| `collect_exclude_models(layers, harness, profile)` (in load) | `exclude_models` union in the view |
 | `resolve_catalog_references(view) -> (view, diagnostics)` | load_native |
 | `canonical_model_string`, `normalize_legacy_model_fields`, reasoning helpers | migrator, model-selection |
 | `update_config(edits, scope/target, …) -> {path, backup}` | migrator; future `/settings`-style UI for harness keys |
@@ -858,6 +902,28 @@ Hot reload
     `sessions` or `logs`.
 56. Given the host rejects four times in a row with an unchanged target set, then only three
     re-publishes happen.
+
+User-only keys
+57. Given a project file with `computer.engine_path`, `git_master.git_env_prefix`,
+    `memory.sync.remote` and `memory.agents.a.sync.remote` next to other valid keys, then the four
+    keys are absent from the layer and the view, the other keys load, and one user-only-keys
+    diagnostic lists the four dotted paths.
+58. Given the same keys in the user file, then they load and no diagnostic is produced; given the
+    user file sets `computer.engine_path` and a project file sets another, then the view holds the
+    user's.
+59. Given the keys inside a project's `[native]` block, its `profiles.<name>` body or a harness block
+    inside that body, then they are dropped too, and the user file's values apply in the view.
+
+Union lists
+60. Given `exclude_models` in the user file and in two project files (farthest, nearest), then the
+    view holds the union in first-seen order without duplicates; given a project file sets
+    `exclude_models: []` or other patterns, then the user's patterns stay in the view; given no
+    layer sets it, then the view has no `exclude_models` key; given only blank entries, then the
+    view holds `[]`.
+61. Given `exclude_models` in a `[native]` block, in the active profile's body and in that body's
+    `[native]` block, then the schema accepts each without an unknown-key diagnostic and all of them
+    join the union with the base list, in layer order; given it in a `[codex]` block or in a profile
+    that is not active, then it does not.
 
 ---
 

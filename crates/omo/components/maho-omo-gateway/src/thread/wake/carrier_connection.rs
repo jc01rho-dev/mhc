@@ -30,7 +30,7 @@ pub type CarrierConnect =
     Arc<dyn Fn() -> Result<Arc<dyn CarrierHostConnection>, String> + Send + Sync>;
 
 /// The engine host answered no request because it is not there.
-pub const HOST_UNAVAILABLE: &str = "host_unavailable";
+pub const DEVICE_UNAVAILABLE: &str = "device_unavailable";
 
 /// The connection was closed before this frame could be asked.
 pub const CONNECTION_CLOSED: &str = "the engine host closed the carrier's connection";
@@ -80,7 +80,7 @@ mod host_connection {
             std::thread::Builder::new()
                 .name("carrier-host".to_owned())
                 .spawn(move || serve(serving_socket, agent_dir, timeout_ms, inbox))
-                .map_err(|error| format!("{HOST_UNAVAILABLE}:{socket}:{error}"))?;
+                .map_err(|error| format!("{DEVICE_UNAVAILABLE}:{socket}:{error}"))?;
             Ok(Arc::new(Self {
                 jobs: Mutex::new(Some(outbox)),
                 listeners: Arc::default(),
@@ -200,7 +200,7 @@ mod host_connection {
             .map_err(|error| failure(socket, &error))
     }
 
-    /// A host that is not there is `host_unavailable:<socket>`, the failure the carrier counts as unreachable; a host
+    /// A host that is not there is `device_unavailable:<socket>`, the failure the carrier counts as unreachable; a host
     /// whose identity is not proven keeps its typed code.
     fn failure(socket: &str, error: &(dyn std::error::Error + Send + Sync + 'static)) -> String {
         if let Some(identity) = error.downcast_ref::<maho_rpc::socket_auth::RpcIdentityError>() {
@@ -209,7 +209,7 @@ mod host_connection {
         match error.downcast_ref::<std::io::Error>() {
             Some(io) => match io.kind() {
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
-                    format!("{HOST_UNAVAILABLE}:{socket}")
+                    format!("{DEVICE_UNAVAILABLE}:{socket}")
                 }
                 _ => io.to_string(),
             },
@@ -255,7 +255,7 @@ pub fn carrier_connect(socket: String, agent_dir: std::path::PathBuf) -> Carrier
 #[cfg(not(unix))]
 pub fn carrier_connect(socket: String, _agent_dir: std::path::PathBuf) -> CarrierConnect {
     Arc::new(move || -> Result<Arc<dyn CarrierHostConnection>, String> {
-        Err(format!("{HOST_UNAVAILABLE}:{socket}"))
+        Err(format!("{DEVICE_UNAVAILABLE}:{socket}"))
     })
 }
 
@@ -376,7 +376,7 @@ mod socket_tests {
     }
 
     #[test]
-    fn a_host_that_is_not_there_is_host_unavailable() {
+    fn a_host_that_is_not_there_is_device_unavailable() {
         let dir = socket_dir("carrier-unavailable");
         let path = dir.join("missing.sock");
         let _ = std::fs::remove_file(&path);
@@ -386,7 +386,7 @@ mod socket_tests {
             .request(json!({ "type": "wake" }))
             .expect_err("no host answers");
         assert!(
-            error.starts_with(HOST_UNAVAILABLE),
+            error.starts_with(DEVICE_UNAVAILABLE),
             "the failure names the host: {error}"
         );
         connection.close();
