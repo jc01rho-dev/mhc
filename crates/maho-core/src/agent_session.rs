@@ -9495,6 +9495,7 @@ impl AgentSession {
             }
             return Ok(PromptDisposition::Queued);
         }
+        eprintln!("[461 {:?}] prompt pre-admission", std::time::Instant::now());
         let _admission = if let Some(signal) = &options.signal {
             tokio::select! {
                 biased;
@@ -9755,6 +9756,7 @@ impl AgentSession {
                 &model.provider,
             ));
         }
+        eprintln!("[461 {:?}] prompt auth ok", std::time::Instant::now());
         let pre_prompt_overflow =
             if !self.is_compaction_delegated() && self.pending_model_switch().is_none() {
                 let Some(overflow_res) = race_prep_abort(
@@ -9810,7 +9812,9 @@ impl AgentSession {
                 }
             }
         }
+        eprintln!("[461 {:?}] prompt pending-switch check", std::time::Instant::now());
         if let Some(pending) = self.pending_model_switch() {
+            eprintln!("[461 {:?}] prompt pending-switch compaction start", std::time::Instant::now());
             let Some(compact_res) = race_prep_abort(
                 &prep_signal,
                 heap_future(|| self.compact_for_model(None, &pending.model, "pre-prompt")),
@@ -9819,6 +9823,7 @@ impl AgentSession {
             else {
                 return prep_cancelled_result(&options.signal);
             };
+            eprintln!("[461 {:?}] prompt compaction returned ok={}", std::time::Instant::now(), compact_res.is_ok());
             compact_res?;
             let measured = self
                 .with_session_manager(|manager| manager.current_context())
@@ -9854,8 +9859,10 @@ impl AgentSession {
             else {
                 return prep_cancelled_result(&options.signal);
             };
+            eprintln!("[461 {:?}] prompt switch returned ok={}", std::time::Instant::now(), switch_res.is_ok());
             switch_res?;
         }
+        eprintln!("[461 {:?}] prompt before turn", std::time::Instant::now());
         if let Some(level) = options.thinking_level {
             self.set_session_thinking_level(match level {
                 ThinkingLevel::Minimal => ModelThinkingLevel::Minimal,
@@ -10101,6 +10108,7 @@ impl AgentSession {
                 .prompt(maho_agent::agent::AgentPromptInput::Messages(messages))
         })
         .await;
+        eprintln!("[461 {:?}] prompt agent.prompt returned", std::time::Instant::now());
         if let Err(error) = heap_future(|| self.finish_provider_turn()).await {
             self.state().pending_session_title_prompt = None;
             // A turn the engine refused never ran, so it releases the barrier it armed (senpi#4106).
@@ -10121,8 +10129,10 @@ impl AgentSession {
         // `agent_settled` handlers run claims and starts its own turn. Held across the settle, the
         // claim makes a Steer/FollowUp prompt look like it is joining a pending start: it is queued
         // with no run left to drain it, and the turn never starts.
+        eprintln!("[461 {:?}] prompt turn finished, settling", std::time::Instant::now());
         drop(_prompt_start);
         heap_future(|| self.emit_agent_settled()).await;
+        eprintln!("[461 {:?}] prompt settled", std::time::Instant::now());
         // senpi `_promptAgent`: the stored admission rejection surfaces as the prompt rejecting.
         if let Some(error) = required_compaction_error {
             return Err(error);
@@ -11472,6 +11482,7 @@ impl AgentSession {
         if let Some(keep_recent_tokens) = keep_recent_tokens_override {
             resolved.keep_recent_tokens = keep_recent_tokens;
         }
+        eprintln!("[461 {:?}] compact_with_retry start reason={} keep={}", std::time::Instant::now(), reason, resolved.keep_recent_tokens);
         let entries = self.with_session_manager(|manager| manager.current_branch());
         let settings = maho_ai::utils::overflow::cursor_overflow_compaction_settings(
             crate::compaction::settings::CompactionSettings {
@@ -18967,8 +18978,10 @@ impl AgentSession {
     ) {
         let session = self.clone();
         let park_generation = start.park_generation;
+        eprintln!("[461 {:?}] offloaded release spawn", std::time::Instant::now());
         let prepared =
             tokio::task::spawn_blocking(move || session.prepare_idle_release(&start, true)).await;
+        eprintln!("[461 {:?}] offloaded release prepared some={:?}", std::time::Instant::now(), prepared.as_ref().map(Option::is_some).ok());
         match prepared {
             Ok(Some(release)) => self.commit_idle_release(park_generation, release, |state| {
                 !state.is_streaming && still_idle()
@@ -19019,6 +19032,7 @@ impl AgentSession {
                 store.stats().evicted_count > 0
             })
         };
+        eprintln!("[461 {:?}] prepare spilled={} after_run={}", std::time::Instant::now(), spilled, after_run);
         if !spilled {
             return None;
         }
@@ -19053,6 +19067,7 @@ impl AgentSession {
                 open
             })
         };
+        eprintln!("[461 {:?}] prepare installed={}", std::time::Instant::now(), installed);
         let fingerprint_after = message_fingerprint(messages.last());
         installed.then_some(IdleRelease {
             revision,
@@ -19105,6 +19120,7 @@ impl AgentSession {
                         idle
                     },
                 );
+            eprintln!("[461 {:?}] commit committed={}", std::time::Instant::now(), committed);
             if !committed {
                 return;
             }
@@ -22452,6 +22468,7 @@ impl AgentSession {
                 }
             }
             session.wait_for_settled_work().await;
+            eprintln!("[461 {:?}] settle task epoch={} idle={}", std::time::Instant::now(), epoch, session.settled_idle(runtime_generation, epoch));
             if session.settled_idle(runtime_generation, epoch) {
                 session.audit_queued_custom_receipts(
                     "custom message left pending queue without being appended",

@@ -13093,13 +13093,34 @@ async fn held_target_compacts_without_calling_the_spent_provider(pre_prompt: boo
     let primary_calls_before = spent_primary_calls(&primary_provider);
 
     if pre_prompt {
-        tokio::time::timeout(
+        let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             session.prompt("continue after switching", Default::default()),
         )
-        .await
-        .expect("bounded pre-prompt turn")
-        .expect("pre-prompt turn");
+        .await;
+        if outcome.is_err() {
+            eprintln!(
+                "[461 dump] requests={:?} primary_calls={} streaming={} active_work={} compacting={} run_active={} tokenized={} pending={:?} model={}/{} entry_types={:?}",
+                lock(&requests).clone(),
+                spent_primary_calls(&primary_provider),
+                session.is_streaming(),
+                session.work_barrier.has_active_work(),
+                session.is_compacting(),
+                session.agent_run_active.load(Ordering::SeqCst),
+                session.runtime_messages_tokenized.load(Ordering::SeqCst),
+                session.pending_model_switch().map(|pending| pending.model.id.clone()),
+                session.model().provider,
+                session.model().id,
+                session
+                    .with_session_manager(|manager| manager.entries())
+                    .iter()
+                    .map(|entry| entry["type"].as_str().unwrap_or("?").to_owned())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        outcome
+            .expect("bounded pre-prompt turn")
+            .expect("pre-prompt turn");
     } else {
         tokio::time::timeout(std::time::Duration::from_secs(10), session.compact(None))
             .await
