@@ -4319,7 +4319,8 @@ impl HostCore {
         }
     }
     /// senpi#6495: reserves the file a routed `switch_session` names (nothing for any other command), given back when
-    /// the returned target drops.
+    /// the returned target drops. The file's key is resolved off the host thread before the registry lock is taken
+    /// (senpi#4565/#8467), so a registry lock is never held across a filesystem probe.
     async fn reserve_switch_target(
         &self,
         session_id: &str,
@@ -4328,11 +4329,12 @@ impl HostCore {
         let crate::rpc_types::RpcCommandBody::SwitchSession { session_path, .. } = body else {
             return Ok(None);
         };
+        let key = crate::session_registry_claims::switch_target_key(session_path).await;
         let key = self
             .registry
             .lock()
             .await
-            .reserve_switch_target(session_id, session_path)?;
+            .reserve_switch_target(session_id, &key)?;
         Ok(key.map(|key| SwitchTarget {
             registry: std::sync::Arc::clone(&self.registry),
             handle: session_id.to_owned(),
