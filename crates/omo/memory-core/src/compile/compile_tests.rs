@@ -393,3 +393,46 @@ fn expired_system_files_drop_out_and_every_declared_expiry_is_returned() {
         );
     }
 }
+
+#[test]
+fn given_a_system_file_carrying_quoted_credential_assignments_when_compiled_then_the_values_are_masked()
+ {
+    // given
+    let (_temp, repo) = repo_with(vec![(
+        "system/human.md",
+        &memory(
+            "HUMAN_DESCRIPTION",
+            "uses password=\"Hunter2Hunter2\"\nand api_key: 'Qx9realSecretVal'\n",
+        ),
+    )])
+    .expect("repo init");
+
+    // when
+    let block = compile(&repo, "quoted-secret-agent");
+
+    // then
+    assert!(!block.contains("Hunter2Hunter2"), "{block}");
+    assert!(!block.contains("Qx9realSecretVal"), "{block}");
+    assert!(block.contains("uses ***"), "{block}");
+}
+
+#[test]
+fn given_a_system_file_carrying_credential_assignments_with_quoted_keys_when_compiled_then_the_values_are_masked()
+ {
+    // given
+    let (_temp, repo) = repo_with(vec![(
+        "system/human.md",
+        &memory(
+            "HUMAN_DESCRIPTION",
+            "config {\"password\": \"Hunter2Hunter2\"}\nand 'api_key': 'Qx9realSecretVal'\n",
+        ),
+    )])
+    .expect("repo init");
+
+    // when
+    let block = compile(&repo, "quoted-key-agent");
+
+    // then
+    assert!(!block.contains("Hunter2Hunter2"), "{block}");
+    assert!(!block.contains("Qx9realSecretVal"), "{block}");
+}

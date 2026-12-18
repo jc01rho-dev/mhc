@@ -713,6 +713,9 @@ pub async fn run(
             // editor autocomplete (the `@` debounce or its fd walk) is polled by `drain_events`,
             // so it keeps the frame cadence too or its popup would trail the keystroke by up to
             // two idle intervals.
+            // A frame the throttle deferred (content changed within one frame interval of the last
+            // paint) is due at a set time, like senpi's `scheduleRender` timer: the wait ends then,
+            // or that paint would trail by a whole idle interval.
             let frame_ms = screen.base().min_render_interval_ms();
             let wait_ms = if mode.frame_is_animating()
                 || mode.has_parked_actions()
@@ -722,6 +725,8 @@ pub async fn run(
             } else {
                 frame_ms.max(IDLE_POLL_INTERVAL_MS)
             };
+            let wait_now = u64::try_from(clock.elapsed().as_millis()).map_err(|error| error.to_string())?;
+            let wait_ms = screen.base().render_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms));
             let budget = std::time::Instant::now() + std::time::Duration::from_millis(frame_ms);
             while mode.has_parked_actions() && std::time::Instant::now() < budget {
                 tokio::task::yield_now().await;
@@ -888,7 +893,7 @@ fn update_notice(
 }
 
 fn release_url(tag: &str) -> String {
-    format!("https://github.com/Indosaram/mhc/releases/tag/{tag}")
+    format!("https://github.com/jc01rho-dev/mhc/releases/tag/{tag}")
 }
 
 /// The renderer the interactive loop draws into, with its mounted root and, in fullscreen, the
@@ -1204,6 +1209,14 @@ fn active_session_cwd(session: &maho_core::agent_session::AgentSession) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_url_points_at_our_repository() {
+        assert_eq!(
+            release_url("v2026.12.17-omomeow2"),
+            "https://github.com/jc01rho-dev/mhc/releases/tag/v2026.12.17-omomeow2"
+        );
+    }
 
     #[test]
     fn active_session_cwd_names_the_folder_the_session_was_built_for() {

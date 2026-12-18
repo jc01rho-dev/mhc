@@ -321,7 +321,7 @@ pub async fn hand_over_thread_op(
             return json!({
                 "kind": "error",
                 "error": thread_tool_failure(
-                    "host_unavailable",
+                    "device_unavailable",
                     format!(
                         "A hand-over needs this device's record of who opened {}, and it could not be read: {}",
                         created.thread,

@@ -44,6 +44,17 @@ fn now() -> u64 {
             duration.as_millis().min(u128::from(u64::MAX)) as u64
         })
 }
+/// The entries `rule_already_corrected` and `engine_pause_since_last_turn` can decide on, so a scan
+/// that keeps only these answers both exactly as the whole history does. `rule_already_corrected`
+/// stops at the newest user message, manual continue or tool result and otherwise only a TTSR nudge
+/// matters; `engine_pause_since_last_turn` decides at the newest entry `ends_engine_pause_scan`
+/// accepts. Every other entry is skipped by both newest-first scans. Reads only `type`, `customType`
+/// and `message.role`, which a resident token never replaces.
+fn is_correction_loop_entry(entry: &serde_json::Value) -> bool {
+    maho_core::engine_paused::ends_engine_pause_scan(entry)
+        || (entry["type"] == "message" && entry["message"]["role"] == "toolResult")
+        || (entry["type"] == "custom_message" && entry["customType"] == TTSR_INJECTION_CUSTOM_TYPE)
+}
 fn owner_name(owner: DetectionOwner) -> &'static str {
     match owner {
         DetectionOwner::CollapseRepetition => "collapse-repetition",
@@ -424,12 +435,14 @@ fn handle(
                 return Ok(EventResult::None);
             };
             if let Some(rule) = nudge.details.rules.first() {
-                let entries = ctx
-                    .session_manager
-                    .get_entries()
-                    .into_iter()
-                    .map(|entry| entry.data)
-                    .collect::<Vec<_>>();
+                // PERF-DIVERGENCE(senpi ttsr follow-up-limit.ts): upstream scans a copy of every
+                // entry; this asks the host for only the entries the two scans below can decide on
+                // (`is_correction_loop_entry`), so the rest of the history is never materialized.
+                let mut entries = Vec::new();
+                ctx.session_manager
+                    .for_each_entry_where(&is_correction_loop_entry, &mut |entry| {
+                        entries.push(entry.data);
+                    });
                 if rule_already_corrected(&entries, rule) {
                     stop_correction_loop(api, ctx, &entries, rule, &nudge.details.rules)?;
                     return Ok(EventResult::None);
@@ -885,6 +898,91 @@ mod tests {
                 .entry_renderers
                 .contains_key("rule-activation")
         );
+    }
+    /// Both settle scans answer the same over the entries `is_correction_loop_entry` keeps as over
+    /// the whole history, for every sequence of up to four sample entries. The samples cover every
+    /// entry each scan decides on, including the fork's extra re-arm cases (`manual-continue`, a
+    /// tool result), which upstream's predicate omitted.
+    #[test]
+    fn correction_loop_scans_match_over_the_kept_entries() {
+        use maho_core::engine_paused::{ENGINE_PAUSED_ENTRY_TYPE, engine_pause_since_last_turn};
+        use maho_core::engine_turn_limit::ENGINE_TURN_START_ENTRY_TYPE;
+        let samples = [
+            serde_json::json!({"type": "message", "message": {"role": "user", "content": "go"}}),
+            serde_json::json!({"type": "message", "message": {"role": "assistant", "content": []}}),
+            serde_json::json!({"type": "message", "message": {"role": "toolResult", "content": []}}),
+            serde_json::json!({"type": "custom_message", "customType": TTSR_INJECTION_CUSTOM_TYPE, "details": {"rules": ["r"]}}),
+            serde_json::json!({"type": "custom_message", "customType": TTSR_INJECTION_CUSTOM_TYPE, "details": {"rules": ["other"]}}),
+            serde_json::json!({"type": "custom_message", "customType": "manual-continue", "content": "Continue."}),
+            serde_json::json!({"type": "custom_message", "customType": "session-resumed"}),
+            serde_json::json!({"type": "custom_message", "customType": "goal-continuation"}),
+            serde_json::json!({"type": "custom_message", "customType": "foreign", "details": {"rules": ["r"]}}),
+            serde_json::json!({"type": "custom", "customType": TTSR_INJECTION_CUSTOM_TYPE, "data": {"rules": ["r"]}}),
+            serde_json::json!({"type": "custom", "customType": ENGINE_PAUSED_ENTRY_TYPE, "data": {}}),
+            serde_json::json!({"type": "custom", "customType": ENGINE_TURN_START_ENTRY_TYPE, "data": {}}),
+            serde_json::json!({"type": "custom", "customType": "foreign", "data": {}}),
+            serde_json::json!({"type": "compaction", "summary": "s"}),
+        ];
+        let mut sequences: Vec<Vec<serde_json::Value>> = vec![Vec::new()];
+        let mut frontier = sequences.clone();
+        for _ in 0..4 {
+            frontier = frontier
+                .iter()
+                .flat_map(|prefix| {
+                    samples.iter().map(move |sample| {
+                        let mut next = prefix.clone();
+                        next.push(sample.clone());
+                        next
+                    })
+                })
+                .collect();
+            sequences.extend(frontier.iter().cloned());
+        }
+        assert_eq!(
+            sequences.len(),
+            1 + samples.len() + samples.len().pow(2) + samples.len().pow(3) + samples.len().pow(4)
+        );
+        for entries in &sequences {
+            let kept: Vec<serde_json::Value> = entries
+                .iter()
+                .filter(|entry| is_correction_loop_entry(entry))
+                .cloned()
+                .collect();
+            for rule in ["r", "other"] {
+                assert_eq!(
+                    rule_already_corrected(&kept, rule),
+                    rule_already_corrected(entries, rule),
+                    "{entries:?} {rule}"
+                );
+            }
+            assert_eq!(
+                engine_pause_since_last_turn(&kept),
+                engine_pause_since_last_turn(entries),
+                "{entries:?}"
+            );
+        }
+    }
+    /// The predicate reads only short identifying fields, so a resident-string token standing in for
+    /// a large content string never changes its answer: the two entries whose content the resident
+    /// store replaces stay selected, and an assistant reply stays rejected.
+    #[test]
+    fn the_keep_predicate_ignores_content_a_resident_token_replaces() {
+        let token = format!(
+            "{}{}",
+            maho_core::session_resident_store::RESIDENT_STRING_PREFIX,
+            "0".repeat(64)
+        );
+        let nudge = serde_json::json!({
+            "type": "custom_message",
+            "customType": TTSR_INJECTION_CUSTOM_TYPE,
+            "details": {"rules": ["r"]},
+            "content": token.clone()
+        });
+        assert!(is_correction_loop_entry(&nudge));
+        let user = serde_json::json!({"type": "message", "message": {"role": "user", "content": token.clone()}});
+        assert!(is_correction_loop_entry(&user));
+        let assistant = serde_json::json!({"type": "message", "message": {"role": "assistant", "content": token}});
+        assert!(!is_correction_loop_entry(&assistant));
     }
     #[test]
     fn cancel_drops_remediation_and_disarms_recovery() {

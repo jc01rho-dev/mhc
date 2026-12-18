@@ -64,6 +64,7 @@ pub fn from_config(config: &PermissionConfig, home: &str) -> Result<Ruleset, ser
         match value {
             PermissionValue::Action(action) => rules.push(Rule {
                 preset: false,
+                narrow_only: false,
                 permission: permission.clone(),
                 pattern: "*".into(),
                 action: *action,
@@ -72,6 +73,7 @@ pub fn from_config(config: &PermissionConfig, home: &str) -> Result<Ruleset, ser
                 for (pattern, action) in patterns {
                     rules.push(Rule {
                         preset: false,
+                        narrow_only: false,
                         permission: permission.clone(),
                         pattern: expand(pattern, home),
                         action: serde_json::from_value(action.clone())?,
@@ -105,6 +107,7 @@ pub fn rules_for_preset_in(preset: PermissionPresetName, context: &PresetContext
 fn rules_for_preset_built(preset: PermissionPresetName, context: &PresetContext) -> Ruleset {
     let rule = |permission: &str, action| Rule {
         preset: true,
+        narrow_only: false,
         permission: permission.into(),
         pattern: "*".into(),
         action,
@@ -117,6 +120,7 @@ fn rules_for_preset_built(preset: PermissionPresetName, context: &PresetContext)
         PermissionPresetName::Guarded => {
             let owned = |dir: String| Rule {
                 preset: true,
+                narrow_only: false,
                 permission: "external_directory".into(),
                 pattern: format!("{dir}/*"),
                 action: Action::Allow,
@@ -179,21 +183,121 @@ pub fn merge(rulesets: &[&[Rule]]) -> Ruleset {
         .flat_map(|rules| rules.iter().cloned())
         .collect()
 }
-pub fn disabled(tools: &[String], ruleset: &[Rule]) -> BTreeSet<String> {
-    tools
+/// deny > ask > allow.
+pub fn restrictiveness(action: Action) -> u8 {
+    match action {
+        Action::Allow => 0,
+        Action::Ask => 1,
+        Action::Deny => 2,
+    }
+}
+
+/// The end of the maximal run of one kind starting at `start` in `ruleset`: a plain run (the person's rules) and a
+/// narrow-only run (an untrusted project's, senpi#8333) never share a run.
+fn run_end(ruleset: &[Rule], start: usize) -> usize {
+    let narrow = ruleset[start].narrow_only;
+    ruleset[start..]
         .iter()
-        .filter(|tool| {
-            let permission = if EDIT_TOOLS.contains(&tool.as_str()) {
-                "edit"
-            } else {
-                tool.as_str()
-            };
-            ruleset
-                .iter()
-                .rev()
-                .find(|rule| wildcard::matches(permission, &rule.permission))
-                .is_some_and(|rule| rule.pattern == "*" && rule.action == Action::Deny)
-        })
-        .cloned()
-        .collect()
+        .position(|rule| rule.narrow_only != narrow)
+        .map_or(ruleset.len(), |offset| start + offset)
+}
+
+/// The last match of one narrow-only run that may actually decide. An `Allow` inside a narrow run can never decide,
+/// so the run's own last match is looked for before it: a run holding `[deny, allow]` still denies.
+fn narrow_match(
+    ruleset: &[Rule],
+    start: usize,
+    end: usize,
+    decide: &impl Fn(&[Rule]) -> Option<usize>,
+) -> Option<usize> {
+    let mut end = end;
+    while end > start {
+        let matched = decide(&ruleset[start..end])?;
+        let index = start + matched;
+        if ruleset[index].action != Action::Allow {
+            return Some(index);
+        }
+        if matched == 0 {
+            return None;
+        }
+        end = index;
+    }
+    None
+}
+
+/// Last match wins over `ruleset`, except that a narrow-only rule (an untrusted project's, senpi#8333) takes effect
+/// only where it is stricter than what the rules before it decide (or where none of them matched); rules after it
+/// (the CLI's) still override it as before. `decide` answers with the index of its match, so a rule it made up
+/// (the fail-closed default) is never mistaken for one of the rules it was given.
+///
+/// The rules are read as runs of one kind. A plain run decides as it always did. A narrow-only run may only tighten
+/// the result so far: it applies only when its own last match is stricter than that result, so a narrow `Ask` never
+/// relaxes an earlier `Deny` and a narrow `Allow` decides nothing at all. A rule the caller made up (no match) is
+/// never `Allow`, so the fail-closed default stays reachable.
+pub fn last_match_narrowed(
+    ruleset: &[Rule],
+    decide: impl Fn(&[Rule]) -> Option<usize>,
+) -> Option<usize> {
+    if !ruleset.iter().any(|rule| rule.narrow_only) {
+        return decide(ruleset);
+    }
+    let mut current: Option<usize> = None;
+    let mut start = 0;
+    while start < ruleset.len() {
+        let narrow = ruleset[start].narrow_only;
+        let end = run_end(ruleset, start);
+        let matched = if narrow {
+            narrow_match(ruleset, start, end, &decide)
+        } else {
+            decide(&ruleset[start..end]).map(|matched| start + matched)
+        };
+        if let Some(index) = matched
+            && (!narrow
+                || current.is_none_or(|current| {
+                    restrictiveness(ruleset[index].action)
+                        > restrictiveness(ruleset[current].action)
+                }))
+        {
+            current = Some(index);
+        }
+        start = end;
+    }
+    current
+}
+
+/// The tools a whole-tool `Deny` (`pattern: "*"`) leaves with nothing to ask for. The decision is per run, over
+/// every rule matching the tool (its pattern is not filtered, so a pattern `Deny` is seen too): a plain run decides
+/// as it always did, and a narrow-only run (an untrusted project's) may only turn a still-enabled tool off. As in
+/// [`last_match_narrowed`], a narrow `Allow` decides nothing, so it never hides the narrow `Deny` before it.
+pub fn disabled(tools: &[String], ruleset: &[Rule]) -> BTreeSet<String> {
+    let mut disabled = BTreeSet::new();
+    for tool in tools {
+        let permission = if EDIT_TOOLS.contains(&tool.as_str()) {
+            "edit"
+        } else {
+            tool.as_str()
+        };
+        let mut off = false;
+        let mut start = 0;
+        while start < ruleset.len() {
+            let narrow = ruleset[start].narrow_only;
+            let end = run_end(ruleset, start);
+            if let Some(rule) = ruleset[start..end].iter().rev().find(|rule| {
+                (!narrow || rule.action != Action::Allow)
+                    && wildcard::matches(permission, &rule.permission)
+            }) {
+                let denies_all = rule.pattern == "*" && rule.action == Action::Deny;
+                if narrow {
+                    off = off || denies_all;
+                } else {
+                    off = denies_all;
+                }
+            }
+            start = end;
+        }
+        if off {
+            disabled.insert(tool.clone());
+        }
+    }
+    disabled
 }

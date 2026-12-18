@@ -16,7 +16,7 @@ pub enum RefusalCode {
     NotFound,
     AmbiguousTarget,
     DeviceOffline,
-    HostUnavailable,
+    DeviceUnavailable,
     ScopeDenied,
 }
 
@@ -28,7 +28,7 @@ impl RefusalCode {
             Self::NotFound => "not_found",
             Self::AmbiguousTarget => "ambiguous_target",
             Self::DeviceOffline => "device_offline",
-            Self::HostUnavailable => "host_unavailable",
+            Self::DeviceUnavailable => "device_unavailable",
             Self::ScopeDenied => "scope_denied",
         }
     }
@@ -238,7 +238,7 @@ pub fn device_offline(typed: &str, device: &DeviceRow, matched: &[&DeviceRow]) -
 
 pub fn devices_silent(reason: SilentReason, devices: &[SilentDevice]) -> AddressRefusal {
     AddressRefusal {
-        code: RefusalCode::HostUnavailable,
+        code: RefusalCode::DeviceUnavailable,
         reason: reason.as_str(),
         typed: None,
         details: RefusalDetails::Silent {
@@ -265,7 +265,7 @@ pub fn device_not_asked(
     device_name: &str,
 ) -> AddressRefusal {
     AddressRefusal {
-        code: RefusalCode::HostUnavailable,
+        code: RefusalCode::DeviceUnavailable,
         reason: reason.as_str(),
         typed: None,
         details: RefusalDetails::NotAsked {

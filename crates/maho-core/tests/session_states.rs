@@ -179,6 +179,15 @@ fn host_restart_continuation_resumes_engine_runs_and_stops_crash_loops() {
     let person_branch =
         vec![json!({ "type": "message", "message": { "role": "user", "content": "deploy" } })];
     assert!(!engine_started_last_run(&person_branch));
+    // A crash records no drain hold: the person's run stays held for them (senpi#7768).
+    assert_eq!(
+        restart_release(
+            &[hold(HoldKind::SessionHold, INTERRUPTED_RUN_HOLD_KEY)],
+            &person_branch
+        ),
+        None
+    );
+    // The drain hold says the host changed over on purpose, so the same run continues (senpi#8500).
     assert_eq!(
         restart_release(
             &[
@@ -187,8 +196,8 @@ fn host_restart_continuation_resumes_engine_runs_and_stops_crash_loops() {
             ],
             &person_branch
         ),
-        Some(RestartRelease::Release {
-            keys: vec![HOST_DRAIN_HOLD_KEY.to_owned()]
+        Some(RestartRelease::Resume {
+            interrupted_run: true
         })
     );
 
@@ -197,7 +206,7 @@ fn host_restart_continuation_resumes_engine_runs_and_stops_crash_loops() {
         json!({ "type": "custom_message", "customType": STOP_RESUME_CUSTOM_TYPE, "details": { "resumeCause": "interrupted" } }),
     ];
     assert_eq!(
-        restart_hold_data(true, &no_progress),
+        restart_hold_data(true, &no_progress, false),
         Some(json!({ "reason": RestartHoldReason::RepeatedRestartNoProgress.as_str() }))
     );
 
@@ -211,14 +220,14 @@ fn host_restart_continuation_resumes_engine_runs_and_stops_crash_loops() {
         );
     }
     assert_eq!(
-        restart_hold_data(true, &limit_branch),
+        restart_hold_data(true, &limit_branch, false),
         Some(json!({ "reason": RestartHoldReason::RepeatedRestartLimit.as_str() }))
     );
     limit_branch.insert(
         3,
         json!({ "type": "custom_message", "customType": SESSION_CONTROL_DELIVERY_TYPE, "details": { "delivery_id": "peer-1", "source": "session_control", "deliverAs": "followUp" } }),
     );
-    assert_eq!(restart_hold_data(true, &limit_branch), None);
+    assert_eq!(restart_hold_data(true, &limit_branch, false), None);
 }
 
 /// senpi test/suite/regressions/7449-restart-no-replay-provider-error.test.ts (ledger row 61): a run whose newest
@@ -231,7 +240,7 @@ fn a_run_that_ended_on_a_provider_error_stays_held_after_a_restart() {
     let first_request = vec![engine.clone(), rate_limited.clone()];
     assert!(engine_started_last_run(&first_request));
     assert_eq!(
-        restart_hold_data(true, &first_request),
+        restart_hold_data(true, &first_request, false),
         Some(json!({ "reason": RestartHoldReason::EndedOnProviderError.as_str() }))
     );
     assert_eq!(
@@ -254,7 +263,7 @@ fn a_run_that_ended_on_a_provider_error_stays_held_after_a_restart() {
         rate_limited,
     ];
     assert_eq!(
-        restart_hold_data(true, &after_tool),
+        restart_hold_data(true, &after_tool, false),
         Some(json!({ "reason": RestartHoldReason::EndedOnProviderError.as_str() }))
     );
 }
@@ -272,7 +281,7 @@ fn a_run_the_restart_cut_still_continues() {
         engine.clone(),
         json!({ "type": "message", "message": { "role": "assistant", "stopReason": "aborted" } }),
     ];
-    assert_eq!(restart_hold_data(true, &aborted), None);
+    assert_eq!(restart_hold_data(true, &aborted, false), None);
     assert_eq!(
         restart_release(&holds, &aborted),
         Some(RestartRelease::Resume {
@@ -285,7 +294,7 @@ fn a_run_the_restart_cut_still_continues() {
         json!({ "type": "message", "message": { "role": "assistant", "stopReason": "toolUse" } }),
         json!({ "type": "message", "message": { "role": "toolResult", "toolName": "read", "content": [], "isError": false } }),
     ];
-    assert_eq!(restart_hold_data(true, &cut_mid_tool), None);
+    assert_eq!(restart_hold_data(true, &cut_mid_tool, false), None);
     assert_eq!(
         restart_release(&holds, &cut_mid_tool),
         Some(RestartRelease::Resume {
@@ -310,16 +319,20 @@ fn a_person_delivery_starts_a_run_the_restart_leaves_held() {
         hold(HoldKind::Unattended, HOST_DRAIN_HOLD_KEY),
         hold(HoldKind::SessionHold, INTERRUPTED_RUN_HOLD_KEY),
     ];
+    let crash = [hold(HoldKind::SessionHold, INTERRUPTED_RUN_HOLD_KEY)];
     for sender in [
         json!({ "kind": "command_line", "user": "owner" }),
         json!({ "kind": "external", "platform": "chat" }),
     ] {
         let branch = delivery(sender);
         assert!(!engine_started_last_run(&branch));
+        // A crash cut it: the person's run waits for them.
+        assert_eq!(restart_release(&crash, &branch), None);
+        // A planned generation change cut it: the run continues on the successor (senpi#8500).
         assert_eq!(
             restart_release(&holds, &branch),
-            Some(RestartRelease::Release {
-                keys: vec![HOST_DRAIN_HOLD_KEY.to_owned()]
+            Some(RestartRelease::Resume {
+                interrupted_run: true
             })
         );
     }
@@ -328,6 +341,104 @@ fn a_person_delivery_starts_a_run_the_restart_leaves_held() {
     assert!(engine_started_last_run(&peer));
     assert_eq!(
         restart_release(&holds, &peer),
+        Some(RestartRelease::Resume {
+            interrupted_run: true
+        })
+    );
+}
+
+/// senpi test/suite/regressions/8500-planned-handoff-continues-person-run.test.ts: a run a person-kind delivery (a
+/// terminal command, or a client or connector sending for a person) started and cut by the host's own planned
+/// generation change continues on the successor. The superseded generation's drain records that change as its
+/// `host-drain` hold; a crash records nothing. A person's Stop, the provider-error rule and the continuation limit
+/// still hold for planned continuations.
+#[test]
+fn a_planned_handoff_continues_a_person_run_where_a_crash_holds_it() {
+    let delivery = |sender: Value| {
+        vec![
+            json!({ "type": "custom_message", "customType": SESSION_CONTROL_DELIVERY_TYPE, "details": { "delivery_id": "d-1", "source": "session_control", "deliverAs": "followUp", "sender": sender } }),
+            json!({ "type": "message", "message": { "role": "assistant", "stopReason": "toolUse" } }),
+        ]
+    };
+    let drain = hold(HoldKind::Unattended, HOST_DRAIN_HOLD_KEY);
+    let interrupted = hold(HoldKind::SessionHold, INTERRUPTED_RUN_HOLD_KEY);
+    let stop = hold(HoldKind::SessionHold, "session_hold:3");
+    let planned = [drain.clone(), interrupted.clone()];
+    let crash = [interrupted.clone()];
+
+    for sender in [
+        json!({ "kind": "command_line", "user": "owner" }),
+        json!({ "kind": "external", "platform": "chat" }),
+    ] {
+        let branch = delivery(sender.clone());
+        assert!(!engine_started_last_run(&branch));
+        assert_eq!(
+            restart_release(&planned, &branch),
+            Some(RestartRelease::Resume {
+                interrupted_run: true
+            })
+        );
+        // No drain hold means a crash: the person's run waits for them.
+        assert_eq!(restart_release(&crash, &branch), None);
+        // A person's Stop beside the restart's holds releases only the drain hold.
+        assert_eq!(
+            restart_release(&[drain.clone(), interrupted.clone(), stop.clone()], &branch),
+            Some(RestartRelease::Release {
+                keys: vec![HOST_DRAIN_HOLD_KEY.to_owned()]
+            })
+        );
+        // A run whose newest response had already failed at the provider stays held (senpi#7449).
+        let failed = vec![
+            branch[0].clone(),
+            json!({ "type": "message", "message": { "role": "assistant", "stopReason": "error" } }),
+        ];
+        assert_eq!(
+            restart_release(&planned, &failed),
+            Some(RestartRelease::Release {
+                keys: vec![HOST_DRAIN_HOLD_KEY.to_owned()]
+            })
+        );
+        assert_eq!(
+            restart_hold_data(true, &failed, true),
+            Some(json!({ "reason": RestartHoldReason::EndedOnProviderError.as_str() }))
+        );
+        // Planned continuations stop at the limit without new input (senpi#7079).
+        let mut limited = branch.clone();
+        for _ in 0..RESTART_CONTINUATION_LIMIT {
+            limited.push(json!({ "type": "custom_message", "customType": STOP_RESUME_CUSTOM_TYPE, "details": { "resumeCause": "interrupted" } }));
+            limited.push(
+                json!({ "type": "message", "message": { "role": "assistant", "stopReason": "toolUse" } }),
+            );
+        }
+        assert_eq!(
+            restart_release(&planned, &limited),
+            Some(RestartRelease::Release {
+                keys: vec![HOST_DRAIN_HOLD_KEY.to_owned()]
+            })
+        );
+        assert_eq!(
+            restart_hold_data(true, &limited, true),
+            Some(json!({ "reason": RestartHoldReason::RepeatedRestartLimit.as_str() }))
+        );
+    }
+    // A typed prompt under a planned change continues too.
+    let typed = vec![
+        json!({ "type": "message", "message": { "role": "user", "content": "go" } }),
+        json!({ "type": "message", "message": { "role": "assistant", "stopReason": "toolUse" } }),
+    ];
+    assert_eq!(
+        restart_release(&planned, &typed),
+        Some(RestartRelease::Resume {
+            interrupted_run: true
+        })
+    );
+    // An engine-started run keeps continuing after a crash, as before (senpi#7020).
+    let engine = vec![
+        json!({ "type": "custom", "customType": "engine-turn-start", "data": { "customType": "goal-continuation" } }),
+        json!({ "type": "message", "message": { "role": "assistant", "stopReason": "toolUse" } }),
+    ];
+    assert_eq!(
+        restart_release(&crash, &engine),
         Some(RestartRelease::Resume {
             interrupted_run: true
         })

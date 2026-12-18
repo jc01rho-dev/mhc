@@ -80,7 +80,7 @@ pub async fn omo_devices(remote: Option<&RemoteThreadSurface>) -> DevicesOk {
     let here_name = remote.sessions.this_device_name().await;
     let roster = remote.sessions.devices().await;
     let Ok(roster) = roster else {
-        return here_only("host_unavailable");
+        return here_only("device_unavailable");
     };
     let here_id = ready.here.as_deref();
     // With no account id for this device, its roster entry is the one named as this device; either way it is the
