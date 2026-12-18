@@ -194,7 +194,7 @@ printf '%s\n' \
   "  New-Item -ItemType Directory -Force -Path \$src | Out-Null" \
   "  git init -q \$src" \
   "  if (\$LASTEXITCODE -ne 0) { exit 1 }" \
-  "  git -C \$src remote add origin https://github.com/Indosaram/mhc.git" \
+  "  git -C \$src remote add origin https://github.com/jc01rho-dev/mhc.git" \
   "  if (\$LASTEXITCODE -ne 0) { exit 1 }" \
   "}" \
   "git -C \$src fetch -q --depth 1 origin $release_commit" \
@@ -253,7 +253,7 @@ if ssh -o BatchMode=yes -o ConnectTimeout=8 "$mac_host" true 2>/dev/null; then
     "else" \
     "  mkdir -p \"\$src\" || exit 1" \
     "  git init -q \"\$src\" || exit 1" \
-    "  git -C \"\$src\" remote add origin https://github.com/Indosaram/mhc.git || exit 1" \
+    "  git -C \"\$src\" remote add origin https://github.com/jc01rho-dev/mhc.git || exit 1" \
     "  git -C \"\$src\" fetch -q --depth 1 origin $release_commit || exit 1" \
     "  git -C \"\$src\" checkout -q --force FETCH_HEAD || exit 1" \
     "fi" \
@@ -305,16 +305,16 @@ if [ -n "$published_before" ]; then
 else
   tag_args=(--target "$release_commit")
 fi
-gh release create "$tag" "${tag_args[@]}" --repo Indosaram/mhc --title "mhc $tag" --draft \
+gh release create "$tag" "${tag_args[@]}" --repo jc01rho-dev/mhc --title "mhc $tag" --draft \
   "$unix_dir"/*.tar.gz "$unix_dir"/*.sha256 "$unix_dir"/*.minisig \
   "$win_dir"/*.zip "$win_dir"/*.sha256 "$win_dir"/*.minisig \
   "$out_run/mhc-release.pub" \
   || die "draft release creation failed"
-gh release edit "$tag" --repo Indosaram/mhc --draft=false || die "publish failed"
+gh release edit "$tag" --repo jc01rho-dev/mhc --draft=false || die "publish failed"
 published_after=$(remote_tag_commit) || die "could not read refs/tags/$tag from origin after publishing"
 [ "$published_after" = "$release_commit" ] \
   || die "tag $tag does not point at $version_commit after publishing"
-gh release view "$tag" --repo Indosaram/mhc --json tagName,assets -q '.tagName, (.assets[].name)'
+gh release view "$tag" --repo jc01rho-dev/mhc --json tagName,assets -q '.tagName, (.assets[].name)'
 
 step "cleanup"
 case "$out_run" in
