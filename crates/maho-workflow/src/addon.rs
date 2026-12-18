@@ -172,10 +172,12 @@ impl NodeExecutor for TaskExecutor {
     }
 }
 
+type SchedulerKey = (PathBuf, String);
+type SchedulerMap = HashMap<SchedulerKey, Arc<WorkflowScheduler>>;
+
 /// One scheduler per task state directory and session: its executor and skill lookup act for that
 /// session (its cwd, its project trust), also when sessions share a configured `task.state_dir`.
-static SCHEDULERS: Mutex<Option<HashMap<(PathBuf, String), Arc<WorkflowScheduler>>>> =
-    Mutex::new(None);
+static SCHEDULERS: Mutex<Option<SchedulerMap>> = Mutex::new(None);
 
 /// The `load_skills` lookup of the session that owns a scheduler. The roots are worked out at each
 /// lookup from the session's live trust, so the project's own skills follow its current trust.
