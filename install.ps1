@@ -25,7 +25,7 @@ $ProgressPreference = 'SilentlyContinue'
 
 $repo = 'jc01rho-dev/mhc'
 # Trusted release signing key (same value as mhc-release.pub); never fetched from the release.
-$MhcReleasePubkey = 'RWR4GANxRiLz3QbBlgDTEW7J++qZ1fVmYPhYEN7cAnSsW4IJJ/smaLju'
+$MhcReleasePubkey = 'RWTmaxNPgNJIPSa1HNDDjJo+xHmZhbU2yrFvSo1N63dGUP5JdhzmK/Sy'
 # Releases from this version on must carry a .minisig.
 $FirstSignedVersion = '2026.10.24.1'
 $allowUnsigned = $AllowUnsigned.IsPresent -or $env:MHC_ALLOW_UNSIGNED -eq '1'

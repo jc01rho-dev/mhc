@@ -24,7 +24,7 @@ set -eu
 
 repo="jc01rho-dev/mhc"
 # Trusted release signing key (same value as mhc-release.pub); never fetched from the release.
-MHC_RELEASE_PUBKEY='RWR4GANxRiLz3QbBlgDTEW7J++qZ1fVmYPhYEN7cAnSsW4IJJ/smaLju'
+MHC_RELEASE_PUBKEY='RWTmaxNPgNJIPSa1HNDDjJo+xHmZhbU2yrFvSo1N63dGUP5JdhzmK/Sy'
 # Releases from this version on must carry a .minisig.
 first_signed_version="2026.10.24.1"
 version="${MHC_VERSION:-latest}"
