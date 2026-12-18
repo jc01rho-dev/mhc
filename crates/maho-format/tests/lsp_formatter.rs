@@ -72,14 +72,23 @@ async fn out_of_range_formatter_edits_leave_the_file_unchanged() {
         tools: tools.clone(),
     };
     assert_eq!(
-        formatter.format(&cwd, &bad).await,
+        formatter.format(&cwd, &bad, true).await,
         LspAnswer::Other,
         "an edit outside the document must not be applied"
     );
     assert_eq!(std::fs::read_to_string(&bad).expect("bad"), "BADFMT\n");
 
+    // The running server was resolved for the trusted project: an untrusted request neither uses
+    // it nor cold-starts a server of its own.
     assert_eq!(
-        formatter.format(&cwd, &good).await,
+        formatter.format(&cwd, &good, false).await,
+        LspAnswer::Unavailable
+    );
+    assert_eq!(std::fs::read_to_string(&good).expect("good"), "abc\n");
+    assert_eq!(tools.manager.client_count(), 1);
+
+    assert_eq!(
+        formatter.format(&cwd, &good, true).await,
         LspAnswer::Formatted {
             added: 1,
             removed: 0

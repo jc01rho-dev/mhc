@@ -58,6 +58,7 @@ impl Project {
             details: None,
             cwd: self.cwd().to_path_buf(),
             session_id: "s1".to_owned(),
+            project_trusted: false,
             settings: Some(settings),
         }
     }
@@ -394,6 +395,7 @@ impl LspFormat for FakeLsp {
         &'a self,
         _cwd: &'a Path,
         _path: &'a Path,
+        _project_trusted: bool,
     ) -> maho_lsp::hooks::HookFuture<'a, LspAnswer> {
         let answer = self.0.clone();
         Box::pin(async move { answer })

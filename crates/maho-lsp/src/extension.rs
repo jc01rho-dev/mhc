@@ -6,8 +6,9 @@ use crate::post_edit::{LspDiagnosticsHook, MUTATION_TOOLS, extract_mutated_file_
 use crate::servers::{BUILTIN_SERVERS, INSTALL_RECIPES};
 use crate::tools::{LspTools, ToolOutput};
 use maho_ext_api::{
-    EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, NotificationType, ToolCall,
-    ToolContent, ToolDefinition, ToolError, ToolExecutionMode, ToolResult, ToolResultEventResult,
+    EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent,
+    NotificationType, ToolCall, ToolContent, ToolDefinition, ToolError, ToolExecutionMode,
+    ToolResult, ToolResultEventResult,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -84,6 +85,15 @@ fn default_daemon_mode() -> DaemonMode {
     DaemonMode::Off
 }
 
+/// The session's project directory when the person trusts it: only then may the project's own
+/// `node_modules/.bin` supply a server program. Read at each use, so a trust granted mid-session
+/// applies to the next call.
+fn trusted_project(ctx: &ExtensionContext) -> Option<PathBuf> {
+    ctx.actions()
+        .is_ok_and(|actions| actions.is_project_trusted())
+        .then(|| ctx.cwd.clone())
+}
+
 fn result(output: ToolOutput) -> ToolResult {
     ToolResult {
         content: vec![ToolContent::text(output.text)],
@@ -137,7 +147,12 @@ fn define(
         description,
         parameters,
         Arc::new(move |call: ToolCall<'_>| {
-            let tools = tools.clone();
+            let trust = call
+                .context
+                .and_then(|context| context.as_any())
+                .and_then(|context| context.downcast_ref::<ExtensionContext>())
+                .and_then(trusted_project);
+            let tools = tools.clone().with_trusted_project(trust);
             let cwd = call.context.map_or_else(
                 || fallback_cwd.clone(),
                 |context| context.cwd().to_path_buf(),
@@ -400,7 +415,9 @@ impl Extension for LspExtension {
                 EventKind::ToolResult,
                 Arc::new(move |event, ctx| {
                     let chain = HookChain::default().with_hook(Arc::new(LspDiagnosticsHook {
-                        tools: hook_tools.clone(),
+                        tools: hook_tools
+                            .clone()
+                            .with_trusted_project(trusted_project(ctx)),
                     }));
                     Box::pin(async move {
                         let ExtensionEvent::ToolResult(event) = event else {
@@ -478,7 +495,9 @@ impl Extension for LspExtension {
                             .into_iter()
                             .find(|merged| merged.server.id == id)
                         {
-                            Some(merged) => {
+                            Some(mut merged) => {
+                                // The same pool slot a tool call of this session resolves to.
+                                merged.server.trusted_project = trusted_project(ctx);
                                 manager.warmup_client(&ctx.cwd, &merged.server);
                                 ctx.ui.notify(
                                     &format!("Warming up '{id}' in background"),
@@ -495,16 +514,13 @@ impl Extension for LspExtension {
                     if args == "status" {
                         let mut seen = Vec::new();
                         // Only a trusted project may supply a server from its own node_modules/.bin.
-                        let trusted_project = ctx
-                            .actions()
-                            .is_ok_and(|actions| actions.is_project_trusted())
-                            .then_some(ctx.cwd.as_path());
+                        let trusted = trusted_project(ctx);
                         for merged in merged_servers(&config) {
                             if !seen.contains(&merged.server.id)
                                 && crate::config::is_server_installed(
                                     &merged.server.command,
                                     &ctx.cwd,
-                                    trusted_project,
+                                    trusted.as_deref(),
                                 )
                             {
                                 seen.push(merged.server.id);

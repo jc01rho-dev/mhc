@@ -49,9 +49,7 @@ impl Extension for FormatExtension {
             let config =
                 ConfigPaths::standard(&api.cwd, self.agent_dir.as_deref(), self.home.as_deref());
             let manager = maho_lsp::extension::shared_manager(&LspManagerOptions::default());
-            // Project trust decides whether the project folder's own node_modules/.bin may supply
-            // a server program; registration carries no trust read, so an untrusted project is the
-            // safe default here.
+            // Each request carries the session's project trust: it picks the pool slot.
             Arc::new(LspPoolFormatter {
                 tools: LspTools::new(manager, config),
             })
@@ -78,6 +76,9 @@ impl Extension for FormatExtension {
                         details: event.details.clone(),
                         cwd: ctx.cwd.clone(),
                         session_id: ctx.session_manager.session_id().to_owned(),
+                        project_trusted: ctx
+                            .actions()
+                            .is_ok_and(|actions| actions.is_project_trusted()),
                         settings,
                     };
                     let report = engine.process(&request).await;

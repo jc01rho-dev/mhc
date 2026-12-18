@@ -293,19 +293,23 @@ pub enum ServerLookup {
 }
 
 /// First installed server for `extension`, else the first configured one (not installed), else
-/// "not configured".
+/// "not configured". Installation is judged for the workspace `root` the server is spawned in, and
+/// the found server is bound to `trusted_project`, so its pool slot and spawn `PATH` follow the
+/// same project trust the installation check used.
 pub fn find_server_for_extension(
     paths: &ConfigPaths,
     extension: &str,
-    cwd: &Path,
+    root: &Path,
     trusted_project: Option<&Path>,
 ) -> ServerLookup {
     let servers = merged_servers(paths);
     if let Some(found) = servers.iter().find(|merged| {
         merged.server.extensions.iter().any(|ext| ext == extension)
-            && is_server_installed(&merged.server.command, cwd, trusted_project)
+            && is_server_installed(&merged.server.command, root, trusted_project)
     }) {
-        return ServerLookup::Found(found.server.clone());
+        let mut server = found.server.clone();
+        server.trusted_project = trusted_project.map(Path::to_path_buf);
+        return ServerLookup::Found(server);
     }
     if let Some(configured) = servers
         .iter()
@@ -757,6 +761,37 @@ mod tests {
         let text = format_lookup_error(&lookup);
         assert!(text.starts_with("LSP server 'gopls' is configured but NOT INSTALLED."));
         assert!(text.contains("Command not found: gopls"));
+    }
+
+    // The found server carries the trust it was looked up with: the pool keys and the spawn PATH
+    // read it from the server.
+    #[test]
+    fn given_project_trust_when_finding_a_server_then_the_server_is_bound_to_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user = dir.path().join("user.json");
+        std::fs::write(
+            &user,
+            r#"{"lsp":{"trust-probe":{"command":["node"],"extensions":[".trustprobe"]}}}"#,
+        )
+        .expect("write");
+        let paths = ConfigPaths {
+            project: vec![],
+            user: vec![user],
+        };
+        let found = |trusted_project: Option<&Path>| match find_server_for_extension(
+            &paths,
+            ".trustprobe",
+            dir.path(),
+            trusted_project,
+        ) {
+            ServerLookup::Found(server) => server,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(found(None).trusted_project, None);
+        assert_eq!(
+            found(Some(dir.path())).trusted_project.as_deref(),
+            Some(dir.path())
+        );
     }
 
     #[test]

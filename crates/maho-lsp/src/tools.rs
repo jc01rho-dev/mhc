@@ -183,13 +183,19 @@ impl LspTools {
         }
     }
 
+    /// The server for `extension` in the workspace `root` it is spawned in, bound to this session's
+    /// project trust.
     fn lookup(
         &self,
         extension: &str,
-        cwd: &Path,
-        trusted_project: Option<&Path>,
+        root: &Path,
     ) -> Result<crate::config::ResolvedServer, LspError> {
-        match find_server_for_extension(&self.config, extension, cwd, trusted_project) {
+        match find_server_for_extension(
+            &self.config,
+            extension,
+            root,
+            self.trusted_project.as_deref(),
+        ) {
             ServerLookup::Found(server) => Ok(server),
             other => Err(LspError::ServerLookup(format_lookup_error(&other))),
         }
@@ -200,7 +206,6 @@ impl LspTools {
     pub async fn with_client<T, F, Fut>(
         &self,
         path: &Path,
-        cwd: &Path,
         operation_name: &str,
         operation: F,
     ) -> Result<T, LspError>
@@ -214,12 +219,8 @@ impl LspTools {
                     .to_owned(),
             ));
         }
-        let server = self.lookup(
-            &dotted_extension(path),
-            cwd,
-            self.trusted_project.as_deref(),
-        )?;
         let root = find_workspace_root(path);
+        let server = self.lookup(&dotted_extension(path), &root)?;
         let mut allow_retry = true;
         loop {
             let client = self.manager.get_client(&root, &server).await?;
@@ -264,10 +265,10 @@ impl LspTools {
                     details["errorKind"] = json!("no_files");
                     return Ok(ToolOutput { text, details });
                 };
-                let text = self.directory_diagnostics(cwd, &path, &extension, filter, MAX_DIRECTORY_FILES).await?;
+                let text = self.directory_diagnostics(&path, &extension, filter, MAX_DIRECTORY_FILES).await?;
                 return Ok(ToolOutput { text, details: base("directory") });
             }
-            let diagnostics = self.with_client(&path, cwd, "diagnostics", |client| {
+            let diagnostics = self.with_client(&path, "diagnostics", |client| {
                 let path = path.clone();
                 async move { client.diagnostics(&path).await }
             }).await?;
@@ -296,7 +297,6 @@ impl LspTools {
     /// Directory report: diagnostics of up to `max_files` files with `extension`.
     pub async fn directory_diagnostics(
         &self,
-        cwd: &Path,
         directory: &Path,
         extension: &str,
         filter: SeverityFilter,
@@ -313,7 +313,8 @@ impl LspTools {
                 directory.display()
             )));
         }
-        let server = self.lookup(extension, cwd, self.trusted_project.as_deref())?;
+        let root = find_workspace_root(directory);
+        let server = self.lookup(extension, &root)?;
         let mut files = collect_files(directory, extension, max_files + 1);
         let capped = files.len() > max_files;
         files.truncate(max_files);
@@ -326,7 +327,6 @@ impl LspTools {
             ]
             .join("\n"));
         }
-        let root = find_workspace_root(directory);
         let client = self.manager.get_client(&root, &server).await?;
         let mut found: Vec<(PathBuf, Diagnostic)> = Vec::new();
         let mut errors: Vec<(PathBuf, String)> = Vec::new();
@@ -402,7 +402,7 @@ impl LspTools {
         let base = || json!({"filePath": file_path, "line": line, "character": character, "locations": []});
         let outcome = async {
             let result = self
-                .with_client(&path, cwd, "definition", |client| {
+                .with_client(&path, "definition", |client| {
                     let path = path.clone();
                     async move { client.definition(&path, line, character).await }
                 })
@@ -445,7 +445,7 @@ impl LspTools {
         let base = || json!({"filePath": file_path, "line": line, "character": character, "references": [], "totalReferences": 0, "truncated": false});
         let outcome = async {
             let result = self
-                .with_client(&path, cwd, "references", |client| {
+                .with_client(&path, "references", |client| {
                     let path = path.clone();
                     async move {
                         client
@@ -521,7 +521,7 @@ impl LspTools {
                     return Ok(ToolOutput { text, details });
                 };
                 let result = self
-                    .with_client(&path, cwd, "workspaceSymbols", |client| {
+                    .with_client(&path, "workspaceSymbols", |client| {
                         let query = query.to_owned();
                         async move { client.workspace_symbols(&query).await }
                     })
@@ -554,7 +554,7 @@ impl LspTools {
                 return Ok(ToolOutput { text, details });
             }
             let result = self
-                .with_client(&path, cwd, "documentSymbols", |client| {
+                .with_client(&path, "documentSymbols", |client| {
                     let path = path.clone();
                     async move { client.document_symbols(&path).await }
                 })
@@ -617,7 +617,7 @@ impl LspTools {
             || json!({"filePath": file_path, "line": line, "character": character, "result": null});
         let outcome = async {
             let result = self
-                .with_client(&path, cwd, "prepareRename", |client| {
+                .with_client(&path, "prepareRename", |client| {
                     let path = path.clone();
                     async move { client.prepare_rename(&path, line, character).await }
                 })
@@ -644,7 +644,7 @@ impl LspTools {
         let base = || json!({"filePath": file_path, "line": line, "character": character, "newName": new_name, "apply": null, "edit": null});
         let outcome = async {
             let edit = self
-                .with_client(&path, cwd, "rename", |client| {
+                .with_client(&path, "rename", |client| {
                     let path = path.clone();
                     let new_name = new_name.to_owned();
                     async move { client.rename(&path, line, character, &new_name).await }

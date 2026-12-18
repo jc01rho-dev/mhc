@@ -23,6 +23,9 @@ pub struct FormatRequest {
     pub details: Option<Value>,
     pub cwd: PathBuf,
     pub session_id: String,
+    /// The person trusts the project at `cwd`: the language-server path uses the server this
+    /// session's LSP tools resolve for that trust.
+    pub project_trusted: bool,
     /// `None` reads `formatOnMutation` from the merged config of `cwd`.
     pub settings: Option<Settings>,
 }
@@ -121,10 +124,11 @@ impl FormatEngine {
         file: &Path,
         cwd: &Path,
         timeout: Duration,
+        project_trusted: bool,
     ) -> RunOutcome {
         self.runs
             .run(file, async {
-                if let Some(outcome) = self.lsp.format(cwd, file).await.outcome() {
+                if let Some(outcome) = self.lsp.format(cwd, file, project_trusted).await.outcome() {
                     return outcome;
                 }
                 let (program, args) = kind.command();
@@ -180,7 +184,10 @@ impl FormatEngine {
                     }
                 };
             }
-            match self.format_file(kind, &file, &cwd, settings.timeout).await {
+            match self
+                .format_file(kind, &file, &cwd, settings.timeout, request.project_trusted)
+                .await
+            {
                 RunOutcome::Unchanged => {}
                 RunOutcome::Formatted {
                     formatter,
