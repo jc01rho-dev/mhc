@@ -197,6 +197,8 @@ printf '%s\n' \
   "  git -C \$src remote add origin https://github.com/jc01rho-dev/mhc.git" \
   "  if (\$LASTEXITCODE -ne 0) { exit 1 }" \
   "}" \
+  "git -C \$src remote set-url origin https://github.com/jc01rho-dev/mhc.git" \
+  "if (\$LASTEXITCODE -ne 0) { exit 1 }" \
   "git -C \$src fetch -q --depth 1 origin $release_commit" \
   "if (\$LASTEXITCODE -ne 0) { exit 1 }" \
   "git -C \$src checkout -q --force FETCH_HEAD" \
@@ -248,6 +250,7 @@ if ssh -o BatchMode=yes -o ConnectTimeout=8 "$mac_host" true 2>/dev/null; then
   mac_prepare=$(printf '%s\n' \
     "src=$(sh_quote "$mac_src")" \
     "if [ -d \"\$src/.git\" ]; then" \
+    "  git -C \"\$src\" remote set-url origin https://github.com/jc01rho-dev/mhc.git || exit 1" \
     "  git -C \"\$src\" fetch -q --depth 1 origin $release_commit || exit 1" \
     "  git -C \"\$src\" checkout -q --force FETCH_HEAD || exit 1" \
     "else" \

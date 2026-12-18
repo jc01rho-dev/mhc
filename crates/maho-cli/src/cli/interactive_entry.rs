@@ -1211,6 +1211,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn release_url_points_at_our_repository() {
+        assert_eq!(
+            release_url("v2026.12.17-omomeow2"),
+            "https://github.com/jc01rho-dev/mhc/releases/tag/v2026.12.17-omomeow2"
+        );
+    }
+
+    #[test]
     fn active_session_cwd_names_the_folder_the_session_was_built_for() {
         let dir = tempfile::tempdir().expect("project");
         let session = theme_session(maho_core::settings_manager::Settings::default(), dir.path());
