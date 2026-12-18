@@ -5,6 +5,8 @@ pub mod automount_trigger;
 pub mod bounded_realpath;
 pub mod glob;
 pub mod grep;
+pub mod identity_access;
+pub mod identity_walk;
 pub mod local_files;
 pub mod mount_table;
 pub mod path_lock;

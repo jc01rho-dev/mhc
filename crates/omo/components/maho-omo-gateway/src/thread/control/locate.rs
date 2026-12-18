@@ -189,7 +189,7 @@ pub async fn locate_control(call: &ThreadCall, address: &str, all_scope: bool) -
                 };
                 if session.status == Some(HostSessionStatus::Opening) {
                     return LocatedControl::Error(thread_tool_failure(
-                        "host_unavailable",
+                        "device_unavailable",
                         format!(
                             "Thread {} is opening on its host and cannot accept controls yet.",
                             resolved.thread
@@ -228,7 +228,7 @@ pub async fn locate_control(call: &ThreadCall, address: &str, all_scope: bool) -
                     LocatedControl::Control(Arc::new(create_relay_control(surface, (*row).clone())))
                 } else {
                     LocatedControl::Error(thread_tool_failure(
-                        "host_unavailable",
+                        "device_unavailable",
                         "Remote thread surface is not available for relay control.",
                         "Retry when the remote surface is configured.",
                         None,

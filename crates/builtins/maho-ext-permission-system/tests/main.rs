@@ -37,6 +37,8 @@ mod integration_source;
 mod integration_suite;
 #[path = "multi_mode.rs"]
 mod multi_mode;
+#[path = "narrow_only.rs"]
+mod narrow_only;
 #[path = "native_persistence.rs"]
 mod native_persistence;
 #[path = "non_interactive.rs"]

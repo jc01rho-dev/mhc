@@ -296,4 +296,78 @@ mod tests {
         )
         .await;
     }
+    #[tokio::test]
+    async fn given_a_patch_of_two_files_then_both_checks_run_at_once_and_keep_file_order() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let started_rx = Arc::new(Mutex::new(Some(started_rx)));
+        let handler = create_comment_checker_tool_result_handler(Arc::new(move |input| {
+            let file = input.tool_input.file_path.unwrap_or_default();
+            let started_tx = Arc::clone(&started_tx);
+            let started_rx = Arc::clone(&started_rx);
+            Box::pin(async move {
+                // The a.rs check finishes only after the b.rs check has started, so the pair can
+                // finish only when both run at once.
+                let message = if file.ends_with("a.rs") {
+                    let receiver = started_rx
+                        .lock()
+                        .expect("a.rs receiver")
+                        .take()
+                        .expect("a.rs waits once");
+                    receiver.await.expect("b.rs started first");
+                    "A"
+                } else {
+                    let sender = started_tx
+                        .lock()
+                        .expect("b.rs sender")
+                        .take()
+                        .expect("b.rs signals once");
+                    sender.send(()).expect("signal a.rs");
+                    "B"
+                };
+                RunResult {
+                    status: RunStatus::Warning,
+                    message: message.into(),
+                    binary_path: None,
+                    exit_code: None,
+                    stdout: None,
+                    stderr: None,
+                }
+            })
+        }));
+        let ui = Arc::new(Ui::default());
+        let ctx = context(ui, Path::new("/workspace"));
+        let original = ToolContent::text("original output");
+        let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
+            tool_call_id: "patch".into(),
+            parent_tool_call_id: None,
+            tool_name: "apply_patch".into(),
+            input: serde_json::json!({"input": "*** Begin Patch\n*** End Patch"}),
+            content: vec![original.clone()],
+            details: Some(serde_json::json!({"files": [
+                {"filePath": "a.rs", "before": "", "after": "// a\n", "type": "add"},
+                {"filePath": "b.rs", "before": "", "after": "// b\n", "type": "add"}
+            ]})),
+            is_error: false,
+            usage: None,
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            handler(&mut event, &ctx),
+        )
+        .await
+        .expect("both checks ran at once")
+        .expect("run handler");
+        let EventResult::ToolResult(result) = result else {
+            panic!("expected warning content");
+        };
+        assert_eq!(
+            result.content,
+            Some(vec![
+                original,
+                ToolContent::text("\n\nA"),
+                ToolContent::text("\n\nB"),
+            ])
+        );
+    }
 }
