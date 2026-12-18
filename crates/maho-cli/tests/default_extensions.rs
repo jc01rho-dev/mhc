@@ -490,7 +490,7 @@ impl Default for NativePackageCase<'_> {
     }
 }
 
-/// How many `<user:omo-cpa>` factories the assembled session loads for the given settings.
+/// How many factories for the `omo-cpa` port the assembled session loads, under any path.
 async fn omo_cpa_factory_count(case: NativePackageCase<'_>) -> usize {
     let root = tempfile::tempdir().expect("isolated root");
     let project_dir = root.path().join("project");
@@ -537,7 +537,7 @@ async fn omo_cpa_factory_count(case: NativePackageCase<'_>) -> usize {
     assert!(errors.is_empty(), "{errors:?}");
     factories
         .iter()
-        .filter(|factory| factory.path == "<user:omo-cpa>")
+        .filter(|factory| factory.path.contains("omo-cpa"))
         .count()
 }
 
@@ -601,9 +601,15 @@ async fn native_package_filter_disables_it_and_a_project_entry_overrides_the_use
 
 #[tokio::test]
 async fn native_package_name_and_extension_file_register_it_once() {
-    let case = NativePackageCase {
+    let file_only = NativePackageCase {
+        global: "{}",
         extension_file: true,
         ..NativePackageCase::default()
     };
-    assert_eq!(omo_cpa_factory_count(case).await, 1);
+    assert_eq!(omo_cpa_factory_count(file_only).await, 1);
+    let both = NativePackageCase {
+        extension_file: true,
+        ..NativePackageCase::default()
+    };
+    assert_eq!(omo_cpa_factory_count(both).await, 1);
 }
