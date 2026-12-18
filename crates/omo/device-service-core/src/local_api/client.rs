@@ -7,9 +7,9 @@
 //! not allow fails every pending request and closes the connection.
 
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -26,6 +26,7 @@ use super::proof::{client_proof, mint_id, mint_nonce, proof_matches, server_proo
 use super::protocol::{ClientInfo, LOCAL_API_VERSION, Welcome, hello_message};
 use super::transport::{BoxedReader, BoxedWriter, LocalTransport, connect_local};
 use super::vocabulary::is_terminal_command_state;
+use crate::hand_device_keys::CancelSignal;
 use crate::release::version::compare_versions;
 
 pub const HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
@@ -53,18 +54,23 @@ impl ConnectOptions {
 
 type Settle = oneshot::Sender<Result<Value, LocalApiError>>;
 
+/// #1643: a request leaves `waiting` when it settles, answered, timed out or abandoned; nothing of it is
+/// kept afterwards. Ids are minted in order under this lock and never reused, so an answer to an id this
+/// connection sent that is no longer waiting is a late answer and is dropped, and an answer to an id it
+/// never sent is a protocol violation.
 #[derive(Default)]
 struct Pending {
     waiting: HashMap<String, Settle>,
-    /// Requests answered `request_timeout`: a late answer is dropped, not a violation.
-    expired: HashSet<String>,
 }
 
 struct Shared {
     writer: tokio::sync::Mutex<Option<BoxedWriter>>,
     pending: Mutex<Pending>,
     subscribers: Mutex<Vec<mpsc::UnboundedSender<Value>>>,
+    /// The next id to mint; every id below it went out.
     next_id: AtomicU64,
+    /// `sessions.list` queries being followed to their round's end.
+    listings: AtomicUsize,
     ended: AtomicBool,
     oversized: AtomicU64,
     request_timeout: Duration,
@@ -77,10 +83,23 @@ struct PendingRequest<'a> {
 
 impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
-        let mut pending = self.shared.pending();
-        if pending.waiting.remove(&self.id).is_some() {
-            pending.expired.insert(self.id.clone());
-        }
+        self.shared.pending().waiting.remove(&self.id);
+    }
+}
+
+/// One `sessions.list` query this connection follows; it leaves the count however the listing ends.
+struct OpenListing<'a>(&'a AtomicUsize);
+
+impl<'a> OpenListing<'a> {
+    fn open(listings: &'a AtomicUsize) -> Self {
+        listings.fetch_add(1, Ordering::SeqCst);
+        Self(listings)
+    }
+}
+
+impl Drop for OpenListing<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -90,6 +109,25 @@ fn violation(detail: &str) -> LocalApiError {
 
 fn closed() -> LocalApiError {
     LocalApiError::new("closed", "the connection closed")
+}
+
+fn aborted() -> LocalApiError {
+    LocalApiError::new("aborted", "the caller aborted the query")
+}
+
+/// #1602: per device, how many sessions it keeps on disk and does not list.
+fn unlisted_of(value: &Value) -> Result<BTreeMap<String, u64>, LocalApiError> {
+    const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+    let Value::Object(devices) = value else {
+        return Err(violation("round unlisted"));
+    };
+    devices
+        .iter()
+        .map(|(device, count)| match count.as_u64() {
+            Some(count) if count <= MAX_SAFE_INTEGER => Ok((device.clone(), count)),
+            _ => Err(violation("unlisted")),
+        })
+        .collect()
 }
 
 impl Shared {
@@ -160,15 +198,13 @@ impl Shared {
         let Some(id) = message.get("id").and_then(Value::as_str) else {
             return Err(violation("a response without an id"));
         };
-        let settle = {
-            let mut pending = self.pending();
-            if pending.expired.remove(id) {
-                return Ok(());
-            }
-            pending.waiting.remove(id)
-        };
+        let settle = self.pending().waiting.remove(id);
         let Some(settle) = settle else {
-            return Err(violation("a response to no pending request"));
+            return if self.sent(id) {
+                Ok(())
+            } else {
+                Err(violation("a response to no pending request"))
+            };
         };
         match response_result(message) {
             Ok(result) => {
@@ -180,6 +216,16 @@ impl Shared {
                 Err(error)
             }
         }
+    }
+
+    /// An id this connection minted: canonical decimal, below the next id.
+    fn sent(&self, id: &str) -> bool {
+        let canonical =
+            !id.starts_with('0') && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+        canonical
+            && id
+                .parse::<u64>()
+                .is_ok_and(|id| id < self.next_id.load(Ordering::SeqCst))
     }
 }
 
@@ -324,6 +370,7 @@ pub async fn open_local_api_client(
         pending: Mutex::new(Pending::default()),
         subscribers: Mutex::new(Vec::new()),
         next_id: AtomicU64::new(1),
+        listings: AtomicUsize::new(0),
         ended: AtomicBool::new(false),
         oversized: AtomicU64::new(0),
         request_timeout,
@@ -386,6 +433,30 @@ pub struct ListingResult {
     pub devices: Value,
     /// The round reached `done` within the request bound.
     pub complete: bool,
+    /// #1602: only for a listing that asked `unlisted`; per device, the sessions it keeps on disk and
+    /// does not list.
+    pub unlisted: Option<BTreeMap<String, u64>>,
+}
+
+/// One `sessions.list` query's parameters.
+#[derive(Clone, Debug, Default)]
+pub struct ListingQuery {
+    pub filter: Option<Value>,
+    pub rows: Option<u64>,
+    /// #1602: each round names, per device, the sessions it keeps on disk and does not list (a
+    /// service at 0.1.57 or older refuses it).
+    pub unlisted: bool,
+    /// #1643: ends the listing early with `aborted`; nothing of it stays on the connection.
+    pub signal: Option<CancelSignal>,
+}
+
+/// #1643: what this connection still holds for unfinished work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenWork {
+    /// Requests waiting for an answer.
+    pub requests: usize,
+    /// `sessions.list` queries being followed.
+    pub listings: usize,
 }
 
 /// How a `session.command` ended, from its last `session.command_state`.
@@ -472,6 +543,14 @@ impl LocalApiClient {
         self.shared.oversized.load(Ordering::SeqCst)
     }
 
+    /// #1643: every request and listing leaves this once it ends, however it ends.
+    pub fn open_work(&self) -> OpenWork {
+        OpenWork {
+            requests: self.shared.pending().waiting.len(),
+            listings: self.shared.listings.load(Ordering::SeqCst),
+        }
+    }
+
     /// Every event from now on, until the connection ends.
     pub fn subscribe(&self) -> mpsc::UnboundedReceiver<Value> {
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -486,11 +565,6 @@ impl LocalApiClient {
         if self.shared.ended.load(Ordering::SeqCst) {
             return Err(LocalApiError::new("closed", "the connection is closed"));
         }
-        let id = self
-            .shared
-            .next_id
-            .fetch_add(1, Ordering::SeqCst)
-            .to_string();
         let mut message = match params {
             Value::Object(map) => map,
             Value::Null => Map::new(),
@@ -501,35 +575,36 @@ impl LocalApiClient {
                 ));
             }
         };
-        message.insert("id".into(), Value::String(id.clone()));
         message.insert("type".into(), Value::String(kind.to_owned()));
-        let message = Value::Object(message);
-        if line_bytes(&message) > LOCAL_INLINE_MAX {
-            return Err(violation("a request line over LOCAL_INLINE_MAX"));
-        }
         let (settle, settled) = oneshot::channel();
-        self.shared.pending().waiting.insert(id.clone(), settle);
+        let (id, message) = {
+            let mut pending = self.shared.pending();
+            let id = self.shared.next_id.load(Ordering::SeqCst).to_string();
+            message.insert("id".into(), Value::String(id.clone()));
+            let message = Value::Object(message);
+            if line_bytes(&message) > LOCAL_INLINE_MAX {
+                return Err(violation("a request line over LOCAL_INLINE_MAX"));
+            }
+            // Advance only once the request will be sent: `sent` reads every id below it as one
+            // that went out (#1645).
+            self.shared.next_id.fetch_add(1, Ordering::SeqCst);
+            pending.waiting.insert(id.clone(), settle);
+            (id, message)
+        };
+        // Whichever way the request ends (answered, failed, timed out, or its caller gone), it leaves
+        // `waiting`; a late answer is then dropped as one to an id this connection sent.
         let _pending = PendingRequest {
             shared: &self.shared,
-            id: id.clone(),
+            id,
         };
-        if let Err(error) = self.shared.write(&message).await {
-            self.shared.pending().waiting.remove(&id);
-            return Err(error);
-        }
+        self.shared.write(&message).await?;
         match tokio::time::timeout(self.shared.request_timeout, settled).await {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) => Err(closed()),
-            Err(_) => {
-                let mut pending = self.shared.pending();
-                if pending.waiting.remove(&id).is_some() {
-                    pending.expired.insert(id);
-                }
-                Err(LocalApiError::new(
-                    "request_timeout",
-                    format!("the owner did not answer {kind} in time"),
-                ))
-            }
+            Err(_) => Err(LocalApiError::new(
+                "request_timeout",
+                format!("the owner did not answer {kind} in time"),
+            )),
         }
     }
 
@@ -647,6 +722,44 @@ impl LocalApiClient {
         filter: Option<Value>,
         rows: Option<u64>,
     ) -> Result<ListingResult, LocalApiError> {
+        self.sessions_list_with(ListingQuery {
+            filter,
+            rows,
+            ..ListingQuery::default()
+        })
+        .await
+    }
+
+    /// [`Self::sessions_list`] with every `sessions.list` option. The query's `signal` ends it early
+    /// with `aborted`: its request and listing leave the connection, and a later answer or event for
+    /// it is dropped. An already cancelled signal sends nothing.
+    pub async fn sessions_list_with(
+        &self,
+        query: ListingQuery,
+    ) -> Result<ListingResult, LocalApiError> {
+        let ListingQuery {
+            filter,
+            rows,
+            unlisted,
+            signal,
+        } = query;
+        let listing = self.follow_listing(filter, rows, unlisted);
+        let Some(mut signal) = signal else {
+            return listing.await;
+        };
+        tokio::select! {
+            biased;
+            () = signal.cancelled() => Err(aborted()),
+            result = listing => result,
+        }
+    }
+
+    async fn follow_listing(
+        &self,
+        filter: Option<Value>,
+        rows: Option<u64>,
+        unlisted: bool,
+    ) -> Result<ListingResult, LocalApiError> {
         let mut events = self.subscribe();
         let mut params = Map::new();
         if let Some(filter) = filter {
@@ -655,12 +768,16 @@ impl LocalApiClient {
         if let Some(rows) = rows {
             params.insert("rows".into(), rows.into());
         }
+        if unlisted {
+            params.insert("unlisted".into(), true.into());
+        }
         let data = self.request("sessions.list", Value::Object(params)).await?;
         let query_id = data
             .get("query_id")
             .and_then(Value::as_str)
             .ok_or_else(|| violation("sessions.list answered without a query_id"))?
             .to_owned();
+        let _open = OpenListing::open(&self.shared.listings);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
         let mut result = ListingResult::default();
         let mut building: Option<(u64, Vec<Value>)> = None;
@@ -699,6 +816,9 @@ impl LocalApiClient {
                 }
                 Some("sessions.round") => {
                     result.devices = event.get("devices").cloned().unwrap_or(Value::Null);
+                    if let Some(unlisted) = event.get("unlisted") {
+                        result.unlisted = Some(unlisted_of(unlisted)?);
+                    }
                     if event.get("state").and_then(Value::as_str) == Some("done") {
                         result.complete = true;
                         return Ok(result);

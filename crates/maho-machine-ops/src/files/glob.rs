@@ -1,6 +1,6 @@
 //! Glob matching and the built-in walker (senpi `files/glob.ts`). senpi shells out to `fd` when it is on
 //! `PATH` and walks in-process otherwise; this crate only has the walker, so results never depend on an
-//! `fd` binary and `.gitignore` is not read.
+//! `fd` binary and `.gitignore` is not read. The walk never enters an identity directory (senpi#7528).
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -9,6 +9,9 @@ use regex::Regex;
 
 use crate::cancel::CancellationToken;
 use crate::errors::{MachineOpError, OpErrorCode};
+use crate::files::identity_access::{IdentitySnapshot, is_symlink_loop_error};
+use crate::files::identity_walk::{identity_walk, walked};
+use crate::policy::filesystem::canonicalize_filesystem_path;
 use crate::types::{GlobEntry, GlobResult};
 
 const DEFAULT_LIMIT: usize = 1000;
@@ -92,8 +95,8 @@ fn relative_slash_path(base: &Path, full: &Path) -> String {
 
 /// Walk `search_path` breadth first and collect entries whose name (pattern without `/`) or
 /// `/`-separated relative path matches `pattern`. Skips `.git` and `node_modules`, does not follow
-/// symlinked directories, never enters a privacy-protected folder below `search_path` (senpi#7562), and
-/// stops at `limit` (default 1000).
+/// symlinked directories, never enters a privacy-protected folder below `search_path` (senpi#7562) or an
+/// identity directory (senpi#7528), and stops at `limit` (default 1000).
 pub async fn local_glob(
     pattern: &str,
     search_path: &Path,
@@ -124,6 +127,8 @@ pub async fn local_glob_guarded(
     let match_basename = !pattern.contains('/');
     let mut entries: Vec<GlobEntry> = Vec::new();
     let mut pending = VecDeque::from([search_path.to_path_buf()]);
+    let walk = identity_walk(search_path).await?;
+    let snapshot = IdentitySnapshot::load().await?;
     tokio::fs::metadata(search_path).await?;
     'walk: while entries.len() < effective_limit {
         let Some(dir) = pending.pop_front() else {
@@ -141,18 +146,43 @@ pub async fn local_glob_guarded(
                 continue;
             }
             let full = dir.join(&name);
+            if walk.hidden(&walked(&walk.start, search_path, &full)) {
+                continue;
+            }
+            let Ok(kind) = dirent.file_type().await else {
+                continue;
+            };
+            let mut symlink_loop = false;
+            if kind.is_symlink() {
+                match canonicalize_filesystem_path(&full).await {
+                    Ok(target) if walk.hidden(&target) => continue,
+                    Ok(_) => {}
+                    Err(error) if is_symlink_loop_error(&error) => {
+                        symlink_loop = true;
+                    }
+                    Err(_) => continue,
+                }
+            }
             let candidate = if match_basename {
                 name.to_string_lossy().into_owned()
             } else {
                 relative_slash_path(search_path, &full)
             };
             if matcher.is_match(&candidate) {
+                if !symlink_loop {
+                    match snapshot.check_path(&full).await {
+                        Ok(()) => {}
+                        Err(error) if error.code == OpErrorCode::PolicyDenied => return Err(error),
+                        Err(error) if is_symlink_loop_error(&error) => {}
+                        Err(_) => continue,
+                    }
+                }
                 entries.push(GlobEntry { path: full.clone() });
                 if entries.len() >= effective_limit {
                     break 'walk;
                 }
             }
-            if dirent.file_type().await.is_ok_and(|kind| kind.is_dir()) && !guard.skips(&full) {
+            if kind.is_dir() && !guard.skips(&full) {
                 pending.push_back(full);
             }
         }

@@ -178,12 +178,19 @@ fn wake_value(wake: &TerminalBackgroundWake) -> Value {
             id,
             description,
             started_at_ms,
-        } => json!({
-            "event": "background_start",
-            "id": id,
-            "description": description,
-            "startedAtMs": started_at_ms,
-        }),
+            auto_detached,
+        } => {
+            let mut value = json!({
+                "event": "background_start",
+                "id": id,
+                "description": description,
+                "startedAtMs": started_at_ms,
+            });
+            if *auto_detached && let Some(object) = value.as_object_mut() {
+                object.insert("autoDetached".to_owned(), json!(true));
+            }
+            value
+        }
         TerminalBackgroundWake::BackgroundExit { id, exit, output } => {
             exit_summary(id, &TerminalExitView::new(exit.clone(), output.clone()))
         }
@@ -240,6 +247,9 @@ fn relay_background(
             id: id.to_owned(),
             description: description.to_owned(),
             started_at_ms,
+            // relay_background runs for a session the bash body left running: an explicit
+            // `run_in_background` launch or a foreground command that auto-detached.
+            auto_detached: crate::tools::context::auto_detached_of(details),
         }),
     );
     let exit = manager
@@ -528,6 +538,50 @@ mod tests {
             (args.default_cols, args.default_rows, args.timeout_action),
             (0.0, 0.0, None)
         );
+    }
+
+    /// A start carries `autoDetached` only when the session really auto-detached: the child parse
+    /// reads it back, and an explicit `run_in_background` launch must not look awaited.
+    #[test]
+    fn a_background_start_relays_auto_detached_both_ways() {
+        let start = |auto_detached| {
+            wake_value(&TerminalBackgroundWake::BackgroundStart {
+                id: "bash_c1_1".to_owned(),
+                description: "build".to_owned(),
+                started_at_ms: 7.0,
+                auto_detached,
+            })
+        };
+        assert_eq!(start(false).get("autoDetached"), None);
+        assert_eq!(start(true)["autoDetached"], true);
+        assert!(matches!(
+            crate::tools::child_placement::parse_background_wake(&start(true)),
+            Some(TerminalBackgroundWake::BackgroundStart {
+                auto_detached: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            crate::tools::child_placement::parse_background_wake(&start(false)),
+            Some(TerminalBackgroundWake::BackgroundStart {
+                auto_detached: false,
+                ..
+            })
+        ));
+    }
+
+    /// Both relays (this child's and the in-process bash tool) read `auto_detached` from the bash
+    /// result: `false` unless it says the session auto-detached.
+    #[test]
+    fn a_relayed_start_reads_auto_detached_from_the_bash_result() {
+        let of = |value: Value| crate::tools::context::auto_detached_of(value.as_object().unwrap());
+        assert!(of(
+            json!({"bash_id":"bash_1","background":true,"auto_detached":true})
+        ));
+        assert!(!of(
+            json!({"bash_id":"bash_1","background":true,"auto_detached":false})
+        ));
+        assert!(!of(json!({"bash_id":"bash_1","background":true})));
     }
 
     #[test]

@@ -4,8 +4,8 @@
 
 **终端里的 AI 编程智能体：把 senpi 上的 oh-my-openagent 重写为一个原生 Rust 程序。**
 
-[![Release](https://img.shields.io/github/v/release/Indosaram/mhc?style=flat-square)](https://github.com/Indosaram/mhc/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/Indosaram/mhc/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/Indosaram/mhc/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/jc01rho-dev/mhc?style=flat-square)](https://github.com/jc01rho-dev/mhc/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/jc01rho-dev/mhc/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/jc01rho-dev/mhc/actions/workflows/ci.yml)
 [![License: MIT + SUL-1.0](https://img.shields.io/badge/license-MIT%20%2B%20SUL--1.0-blue?style=flat-square)](#许可证)
 
 **简体中文** · [English](README.en.md)
@@ -59,7 +59,7 @@ mhc 开箱即默认采用保护隐私与安全的保守策略。所有与上游�
 每个发布包均经过 [minisign](https://jedisct1.github.io/minisign/) 签名并附带 GitHub 构建溯源认证（build provenance）。安装脚本在检测到 PATH 中的 `minisign` 时会自动校验签名与内置公钥（`mhc-release.pub`）；亦可使用 `gh attestation verify` 验证发布包溯源。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Indosaram/mhc/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/jc01rho-dev/mhc/main/install.sh | sh
 ```
 
 安装到 `~/.local/share/mhc`，并把 `mhc` 链接到 `~/.local/bin`；再次运行同一命令即可升级。指定版本：`MHC_VERSION=v2026.10.19`。
@@ -67,7 +67,7 @@ curl -fsSL https://raw.githubusercontent.com/Indosaram/mhc/main/install.sh | sh
 Windows x86_64（PowerShell），安装到 `%LOCALAPPDATA%\mhc` 并加入用户 PATH：
 
 ```powershell
-irm https://raw.githubusercontent.com/Indosaram/mhc/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/jc01rho-dev/mhc/main/install.ps1 | iex
 ```
 
 ## 更新与升级
@@ -107,7 +107,7 @@ mhc --continue                     # 继续上一次会话
 使用 ast-grep 工具还需要外部 `ast-grep` 程序。预期行为是在默认 OmO 配置的会话开始时异步自动配置；若未成功，请手动安装：macOS / Linux（有 Homebrew）用 `brew install ast-grep`；Windows 用 `scoop install main/ast-grep`、`winget install ast-grep.ast-grep` 或 `choco install ast-grep`；各平台也可用 `npm install --global @ast-grep/cli` 或 `cargo install ast-grep --locked`。将程序加入 `PATH`，或通过 `OMO_AST_GREP_SG_PATH` 指定可执行文件路径。
 
 ```bash
-git clone https://github.com/Indosaram/mhc.git && cd mhc
+git clone https://github.com/jc01rho-dev/mhc.git && cd mhc
 cargo build --release -p maho-cli
 ./target/release/mhc
 ```
@@ -116,7 +116,7 @@ cargo build --release -p maho-cli
 
 ## 项目状态与贡献
 
-mhc 仍在积极开发中，与上游的一致性尚未全部完成。上游版本固定在 [PINS.md](PINS.md)，覆盖情况见 [docs/parity.md](docs/parity.md)，安全与隐私差异见 [docs/divergences.md](docs/divergences.md)。提交改动前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)，安全问题请通过 [SECURITY.md](SECURITY.md) 私下报告，其他问题请提交到 [issues](https://github.com/Indosaram/mhc/issues)。
+mhc 仍在积极开发中，与上游的一致性尚未全部完成。上游版本固定在 [PINS.md](PINS.md)，覆盖情况见 [docs/parity.md](docs/parity.md)，安全与隐私差异见 [docs/divergences.md](docs/divergences.md)。提交改动前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)，安全问题请通过 [SECURITY.md](SECURITY.md) 私下报告，其他问题请提交到 [issues](https://github.com/jc01rho-dev/mhc/issues)。
 
 ## 安全
 

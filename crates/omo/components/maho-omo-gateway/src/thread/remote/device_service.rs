@@ -43,7 +43,7 @@ pub fn device_service_available() -> bool {
 
 fn unavailable(message: impl Into<String>) -> Value {
     remote_failure(
-        "host_unavailable",
+        "device_unavailable",
         message,
         "Start this device's device service (mhc remote daemon) and retry.",
         None,

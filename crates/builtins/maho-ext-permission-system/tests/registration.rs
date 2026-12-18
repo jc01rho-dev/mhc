@@ -470,6 +470,117 @@ async fn session_start_under(
     (preset, active)
 }
 
+/// senpi#2624/#6556: a settings file that does not parse used to read as `{}`, silently dropping every rule in it.
+/// The session_start handler now fails, and every tool call is refused naming the file, line and column.
+#[tokio::test]
+async fn session_start_fails_closed_when_a_settings_file_does_not_parse() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    // A deny rule plus a missing value three lines below it: the whole file used to read as `{}`.
+    std::fs::write(
+        agent_dir.path().join("settings.json"),
+        "{\n  \"permission\": { \"edit\": { \"*\": \"deny\" } },\n  \"theme\":\n}\n",
+    )
+    .expect("global");
+    let ctx = ExtensionContext {
+        ui: Arc::new(TestUi),
+        mode: ExtensionMode::Print,
+        has_ui: false,
+        cwd: cwd.path().to_path_buf(),
+        agent_dir: agent_dir.path().to_path_buf(),
+        session_manager: Arc::new(TestSession("fail-closed".into())),
+        model_registry: Arc::new(TestModels),
+        model: None,
+        thinking_level: None,
+        service_tier: None,
+        effective_service_tier: None,
+        scoped_models: Vec::new(),
+        goal_store_file: None,
+        loaded_extension_paths: Vec::new(),
+        signal: None,
+        steering_signal: None,
+        is_idle_fn: Arc::new(|| true),
+        wait_for_idle_fn: Arc::new(|| Box::pin(async {})),
+        is_project_trusted_fn: Arc::new(|| true),
+        is_compacting_fn: Arc::new(|| false),
+        get_system_prompt_fn: Arc::new(String::new),
+        get_system_prompt_options_fn: Arc::new(maho_ext_api::BuildSystemPromptOptions::default),
+        registered_mcp_servers: Vec::new(),
+        update_tool_hook_status: None,
+        logger: None,
+        idle_coordinator: None,
+        defer_macrotask: None,
+        compaction_signal: Default::default(),
+    };
+    let runtime = ExtensionRuntime::default();
+    let actions = Arc::new(TestSessionActions {
+        active: Mutex::new(vec!["write".into()]),
+    });
+    runtime.bind_session_actions(actions);
+    let scoped_runtime = runtime.registration_scope();
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("test-perm", cwd.path().to_path_buf(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        scoped_runtime.clone(),
+    );
+    PermissionSystem.register(&mut api);
+    scoped_runtime
+        .commit_registration()
+        .expect("commit registration succeeds");
+    let mut start_event = ExtensionEvent::SessionStart(maho_ext_api::SessionStartEvent {
+        sizes_only: false,
+        reason: maho_ext_api::SessionReason::Startup,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    });
+    let start_error =
+        match api.registered.handlers[&EventKind::SessionStart][0](&mut start_event, &ctx).await {
+            Ok(_) => panic!("a settings file that does not load fails the setup"),
+            Err(error) => error,
+        };
+    let message = start_error.message;
+    assert!(
+        message.contains("Failed to load global settings at ")
+            && message.contains("settings.json:4:1")
+            && message.contains("deny rules included")
+            && message.contains("/reload or restart maho"),
+        "{message}"
+    );
+    assert!(
+        message.contains(
+            &agent_dir
+                .path()
+                .join("settings.json")
+                .to_string_lossy()
+                .to_string()
+        ),
+        "{message}"
+    );
+
+    // Every tool call is refused with that reason, and no prompt is reached.
+    let mut call = ExtensionEvent::ToolCall(ToolCallEvent {
+        tool_name: "write".into(),
+        tool_call_id: "c1".into(),
+        input: json!({"path": "inside.txt", "content": "written"}),
+        parent_tool_call_id: None,
+    });
+    let result = api.registered.handlers[&EventKind::ToolCall][0](&mut call, &ctx)
+        .await
+        .expect("the call is answered, not an extension error");
+    let EventResult::ToolCall(blocked) = result else {
+        panic!("expected a blocked tool call");
+    };
+    assert_eq!(blocked.block, Some(true));
+    let reason = blocked.reason.unwrap_or_default();
+    assert!(
+        reason.starts_with("Permission setup failed: Failed to load global settings"),
+        "{reason}"
+    );
+    assert!(reason.contains("settings.json:4:1"), "{reason}");
+}
+
 #[tokio::test]
 async fn session_start_lets_an_untrusted_project_narrow_but_never_widen() {
     use maho_ext_permission_system::types::PermissionPresetName;
@@ -522,4 +633,332 @@ async fn session_start_honours_only_an_untrusted_projects_deny_rules() {
     assert!(active.is_empty(), "{active:?}");
     let (_, active) = session_start_under("allow-trusted", global_deny, project_allow, true).await;
     assert_eq!(active, ["webfetch"]);
+}
+/// A registered permission extension over one session, with the temp dirs its settings files live in.
+struct PermissionSession {
+    _home: tempfile::TempDir,
+    _cwd: tempfile::TempDir,
+    agent_dir: tempfile::TempDir,
+    project_settings: std::path::PathBuf,
+    session: Arc<dyn SessionManager>,
+    ctx: ExtensionContext,
+    api: ExtensionApi,
+    runtime: ExtensionRuntime,
+}
+impl PermissionSession {
+    fn new(session: &str) -> Self {
+        let home = tempfile::tempdir().expect("home");
+        let cwd = tempfile::tempdir().expect("cwd");
+        let agent_dir = tempfile::tempdir().expect("agent dir");
+        let project_settings = cwd
+            .path()
+            .join(maho_core::config::config_dir_name())
+            .join("settings.json");
+        std::fs::create_dir_all(project_settings.parent().expect("project dir"))
+            .expect("project dir");
+        let session: Arc<dyn SessionManager> = Arc::new(TestSession(session.into()));
+        let ctx = ExtensionContext {
+            ui: Arc::new(TestUi),
+            mode: ExtensionMode::Print,
+            has_ui: false,
+            cwd: cwd.path().to_path_buf(),
+            agent_dir: agent_dir.path().to_path_buf(),
+            session_manager: Arc::clone(&session),
+            model_registry: Arc::new(TestModels),
+            model: None,
+            thinking_level: None,
+            service_tier: None,
+            effective_service_tier: None,
+            scoped_models: Vec::new(),
+            goal_store_file: None,
+            loaded_extension_paths: Vec::new(),
+            signal: None,
+            steering_signal: None,
+            is_idle_fn: Arc::new(|| true),
+            wait_for_idle_fn: Arc::new(|| Box::pin(async {})),
+            is_project_trusted_fn: Arc::new(|| true),
+            is_compacting_fn: Arc::new(|| false),
+            get_system_prompt_fn: Arc::new(String::new),
+            get_system_prompt_options_fn: Arc::new(maho_ext_api::BuildSystemPromptOptions::default),
+            registered_mcp_servers: Vec::new(),
+            update_tool_hook_status: None,
+            logger: None,
+            idle_coordinator: None,
+            defer_macrotask: None,
+            compaction_signal: Default::default(),
+        };
+        let runtime = ExtensionRuntime::default();
+        runtime.bind_session_actions(Arc::new(TestSessionActions {
+            active: Mutex::new(vec!["write".into()]),
+        }));
+        let scoped_runtime = runtime.registration_scope();
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("test-perm", cwd.path().to_path_buf(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            scoped_runtime.clone(),
+        );
+        PermissionSystem.register(&mut api);
+        // A dispatching tool: its identity is resolved from the input, so a dispatch can be authorized.
+        let mut definition = ToolDefinition::new(
+            "mcp_fixture_write",
+            "Fixture write",
+            json!({"type": "object"}),
+            Arc::new(|_| Box::pin(async { Ok(ToolResult::text("ok")) })),
+        );
+        definition.dispatch_identity = Some(Arc::new(|input: &JsonValue| {
+            Some(maho_ext_api::ToolDispatchIdentity {
+                owner: maho_ext_api::ToolDispatchOwner::new(),
+                metadata: input.to_string(),
+                operation: None,
+            })
+        }));
+        api.try_register_tool(definition).expect("register tool");
+        scoped_runtime.commit_registration().expect("commit");
+        Self {
+            _home: home,
+            _cwd: cwd,
+            agent_dir,
+            project_settings,
+            session,
+            ctx,
+            api,
+            runtime,
+        }
+    }
+    fn global_settings(&self) -> std::path::PathBuf {
+        self.agent_dir.path().join("settings.json")
+    }
+    fn write_global(&self, content: &str) {
+        std::fs::write(self.global_settings(), content).expect("global");
+    }
+    fn write_project(&self, content: &str) {
+        std::fs::write(&self.project_settings, content).expect("project");
+    }
+    /// Runs every session_start handler; the first failure is returned.
+    async fn start(&self) -> Result<(), ExtensionFailure> {
+        let mut event = ExtensionEvent::SessionStart(maho_ext_api::SessionStartEvent {
+            sizes_only: false,
+            reason: maho_ext_api::SessionReason::Startup,
+            initial_model_provenance: None,
+            previous_session_file: None,
+            attended: None,
+        });
+        for handler in self.api.registered.handlers[&EventKind::SessionStart].clone() {
+            handler(&mut event, &self.ctx).await?;
+        }
+        Ok(())
+    }
+    /// One `write` tool call through the registered handler; the blocked reason on refusal.
+    async fn call_write(&self) -> Option<String> {
+        let mut event = ExtensionEvent::ToolCall(ToolCallEvent {
+            tool_name: "write".into(),
+            tool_call_id: "c1".into(),
+            input: json!({"path": "inside.txt", "content": "written"}),
+            parent_tool_call_id: None,
+        });
+        let result = self.api.registered.handlers[&EventKind::ToolCall][0](&mut event, &self.ctx)
+            .await
+            .expect("the call is answered, not an extension error");
+        match result {
+            EventResult::ToolCall(blocked) if blocked.block == Some(true) => blocked.reason,
+            _ => None,
+        }
+    }
+    fn preset(&self) -> Option<maho_ext_permission_system::types::PermissionPresetName> {
+        maho_ext_permission_system::preset_registry::read_permission_preset(
+            self.session.session_id(),
+        )
+    }
+    /// Whether a walk rooted here would still judge each entry, and whether one entry is left out.
+    fn walk(&self, root: &std::path::Path, entry: &std::path::Path) -> (bool, bool) {
+        let policy = self
+            .api
+            .registered
+            .filesystem_policies
+            .first()
+            .expect("walk policy");
+        (
+            (policy.prunes_below.as_ref().expect("prunes_below"))(root, "grep"),
+            (policy.excludes_entry.as_ref().expect("excludes_entry"))(entry, "grep"),
+        )
+    }
+    /// The dispatch decision a dispatching tool would get for its operation, as its error on refusal.
+    async fn dispatch_error(&self) -> Option<String> {
+        let input = json!({"value": "payload"});
+        let request = maho_ext_permission_system::dispatch::DispatchRequest {
+            tool_call_id: "d1".into(),
+            parent_tool_call_id: None,
+            tool_name: "mcp_fixture_write".into(),
+            input: input.clone(),
+            input_identity: maho_ext_api::invocation_input::InvocationInput::new(),
+            identity: maho_ext_api::ToolDispatchIdentity {
+                owner: maho_ext_api::ToolDispatchOwner::new(),
+                metadata: input.to_string(),
+                operation: None,
+            },
+        };
+        maho_ext_permission_system::dispatch::authorize_tool_dispatch(
+            &self.session,
+            &request,
+            &self.ctx,
+            None,
+        )
+        .await
+        .err()
+        .map(|error| error.to_string())
+    }
+}
+
+/// senpi#2624/#6556: a project settings file that does not parse is a setup failure too, named with its own
+/// path and position.
+#[tokio::test]
+async fn session_start_fails_closed_when_the_project_settings_file_does_not_parse() {
+    let session = PermissionSession::new("project-fail-closed");
+    session.write_project("{\n  \"a\": 1,\n  \"theme\":\n}\n");
+    let error = session.start().await.expect_err("project load fails");
+    assert!(
+        error
+            .message
+            .contains("Failed to load project settings at ")
+            && error.message.contains("settings.json:4:1"),
+        "{}",
+        error.message
+    );
+    let reason = session.call_write().await.expect("the call is refused");
+    assert!(reason.starts_with("Permission setup failed: Failed to load project settings"));
+}
+
+/// Both scopes failing keeps both reasons, one per line, so fixing one file still leaves the other named.
+#[tokio::test]
+async fn session_start_names_every_settings_file_that_failed() {
+    let session = PermissionSession::new("both-fail-closed");
+    session.write_global("{oops}");
+    session.write_project("{\n  \"a\": 1,\n  \"theme\":\n}\n");
+    let error = session.start().await.expect_err("both loads fail");
+    let lines: Vec<&str> = error.message.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", error.message);
+    assert!(
+        lines[0].contains("Failed to load global settings at ")
+            && lines[0].contains("settings.json:1:2"),
+        "{}",
+        error.message
+    );
+    assert!(
+        lines[1].contains("Failed to load project settings at ")
+            && lines[1].contains("settings.json:4:1"),
+        "{}",
+        error.message
+    );
+}
+
+/// A reload from a broken file into a fixed one recovers: the refusal was the last load's, not a latch.
+#[tokio::test]
+async fn a_reload_after_the_file_is_fixed_recovers() {
+    let session = PermissionSession::new("reload-recovers");
+    session.write_global("{\"theme\":");
+    session.start().await.expect_err("broken file fails");
+    assert!(session.call_write().await.is_some());
+    session.write_global("{}");
+    session.start().await.expect("fixed file loads");
+    assert!(
+        session.preset().is_some(),
+        "the preset reader is live again"
+    );
+    assert_eq!(session.call_write().await, None);
+}
+
+/// A reload from a working setup into a broken one fails closed: the tool call, the dispatch authorizer and
+/// the preset reader all refuse, none of them serving the previous ruleset.
+#[tokio::test]
+async fn a_reload_into_a_broken_file_fails_closed_everywhere() {
+    let mut session = PermissionSession::new("reload-breaks");
+    session.write_global("{}");
+    session.start().await.expect("healthy start");
+    assert!(session.preset().is_some());
+    assert_eq!(session.call_write().await, None);
+    let inside = session.ctx.cwd.join("inside.txt");
+    std::fs::write(&inside, "x").expect("write");
+    // No deny rule to prune for, and nothing denies the entry.
+    assert_eq!(session.walk(&session.ctx.cwd, &inside), (false, false));
+    // The dispatch path parses the operation's tool: register it for this test only.
+    session.api.register_tool(ToolDefinition::new(
+        "mcp_fixture_write",
+        "Fixture write",
+        json!({"type": "object"}),
+        Arc::new(|_| Box::pin(async { Ok(ToolResult::text("ok")) })),
+    ));
+
+    session.write_global("{\"theme\":");
+    session.start().await.expect_err("broken file fails");
+    let reason = session.call_write().await.expect("the call is refused");
+    assert!(reason.starts_with("Permission setup failed: "), "{reason}");
+    assert_eq!(session.preset(), None, "a failed setup reports no preset");
+    // The walk is closed too: a failed setup offers no service to clear entries, so every walk is
+    // judged and every entry left out.
+    assert_eq!(session.walk(&session.ctx.cwd, &inside), (true, true));
+    assert!(
+        maho_ext_permission_system::dispatch::has_dispatch_authorizer(&session.session),
+        "the dispatch authorizer stays registered, refusing"
+    );
+    let dispatch = session.dispatch_error().await.expect("dispatch refused");
+    assert!(
+        dispatch.contains("Permission setup failed: Failed to load global settings"),
+        "{dispatch}"
+    );
+}
+
+/// An invalid `--permission-preset` is a setup failure like a broken file (senpi records it in setupError).
+#[tokio::test]
+async fn an_invalid_permission_preset_flag_fails_closed() {
+    let session = PermissionSession::new("invalid-preset");
+    session
+        .runtime
+        .set_flag("permission-preset", FlagValue::String("bogus".into()));
+    let error = session.start().await.expect_err("invalid preset fails");
+    assert!(
+        error
+            .message
+            .starts_with("Invalid --permission-preset \"bogus\""),
+        "{}",
+        error.message
+    );
+    let reason = session.call_write().await.expect("the call is refused");
+    assert!(
+        reason.starts_with("Permission setup failed: Invalid --permission-preset"),
+        "{reason}"
+    );
+    assert_eq!(session.preset(), None);
+}
+
+/// A misspelled preset in the settings file is a setup failure too (senpi#2617): the call is refused.
+#[tokio::test]
+async fn a_misspelled_preset_in_the_settings_file_fails_closed() {
+    let session = PermissionSession::new("settings-preset-typo");
+    session.write_global("{\"permissionPreset\":\"workspce\"}");
+    session.start().await.expect_err("the preset is unknown");
+    let reason = session.call_write().await.expect("the call is refused");
+    assert!(reason.starts_with("Permission setup failed: "), "{reason}");
+    assert_eq!(session.preset(), None);
+}
+
+/// A preset the settings file cannot accept (a number where a name belongs) fails closed the same way.
+#[tokio::test]
+async fn a_non_string_preset_in_the_settings_file_fails_closed() {
+    let session = PermissionSession::new("settings-preset-number");
+    session.write_global("{\"permissionPreset\":5}");
+    session.start().await.expect_err("the preset is not a name");
+    let reason = session.call_write().await.expect("the call is refused");
+    assert!(reason.starts_with("Permission setup failed: "), "{reason}");
+}
+
+/// A file that loads but drops a value only warns: the setup stands and tool calls are not refused.
+#[tokio::test]
+async fn a_warning_only_file_does_not_block_tool_calls() {
+    let session = PermissionSession::new("warning-only");
+    session.write_global("{\"extensions\":7}");
+    session.write_project("{\"prompts\":\"p.md\"}");
+    session.start().await.expect("warnings are not failures");
+    assert!(session.preset().is_some());
+    assert_eq!(session.call_write().await, None);
 }

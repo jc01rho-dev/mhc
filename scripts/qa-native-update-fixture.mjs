@@ -104,7 +104,7 @@ export function createUpdateFixtureServer(options = {}) {
 					name: `mhc ${tag}`,
 					draft: false,
 					prerelease: false,
-					html_url: `https://github.com/Indosaram/mhc/releases/tag/${tag}`,
+					html_url: `https://github.com/jc01rho-dev/mhc/releases/tag/${tag}`,
 					assets,
 				};
 				return new Response(JSON.stringify(releasePayload, null, 2), {
@@ -201,7 +201,7 @@ export function createUpdateFixtureServer(options = {}) {
 			return currentTarget;
 		},
 		get releaseUrl() {
-			return `http://${server.hostname}:${server.port}/repos/Indosaram/mhc/releases/latest`;
+			return `http://${server.hostname}:${server.port}/repos/jc01rho-dev/mhc/releases/latest`;
 		},
 		get mode() {
 			return currentMode;

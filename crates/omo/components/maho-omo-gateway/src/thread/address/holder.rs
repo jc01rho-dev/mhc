@@ -62,7 +62,7 @@ pub async fn holder_target(
                 .find(|candidate| candidate.device == holder.device),
             Err(message) => {
                 return Err(refusal(
-                    "host_unavailable",
+                    "device_unavailable",
                     "This device's device service could not list the account's devices.",
                     "Retry when the device service is reachable.",
                     Some(json!({ "device": holder.device, "reason": message })),

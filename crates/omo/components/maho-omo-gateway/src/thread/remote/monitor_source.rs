@@ -35,7 +35,7 @@ use crate::thread::remote::remote_ops::remote_ready;
 const LISTING_ROUND_MS: u64 = 30_000;
 /// The refusals that mean "the device did not answer this round", not "there is no such device": a watch armed on a
 /// stored row keeps working while its device is away.
-const TRANSIENT: [&str; 2] = ["device_offline", "host_unavailable"];
+const TRANSIENT: [&str; 2] = ["device_offline", "device_unavailable"];
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)

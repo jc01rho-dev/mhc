@@ -668,3 +668,220 @@ fn should_parse_legacy_function_and_modifier_sequences() {
 fn should_parse_double_bracket_pageup() {
     assert_eq!(parse_key("\x1b[[5~").as_deref(), Some("pageUp"));
 }
+
+/// Inputs a key event can carry: plain characters, control bytes, legacy and Kitty sequences,
+/// xterm modifyOtherKeys, and data that is not a key at all.
+const PARITY_INPUTS: &[&str] = &[
+    "",
+    "a",
+    "A",
+    "1",
+    " ",
+    "\u{d55c}",
+    "\x1b",
+    "\x1b[A",
+    "\x1b[B",
+    "\x1bOA",
+    "\x1b[1;5A",
+    "\x1b[1;2C",
+    "\x1b[3~",
+    "\x1b[24~",
+    "\x1b[2^",
+    "\x1b[Z",
+    "\r",
+    "\n",
+    "\t",
+    "\u{0}",
+    "\x1b ",
+    "\x1b\r",
+    "\x7f",
+    "\x08",
+    "\x1b\x7f",
+    "\x1b\x08",
+    "\x1b[99u",
+    "\x1b[99;5u",
+    "\x1b[1089::99;5u",
+    "\x1b[57441u",
+    "\x1b[27;5;99~",
+    "\x1b[27;2;13~",
+    "\x1b[<0;1;2M",
+    "\x1b]11;rgb:0000/0000/0000\x07",
+];
+
+/// Key ids from the binding vocabulary, in both cases and with modifiers in any order.
+const PARITY_KEY_IDS: &[&str] = &[
+    "escape",
+    "esc",
+    "enter",
+    "return",
+    "tab",
+    "space",
+    "backspace",
+    "delete",
+    "up",
+    "down",
+    "left",
+    "right",
+    "home",
+    "end",
+    "pageUp",
+    "pageDown",
+    "a",
+    "A",
+    "1",
+    "\u{d55c}",
+    "ctrl+c",
+    "Ctrl+C",
+    "shift+enter",
+    "alt+enter",
+    "ctrl+shift+p",
+    "shift+ctrl+p",
+    "shift+tab",
+    "ctrl+space",
+    "alt+q",
+    "super+a",
+    "shift+backspace",
+    "shift+delete",
+    "shift+space",
+    "ctrl+alt+shift+super+k",
+    "f1",
+    "f12",
+    "insert",
+    "ctrl+insert",
+    "clear",
+    "ctrl+",
+    "",
+    "+",
+    "ctrl++",
+];
+
+/// The memoized lookup must return what a fresh parse of the same key id returns, whatever order
+/// the key ids and data arrive in: a key event checks one data string against every binding.
+/// The Kitty flag it toggles and the `with_overrides` environment are per-thread under cfg(test)
+/// (`KITTY_PROTOCOL_ACTIVE`, `process_env::OVERRIDES`), so no other test observes the toggle.
+fn assert_parse_parity(inputs: &[&str]) {
+    let mut mismatches: Vec<String> = Vec::new();
+    let mut check = |data: &str, key_id: &str| {
+        let expected = parse_key_id(key_id).is_some_and(|parsed| matches_parsed_key(data, &parsed));
+        let actual = matches_key(data, key_id);
+        if actual != expected {
+            mismatches.push(format!("{data:?} as {key_id:?}: {actual}"));
+        }
+    };
+    for kitty in [false, true] {
+        set_kitty_protocol_active(kitty);
+        for data in inputs {
+            for key_id in PARITY_KEY_IDS {
+                check(data, key_id);
+            }
+        }
+        for key_id in PARITY_KEY_IDS {
+            for data in inputs {
+                check(data, key_id);
+            }
+        }
+        set_kitty_protocol_active(false);
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatched:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn matches_key_returns_the_same_result_as_a_fresh_parse_for_every_key_id() {
+    assert_parse_parity(PARITY_INPUTS);
+}
+
+#[test]
+fn matches_key_returns_the_same_result_for_raw_backspace_bytes() {
+    with_overrides(
+        &[
+            ("WT_SESSION", Some("parity")),
+            ("SSH_CONNECTION", None),
+            ("SSH_CLIENT", None),
+            ("SSH_TTY", None),
+        ],
+        || assert_parse_parity(&["\x08", "\x7f", "\x1b\x08", "\x1b\x7f"]),
+    );
+}
+
+#[test]
+fn the_key_id_memo_bounds_itself_without_changing_a_result() {
+    // A fresh thread starts with an empty memo. More distinct key ids than the memo holds: the memo
+    // stays within its limit, and the result for a key id asked again afterwards is its own parse.
+    std::thread::spawn(|| {
+        for index in 0..(PARSED_KEY_ID_LIMIT + 8) {
+            assert!(!matches_key("a", &format!("ctrl+k{index}")));
+            let held = PARSED_KEY_IDS.with(|cache| cache.borrow().len());
+            assert!(
+                held <= PARSED_KEY_ID_LIMIT,
+                "memo holds {held} key ids after {} lookups",
+                index + 1
+            );
+        }
+        assert!(matches_key("\x1b[1089::99;5u", "ctrl+c"));
+        assert_parse_parity(&["\x1b[1089::99;5u", "a", "\x1b"]);
+    })
+    .join()
+    .expect("memo test thread");
+}
+
+#[test]
+fn the_last_parse_caches_return_a_fresh_parse_for_every_data_in_order() {
+    // A fresh thread starts with empty caches. The order covers the first call, repeats, switches
+    // between Kitty forms and modifyOtherKeys, valid and invalid data, and valid sequences longer
+    // than a cache keeps, before and after which the cached data must still answer correctly.
+    std::thread::spawn(|| {
+        let padding = "0".repeat(LAST_PARSE_MAX_LEN);
+        let long_kitty = format!("\x1b[{padding}99;5u");
+        let long_modify_other_keys = format!("\x1b[27;5;{padding}99~");
+        let sequence = [
+            "",
+            "",
+            "\x1b[99;5u",
+            "\x1b[99;5u",
+            "\x1b[1089::99;5u",
+            "\x1b[1;5A",
+            "\x1b[3;2~",
+            "\x1b[1;2H",
+            "a",
+            "\x1b[99;5u",
+            "\x1b[27;5;99~",
+            "\x1b[27;5;99~",
+            "\x1b[27;2;13~",
+            "\x1b[27;5;99",
+            long_kitty.as_str(),
+            long_kitty.as_str(),
+            "\x1b[27;5;99",
+            long_modify_other_keys.as_str(),
+            "\x1b[27;2;13~",
+            "\x1b[99;5u",
+        ];
+        for data in sequence {
+            assert_eq!(
+                parse_kitty_sequence(data),
+                parse_kitty_sequence_uncached(data),
+                "Kitty parse of {data:?}"
+            );
+            assert_eq!(
+                parse_modify_other_keys_sequence(data),
+                parse_modify_other_keys_sequence_uncached(data),
+                "modifyOtherKeys parse of {data:?}"
+            );
+            let kept = LAST_KITTY_PARSE
+                .with(|last| last.borrow().0.len())
+                .max(LAST_MODIFY_OTHER_KEYS_PARSE.with(|last| last.borrow().0.len()));
+            assert!(
+                kept <= LAST_PARSE_MAX_LEN,
+                "a cache kept {kept} bytes after {data:?}"
+            );
+        }
+        assert!(parse_kitty_sequence(&long_kitty).is_some());
+        assert!(parse_modify_other_keys_sequence(&long_modify_other_keys).is_some());
+    })
+    .join()
+    .expect("last-parse test thread");
+}

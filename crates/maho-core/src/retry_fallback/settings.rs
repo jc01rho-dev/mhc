@@ -27,11 +27,17 @@ pub struct ResolvedRetryFallbackSettings {
 pub fn default_fallback_chains() -> FallbackChains {
     let anthropic_opus = ["claude-opus-5-5", "claude-opus-5"];
     let opus_55 = ["claude-fable-5-2:medium", "kimi-k3.1-pro:max"];
+    // A spent OpenAI account ended every GPT Astra turn with no fallback at all (senpi#8758). The older Astra on
+    // the same account is skipped once that account is known spent, so the chain still reaches another vendor.
+    let astra_63 = ["gpt-6.2-astra", "claude-opus-5-5"];
+    let astra_62 = ["claude-opus-5-5"];
     [
         ("claude-fable-5-2", anthropic_opus.as_slice()),
         ("claude-fable-5-1", anthropic_opus.as_slice()),
         ("claude-fable-5", anthropic_opus.as_slice()),
         ("claude-opus-5-5", opus_55.as_slice()),
+        ("gpt-6.3-astra", astra_63.as_slice()),
+        ("gpt-6.2-astra", astra_62.as_slice()),
     ]
     .into_iter()
     .map(|(key, values)| {
@@ -114,8 +120,19 @@ mod tests {
     fn unrelated_chain_preserves_defaults() {
         let settings = json!({"fallbackChains":{"a/b":["c/d"]}});
         let resolved = resolve_retry_fallback_settings(Some(&settings));
-        assert_eq!(resolved.chains.len(), 5);
+        assert_eq!(resolved.chains.len(), 7);
         assert_eq!(resolved.chains["a/b"], ["c/d"]);
+    }
+    /// senpi#8758: a spent OpenAI account ended every GPT Astra turn, because no shipped chain governed the model.
+    /// Both Astra models step to another vendor, and the older one is a rung of the newer chain.
+    #[test]
+    fn both_astra_models_step_to_another_vendor() {
+        let defaults = default_fallback_chains();
+        assert_eq!(
+            defaults["gpt-6.3-astra"],
+            ["gpt-6.2-astra", "claude-opus-5-5"]
+        );
+        assert_eq!(defaults["gpt-6.2-astra"], ["claude-opus-5-5"]);
     }
     #[test]
     fn opus_55_steps_to_fable_52_then_kimi_k31_pro() {
