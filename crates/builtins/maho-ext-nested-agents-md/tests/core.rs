@@ -229,3 +229,24 @@ fn already_injected_directories_are_skipped_on_repeat_read() {
     assert!(second.errors.is_empty());
     assert_eq!(cache.get_cache_size("s"), 2);
 }
+
+#[test]
+fn nested_file_name_is_not_reinjected_on_repeat_read() {
+    let root = tempfile::tempdir().unwrap();
+    let rules = root.path().join("a/.claude");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(rules.join("CLAUDE.md"), "rules").unwrap();
+    let target = root.path().join("a/file.txt");
+    std::fs::write(&target, "body").unwrap();
+    let mut cache = InjectionCache::default();
+    let config = InjectionConfig {
+        file_names: vec![".claude/CLAUDE.md".to_owned()],
+        ..InjectionConfig::default()
+    };
+    let first = inject_directory_context(&target, root.path(), &mut cache, "s", &config);
+    assert_eq!(first.injected_files.len(), 1);
+    let second = inject_directory_context(&target, root.path(), &mut cache, "s", &config);
+    assert!(second.injected_files.is_empty());
+    assert!(second.injected_text.is_empty());
+    assert_eq!(cache.get_cache_size("s"), 1);
+}

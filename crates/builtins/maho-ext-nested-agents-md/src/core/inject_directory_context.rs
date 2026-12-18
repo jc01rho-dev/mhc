@@ -34,6 +34,10 @@ pub fn inject_directory_context(
         let Some(directory) = path.parent() else {
             continue;
         };
+        // A file name with a directory part (`.claude/CLAUDE.md`) is cached under that subdirectory, which the walk never skips.
+        if cache.has_injected(session_key, directory) {
+            continue;
+        }
         if budget == 0 {
             break;
         }

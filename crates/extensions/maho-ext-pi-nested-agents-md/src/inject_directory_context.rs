@@ -30,6 +30,10 @@ pub fn inject_directory_context(
             continue;
         };
         let key = directory.to_string_lossy();
+        // A file name with a directory part (`.claude/CLAUDE.md`) is cached under that subdirectory, which the walk never skips.
+        if cache.has_injected(session, &key) {
+            continue;
+        }
         if budget == 0 {
             break;
         }
