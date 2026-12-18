@@ -210,7 +210,8 @@ pub fn retain_thought_signature(
     }
 }
 
-/// Thought signatures must be base64 for Google APIs (TYPE_BYTES).
+/// Thought signatures must be base64 for Google APIs (TYPE_BYTES). Google bytes fields accept
+/// both standard and URL-safe base64.
 fn is_valid_thought_signature(signature: Option<&str>) -> bool {
     let Some(signature) = signature.filter(|signature| !signature.is_empty()) else {
         return false;
@@ -222,7 +223,7 @@ fn is_valid_thought_signature(signature: Option<&str>) -> bool {
     let mut padding = 0;
     for byte in bytes {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => {}
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'-' | b'_' => {}
             b'=' => padding += 1,
             _ => return false,
         }
@@ -230,7 +231,7 @@ fn is_valid_thought_signature(signature: Option<&str>) -> bool {
     if padding > 2 {
         return false;
     }
-    // `/^[A-Za-z0-9+/]+={0,2}$/`: at least one non-padding character before the padding.
+    // `/^[A-Za-z0-9+/_-]+={0,2}$/`: at least one non-padding character before the padding.
     bytes
         .iter()
         .position(|byte| *byte == b'=')
@@ -427,33 +428,22 @@ pub fn convert_messages(
                             ));
                         }
                         crate::types::ContentBlock::Thinking(thinking) => {
-                            // Only keep as thinking block if same provider AND same model
-                            // Otherwise convert to plain text (no tags to avoid model mimicking them)
-                            if is_same_provider_and_model {
-                                let thought_signature = resolve_thought_signature(
-                                    is_same_provider_and_model,
-                                    thinking.thinking_signature.as_deref(),
-                                );
-                                // Same rule as text blocks: an empty thinking block is dropped only when it
-                                // carries no signature (mirrors the anthropic converter's handling).
-                                if thinking.thinking.trim().is_empty()
-                                    && thought_signature.is_none()
-                                {
-                                    continue;
-                                }
-                                parts.push(thinking_part(
-                                    sanitize_surrogates(&thinking.thinking).into_owned(),
-                                    thought_signature,
-                                ));
-                            } else {
-                                // Cross-provider/model: the signature is unusable, empty blocks stay dropped.
-                                if thinking.thinking.trim().is_empty() {
-                                    continue;
-                                }
-                                parts.push(text_part(
-                                    sanitize_surrogates(&thinking.thinking).into_owned(),
-                                ));
+                            // transform_messages drops foreign thinking; never emit it unsigned here.
+                            if !is_same_provider_and_model {
+                                continue;
                             }
+                            // Empty signed parts still carry replay state.
+                            let thought_signature = resolve_thought_signature(
+                                is_same_provider_and_model,
+                                thinking.thinking_signature.as_deref(),
+                            );
+                            if thinking.thinking.trim().is_empty() && thought_signature.is_none() {
+                                continue;
+                            }
+                            parts.push(thinking_part(
+                                sanitize_surrogates(&thinking.thinking).into_owned(),
+                                thought_signature,
+                            ));
                         }
                         crate::types::ContentBlock::ToolCall(tool_call) => {
                             if replay_unsigned_as_text {
@@ -1681,7 +1671,11 @@ mod tests {
         assert!(!is_valid_thought_signature(Some("AAA")));
         assert!(!is_valid_thought_signature(Some("")));
         assert!(!is_valid_thought_signature(None));
-        assert!(!is_valid_thought_signature(Some("opaque-signature")));
+        assert!(!is_valid_thought_signature(Some("opaque.signature")));
+        // senpi#8813: Google bytes fields also accept URL-safe base64.
+        assert!(is_valid_thought_signature(Some("-_8=")));
+        assert!(is_valid_thought_signature(Some("opaque-signature")));
+        assert!(!is_valid_thought_signature(Some("-_8")));
     }
 
     #[test]
