@@ -285,13 +285,12 @@ impl RpcProcessRunner {
         let started = match chain_refusal {
             Some(refusal) => Err(refusal),
             None => match &spec.resume_session_path {
-                None => crate::runners::rpc::model_scope::apply_process_model_scope(
+                None => match crate::runners::rpc::model_scope::apply_process_model_scope(
                     client.as_ref(),
                     &spec,
-                )
-                .map_err(|error| (error.failure.kind, error.failure.message, None))
-                .and_then(|()| {
-                    handle
+                ) {
+                    Err(error) => Err((error.failure.kind, error.failure.message, None)),
+                    Ok(()) => handle
                         .start_initial_prompt(&spec.prompt)
                         .map(|()| None)
                         .map_err(|error| {
@@ -300,26 +299,21 @@ impl RpcProcessRunner {
                                 error.to_string(),
                                 crate::manager::start_failure_cause::classify_start_cause(&error),
                             )
-                        })
-                }),
-                Some(path) => client
-                    .switch_session(path)
-                    .map(|result| Some((path.clone(), result)))
-                    .map_err(|error| {
-                        (
-                            RunnerFailureKind::SessionUnavailable,
-                            error.to_string(),
-                            crate::manager::start_failure_cause::classify_start_cause(&error),
-                        )
-                    })
-                    .and_then(|resume| {
-                        crate::runners::rpc::model_scope::apply_process_model_scope(
-                            client.as_ref(),
-                            &spec,
-                        )
-                        .map_err(|error| (error.failure.kind, error.failure.message, None))
-                        .map(|()| resume)
-                    }),
+                        }),
+                },
+                Some(path) => match client.switch_session(path) {
+                    Err(error) => Err((
+                        RunnerFailureKind::SessionUnavailable,
+                        error.to_string(),
+                        crate::manager::start_failure_cause::classify_start_cause(&error),
+                    )),
+                    Ok(result) => crate::runners::rpc::model_scope::apply_process_model_scope(
+                        client.as_ref(),
+                        &spec,
+                    )
+                    .map(|()| Some((path.clone(), result)))
+                    .map_err(|error| (error.failure.kind, error.failure.message, None)),
+                },
             },
         };
         let resume = match started {
@@ -650,7 +644,7 @@ mod startup_tests {
     fn allowed_providers_with_no_available_model_refuses_before_spawn() {
         let runner = RpcProcessRunner::new(RpcProcessRunnerOptions {
             allowed_providers: Some(Arc::new(|| Some(vec!["opencodex".to_string()]))),
-            model_scope_source: Some(Arc::new(|| Vec::<serde_json::Value>::new())),
+            model_scope_source: Some(Arc::new(Vec::<serde_json::Value>::new)),
             spawn_child: Some(Arc::new(|_| -> Arc<RpcChildProcess> {
                 panic!("a refused scope must not spawn a child")
             })),

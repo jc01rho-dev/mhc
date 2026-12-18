@@ -23,15 +23,15 @@ pub fn open_task_host_session(
     pinned: Option<&CatalogModelIdentity>,
     spec: &RpcRunnerSpec,
 ) -> Result<OpenedHostSession, HostError> {
-    if let Some(scope) = spec.scoped_models.as_deref() {
-        if let Err(error) = hold_host_model_scope(client.as_ref(), &spec.task_id, scope) {
-            if let Err(close) = client.close() {
-                eprintln!("failed model scope cleanup: {close}");
-            }
-            return Err(HostError {
-                message: format!("model_unavailable: ChildModelScopeNotAppliedError: {error}"),
-            });
+    if let Some(scope) = spec.scoped_models.as_deref()
+        && let Err(error) = hold_host_model_scope(client.as_ref(), &spec.task_id, scope)
+    {
+        if let Err(close) = client.close() {
+            eprintln!("failed model scope cleanup: {close}");
         }
+        return Err(HostError {
+            message: format!("model_unavailable: ChildModelScopeNotAppliedError: {error}"),
+        });
     }
     if opened.attached {
         return Ok(opened);

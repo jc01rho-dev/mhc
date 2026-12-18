@@ -183,9 +183,8 @@ mod tests {
                 refuse,
                 reported,
             };
-            let error = apply_process_model_scope(&client, &spec(Some(held.clone())))
-                .err()
-                .expect("refused");
+            let error =
+                apply_process_model_scope(&client, &spec(Some(held.clone()))).expect_err("refused");
             assert_eq!(error.kind(), RunnerFailureKind::ModelUnavailable);
         }
     }
