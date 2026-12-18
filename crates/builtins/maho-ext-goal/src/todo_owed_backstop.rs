@@ -2,25 +2,54 @@ use crate::types::{Goal, GoalStatus};
 use maho_core::agent_abort_provenance::AgentEndEvent;
 use maho_ext_api::{ExtensionApi, ExtensionContext, ExtensionFailure};
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 pub const TODO_OWED_CUSTOM_TYPE: &str = "senpi.todo-owed";
 pub const TODO_OWED_REMINDER_EVENT: &str = "todo_owed_reminder";
 pub const TODO_OWED_CHAIN_LIMIT: usize = 2;
+// PERF-DIVERGENCE(goal/todo-owed-backstop.ts): upstream regex literals are compiled once by the JS
+// engine; this port keeps both patterns in statics instead of compiling them on every call.
+static PARAGRAPH_BREAK: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\n\s*\n").expect("static paragraph pattern"));
+static TRAILING_QUESTION: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"[?？]["'`*_)\]}’”]*(?:\s|$)"#).expect("static question pattern")
+});
 pub fn ends_with_question(text: &str) -> bool {
-    let paragraphs = regex::Regex::new(r"\n\s*\n").expect("static paragraph pattern");
-    let last = paragraphs
+    let last = PARAGRAPH_BREAK
         .split(text)
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .last()
         .unwrap_or("");
-    regex::Regex::new(r#"[?？]["'`*_)\]}’”]*(?:\s|$)"#)
-        .expect("static question pattern")
-        .is_match(last)
+    TRAILING_QUESTION.is_match(last)
 }
 pub fn called_ask_user(messages: &[maho_agent::types::AgentMessage]) -> bool {
     messages.iter().any(|message|match message {
         maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::Assistant(message))=>message.content.iter().any(|part|matches!(part,maho_ai::types::ContentBlock::ToolCall(call) if matches!(call.name.as_str(),"ask_user_question"|"request_user_input"|"ask-user"))), _=>false,
     })
+}
+/// The suppression reasons `TodoOwedBackstop::after_agent_end` decides from the session and the
+/// ended turn alone, before it reads the todo state. When this returns `Some`, `after_agent_end`
+/// returns that reason without reading the branch it was given.
+pub fn suppressed_before_todo_state(
+    ctx: &ExtensionContext,
+    event: &AgentEndEvent,
+) -> Option<&'static str> {
+    if ctx.session_manager.is_child_session() {
+        Some("subagent")
+    } else if matches!(
+        ctx.mode,
+        maho_ext_api::ExtensionMode::Print | maho_ext_api::ExtensionMode::Json
+    ) {
+        Some("non-interactive")
+    } else if event.aborted || !crate::continuation::did_agent_end_cleanly(&event.messages) {
+        Some("not-clean")
+    } else if crate::last_assistant_message::last_assistant_message(&event.messages)
+        .is_some_and(|message| message.stop_reason == maho_ai::types::StopReason::Length)
+    {
+        Some("length")
+    } else {
+        None
+    }
 }
 #[derive(Default)]
 pub struct TodoOwedBackstop {
@@ -36,41 +65,28 @@ impl TodoOwedBackstop {
         &mut self,
         pi: &ExtensionApi,
         ctx: &ExtensionContext,
-        event: &AgentEndEvent,
+        end: (&AgentEndEvent, &[maho_ext_api::SessionEntry]),
         goal: Option<&Goal>,
         wake: (bool, &[String]),
         enabled: bool,
     ) -> Result<String, ExtensionFailure> {
+        let (event, branch) = end;
         let (pending, sources) = wake;
-        let branch = ctx.session_manager.get_branch();
-        let values = branch
-            .iter()
-            .map(|entry| {
-                let mut value = entry.data.clone();
-                value["type"] = entry.kind.clone().into();
-                value
-            })
-            .collect::<Vec<_>>();
-        let state = maho_ext_todotools::todo_storage::get_latest_state_from_branch_entries(&values);
+        // These reasons return before any event or status, so deciding them first only skips the
+        // todo parse they never used.
+        if let Some(reason) = suppressed_before_todo_state(ctx, event) {
+            return Ok(reason.into());
+        }
+        // PERF-DIVERGENCE(goal/todo-owed-backstop.ts): upstream reads the branch and copies every
+        // entry; this port takes the branch the agent_end handler already read and parses the todo
+        // state once for both the reminder text and the open tasks.
+        let state = crate::todo_gate::branch_todo_state(branch);
         let (ask, now, next) = maho_ext_todotools::todo_format::describe_ask_now_next(
             &state.phases,
             state.ask.as_ref(),
         );
-        let open = crate::todo_gate::open_todo_task_contents(&branch);
-        let suppression = if ctx.session_manager.is_child_session() {
-            Some("subagent")
-        } else if matches!(
-            ctx.mode,
-            maho_ext_api::ExtensionMode::Print | maho_ext_api::ExtensionMode::Json
-        ) {
-            Some("non-interactive")
-        } else if event.aborted || !crate::continuation::did_agent_end_cleanly(&event.messages) {
-            Some("not-clean")
-        } else if crate::last_assistant_message::last_assistant_message(&event.messages)
-            .is_some_and(|message| message.stop_reason == maho_ai::types::StopReason::Length)
-        {
-            Some("length")
-        } else if open.is_empty() {
+        let open = crate::todo_gate::open_task_contents(&state.phases);
+        let suppression = if open.is_empty() {
             Some("no-open-tasks")
         } else if !sources.is_empty()
             || pending

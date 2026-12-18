@@ -22,7 +22,7 @@ pub mod verdict;
 pub use check_command::{
     KILL_GUARD_COMMAND, KillGuardCheckOptions, run_kill_guard_check, run_kill_guard_check_command,
 };
-pub use command::{judge_argv, judge_command, judge_signal};
+pub use command::{command_may_name_kill, judge_argv, judge_command, judge_signal};
 pub use host::{
     KillGuardSetting, host_kill_guard_context, kill_guard_protected_pids, read_kill_guard_setting,
 };

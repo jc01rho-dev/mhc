@@ -7410,3 +7410,191 @@ async fn tool_hook_targets_skip_unrelated_calls_without_context_or_lifecycle_eve
         2
     );
 }
+
+/// A host session that records each overridden read it answers. Its copying reads panic, so a
+/// wrapper that falls back to a trait default (which copies `get_entries()` / `get_branch()`)
+/// fails the test instead of silently answering from the copy.
+#[derive(Default)]
+struct ForwardProbe {
+    calls: Mutex<Vec<&'static str>>,
+}
+impl ForwardProbe {
+    fn hit(&self, name: &'static str) {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(name);
+    }
+}
+impl ToolSessionManager for ForwardProbe {
+    fn session_id(&self) -> &str {
+        self.hit("session_id");
+        "probe"
+    }
+    fn session_file(&self) -> Option<&Path> {
+        self.hit("session_file");
+        None
+    }
+}
+impl SessionManager for ForwardProbe {
+    fn get_session_dir(&self) -> Option<std::path::PathBuf> {
+        self.hit("get_session_dir");
+        None
+    }
+    fn is_spawned_child(&self) -> bool {
+        self.hit("is_spawned_child");
+        false
+    }
+    fn get_entries(&self) -> Vec<SessionEntry> {
+        panic!("get_entries copied the whole history")
+    }
+    fn get_entries_of_kinds(&self, _: &[&str]) -> Vec<SessionEntry> {
+        self.hit("get_entries_of_kinds");
+        Vec::new()
+    }
+    fn for_each_entry(&self, _: &mut dyn FnMut(SessionEntry)) {
+        self.hit("for_each_entry");
+    }
+    fn build_context_messages(&self) -> Option<Vec<JsonValue>> {
+        self.hit("build_context_messages");
+        Some(Vec::new())
+    }
+    fn get_branch(&self) -> Vec<SessionEntry> {
+        panic!("get_branch copied the whole branch")
+    }
+    fn has_entry(&self, _: &str) -> bool {
+        self.hit("has_entry");
+        true
+    }
+    fn reduce_history(
+        &self,
+        initial: JsonValue,
+        _: &mut dyn FnMut(JsonValue, &SessionEntry) -> JsonValue,
+    ) -> JsonValue {
+        self.hit("reduce_history");
+        initial
+    }
+    fn reduce_history_memoized(
+        &self,
+        _: usize,
+        initial: fn() -> JsonValue,
+        _: fn(&mut JsonValue, &JsonValue),
+    ) -> JsonValue {
+        self.hit("reduce_history_memoized");
+        initial()
+    }
+    fn get_usage_totals(&self) -> Option<JsonValue> {
+        self.hit("get_usage_totals");
+        Some(JsonValue::Null)
+    }
+    fn get_branch_tail(
+        &self,
+        _: usize,
+        _: &mut dyn FnMut(&JsonValue) -> bool,
+    ) -> (usize, Vec<SessionEntry>) {
+        self.hit("get_branch_tail");
+        (7, Vec::new())
+    }
+    fn visit_branch_unmaterialized(&self, _: &mut dyn FnMut(&JsonValue)) {
+        self.hit("visit_branch_unmaterialized");
+    }
+    fn get_context_agent_messages(&self) -> Option<Vec<AgentMessage>> {
+        self.hit("get_context_agent_messages");
+        Some(Vec::new())
+    }
+    fn get_leaf_id(&self) -> Option<String> {
+        self.hit("get_leaf_id");
+        None
+    }
+    fn get_session_name(&self) -> Option<String> {
+        self.hit("get_session_name");
+        None
+    }
+    fn is_child_session(&self) -> bool {
+        self.hit("is_child_session");
+        false
+    }
+    fn fork_provenance(&self) -> Option<ForkProvenance> {
+        self.hit("fork_provenance");
+        None
+    }
+}
+
+/// `bind_context_actions` wraps every extension's `ctx.session_manager`; the wrapper must forward
+/// each overridable read to the host instead of answering it with a trait default that copies the
+/// whole history or branch.
+#[test]
+fn context_session_manager_forwards_every_overridable_read() {
+    let probe = Arc::new(ForwardProbe::default());
+    let mut ctx = context();
+    ctx.session_manager = probe.clone();
+    let mut runner = ExtensionRunner::new(
+        vec![],
+        ExtensionRuntime::default(),
+        EventBus::default(),
+        ctx,
+    );
+    runner
+        .bind_context_actions(Arc::new(ContextActions {
+            revision: std::sync::atomic::AtomicU64::new(0),
+            aborted: Mutex::new(None),
+            monitor: Mutex::new(None),
+            activity: Default::default(),
+        }))
+        .unwrap();
+    let session = runner.create_context().unwrap().session_manager;
+    probe.calls.lock().unwrap().clear();
+
+    assert_eq!(session.session_id(), "probe");
+    assert!(session.session_file().is_none());
+    assert!(session.get_session_dir().is_none());
+    assert!(!session.is_spawned_child());
+    assert!(session.get_entries_of_kinds(&["custom"]).is_empty());
+    session.for_each_entry(&mut |_| {});
+    assert_eq!(session.build_context_messages(), Some(Vec::new()));
+    assert!(session.has_entry("id"));
+    assert_eq!(
+        session.reduce_history(JsonValue::Bool(true), &mut |acc, _| acc),
+        JsonValue::Bool(true)
+    );
+    assert_eq!(
+        session.reduce_history_memoized(1, || JsonValue::Bool(true), |_, _| {}),
+        JsonValue::Bool(true)
+    );
+    assert_eq!(session.get_usage_totals(), Some(JsonValue::Null));
+    assert_eq!(session.get_branch_tail(0, &mut |_| true).0, 7);
+    session.visit_branch_unmaterialized(&mut |_| {});
+    assert!(
+        session
+            .get_context_agent_messages()
+            .is_some_and(|messages| messages.is_empty())
+    );
+    assert!(session.get_leaf_id().is_none());
+    assert!(session.get_session_name().is_none());
+    assert!(!session.is_child_session());
+    assert!(session.fork_provenance().is_none());
+
+    assert_eq!(
+        *probe.calls.lock().unwrap(),
+        [
+            "session_id",
+            "session_file",
+            "get_session_dir",
+            "is_spawned_child",
+            "get_entries_of_kinds",
+            "for_each_entry",
+            "build_context_messages",
+            "has_entry",
+            "reduce_history",
+            "reduce_history_memoized",
+            "get_usage_totals",
+            "get_branch_tail",
+            "visit_branch_unmaterialized",
+            "get_context_agent_messages",
+            "get_leaf_id",
+            "get_session_name",
+            "is_child_session",
+            "fork_provenance",
+        ]
+    );
+}

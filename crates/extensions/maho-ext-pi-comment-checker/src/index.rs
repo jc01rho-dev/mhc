@@ -2,6 +2,7 @@ use crate::{
     cli::{RunStatus, resolve_binary, run_checker},
     core::{extract_comment_check_requests, to_hook_input},
 };
+use futures::stream::{self, StreamExt};
 use maho_ext_api::{
     EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, ExtensionHandler,
     NotificationType, ToolContent, ToolResultEventResult,
@@ -25,6 +26,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
+/// Checker runs one tool result keeps in flight at once.
+const CHECK_CONCURRENCY: usize = 4;
 
 pub type CheckerRunner = Arc<
     dyn Fn(
@@ -71,8 +75,18 @@ pub fn create_comment_checker_tool_result_handler(runner: CheckerRunner) -> Exte
                 return Ok(EventResult::None);
             }
             let mut warnings = Vec::new();
-            for (input, digest) in pending {
-                let result = runner(input).await;
+            // PERF-DIVERGENCE(pi-comment-checker src/index.ts): upstream awaits one checker run per
+            // file before starting the next; up to CHECK_CONCURRENCY runs are in flight and their
+            // results are read in file order, so the same warnings and the same stop at the first
+            // failure come out. Runs still in flight at that stop are dropped instead of being left
+            // to finish, as upstream's promises would.
+            let mut results = stream::iter(pending)
+                .map(|(input, digest)| {
+                    let run = runner(input);
+                    async move { (run.await, digest) }
+                })
+                .buffered(CHECK_CONCURRENCY);
+            while let Some((result, digest)) = results.next().await {
                 match result.status {
                     RunStatus::Missing | RunStatus::Error => {
                         crate::ui::sync_comment_checker_widget(ctx.ui.as_ref());
