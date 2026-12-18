@@ -258,7 +258,7 @@ fn store_unreadable(thread: &str, error: &super::store_ops::StoreError) -> Value
     json!({
         "kind": "error",
         "error": super::errors::thread_tool_failure(
-            "host_unavailable",
+            "device_unavailable",
             format!(
                 "A hand-over needs this device's record of who opened {thread}, and it could not be read: {}",
                 error.message()

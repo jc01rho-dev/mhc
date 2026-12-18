@@ -20,6 +20,7 @@ pub fn parse_permission_flag(value: &str) -> Ruleset {
             };
             Some(Rule {
                 preset: false,
+                narrow_only: false,
                 permission: permission.trim().into(),
                 pattern: pattern.trim().into(),
                 action,

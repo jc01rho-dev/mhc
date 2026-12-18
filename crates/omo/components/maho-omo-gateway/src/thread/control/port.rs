@@ -7,7 +7,7 @@
 //! over that device's relay). Every control tool has one body over this port (`operations.rs`); `locate.rs` picks the
 //! implementation, and nothing past it reads the device again. A method answers `ControlError::Refused` with the tool
 //! failure the body answers as data; `ControlError::Transport` is the leg's own transport failure, which the tool maps
-//! where it always did (`host_unavailable:`, `unsupported:`).
+//! where it always did (`device_unavailable:`, `unsupported:`).
 
 use serde_json::Value;
 

@@ -7,10 +7,14 @@ publish.workspace = true
 license = "MIT"
 
 [dependencies]
+dirs.workspace = true
 regex.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
 unicode-normalization.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "=0.1.11"
 
 [dev-dependencies]
 tempfile.workspace = true

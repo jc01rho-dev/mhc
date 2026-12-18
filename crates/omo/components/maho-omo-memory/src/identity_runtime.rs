@@ -9,7 +9,9 @@ use std::sync::Arc;
 pub struct IdentitySandbox {
     built: Option<crate::sandbox::SandboxTransform>,
     /// A bwrap probe can degrade one spawn and not the next, so the state is reported per spawn,
-    /// but only when it changes: a run of degraded spawns logs once (omo #12378).
+    /// but only when it changes: degraded spawns log once per distinct warning (a new probe reason
+    /// warns again), never once per spawn, and the first usable spawn after them logs the recovery
+    /// (omo #12378, #12763).
     reported_warning: Option<String>,
 }
 pub const SANDBOX_RESTORED_MESSAGE: &str = "memory reflection sandbox restored";
@@ -863,6 +865,89 @@ mod tests {
             ]
         );
         assert_eq!(probes.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_bwrap_probe_reason_logs_its_own_degraded_warning_and_a_repeat_logs_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let paths = memory_core::identity::layout::build_identity_paths(root.path(), "agent");
+        let agent_dir = root.path().join("agent-home");
+        for dir in [
+            &paths.worktrees,
+            &paths.repo,
+            &paths.reflection,
+            &paths.reflection_sessions,
+            &agent_dir,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let context = MemoryIdentityContext::new(
+            "agent".into(),
+            paths,
+            crate::binding::MemorySessionBinding {
+                identity: "agent".into(),
+                repo_path_hash: "hash".into(),
+                bound_at: 0.0,
+            },
+        );
+        // The one verdict the probe never caches is the timeout, so the second spawn re-probes and
+        // gets the definitive (memoized) uid-map denial; the third sees the same reason again.
+        let denied = "bwrap: setting up uid map: Permission denied";
+        let memo = crate::sandbox_bwrap_probe::BwrapProbe::new();
+        let smokes = AtomicUsize::new(0);
+        let probe = |executable: &str| {
+            memo.probe(executable, &|_| {
+                if smokes.fetch_add(1, Ordering::SeqCst) == 0 {
+                    crate::sandbox_bwrap_probe::BwrapSmokeResult {
+                        timed_out: true,
+                        ..Default::default()
+                    }
+                } else {
+                    crate::sandbox_bwrap_probe::BwrapSmokeResult {
+                        exit_code: Some(1),
+                        stderr: denied.into(),
+                        ..Default::default()
+                    }
+                }
+            })
+        };
+        let mut sandbox = IdentitySandbox::default();
+        let mut reports: Vec<String> = Vec::new();
+        let mut commands = Vec::new();
+
+        for _ in 0..3 {
+            let result = sandbox
+                .apply(
+                    IdentitySandboxInput {
+                        identity: &context,
+                        policy: crate::sandbox::SandboxPolicy::Auto,
+                        agent_dir: &agent_dir,
+                        platform: "linux",
+                        probe: Some(&probe),
+                    },
+                    reflection_spawn_args(root.path()),
+                    &|_| Some("/usr/bin/bwrap".into()),
+                    |message| reports.push(message.to_string()),
+                )
+                .unwrap();
+            commands.push(result.command);
+        }
+
+        assert_eq!(commands, ["/bin/sh", "/bin/sh", "/bin/sh"]);
+        assert_eq!(
+            reports,
+            [
+                String::from(
+                    "reflection sandbox unavailable on linux: bwrap cannot create a sandbox: smoke test timed out after 3000ms; running unsandboxed because policy is auto"
+                ),
+                format!(
+                    "reflection sandbox unavailable on linux: bwrap cannot create a sandbox: smoke test exited 1: {denied}; running unsandboxed because policy is auto"
+                ),
+            ]
+        );
+        assert_eq!(smokes.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
