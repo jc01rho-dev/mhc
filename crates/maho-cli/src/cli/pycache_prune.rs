@@ -245,13 +245,20 @@ mod tests {
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
                 .collect()
         };
+        // `python_pycache_prefix` reads the user cache dir from LOCALAPPDATA on Windows and from an
+        // absolute XDG_CACHE_HOME elsewhere.
+        let cache = if cfg!(windows) {
+            ("LOCALAPPDATA", r"C:\cache")
+        } else {
+            ("XDG_CACHE_HOME", "/cache")
+        };
         assert_eq!(
-            owned_python_pycache_prefix(&env(&[("XDG_CACHE_HOME", "/cache")])),
-            Some(PathBuf::from("/cache/mhc/pycache"))
+            owned_python_pycache_prefix(&env(&[cache])),
+            Some(PathBuf::from(cache.1).join("mhc").join("pycache"))
         );
         for set in ["PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX"] {
             assert_eq!(
-                owned_python_pycache_prefix(&env(&[("XDG_CACHE_HOME", "/cache"), (set, "")])),
+                owned_python_pycache_prefix(&env(&[cache, (set, "")])),
                 None,
                 "{set}"
             );

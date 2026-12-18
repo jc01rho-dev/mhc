@@ -765,6 +765,10 @@ pub async fn run(
             // budget, then paint and read input.
             let frame_ms = screen.base().min_render_interval_ms();
             let budget = std::time::Instant::now() + std::time::Duration::from_millis(frame_ms);
+            // Work that was parked when this frame painted may finish inside the loop below; the
+            // frame that shows its result has not been requested yet, so the wait keeps the frame
+            // cadence for it instead of the idle interval.
+            let had_parked_actions = mode.has_parked_actions();
             while mode.has_parked_actions() && std::time::Instant::now() < budget {
                 tokio::task::yield_now().await;
                 if !parked_wake.woken.swap(false, std::sync::atomic::Ordering::SeqCst) { break; }
@@ -781,9 +785,13 @@ pub async fn run(
             // two idle intervals.
             // An exit (`app.exit`, `/quit`) handled this frame ends the loop at its next check;
             // waiting for input first held the exit for a whole idle interval.
+            // A frame the throttle deferred (content changed within one frame interval of the last
+            // paint) is due at a set time, like senpi's `scheduleRender` timer: the wait ends then,
+            // or that paint would trail by a whole idle interval.
             let wait_ms = if mode.shutdown_requested {
                 0
-            } else if mode.frame_is_animating()
+            } else if had_parked_actions
+                || mode.frame_is_animating()
                 || mode.has_parked_actions()
                 || mode.has_pending_autocomplete()
             {
@@ -791,6 +799,8 @@ pub async fn run(
             } else {
                 frame_ms.max(IDLE_POLL_INTERVAL_MS)
             };
+            let wait_now = u64::try_from(clock.elapsed().as_millis()).map_err(|error| error.to_string())?;
+            let wait_ms = screen.base().render_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms));
             #[cfg(unix)]
             let pumped = match &input_wait {
                 Some(input) => {
@@ -979,7 +989,7 @@ fn update_notice(
 }
 
 fn release_url(tag: &str) -> String {
-    format!("https://github.com/Indosaram/mhc/releases/tag/{tag}")
+    format!("https://github.com/jc01rho-dev/mhc/releases/tag/{tag}")
 }
 
 /// The renderer the interactive loop draws into, with its mounted root and, in fullscreen, the
@@ -1295,6 +1305,14 @@ fn active_session_cwd(session: &maho_core::agent_session::AgentSession) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_url_points_at_our_repository() {
+        assert_eq!(
+            release_url("v2026.12.17-omomeow2"),
+            "https://github.com/jc01rho-dev/mhc/releases/tag/v2026.12.17-omomeow2"
+        );
+    }
 
     #[test]
     fn active_session_cwd_names_the_folder_the_session_was_built_for() {

@@ -50,7 +50,7 @@ pub struct ThreadToolsOptions {
     /// The caller's own provenance, resolved in its runtime.
     pub caller_provenance: Arc<dyn Fn() -> super::types::Provenance + Send + Sync>,
     /// The host surface the session-control tools read (`control_tools.rs`); without one they answer
-    /// `host_unavailable` as data.
+    /// `device_unavailable` as data.
     pub host: Option<Arc<dyn ThreadHost>>,
     /// The caller's workspace root: the default scope of every address.
     pub caller_workspace_root: Arc<dyn Fn() -> String + Send + Sync>,
@@ -285,7 +285,7 @@ async fn reply_delivery_target(
                         .filter_map(|sender| sender.device.as_deref())
                         .collect();
                     return Err(error_result(thread_tool_failure(
-                        "host_unavailable",
+                        "device_unavailable",
                         "This device's id could not be read, so a reply to a sender named by its device cannot be routed; nothing was sent.",
                         "Retry when the device service is reachable.",
                         Some(json!({ "devices": devices, "reason": "device_id_unavailable" })),
@@ -771,7 +771,7 @@ pub fn notice_deps(
                             .await
                         }
                         None => error_result(thread_tool_failure(
-                            "host_unavailable",
+                            "device_unavailable",
                             format!(
                                 "No device service reaches device {}, so the notice to {} was not sent.",
                                 address.device, address.session
@@ -1048,7 +1048,7 @@ mod tests {
     #[test]
     fn a_notice_that_cannot_go_is_logged_with_its_delivery_id() {
         let originate: OriginateNotice =
-            Arc::new(|_| Box::pin(async { Err("host_unavailable: no device".to_owned()) }));
+            Arc::new(|_| Box::pin(async { Err("device_unavailable: no device".to_owned()) }));
         let logs = std::sync::Mutex::new(Vec::new());
         let log = |line: &str| logs.lock().expect("logs").push(line.to_owned());
         futures::executor::block_on(notice_outbound(
@@ -1063,7 +1063,7 @@ mod tests {
         let logs = logs.into_inner().expect("logs");
         assert_eq!(logs.len(), 1);
         assert!(
-            logs[0].contains("dlv-1") && logs[0].contains("host_unavailable"),
+            logs[0].contains("dlv-1") && logs[0].contains("device_unavailable"),
             "{logs:?}"
         );
     }

@@ -224,6 +224,7 @@ mod row153_tests {
                 pattern: pattern.into(),
                 action,
                 preset: false,
+                narrow_only: false,
             }],
             vec![],
             PermissionEventEmitter::default(),
