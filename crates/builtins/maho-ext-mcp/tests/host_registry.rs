@@ -163,3 +163,151 @@ async fn invalidate_identity_bumps_only_connections_of_that_identity() {
     assert_eq!(plain.generation(), 0);
     registry.dispose().await.unwrap();
 }
+
+/// An HTTP MCP fixture whose initialize opens a session. The session DELETE a client sends on close
+/// stays unanswered until `release` is set, so each close waits out its own bounded DELETE.
+async fn http_fixture() -> (
+    String,
+    tokio::sync::watch::Sender<bool>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+    use serde_json::{Value, json};
+    let (release, released) = tokio::sync::watch::channel(false);
+    let app = Router::new().route(
+        "/mcp",
+        post(|Json(request): Json<Value>| async move {
+            if request.get("id").is_none() {
+                return StatusCode::ACCEPTED.into_response();
+            }
+            let method = request["method"].as_str().unwrap_or_default();
+            // A legacy server does not know modern discovery: a generic JSON-RPC error selects the legacy era.
+            if method == "server/discover" {
+                return Json(json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32601,"message":"Method not found"}}))
+                    .into_response();
+            }
+            let result = match method {
+                "initialize" => json!({"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"registry","version":"1"}}),
+                _ => json!({}),
+            };
+            let reply = Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}));
+            if method == "initialize" {
+                return ([("mcp-session-id", "registry")], reply).into_response();
+            }
+            reply.into_response()
+        })
+        .delete(move || {
+            let mut released = released.clone();
+            async move {
+                released
+                    .wait_for(|released| *released)
+                    .await
+                    .expect("the test releases the session DELETE");
+                StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                stopped.await.expect("stop signal");
+            })
+            .await
+            .unwrap();
+    });
+    (format!("http://{address}/mcp"), release, stop, server)
+}
+
+fn connected_fixture(url: &str, name: &str, root: &std::path::Path) -> Arc<ServerConnection> {
+    ServerConnection::new(
+        name,
+        McpServerConfig {
+            enabled: Some(true),
+            transport: Some(Transport::Http),
+            url: Some(url.into()),
+            auth: Some(Auth::Disabled(false)),
+            connect_timeout_ms: Some(2000.0),
+            ..Default::default()
+        },
+        None,
+        Arc::new(Mutex::new(McpLogger::new(name, root, None).unwrap())),
+    )
+}
+
+/// The (virtual) instant a connection is disabled, which its dispose does before it shuts the
+/// transport down.
+fn disabled_at(
+    connection: &Arc<ServerConnection>,
+) -> tokio::task::JoinHandle<tokio::time::Instant> {
+    let mut states = connection.on_state_change();
+    tokio::spawn(async move {
+        loop {
+            if states.recv().await.unwrap().state == ServerConnectionState::Disabled {
+                return tokio::time::Instant::now();
+            }
+        }
+    })
+}
+
+// host-registry.ts `dispose`: owned and shared connections close together (`Promise.all`), so a
+// quit waits for one transport close, not one per group.
+#[tokio::test]
+async fn dispose_closes_owned_and_shared_connections_together() {
+    use std::time::Duration;
+    let (url, release, stop, server) = http_fixture().await;
+    let root = tempfile::tempdir().unwrap();
+    let registry = HostMcpRegistry::default();
+    let owned = registry.attach(
+        "owned",
+        1,
+        || connected_fixture(&url, "owned", root.path()),
+        false,
+    );
+    let physical = connected_fixture(&url, "shared", root.path());
+    let shared = maho_ext_mcp::shared_connection::SharedMcpConnection::with_idle_timeout(
+        physical.clone(),
+        root.path().into(),
+        "hash".into(),
+        Duration::from_secs(5),
+        Duration::from_secs(60),
+    );
+    let lease = registry
+        .attach_shared("shared", 1, || shared.clone())
+        .unwrap();
+    owned.connect().await.unwrap();
+    lease.connect().await.unwrap();
+    // Virtual time from here on: a process-less transport skips the shutdown grace
+    // (lat-regress/mcp-close-grace), so only each close's unanswered session DELETE (400 ms) advances
+    // the clock, and nothing does between the two disables when they start together.
+    tokio::time::pause();
+    let (owned_disabled, shared_disabled) = (disabled_at(&owned), disabled_at(&physical));
+    let started = tokio::time::Instant::now();
+    registry.dispose().await.unwrap();
+    let elapsed = started.elapsed();
+    let (owned_disabled, shared_disabled) = (
+        owned_disabled.await.unwrap(),
+        shared_disabled.await.unwrap(),
+    );
+    tokio::time::resume();
+    let apart = owned_disabled.max(shared_disabled) - owned_disabled.min(shared_disabled);
+    assert!(
+        apart < Duration::from_millis(100),
+        "one group waited for the other's transport close: {apart:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(400) && elapsed < Duration::from_millis(800),
+        "dispose waited for {elapsed:?}, not one transport close"
+    );
+    assert_eq!(owned.state(), ServerConnectionState::Disabled);
+    assert_eq!(physical.state(), ServerConnectionState::Disabled);
+    release.send_replace(true);
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+}

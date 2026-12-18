@@ -1,5 +1,5 @@
 use std::path::Path;
-#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 use std::time::Duration;
 
 use super::record;
@@ -72,7 +72,10 @@ pub(super) fn busy_holder(path: &Path) -> Result<SignInError, LockError> {
     Ok(SignInError::new(message, false))
 }
 
-/// `getProcessCommandName`: the basename of a live process's argv[0] (Windows: its image name).
+/// `getProcessCommandName`: the basename of a live process's argv[0]. Linux reads `/proc`, macOS
+/// and FreeBSD ask `ps`, and Windows reads the image name in process: Windows keeps no argv[0]
+/// another process can read, and a `tasklist` child can take longer to start than the timed-out
+/// sign-in command it is naming (#16863).
 fn process_command_name(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -95,17 +98,7 @@ fn process_command_name(pid: u32) -> Option<String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let mut command = std::process::Command::new("tasklist.exe");
-        command.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]);
-        let (status, output) =
-            crate::bounded_command::run_bounded(&mut command, Duration::from_secs(2))?;
-        if !status.success() {
-            return None;
-        }
-        let mut columns = output.trim().split(',');
-        let name = columns.next()?.strip_prefix('"')?.strip_suffix('"')?;
-        let found = columns.next()?.trim_matches('"').parse::<u32>().ok()?;
-        (found == pid).then(|| name.to_owned())
+        windows_image_name(pid)
     }
     #[cfg(not(any(
         target_os = "linux",
@@ -118,3 +111,112 @@ fn process_command_name(pid: u32) -> Option<String> {
         None
     }
 }
+
+/// `QueryFullProcessImageNameW`'s buffer: a Windows image path fits in `UNICODE_STRING`'s 32767
+/// UTF-16 units, so this is the room upstream's `win32-process-image.ts` allocates.
+#[cfg(target_os = "windows")]
+const IMAGE_PATH_UNITS: usize = 32_768;
+
+/// What `WaitForSingleObject(handle, 0)` answered about the process whose image was just read.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageWait {
+    /// `WAIT_TIMEOUT`: the process still runs.
+    Running,
+    /// `WAIT_OBJECT_0`: it exited, so the image read may describe a process that is gone.
+    Exited,
+    /// Any other answer: the wait itself failed.
+    Failed,
+}
+
+/// The raw `WaitForSingleObject` answer as an `ImageWait`.
+#[cfg(any(target_os = "windows", test))]
+fn image_wait(code: u32) -> ImageWait {
+    // `WAIT_OBJECT_0`.
+    const WAIT_OBJECT_0: u32 = 0;
+    // `WAIT_TIMEOUT`.
+    const WAIT_TIMEOUT: u32 = 258;
+    match code {
+        WAIT_TIMEOUT => ImageWait::Running,
+        WAIT_OBJECT_0 => ImageWait::Exited,
+        _ => ImageWait::Failed,
+    }
+}
+
+/// The image name of a process that is still live: only a successful read of a process that was
+/// still running at the wait names a holder. Even a terminated process keeps a readable image, so
+/// the wait is what proves the name describes a process that is still there.
+#[cfg(any(target_os = "windows", test))]
+fn live_image_name(read: bool, wait: ImageWait, path: &str) -> Option<String> {
+    if read && wait == ImageWait::Running {
+        return image_basename(path);
+    }
+    None
+}
+
+/// The process image name read in process through a `PROCESS_QUERY_LIMITED_INFORMATION` handle:
+/// no `tasklist.exe` child, so naming a timed-out sign-in command's holder cannot outlive the
+/// wait that asked for it (#16863).
+// SAFETY (function-wide): the only `unsafe` is the four documented `kernel32` calls below.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn windows_image_name(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        QueryFullProcessImageNameW, WaitForSingleObject,
+    };
+
+    // The caller holds a `u32`, so only the idle process still needs screening: `OpenProcess`
+    // rejects pid 0 as an invalid parameter instead of naming a live process.
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: `OpenProcess` reads only its integer arguments and returns a new handle or null.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        return None;
+    }
+    let mut path = vec![0_u16; IMAGE_PATH_UNITS];
+    let mut units = path.len() as u32;
+    // SAFETY: `handle` is a live process handle and `path` is writable for the `units` UTF-16
+    // units advertised.
+    let read = unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut units)
+    } != 0
+        // A name that filled the whole buffer may have been truncated, so it names no file.
+        && (units as usize) < IMAGE_PATH_UNITS;
+    // Check the same handle after reading the image: reopening the pid could name a different
+    // process, so the liveness answer must come from this handle.
+    // SAFETY: `handle` is still open here; a zero-millisecond wait only reads process state.
+    let wait = image_wait(unsafe { WaitForSingleObject(handle, 0) });
+    // SAFETY: `handle` was opened above and is not used after this call.
+    unsafe { CloseHandle(handle) };
+    let image = String::from_utf16_lossy(path.get(..units as usize)?);
+    live_image_name(read, wait, &image)
+}
+
+/// `path.win32.basename`: the last component of an image path, honouring both Windows
+/// separators, or `None` for an empty name.
+#[cfg(any(target_os = "windows", test))]
+fn image_basename(path: &str) -> Option<String> {
+    let name = path
+        .trim_end_matches(['\\', '/'])
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default();
+    if name.is_empty() {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+#[cfg(test)]
+#[path = "credential_lock_holder_tests.rs"]
+mod tests;

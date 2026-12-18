@@ -1,3 +1,4 @@
+use crate::definition::ToolError;
 use std::path::{Component, Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
@@ -281,6 +282,26 @@ pub fn realpath_without_open_strict(path: &Path) -> std::io::Result<PathBuf> {
         }
     }
     Ok(resolved)
+}
+
+/// Refuses a target whose file type is neither a regular file nor a directory, such as a FIFO, a
+/// device or a socket (senpi#2888). Opening a FIFO waits for a peer that may never come and a
+/// device may never reach end of file, so read, edit and write refuse such a target before they
+/// open it. A target that cannot be stat'ed passes, so the tool's own access check or open
+/// reports it as before.
+pub async fn refuse_special_file(
+    path: &Path,
+    display_path: &str,
+    verb: &str,
+) -> Result<(), ToolError> {
+    match tokio::fs::metadata(path).await {
+        Ok(metadata) if !metadata.is_file() && !metadata.is_dir() => {
+            Err(ToolError::Message(format!(
+                "Could not {verb} file: {display_path}. It is a special file, not a regular file."
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

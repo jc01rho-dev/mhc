@@ -1467,6 +1467,17 @@ impl InteractiveMode {
         self.frame_animating()
     }
 
+    /// Whether an editor autocomplete request is debouncing or awaiting its worker. The host keeps
+    /// the frame cadence meanwhile so the popup lands when [`InteractiveMode::drain_events`] polls
+    /// it, instead of after an idle-length input wait.
+    pub fn has_pending_autocomplete(&self) -> bool {
+        self.editor.editor.has_pending_autocomplete()
+            || self
+                .custom_editor
+                .as_ref()
+                .is_some_and(|editor| editor.has_pending_autocomplete())
+    }
+
     /// Whether the host must rebuild the mode's lines this frame. senpi repaints only when
     /// something calls `requestRender`: here a state change the frame reads sets `frame_dirty`,
     /// footer sources and UI intervals are polled, and a running time-driven element (working row,
@@ -13137,6 +13148,13 @@ impl InteractiveMode {
                         why: last_error.clone(), extra: Vec::new(), expanded_line: None,
                     });
                 }
+                self.set_extension_status(FALLBACK_STATUS_KEY, None);
+            }
+            AgentSessionEvent::RetryFallbackUnavailable { model, .. } => {
+                self.show_notice_box(crate::components::earendil_announcement::NoticeSpec {
+                    title: format!("✕ No fallback model · {model}"), tone: Some(crate::theme::ThemeColor::Error),
+                    why: "Its usage limit ended the turn and no fallback chain governs it, so every turn fails until the limit resets. Switch models, or add a chain in retry.fallbackChains.".into(), extra: Vec::new(), expanded_line: None,
+                });
                 self.set_extension_status(FALLBACK_STATUS_KEY, None);
             }
             AgentSessionEvent::ServerFallbackAborted { from, to, chain_configured } => self.show_notice_box(crate::components::earendil_announcement::NoticeSpec {

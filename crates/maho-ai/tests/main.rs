@@ -5,6 +5,8 @@
 pub mod anthropic_replay;
 #[path = "anthropic_tool_references.rs"]
 pub mod anthropic_tool_references;
+#[path = "chatgpt_subscription_system_prompt_prefix.rs"]
+pub mod chatgpt_subscription_system_prompt_prefix;
 #[path = "core_types.rs"]
 pub mod core_types;
 #[path = "cursor_agent_wire.rs"]
@@ -37,6 +39,8 @@ pub mod google_thinking_level_map;
 pub mod google_thinking_signature;
 #[path = "google_thinking_wire_audit.rs"]
 pub mod google_thinking_wire_audit;
+#[path = "google_thinking_xhigh_catalog.rs"]
+pub mod google_thinking_xhigh_catalog;
 #[path = "google_vertex_api_key_resolution.rs"]
 pub mod google_vertex_api_key_resolution;
 #[path = "gpt_6_2_catalog.rs"]
@@ -51,6 +55,8 @@ pub mod openai_responses;
 pub mod provider_async_hooks;
 #[path = "replay_misc.rs"]
 pub mod replay_misc;
+#[path = "replay_recovery.rs"]
+pub mod replay_recovery;
 #[path = "replay_support.rs"]
 pub mod replay_support;
 #[path = "task_13_qa.rs"]

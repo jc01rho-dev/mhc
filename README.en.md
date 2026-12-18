@@ -4,8 +4,8 @@
 
 **AI coding agent for your terminal: oh-my-openagent on senpi, rebuilt as one native Rust program.**
 
-[![Release](https://img.shields.io/github/v/release/Indosaram/mhc?style=flat-square)](https://github.com/Indosaram/mhc/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/Indosaram/mhc/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/Indosaram/mhc/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/jc01rho-dev/mhc?style=flat-square)](https://github.com/jc01rho-dev/mhc/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/jc01rho-dev/mhc/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/jc01rho-dev/mhc/actions/workflows/ci.yml)
 [![License: MIT + SUL-1.0](https://img.shields.io/badge/license-MIT%20%2B%20SUL--1.0-blue?style=flat-square)](#license)
 
 [简体中文](README.md) · **English**
@@ -59,7 +59,7 @@ Supported platforms: **Linux x86_64**, **Linux aarch64 (ARM64)**, **macOS Apple 
 Release archives are signed with [minisign](https://jedisct1.github.io/minisign/) and published with GitHub build provenance attestations. When `minisign` is installed on PATH, the install script automatically verifies the release signature against mhc's embedded public key (`mhc-release.pub`). GitHub build provenance can also be verified with `gh attestation verify`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Indosaram/mhc/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/jc01rho-dev/mhc/main/install.sh | sh
 ```
 
 Installs to `~/.local/share/mhc` with `mhc` linked into `~/.local/bin`; run the same command again to upgrade. Pin a version with `MHC_VERSION=v2026.10.19`. Set `MHC_PROFILE=mit` to install the MIT-licensed build, which is the same source without the SUL-licensed `omo` features (see [docs/MIT-PROFILE.md](docs/MIT-PROFILE.md)).
@@ -67,7 +67,7 @@ Installs to `~/.local/share/mhc` with `mhc` linked into `~/.local/bin`; run the 
 Windows x86_64 (PowerShell), installs to `%LOCALAPPDATA%\mhc` and adds it to your user PATH:
 
 ```powershell
-irm https://raw.githubusercontent.com/Indosaram/mhc/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/jc01rho-dev/mhc/main/install.ps1 | iex
 ```
 
 ## Updating
@@ -107,7 +107,7 @@ Needs Rust 1.95 (picked up from `rust-toolchain.toml`), `protoc` and [Bun](https
 The ast-grep tools also require the external `ast-grep` program. The intended behavior is asynchronous automatic provisioning at session start in the default OmO profile; if that does not succeed, install it manually: on macOS / Linux with Homebrew, use `brew install ast-grep`; on Windows, use `scoop install main/ast-grep`, `winget install ast-grep.ast-grep` or `choco install ast-grep`; on any platform, use `npm install --global @ast-grep/cli` or `cargo install ast-grep --locked`. Put the program on `PATH`, or set `OMO_AST_GREP_SG_PATH` to its executable path.
 
 ```bash
-git clone https://github.com/Indosaram/mhc.git && cd mhc
+git clone https://github.com/jc01rho-dev/mhc.git && cd mhc
 cargo build --release -p maho-cli
 ./target/release/mhc
 ```
@@ -116,11 +116,15 @@ To build the full self-contained directory the release ships (skills and helper 
 
 ## Status and contributing
 
-mhc is under active development and parity with upstream is not complete yet. Upstream revisions are pinned in [PINS.md](PINS.md); see [docs/parity.md](docs/parity.md) for coverage and [docs/divergences.md](docs/divergences.md) for intentional safety/privacy divergences. Read [CONTRIBUTING.md](CONTRIBUTING.md) before sending changes, report security vulnerabilities via [SECURITY.md](SECURITY.md), and report problems in [issues](https://github.com/Indosaram/mhc/issues).
+mhc is under active development and parity with upstream is not complete yet. Upstream revisions are pinned in [PINS.md](PINS.md); see [docs/parity.md](docs/parity.md) for coverage and [docs/divergences.md](docs/divergences.md) for intentional safety/privacy divergences. Read [CONTRIBUTING.md](CONTRIBUTING.md) before sending changes, report security vulnerabilities via [SECURITY.md](SECURITY.md), and report problems in [issues](https://github.com/jc01rho-dev/mhc/issues).
 
 ## Security
 
 For security vulnerability reporting and policy, see [SECURITY.md](SECURITY.md).
+
+## Credits
+
+- Credit · Sponsored: [howtofix.id](https://howtofix.id)
 
 ## License
 

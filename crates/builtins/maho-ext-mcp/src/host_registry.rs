@@ -159,6 +159,8 @@ impl HostMcpRegistry {
             .flat_map(|entry| entry.owners.keys().copied())
             .collect()
     }
+    /// host-registry.ts `dispose`: every owned connection and every shared connection closes at
+    /// once (`Promise.all`), so a quit waits for the slowest close, not for one batch after another.
     pub async fn dispose(&self) -> Result<(), McpError> {
         let shared = std::mem::take(
             &mut *self

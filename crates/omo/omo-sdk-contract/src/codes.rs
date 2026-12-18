@@ -196,7 +196,7 @@ pub const OMO_CODE_REGISTRY: &[(&str, CodeEntry)] = &[
         },
     ),
     (
-        "host_unavailable",
+        "device_unavailable",
         CodeEntry {
             namespaces: &["daemon", "deviceService", "devices", "threads"],
             next_action: "Call deviceService.status or daemon.status to see why, then retry.",
@@ -591,7 +591,7 @@ pub const HELD_CODES: &[(&str, HeldCode)] = &[
     (
         "transport_closed",
         HeldCode::NoProducer {
-            note: "no producer in the source today (declared in THREAD_ERROR_CODES only); a closed socket maps to host_unavailable",
+            note: "no producer in the source today (declared in THREAD_ERROR_CODES only); a closed socket maps to device_unavailable",
         },
     ),
     (
@@ -621,4 +621,19 @@ pub fn held_code(code: &str) -> Option<&'static HeldCode> {
         .iter()
         .find(|(name, _)| *name == code)
         .map(|(_, held)| held)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_unavailable_replaces_the_retired_host_code() {
+        // Upstream code-yeongyu/oh-my-openagent#16510: the device-facing code is
+        // `device_unavailable` with no compatibility alias; the retired name is
+        // absent from the registry and from the held codes.
+        assert!(code_entry("device_unavailable").is_some());
+        assert!(code_entry("host_unavailable").is_none());
+        assert!(held_code("host_unavailable").is_none());
+    }
 }
