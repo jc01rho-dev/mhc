@@ -1536,14 +1536,19 @@ pub struct ForkProvenance {
 pub const RESIDENT_STRING_PREFIX: &str = "\u{0}senpi-resident-string:v1:";
 
 /// Whether `value` holds a resident-string token anywhere, i.e. whether its resident form may hide
-/// text the materialized entry has.
+/// text the materialized entry has. Pending nodes are kept on the heap, so deeply nested tool
+/// results cannot overflow the call stack (senpi#8747).
 pub fn contains_resident_token(value: &JsonValue) -> bool {
-    match value {
-        JsonValue::String(text) => text.starts_with(RESIDENT_STRING_PREFIX),
-        JsonValue::Array(items) => items.iter().any(contains_resident_token),
-        JsonValue::Object(object) => object.values().any(contains_resident_token),
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => false,
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            JsonValue::String(text) if text.starts_with(RESIDENT_STRING_PREFIX) => return true,
+            JsonValue::Array(items) => pending.extend(items.iter().rev()),
+            JsonValue::Object(object) => pending.extend(object.values().rev()),
+            _ => {}
+        }
     }
+    false
 }
 
 /// A keep predicate over an entry's resident form (`SessionManager::for_each_entry_where`).

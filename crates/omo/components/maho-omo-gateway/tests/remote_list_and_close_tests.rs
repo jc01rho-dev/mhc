@@ -674,7 +674,7 @@ fn reply_on_device_covers_second_read_hit_incomplete_wake_and_lookup_refusals() 
     }));
     let incomplete_err =
         block_on(reply_on_device(Some(surface.as_ref()), "b", B_ID)).expect_err("incomplete");
-    assert_eq!(incomplete_err.code.as_str(), "host_unavailable");
+    assert_eq!(incomplete_err.code.as_str(), "device_unavailable");
     assert_eq!(
         incomplete_err
             .details
@@ -690,7 +690,7 @@ fn reply_on_device_covers_second_read_hit_incomplete_wake_and_lookup_refusals() 
         "0cc00001-0000-4000-8000-000000000003",
     ))
     .expect_err("wake off");
-    assert_eq!(wake_err.code.as_str(), "host_unavailable");
+    assert_eq!(wake_err.code.as_str(), "device_unavailable");
     assert_eq!(
         wake_err.details.as_ref().and_then(|d| d["reason"].as_str()),
         Some("wake_unavailable")
@@ -704,7 +704,7 @@ fn reply_on_device_covers_second_read_hit_incomplete_wake_and_lookup_refusals() 
         "0cc00001-0000-4000-8000-000000000003",
     ))
     .expect_err("lookup off");
-    assert_eq!(lookup_err.code.as_str(), "host_unavailable");
+    assert_eq!(lookup_err.code.as_str(), "device_unavailable");
     assert_eq!(
         lookup_err
             .details

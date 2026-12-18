@@ -17,6 +17,7 @@ use serde_json::Value;
 use utils::frontmatter::{FrontmatterMode, parse_frontmatter};
 
 use super::category_shadow::{category_shadow_message, category_shadowed_agent_names};
+use super::prompt_append::resolve_agent_prompt_appends;
 use super::schema::parse_model_entry;
 use super::schema::parse_raw_agent_definition;
 use super::tools::normalize_tool_rules;
@@ -298,7 +299,7 @@ fn load_omo_agent_overlays(
     );
     let loaded = load_omo_config(&LoadOmoConfigOptions {
         cwd: Some(display(project_dir)),
-        env: Some(env),
+        env: Some(env.clone()),
         file_system: None,
         harness: Some("senpi".to_string()),
         platform: None,
@@ -330,7 +331,17 @@ fn load_omo_agent_overlays(
                 issue_paths: None,
             }),
     );
-    let agents = map_omo_config_agents(&resolved.view)
+    let prompt_appends =
+        resolve_agent_prompt_appends(&resolved.view, project_dir, &loaded.layers, &env);
+    diagnostics.extend(prompt_appends.diagnostics.into_iter().map(|diagnostic| {
+        AgentLoaderDiagnostic {
+            kind: AgentLoaderDiagnosticKind::PromptAppend,
+            path: diagnostic.path,
+            message: diagnostic.message,
+            issue_paths: None,
+        }
+    }));
+    let agents = map_omo_config_agents_with_appends(&resolved.view, &prompt_appends.appends)
         .into_iter()
         .map(|(_, definition)| definition)
         .collect();
@@ -340,12 +351,28 @@ fn load_omo_agent_overlays(
 /// Bridges already-loaded `omo.json` agents (snake_case keys, `{ name: bool }` tools) onto
 /// [`AgentDefinition`]s keyed by record name; fields the source omits stay absent.
 pub fn map_omo_config_agents(config: &Value) -> Vec<(String, AgentDefinition)> {
+    map_omo_config_agents_with_appends(config, &std::collections::BTreeMap::new())
+}
+
+/// [`map_omo_config_agents`] with resolved `prompt_append` `file://` contents by agent name
+/// ([`super::prompt_append::resolve_agent_prompt_appends`]); an unresolved `file://` reference is
+/// never appended as literal text.
+pub fn map_omo_config_agents_with_appends(
+    config: &Value,
+    prompt_appends: &std::collections::BTreeMap<String, String>,
+) -> Vec<(String, AgentDefinition)> {
     let Some(agents) = config.get("agents").and_then(Value::as_object) else {
         return Vec::new();
     };
     agents
         .iter()
-        .map(|(name, def)| (name.clone(), omo_agent_definition(name, def)))
+        .map(|(name, def)| {
+            let mut definition = omo_agent_definition(name, def);
+            if let Some(content) = prompt_appends.get(name) {
+                definition.prompt_append = Some(content.clone());
+            }
+            (name.clone(), definition)
+        })
         .collect()
 }
 
@@ -365,6 +392,7 @@ fn omo_agent_definition(name: &str, def: &Value) -> AgentDefinition {
         name: name.to_string(),
         description: text("description"),
         prompt: text("prompt"),
+        prompt_append: text("prompt_append").filter(|append| !append.starts_with("file://")),
         mode: None,
         model: text("model"),
         models: def

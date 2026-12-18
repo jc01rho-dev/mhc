@@ -210,7 +210,7 @@ async fn await_settled(follow: RemoteFollow) -> String {
 #[test]
 fn only_a_missing_sign_in_reads_as_not_signed_in() {
     let refused = not_signed_in_failure("signed_out", "b7c41e09d2a64f1e").expect("signed out");
-    assert_eq!(refused.code.as_str(), "host_unavailable");
+    assert_eq!(refused.code.as_str(), "device_unavailable");
     assert!(refused.message.contains("(signed_out)"));
     assert!(not_signed_in_failure("capability_missing", "b").is_none());
 }

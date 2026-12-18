@@ -143,6 +143,7 @@ fn headless_cli_override_allows_external_access() {
     let mut rules = guarded();
     rules.push(Rule {
         preset: false,
+        narrow_only: false,
         permission: "external_directory".into(),
         pattern: "*".into(),
         action: Action::Allow,

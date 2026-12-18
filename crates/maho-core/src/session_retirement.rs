@@ -233,15 +233,53 @@ pub fn read_session_retirement_for_repair(
     read_marker(agent_dir, id)
 }
 
-fn read_marker(agent_dir: &Path, id: &str) -> Result<Option<SessionRetirement>, RetirementFault> {
-    let store = store_dir(agent_dir);
-    match store_health(&store) {
-        Ok(()) => {}
-        Err(absent_store) if absent_store => return Ok(None),
-        Err(_) => {
-            return Err(RetirementFault::StoreUnavailable { store });
+/// [`read_session_retirement`] for every id of one listing (senpi `readSessionRetirements`, senpi#8801): each id reads
+/// as it would alone, but the store is checked once and a marker is read only where the store exists, so a listing of
+/// N sessions on a host with no retired session reads one directory entry, not N. An id that is not a session id is
+/// left out, as it reads as not retired alone; a listing with no session id at all never touches the store. The first
+/// fault, in `ids` order, refuses the whole read.
+pub fn read_session_retirements<'a>(
+    agent_dir: &Path,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<std::collections::HashMap<String, SessionRetirement>, RetirementFault> {
+    let ids: Vec<&str> = ids
+        .into_iter()
+        .filter(|id| is_valid_session_id(id))
+        .collect();
+    let mut found = std::collections::HashMap::new();
+    if ids.is_empty() || !store_readable(agent_dir)? {
+        return Ok(found);
+    }
+    for id in ids {
+        if let Some(retirement) = read_stored_marker(agent_dir, id)? {
+            found.insert(id.to_owned(), retirement);
         }
     }
+    Ok(found)
+}
+
+fn read_marker(agent_dir: &Path, id: &str) -> Result<Option<SessionRetirement>, RetirementFault> {
+    if !store_readable(agent_dir)? {
+        return Ok(None);
+    }
+    read_stored_marker(agent_dir, id)
+}
+
+/// Whether the retirement store exists; a store that exists but cannot be read is a fault, not an absence.
+fn store_readable(agent_dir: &Path) -> Result<bool, RetirementFault> {
+    let store = store_dir(agent_dir);
+    match store_health(&store) {
+        Ok(()) => Ok(true),
+        Err(absent_store) if absent_store => Ok(false),
+        Err(_) => Err(RetirementFault::StoreUnavailable { store }),
+    }
+}
+
+/// `id`'s marker in a store [`store_readable`] found.
+fn read_stored_marker(
+    agent_dir: &Path,
+    id: &str,
+) -> Result<Option<SessionRetirement>, RetirementFault> {
     let marker = marker_file(agent_dir, id);
     let invalid = || RetirementFault::MarkerUnavailable {
         marker: marker.clone(),
@@ -689,6 +727,64 @@ mod tests {
                 .await
                 .unwrap(),
             RetirementOutcome::MemoryOnly
+        );
+    }
+
+    /// senpi#8801 `readSessionRetirements`: one listing's ids read exactly as each would alone (absent store, marked,
+    /// unmarked, a non-session id, a damaged marker, an unusable store), with the store checked once for all of them.
+    #[test]
+    fn a_batch_read_answers_each_id_as_a_single_read_would() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path();
+        let ids = ["one", "two", "../escape"];
+        assert!(read_session_retirements(agent_dir, ids).unwrap().is_empty());
+
+        let store = store_dir(agent_dir);
+        std::fs::create_dir(&store).unwrap();
+        std::fs::write(
+            store.join("one.json"),
+            r#"{"version":1,"reason":"takeover","retiredAt":"1970-01-01T00:00:00.000Z"}"#,
+        )
+        .unwrap();
+        let marked = SessionRetirement {
+            retired_at: "1970-01-01T00:00:00.000Z".to_owned(),
+            reason: RetirementReason::Takeover,
+        };
+        let found = read_session_retirements(agent_dir, ids).unwrap();
+        assert_eq!(
+            found,
+            std::collections::HashMap::from([("one".to_owned(), marked)])
+        );
+        for id in ids {
+            assert_eq!(
+                read_session_retirement(agent_dir, id).unwrap(),
+                found.get(id).cloned()
+            );
+        }
+
+        std::fs::write(store.join("two.json"), "{").unwrap();
+        let damaged = read_session_retirements(agent_dir, ids).unwrap_err();
+        assert_eq!(
+            damaged,
+            read_session_retirement(agent_dir, "two").unwrap_err()
+        );
+        assert_eq!(damaged.host_path(), Some(store.join("two.json").as_path()));
+
+        std::fs::remove_dir_all(&store).unwrap();
+        std::fs::write(&store, "not a directory").unwrap();
+        let unavailable = read_session_retirements(agent_dir, ids).unwrap_err();
+        assert_eq!(unavailable.code(), "retirement_store_unavailable");
+        assert_eq!(unavailable.host_path(), Some(store.as_path()));
+        // A listing that names no session id never reads the store, as none of its single reads would.
+        assert!(
+            read_session_retirements(agent_dir, ["../escape"])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            read_session_retirements(agent_dir, Vec::<&str>::new())
+                .unwrap()
+                .is_empty()
         );
     }
 
