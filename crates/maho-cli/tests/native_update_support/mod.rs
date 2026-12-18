@@ -295,7 +295,7 @@ pub async fn serve_release_signed(
     .expect("release metadata");
     let requests = Arc::new(AtomicUsize::new(0));
     let served = ServedRelease {
-        latest_path: "/repos/Indosaram/mhc/releases/latest".to_owned(),
+        latest_path: "/repos/jc01rho/mhc/releases/latest".to_owned(),
         asset_path,
         checksum_path,
         metadata,
@@ -305,7 +305,7 @@ pub async fn serve_release_signed(
         signature: signature.unwrap_or_default().into_bytes(),
         requests: Arc::clone(&requests),
     };
-    let url = format!("http://127.0.0.1:{port}/repos/Indosaram/mhc/releases/latest");
+    let url = format!("http://127.0.0.1:{port}/repos/jc01rho/mhc/releases/latest");
     let _task = tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             let _ = serve_one(&mut socket, &served).await;

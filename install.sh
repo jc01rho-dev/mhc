@@ -84,7 +84,7 @@ probe_report() {
     printf '\n'
     head -n 5 "$work/probe.err" | tr -d '\r' | sed 's/^/  /'
     if grep -q 'GLIBC_' "$work/probe.err"; then
-      printf 'This mhc build needs a newer glibc than this system provides; please report it at https://github.com/Indosaram/mhc/issues'
+      printf 'This mhc build needs a newer glibc than this system provides; please report it at https://github.com/jc01rho/mhc/issues'
     fi
   fi
 }

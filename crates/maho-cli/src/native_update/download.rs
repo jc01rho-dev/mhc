@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn redirects_keep_loopback_and_production_downloads_separate() -> Result<(), url::ParseError> {
         let production =
-            url::Url::parse("https://github.com/Indosaram/mhc/releases/download/v1/mhc.zip")?;
+            url::Url::parse("https://github.com/jc01rho/mhc/releases/download/v1/mhc.zip")?;
         let local = url::Url::parse("http://127.0.0.1:1234/package")?;
         for destination in [
             "http://127.0.0.2/package",

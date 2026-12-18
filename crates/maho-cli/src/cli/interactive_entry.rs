@@ -893,7 +893,7 @@ fn update_notice(
 }
 
 fn release_url(tag: &str) -> String {
-    format!("https://github.com/Indosaram/mhc/releases/tag/{tag}")
+    format!("https://github.com/jc01rho/mhc/releases/tag/{tag}")
 }
 
 /// The renderer the interactive loop draws into, with its mounted root and, in fullscreen, the

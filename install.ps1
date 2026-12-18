@@ -1,6 +1,6 @@
 # Install mhc on Windows from a GitHub Release.
 #
-#   irm https://raw.githubusercontent.com/Indosaram/mhc/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/jc01rho/mhc/main/install.ps1 | iex
 #
 # Layout (install root R = MHC_INSTALL_DIR):
 #   R\mhc.exe            stable launcher; PATH points here and updates never replace it
@@ -23,7 +23,7 @@ param([switch]$AllowUnsigned)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$repo = 'Indosaram/mhc'
+$repo = 'jc01rho/mhc'
 # Trusted release signing key (same value as mhc-release.pub); never fetched from the release.
 $MhcReleasePubkey = 'RWR4GANxRiLz3QbBlgDTEW7J++qZ1fVmYPhYEN7cAnSsW4IJJ/smaLju'
 # Releases from this version on must carry a .minisig.

@@ -564,15 +564,15 @@ async fn available_cached_returns_release_when_cached_version_is_newer() {
 
     let record = CacheRecord {
         schema_version: 1,
-        endpoint: "https://api.github.com/repos/Indosaram/mhc/releases/latest".to_string(),
+        endpoint: "https://api.github.com/repos/jc01rho/mhc/releases/latest".to_string(),
         target: "linux-x86_64".to_string(),
         checked_at: now,
         success: true,
         release: Some(Release {
             version: "9999.12.31".to_string(),
             tag: "v9999.12.31".to_string(),
-            asset_url: "https://github.com/Indosaram/mhc/releases/download/v9999.12.31/mhc-linux-x86_64.tar.gz".to_string(),
-            checksum_url: "https://github.com/Indosaram/mhc/releases/download/v9999.12.31/mhc-linux-x86_64.tar.gz.sha256".to_string(),
+            asset_url: "https://github.com/jc01rho/mhc/releases/download/v9999.12.31/mhc-linux-x86_64.tar.gz".to_string(),
+            checksum_url: "https://github.com/jc01rho/mhc/releases/download/v9999.12.31/mhc-linux-x86_64.tar.gz.sha256".to_string(),
             signature_url: None,
             asset_name: "mhc-linux-x86_64.tar.gz".to_string(),
         }),
@@ -582,7 +582,7 @@ async fn available_cached_returns_release_when_cached_version_is_newer() {
 
     let cached = available_cached_with(
         &cache_file,
-        Some("https://api.github.com/repos/Indosaram/mhc/releases/latest"),
+        Some("https://api.github.com/repos/jc01rho/mhc/releases/latest"),
         Some("linux-x86_64"),
         Some(true),
     )
@@ -603,15 +603,15 @@ async fn available_cached_returns_none_when_cached_version_is_older_or_equal() {
 
     let record = CacheRecord {
         schema_version: 1,
-        endpoint: "https://api.github.com/repos/Indosaram/mhc/releases/latest".to_string(),
+        endpoint: "https://api.github.com/repos/jc01rho/mhc/releases/latest".to_string(),
         target: "linux-x86_64".to_string(),
         checked_at: now,
         success: true,
         release: Some(Release {
             version: "0.0.0".to_string(),
             tag: "v0.0.0".to_string(),
-            asset_url: "https://github.com/Indosaram/mhc/releases/download/v0.0.0/mhc-linux-x86_64.tar.gz".to_string(),
-            checksum_url: "https://github.com/Indosaram/mhc/releases/download/v0.0.0/mhc-linux-x86_64.tar.gz.sha256".to_string(),
+            asset_url: "https://github.com/jc01rho/mhc/releases/download/v0.0.0/mhc-linux-x86_64.tar.gz".to_string(),
+            checksum_url: "https://github.com/jc01rho/mhc/releases/download/v0.0.0/mhc-linux-x86_64.tar.gz.sha256".to_string(),
             signature_url: None,
             asset_name: "mhc-linux-x86_64.tar.gz".to_string(),
         }),
@@ -621,7 +621,7 @@ async fn available_cached_returns_none_when_cached_version_is_older_or_equal() {
 
     let cached = available_cached_with(
         &cache_file,
-        Some("https://api.github.com/repos/Indosaram/mhc/releases/latest"),
+        Some("https://api.github.com/repos/jc01rho/mhc/releases/latest"),
         Some("linux-x86_64"),
         Some(true),
     )
@@ -641,7 +641,7 @@ async fn available_cached_avoids_storms_on_recent_cached_failure() {
 
     let record = CacheRecord {
         schema_version: 1,
-        endpoint: "https://api.github.com/repos/Indosaram/mhc/releases/latest".to_string(),
+        endpoint: "https://api.github.com/repos/jc01rho/mhc/releases/latest".to_string(),
         target: "linux-x86_64".to_string(),
         checked_at: now,
         success: false,
@@ -652,7 +652,7 @@ async fn available_cached_avoids_storms_on_recent_cached_failure() {
 
     let cached = available_cached_with(
         &cache_file,
-        Some("https://api.github.com/repos/Indosaram/mhc/releases/latest"),
+        Some("https://api.github.com/repos/jc01rho/mhc/releases/latest"),
         Some("linux-x86_64"),
         Some(false),
     )
@@ -670,7 +670,7 @@ async fn available_cached_handles_malformed_cache_without_panic() {
 
     let cached = available_cached_with(
         &cache_file,
-        Some("https://api.github.com/repos/Indosaram/mhc/releases/latest"),
+        Some("https://api.github.com/repos/jc01rho/mhc/releases/latest"),
         Some("linux-x86_64"),
         Some(true),
     )
