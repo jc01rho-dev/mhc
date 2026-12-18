@@ -93,6 +93,28 @@ fn package_source(package: &serde_json::Value) -> Option<&str> {
         .or_else(|| package.get("source").and_then(serde_json::Value::as_str))
 }
 
+/// `DefaultPackageManager::collect_package_resources` filter rules for a package with no files:
+/// `autoload: false` keeps only explicitly matched files, and an `extensions` filter keeps
+/// resources only when it is non-empty; an exclude (`!`/`-`) pattern drops the pathless native.
+fn native_package_enabled(package: &serde_json::Value) -> bool {
+    if package.get("autoload").and_then(serde_json::Value::as_bool) == Some(false) {
+        return false;
+    }
+    match package
+        .get("extensions")
+        .and_then(serde_json::Value::as_array)
+    {
+        None => true,
+        Some(patterns) => {
+            !patterns.is_empty()
+                && patterns
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .all(|pattern| !pattern.starts_with('!') && !pattern.starts_with('-'))
+        }
+    }
+}
+
 /// Native ports installed by bare package name instead of a TS file path.
 fn configured_native_packages(
     settings_manager: &SettingsManager,
@@ -121,7 +143,17 @@ fn configured_native_packages(
             else {
                 continue;
             };
-            if seen.insert(native.id) {
+            if seen.contains(native.id) {
+                continue;
+            }
+            // `dedupe_packages`: a project entry wins over the user entry unless it sets
+            // `autoload: false`, which leaves the user entry in play.
+            let autoload_off =
+                package.get("autoload").and_then(serde_json::Value::as_bool) == Some(false);
+            if !(autoload_off && scope == SourceScope::Project) {
+                seen.insert(native.id);
+            }
+            if native_package_enabled(package) {
                 result.push((native, scope));
             }
         }
