@@ -213,9 +213,13 @@ impl McpSessionBinding {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
-    /// The servers this binding's session declares, as its last sync resolved them: the same set
-    /// `getServerSnapshots(sessionId)` reports, so an instructions block never names a peer's server.
-    pub fn declared_servers(&self) -> BTreeSet<String> {
+    /// The servers `session_id` declares, as this binding's last sync resolved them: the same set
+    /// `getServerSnapshots(sessionId)` reports, so an instructions block never names a peer's server. A session
+    /// this binding does not serve declares nothing here; it never borrows the bound session's servers.
+    pub fn declared_servers_for(&self, session_id: &str) -> BTreeSet<String> {
+        if self.session_id().as_deref() != Some(session_id) {
+            return BTreeSet::new();
+        }
         self.declared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -515,6 +519,11 @@ impl McpService {
     ) -> Result<(), McpServiceError> {
         // A new attach replaces the binding: origins the previous one issued end here.
         self.binding.renew();
+        // Upstream `releaseSession` drops a released session's instructions block (senpi#8251): only the session
+        // this binding now serves keeps one.
+        let bound = self.binding.session_id();
+        self.mcp_instructions_by_session
+            .retain(|session_id, _| bound.as_deref() == Some(session_id.as_str()));
         self.project_trusted = project_trusted;
         let mut config = load_mcp_config(LoadMcpConfigOptions {
             cwd,
@@ -1742,20 +1751,6 @@ impl McpService {
                 .unwrap_or_default(),
             None => self.mcp_instructions.clone(),
         }
-    }
-    /// Whether a read must rebuild first: a stale-credential connection, or a session with no block yet (a joined
-    /// scope), as upstream `getMcpInstructions` decides it.
-    pub fn mcp_instructions_stale(&self, session_id: Option<&str>) -> bool {
-        self.connections
-            .values()
-            .any(|connection| !(connection.credentials_current)())
-            || session_id.is_some_and(|session_id| {
-                !self.mcp_instructions_by_session.contains_key(session_id)
-            })
-    }
-    /// The sessions that hold an instructions block, so a raced connect can rebuild every one of them.
-    pub fn mcp_instruction_session_ids(&self) -> Vec<String> {
-        self.mcp_instructions_by_session.keys().cloned().collect()
     }
     pub async fn status(&self, title: &str) -> String {
         let mut rows = Vec::new();

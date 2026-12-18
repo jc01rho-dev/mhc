@@ -16,17 +16,16 @@ pub async fn refresh_mcp_instructions_for_session(
     service.set_mcp_instructions(block.clone(), session_id);
     block
 }
-/// Injects `session_id`'s block into the prompt, building it first when that session has none yet (a joined
-/// scope); a connection whose credentials went stale forces a rebuild, as the merged block always did.
+/// Injects `session_id`'s block into the prompt, rebuilt on every turn: upstream caches it and rebuilds on a raced
+/// connect, while this port reads the live connection state each turn, so a deferred connect, a reconnect, a
+/// changed live value or a credential change reaches the next prompt without a separate invalidation path.
 pub async fn inject_mcp_instructions_for_session(
     service: &mut crate::service::McpService,
     system_prompt: &str,
     session_id: Option<&str>,
 ) -> Option<String> {
-    if service.mcp_instructions_stale(session_id) {
-        refresh_mcp_instructions_for_session(service, session_id).await;
-    }
-    inject_mcp_instructions(&service.mcp_instructions(session_id), system_prompt)
+    let block = refresh_mcp_instructions_for_session(service, session_id).await;
+    inject_mcp_instructions(&block, system_prompt)
 }
 async fn build_mcp_instructions_block_for_session(
     service: &crate::service::McpService,
@@ -35,7 +34,8 @@ async fn build_mcp_instructions_block_for_session(
     let mut instructions = Vec::new();
     // Upstream `getServerSnapshots(sessionId)` then `getConnection(snapshot.name)`/`getCachedInstructions`:
     // only the servers the session declares, and a stale-credential connection contributes nothing.
-    let declared = session_id.map(|_| service.session_binding().declared_servers());
+    let declared =
+        session_id.map(|session_id| service.session_binding().declared_servers_for(session_id));
     for (name, connection) in service.connections.iter().filter(|(name, connection)| {
         declared
             .as_ref()
