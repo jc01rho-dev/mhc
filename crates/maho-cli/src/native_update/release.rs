@@ -317,9 +317,9 @@ fn validate_release_asset_url(
     }
 
     let path = parsed.path();
-    if host != "github.com" || !path.starts_with("/jc01rho/mhc/releases/download/") {
+    if host != "github.com" || !path.starts_with("/jc01rho-dev/mhc/releases/download/") {
         return Err(format!(
-            "release asset URL path '{path}' does not originate from default GitHub repository jc01rho/mhc"
+            "release asset URL path '{path}' does not originate from default GitHub repository jc01rho-dev/mhc"
         ));
     }
 
@@ -360,7 +360,7 @@ pub async fn latest_from_endpoint(
             }
         }
         None => (
-            "https://api.github.com/repos/jc01rho/mhc/releases/latest".to_string(),
+            "https://api.github.com/repos/jc01rho-dev/mhc/releases/latest".to_string(),
             false,
             false,
         ),
@@ -569,7 +569,9 @@ pub async fn available_cached_with(
     let endpoint = endpoint_override
         .map(str::to_string)
         .or_else(|| std::env::var("MHC_UPDATE_RELEASE_URL").ok())
-        .unwrap_or_else(|| "https://api.github.com/repos/jc01rho/mhc/releases/latest".to_string());
+        .unwrap_or_else(|| {
+            "https://api.github.com/repos/jc01rho-dev/mhc/releases/latest".to_string()
+        });
 
     let current_target = match target_override {
         Some(t) => t.to_string(),
