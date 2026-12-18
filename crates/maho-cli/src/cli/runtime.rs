@@ -101,6 +101,9 @@ pub fn register_launch_engine_only_env() {
 
 pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), String> {
     super::setup::register_builtin_apis();
+    maho_core::engine_build_identity::set_engine_version(
+        crate::native_update::release::current_version(),
+    );
     register_launch_engine_only_env();
     let stdin_tty = std::io::stdin().is_terminal();
     let mode = startup::resolve_app_mode(&parsed, stdin_tty, std::io::stdout().is_terminal());

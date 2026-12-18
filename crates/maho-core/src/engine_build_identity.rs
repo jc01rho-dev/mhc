@@ -14,17 +14,22 @@ static ENGINE_VERSION: OnceLock<&'static str> = OnceLock::new();
 /// so a new release version recompiles only the binary crate rather than maho-core and every crate
 /// that depends on it.
 pub fn engine_version() -> &'static str {
-    ENGINE_VERSION
-        .get()
-        .copied()
-        .unwrap_or(env!("CARGO_PKG_VERSION"))
+    registered_or_crate_version(&ENGINE_VERSION)
 }
 
 /// Registers the running binary's version. Call it before anything reads [`engine_version`]; the
 /// first registration wins.
 pub fn set_engine_version(version: &'static str) {
-    if ENGINE_VERSION.set(version).is_err() {
-        debug_assert!(ENGINE_VERSION.get().is_some());
+    register_version(&ENGINE_VERSION, version);
+}
+
+fn registered_or_crate_version(slot: &OnceLock<&'static str>) -> &'static str {
+    slot.get().copied().unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+fn register_version(slot: &OnceLock<&'static str>, version: &'static str) {
+    if slot.set(version).is_err() {
+        debug_assert!(slot.get().is_some());
     }
 }
 
@@ -414,10 +419,15 @@ mod tests {
 
     #[test]
     fn the_binary_registers_the_engine_version_at_runtime() {
-        assert_eq!(engine_version(), env!("CARGO_PKG_VERSION"));
-        set_engine_version("2026.12.15-2");
-        assert_eq!(engine_version(), "2026.12.15-2");
-        set_engine_version("2026.12.15-3");
-        assert_eq!(engine_version(), "2026.12.15-2");
+        // A local slot, not the process-wide one: other tests in this binary read engine_version().
+        let slot = OnceLock::new();
+        assert_eq!(
+            registered_or_crate_version(&slot),
+            env!("CARGO_PKG_VERSION")
+        );
+        register_version(&slot, "2026.12.15-2");
+        assert_eq!(registered_or_crate_version(&slot), "2026.12.15-2");
+        register_version(&slot, "2026.12.15-3");
+        assert_eq!(registered_or_crate_version(&slot), "2026.12.15-2");
     }
 }
