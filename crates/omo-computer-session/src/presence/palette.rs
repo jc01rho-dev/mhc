@@ -51,3 +51,16 @@ fn next_on_host(runtime: &Path, count: usize) -> io::Result<usize> {
     counter.write_all(&[next])?;
     Ok(slot)
 }
+
+#[cfg(test)]
+#[test]
+fn host_colours_wrap_to_the_first_after_the_palette_is_used_up() {
+    let runtime = tempfile::tempdir().expect("tempdir");
+    let colours = &CursorLook::shipped().session_colours;
+    for expected in colours.iter().chain(colours.first()) {
+        assert_eq!(
+            register(Some(runtime.path())).expect("palette"),
+            expected.as_str()
+        );
+    }
+}

@@ -199,6 +199,44 @@ fn approval_publishes_before_the_last_safety_pass_but_never_bypasses_it() {
 }
 
 #[test]
+fn a_replayed_call_publishes_no_new_intent() {
+    let run = Run::new();
+    let mut session = run.session(Box::new(run.fake()));
+    let feed = session.cursor_reports().expect("open feed");
+    session
+        .click(click("c-replay"))
+        .expect("first send delivered");
+    let first = feed.latest().expect("first intent");
+    let replay = session
+        .click(click("c-replay"))
+        .expect_err("the replay is refused");
+    assert_eq!(wire(&replay), ("TransactionFailed", Some("replayed")));
+    assert!(
+        Arc::ptr_eq(&first, &feed.latest().expect("intent kept")),
+        "a replay offers nothing"
+    );
+    assert_eq!(run.sink.len(), 3, "nothing sent on the replay");
+}
+
+#[test]
+fn an_unreadable_palette_leaves_the_session_open_without_a_feed() {
+    let as_dir = Run::new();
+    std::fs::create_dir(as_dir.dir.path().join("cursor-palette.lock"))
+        .expect("palette as a directory");
+    let corrupt = Run::new();
+    std::fs::write(corrupt.dir.path().join("cursor-palette.lock"), [u8::MAX])
+        .expect("palette slot out of range");
+    for run in [as_dir, corrupt] {
+        let mut session = run.session(Box::new(run.fake()));
+        assert!(session.cursor_reports().is_none());
+        session
+            .click(click("no-feed"))
+            .expect("a missing feed never refuses a call");
+        assert_eq!(run.sink.len(), 3);
+    }
+}
+
+#[test]
 fn admitted_intent_does_not_claim_backend_delivery() {
     let run = Run::new();
     let backend = Probe::new(
