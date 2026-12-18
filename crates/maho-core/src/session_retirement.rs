@@ -337,10 +337,11 @@ impl RetirementLock {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
             Err(_) => return Err(unavailable()),
         };
-        if created {
-            durability
-                .sync_directory(&agent_dir)
-                .map_err(|_| unavailable())?;
+        if created && durability.sync_directory(&agent_dir).is_err() {
+            // An existing store reads as already flushed, so the unflushed one this call made goes away and the
+            // next caller creates and flushes it again. A concurrent caller's marker keeps it (non-recursive).
+            let _removed = std::fs::remove_dir(&store);
+            return Err(unavailable());
         }
         let marker = marker_file(&agent_dir, &id);
         let marker_path = marker.to_string_lossy().into_owned();
@@ -916,5 +917,69 @@ mod tests {
                 store: store_dir(&posix_agent_dir),
             })
         );
+        assert!(!store_dir(&posix_agent_dir).exists());
+        let posix_retry =
+            crate::pending_input_journal::fs_journal_durability(false, windows_handles);
+        let retried =
+            RetirementLock::acquire_with(posix_agent_dir.clone(), "first-open".into(), posix_retry)
+                .await
+                .err();
+        assert_eq!(
+            retried,
+            Some(RetirementFault::StoreUnavailable {
+                store: store_dir(&posix_agent_dir),
+            })
+        );
+    }
+
+    /// A marker or store flush that fails after the marker write or removal refuses the operation instead of
+    /// reporting it durable.
+    #[tokio::test]
+    async fn a_failed_marker_or_store_flush_refuses_record_and_clear() {
+        fn no_handles(_: &Path, _: bool) -> io::Result<std::fs::File> {
+            Err(io::Error::other("open refused"))
+        }
+        fn no_directory_handles(path: &Path, write: bool) -> io::Result<std::fs::File> {
+            if path.is_dir() {
+                return Err(io::Error::other("directory open refused"));
+            }
+            crate::pending_input_journal::open_journal_file(path, write)
+        }
+        let temp = tempfile::tempdir().unwrap();
+
+        let marker_agent_dir = temp.path().join("marker");
+        std::fs::create_dir_all(&marker_agent_dir).unwrap();
+        let no_file_flush = crate::pending_input_journal::fs_journal_durability(true, no_handles);
+        let lock =
+            RetirementLock::acquire_with(marker_agent_dir.clone(), "retired".into(), no_file_flush)
+                .await
+                .unwrap();
+        assert_eq!(
+            lock.record(RetirementReason::Requested).err(),
+            Some(RetirementFault::StoreUnavailable {
+                store: store_dir(&marker_agent_dir),
+            })
+        );
+        lock.release().unwrap();
+
+        let store_agent_dir = temp.path().join("store");
+        std::fs::create_dir_all(store_dir(&store_agent_dir)).unwrap();
+        let no_directory_flush =
+            crate::pending_input_journal::fs_journal_durability(false, no_directory_handles);
+        let lock = RetirementLock::acquire_with(
+            store_agent_dir.clone(),
+            "retired".into(),
+            no_directory_flush,
+        )
+        .await
+        .unwrap();
+        let refused = Some(RetirementFault::StoreUnavailable {
+            store: store_dir(&store_agent_dir),
+        });
+        assert_eq!(lock.record(RetirementReason::Requested).err(), refused);
+        assert!(lock.read().unwrap().is_some());
+        assert_eq!(lock.clear().err(), refused);
+        assert_eq!(lock.read().unwrap(), None);
+        lock.release().unwrap();
     }
 }
