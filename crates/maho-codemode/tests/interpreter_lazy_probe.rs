@@ -199,3 +199,58 @@ async fn does_not_cache_transient_probe_failures() {
     ));
     assert_eq!(failures.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn reprobes_a_small_executable_rewritten_in_place_within_one_timestamp_tick() {
+    // Both writes land on one whole-second timestamp with the same size, as a rewrite inside one
+    // coarse filesystem timestamp tick does (omo#16743): only the contents tell the two binaries
+    // apart, so the identity has to include a digest of them.
+    let root = tempfile::tempdir().expect("root");
+    let executable = root.path().join("bun");
+    let tick = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let stamp = |path: &std::path::Path| {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open executable")
+            .set_modified(tick)
+            .expect("set mtime")
+    };
+    let first = "#!/bin/sh\nexit 0\n";
+    let second = "#!/bin/sh\nexit 1\n";
+    assert_eq!(first.len(), second.len());
+    std::fs::write(&executable, first).expect("write first");
+    stamp(&executable);
+    let before = std::fs::metadata(&executable).expect("metadata");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cache = Arc::new(InterpreterProbeCache::new());
+    let detector = |calls: &Arc<AtomicUsize>, cache: &Arc<InterpreterProbeCache>| {
+        let resolved = executable.clone();
+        InterpreterDetector::with_options(
+            counting_probe(calls),
+            Arc::new(move |_: &str| Some(resolved.clone())),
+            cache.clone(),
+        )
+    };
+    let first_answer = detector(&calls, &cache).detect(EvalLanguage::Js).await;
+    assert!(
+        matches!(&first_answer, InterpreterDetection::Detected { version, .. } if version == "1.4.1")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    std::fs::write(&executable, second).expect("write second");
+    stamp(&executable);
+    let after = std::fs::metadata(&executable).expect("metadata");
+    assert_eq!(after.len(), before.len());
+    assert_eq!(
+        after.modified().expect("mtime"),
+        before.modified().expect("mtime")
+    );
+
+    let second_answer = detector(&calls, &cache).detect(EvalLanguage::Js).await;
+    assert!(
+        matches!(&second_answer, InterpreterDetection::Detected { version, .. } if version == "1.4.2")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}

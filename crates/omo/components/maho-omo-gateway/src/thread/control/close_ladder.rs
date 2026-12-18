@@ -15,7 +15,7 @@
 //!
 //! A session with no file yet cannot be unloaded (`unsupported`), so it gets `close_session`, which releases only this
 //! hold, and one `get_state` probe: still answered, another client holds it; gone, it ended. A draining host is
-//! `host_unavailable`; any other unload refusal is typed `unsupported` naming the engine's reason. A session the host no
+//! `device_unavailable`; any other unload refusal is typed `unsupported` naming the engine's reason. A session the host no
 //! longer lists (`route_unlisted`, it parked after it was listed) reads as gone: `not_live`.
 
 use std::future::Future;
@@ -456,7 +456,7 @@ where
     let reason = refused.get("reason").and_then(Value::as_str);
     if reason == Some("host_draining") {
         return Err(refuse(
-            "host_unavailable",
+            "device_unavailable",
             format!(
                 "The host holding thread {session_id} is shutting down and refused to close it."
             ),
@@ -766,7 +766,7 @@ mod tests {
         let draining = Engine::new(vec![data(
             json!({ "outcome": "refused", "reason": "host_draining" }),
         )]);
-        assert_eq!(refused_code(draining.close(false)).0, "host_unavailable");
+        assert_eq!(refused_code(draining.close(false)).0, "device_unavailable");
         let children = Engine::new(vec![data(json!({
             "outcome": "refused",
             "reason": "children_live",

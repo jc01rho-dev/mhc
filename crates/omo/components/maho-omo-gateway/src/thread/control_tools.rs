@@ -4,8 +4,8 @@
 //!
 //! Upstream counterpart: the control half of `thread/tools.ts` (v5.1.79). Each tool takes one host view, resolves its
 //! thread through `control::locate`, and runs the one body in `control::operations`. A control's typed refusal is the
-//! call's answer as data; a transport failure maps to `host_unavailable`, `unsupported` or `internal_error`, never a
-//! thrown error. Without a host surface every tool answers `host_unavailable` instead of disappearing.
+//! call's answer as data; a transport failure maps to `device_unavailable`, `unsupported` or `internal_error`, never a
+//! thrown error. Without a host surface every tool answers `device_unavailable` instead of disappearing.
 
 use std::sync::Arc;
 
@@ -55,9 +55,9 @@ pub fn transport_failure(message: &str) -> Value {
 }
 
 fn mapped_transport_failure(message: &str) -> Value {
-    if let Some(socket) = message.strip_prefix("host_unavailable:") {
+    if let Some(socket) = message.strip_prefix("device_unavailable:") {
         return error_json(thread_tool_failure(
-            "host_unavailable",
+            "device_unavailable",
             format!("The thread host is unavailable at {socket}."),
             "Retry when the session host is running.",
             None,
@@ -94,7 +94,7 @@ pub fn finish(result: ControlResult<Value>) -> Value {
 pub async fn thread_call(options: &ThreadToolsOptions) -> Result<ThreadCall, Value> {
     let Some(host) = options.host.clone() else {
         return Err(error_json(thread_tool_failure(
-            "host_unavailable",
+            "device_unavailable",
             "No thread host is connected to this session, so no session can be listed or controlled from here.",
             "Retry from a session whose host serves thread controls.",
             None,
@@ -364,7 +364,7 @@ fn not_opened_by(options: &ThreadToolsOptions, call: &ThreadCall, thread: &str) 
         Ok(opener) => opener,
         Err(error) => {
             return Some(error_json(thread_tool_failure(
-                "host_unavailable",
+                "device_unavailable",
                 format!(
                     "A close limited to this session's own threads needs this device's record of who opened {thread}, and it could not be read: {}",
                     error.message()

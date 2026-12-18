@@ -24,6 +24,11 @@ pub struct CachedReading {
     pub updated_at: i64,
     /// Not asked again before this: the freshness window on success, the backoff on failure.
     pub next_at: i64,
+    /// No answer yet: there was nothing to ask with (a claude CLI account on macOS, an expired token). It only
+    /// schedules the next look and is never handed to the limit store, so it cannot blank windows a turn recorded.
+    /// Same-version scope (senpi#5768): a sibling from before this field rewrites the file without it, and a newer
+    /// process then reads that placeholder as a real empty reading until the next poll replaces it.
+    pub pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +196,9 @@ fn to_value(cache: &UsageCacheFile) -> Value {
             }
             object.insert("updatedAt".into(), json!(reading.updated_at));
             object.insert("nextAt".into(), json!(reading.next_at));
+            if reading.pending {
+                object.insert("pending".into(), json!(true));
+            }
             (key.clone(), Value::Object(object))
         })
         .collect();
@@ -266,6 +274,10 @@ fn sanitize(value: &Value) -> UsageCacheFile {
                 error: text(reading.and_then(|r| r.get("error"))),
                 updated_at: updated_at as i64,
                 next_at: next_at as i64,
+                pending: reading
+                    .and_then(|r| r.get("pending"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             },
         );
     }
@@ -311,6 +323,7 @@ mod tests {
             error: error.map(str::to_owned),
             updated_at,
             next_at,
+            pending: false,
         }
     }
 
@@ -370,5 +383,29 @@ mod tests {
         assert_eq!(sanitized.accounts.len(), 1);
         assert!(sanitized.accounts["b"].windows.is_empty());
         assert!(sanitized.fetching.is_empty());
+    }
+
+    /// senpi#5768: `pending` is kept through the cache's field-by-field check, and a file an older sibling wrote
+    /// without it reads as a real reading.
+    #[test]
+    fn the_pending_marker_survives_the_field_check_and_its_absence_reads_as_a_real_reading() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("subscription-usage.json");
+        let mut cache = UsageCacheFile::default();
+        cache.accounts.insert(
+            "anthropic-subscription/cli".into(),
+            CachedReading {
+                pending: true,
+                ..reading(None, 1, 2)
+            },
+        );
+        write_usage_cache(&path, &cache);
+        assert!(read_usage_cache(&path).accounts["anthropic-subscription/cli"].pending);
+        std::fs::write(
+            &path,
+            r#"{"accounts":{"anthropic-subscription/cli":{"windows":[],"updatedAt":1,"nextAt":2}}}"#,
+        )
+        .expect("write");
+        assert!(!read_usage_cache(&path).accounts["anthropic-subscription/cli"].pending);
     }
 }

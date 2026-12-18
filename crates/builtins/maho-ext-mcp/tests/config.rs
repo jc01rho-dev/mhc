@@ -160,6 +160,110 @@ fn the_claude_user_state_file_contributes_only_its_mcp_servers() {
     assert_eq!(result.servers.len(), 1);
 }
 #[test]
+fn a_claude_server_mhc_rejects_is_skipped_and_the_other_servers_still_load() {
+    // Given mhc's own server, and a Claude user file with a server mhc rejects next to a valid one
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"settings":{"importConfigs":["claude"]},"mcpServers":{"own":{"command":"own"}}}),
+    );
+    write(
+        &root.path().join(".claude.json"),
+        json!({
+            "mcpServers": {
+                "socket": {"type": "websocket", "url": "wss://example.test/mcp"},
+                "user": {"command": "user"}
+            }
+        }),
+    );
+
+    // When the MCP config loads
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+
+    // Then the rejected server is reported once and the file's other servers still load
+    assert_eq!(result.servers["own"].source, McpServerSource::Global);
+    assert_eq!(result.servers["user"].source, McpServerSource::Claude);
+    assert_eq!(result.servers["socket"].state, McpServerState::Invalid);
+    let socket_diagnostics = result
+        .diagnostics
+        .iter()
+        .filter(|line| line.contains("socket"))
+        .count();
+    assert_eq!(socket_diagnostics, 1, "{:?}", result.diagnostics);
+}
+#[test]
+fn a_claude_file_that_is_not_json_is_skipped_and_the_other_sources_still_load() {
+    // Given mhc's own server, a Claude user file cut off mid-write, and a valid Claude project file
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"settings":{"importConfigs":["claude"]},"mcpServers":{"own":{"command":"own"}}}),
+    );
+    fs::write(root.path().join(".claude.json"), "{").unwrap();
+    write(
+        &root.path().join(".mcp.json"),
+        json!({"mcpServers":{"claude":{"command":"claude"}}}),
+    );
+
+    // When the MCP config loads
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+
+    // Then the user file is one diagnostic naming it, and the other servers load
+    assert_eq!(result.servers["own"].source, McpServerSource::Global);
+    assert_eq!(result.servers["claude"].source, McpServerSource::Claude);
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert!(result.diagnostics[0].contains(".claude.json"));
+}
+#[test]
+fn a_claude_file_whose_servers_are_not_an_object_is_skipped_with_one_diagnostic() {
+    // Given mhc's own server and a Claude user file whose `mcpServers` is not an object
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"settings":{"importConfigs":["claude"]},"mcpServers":{"own":{"command":"own"}}}),
+    );
+    write(
+        &root.path().join(".claude.json"),
+        json!({"mcpServers": [1, 2]}),
+    );
+
+    // When the MCP config loads
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+
+    // Then the file is skipped as a whole with one diagnostic, and mhc's own server still loads
+    assert_eq!(result.servers["own"].source, McpServerSource::Global);
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert!(
+        result.diagnostics[0].contains("Skipped the MCP servers of Claude Code config")
+            && result.diagnostics[0].contains(".claude.json")
+    );
+}
+#[test]
+fn a_claude_file_whose_settings_are_not_an_object_is_skipped_with_one_diagnostic() {
+    // Given mhc's own server and a Claude directory config whose `settings` is not an object
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"settings":{"importConfigs":["claude"]},"mcpServers":{"own":{"command":"own"}}}),
+    );
+    write(
+        &root.path().join(".claude/.mcp.json"),
+        json!({"settings": "nope", "mcpServers": {"user": {"command": "user"}}}),
+    );
+
+    // When the MCP config loads
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+
+    // Then the file is skipped as a whole with one diagnostic, and mhc's own server still loads
+    assert_eq!(result.servers["own"].source, McpServerSource::Global);
+    assert!(!result.servers.contains_key("user"));
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert!(
+        result.diagnostics[0].contains("Skipped the MCP servers of Claude Code config")
+            && result.diagnostics[0].contains(".mcp.json")
+    );
+}
+#[test]
 fn the_users_claude_files_are_found_through_the_given_environment() {
     // Given a user file in a home, and a Claude directory config, that only an environment names
     let root = tempfile::tempdir().unwrap();

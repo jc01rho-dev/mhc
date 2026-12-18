@@ -1318,7 +1318,7 @@ impl SessionHost for AgentdSessionHost {
                     .map(|row| relay_address_entry(row, &[]))
                     .collect()),
                 Err(error) => Err(refuse(
-                    "host_unavailable",
+                    "device_unavailable",
                     format!("Device {device}'s threads could not be listed."),
                     "Retry when that device is reachable.",
                     Some(json!({ "device": device, "reason": error })),
