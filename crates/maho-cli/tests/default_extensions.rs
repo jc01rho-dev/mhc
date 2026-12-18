@@ -469,3 +469,51 @@ fn the_resolved_isolation_block_reaches_the_task_tool_config() {
     );
     assert_eq!(task_omo_isolation_config(&serde_json::json!({})), None);
 }
+
+#[tokio::test]
+async fn native_package_name_loads_its_linked_extension_without_a_path() {
+    let root = tempfile::tempdir().expect("isolated agent directory");
+    let cwd = root.path().to_string_lossy().into_owned();
+    let agent_dir = root.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).expect("agent directory");
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        r#"{"packages":["omo-cpa"]}"#,
+    )
+    .expect("settings file");
+    let agent = agent_dir.to_string_lossy().into_owned();
+    let mut settings =
+        maho_core::settings_manager::SettingsManager::create(&cwd, &agent, &cwd, false);
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    let factories = maho_cli::cli::default_extensions::assembled_factories(
+        sender,
+        std::sync::Arc::new(std::sync::OnceLock::new()),
+        &settings,
+        root.path(),
+        &agent,
+    );
+    let (factories, errors) = maho_cli::cli::default_extensions::with_user_extensions(
+        factories,
+        &mut settings,
+        &cwd,
+        &agent,
+        &[],
+        false,
+    )
+    .await
+    .expect("resolve native package extension");
+
+    assert!(errors.is_empty(), "{errors:?}");
+    let paths = factories
+        .iter()
+        .map(|factory| factory.path.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths
+            .iter()
+            .filter(|path| **path == "<user:omo-cpa>")
+            .count(),
+        1,
+        "{paths:?}"
+    );
+}
