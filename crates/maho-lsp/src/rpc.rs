@@ -535,53 +535,142 @@ mod tests {
         assert_eq!(connection.stored_diagnostics("file:///a").len(), 1);
     }
 
-    // A publish is numbered and remembered with the version the server tagged it with, so a wait
-    // only returns for a publish after its mark and never for an older document version.
+    const URI: &str = "file:///a";
+    /// A wait bound no test reaches: a wait that runs into it fails the outer 30 s timeout.
+    const UNREACHED: Duration = Duration::from_secs(600);
+
+    fn publish_frame(version: Option<i64>, message: &str) -> String {
+        let mut params = json!({"uri": URI, "diagnostics": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "message": message, "severity": 1}]});
+        if let Some(version) = version {
+            params["version"] = json!(version);
+        }
+        json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": params})
+            .to_string()
+    }
+
+    /// Resolves once publish number `seq` is stored.
+    async fn stored(connection: &Connection, seq: u64) {
+        let mut changes = connection.published.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            changes.wait_for(|&latest| latest >= seq),
+        )
+        .await
+        .expect("the publish arrives")
+        .expect("the connection keeps its publish channel");
+    }
+
+    /// `true` when `wait` is still parked after being polled once.
+    async fn still_waiting(
+        wait: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    ) -> bool {
+        tokio::select! {
+            biased;
+            () = wait => false,
+            () = std::future::ready(()) => true,
+        }
+    }
+
+    fn stored_messages(connection: &Connection) -> Vec<String> {
+        connection
+            .stored_diagnostics(URI)
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
+            .collect()
+    }
+
+    // A publish is numbered and remembered with the version the server tagged it with: a wait
+    // returns at once for a stored publish after its mark, and stays parked through publishes at or
+    // before the mark or for an older document version until a qualifying one arrives.
     #[tokio::test]
-    async fn published_diagnostics_carry_a_sequence_and_a_version() {
+    async fn a_diagnostics_wait_returns_only_for_a_publish_after_its_mark_at_the_synced_version() {
         let (client_in, mut server_out) = tokio::io::duplex(1 << 16);
         let (client_out, _server_in) = tokio::io::duplex(1 << 16);
         let connection = Connection::start(client_in, client_out);
         assert_eq!(connection.diagnostics_generation(), 0);
-
-        let publish = |version: i64| json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///a","version":version,"diagnostics":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"m","severity":1}]}});
         for version in [1_i64, 2] {
-            write_frame(&mut server_out, publish(version).to_string().as_bytes())
-                .await
-                .expect("publish");
+            write_frame(
+                &mut server_out,
+                publish_frame(Some(version), &format!("v{version}")).as_bytes(),
+            )
+            .await
+            .expect("publish");
         }
-        // The second publish is the one the sequence settles on.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while connection.diagnostics_generation() < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("both publishes are counted");
-        assert_eq!(connection.stored_diagnostics("file:///a").len(), 1);
+        stored(&connection, 2).await;
+        assert_eq!(connection.diagnostics_generation(), 2);
 
-        // Already published after the mark and at the synced version: no waiting.
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            connection.wait_for_diagnostics("file:///a", 0, 2, Duration::from_secs(5)),
+        let mut stored_ok = std::pin::pin!(connection.wait_for_diagnostics(URI, 0, 2, UNREACHED));
+        assert!(
+            !still_waiting(stored_ok.as_mut()).await,
+            "a stored publish after the mark at the synced version satisfies the wait"
+        );
+
+        let mut newer = std::pin::pin!(connection.wait_for_diagnostics(URI, 0, 3, UNREACHED));
+        assert!(
+            still_waiting(newer.as_mut()).await,
+            "the stored version 2 is older than 3"
+        );
+        write_frame(&mut server_out, publish_frame(Some(2), "stale").as_bytes())
+            .await
+            .expect("stale publish");
+        stored(&connection, 3).await;
+        assert!(
+            still_waiting(newer.as_mut()).await,
+            "a new publish for an older version does not end the wait"
+        );
+        write_frame(&mut server_out, publish_frame(Some(3), "v3").as_bytes())
+            .await
+            .expect("publish");
+        tokio::time::timeout(Duration::from_secs(30), newer)
+            .await
+            .expect("the version 3 publish ends the wait");
+        assert_eq!(stored_messages(&connection), ["v3"]);
+        assert_eq!(connection.diagnostics_generation(), 4);
+
+        let mut after_mark = std::pin::pin!(connection.wait_for_diagnostics(URI, 4, 1, UNREACHED));
+        assert!(
+            still_waiting(after_mark.as_mut()).await,
+            "publish 4 is not after mark 4"
+        );
+        write_frame(
+            &mut server_out,
+            publish_frame(None, "unversioned").as_bytes(),
         )
         .await
-        .expect("a stored publish satisfies the wait");
-        // The stored publish is older than the requested version, so the wait is not satisfied and
-        // runs out its bound instead.
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            connection.wait_for_diagnostics("file:///a", 0, 3, Duration::from_millis(50)),
-        )
-        .await
-        .expect("the bound ends the wait");
-        // A publish at or before the mark is not new either.
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            connection.wait_for_diagnostics("file:///a", 2, 1, Duration::from_millis(50)),
-        )
-        .await
-        .expect("the bound ends the wait");
+        .expect("publish");
+        tokio::time::timeout(Duration::from_secs(30), after_mark)
+            .await
+            .expect("an unversioned publish after the mark ends the wait");
+        assert_eq!(stored_messages(&connection), ["unversioned"]);
+        assert_eq!(connection.diagnostics_generation(), 5);
+    }
+
+    // A wait never outlives its connection: `close` and the peer's EOF both end it at once.
+    #[tokio::test]
+    async fn closing_or_losing_the_peer_ends_a_diagnostics_wait() {
+        let (client_in, _server_out) = tokio::io::duplex(1 << 16);
+        let (client_out, _server_in) = tokio::io::duplex(1 << 16);
+        let connection = Connection::start(client_in, client_out);
+        let mut wait = std::pin::pin!(connection.wait_for_diagnostics(URI, 0, 1, UNREACHED));
+        assert!(still_waiting(wait.as_mut()).await, "nothing was published");
+        connection.close();
+        tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .expect("close ends the wait");
+        tokio::time::timeout(Duration::from_secs(30), connection.wait_closed())
+            .await
+            .expect("a closed connection is reported closed");
+
+        let (client_in, server_out) = tokio::io::duplex(1 << 16);
+        let (client_out, _server_in) = tokio::io::duplex(1 << 16);
+        let connection = Connection::start(client_in, client_out);
+        let mut wait = std::pin::pin!(connection.wait_for_diagnostics(URI, 0, 1, UNREACHED));
+        assert!(still_waiting(wait.as_mut()).await, "nothing was published");
+        drop(server_out);
+        tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .expect("the peer's EOF ends the wait");
+        assert!(connection.is_closed());
     }
 
     #[tokio::test]
