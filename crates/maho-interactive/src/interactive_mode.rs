@@ -1439,12 +1439,18 @@ fn notify_style(kind: maho_ext_api::NotificationType) -> NotificationStyle {
 
 /// The startup changelog's resumed-session test: a mounted remote host reads its cached history
 /// (`host_messages` is empty while a host is mounted but unfetched), a local session counts its
-/// transcript. Extracted so the branch stays testable without a live `InteractiveMode`.
-fn changelog_has_messages(remote_host: bool, remote_count: usize, local_count: usize) -> bool {
+/// transcript. Both counts are lazy so only the selected branch runs: a local session never reads
+/// `host_messages` (which copies the transcript), and a mounted host never reads the local count.
+/// Extracted so the branch stays testable without a live `InteractiveMode`.
+fn changelog_has_messages(
+    remote_host: bool,
+    remote_count: impl FnOnce() -> usize,
+    local_count: impl FnOnce() -> usize,
+) -> bool {
     if remote_host {
-        remote_count > 0
+        remote_count() > 0
     } else {
-        local_count > 0
+        local_count() > 0
     }
 }
 
@@ -2237,8 +2243,8 @@ impl InteractiveMode {
         // instead of copying (and rehydrating) it to test emptiness; a remote host keeps its cached history.
         let has_messages = changelog_has_messages(
             self.session_host.is_some(),
-            self.host_messages().len(),
-            self.session.message_count(),
+            || self.host_messages().len(),
+            || self.session.message_count(),
         );
         let last_version = self.changelog_seen(&source.id);
         let entries = crate::interactive_changelog::entries(&source.path);
@@ -17174,12 +17180,29 @@ mod tests {
     // paint expression, so the assertions pin the exact styles production produces.
     #[test]
     fn changelog_has_messages_reads_remote_history_when_a_host_is_mounted() {
-        // Local session: empty transcript vs resumed transcript.
-        assert!(!changelog_has_messages(false, 0, 0));
-        assert!(changelog_has_messages(false, 0, 3));
+        // Local session: empty transcript vs resumed transcript. The remote closure panics so a
+        // local session is proven to skip `host_messages` (which copies the whole transcript).
+        assert!(!changelog_has_messages(
+            false,
+            || panic!("remote count must not be read for a local session"),
+            || 0
+        ));
+        assert!(changelog_has_messages(
+            false,
+            || panic!("remote count must not be read for a local session"),
+            || 3
+        ));
         // Mounted remote host: the cached remote history decides, never the local count.
-        assert!(!changelog_has_messages(true, 0, 3));
-        assert!(changelog_has_messages(true, 2, 0));
+        assert!(!changelog_has_messages(
+            true,
+            || 0,
+            || panic!("local count must not be read while a host is mounted")
+        ));
+        assert!(changelog_has_messages(
+            true,
+            || 2,
+            || panic!("local count must not be read while a host is mounted")
+        ));
     }
 
     #[test]
