@@ -450,6 +450,7 @@ fn process_image(
 }
 pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> ToolDefinition {
     let server_pinned = options.operations.is_some() || options.filesystem_policy.is_some();
+    let local = options.operations.is_none();
     let ops = options
         .operations
         .clone()
@@ -479,6 +480,9 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
                     "read",
                 )
                 .await?;
+                if local {
+                    crate::path_utils::refuse_special_file(&path, &input.path, "read").await?;
+                }
                 let (mime, buffer) = execution_policy
                     .run(&call.signal, {
                         let ops = Arc::clone(&ops);

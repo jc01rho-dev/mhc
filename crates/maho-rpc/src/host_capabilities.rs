@@ -205,6 +205,8 @@ pub fn multi_session_host_capabilities(
         crate::session_move_wire::MOVE_SESSION_COPY_CAPABILITY,
         // ...and its release compares the session the caller expects (senpi#6484).
         crate::session_move_wire::RELEASE_SESSION_EXPECT_ID_CAPABILITY,
+        // ...and `move_session { op: "ownership" }` answers whether a file is sealed for a move (senpi#6484).
+        crate::session_move_wire::MOVE_SESSION_OWNERSHIP_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_EXPORT_INLINE_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_IMPORT_FILES_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_IMPORT_SESSION_DIR_CAPABILITY,

@@ -1,4 +1,5 @@
-//! Port of senpi `packages/coding-agent/src/core/host-restart-continuation.ts` (senpi#7063, senpi#7080).
+//! Port of senpi `packages/coding-agent/src/core/host-restart-continuation.ts` (senpi#7063, senpi#7080,
+//! senpi#8500).
 
 use std::collections::HashSet;
 
@@ -153,7 +154,9 @@ pub fn engine_started_last_run(branch: &[Value]) -> bool {
     false
 }
 
-fn restart_verdict(branch: &[Value]) -> RestartVerdict {
+/// `planned` is whether the superseded generation's drain recorded the change (its [`HOST_DRAIN_HOLD_KEY`] hold): the
+/// host cut the run on purpose, so a run a person started continues too (senpi#8500). A crash leaves no such hold.
+fn restart_verdict(branch: &[Value], planned: bool) -> RestartVerdict {
     let mut continuations = 0usize;
     let mut progressed = false;
     // The newest model response, fixed at the first assistant entry met: its absence of a stop reason is still a
@@ -200,7 +203,7 @@ fn restart_verdict(branch: &[Value]) -> RestartVerdict {
             engine_started = Some(true);
         }
     }
-    if engine_started != Some(true) {
+    if engine_started.is_none() || (engine_started == Some(false) && !planned) {
         return RestartVerdict {
             should_continue: false,
             reason: None,
@@ -250,11 +253,11 @@ fn restart_verdict(branch: &[Value]) -> RestartVerdict {
     }
 }
 
-pub fn restart_hold_data(continued: bool, branch: &[Value]) -> Option<Value> {
+pub fn restart_hold_data(continued: bool, branch: &[Value], planned: bool) -> Option<Value> {
     if !continued {
         return None;
     }
-    let verdict = restart_verdict(branch);
+    let verdict = restart_verdict(branch, planned);
     if verdict.should_continue {
         return None;
     }
@@ -265,10 +268,11 @@ pub fn restart_hold_data(continued: bool, branch: &[Value]) -> Option<Value> {
 
 pub fn restart_release(holds: &[SessionHold], branch: &[Value]) -> Option<RestartRelease> {
     let mut restart_keys: HashSet<&str> = HashSet::from([HOST_DRAIN_HOLD_KEY]);
+    let planned = holds.iter().any(|hold| hold.key == HOST_DRAIN_HOLD_KEY);
     if holds
         .iter()
         .any(|hold| hold.key == INTERRUPTED_RUN_HOLD_KEY)
-        && restart_verdict(branch).should_continue
+        && restart_verdict(branch, planned).should_continue
     {
         restart_keys.insert(INTERRUPTED_RUN_HOLD_KEY);
     }

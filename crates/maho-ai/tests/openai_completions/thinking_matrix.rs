@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use maho_ai::api::openai_completions::{stream, stream_simple};
-use maho_ai::types::{ModelThinkingLevel, SimpleStreamOptions, ThinkingLevel};
+use maho_ai::types::{ModelThinkingLevel, SimpleStreamOptions, ThinkingBudgets, ThinkingLevel};
 use serde_json::{Value, json};
 
 use super::harness::*;
@@ -63,6 +63,40 @@ async fn capture_direct_payload(
 
 fn thinking_level(level: ModelThinkingLevel) -> Option<ModelThinkingLevel> {
     Some(level)
+}
+
+fn low_budget(low: u64) -> ThinkingBudgets {
+    ThinkingBudgets {
+        minimal: None,
+        low: Some(low),
+        medium: None,
+        high: None,
+        max: None,
+    }
+}
+
+async fn capture_preferred_disabled_payload(
+    model: &maho_ai::types::Model,
+    reasoning_effort: Option<ModelThinkingLevel>,
+    thinking_budgets: Option<ThinkingBudgets>,
+) -> Value {
+    let (sink, hook) = capture_sink();
+    let mut options = options("fake-key");
+    options.reasoning_effort = reasoning_effort;
+    options.thinking_budgets = thinking_budgets;
+    options.prefer_disabled_thinking = Some(true);
+    options.stream.request.on_payload = Some(hook);
+    let _ = stream(
+        &payload_capture_model(model),
+        &context(vec![user_message("Hello")], None),
+        Some(options),
+    )
+    .result()
+    .await;
+    sink.lock()
+        .expect("payload lock")
+        .clone()
+        .expect("payload captured before request failure")
 }
 
 fn custom_model(
@@ -362,4 +396,82 @@ async fn does_not_send_openrouter_s_none_sentinel_for_mandatory_kimi_k3_thinking
     let payload = capture_payload(&kimi, None).await;
 
     assert_eq!(payload.get("reasoning"), None);
+}
+
+#[tokio::test]
+async fn disables_zai_thinking_when_the_caller_prefers_the_explicit_switch() {
+    let model = custom_model(
+        "glm-5.2-relay",
+        "local",
+        Some(json!({ "thinkingFormat": "zai", "supportsReasoningEffort": true })),
+        None,
+    );
+
+    let payload = capture_preferred_disabled_payload(&model, None, None).await;
+
+    assert_eq!(
+        payload.get("thinking"),
+        Some(&json!({ "type": "disabled" }))
+    );
+    assert!(!has_field(&payload, "reasoning_effort"));
+}
+
+#[tokio::test]
+async fn disables_deepseek_thinking_when_the_caller_prefers_the_explicit_switch() {
+    let model = custom_model(
+        "deepseek-v3.2-relay",
+        "local",
+        Some(json!({ "thinkingFormat": "deepseek" })),
+        Some(json!({ "off": "none" })),
+    );
+
+    let payload = capture_preferred_disabled_payload(&model, None, None).await;
+
+    assert_eq!(
+        payload.get("thinking"),
+        Some(&json!({ "type": "disabled" }))
+    );
+    assert!(!has_field(&payload, "reasoning_effort"));
+}
+
+#[tokio::test]
+async fn drops_the_effort_pin_when_the_caller_prefers_disabled_thinking() {
+    let model = custom_model(
+        "glm-5.2-relay",
+        "local",
+        Some(json!({ "thinkingFormat": "zai", "supportsReasoningEffort": true })),
+        None,
+    );
+
+    let payload =
+        capture_preferred_disabled_payload(&model, Some(ModelThinkingLevel::High), None).await;
+
+    assert_eq!(
+        payload.get("thinking"),
+        Some(&json!({ "type": "disabled" }))
+    );
+    assert!(!has_field(&payload, "reasoning_effort"));
+}
+
+#[tokio::test]
+async fn falls_back_to_the_low_budget_when_the_endpoint_cannot_disable_thinking() {
+    let model = custom_model(
+        "relay-without-switch",
+        "local",
+        Some(json!({
+            "thinkingFormat": "zai",
+            "supportsDisabledThinking": false,
+            "supportsThinkingTokenBudget": true,
+        })),
+        None,
+    );
+
+    let payload = capture_preferred_disabled_payload(&model, None, Some(low_budget(2048))).await;
+
+    assert!(!has_field(&payload, "reasoning_effort"));
+    assert_eq!(
+        payload.get("thinking_token_budget").and_then(Value::as_u64),
+        Some(2048),
+        "the explicit low budget still applies when the effort pin is gone"
+    );
 }

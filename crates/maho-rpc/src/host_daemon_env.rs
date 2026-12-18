@@ -98,6 +98,17 @@ pub fn daemon_env_is_allowed(name: &str, platform: &str) -> bool {
         "NO_PROXY",
         "BSK_HOME",
         "BSK_BIN",
+        // SAFETY-DIVERGENCE(senpi host-daemon-env.ts): upstream passes none of these to a task host; mhc keeps exactly
+        // the names the OmOMeow worker extension (`maho-ext-omomeow`) reads, so it finds its config, API key file and
+        // proxy endpoint there, as process children (which inherit the whole parent environment) already do.
+        "OMOCAT_CONFIG",
+        "OMOMEOW_BUN",
+        "OMOMEOW_FLEET_RUN",
+        "OMOMEOW_HOME",
+        "OMOMEOW_LANE_STATE",
+        "OMOMEOW_PROVIDER_BASE_URL",
+        "OMOMEOW_STATE_DIRECTORY",
+        "OMOMEOW_TASK_ID",
     ]
     .contains(&name)
         || [
@@ -227,10 +238,14 @@ mod tests {
             "CUSTOM_API_KEY",
             "LC_ALL",
             "XDG_DATA_HOME",
+            "OMOCAT_CONFIG",
+            "OMOMEOW_PROVIDER_BASE_URL",
         ] {
             assert!(daemon_env_is_allowed(name, "linux"), "{name}");
         }
         for name in [
+            "OMOMEOW_SECRET",
+            "OMOCAT_TOKEN",
             "CI_TOKEN",
             "DATABASE_URL",
             "_API_KEY",

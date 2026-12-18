@@ -254,6 +254,7 @@ mod unix_tests {
                 origin_configured: false,
                 enabled: true,
                 policy: None,
+                engines: None,
             }))
         );
         owner.await.expect("owner");

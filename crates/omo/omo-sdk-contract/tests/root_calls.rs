@@ -505,3 +505,34 @@ fn engine_models_list_accepts_available_filter_and_requires_available_on_every_r
         }])
     ));
 }
+
+/// #16909: `devices.revoke` answers the optional `audit_unavailable` flag beside the revoke, as
+/// `account.signOut` and `account.forget` do; it is no required field and admits only `true`.
+#[test]
+fn devices_revoke_answer_admits_the_optional_audit_unavailable_flag() {
+    let device = json!({ "id": "device-1", "name": "laptop" });
+    assert!(answer_accepts(
+        "devices.revoke",
+        &json!({ "revoked": true, "device": device })
+    ));
+    assert!(answer_accepts(
+        "devices.revoke",
+        &json!({ "revoked": true, "device": device, "audit_unavailable": true })
+    ));
+    assert!(!answer_accepts(
+        "devices.revoke",
+        &json!({ "revoked": true, "device": device, "audit_unavailable": false })
+    ));
+    assert!(!answer_accepts(
+        "devices.revoke",
+        &json!({ "revoked": true, "device": device, "audit_unavailable": "yes" })
+    ));
+    assert!(!answer_accepts(
+        "devices.revoke",
+        &json!({ "revoked": true })
+    ));
+    assert_eq!(
+        sample(answer_spec("devices.revoke").expect("devices.revoke has an answer record")),
+        Some(json!({ "revoked": true, "device": { "id": "x", "name": "x" } }))
+    );
+}
