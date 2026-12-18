@@ -8,8 +8,12 @@
 //! - [`parse_key`] - parse input and return the key identifier
 //! - [`Key`] - helpers for building key identifiers
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::LocalKey;
 
 use regex::Regex;
 
@@ -402,12 +406,14 @@ pub enum KeyEventType {
     Release,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ParsedKittySequence {
     codepoint: i64,
     base_layout_key: Option<i64>,
     modifier: i64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ParsedModifyOtherKeysSequence {
     codepoint: i64,
     modifier: i64,
@@ -451,7 +457,50 @@ static HOME_END_REGEX: LazyLock<Regex> =
 static MODIFY_OTHER_KEYS_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\x1b\[27;([0-9]+);([0-9]+)~$").expect("valid regex"));
 
+// Both data parsers are pure functions of the string, and one key event checks its data against many
+// bindings, so each keeps its last result and returns it while the data repeats. senpi `lastKittyData`
+// / `lastModifyOtherKeysData`; the caches are thread-local so a parser needs no lock. JS keeps a
+// reference to the string; a cache here copies it, so it only keeps data no longer than a key
+// sequence can be, and a paste or an OSC reply neither grows the buffer nor is compared per binding.
+const LAST_PARSE_MAX_LEN: usize = 64;
+
+type LastParse<T> = RefCell<(String, Option<T>)>;
+
+thread_local! {
+    static LAST_KITTY_PARSE: LastParse<ParsedKittySequence> =
+        const { RefCell::new((String::new(), None)) };
+    static LAST_MODIFY_OTHER_KEYS_PARSE: LastParse<ParsedModifyOtherKeysSequence> =
+        const { RefCell::new((String::new(), None)) };
+}
+
+fn parse_with_last<T: Copy + 'static>(
+    cache: &'static LocalKey<LastParse<T>>,
+    data: &str,
+    parse: fn(&str) -> Option<T>,
+) -> Option<T> {
+    if data.len() > LAST_PARSE_MAX_LEN {
+        return parse(data);
+    }
+    cache.with(|cell| {
+        let mut last = cell.borrow_mut();
+        if last.0 != data {
+            last.1 = parse(data);
+            last.0.clear();
+            last.0.push_str(data);
+        }
+        last.1
+    })
+}
+
 fn parse_kitty_sequence(data: &str) -> Option<ParsedKittySequence> {
+    // Every form `parse_kitty_sequence_uncached` accepts is a CSI sequence.
+    if !data.starts_with("\x1b[") {
+        return None;
+    }
+    parse_with_last(&LAST_KITTY_PARSE, data, parse_kitty_sequence_uncached)
+}
+
+fn parse_kitty_sequence_uncached(data: &str) -> Option<ParsedKittySequence> {
     if let Some(m) = KITTY_CSI_U_REGEX.captures(data) {
         let codepoint = parse_int(&m[1]);
         let base_layout_key = m.get(3).map(|g| parse_int(g.as_str()));
@@ -543,6 +592,18 @@ fn matches_kitty_sequence(data: &str, expected_codepoint: i64, expected_modifier
 }
 
 fn parse_modify_other_keys_sequence(data: &str) -> Option<ParsedModifyOtherKeysSequence> {
+    // `MODIFY_OTHER_KEYS_REGEX` is anchored on this prefix.
+    if !data.starts_with("\x1b[27;") {
+        return None;
+    }
+    parse_with_last(
+        &LAST_MODIFY_OTHER_KEYS_PARSE,
+        data,
+        parse_modify_other_keys_sequence_uncached,
+    )
+}
+
+fn parse_modify_other_keys_sequence_uncached(data: &str) -> Option<ParsedModifyOtherKeysSequence> {
     let m = MODIFY_OTHER_KEYS_REGEX.captures(data)?;
     Some(ParsedModifyOtherKeysSequence {
         modifier: parse_int(&m[1]) - 1,
@@ -638,10 +699,7 @@ fn format_key_name_with_modifiers(key_name: &str, modifier: i64) -> Option<Strin
 
 struct ParsedKeyId {
     key: String,
-    ctrl: bool,
-    shift: bool,
-    alt: bool,
-    super_: bool,
+    modifier: i64,
 }
 
 fn parse_key_id(key_id: &str) -> Option<ParsedKeyId> {
@@ -651,12 +709,49 @@ fn parse_key_id(key_id: &str) -> Option<ParsedKeyId> {
     if key.is_empty() {
         return None;
     }
+    let mut modifier = 0;
+    if parts.contains(&"shift") {
+        modifier |= SHIFT;
+    }
+    if parts.contains(&"alt") {
+        modifier |= ALT;
+    }
+    if parts.contains(&"ctrl") {
+        modifier |= CTRL;
+    }
+    if parts.contains(&"super") {
+        modifier |= SUPER;
+    }
     Some(ParsedKeyId {
         key: key.to_string(),
-        ctrl: parts.contains(&"ctrl"),
-        shift: parts.contains(&"shift"),
-        alt: parts.contains(&"alt"),
-        super_: parts.contains(&"super"),
+        modifier,
+    })
+}
+
+// The binding checks of one key event parse the same key id many times: `KeybindingsManager::matches`
+// runs `matches_key` once per bound key, and a component checks many bindings per event. The parse is
+// a pure function of the string, and key ids come from a small vocabulary (default and user bindings,
+// extension shortcuts, literals in components), so each result is kept. The limit only bounds a caller
+// that keeps inventing new ids. senpi `parsedKeyIds`; a thread-local keeps it lock-free like the JS map.
+const PARSED_KEY_ID_LIMIT: usize = 1024;
+
+thread_local! {
+    static PARSED_KEY_IDS: RefCell<HashMap<String, Option<Rc<ParsedKeyId>>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn parsed_key_id(key_id: &str) -> Option<Rc<ParsedKeyId>> {
+    PARSED_KEY_IDS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(cached) = cache.get(key_id) {
+            return cached.clone();
+        }
+        let parsed = parse_key_id(key_id).map(Rc::new);
+        if cache.len() >= PARSED_KEY_ID_LIMIT {
+            cache.clear();
+        }
+        cache.insert(key_id.to_string(), parsed.clone());
+        parsed
     })
 }
 
@@ -673,22 +768,14 @@ fn matches_navigation(data: &str, legacy: LegacyKey, codepoint: i64, modifier: i
 
 /// Match raw terminal input against a key identifier (e.g. `"ctrl+c"`, `"shift+enter"`).
 pub fn matches_key(data: &str, key_id: &str) -> bool {
-    let Some(parsed) = parse_key_id(key_id) else {
+    let Some(parsed) = parsed_key_id(key_id) else {
         return false;
     };
-    let mut modifier = 0;
-    if parsed.shift {
-        modifier |= SHIFT;
-    }
-    if parsed.alt {
-        modifier |= ALT;
-    }
-    if parsed.ctrl {
-        modifier |= CTRL;
-    }
-    if parsed.super_ {
-        modifier |= SUPER;
-    }
+    matches_parsed_key(data, &parsed)
+}
+
+fn matches_parsed_key(data: &str, parsed: &ParsedKeyId) -> bool {
+    let modifier = parsed.modifier;
     let key = parsed.key.as_str();
     let kitty = kitty_active();
 

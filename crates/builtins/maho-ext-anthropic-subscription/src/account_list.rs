@@ -144,7 +144,8 @@ fn limit_rows<'a>(
             let value = if reset.is_some_and(|at| at <= now) {
                 "reset since this reading".into()
             } else {
-                let used = format!("{:.0}%", window.used_percent.round());
+                // Floored, so a window that is not used up never reads "100% used" (senpi#5100).
+                let used = format!("{:.0}%", window.used_percent.floor());
                 reset.map_or_else(
                     || format!("{used:>4} used"),
                     |at| format!("{used:>4} used, resets {}", when(at)),
@@ -342,6 +343,116 @@ mod tests {
                 .contains("\ncharlie\n  status   fable blocked, retry in 1 d 2 h (Tue 2:00 PM)\n")
         );
         assert!(!output.contains("opus blocked") && !output.contains("T00:"));
+    }
+
+    #[test]
+    fn a_window_that_is_not_used_up_never_reads_100_percent() {
+        let now = DateTime::parse_from_rfc3339("2026-11-09T12:00:00Z")
+            .expect("fixture clock")
+            .timestamp_millis() as f64;
+        let at = |hours: f64| {
+            DateTime::from_timestamp_millis((now + hours * 3_600_000.0) as i64)
+                .expect("fixture clock")
+                .to_rfc3339()
+        };
+        let window = |label: &str, used_percent| LimitWindow {
+            id: label.into(),
+            label: label.into(),
+            used_percent,
+            resets_at: Some(at(2.0)),
+            window_minutes: None,
+        };
+        let accounts = [AccountSlot {
+            name: "alpha".into(),
+            ..Default::default()
+        }];
+        let limits = [AccountLimits {
+            provider: ANTHROPIC_SUBSCRIPTION_PROVIDER_ID.into(),
+            account: "alpha".into(),
+            windows: vec![window("5h", 99.6), window("7d", 99.0)],
+            reported_at: at(0.0),
+            plan: None,
+            error: None,
+        }];
+        let output = render(
+            ClaudeAccountListInput {
+                accounts: &accounts,
+                pinned: None,
+                pin_source: PinSource::Stored,
+                affinity_pick: None,
+                affinity_error: None,
+                now,
+            },
+            &limits,
+            |at| format_when(at, now, &chrono::Utc),
+        );
+        assert_eq!(
+            output
+                .lines()
+                .find(|line| line.trim_start().starts_with("5h"))
+                .expect("5h row")
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            [
+                "5h", "99%", "used,", "resets", "in", "2", "h", "(2:00", "PM)"
+            ]
+        );
+        assert_eq!(
+            output
+                .lines()
+                .find(|line| line.trim_start().starts_with("7d"))
+                .expect("7d row")
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            [
+                "7d", "99%", "used,", "resets", "in", "2", "h", "(2:00", "PM)"
+            ]
+        );
+        assert!(!output.contains("100% used"));
+    }
+
+    #[test]
+    fn an_unreadable_reading_time_says_unknown_instead_of_a_bogus_age() {
+        let accounts = [AccountSlot {
+            name: "alpha".into(),
+            ..Default::default()
+        }];
+        let limits = [AccountLimits {
+            provider: ANTHROPIC_SUBSCRIPTION_PROVIDER_ID.into(),
+            account: "alpha".into(),
+            windows: vec![LimitWindow {
+                id: "5h".into(),
+                label: "5h".into(),
+                used_percent: 10.0,
+                resets_at: None,
+                window_minutes: None,
+            }],
+            reported_at: "not a time".into(),
+            plan: None,
+            error: None,
+        }];
+        let output = render(
+            ClaudeAccountListInput {
+                accounts: &accounts,
+                pinned: None,
+                pin_source: PinSource::Stored,
+                affinity_pick: None,
+                affinity_error: None,
+                now: 0.0,
+            },
+            &limits,
+            |_| "later".to_owned(),
+        );
+        assert_eq!(
+            output
+                .lines()
+                .find(|line| line.trim_start().starts_with("updated"))
+                .expect("updated row")
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            ["updated", "unknown"]
+        );
+        assert!(!output.contains("NaN"));
     }
 
     #[test]

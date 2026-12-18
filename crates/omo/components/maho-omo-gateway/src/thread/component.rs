@@ -27,7 +27,7 @@ pub struct GatewayThreadComponentOptions {
     pub endpoints: super::adapter::GatewayEndpointPort,
     pub notify: NotifyCallback,
     pub log: NotifyCallback,
-    /// The host surface the session-control tools read; `None` answers them `host_unavailable`.
+    /// The host surface the session-control tools read; `None` answers them `device_unavailable`.
     pub host: Option<Arc<dyn super::host_view::ThreadHost>>,
     pub caller_workspace_root: Arc<dyn Fn() -> String + Send + Sync>,
     pub sessions_directory: Option<std::path::PathBuf>,
@@ -40,7 +40,7 @@ pub struct GatewayThreadComponentOptions {
     /// The newest engine version installed on this device (#15901); absent, no `engine_outdated` is claimed.
     pub installed_engine_version: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     /// The port a `<device>/<session>` send travels over (the device service), which a sub-session notice to an
-    /// opener on another device takes too (#15221 row 25); absent, such a notice answers `host_unavailable`. This
+    /// opener on another device takes too (#15221 row 25); absent, such a notice answers `device_unavailable`. This
     /// device's own id is read from `remote` when it is needed, never fixed here.
     pub remote_thread_port: Option<Arc<dyn super::remote::RemoteThreadPort>>,
     /// Asked by this session's drain about a row another device's service handed in (omo#13037 5.6): the wake

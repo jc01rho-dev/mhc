@@ -1,9 +1,10 @@
 use std::{path::Path, sync::Arc};
 
 use maho_core::{
+    SourceOrigin, SourceScope,
     package_manager::{
-        DefaultPackageManager, PackageManagerError, PackageManagerOptions, ResolveSourcesOptions,
-        ResolvedPaths, ResolvedResource,
+        DefaultPackageManager, PackageManagerError, PackageManagerOptions, PathMetadata,
+        ResolveSourcesOptions, ResolvedPaths, ResolvedResource,
     },
     settings_manager::SettingsManager,
     source_info,
@@ -15,7 +16,6 @@ use super::extension_registry;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserExtensionErrorKind {
-    UnsupportedScript,
     UnknownNativeExtension,
     MissingPath,
 }
@@ -87,51 +87,111 @@ fn async_factory(
     }
 }
 
-enum NativeResolution {
-    Port(&'static extension_registry::NativeExtension),
-    Provided,
-    Unresolved,
+fn package_source(package: &serde_json::Value) -> Option<&str> {
+    package
+        .as_str()
+        .or_else(|| package.get("source").and_then(serde_json::Value::as_str))
 }
 
-pub(super) fn is_native_extension_path(path: &str) -> bool {
-    !matches!(native_resolution(path), NativeResolution::Unresolved)
-}
-
-/// Map one resolved extension path to the linked port that replaces its TypeScript entry: the file
-/// (or `<id>/index.*` directory) name, then the nearest package name. Generated global-default shims
-/// are already provided natively. senpi shadows only `VENDORED_BUILTIN_EXTENSION_PACKAGES`
-/// (`resource-loader.ts:114-122`), so standalone packages a builtin also vendors still load.
-fn native_resolution(path: &str) -> NativeResolution {
-    let file = Path::new(path);
-    if std::fs::read_to_string(file)
-        .is_ok_and(|content| maho_core::generated_shim_banner::is_generated_shim(&content))
-    {
-        return NativeResolution::Provided;
+/// `DefaultPackageManager::collect_package_resources` filter rules for a package with no files:
+/// `autoload: false` keeps only explicitly matched files, and an `extensions` filter keeps
+/// resources only when it is non-empty; an exclude (`!`/`-`) pattern drops the pathless native.
+fn native_package_enabled(package: &serde_json::Value) -> bool {
+    if package.get("autoload").and_then(serde_json::Value::as_bool) == Some(false) {
+        return false;
     }
-    let stem = file
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or_default();
-    let named = if stem == "index" {
-        file.parent()
-            .and_then(Path::file_name)
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-    } else {
-        stem
+    match package
+        .get("extensions")
+        .and_then(serde_json::Value::as_array)
+    {
+        None => true,
+        Some(patterns) => {
+            !patterns.is_empty()
+                && patterns
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .all(|pattern| !pattern.starts_with('!') && !pattern.starts_with('-'))
+        }
+    }
+}
+
+/// Native ports installed by bare package name instead of a TS file path.
+fn configured_native_packages(
+    settings_manager: &SettingsManager,
+) -> Vec<(&'static extension_registry::NativeExtension, SourceScope)> {
+    let mut scopes = Vec::new();
+    if settings_manager.is_project_trusted() {
+        scopes.push((settings_manager.get_project(), SourceScope::Project));
+    }
+    scopes.push((settings_manager.get_global(), SourceScope::User));
+    let mut seen = std::collections::BTreeSet::new();
+    let mut result = Vec::new();
+    for (settings, scope) in scopes {
+        let Some(packages) = settings
+            .get("packages")
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        for package in packages {
+            let Some(source) = package_source(package) else {
+                continue;
+            };
+            let Some(native) = extension_registry::user_extensions()
+                .iter()
+                .find(|native| native.id == source.trim())
+            else {
+                continue;
+            };
+            if seen.contains(native.id) {
+                continue;
+            }
+            // `dedupe_packages`: a project entry wins over the user entry unless it sets
+            // `autoload: false`, which leaves the user entry in play.
+            let autoload_off =
+                package.get("autoload").and_then(serde_json::Value::as_bool) == Some(false);
+            if !(autoload_off && scope == SourceScope::Project) {
+                seen.insert(native.id);
+            }
+            if native_package_enabled(package) {
+                result.push((native, scope));
+            }
+        }
+    }
+    result
+}
+
+fn direct_native_factory(
+    native: &'static extension_registry::NativeExtension,
+    scope: SourceScope,
+) -> NativeAsyncExtensionFactory {
+    let resource = ResolvedResource {
+        path: format!("<user:{}>", native.id),
+        enabled: true,
+        metadata: PathMetadata {
+            skill_provenance: None,
+            source: "user".into(),
+            scope,
+            origin: SourceOrigin::TopLevel,
+            base_dir: None,
+        },
     };
-    let package = maho_core::package_identity::find_nearest_package_identity(path)
-        .map(|identity| identity.package_name);
-    let package = package
-        .as_deref()
-        .map(|name| name.rsplit('/').next().unwrap_or(name));
-    if let Some(native) = extension_registry::user_extensions()
-        .iter()
-        .find(|native| native.id == named || Some(native.id) == package)
-    {
-        return NativeResolution::Port(native);
+    async_factory(&resource, (native.factory)())
+}
+pub(super) fn is_native_extension_path(path: &str) -> bool {
+    if is_generated_shim(path) {
+        return true;
     }
-    NativeResolution::Unresolved
+    extension_id(path).is_some_and(|id| {
+        extension_registry::user_extensions()
+            .iter()
+            .any(|native| native.id == id)
+    })
+}
+
+fn is_generated_shim(path: &str) -> bool {
+    std::fs::read_to_string(path)
+        .is_ok_and(|content| maho_core::generated_shim_banner::has_generated_shim_banner(&content))
 }
 
 pub fn discover(paths: &ResolvedPaths) -> UserExtensionDiscovery {
@@ -140,34 +200,7 @@ pub fn discover(paths: &ResolvedPaths) -> UserExtensionDiscovery {
         if !resource.enabled {
             continue;
         }
-        match native_resolution(&resource.path) {
-            NativeResolution::Provided => continue,
-            NativeResolution::Port(native) => {
-                if result
-                    .factories
-                    .iter()
-                    .any(|factory| factory.path == format!("<user:{}>", native.id))
-                {
-                    continue;
-                }
-                let mut factory = async_factory(resource, (native.factory)());
-                factory.path = format!("<user:{}>", native.id);
-                result.factories.push(factory);
-                continue;
-            }
-            NativeResolution::Unresolved => {}
-        }
-        let extension = Path::new(&resource.path);
-        if let Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs") = extension
-            .extension()
-            .and_then(|extension| extension.to_str())
-        {
-            report(
-                resource,
-                UserExtensionErrorKind::UnsupportedScript,
-                "TypeScript/JavaScript extensions are unsupported; register this extension as a native crate",
-                &mut result.errors,
-            );
+        if is_generated_shim(&resource.path) {
             continue;
         }
         let Some(id) = extension_id(&resource.path) else {
@@ -179,12 +212,28 @@ pub fn discover(paths: &ResolvedPaths) -> UserExtensionDiscovery {
             );
             continue;
         };
-        report(
-            resource,
-            UserExtensionErrorKind::UnknownNativeExtension,
-            format!("No statically registered native extension named '{id}'"),
-            &mut result.errors,
-        );
+        let Some(native) = extension_registry::user_extensions()
+            .iter()
+            .find(|native| native.id == id)
+        else {
+            report(
+                resource,
+                UserExtensionErrorKind::UnknownNativeExtension,
+                format!("No statically registered native extension named '{id}'"),
+                &mut result.errors,
+            );
+            continue;
+        };
+        if result
+            .factories
+            .iter()
+            .any(|factory| factory.path == format!("<user:{}>", native.id))
+        {
+            continue;
+        }
+        let mut factory = async_factory(resource, (native.factory)());
+        factory.path = format!("<user:{}>", native.id);
+        result.factories.push(factory);
     }
     result
 }
@@ -241,13 +290,19 @@ fn builtin_cli_factory(
     specifier: &str,
     id: &str,
 ) -> Result<NativeAsyncExtensionFactory, UserExtensionError> {
+    let linked: Option<Arc<dyn Extension>> = extension_registry::user_extensions()
+        .iter()
+        .find(|native| native.id == id)
+        .map(|native| Arc::from((native.factory)()));
     // `task-member` is the omo task port's child-side extension, linked only with `omo`.
     #[cfg(feature = "omo")]
-    let extension = (id == "task-member").then(|| {
-        Arc::new(maho_omo_task::member_extension::TaskMemberExtension) as Arc<dyn Extension>
+    let extension = linked.or_else(|| {
+        (id == "task-member").then(|| {
+            Arc::new(maho_omo_task::member_extension::TaskMemberExtension) as Arc<dyn Extension>
+        })
     });
     #[cfg(not(feature = "omo"))]
-    let extension: Option<Arc<dyn Extension>> = None;
+    let extension = linked;
     let Some(extension) = extension else {
         return Err(UserExtensionError {
             path: specifier.to_owned(),
@@ -372,6 +427,21 @@ pub async fn resolve_and_discover(
     };
     shadow_vendored_builtin_extensions(&mut paths.extensions, &selection);
     let mut discovery = discover(&paths);
+    if !no_extensions {
+        for (native, scope) in configured_native_packages(settings_manager) {
+            let path = format!("<user:{}>", native.id);
+            if discovery
+                .factories
+                .iter()
+                .any(|factory| factory.path == path)
+            {
+                continue;
+            }
+            discovery
+                .factories
+                .push(direct_native_factory(native, scope));
+        }
+    }
     // `builtin:<id>` specifiers are linked entries, not filesystem paths.
     discovery
         .errors

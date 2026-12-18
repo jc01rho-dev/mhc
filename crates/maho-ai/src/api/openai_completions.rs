@@ -145,12 +145,16 @@ static GLM_53_RE: LazyLock<Regex> = LazyLock::new(|| {
 static PIPELINE_SEPARATORS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^a-zA-Z0-9_-]").expect("id sanitize pattern"));
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct OpenAiCompletionsOptions {
     pub stream: StreamOptions,
     pub tool_choice: Option<Value>,
     pub reasoning_effort: Option<ModelThinkingLevel>,
     pub thinking_budgets: Option<ThinkingBudgets>,
+    /// Omit even the empty tools array normally sent for proxy compatibility with tool history.
+    pub omit_empty_tools: Option<bool>,
+    /// Use an explicit off switch where supported, falling back to `reasoning_effort` elsewhere.
+    pub prefer_disabled_thinking: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1719,11 +1723,49 @@ fn map_stop_reason(reason: Option<&str>) -> (StopReason, Option<String>) {
 fn build_params(
     model: &Model,
     context: &Context,
-    options: Option<&OpenAiCompletionsOptions>,
+    requested: Option<&OpenAiCompletionsOptions>,
     compat: &ResolvedOpenAICompletionsCompat,
     cache_retention: CacheRetention,
     grammar_tool_input_properties: &HashMap<String, String>,
 ) -> Result<Map<String, Value>, String> {
+    // Resolve the switch before replay and token budgeting. On Z.ai the thinking toggle is
+    // independent of the effort ladder (#8585).
+    let thinking_level_map = get_thinking_level_map(model, compat);
+    let explicit_switch = matches!(
+        compat.thinking_format,
+        crate::types::ThinkingFormat::Qwen
+            | crate::types::ThinkingFormat::QwenChatTemplate
+            | crate::types::ThinkingFormat::Deepseek
+            | crate::types::ThinkingFormat::Together
+            | crate::types::ThinkingFormat::StringThinking
+    );
+    let disable_thinking = requested
+        .is_some_and(|requested| requested.prefer_disabled_thinking == Some(true))
+        && model.reasoning
+        && compat.supports_disabled_thinking
+        && (compat.thinking_format == crate::types::ThinkingFormat::Zai
+            || matches!(
+                thinking_level_map
+                    .as_ref()
+                    .and_then(|map| map.get(&ModelThinkingLevel::Off)),
+                Some(Some(_))
+            )
+            || (explicit_switch
+                && thinking_level_map
+                    .as_ref()
+                    .and_then(|map| map.get(&ModelThinkingLevel::Off))
+                    != Some(&None)));
+    let disabled_options;
+    let options = if disable_thinking {
+        disabled_options = OpenAiCompletionsOptions {
+            reasoning_effort: None,
+            ..requested.cloned().unwrap_or_default()
+        };
+        Some(&disabled_options)
+    } else {
+        requested
+    };
+
     let placement = crate::types::transcript::resolve_context_transcript_tools(
         context,
         compat.supports_mid_convo_system_messages && compat.supports_mid_convo_tool_additions,
@@ -1741,7 +1783,6 @@ fn build_params(
         },
     )?;
     let cache_control = get_compat_cache_control(compat, cache_retention);
-    let thinking_level_map = get_thinking_level_map(model, compat);
 
     let mut params = Map::new();
     params.insert("model".to_owned(), Value::String(model.id.clone()));
@@ -1815,7 +1856,11 @@ fn build_params(
         if compat.zai_tool_stream {
             params.insert("tool_stream".to_owned(), Value::Bool(true));
         }
-    } else if has_tool_history(&context.messages) {
+    } else if options.is_none_or(|options| options.omit_empty_tools != Some(true))
+        && has_tool_history(&context.messages)
+    {
+        // Anthropic (via LiteLLM/proxy) requires the tools param when the conversation has
+        // tool_calls/tool_results.
         params.insert("tools".to_owned(), Value::Array(Vec::new()));
     }
 
@@ -1840,11 +1885,29 @@ fn build_params(
     }
 
     let thinking_token_budget_field = resolve_thinking_token_budget_field(compat);
-    let thinking_budget = resolve_clamped_thinking_budget(model, options, &params);
+    // An empty-stop retry can remove the effort pin. The explicit budget still applies if the
+    // server defaults to reasoning without an effort.
+    let thinking_budget = if disable_thinking {
+        None
+    } else {
+        resolve_clamped_thinking_budget(model, options, &params).or_else(|| {
+            options
+                .filter(|options| options.prefer_disabled_thinking == Some(true))
+                .and_then(|options| options.thinking_budgets.as_ref())
+                .and_then(|budgets| budgets.low)
+        })
+    };
     let reasoning_effort = options.and_then(|options| options.reasoning_effort);
     let thinking_format = compat.thinking_format;
 
-    if thinking_format == crate::types::ThinkingFormat::Zai && model.reasoning {
+    if disable_thinking
+        && matches!(
+            thinking_format,
+            crate::types::ThinkingFormat::Zai | crate::types::ThinkingFormat::Deepseek
+        )
+    {
+        params.insert("thinking".to_owned(), json!({ "type": "disabled" }));
+    } else if thinking_format == crate::types::ThinkingFormat::Zai && model.reasoning {
         let is_glm_53 = GLM_53_RE.is_match(&model.id.to_lowercase());
         let thinking = if reasoning_effort.is_some() || is_glm_53 {
             json!({ "type": "enabled", "clear_thinking": false })
@@ -3275,7 +3338,17 @@ pub fn stream_simple_with_transport(
         stream: base,
         tool_choice,
         reasoning_effort,
-        thinking_budgets: options.and_then(|options| options.thinking_budgets),
+        thinking_budgets: options
+            .as_ref()
+            .and_then(|options| options.thinking_budgets.clone()),
+        omit_empty_tools: options
+            .as_ref()
+            .and_then(|options| options.stream.extra.get("omitEmptyTools"))
+            .and_then(Value::as_bool),
+        prefer_disabled_thinking: options
+            .as_ref()
+            .and_then(|options| options.stream.extra.get("preferDisabledThinking"))
+            .and_then(Value::as_bool),
     };
     match transport {
         Some(transport) => stream_with_transport(model, context, Some(options), transport),
@@ -3307,6 +3380,14 @@ impl ProviderStreams for OpenAiCompletionsApi {
             model,
             context,
             Some(OpenAiCompletionsOptions {
+                omit_empty_tools: options
+                    .as_ref()
+                    .and_then(|options| options.extra.get("omitEmptyTools"))
+                    .and_then(Value::as_bool),
+                prefer_disabled_thinking: options
+                    .as_ref()
+                    .and_then(|options| options.extra.get("preferDisabledThinking"))
+                    .and_then(Value::as_bool),
                 stream: options.unwrap_or_default(),
                 ..OpenAiCompletionsOptions::default()
             }),

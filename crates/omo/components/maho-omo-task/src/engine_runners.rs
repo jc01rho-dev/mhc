@@ -1,5 +1,6 @@
 use senpi_task::agents::{
-    AgentDefinition, BUILTIN_AGENT_DEFAULTS, curated_readonly_agent_names, map_omo_config_agents,
+    AgentDefinition, BUILTIN_AGENT_DEFAULTS, curated_readonly_agent_names,
+    map_omo_config_agents_with_appends,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -283,7 +284,7 @@ pub fn build_rpc_respawn_runner_with_exclusions(
 }
 
 pub fn resolve_task_agents(config: &Value) -> BTreeMap<String, AgentDefinition> {
-    resolve_task_agents_with_definitions(config, BTreeMap::new())
+    resolve_task_agents_with_definitions(config, BTreeMap::new(), &BTreeMap::new())
 }
 
 pub fn resolve_task_agents_with_compat(
@@ -298,12 +299,20 @@ pub fn resolve_task_agents_with_compat(
             BTreeMap::new()
         }
     };
-    resolve_task_agents_with_definitions(config, definitions)
+    let prompt_appends = senpi_task::agents::load_agent_prompt_appends(config, cwd, None);
+    for diagnostic in &prompt_appends.diagnostics {
+        maho_ext_api::diagnostic(&format!(
+            "omo-senpi task: agent prompt_append dropped ({}): {}",
+            diagnostic.path, diagnostic.message
+        ));
+    }
+    resolve_task_agents_with_definitions(config, definitions, &prompt_appends.appends)
 }
 
 fn resolve_task_agents_with_definitions(
     config: &Value,
     definitions: BTreeMap<String, claude_code_compat_core::ClaudeCodeAgentConfig>,
+    prompt_appends: &BTreeMap<String, String>,
 ) -> BTreeMap<String, AgentDefinition> {
     let mut merged: BTreeMap<_, _> = BUILTIN_AGENT_DEFAULTS
         .iter()
@@ -348,7 +357,7 @@ fn resolve_task_agents_with_definitions(
             );
         }
     }
-    for (name, overlay) in map_omo_config_agents(config) {
+    for (name, overlay) in map_omo_config_agents_with_appends(config, prompt_appends) {
         let definition = merged
             .entry(name)
             .or_insert_with(|| AgentDefinition::named(&overlay.name));
@@ -356,6 +365,7 @@ fn resolve_task_agents_with_definitions(
         overlay_fields!(
             description,
             prompt,
+            prompt_append,
             mode,
             model,
             models,
