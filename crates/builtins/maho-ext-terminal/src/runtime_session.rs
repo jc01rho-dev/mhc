@@ -1447,13 +1447,17 @@ mod tests {
     }
 
     /// A `sh -c` child that has printed `ready`: it is past exec, so the kernel reports its final
-    /// command line. The output is the event awaited; nothing polls or sleeps.
+    /// command line. The output is the event awaited; nothing polls or sleeps. A `monitor_id` is
+    /// set as the child's env marker, as a watcher spawn does, so the Linux reaper can confirm it.
     #[cfg(target_os = "linux")]
-    async fn running_child() -> Result<TerminalRuntimeSession, RuntimeError> {
-        let runtime = TerminalRuntimeSession::start(
-            "printf ready; read value",
-            crate::shared::test_sh_options("printf ready; read value"),
-        )?;
+    async fn running_child(
+        monitor_id: Option<&str>,
+    ) -> Result<TerminalRuntimeSession, RuntimeError> {
+        let mut options = crate::shared::test_sh_options("printf ready; read value");
+        if let Some(monitor_id) = monitor_id {
+            options = options.env(crate::shared::MONITOR_ENV_ID, monitor_id);
+        }
+        let runtime = TerminalRuntimeSession::start("printf ready; read value", options)?;
         let (mut seen, mut output) = runtime.subscribe_output()?;
         tokio::time::timeout(Duration::from_secs(30), async {
             while !seen.contains("ready") {
@@ -1478,7 +1482,7 @@ mod tests {
     #[tokio::test]
     async fn a_slow_spawn_does_not_move_the_identity_start_outside_the_reapers_tolerance()
     -> Result<(), RuntimeError> {
-        let mut runtime = running_child().await?;
+        let mut runtime = running_child(None).await?;
         // The wall clock was read ten seconds after the child started.
         runtime.started_at_ms += 10_000.0;
         let identity = runtime.identity().expect("a spawned child has a pid");
@@ -1495,8 +1499,13 @@ mod tests {
     #[tokio::test]
     async fn a_pid_whose_process_started_at_another_time_is_never_signalled()
     -> Result<(), RuntimeError> {
-        let runtime = running_child().await?;
+        let runtime = running_child(Some("mon_REUSEDPID")).await?;
         let identity = runtime.identity().expect("a spawned child has a pid");
+        // The unshifted identity is confirmed, so the shifted start alone makes it unverifiable.
+        assert_eq!(
+            confirm_owner(&identity, Some("mon_REUSEDPID"), &OwnerProbes::default()).await,
+            OwnerVerdict::Confirmed
+        );
         let signals = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&signals);
         let kill = KillTreeOptions {
