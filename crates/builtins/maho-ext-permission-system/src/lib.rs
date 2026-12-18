@@ -46,6 +46,9 @@ struct SessionPolicy {
     initial_approved: usize,
     /// The session's working directory: walked entries are also judged relative to it (senpi#7687).
     cwd: std::path::PathBuf,
+    /// Why the permission setup failed, if it did (senpi#2617, #2624, #6556): a settings file that does not
+    /// load refuses every tool call until it does, deny rules included never silently dropped.
+    setup_failure: Option<String>,
 }
 type PolicyState = Arc<Mutex<Option<SessionPolicy>>>;
 type PresetRetirement = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
@@ -58,6 +61,54 @@ fn lock_state(state: &PolicyState) -> std::sync::MutexGuard<'_, Option<SessionPo
     state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+/// Records a failed permission setup so every later tool call and dispatch refuses (senpi `attach`'s
+/// `setupError`, #2617, #2624, #6556): the policy keeps the reason and an empty service, the preset reader
+/// reports none, and the dispatch authorizer live from now on refuses too.
+fn record_setup_failure(
+    state: &PolicyState,
+    retirement: &Mutex<Option<dispatch::DispatchRetirement>>,
+    preset_retirement: &Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    authorizer: Arc<dyn dispatch::DispatchAuthorizer>,
+    ctx: &ExtensionContext,
+    bus: maho_ext_api::EventBus,
+    failure: String,
+) -> ExtensionFailure {
+    *lock_state(state) = Some(SessionPolicy {
+        service: service::PermissionService::with_preset(
+            Vec::new(),
+            Vec::new(),
+            events::PermissionEventEmitter { bus },
+            None,
+        ),
+        registry: parsers::create_builtin_parser_registry_in(&ctx.agent_dir),
+        preset_bound: false,
+        initial_approved: 0,
+        cwd: ctx.cwd.clone(),
+        setup_failure: Some(failure.clone()),
+    });
+    // senpi registers the preset reader before loading, so a failed load reports no preset instead of an
+    // older load's.
+    let previous_preset = preset_retirement
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(previous) = previous_preset {
+        previous();
+    }
+    // senpi retires the previous authorizer only after a successful load, so a reload from a working setup
+    // into a broken one must not leave the old authorizer serving dispatches with no rules.
+    let previous = retirement
+        .lock()
+        .expect("dispatch retirement lock")
+        .replace(dispatch::register_dispatch_authorizer(
+            &ctx.session_manager,
+            authorizer,
+        ));
+    if let Some(previous) = previous {
+        previous.retire();
+    }
+    ExtensionFailure::new(failure)
 }
 /// Rejects a request whose prompt was abandoned before it was answered.
 struct PendingRequest<'a> {
@@ -86,14 +137,28 @@ async fn authorize_tool_call(
     ctx: &ExtensionContext,
     opener_refuses_approvals: bool,
 ) -> Result<Option<ToolCallEventResult>, ExtensionFailure> {
+    // Read under the lock and let it go before anything awaits: the guard is not `Send`.
+    let (registry, preset_bound, setup_failure) = {
+        let policy = lock_state(state);
+        let Some(policy) = policy.as_ref() else {
+            return Ok(None);
+        };
+        (
+            policy.registry.clone(),
+            policy.preset_bound,
+            policy.setup_failure.clone(),
+        )
+    };
+    if let Some(failure) = setup_failure {
+        return Ok(Some(ToolCallEventResult {
+            block: Some(true),
+            reason: Some(format!("Permission setup failed: {failure}")),
+            terminate: None,
+        }));
+    }
+    // Only a healthy setup reads the home directory (the parsers expand `~`).
     let home = home_dir()?;
     // The parser may call back into the host (definition resolver, custom permission parsers): run it unlocked.
-    let Some((registry, preset_bound)) = lock_state(state)
-        .as_ref()
-        .map(|policy| (policy.registry.clone(), policy.preset_bound))
-    else {
-        return Ok(None);
-    };
     let requests = registry.parse(
         &event.tool_name,
         &event.input,
@@ -269,6 +334,8 @@ impl Extension for PermissionSystem {
             ) -> bool| {
                 lock_state(&walk_state)
                     .as_ref()
+                    // A failed setup has no rules to judge with: leaving entries out keeps the walk closed.
+                    .filter(|policy| policy.setup_failure.is_none())
                     .map(|policy| judge(&policy.service, Some(policy.cwd.as_path())))
             },
         )));
@@ -278,12 +345,21 @@ impl Extension for PermissionSystem {
         let ask_counter = Arc::clone(&counter);
         let dispatch_authorizer = dispatch_policy::create_dispatch_authorizer(
             Arc::new(move |request, ctx| {
+                // Read under the lock and let it go before parsing: the parser may re-enter this policy.
+                let (registry, setup_failure) = {
+                    let guard = lock_state(&policy_state);
+                    let policy = guard
+                        .as_ref()
+                        .ok_or_else(|| "Permission authorizer is not initialized".to_owned())?;
+                    (policy.registry.clone(), policy.setup_failure.clone())
+                };
+                // senpi `decide` throws on `setupError` before it parses: a stale authorizer must refuse,
+                // since an empty ruleset would otherwise only ask.
+                if let Some(failure) = setup_failure {
+                    return Err(format!("Permission setup failed: {failure}"));
+                }
                 let home = home_dir().map_err(|error| error.message)?;
                 // Parse unlocked: the parser calls the definition resolver and custom permission parsers.
-                let registry = lock_state(&policy_state)
-                    .as_ref()
-                    .map(|policy| policy.registry.clone())
-                    .ok_or_else(|| "Permission authorizer is not initialized".to_owned())?;
                 let requests = registry.parse(
                     &request.tool_name,
                     &request.input,
@@ -293,6 +369,11 @@ impl Extension for PermissionSystem {
                 let policy = guard
                     .as_ref()
                     .ok_or_else(|| "Permission authorizer is not initialized".to_owned())?;
+                // A reload may have failed while the parse ran: the decision is refused rather than made
+                // with the ruleset that just stopped applying.
+                if let Some(failure) = &policy.setup_failure {
+                    return Err(format!("Permission setup failed: {failure}"));
+                }
                 Ok(dispatch_policy::decide_dispatch_policy(
                     &policy.service,
                     policy.preset_bound,
@@ -323,16 +404,32 @@ impl Extension for PermissionSystem {
             let authorizer=Arc::clone(&start_authorizer);let retirement=Arc::clone(&start_retirement);
             let preset_retirement=Arc::clone(&start_preset_retirement);
             Box::pin(async move{
-                let home=home_dir()?;
+                // Every failure below is a setup failure (senpi `attach` records `setupError`): the reason is kept,
+                // the preset reader is retired and the dispatch authorizer is replaced, then the handler error
+                // reports it. A settings file that does not load drops no rule silently - a deny rule included.
+                let fail=|failure:String|record_setup_failure(&state,&retirement,&preset_retirement,Arc::clone(&authorizer),ctx,bus.clone(),failure);
+                let home=match home_dir(){Ok(home)=>home,Err(error)=>return Err(fail(error.message))};
                 // senpi#8324: the rules' manager reads the project file whatever was decided, so a declined project can
                 // still narrow; the attached session's own trust decision alone decides whether its preset and rules may widen.
                 let project_trusted=ctx.is_project_trusted();
                 let manager=maho_core::settings_manager::SettingsManager::create(&ctx.cwd.to_string_lossy(),&ctx.agent_dir.to_string_lossy(),&home,true);
                 let cli=match runtime.get_flag("permission"){Some(FlagValue::String(value))=>cli::parse_permission_flag(&value),_=>Vec::new()};
                 let preset=match runtime.get_flag("permission-preset"){
-                    Some(FlagValue::String(value))=>Some(cli::parse_permission_preset_flag(&value).ok_or_else(||ExtensionFailure::new(format!("Invalid --permission-preset \"{value}\". Expected one of: guarded, full-access, workspace, accept-edits, auto, read-only, ask.")))?),_=>None,
+                    Some(FlagValue::String(value))=>match cli::parse_permission_preset_flag(&value){
+                        Some(preset)=>Some(preset),
+                        None=>return Err(fail(format!("Invalid --permission-preset \"{value}\". Expected one of: guarded, full-access, workspace, accept-edits, auto, read-only, ask."))),
+                    },_=>None,
                 };
-                let resolved=settings::resolve_permission_config_for(&manager,&cli,&home,preset,project_trusted).map_err(|error|ExtensionFailure::new(error.to_string()))?;
+                // senpi settings-load-guard.ts: a settings file that does not load is a setup failure, so no rule
+                // (a deny rule included) is silently dropped; the session refuses every tool call until it loads.
+                let load_failures=settings::permission_settings_load_failures(&manager);
+                if !load_failures.is_empty(){
+                    return Err(fail(load_failures.join("\n")));
+                }
+                let resolved=match settings::resolve_permission_config_for(&manager,&cli,&home,preset,project_trusted){
+                    Ok(resolved)=>resolved,
+                    Err(error)=>return Err(fail(error.to_string())),
+                };
                 let preset_bound=resolved.preset==types::PermissionPresetName::Auto;let rules=resolved.rules;
                 let preset_in_force=resolved.preset;
                 let retire_preset=preset_registry::register_permission_preset_reader(ctx.session_manager.session_id(),Arc::new(move||Some(preset_in_force)));
@@ -359,6 +456,7 @@ impl Extension for PermissionSystem {
                     preset_bound,
                     initial_approved,
                     cwd: ctx.cwd.clone(),
+                    setup_failure: None,
                 });
                 let previous=retirement.lock().expect("dispatch retirement lock").replace(dispatch::register_dispatch_authorizer(&ctx.session_manager,authorizer));
                 if let Some(previous)=previous{previous.retire();}
@@ -380,6 +478,18 @@ impl Extension for PermissionSystem {
                     let ExtensionEvent::ToolCall(event) = event else {
                         return Ok(EventResult::None);
                     };
+                    // A failed setup refuses the call before anything is prepared: the dispatch policy would
+                    // report the same failure as an extension error instead of a blocked call.
+                    let setup_failure = lock_state(&state)
+                        .as_ref()
+                        .and_then(|policy| policy.setup_failure.clone());
+                    if let Some(failure) = setup_failure {
+                        return Ok(EventResult::ToolCall(ToolCallEventResult {
+                            block: Some(true),
+                            reason: Some(format!("Permission setup failed: {failure}")),
+                            terminate: None,
+                        }));
+                    }
                     // senpi prepareMcpDispatchApproval: the policy and operation presented now are what an approval covers.
                     let approve = dispatch_metadata::prepare_mcp_dispatch_approval(
                         |name| runtime.live_tool_definition(name),
@@ -656,6 +766,7 @@ mod tests {
         // A rule that drives bash to the given decision so the approval path is exercised.
         let rules = vec![types::Rule {
             preset: false,
+            narrow_only: false,
             permission: "bash".into(),
             pattern: "*".into(),
             action,
@@ -673,6 +784,7 @@ mod tests {
             preset_bound: false,
             initial_approved: 0,
             cwd: project_dir.to_path_buf(),
+            setup_failure: None,
         };
         Arc::new(Mutex::new(Some(policy)))
     }

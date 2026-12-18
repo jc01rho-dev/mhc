@@ -23,6 +23,7 @@ use std::{
 fn user_ask_rule() -> Rule {
     Rule {
         preset: false,
+        narrow_only: false,
         permission: "thread_close".into(),
         pattern: "*".into(),
         action: Action::Ask,
@@ -157,6 +158,7 @@ fn a_user_rule_with_a_preset_rules_value_still_prompts() {
     let mut rules = rules_for_preset(PermissionPresetName::Workspace);
     rules.push(Rule {
         preset: false,
+        narrow_only: false,
         permission: "*".into(),
         pattern: "*".into(),
         action: Action::Ask,
@@ -200,6 +202,7 @@ fn ask_and_dispatch_decide_a_user_allow_the_same_way_under_auto() {
     let mut rules = rules_for_preset(PermissionPresetName::Auto);
     rules.push(Rule {
         preset: false,
+        narrow_only: false,
         permission: "thread_close".into(),
         pattern: "*".into(),
         action: Action::Allow,
@@ -259,6 +262,7 @@ fn later_deny_beats_user_ask() {
     let mut rules = vec![user_ask_rule()];
     rules.push(Rule {
         preset: false,
+        narrow_only: false,
         permission: "thread_close".into(),
         pattern: "*".into(),
         action: Action::Deny,

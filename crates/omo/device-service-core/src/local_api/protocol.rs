@@ -143,6 +143,38 @@ pub struct Status {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<Policy>,
+    /// 0.1.57 (omo#15844): each engine endpoint's health, only in a `status.get` answer to a request
+    /// that asked (`engines: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engines: Option<Vec<EngineHealthRow>>,
+}
+
+/// 0.1.57 (omo#15844): `observed`: a live observer holds the endpoint and this device lists every
+/// session it serves; `degraded`: it serves sessions this device does not list (`listed` < `rows`),
+/// or no live observer holds it and `failure` names the last failed dial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineHealthState {
+    Observed,
+    Degraded,
+}
+
+/// The last failed dial: an engine error code, an errno or the error class, never message text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineFailure {
+    pub code: String,
+    pub at_ms: u64,
+}
+
+/// 0.1.57 (omo#15844): one engine endpoint by its endpoint key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineHealthRow {
+    pub endpoint: String,
+    pub state: EngineHealthState,
+    pub rows: u64,
+    pub listed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<EngineFailure>,
 }
 
 /// A `devices.list` row: `{device, label, kind, platform, last_seen_ms, online}`.

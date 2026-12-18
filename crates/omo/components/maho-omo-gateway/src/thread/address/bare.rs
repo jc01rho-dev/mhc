@@ -2,7 +2,7 @@
 //!
 //! Upstream counterpart: `bare.ts` (#14305). A local id hit never reads the account. A configured relay's failure, plan
 //! refusal or alias holder's typed failure answers before `not_found`; a thread id nothing lists gets the per-device
-//! probe; a miss while a device did not answer this listing round is `host_unavailable` naming it (the remembered device
+//! probe; a miss while a device did not answer this listing round is `device_unavailable` naming it (the remembered device
 //! when the memory has one), never `not_found`. No relay set up: a local miss stays a local `not_found`. Without
 //! `ResolveContext.remote` this is the local ladder alone, with every refusal enriched by `with_addresses`.
 
@@ -80,7 +80,7 @@ async fn account_book(remote: &RemoteThreadSurface, text: &str, read: &AccountAt
         AccountAttempt::Failed(message) => {
             return Book {
                 unavailable: Some(refusal(
-                    "host_unavailable",
+                    "device_unavailable",
                     "The account's session listing could not be reached.",
                     "Retry when the device service is reachable.",
                     Some(json!({ "reason": message })),

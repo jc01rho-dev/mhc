@@ -67,7 +67,7 @@ fn offline(account: &Account, device: &DeviceRef) -> ThreadRefusal {
 /// The thread part of `<device>/<thread>` among that device's threads only. This device: its own book, workspace scope as
 /// for a bare address. Another device: its listing rows; a thread id is answered by the device itself when no row lists
 /// it yet (a session opened a moment ago, #12709). A miss on a device that did not answer this round is
-/// `host_unavailable`, never `not_found`.
+/// `device_unavailable`, never `not_found`.
 pub async fn resolve_on_device(
     ctx: &ResolveContext<'_>,
     remote: &RemoteThreadSurface,

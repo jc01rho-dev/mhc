@@ -1,9 +1,15 @@
 //! /memfs <status|init|sync|repair|reset|backup|restore|diff|tokens>
 //! Port of `components/memory/commands/memfs.ts` at pin 77f3067f1.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use maho_ext_api::ExtensionApi;
+use memory_core::locks::{
+    AcquireLockError, AcquireLockOptions, CreateLockRecordOptions, WithLockError,
+    create_lock_record, memory_writer_lock_path, with_lock,
+};
 use memory_core::{git::GitMemoryRepo, sync::MirrorSync};
 
 use super::args::{ParseCommandArgsOptions, parse_command_args_full};
@@ -15,8 +21,8 @@ use super::skill_frontmatter::{
     format_skill_name_frontmatter_repair_report, repair_missing_skill_name_frontmatter,
 };
 use super::types::{
-    BoxFuture, CommandContext, CommandResponse, MemoryCommandDeps, NotifyLevel,
-    command_context_from, finish, identity_for_init, require_identity, respond,
+    BoxFuture, CommandContext, CommandResponse, MemoryCommandDeps, MemoryCommandIdentity,
+    NotifyLevel, command_context_from, finish, identity_for_init, require_identity, respond,
 };
 use crate::worker::spawn_supervisor_support::install_memory_hooks as install_hooks;
 
@@ -25,6 +31,9 @@ const SUBCOMMANDS: [&str; 9] = [
 ];
 
 const SKILLS_USAGE_FILENAME: &str = "skills-usage.json";
+/// How long `/memfs reset` waits for another writer to release the memory-writer lock.
+const RESET_WRITER_LOCK_WAIT: Duration = Duration::from_millis(5_000);
+const RESET_WRITER_LOCK_RETRY: Duration = Duration::from_millis(100);
 
 fn mirror_for<'a>(repo: &'a GitMemoryRepo, deps: &'a MemoryCommandDeps) -> MirrorSync<'a> {
     match &deps.exec {
@@ -244,21 +253,8 @@ fn memfs_reset<'a>(input: &'a MemfsSubcommandInput<'a>) -> BoxFuture<'a, Command
             );
         }
 
-        let backup = match create_repo_backup(input.deps, input.identity) {
-            Ok(backup) => backup,
-            Err(error) => return respond(input.ctx, error, NotifyLevel::Error),
-        };
-        if let Err(error) = std::fs::remove_dir_all(&input.identity.identity_paths.repo)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            return respond(input.ctx, error.to_string(), NotifyLevel::Error);
-        }
-        let repo = match open_repo(input.deps, input.identity) {
-            Ok(repo) => repo,
-            Err(error) => return respond(input.ctx, error, NotifyLevel::Error),
-        };
-        match repo.init(None) {
-            Ok(sha) => respond(
+        match reset_under_writer_lock(input.deps, input.identity).await {
+            Ok((backup, sha)) => respond(
                 input.ctx,
                 format!(
                     "reset complete; backup at {}; new HEAD {}",
@@ -267,9 +263,120 @@ fn memfs_reset<'a>(input: &'a MemfsSubcommandInput<'a>) -> BoxFuture<'a, Command
                 ),
                 NotifyLevel::Info,
             ),
-            Err(error) => respond(input.ctx, error.to_string(), NotifyLevel::Error),
+            Err(failure) => respond(input.ctx, failure.message(), NotifyLevel::Error),
         }
     })
+}
+
+/// Where a reset stopped. Only `Untouched` may say nothing changed; every later stage names the
+/// backup that brings the old repository back.
+enum ResetFailure {
+    /// The repository was not touched: the lock was busy or the backup could not be written.
+    Untouched(String),
+    /// The backup is written and deleting the old repository failed part way.
+    RemovalFailed { backup: PathBuf, error: String },
+    /// The old repository is deleted and the empty one could not be created.
+    InitFailed { backup: PathBuf, error: String },
+    /// The reset worker died without reporting a stage, so the repository may be in any state.
+    Interrupted(String),
+}
+
+impl ResetFailure {
+    fn message(&self) -> String {
+        match self {
+            Self::Untouched(error) => format!("Reset failed, nothing changed: {error}"),
+            Self::RemovalFailed { backup, error } => format!(
+                "Reset failed while deleting the repository, which may be partly deleted: {error}. {}",
+                restore_hint(backup)
+            ),
+            Self::InitFailed { backup, error } => format!(
+                "Reset failed after the repository was deleted: {error}. {}",
+                restore_hint(backup)
+            ),
+            Self::Interrupted(error) => format!(
+                "Reset stopped unexpectedly and the repository may be partly deleted: {error}. Check /memfs status; /memfs restore lists the backups"
+            ),
+        }
+    }
+}
+
+fn restore_hint(backup: &Path) -> String {
+    let name = backup
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!(
+        "The backup at {} is intact; restore it with /memfs restore {name}",
+        backup.display()
+    )
+}
+
+/// Backs up, deletes and reinitializes the repository; the caller holds the memory-writer lock.
+fn reset_repository(
+    deps: &MemoryCommandDeps,
+    identity: &MemoryCommandIdentity,
+) -> Result<(PathBuf, String), ResetFailure> {
+    let backup = create_repo_backup(deps, identity).map_err(ResetFailure::Untouched)?;
+    if let Err(error) = std::fs::remove_dir_all(&identity.identity_paths.repo)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(ResetFailure::RemovalFailed {
+            backup,
+            error: error.to_string(),
+        });
+    }
+    match open_repo(deps, identity).and_then(|repo| repo.init(None).map_err(|e| e.to_string())) {
+        Ok(sha) => Ok((backup, sha)),
+        Err(error) => Err(ResetFailure::InitFailed { backup, error }),
+    }
+}
+
+/// One critical section from the backup to the new repository: a write landing in between would be
+/// in neither, and another session must not open or seed the half-replaced repository. The section
+/// runs on the blocking pool, and a busy lock is retried with async sleeps, so waiting for another
+/// writer never parks a runtime worker.
+async fn reset_under_writer_lock(
+    deps: &MemoryCommandDeps,
+    identity: &MemoryCommandIdentity,
+) -> Result<(PathBuf, String), ResetFailure> {
+    let record = create_lock_record(
+        &format!("/memfs reset ({})", identity.identity),
+        CreateLockRecordOptions::default(),
+    )
+    .map_err(|error| ResetFailure::Untouched(error.to_string()))?;
+    let shared = Arc::new((deps.clone(), identity.clone(), record));
+    let deadline = tokio::time::Instant::now() + RESET_WRITER_LOCK_WAIT;
+    loop {
+        let attempt = Arc::clone(&shared);
+        let outcome = tokio::task::spawn_blocking(move || {
+            let (deps, identity, record) = &*attempt;
+            with_lock(
+                &memory_writer_lock_path(&identity.identity_paths.locks),
+                record,
+                &AcquireLockOptions {
+                    wait_timeout_ms: Some(0),
+                    ..Default::default()
+                },
+                || reset_repository(deps, identity),
+            )
+        })
+        .await;
+        match outcome {
+            Ok(Ok(done)) => return Ok(done),
+            Ok(Err(WithLockError::User(failure))) => return Err(failure),
+            Ok(Err(WithLockError::Acquire(AcquireLockError::Contention(_))))
+                if tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(RESET_WRITER_LOCK_RETRY).await;
+            }
+            Ok(Err(WithLockError::Acquire(error))) => {
+                return Err(ResetFailure::Untouched(format!(
+                    "lock acquisition failed: {error}"
+                )));
+            }
+            Err(error) => return Err(ResetFailure::Interrupted(error.to_string())),
+        }
+    }
 }
 
 fn render_skills_usage(runtime_dir: &std::path::Path) -> Option<String> {
@@ -720,6 +827,134 @@ mod tests {
                 .join("system")
                 .join("persona.md")
                 .exists()
+        );
+    }
+
+    /// Given another writer holding the memory-write lock, when `/memfs reset --force` runs, then
+    /// it changes nothing (no backup outside the lock) and reports an error; once the writer is gone
+    /// the reset backs up and reinitializes inside its own lock. The clock is paused, so the reset's
+    /// whole lock wait passes without real time.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_held_writer_lock_when_reset_runs_then_nothing_changes_until_the_lock_is_free()
+    {
+        let (root, identity) = temp_identity();
+        let repo = seeded_repo(&identity, seeds());
+        let persona = identity
+            .identity_paths
+            .repo
+            .join("system")
+            .join("persona.md");
+        let head_before = repo.head().expect("head");
+        let record = create_lock_record("another writer", CreateLockRecordOptions::default())
+            .expect("record");
+        let held_path = memory_writer_lock_path(&identity.identity_paths.locks);
+        memory_core::locks::acquire_lock(
+            &held_path,
+            &record,
+            &AcquireLockOptions {
+                wait_timeout_ms: Some(0),
+                ..Default::default()
+            },
+        )
+        .expect("hold writer lock");
+        let fake = fake_deps(Some(identity.clone()), FakeDepsOverrides::default());
+        let context = fake_command_context(FakeContextOptions {
+            has_ui: Some(false),
+            ..Default::default()
+        });
+
+        let refused = handle_memfs(&fake.deps, &context.ctx, "reset --force").await;
+
+        assert!(!refused.text.contains("reset complete"), "{}", refused.text);
+        assert_eq!(context.ui.last_level(), Some(NotifyLevel::Error));
+        assert!(
+            backup_names(root.path()).is_empty(),
+            "no backup outside the lock"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&persona).expect("persona"),
+            "---\ndescription: Persona\n---\nseeded persona\n"
+        );
+        assert_eq!(repo.head().expect("head"), head_before);
+
+        memory_core::locks::release_lock(&held_path, record.nonce.as_str()).expect("release");
+        let reset = handle_memfs(&fake.deps, &context.ctx, "reset --force").await;
+
+        assert!(reset.text.contains("reset complete"), "{}", reset.text);
+        assert_eq!(context.ui.last_level(), Some(NotifyLevel::Info));
+        assert_eq!(backup_names(root.path()).len(), 1);
+        assert!(!persona.exists());
+        assert!(!held_path.exists(), "reset released its own lock");
+    }
+
+    /// Git that fails `git init`, so a reset fails after it has deleted the old repository.
+    struct InitRejectingGit(Arc<dyn memory_core::git::GitExec>);
+
+    impl memory_core::git::GitExec for InitRejectingGit {
+        fn run(
+            &self,
+            argv: &[String],
+            options: &memory_core::git::GitExecOptions,
+        ) -> std::io::Result<memory_core::git::GitExecResult> {
+            if argv.first().is_some_and(|arg| arg == "init") {
+                return Ok(memory_core::git::GitExecResult {
+                    code: 1,
+                    stdout: String::new(),
+                    stderr: "injected init failure".to_owned(),
+                    termination: None,
+                });
+            }
+            self.0.run(argv, options)
+        }
+    }
+
+    /// Given `git init` failing, when `/memfs reset --force` runs, then the old repository is gone,
+    /// the backup holds it, and the error names that backup so `/memfs restore` can bring it back.
+    #[tokio::test]
+    async fn given_init_failing_after_the_delete_when_reset_runs_then_the_error_names_the_backup() {
+        let (root, identity) = temp_identity();
+        seeded_repo(&identity, seeds());
+        let persona = identity
+            .identity_paths
+            .repo
+            .join("system")
+            .join("persona.md");
+        let fake = fake_deps(
+            Some(identity.clone()),
+            FakeDepsOverrides {
+                exec: Some(Arc::new(InitRejectingGit(
+                    memory_core::git::system_git_exec(),
+                ))),
+                ..Default::default()
+            },
+        );
+        let context = fake_command_context(FakeContextOptions {
+            has_ui: Some(false),
+            ..Default::default()
+        });
+
+        let response = handle_memfs(&fake.deps, &context.ctx, "reset --force").await;
+
+        assert_eq!(context.ui.last_level(), Some(NotifyLevel::Error));
+        assert!(!persona.exists(), "the old repository was deleted");
+        let backups = backup_names(root.path());
+        assert_eq!(backups.len(), 1);
+        let backup = identity.identity_paths.root.join(&backups[0]);
+        assert!(
+            response.text.contains(&backup.display().to_string()),
+            "{}",
+            response.text
+        );
+        assert!(
+            response
+                .text
+                .contains(&format!("/memfs restore {}", backups[0])),
+            "{}",
+            response.text
+        );
+        assert_eq!(
+            std::fs::read_to_string(backup.join("system").join("persona.md")).expect("backup"),
+            "---\ndescription: Persona\n---\nseeded persona\n"
         );
     }
 

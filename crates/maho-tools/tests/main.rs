@@ -19,6 +19,8 @@ mod read_window;
 mod sandbox;
 #[path = "shell_parity.rs"]
 mod shell_parity;
+#[path = "special_file_targets.rs"]
+mod special_file_targets;
 #[path = "tools.rs"]
 mod tools;
 

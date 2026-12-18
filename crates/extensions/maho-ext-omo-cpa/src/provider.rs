@@ -46,9 +46,9 @@ pub const STABLE_LAST_RESORT_CONTEXT_WINDOW: u64 = 196_608;
 pub const STABLE_LAST_RESORT_MAX_TOKENS: u64 = 65_536;
 
 pub const MAX_TOKENS_CEIL: u64 = 250_000;
-/// Owner, 2026-12-15: every Gemini model is capped at a 205k context window, matching the OmOMeow
+/// Owner, 2026-12-15: every Gemini model is capped at a 1M context window, matching the OmOMeow
 /// registry and omo-cpa PR #14.
-pub const GEMINI_CONTEXT_CAP: u64 = 205_000;
+pub const GEMINI_CONTEXT_CAP: u64 = 1_000_000;
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 8_192;
 pub const DEFAULT_MAX_TOKENS: u64 = 4_096;
 pub const DEFAULT_MAX_TOKENS_FOR_DEFAULT_CONTEXT: u64 = 2_048;
@@ -1292,12 +1292,13 @@ mod tests {
     }
 
     #[test]
-    fn a_gemini_model_is_capped_at_205k_and_others_are_untouched() {
+    fn a_gemini_model_is_capped_at_1m_and_others_are_untouched() {
         let mut neon = catalog(&[("gemini-4-neon-xhigh", Some("1048576"))]).remove(0);
         neon.max_tokens = Some(250_000);
         let pro = catalog(&[("gemini-3.1-pro", Some("200000"))]).remove(0);
+        let mid = catalog(&[("gemini-3.8-flash-high", Some("300000"))]).remove(0);
         let gpt = catalog(&[("gpt-5.6-sol", Some("1048576"))]).remove(0);
-        let tiered = build_provider_registration(&data(vec![neon, pro, gpt]));
+        let tiered = build_provider_registration(&data(vec![neon, pro, mid, gpt]));
         let window = |id: &str| {
             tiered
                 .primary_models
@@ -1308,9 +1309,11 @@ mod tests {
                 .expect("model")
         };
         let (neon_window, neon_max) = window("gemini-4-neon-xhigh");
-        assert_eq!(neon_window, GEMINI_CONTEXT_CAP);
-        assert!(neon_max < GEMINI_CONTEXT_CAP);
+        assert_eq!(neon_window, 1_000_000);
+        assert!(neon_max < neon_window);
         assert_eq!(window("gemini-3.1-pro").0, 200_000);
+        // A reported window below the cap passes through unchanged.
+        assert_eq!(window("gemini-3.8-flash-high").0, 300_000);
         assert_eq!(window("gpt-5.6-sol").0, 1_048_576);
     }
 
