@@ -90,11 +90,27 @@ fn loaded_config(
 
 fn config_lines(
     loaded: &maho_omo_config_resolution::SenpiOmoConfigResult,
+    cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> Vec<String> {
     let home = env.get("HOME").map(String::as_str);
+    // The task engine drops an unreadable `agents.<name>.prompt_append` file reference; doctor
+    // reports it from the same resolution (omo #9560).
+    let prompt_appends = senpi_task::agents::resolve_agent_prompt_appends(
+        &loaded.config,
+        cwd,
+        &loaded.loaded.layers,
+        env,
+    );
     omo_config_core::omo_config_diagnostic_lines(&loaded.loaded.diagnostics, home)
         .into_iter()
+        .chain(prompt_appends.diagnostics.into_iter().map(|diagnostic| {
+            format!(
+                "config: {}: {}",
+                omo_config_core::display_omo_config_path(&diagnostic.path, home),
+                diagnostic.message
+            )
+        }))
         .map(|line| format!("WARN {line}"))
         .collect()
 }
@@ -350,7 +366,7 @@ fn category_coverage(
 
 pub fn doctor_lines(cwd: &Path, env: &BTreeMap<String, String>, agent_dir: &str) -> Vec<String> {
     let loaded = loaded_config(cwd, env);
-    let mut lines = config_lines(&loaded, env);
+    let mut lines = config_lines(&loaded, cwd, env);
     lines.extend(trust_lines(cwd, env, agent_dir));
     let now_ms = chrono::Utc::now().timestamp_millis();
     lines.extend(super::doctor_anthropic::anthropic_subscription_lines(

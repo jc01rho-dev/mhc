@@ -399,9 +399,9 @@ mod tests {
         );
         assert_eq!(forks(Ok(vec!["unload_session".to_owned()])), Ok(false));
         assert_eq!(
-            forks(Err("host_unavailable:/run/host.sock".to_owned())),
+            forks(Err("device_unavailable:/run/host.sock".to_owned())),
             Err(ControlError::Transport(
-                "host_unavailable:/run/host.sock".to_owned()
+                "device_unavailable:/run/host.sock".to_owned()
             ))
         );
     }

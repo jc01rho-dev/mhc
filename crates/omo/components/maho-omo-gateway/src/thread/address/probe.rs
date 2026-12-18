@@ -194,7 +194,7 @@ async fn listed_once(
             Ok(listing) => listing,
             Err(message) => {
                 return Some(Err(refusal(
-                    "host_unavailable",
+                    "device_unavailable",
                     "The account's session listing could not be reached.",
                     "Retry when the device service is reachable.",
                     Some(json!({ "reason": message })),

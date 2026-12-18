@@ -52,7 +52,7 @@ pub async fn remote_ready(remote: &RemoteThreadSurface) -> Result<Ready, ThreadR
                 json!({ "reason": failure.message, "state": "unreachable" })
             };
             return Err(refusal(
-                "host_unavailable",
+                "device_unavailable",
                 "This device's device service is not reachable.",
                 "Install or start the device service, then retry.",
                 Some(details),
@@ -70,7 +70,7 @@ pub async fn remote_ready(remote: &RemoteThreadSurface) -> Result<Ready, ThreadR
     if status.state != "connected" {
         let state = status.state;
         return Err(refusal(
-            "host_unavailable",
+            "device_unavailable",
             format!("Other devices are not reachable from this device right now ({state})."),
             "Sign in, turn remote sessions on, or wait for the device service to connect, then retry.",
             Some(json!({ "state": state })),
@@ -87,7 +87,7 @@ const NOT_SIGNED_IN: [&str; 2] = ["sign_in_required", "signed_out"];
 pub fn not_signed_in_failure(reason: &str, device: &str) -> Option<ThreadRefusal> {
     NOT_SIGNED_IN.contains(&reason).then(|| {
         refusal(
-            "host_unavailable",
+            "device_unavailable",
             format!(
                 "This device is not attached to the relay ({reason}), so device {device} cannot be reached; nothing was sent."
             ),

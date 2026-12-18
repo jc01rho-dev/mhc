@@ -137,7 +137,7 @@ pub trait SessionCommandPort: Send + Sync {
 }
 
 /// The host surface the thread tools read: every endpoint's listing in one view, and the command channel of the
-/// endpoint that listed a session. A view no endpoint answered is `Err("host_unavailable:<socket>")`.
+/// endpoint that listed a session. A view no endpoint answered is `Err("device_unavailable:<socket>")`.
 pub trait ThreadHost: Send + Sync {
     fn list_view(&self) -> BoxFuture<Result<ThreadHostView, String>>;
     fn session_port(&self, session: &ThreadHostSession) -> Arc<dyn SessionCommandPort>;

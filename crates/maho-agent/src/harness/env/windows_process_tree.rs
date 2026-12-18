@@ -56,28 +56,40 @@ pub fn terminate_windows_process(pid: u32) -> winsafe::SysResult<()> {
     winsafe::HPROCESS::OpenProcess(winsafe::co::PROCESS::TERMINATE, false, pid)?.TerminateProcess(1)
 }
 
-pub fn windows_tree_kill_args(
-    root_pid: u32,
+/// `taskkill` arguments that end `root_pid` and its creation-time-checked descendants by explicit
+/// `/PID` (upstream #14727). `/T` is never emitted: Windows never rewrites `ParentProcessId`, so a
+/// bare `/T` also ends an older unrelated process whose recorded parent pid was recycled. Empty
+/// means nothing may be signalled - the pid is gone, protected, an ancestor of this process, or the
+/// process list could not be read. Without `force`, `taskkill` asks each process to close instead.
+pub fn windows_taskkill_args(
     rows: Option<&[WindowsProcessRow]>,
+    root_pid: u32,
     self_pid: u32,
+    force: bool,
 ) -> Vec<String> {
     let Some(rows) = rows else {
-        return vec![
-            "/F".into(),
-            "/T".into(),
-            "/PID".into(),
-            root_pid.to_string(),
-        ];
+        return Vec::new();
     };
     let plan = windows_tree_kill_plan(rows, root_pid, self_pid);
     if plan.kill.is_empty() {
         return Vec::new();
     }
-    let mut args = vec!["/F".into()];
+    let mut args = Vec::new();
+    if force {
+        args.push("/F".into());
+    }
     for pid in plan.kill {
         args.extend(["/PID".into(), pid.to_string()]);
     }
     args
+}
+
+pub fn windows_tree_kill_args(
+    root_pid: u32,
+    rows: Option<&[WindowsProcessRow]>,
+    self_pid: u32,
+) -> Vec<String> {
+    windows_taskkill_args(rows, root_pid, self_pid, true)
 }
 
 /// Kill a known tree through `TerminateProcess` directly, so the common path never pays for a
@@ -144,6 +156,43 @@ mod tests {
         assert!(terminated.is_ok(), "native termination: {terminated:?}");
         assert_eq!(signaled, Ok(co::WAIT::OBJECT_0));
         assert_eq!(status.code(), Some(1), "cleanup: {cleanup:?}");
+    }
+
+    #[test]
+    fn unreadable_process_list_signals_nothing() {
+        // When: the tree kill arguments are built from it.
+        let args = windows_tree_kill_args(10, None, 99);
+        // Then: nothing is signalled - a recursive `/T` would also end an unrelated process whose
+        // recorded parent pid was recycled (upstream #14727).
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn non_forced_arguments_keep_the_explicit_pids_without_force() {
+        // Given: a live root with one genuine child.
+        let rows = parse_windows_process_tree_rows("10 1 100 bash.exe\n30 10 200 child.exe");
+        // When: the caller asks taskkill to request a close instead of forcing it.
+        let args = windows_taskkill_args(Some(&rows), 10, 99, false);
+        // Then: every owned pid is named and `/F` is absent.
+        assert_eq!(args, ["/PID", "10", "/PID", "30"]);
+    }
+
+    #[test]
+    fn every_plan_names_explicit_pids_and_never_recursive_termination() {
+        // Given: three plan shapes - a full tree, a protected descendant, and an unreadable list.
+        let tree = parse_windows_process_tree_rows("10 1 100 bash.exe\n30 10 200 child.exe");
+        let protected = parse_windows_process_tree_rows("10 1 100 bash.exe\n20 10 200 Svchost.EXE");
+        // When: the arguments of each are built for both forced and non-forced termination.
+        let produced = [
+            windows_taskkill_args(Some(&tree), 10, 99, true),
+            windows_taskkill_args(Some(&tree), 10, 99, false),
+            windows_taskkill_args(Some(&protected), 10, 99, true),
+            windows_taskkill_args(None, 10, 99, true),
+        ];
+        // Then: no argument set asks taskkill for recursive termination (upstream #14727).
+        for args in produced {
+            assert!(!args.iter().any(|arg| arg == "/T"), "{args:?}");
+        }
     }
 
     #[test]

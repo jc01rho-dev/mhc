@@ -3,13 +3,13 @@
 use serde_json::{Map, Value};
 
 use super::stream_wrapper_shared::StreamMessageProjection;
-use super::types::ToolCallFormat;
+use super::types::RecoveryProtocol;
 use crate::types::{AssistantMessageDiagnostic, ToolCall};
 
 pub fn append_recovery_diagnostic(
     projection: &mut StreamMessageProjection,
     tool_call: &ToolCall,
-    protocol: ToolCallFormat,
+    protocol: RecoveryProtocol,
 ) {
     let mut details = Map::new();
     details.insert(
@@ -44,6 +44,7 @@ pub fn append_recovery_diagnostic(
 mod tests {
     use super::*;
     use crate::tool_call_middleware::stream_wrapper_shared::StreamMessageProjectionOptions;
+    use crate::tool_call_middleware::types::ToolCallFormat;
     use crate::types::{AssistantMessage, StopReason, Usage};
     use crate::utils::event_stream::AssistantMessageEventStream;
 
@@ -96,7 +97,7 @@ mod tests {
             thought_signature: None,
             namespace: None,
         };
-        append_recovery_diagnostic(&mut projection, &tool_call, ToolCallFormat::Antml);
+        append_recovery_diagnostic(&mut projection, &tool_call, ToolCallFormat::Antml.into());
         let diagnostic = projection
             .message
             .diagnostics
@@ -139,7 +140,7 @@ mod tests {
             thought_signature: None,
             namespace: None,
         };
-        append_recovery_diagnostic(&mut projection, &tool_call, ToolCallFormat::Antml);
+        append_recovery_diagnostic(&mut projection, &tool_call, ToolCallFormat::Antml.into());
         let diagnostic = projection
             .message
             .diagnostics
