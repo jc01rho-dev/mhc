@@ -92,6 +92,7 @@ pub(crate) fn parse_raw_agent_definition(
         name: name.to_string(),
         description: text("description"),
         prompt,
+        prompt_append: None,
         mode: text("mode"),
         model: text("model"),
         models: raw

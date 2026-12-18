@@ -2146,6 +2146,8 @@ fn build_params(
         params.insert("fallbacks".into(), mapped);
     }
 
+    // senpi#8628: the Messages API refuses a request with more than four breakpoints.
+    crate::api::anthropic_cache_breakpoints::cap_cache_breakpoints(&mut params);
     Ok(params)
 }
 

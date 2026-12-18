@@ -558,6 +558,113 @@ async fn preview_before_agent_start_does_not_consume_static_marks() {
 }
 
 #[tokio::test]
+async fn static_hook_picks_up_a_rule_edited_between_prompts() {
+    let root = tempfile::tempdir().expect("root");
+    write_file(root.path(), "Cargo.toml", "");
+    let rule = write_file(
+        root.path(),
+        ".omo/rules/always.md",
+        "---\nalwaysApply: true\n---\nRULE-ONE\n",
+    );
+    let ctx = with_cwd(context(), root.path());
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("rules", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    let home = tempfile::tempdir().expect("home");
+    maho_ext_rules::Rules::register_with_config(
+        &mut api,
+        maho_ext_rules::config::config_from_environment(|_| None),
+        home.path().into(),
+    );
+    let mut event = ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
+        prompt: String::new(),
+        trigger: "prompt".into(),
+        preview: false,
+        images: None,
+        system_prompt: "BASE".into(),
+        system_prompt_options: (ctx.get_system_prompt_options_fn)(),
+    });
+    let hook = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    let system_prompt = |result: EventResult| match result {
+        EventResult::BeforeAgentStart(result) => result.system_prompt.expect("system prompt"),
+        _ => panic!("missing static injection"),
+    };
+    let first = system_prompt(hook(&mut event, &ctx).await.expect("first prompt"));
+    assert!(first.contains("RULE-ONE"), "{first}");
+    // Same length: only the file's timestamps tell the two versions apart.
+    std::fs::write(&rule, "---\nalwaysApply: true\n---\nRULE-TWO\n").expect("edit rule");
+    let second = system_prompt(hook(&mut event, &ctx).await.expect("second prompt"));
+    assert!(second.contains("RULE-TWO"), "{second}");
+    assert!(!second.contains("RULE-ONE"), "{second}");
+}
+
+#[test]
+fn before_agent_start_awaits_the_blocking_pool() {
+    let root = tempfile::tempdir().expect("root");
+    write_file(root.path(), "Cargo.toml", "");
+    write_file(
+        root.path(),
+        ".omo/rules/always.md",
+        "---\nalwaysApply: true\n---\nALWAYS\n",
+    );
+    let ctx = with_cwd(context(), root.path());
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("rules", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    api.runtime.bind(Arc::new(RecordingActions::default()));
+    let home = tempfile::tempdir().expect("home");
+    maho_ext_rules::Rules::register_with_config(
+        &mut api,
+        maho_ext_rules::config::config_from_environment(|_| None),
+        home.path().into(),
+    );
+    let hook = Arc::clone(&api.registered.handlers[&EventKind::BeforeAgentStart][0]);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let occupied = runtime.spawn_blocking(move || {
+        ready_tx.send(()).expect("ready");
+        release_rx.recv().expect("release");
+    });
+    ready_rx.recv().expect("blocking pool occupied");
+    let mut event = ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
+        prompt: String::new(),
+        trigger: "prompt".into(),
+        preview: false,
+        images: None,
+        system_prompt: "BASE".into(),
+        system_prompt_options: (ctx.get_system_prompt_options_fn)(),
+    });
+    let mut future = hook(&mut event, &ctx);
+    // With the only blocking thread occupied, a hook that runs its filesystem work inline on the
+    // async worker would finish on the first poll; one that awaits the blocking pool stays pending.
+    let still_pending = runtime.block_on(std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(future.as_mut().poll(cx).is_pending())
+    }));
+    assert!(still_pending, "the hook body must run on the blocking pool");
+    release_tx.send(()).expect("release blocker");
+    runtime.block_on(occupied).expect("blocker finished");
+    let result = runtime.block_on(future).expect("before_agent_start");
+    match result {
+        EventResult::BeforeAgentStart(result) => {
+            let prompt = result.system_prompt.expect("system prompt");
+            assert!(prompt.contains("ALWAYS"), "{prompt}");
+        }
+        _ => panic!("missing static injection"),
+    }
+}
+
+#[tokio::test]
 async fn rules_show_without_a_rule_id_is_rejected() {
     let root = tempfile::tempdir().expect("root");
     let ui = Arc::new(TestUi::default());

@@ -436,13 +436,14 @@ impl RpcSessionRegistry {
             );
         }
     }
-    /// senpi#6495 `reserveSwitchTarget` for the entry `handle` names: reserves the file its `switch_session` names, or
+    /// senpi#6495 `reserveSwitchTarget` for the entry `handle` names: reserves the file its `switch_session` names
+    /// under `key` (resolved off the host thread by `session_registry_claims::switch_target_key`, senpi#4565), or
     /// refuses it while another handle of this host holds it. `Ok(None)` reserves nothing: the entry's own file, or no
     /// such entry.
     pub fn reserve_switch_target(
         &mut self,
         handle: &str,
-        session_path: &str,
+        key: &crate::session_registry_claims::SwitchTargetKey,
     ) -> Result<Option<String>, RpcSessionRegistryError> {
         let Some(entry) = self.entries.get(handle) else {
             return Ok(None);
@@ -450,7 +451,7 @@ impl RpcSessionRegistry {
         crate::session_registry_claims::reserve_switch_target(
             entry.close.reservation_key.as_deref(),
             &mut self.reservations,
-            session_path,
+            key,
         )
     }
     /// Gives back what `reserve_switch_target` reserved for `handle`, unless the switch left the entry on that file.

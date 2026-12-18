@@ -209,8 +209,20 @@ fn through_alias(path: Vec<String>, view: &MountView) -> Vec<String> {
     path
 }
 
+/// Whether any autofs entry of `view` contains the alias-mapped `segments`: outside every automount root no
+/// deepest owner can be an autofs trigger, so the ownership scan is skipped (senpi#8710).
+fn under_autofs_root(segments: &[String], view: &MountView) -> bool {
+    view.mounts.iter().any(|entry| {
+        entry.fs_type == "autofs"
+            && depth_within(&entry.mount_point, segments, view.case_insensitive).is_some()
+    })
+}
+
 pub fn unmounted_automount_path(path: impl AsRef<Path>, view: &MountView) -> Option<String> {
     let mapped = through_alias(resolved_segments_of(path.as_ref()), view);
+    if !under_autofs_root(&mapped, view) {
+        return None;
+    }
     let mut owners: Vec<&MountEntry> = Vec::new();
     let mut owner_depth: Option<usize> = None;
     for entry in &view.mounts {
@@ -236,4 +248,72 @@ pub fn unmounted_automount_path(path: impl AsRef<Path>, view: &MountView) -> Opt
     }
     let prefix = owner.mount_point.trim_end_matches('/');
     Some(format!("{prefix}/{}", mapped[depth..].join("/")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(mounts: Vec<MountEntry>, case_insensitive: bool) -> MountView {
+        MountView::new(mounts, case_insensitive)
+    }
+
+    fn segments(path: &str) -> Vec<String> {
+        raw_segments_of(path)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn a_path_is_under_an_autofs_root_only_when_an_autofs_entry_contains_it() {
+        let autofs = view(
+            vec![
+                MountEntry::new("/", "ext4"),
+                MountEntry::new("/mnt/nas", "autofs"),
+            ],
+            false,
+        );
+        assert!(under_autofs_root(&segments("/mnt/nas"), &autofs));
+        assert!(under_autofs_root(&segments("/mnt/nas/share/x"), &autofs));
+        // A sibling that only shares the name prefix is not under the mount point.
+        assert!(!under_autofs_root(&segments("/mnt/nas-other/x"), &autofs));
+        assert!(!under_autofs_root(&segments("/mnt"), &autofs));
+
+        // A mount entry that contains the path but is not an automounter never makes it a trigger.
+        let plain = view(
+            vec![
+                MountEntry::new("/", "ext4"),
+                MountEntry::new("/mnt/nas", "nfs4"),
+            ],
+            false,
+        );
+        assert!(!under_autofs_root(&segments("/mnt/nas/share/x"), &plain));
+    }
+
+    #[test]
+    fn the_autofs_root_test_folds_case_only_on_a_case_insensitive_volume() {
+        let folded = view(vec![MountEntry::new("/Volumes/NAS", "autofs")], true);
+        assert!(under_autofs_root(&segments("/volumes/nas/x"), &folded));
+
+        let exact = view(vec![MountEntry::new("/Volumes/NAS", "autofs")], false);
+        assert!(!under_autofs_root(&segments("/volumes/nas/x"), &exact));
+    }
+
+    #[test]
+    fn a_path_outside_every_autofs_root_keeps_the_answer_it_had_before_the_skip() {
+        let autofs = view(
+            vec![
+                MountEntry::new("/", "ext4"),
+                MountEntry::new("/mnt/nas", "autofs"),
+                MountEntry::new("/srv", "ext4"),
+            ],
+            false,
+        );
+        assert_eq!(unmounted_automount_path("/srv/x", &autofs), None);
+        assert_eq!(
+            unmounted_automount_path("/mnt/nas/share/x", &autofs).as_deref(),
+            Some("/mnt/nas/share/x")
+        );
+    }
 }

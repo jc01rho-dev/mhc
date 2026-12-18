@@ -172,7 +172,7 @@ fn not_ready(refusal: ThreadRefusal) -> AccountRead {
         .as_ref()
         .and_then(|details| details.get("state"))
         .and_then(Value::as_str);
-    let unset = refusal.code.as_str() == "host_unavailable" && not_set_up(state);
+    let unset = refusal.code.as_str() == "device_unavailable" && not_set_up(state);
     if unset {
         AccountRead::None
     } else {
@@ -198,7 +198,7 @@ impl StatusRound<'_> {
         let read = match self.remote {
             Some(remote) => remote_ready(remote).await,
             None => Err(super::refusals::refusal(
-                "host_unavailable",
+                "device_unavailable",
                 "This device has no connection to the account's other devices.",
                 "Retry from a session whose device service is set up.",
                 None,
