@@ -6951,13 +6951,19 @@ mod tests {
                 json!({ "role": "user", "content": format!("after {turn}"), "timestamp": 100 + turn }),
             );
         }
+        let count = manager.get_entry_count();
+        assert!(manager.entries_after(count - 2).is_some());
+        assert!(manager.entries_after(count - 5).is_none());
         manager.invalidate_entries_cache();
         let resident = manager.entries_tail(2);
+        let across_trim = manager.entries_tail(5);
+        let beyond_history = manager.entries_tail(count + 3);
         assert!(!entries_view_is_built(&manager));
         let whole = manager.entries();
+        assert_eq!(whole.len(), count);
         assert_eq!(resident, whole[whole.len() - 2..].to_vec());
-        assert_eq!(manager.entries_tail(5), whole[whole.len() - 5..].to_vec());
-        assert_eq!(manager.entries_tail(whole.len() + 3), whole);
+        assert_eq!(across_trim, whole[whole.len() - 5..].to_vec());
+        assert_eq!(beyond_history, whole);
     }
 
     #[test]
