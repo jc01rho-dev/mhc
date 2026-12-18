@@ -1852,7 +1852,11 @@ mod tests {
             progress(3, 3, Some(vec![loader_oldest.clone()]));
             step_tx.send("p2").expect("step");
             go_rx.recv().expect("go");
-            vec![loader_newest, loader_middle, loader_oldest]
+            vec![
+                loader_newest.clone(),
+                loader_middle.clone(),
+                loader_oldest.clone(),
+            ]
         });
         let mut component = SessionSelectorComponent::new(
             &theme(),
