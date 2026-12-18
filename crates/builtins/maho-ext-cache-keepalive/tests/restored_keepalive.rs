@@ -624,9 +624,9 @@ async fn session_start_reads_the_transcript_only_with_the_keepalive_on() {
 }
 
 /// Turning the keep-alive on after a disabled `session_start` warms with exactly the messages that
-/// start restored before (one cached turn, whose elapsed wait fires the ping at once). When the
-/// branch since grew only by `custom` entries they come from the live context, otherwise from the
-/// entries rebuilt at the remembered leaf, not the two messages of the current context.
+/// start restored before (one cached turn, whose elapsed wait fires the ping at once), not the two
+/// messages of the current context. The runner forwards only `get_entries`, so both restore paths
+/// read once here; `PendingRestore::read`'s choice between them is covered by its unit test.
 #[tokio::test]
 async fn keepalive_enabled_mid_session_warms_with_the_session_start_messages() {
     for later_message in [false, true] {

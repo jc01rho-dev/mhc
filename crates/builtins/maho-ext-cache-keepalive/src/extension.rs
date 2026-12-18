@@ -917,4 +917,102 @@ mod tests {
         stop(&mut state, "session-dispose", false);
         assert_eq!(state.entries.len(), 1);
     }
+
+    /// A host offering both transcript reads, counting each. The runner's `ContextSessionManager`
+    /// forwards only `get_entries`, so which read `PendingRestore::read` picks is visible only here.
+    struct Counted {
+        entries: Vec<SessionEntry>,
+        context_reads: std::sync::atomic::AtomicUsize,
+        entry_reads: std::sync::atomic::AtomicUsize,
+    }
+    impl Counted {
+        fn reads(&self) -> (usize, usize) {
+            use std::sync::atomic::Ordering::SeqCst;
+            (
+                self.context_reads.load(SeqCst),
+                self.entry_reads.load(SeqCst),
+            )
+        }
+    }
+    impl ToolSessionManager for Counted {
+        fn session_id(&self) -> &str {
+            "counted"
+        }
+        fn session_file(&self) -> Option<&std::path::Path> {
+            None
+        }
+    }
+    impl SessionManager for Counted {
+        fn get_entries(&self) -> Vec<SessionEntry> {
+            self.entry_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.entries.clone()
+        }
+        fn get_branch(&self) -> Vec<SessionEntry> {
+            self.entries.clone()
+        }
+        fn get_context_agent_messages(&self) -> Option<Vec<AgentMessage>> {
+            self.context_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(Vec::new())
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            self.entries.last().map(|entry| entry.id.clone())
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
+    fn entry(id: &str, parent: Option<&str>, mut data: serde_json::Value) -> SessionEntry {
+        let kind = data["type"].as_str().expect("entry type").to_owned();
+        data["id"] = json!(id);
+        data["parentId"] = json!(parent);
+        data["timestamp"] = json!("2026-10-31T00:00:00.000Z");
+        SessionEntry {
+            id: id.into(),
+            parent_id: parent.map(str::to_owned),
+            timestamp: "2026-10-31T00:00:00.000Z".into(),
+            kind,
+            data,
+        }
+    }
+    fn custom(id: &str, parent: Option<&str>) -> SessionEntry {
+        entry(
+            id,
+            parent,
+            json!({"type": "custom", "customType": "other", "data": {}}),
+        )
+    }
+
+    /// A branch that grew only by `custom` entries since the remembered leaf reads the live
+    /// context; one that grew by an entry reaching the context rebuilds from the entries at the
+    /// remembered leaf, so the later message (which does not decode) is never read.
+    #[test]
+    fn pending_restore_reads_the_live_context_only_when_the_branch_grew_by_custom_entries() {
+        for later_message in [false, true] {
+            let mut entries = vec![custom("start", None), custom("note", Some("start"))];
+            if later_message {
+                entries.push(entry(
+                    "later",
+                    Some("note"),
+                    json!({"type": "message", "message": {"role": "undecodable"}}),
+                ));
+            }
+            let session = Counted {
+                entries,
+                context_reads: Default::default(),
+                entry_reads: Default::default(),
+            };
+            let pending = PendingRestore {
+                leaf: "start".into(),
+                generation: 1,
+            };
+            let messages = pending
+                .read(&session)
+                .expect("restore at the remembered leaf");
+            assert!(messages.is_empty(), "later message {later_message}");
+            let expected = if later_message { (0, 1) } else { (1, 0) };
+            assert_eq!(session.reads(), expected, "later message {later_message}");
+        }
+    }
 }
