@@ -893,7 +893,7 @@ fn update_notice(
 }
 
 fn release_url(tag: &str) -> String {
-    format!("https://github.com/Indosaram/mhc/releases/tag/{tag}")
+    format!("https://github.com/jc01rho-dev/mhc/releases/tag/{tag}")
 }
 
 /// The renderer the interactive loop draws into, with its mounted root and, in fullscreen, the
@@ -1209,6 +1209,14 @@ fn active_session_cwd(session: &maho_core::agent_session::AgentSession) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_url_points_at_our_repository() {
+        assert_eq!(
+            release_url("v2026.12.17-omomeow2"),
+            "https://github.com/jc01rho-dev/mhc/releases/tag/v2026.12.17-omomeow2"
+        );
+    }
 
     #[test]
     fn active_session_cwd_names_the_folder_the_session_was_built_for() {

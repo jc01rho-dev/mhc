@@ -122,26 +122,7 @@ async fn settle_move(options: &FinishMoveOptions<'_>) -> Result<FinishOutcome, S
 /// Fail-closed before a destructive cleanup: both ids must be present and equal (upstream also accepts a missing id;
 /// this port does not, because `export` always records `session_id` on the release entry).
 fn held_by_move(entries: &[serde_json::Value], move_id: &str) -> bool {
-    let own = header_session_id(entries);
-    entries.iter().any(|entry| {
-        if entry.get("type").and_then(serde_json::Value::as_str) != Some("custom")
-            || !is_ownership_entry_type(entry.get("customType").and_then(serde_json::Value::as_str))
-        {
-            return false;
-        }
-        let data = entry.get("data");
-        if data
-            .and_then(|value| value.get("move_id"))
-            .and_then(serde_json::Value::as_str)
-            != Some(move_id)
-        {
-            return false;
-        }
-        let named = data
-            .and_then(|value| value.get("session_id"))
-            .and_then(serde_json::Value::as_str);
-        matches!((named, own), (Some(named), Some(own)) if named == own)
-    })
+    super::ownership::held_by_move(entries, move_id)
 }
 async fn take_back(file: &Path, bundle: &Path, mut data: serde_json::Value) -> Result<(), String> {
     data["reclaimed_at"] = json!(crate::session_manager::now_iso_millis());

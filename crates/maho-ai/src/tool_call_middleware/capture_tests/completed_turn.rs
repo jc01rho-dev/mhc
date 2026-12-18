@@ -89,7 +89,7 @@ fn wrap(wrapper: Wrapper, stream: AssistantMessageEventStream) -> AssistantMessa
                 create_parser: Some(std::sync::Arc::new(|tools| {
                     create_xtml_recovery_stream_parser(tools, None)
                 })),
-                protocol: ToolCallFormat::KimiXtml,
+                protocol: ToolCallFormat::KimiXtml.into(),
             },
         ),
         Wrapper::KimiThinkingRecovery => wrap_stream_with_kimi_thinking_recovery(stream),

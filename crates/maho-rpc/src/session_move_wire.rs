@@ -7,6 +7,10 @@ pub const MOVE_SESSION_REVOKE_CAPABILITY: &str = "move_session_revoke";
 pub const MOVE_SESSION_COPY_CAPABILITY: &str = "move_session_copy";
 /// The host honours `release_session.expectSessionId` (senpi#6484); an engine without it ignores the field.
 pub const RELEASE_SESSION_EXPECT_ID_CAPABILITY: &str = "release_session_expect_id";
+/// `move_session { op: "ownership" }`: the sender's read-only question about a file and a move (senpi#6484).
+/// Answers `{ ownership, sealed_for_move, held_this_move }` from one read of the session file: no lock, no write,
+/// no record, and the bundle is never read.
+pub const MOVE_SESSION_OWNERSHIP_CAPABILITY: &str = "move_session_ownership";
 pub const MOVE_SESSION_EXPORT_INLINE_CAPABILITY: &str = "move_session_export_inline";
 pub const MOVE_SESSION_IMPORT_FILES_CAPABILITY: &str = "move_session_import_files";
 pub const MOVE_SESSION_IMPORT_SESSION_DIR_CAPABILITY: &str = "move_session_import_session_dir";
@@ -26,6 +30,8 @@ pub const MOVE_SESSION_STATUS_LANDING_CAPABILITY: &str = "move_session_status_la
 pub const RPC_ERROR_INVALID_MOVE_REQUEST: &str = "invalid_move_request";
 pub const RPC_ERROR_SESSION_OPEN_HERE: &str = "session_open_here";
 pub const RPC_ERROR_MOVE_NOT_RELEASED: &str = "move_not_released";
+/// `ownership` of a path with no session file (missing, or no session header): never read as a writable session.
+pub const RPC_ERROR_NOT_A_SESSION_FILE: &str = "not_a_session_file";
 pub const RPC_ERROR_MOVE_FAILED: &str = "move_failed";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +125,10 @@ pub enum RpcMoveSessionCommand {
         answer: Value,
     },
     Revoke {
+        session_path: String,
+        move_id: String,
+    },
+    Ownership {
         session_path: String,
         move_id: String,
     },

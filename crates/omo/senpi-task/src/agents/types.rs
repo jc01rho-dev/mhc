@@ -52,6 +52,7 @@ pub struct AgentDefinition {
     pub name: String,
     pub description: Option<String>,
     pub prompt: Option<String>,
+    pub prompt_append: Option<String>,
     pub mode: Option<String>,
     pub model: Option<String>,
     pub models: Option<Vec<AgentModelEntry>>,
@@ -85,6 +86,7 @@ impl AgentDefinition {
             name: overlay.name,
             description: overlay.description.or(self.description),
             prompt: overlay.prompt.or(self.prompt),
+            prompt_append: overlay.prompt_append.or(self.prompt_append),
             mode: overlay.mode.or(self.mode),
             model: overlay.model.or(self.model),
             models: overlay.models.or(self.models),
@@ -112,6 +114,7 @@ pub enum AgentLoaderDiagnosticKind {
     Validation,
     ConfigParse,
     CategoryShadowsAgent,
+    PromptAppend,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -387,8 +387,8 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
                 }
                 fork_session(&path, &cwd_text, session_dir.as_deref(), None)?
             }
-            ResolvedSession::NotFound(argument) => {
-                return Err(format!("No session found matching '{argument}'"));
+            ResolvedSession::NotFound { arg, path } => {
+                return Err(session_not_found_message(&arg, path.as_deref()));
             }
         }
     } else if parsed.resume {
@@ -1359,8 +1359,15 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
 pub enum ResolvedSession {
     Path(String),
     Local(String),
-    Global { path: String, cwd: String },
-    NotFound(String),
+    Global {
+        path: String,
+        cwd: String,
+    },
+    /// Not found anywhere; `path` is the missing file a path argument named (senpi#2889).
+    NotFound {
+        arg: String,
+        path: Option<String>,
+    },
 }
 
 fn spawn_startup_retention_prune(
@@ -1447,11 +1454,21 @@ pub fn resolve_session_path(
     session_dir: Option<&str>,
 ) -> ResolvedSession {
     if session_arg.contains('/') || session_arg.contains('\\') || session_arg.ends_with(".jsonl") {
-        return ResolvedSession::Path(maho_core::paths::resolve_path(
+        // senpi#2889: a file path must name an existing file: the session manager would start a
+        // new session at a missing one.
+        let path = maho_core::paths::resolve_path(
             session_arg,
             cwd,
             &maho_core::paths::PathInputOptions::expanding_tilde(maho_core::config::home_dir()),
-        ));
+        );
+        return if std::path::Path::new(&path).exists() {
+            ResolvedSession::Path(path)
+        } else {
+            ResolvedSession::NotFound {
+                arg: session_arg.to_owned(),
+                path: Some(path),
+            }
+        };
     }
     let options = maho_core::paths::PathInputOptions::default();
     let local_dir = session_dir
@@ -1517,7 +1534,19 @@ pub fn resolve_session_path(
             cwd: session_cwd,
         };
     }
-    ResolvedSession::NotFound(session_arg.to_owned())
+    ResolvedSession::NotFound {
+        arg: session_arg.to_owned(),
+        path: None,
+    }
+}
+
+/// senpi `sessionNotFoundMessage`: a path-shaped argument that named no file reports the file it
+/// named; any other argument keeps the supplied argument (senpi#2889).
+pub fn session_not_found_message(arg: &str, path: Option<&str>) -> String {
+    match path {
+        Some(path) => format!("No session file at {path}"),
+        None => format!("No session found matching '{arg}'"),
+    }
 }
 
 /// senpi `promptConfirm`: `[y/N]` on stdin; EOF or a read error answers no.
@@ -1613,6 +1642,11 @@ pub fn fork_session(
             cwd,
             &maho_core::paths::PathInputOptions::expanding_tilde(maho_core::config::home_dir()),
         );
+        // senpi#2889: --fork reports a file path that names no file instead of its former
+        // empty/invalid-source error.
+        if !std::path::Path::new(&resolved).exists() {
+            return Err(session_not_found_message(source_path, Some(&resolved)));
+        }
         resolved.as_str()
     } else {
         let matched = maho_core::session_discovery::find_session_by_id_in_dirs(
@@ -1650,7 +1684,7 @@ pub fn fork_session(
         });
         resolved = matched
             .map(|(path, _)| path)
-            .ok_or_else(|| format!("No session found matching '{source_path}'"))?;
+            .ok_or_else(|| session_not_found_message(source_path, None))?;
         resolved.as_str()
     };
     SessionManager::fork_from(

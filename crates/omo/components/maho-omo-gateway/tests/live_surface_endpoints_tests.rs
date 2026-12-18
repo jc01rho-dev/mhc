@@ -78,7 +78,7 @@ impl RpcTransport for FakeHost {
             .expect("failing endpoints")
             .contains(socket)
         {
-            let error = format!("host_unavailable:{socket}");
+            let error = format!("device_unavailable:{socket}");
             return Box::pin(async move { Err(error) });
         }
         let answer = if command["type"].as_str() == Some("list_sessions") {

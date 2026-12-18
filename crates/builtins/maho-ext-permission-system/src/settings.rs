@@ -32,19 +32,64 @@ fn scope_preset(
     };
     parse_permission_preset_name(name).map(Some).ok_or_else(||SettingsError::InvalidPreset(format!("Invalid {scope} permissionPreset \"{name}\". Expected one of: guarded, full-access, workspace, accept-edits, auto, read-only, ask.")))
 }
-fn scope_config_rules(settings: &Map<String, Value>, home: &str) -> Result<Ruleset, SettingsError> {
+/// The actions a settings entry may name, exactly; anything else (`"Allow"`, `true`, `"allow "`) is not an action
+/// and fails closed to `ask`, with a notice naming it (senpi#8338).
+const ACTIONS: [&str; 3] = ["allow", "ask", "deny"];
+
+/// One action of a settings `permission` map, as read: the action to keep, and the original value when it was not a
+/// known action (so the caller can name it in the notice).
+fn known_action(value: &Value) -> (Value, Option<Value>) {
+    match value.as_str() {
+        Some(action) if ACTIONS.contains(&action) => (value.clone(), None),
+        _ => (Value::from("ask"), Some(value.clone())),
+    }
+}
+
+fn scope_config_rules(
+    settings: &Map<String, Value>,
+    home: &str,
+    layer: &str,
+    unknown_actions: &mut Vec<String>,
+) -> Result<Ruleset, SettingsError> {
     let Some(config) = settings.get("permission").and_then(Value::as_object) else {
         return Ok(Vec::new());
     };
+    let mut noted = Vec::new();
+    let mut entry = |permission: &str, pattern: &str, value: &Value| {
+        // A `null` is malformed, not an action, wherever it sits: it still fails the parse, as it always did.
+        if value.is_null() {
+            return value.clone();
+        }
+        let (action, unknown) = known_action(value);
+        if let Some(unknown) = unknown {
+            noted.push(format!(
+                "{layer} {permission}: {} = {unknown}",
+                serde_json::to_string(pattern).unwrap_or_else(|_| pattern.into())
+            ));
+        }
+        action
+    };
     let config = config
         .iter()
-        .map(|(key, value)| {
+        .map(|(permission, value)| {
+            let value = match value {
+                Value::Object(patterns) => Value::Object(
+                    patterns
+                        .iter()
+                        .map(|(pattern, action)| {
+                            (pattern.clone(), entry(permission, pattern, action))
+                        })
+                        .collect(),
+                ),
+                value => entry(permission, "*", value),
+            };
             Ok((
-                key.clone(),
-                serde_json::from_value::<PermissionValue>(value.clone())?,
+                permission.clone(),
+                serde_json::from_value::<PermissionValue>(value)?,
             ))
         })
         .collect::<Result<Vec<_>, serde_json::Error>>()?;
+    unknown_actions.append(&mut noted);
     Ok(from_config(&config, home)?)
 }
 fn preset_name(preset: PermissionPresetName) -> &'static str {
@@ -78,29 +123,37 @@ fn honoured_project_preset(
         _ => (project_preset, None),
     }
 }
-/// The project `permission` rules as honoured under the same trust clamp as its preset: an untrusted project's deny
-/// rules can only narrow and are kept; its allow and ask rules could widen and are ignored, and the notice names them.
+/// The project `permission` rules as honoured (senpi#8333): an untrusted project may only narrow, so its `allow`
+/// rules are ignored and the notice names them, and its `ask` and `deny` rules are narrow-only: they apply only
+/// where they are stricter than the person's own layers (an `ask` never loosens a user's `deny`).
 fn honoured_project_rules(project_trusted: bool, rules: Ruleset) -> (Ruleset, Option<String>) {
     if project_trusted {
         return (rules, None);
     }
-    let (kept, ignored): (Ruleset, Ruleset) = rules
+    let (mut narrowing, ignored): (Ruleset, Ruleset) = rules
         .into_iter()
-        .partition(|rule| rule.action == Action::Deny);
+        .partition(|rule| rule.action != Action::Allow);
+    for rule in &mut narrowing {
+        rule.narrow_only = true;
+    }
     if ignored.is_empty() {
-        return (kept, None);
+        return (narrowing, None);
     }
     let names = ignored
         .iter()
-        .map(|rule| rule.permission.as_str())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
+        .map(|rule| {
+            format!(
+                "{}: {}",
+                rule.permission,
+                serde_json::to_string(&rule.pattern).unwrap_or_else(|_| rule.pattern.clone())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     (
-        kept,
+        narrowing,
         Some(format!(
-            "Project permission rules for {} ignored: the project is not trusted, so only its deny rules apply.",
-            names.join(", ")
+            "Project permission rules ignored: the project is not trusted, so its allow rules ({names}) cannot run anything without a prompt."
         )),
     )
 }
@@ -149,6 +202,39 @@ impl ApprovalSummary {
         }
     }
 }
+/// The settings files this manager could not load, one refusal line per file (senpi#2624, senpi#6556).
+///
+/// A file that fails to parse reads as empty settings, so every permission rule it declares - deny rules
+/// included - would silently stop applying while the session looked normal. The fork keeps load errors on
+/// the manager instead of throwing, so callers that admit tool calls turn a non-empty result into a refusal.
+pub fn permission_settings_load_failures(manager: &SettingsManager) -> Vec<String> {
+    manager
+        .errors()
+        .iter()
+        .filter(|entry| entry.is_load_failure())
+        .map(describe_load_failure)
+        .collect()
+}
+
+fn describe_load_failure(entry: &maho_core::settings_manager::SettingsError) -> String {
+    let scope = match entry.scope {
+        maho_core::settings_manager::SettingsScope::Global => "global",
+        maho_core::settings_manager::SettingsScope::Project => "project",
+    };
+    // `path:line:column` for a syntax error, as senpi's guard names it.
+    let location = entry.path.as_deref().map_or_else(
+        || format!("the {scope} settings"),
+        |path| match entry.position() {
+            Some((line, column)) => format!("{path}:{line}:{column}"),
+            None => path.to_owned(),
+        },
+    );
+    format!(
+        "Failed to load {scope} settings at {location}: {}. Its permission rules (deny rules included) cannot be applied, so every tool call is refused. Fix the file at that location (or move it aside), then run /reload or restart maho.",
+        entry.message()
+    )
+}
+
 /// [`resolve_permission_config_for`] with the trust decision `manager` holds.
 pub fn resolve_permission_config(
     manager: &SettingsManager,
@@ -167,8 +253,10 @@ pub fn resolve_permission_config_for(
     preset: Option<PermissionPresetName>,
     project_trusted: bool,
 ) -> Result<ResolvedPermissionConfig, SettingsError> {
+    let mut unknown_actions = Vec::new();
     let global_preset = scope_preset(manager.get_global(), "global")?;
-    let global_rules = scope_config_rules(manager.get_global(), home)?;
+    let global_rules =
+        scope_config_rules(manager.get_global(), home, "global", &mut unknown_actions)?;
     let (parsed_preset, preset_parse_notice) = honoured_project_parse(
         project_trusted,
         scope_preset(manager.get_project(), "project"),
@@ -177,14 +265,21 @@ pub fn resolve_permission_config_for(
         honoured_project_preset(project_trusted, parsed_preset, global_preset);
     let (parsed_rules, rules_parse_notice) = honoured_project_parse(
         project_trusted,
-        scope_config_rules(manager.get_project(), home),
+        scope_config_rules(manager.get_project(), home, "project", &mut unknown_actions),
     )?;
     let (project_rules, rules_notice) = honoured_project_rules(project_trusted, parsed_rules);
+    let unknown_notice = (!unknown_actions.is_empty()).then(|| {
+        format!(
+            "Permission rules with an unknown action were treated as \"ask\" (expected allow, ask or deny): {}.",
+            unknown_actions.join(", ")
+        )
+    });
     let notices = [
         preset_parse_notice,
         preset_notice,
         rules_parse_notice,
         rules_notice,
+        unknown_notice,
     ]
     .into_iter()
     .flatten()
