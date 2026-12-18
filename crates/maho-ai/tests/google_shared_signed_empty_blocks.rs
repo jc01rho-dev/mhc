@@ -142,7 +142,7 @@ fn still_drops_unsigned_empty_blocks() {
     assert!(turn["parts"][0].get("functionCall").is_none());
     assert_eq!(
         turn["parts"][0]["text"],
-        json!("[Tool Call: bash (id: call_1)]\nArguments: {\n  \"command\": \"ls\"\n}")
+        json!("Previously used bash (id: call_1) with input {\"command\":\"ls\"}.")
     );
 }
 
@@ -167,7 +167,7 @@ fn still_drops_signed_empty_blocks_from_a_different_provider_or_model() {
     assert!(turn["parts"][0].get("functionCall").is_none());
     assert_eq!(
         turn["parts"][0]["text"],
-        json!("[Tool Call: bash (id: call_1)]\nArguments: {\n  \"command\": \"ls\"\n}")
+        json!("Previously used bash (id: call_1) with input {\"command\":\"ls\"}.")
     );
     assert!(!turn.to_string().contains(VALID_SIG));
 }

@@ -15,6 +15,9 @@ use crate::api::constrained_sampling::{
 use crate::api::transform_messages::{
     NormalizeToolCallId, TransformMessagesOptions, transform_messages,
 };
+use crate::models::google_thinking_generation::{
+    get_gemini_major_version, requires_thought_signature_replay,
+};
 use crate::types::{
     AssistantMessage, Context, ImageContent, InputModality, Message, Model, ModelThinkingLevel,
     ProviderNativeContent, StopReason, Tool, UserContent,
@@ -261,18 +264,6 @@ pub fn requires_tool_call_id(model_id: &str) -> bool {
         || gemini_major_version.is_some_and(|version| version >= 3)
 }
 
-fn get_gemini_major_version(model_id: &str) -> Option<u32> {
-    let lower = model_id.to_lowercase();
-    let rest = lower.strip_prefix("gemini")?;
-    let rest = rest.strip_prefix("-live").unwrap_or(rest);
-    let rest = rest.strip_prefix('-')?;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<u32>().ok()
-}
-
 fn supports_multimodal_function_response(model_id: &str) -> bool {
     match get_gemini_major_version(model_id) {
         Some(version) => version >= 3,
@@ -348,17 +339,8 @@ pub fn convert_messages(
         },
     );
 
-    let last_user_content_index = transformed_messages.iter().rposition(|message| {
-        matches!(message, Message::User(user) if match &user.content {
-            UserContent::Text(text) => !text.trim().is_empty(),
-            UserContent::Blocks(blocks) => blocks.iter().any(|block| match block {
-                crate::types::ContentBlock::Text(text) => !text.text.trim().is_empty(),
-                _ => true,
-            }),
-        })
-    });
     let mut text_tool_call_ids = std::collections::HashSet::new();
-    for (msg_index, msg) in transformed_messages.into_iter().enumerate() {
+    for msg in transformed_messages.into_iter() {
         match msg {
             Message::User(user) => match user.content {
                 UserContent::Text(text) => contents.push(GoogleContent {
@@ -403,10 +385,14 @@ pub fn convert_messages(
                     )
                     .is_some()
                 });
-                let replay_unsigned_as_text = get_gemini_major_version(&model.id)
-                    .is_some_and(|major| major >= 3)
-                    && last_user_content_index.is_none_or(|index| msg_index > index)
-                    && !valid_first_signature;
+                // Gemini 3+ strict-validates thought signatures on historical as well as current
+                // turns. If the first toolCall block lacks a valid signature from this exact
+                // provider and model, replay the whole step as text. The
+                // skip_thought_signature_validator sentinel is rejected by Vertex (pi-mono #4032),
+                // while text replay works on both Google provider paths and avoids emitting
+                // unsigned functionCall parts after a cross-model switch or session resume.
+                let replay_unsigned_as_text =
+                    requires_thought_signature_replay(&model.id) && !valid_first_signature;
 
                 for block in &assistant.content {
                     match block {
@@ -448,12 +434,15 @@ pub fn convert_messages(
                         crate::types::ContentBlock::ToolCall(tool_call) => {
                             if replay_unsigned_as_text {
                                 text_tool_call_ids.insert(tool_call.id.clone());
-                                let arguments = crate::utils::js::json_stringify_pretty(
-                                    &Value::Object(tool_call.arguments.clone()),
-                                );
+                                // Describe a past action without modeling a tool invocation in
+                                // assistant prose.
+                                let arguments = serde_json::to_string(&Value::Object(
+                                    tool_call.arguments.clone(),
+                                ))
+                                .unwrap_or_else(|_| "{}".to_owned());
                                 parts.push(text_part(
                                     sanitize_surrogates(&format!(
-                                        "[Tool Call: {} (id: {})]\nArguments: {}",
+                                        "Previously used {} (id: {}) with input {}.",
                                         tool_call.name, tool_call.id, arguments,
                                     ))
                                     .into_owned(),
