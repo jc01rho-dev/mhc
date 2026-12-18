@@ -1,9 +1,10 @@
 use std::{path::Path, sync::Arc};
 
 use maho_core::{
+    SourceOrigin, SourceScope,
     package_manager::{
-        DefaultPackageManager, PackageManagerError, PackageManagerOptions, ResolveSourcesOptions,
-        ResolvedPaths, ResolvedResource,
+        DefaultPackageManager, PackageManagerError, PackageManagerOptions, PathMetadata,
+        ResolveSourcesOptions, ResolvedPaths, ResolvedResource,
     },
     settings_manager::SettingsManager,
     source_info,
@@ -86,6 +87,97 @@ fn async_factory(
     }
 }
 
+fn package_source(package: &serde_json::Value) -> Option<&str> {
+    package
+        .as_str()
+        .or_else(|| package.get("source").and_then(serde_json::Value::as_str))
+}
+
+/// `DefaultPackageManager::collect_package_resources` filter rules for a package with no files:
+/// `autoload: false` keeps only explicitly matched files, and an `extensions` filter keeps
+/// resources only when it is non-empty; an exclude (`!`/`-`) pattern drops the pathless native.
+fn native_package_enabled(package: &serde_json::Value) -> bool {
+    if package.get("autoload").and_then(serde_json::Value::as_bool) == Some(false) {
+        return false;
+    }
+    match package
+        .get("extensions")
+        .and_then(serde_json::Value::as_array)
+    {
+        None => true,
+        Some(patterns) => {
+            !patterns.is_empty()
+                && patterns
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .all(|pattern| !pattern.starts_with('!') && !pattern.starts_with('-'))
+        }
+    }
+}
+
+/// Native ports installed by bare package name instead of a TS file path.
+fn configured_native_packages(
+    settings_manager: &SettingsManager,
+) -> Vec<(&'static extension_registry::NativeExtension, SourceScope)> {
+    let mut scopes = Vec::new();
+    if settings_manager.is_project_trusted() {
+        scopes.push((settings_manager.get_project(), SourceScope::Project));
+    }
+    scopes.push((settings_manager.get_global(), SourceScope::User));
+    let mut seen = std::collections::BTreeSet::new();
+    let mut result = Vec::new();
+    for (settings, scope) in scopes {
+        let Some(packages) = settings
+            .get("packages")
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        for package in packages {
+            let Some(source) = package_source(package) else {
+                continue;
+            };
+            let Some(native) = extension_registry::user_extensions()
+                .iter()
+                .find(|native| native.id == source.trim())
+            else {
+                continue;
+            };
+            if seen.contains(native.id) {
+                continue;
+            }
+            // `dedupe_packages`: a project entry wins over the user entry unless it sets
+            // `autoload: false`, which leaves the user entry in play.
+            let autoload_off =
+                package.get("autoload").and_then(serde_json::Value::as_bool) == Some(false);
+            if !(autoload_off && scope == SourceScope::Project) {
+                seen.insert(native.id);
+            }
+            if native_package_enabled(package) {
+                result.push((native, scope));
+            }
+        }
+    }
+    result
+}
+
+fn direct_native_factory(
+    native: &'static extension_registry::NativeExtension,
+    scope: SourceScope,
+) -> NativeAsyncExtensionFactory {
+    let resource = ResolvedResource {
+        path: format!("<user:{}>", native.id),
+        enabled: true,
+        metadata: PathMetadata {
+            skill_provenance: None,
+            source: "user".into(),
+            scope,
+            origin: SourceOrigin::TopLevel,
+            base_dir: None,
+        },
+    };
+    async_factory(&resource, (native.factory)())
+}
 pub(super) fn is_native_extension_path(path: &str) -> bool {
     if is_generated_shim(path) {
         return true;
@@ -335,6 +427,21 @@ pub async fn resolve_and_discover(
     };
     shadow_vendored_builtin_extensions(&mut paths.extensions, &selection);
     let mut discovery = discover(&paths);
+    if !no_extensions {
+        for (native, scope) in configured_native_packages(settings_manager) {
+            let path = format!("<user:{}>", native.id);
+            if discovery
+                .factories
+                .iter()
+                .any(|factory| factory.path == path)
+            {
+                continue;
+            }
+            discovery
+                .factories
+                .push(direct_native_factory(native, scope));
+        }
+    }
     // `builtin:<id>` specifiers are linked entries, not filesystem paths.
     discovery
         .errors
