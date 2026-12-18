@@ -210,3 +210,288 @@ fn relative_path_different_drives_returns_target_verbatim() {
         "D:/x/y"
     );
 }
+
+/// The static load is kept between prompts while nothing it was read from changes.
+mod static_memo {
+    use super::*;
+    use maho_ext_rules::rules::{
+        engine::EngineDeps,
+        finder::{FinderOptions, RuleDiscoveryCache, find_rule_candidates},
+        types::{EnabledSources, RuleCandidate},
+    };
+    use std::{
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{Duration, SystemTime},
+    };
+
+    /// When `CountingDeps` says an existing path last changed; a missing one has no change time.
+    #[derive(Clone, Copy)]
+    enum Clock {
+        /// This long before the question is asked, i.e. at most this long before the scan.
+        Ago(Duration),
+        /// This long after the question is asked.
+        Ahead(Duration),
+        /// What the default `EngineDeps::last_change` reads from the filesystem.
+        Native,
+    }
+    /// The default `EngineDeps` methods, for `Clock::Native`.
+    struct Defaults;
+    impl EngineDeps for Defaults {}
+
+    /// Real filesystem discovery that counts its scans and dates paths by its clock.
+    struct CountingDeps {
+        scans: Arc<AtomicUsize>,
+        clock: Clock,
+        /// A file name whose file is removed right after its contents are read.
+        vanishing: Option<&'static str>,
+    }
+    impl EngineDeps for CountingDeps {
+        fn find_candidates(
+            &self,
+            options: FinderOptions<'_>,
+            cache: &mut RuleDiscoveryCache,
+        ) -> Vec<RuleCandidate> {
+            self.scans.fetch_add(1, Ordering::SeqCst);
+            find_rule_candidates(options, cache)
+        }
+        fn read_file(&self, path: &Path) -> Option<String> {
+            let content = fs::read_to_string(path).ok();
+            if content.is_some()
+                && self
+                    .vanishing
+                    .is_some_and(|name| path.file_name() == Some(std::ffi::OsStr::new(name)))
+            {
+                fs::remove_file(path).expect("remove the rule that was just read");
+            }
+            content
+        }
+        fn last_change(&self, path: &Path) -> Option<SystemTime> {
+            match self.clock {
+                Clock::Ago(age) => fs::metadata(path).ok().map(|_| SystemTime::now() - age),
+                Clock::Ahead(lead) => fs::metadata(path).ok().map(|_| SystemTime::now() + lead),
+                Clock::Native => Defaults.last_change(path),
+            }
+        }
+    }
+    const LONG_AGO: Clock = Clock::Ago(Duration::from_secs(3600));
+    fn engine_with(
+        home: &Path,
+        clock: Clock,
+        vanishing: Option<&'static str>,
+    ) -> (Engine, Arc<AtomicUsize>) {
+        let scans = Arc::new(AtomicUsize::new(0));
+        let engine = Engine::with_deps(
+            config_from_environment(|_| None),
+            home.into(),
+            Box::new(CountingDeps {
+                scans: Arc::clone(&scans),
+                clock,
+                vanishing,
+            }),
+        );
+        (engine, scans)
+    }
+    fn counting_engine(home: &Path) -> (Engine, Arc<AtomicUsize>) {
+        engine_with(home, LONG_AGO, None)
+    }
+    fn project_with_rule(body: &str) -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("create the project");
+        fs::write(root.path().join("Cargo.toml"), "").expect("write Cargo.toml");
+        fs::create_dir_all(root.path().join(".omo/rules")).expect("create .omo/rules");
+        fs::write(
+            root.path().join(".omo/rules/r.md"),
+            format!("---\nalwaysApply: true\n---\n{body}"),
+        )
+        .expect("write the rule");
+        root
+    }
+    fn bodies(engine: &mut Engine, root: &Path) -> Vec<String> {
+        engine
+            .load_static_rules(root)
+            .rules
+            .into_iter()
+            .map(|rule| rule.body)
+            .collect()
+    }
+    fn sources(engine: &mut Engine, root: &Path) -> Vec<String> {
+        engine
+            .load_static_rules(root)
+            .rules
+            .into_iter()
+            .map(|rule| rule.candidate.source)
+            .collect()
+    }
+
+    #[test]
+    fn static_load_is_reused_until_a_rule_file_changes() {
+        // Given
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("Cargo.toml"), "").unwrap();
+        fs::create_dir_all(root.path().join(".omo/rules")).unwrap();
+        let rule = root.path().join(".omo/rules/r.md");
+        fs::write(&rule, "---\nalwaysApply: true\n---\nONE").unwrap();
+        let (mut engine, scans) = counting_engine(home.path());
+        // When nothing changes between two loads
+        assert_eq!(bodies(&mut engine, root.path()), ["ONE"]);
+        assert_eq!(bodies(&mut engine, root.path()), ["ONE"]);
+        // Then the second one came from the first scan
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+        // When the rule is edited (to another length, so its stamp moves on any clock)
+        fs::write(&rule, "---\nalwaysApply: true\n---\nTWO, LONGER").unwrap();
+        // Then the next load scans again and the one after it is reused again
+        assert_eq!(bodies(&mut engine, root.path()), ["TWO, LONGER"]);
+        assert_eq!(bodies(&mut engine, root.path()), ["TWO, LONGER"]);
+        assert_eq!(scans.load(Ordering::SeqCst), 2);
+        // And a reload scans whatever the stamps say
+        engine.reset_session(None);
+        assert_eq!(bodies(&mut engine, root.path()), ["TWO, LONGER"]);
+        assert_eq!(scans.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn static_load_notices_rule_files_that_appear_or_disappear() {
+        // Given
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("Cargo.toml"), "").unwrap();
+        let (mut engine, scans) = counting_engine(home.path());
+        assert!(sources(&mut engine, root.path()).is_empty());
+        assert!(sources(&mut engine, root.path()).is_empty());
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+        // When a single file appears
+        fs::write(root.path().join("AGENTS.md"), "single").unwrap();
+        // Then it is loaded
+        assert_eq!(sources(&mut engine, root.path()), ["AGENTS.md"]);
+        // When a rule directory appears beside it
+        fs::create_dir_all(root.path().join(".pi/rules")).unwrap();
+        fs::write(
+            root.path().join(".pi/rules/r.md"),
+            "---\nalwaysApply: true\n---\nALWAYS",
+        )
+        .unwrap();
+        // Then both are loaded
+        assert_eq!(
+            sources(&mut engine, root.path()),
+            [".pi/rules", "AGENTS.md"]
+        );
+        // When the single file disappears
+        fs::remove_file(root.path().join("AGENTS.md")).unwrap();
+        // Then only the directory is left
+        assert_eq!(sources(&mut engine, root.path()), [".pi/rules"]);
+        assert_eq!(scans.load(Ordering::SeqCst), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn static_load_notices_a_rule_added_to_a_nested_rule_directory() {
+        // Given
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("Cargo.toml"), "").unwrap();
+        let nested = root.path().join(".omo/rules/nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("a.md"), "---\nalwaysApply: true\n---\nA").unwrap();
+        let (mut engine, scans) = counting_engine(home.path());
+        assert_eq!(bodies(&mut engine, root.path()), ["A"]);
+        // When a rule is added two levels below the rule directory
+        fs::write(nested.join("b.md"), "---\nalwaysApply: true\n---\nB").unwrap();
+        // (a later tick would move the directory's timestamps; move them instead of sleeping)
+        fs::File::open(&nested)
+            .unwrap()
+            .set_modified(SystemTime::now() + std::time::Duration::from_secs(3600))
+            .unwrap();
+        // Then it is loaded
+        assert_eq!(bodies(&mut engine, root.path()), ["A", "B"]);
+        assert_eq!(scans.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn static_load_is_kept_only_when_its_paths_changed_long_enough_before_it() {
+        for (clock, expected_scans, case) in [
+            (LONG_AGO, 1, "an hour before"),
+            (Clock::Ago(Duration::from_secs(1)), 2, "a second before"),
+            (Clock::Ahead(Duration::from_secs(10)), 2, "after"),
+        ] {
+            // Given
+            let root = project_with_rule("R");
+            let home = tempfile::tempdir().unwrap();
+            let (mut engine, scans) = engine_with(home.path(), clock, None);
+            // When nothing changes between two loads
+            assert_eq!(bodies(&mut engine, root.path()), ["R"], "{case}");
+            assert_eq!(bodies(&mut engine, root.path()), ["R"], "{case}");
+            // Then the first one was kept only if its paths had long settled
+            assert_eq!(scans.load(Ordering::SeqCst), expected_scans, "{case}");
+        }
+    }
+
+    #[test]
+    fn static_load_is_not_kept_while_a_rule_has_native_timestamps_from_its_scan() {
+        // Given
+        let root = project_with_rule("FRESH");
+        let home = tempfile::tempdir().unwrap();
+        // (a rule written during the scan's tick; dated ahead instead of racing the clock)
+        fs::File::options()
+            .write(true)
+            .open(root.path().join(".omo/rules/r.md"))
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(3600))
+            .unwrap();
+        let (mut engine, scans) = engine_with(home.path(), Clock::Native, None);
+        // When
+        assert_eq!(bodies(&mut engine, root.path()), ["FRESH"]);
+        assert_eq!(bodies(&mut engine, root.path()), ["FRESH"]);
+        // Then
+        assert_eq!(scans.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn static_load_is_not_kept_when_a_rule_goes_away_after_it_was_read() {
+        // Given
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("Cargo.toml"), "").unwrap();
+        fs::write(root.path().join("AGENTS.md"), "first").unwrap();
+        fs::write(root.path().join("CLAUDE.md"), "second").unwrap();
+        let (mut engine, scans) = engine_with(home.path(), LONG_AGO, Some("AGENTS.md"));
+        // When AGENTS.md is removed between its read and the end of the scan
+        assert_eq!(sources(&mut engine, root.path()), ["AGENTS.md"]);
+        // Then the next load scans again and falls back to CLAUDE.md, which is kept
+        assert_eq!(sources(&mut engine, root.path()), ["CLAUDE.md"]);
+        assert_eq!(sources(&mut engine, root.path()), ["CLAUDE.md"]);
+        assert_eq!(scans.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn static_load_is_not_reused_once_a_source_is_disabled() {
+        // Given
+        let root = project_with_rule("OMO");
+        let home = tempfile::tempdir().unwrap();
+        let (mut engine, scans) = counting_engine(home.path());
+        assert_eq!(bodies(&mut engine, root.path()), ["OMO"]);
+        // When the rule's source is no longer enabled
+        engine.config.enabled_sources = EnabledSources::Explicit(vec!["AGENTS.md".into()]);
+        // Then
+        assert!(bodies(&mut engine, root.path()).is_empty());
+        assert_eq!(scans.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn static_load_is_not_reused_for_another_project_root() {
+        // Given
+        let first = project_with_rule("FIRST");
+        let second = project_with_rule("SECOND");
+        let home = tempfile::tempdir().unwrap();
+        let (mut engine, scans) = counting_engine(home.path());
+        assert_eq!(bodies(&mut engine, first.path()), ["FIRST"]);
+        // When
+        let loaded = bodies(&mut engine, second.path());
+        // Then
+        assert_eq!(loaded, ["SECOND"]);
+        assert_eq!(scans.load(Ordering::SeqCst), 2);
+    }
+}

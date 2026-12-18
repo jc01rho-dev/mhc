@@ -48,7 +48,7 @@ pub struct ThreadHostWire {
 pub type SessionControlProvider =
     Arc<dyn Fn() -> Option<Arc<dyn SessionControlActionsPort>> + Send + Sync>;
 
-/// What the engine side binds. With no wire every session-control tool answers `host_unavailable`; with no session
+/// What the engine side binds. With no wire every session-control tool answers `device_unavailable`; with no session
 /// control the session takes no delivery, so a send to it waits queued.
 #[derive(Clone, Default)]
 pub struct NativeThreadHost {
@@ -109,7 +109,7 @@ fn unconnected_resolve() -> GatewayResolve {
     Arc::new(|_, _| {
         Box::pin(async {
             GatewayResolution::Error(super::errors::thread_tool_failure(
-                "host_unavailable",
+                "device_unavailable",
                 "Native thread addressing is not connected",
                 "Use a host with thread addressing",
                 None,

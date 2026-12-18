@@ -8,6 +8,7 @@ use telemetry_core::CreateTelemetryClientInput;
 use telemetry_core::DEFAULT_POSTHOG_API_KEY;
 use telemetry_core::DEFAULT_POSTHOG_HOST;
 use telemetry_core::RecordDailyActiveInput;
+use telemetry_core::TELEMETRY_DEVICE_ID_ENV;
 use telemetry_core::TELEMETRY_INSTALL_ID_FILE_NAME;
 use telemetry_core::TELEMETRY_RUNTIME;
 use telemetry_core::TelemetryClientEnabledInput;
@@ -18,6 +19,7 @@ use telemetry_core::UNCONFIGURED_POSTHOG_API_KEY;
 use telemetry_core::create_telemetry_client;
 use telemetry_core::get_telemetry_activity_state_file_path;
 use telemetry_core::get_telemetry_install_distinct_id;
+use telemetry_core::hash_device_id;
 use telemetry_core::is_telemetry_client_enabled;
 use telemetry_core::record_daily_active;
 use telemetry_core::to_telemetry_terminal_program;
@@ -118,6 +120,8 @@ async fn terminal_program_capture_keeps_only_published_names() {
         client.track_active(&TrackActiveInput {
             day_utc: "2026-10-28".into(),
             distinct_id: "distinct".into(),
+            install_hash: None,
+            id_scheme: None,
             reason: "cli_run".into(),
         });
         let messages = recorder.messages();
@@ -219,6 +223,8 @@ async fn codex_daily_active_payload_matches_current_contract() {
     client.track_active(&TrackActiveInput {
         day_utc: "2026-05-25".into(),
         distinct_id: distinct_id.clone(),
+        install_hash: None,
+        id_scheme: None,
         reason: "cli_run".into(),
     });
     client.flush().await.unwrap();
@@ -307,6 +313,8 @@ fn blank_api_key_after_trimming_never_constructs_a_transport() {
     client.track_active(&TrackActiveInput {
         day_utc: "2026-05-25".into(),
         distinct_id: "distinct".into(),
+        install_hash: None,
+        id_scheme: None,
         reason: "install_completed".into(),
     });
 
@@ -347,10 +355,13 @@ async fn blank_api_key_does_not_write_dedup_state() {
 }
 
 #[tokio::test]
-async fn daily_active_distinct_id_is_the_hash_of_the_state_dir_install_id() {
+async fn daily_active_install_scheme_hashes_the_state_dir_install_id() {
     let recorder = Recorder::new();
     let state_dir = tempfile::tempdir().unwrap();
-    let env = env(&[("POSTHOG_API_KEY", "test-key")]);
+    let env = env(&[
+        ("POSTHOG_API_KEY", "test-key"),
+        (TELEMETRY_DEVICE_ID_ENV, "off"),
+    ]);
     let product = product();
 
     record_daily_active(&record_input(&env, &product, state_dir.path(), &recorder))
@@ -363,6 +374,43 @@ async fn daily_active_distinct_id_is_the_hash_of_the_state_dir_install_id() {
     let messages = recorder.messages();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].distinct_id, expected);
+    assert_eq!(messages[0].properties["id_scheme"], "install");
+    assert_eq!(messages[0].properties["install_hash"], expected.as_str());
+}
+
+#[tokio::test]
+async fn daily_active_device_scheme_keys_the_ping_by_the_device_and_carries_the_install_hash() {
+    let recorder = Recorder::new();
+    let state_dir = tempfile::tempdir().unwrap();
+    let override_id = "5a1f2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+    let env = env(&[
+        ("POSTHOG_API_KEY", "test-key"),
+        (TELEMETRY_DEVICE_ID_ENV, override_id),
+    ]);
+    let product = product();
+
+    record_daily_active(&record_input(&env, &product, state_dir.path(), &recorder))
+        .await
+        .unwrap();
+
+    let install_id =
+        std::fs::read_to_string(state_dir.path().join(TELEMETRY_INSTALL_ID_FILE_NAME)).unwrap();
+    let install_hash = hex::encode(sha2::Sha256::digest(install_id.trim().as_bytes()));
+    let messages = recorder.messages();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].distinct_id, hash_device_id(override_id));
+    assert_ne!(messages[0].distinct_id, install_hash);
+    assert_eq!(messages[0].properties["id_scheme"], "device");
+    assert_eq!(
+        messages[0].properties["install_hash"],
+        install_hash.as_str()
+    );
+    assert!(
+        !serde_json::to_string(&messages[0])
+            .expect("capture JSON")
+            .contains(override_id),
+        "the raw device id never leaves the process"
+    );
 }
 
 #[tokio::test]

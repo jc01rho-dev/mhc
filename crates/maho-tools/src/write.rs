@@ -125,6 +125,9 @@ pub fn create_write_tool_definition(cwd: PathBuf, options: WriteToolOptions) -> 
             check_filesystem_policy(policy.as_ref(), &path, FilesystemOperation::Write, "write")
                 .await?;
             call.signal.check()?;
+            if local {
+                crate::path_utils::refuse_special_file(&path, &input.path, "write").await?;
+            }
             let may_read = local
                 && check_filesystem_policy(
                     policy.as_ref(),

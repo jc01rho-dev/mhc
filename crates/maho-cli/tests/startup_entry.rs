@@ -20,6 +20,49 @@ fn real_entry_rejects_rpc_attachments_before_mode_dispatch() {
             .contains("@file arguments are not supported in RPC mode")
     );
 }
+/// senpi#2889: a --session or --fork path that names no file is reported with exit 1 and
+/// never starts a new session at that path.
+#[test]
+fn real_entry_reports_a_missing_session_file_and_starts_no_session() {
+    let dir = tempfile::tempdir().expect("isolated CLI directory");
+    let sessions = dir.path().join("sessions");
+    let missing = dir.path().join("typo-does-not-exist.jsonl");
+    let missing_text = missing.to_string_lossy().into_owned();
+    for args in [
+        vec!["--session", missing_text.as_str(), "-p", "hi"],
+        vec!["--session", missing_text.as_str(), "--mode", "rpc"],
+        vec!["--fork", missing_text.as_str(), "-p", "hi"],
+    ] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"));
+        command
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("MAHO_CODING_AGENT_DIR", dir.path().join("agent"))
+            .env_remove("__PI_INTERNAL_SPAWN")
+            .arg("--session-dir")
+            .arg(&sessions)
+            .args(&args);
+        if cfg!(windows) {
+            command.env("USERPROFILE", dir.path());
+        }
+        let output = command.output().expect("run real CLI");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("No session file at {missing_text}")),
+            "{args:?}: {stderr}"
+        );
+        assert!(!missing.exists(), "{args:?}");
+    }
+    assert!(
+        !sessions.exists()
+            || std::fs::read_dir(&sessions)
+                .expect("sessions dir")
+                .next()
+                .is_none(),
+        "a missing --session path must not start a session"
+    );
+}
 #[test]
 fn real_entry_rejects_session_conflicts_before_mode_dispatch() {
     let result = run(&["--fork", "source", "--continue"]);

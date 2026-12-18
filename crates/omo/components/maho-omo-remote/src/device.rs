@@ -188,7 +188,9 @@ pub fn enrich_listing_row(row: &Value) -> Value {
 
 pub fn exit_code_of(code: RefusalCode) -> i32 {
     match code {
-        RefusalCode::DeviceOffline | RefusalCode::HostUnavailable => RemoteExit::Unavailable.code(),
+        RefusalCode::DeviceOffline | RefusalCode::DeviceUnavailable => {
+            RemoteExit::Unavailable.code()
+        }
         _ => RemoteExit::Failed.code(),
     }
 }

@@ -132,7 +132,7 @@ pub const ERROR_CODES: [&str; 32] = [
 ];
 
 /// Errors the client library raises itself, before or instead of an answer.
-pub const CLIENT_ERROR_CODES: [&str; 9] = [
+pub const CLIENT_ERROR_CODES: [&str; 10] = [
     "insecure_state_dir",
     "server_proof_invalid",
     "refused",
@@ -142,6 +142,8 @@ pub const CLIENT_ERROR_CODES: [&str; 9] = [
     "read_failed",
     "handshake_timeout",
     "request_timeout",
+    // #1643: the caller's signal ended a listing.
+    "aborted",
 ];
 
 /// The local API codes that refuse before anything is sent to the target device (omo#13483): a
