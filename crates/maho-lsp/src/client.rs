@@ -15,14 +15,16 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 
 /// Waits around document sync and initialization (some servers need them before answering).
+/// `post_open` and `post_diagnostics` are upper bounds: the wait ends as soon as the server
+/// publishes diagnostics for the document.
 #[derive(Clone, Copy, Debug)]
 pub struct ClientTimings {
     /// After a spawned server's connection closes: for its exit to be observed and then its stderr
     /// to drain, at most (one budget for both).
     pub startup_probe: Duration,
-    /// After the first `didOpen` of a document.
+    /// After the first `didOpen` of a document, at most.
     pub post_open: Duration,
-    /// Before asking for diagnostics.
+    /// Before asking for diagnostics, at most.
     pub post_diagnostics: Duration,
 }
 
@@ -103,6 +105,8 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 struct Document {
     version: i64,
     text: String,
+    /// The connection's publish sequence number when this text was sent.
+    synced_at: u64,
 }
 
 /// A started language server.
@@ -115,6 +119,8 @@ pub struct LspClient {
     stderr: Arc<Mutex<VecDeque<String>>>,
     documents: tokio::sync::Mutex<HashMap<String, Document>>,
     pull_errors: Mutex<Vec<String>>,
+    /// The server announced a `diagnosticProvider` (pull diagnostics) in `initialize`.
+    pull_diagnostics: Mutex<bool>,
     via_daemon: Mutex<bool>,
 }
 
@@ -129,6 +135,7 @@ impl LspClient {
             stderr: Arc::default(),
             documents: tokio::sync::Mutex::default(),
             pull_errors: Mutex::default(),
+            pull_diagnostics: Mutex::new(false),
             via_daemon: Mutex::new(false),
         }
     }
@@ -449,8 +456,12 @@ impl LspClient {
         // whether the server died and 300 ms after `initialized`; this port sends `initialize` at
         // once, reports a server that dies before answering it from its observed exit, and does
         // not settle (requests after `initialized` are ordered behind it on the same stream).
-        self.send_request("initialize", Some(params), Self::startup_exit_error)
+        let initialized = self
+            .send_request("initialize", Some(params), Self::startup_exit_error)
             .await?;
+        *lock(&self.pull_diagnostics) = initialized
+            .pointer("/capabilities/diagnosticProvider")
+            .is_some_and(Value::is_object);
         self.notify("initialized", Some(json!({})));
         self.notify(
             "workspace/didChangeConfiguration",
@@ -461,36 +472,84 @@ impl LspClient {
 
     /// Opens the document, or syncs its current text when it changed since the last sync.
     pub async fn open_file(&self, path: &Path) -> Result<String, LspError> {
+        let (uri, opened) = self.sync_file(path).await?;
+        if opened {
+            self.await_published(&uri, self.timings.post_open).await;
+        }
+        Ok(uri)
+    }
+
+    /// Sends `didOpen`, or `didChange` + `didSave` when the text changed; `true` when opened.
+    async fn sync_file(&self, path: &Path) -> Result<(String, bool), LspError> {
         let path = absolute(path);
         let uri = path_to_uri(&path);
-        let text = std::fs::read_to_string(&path)
+        let text = tokio::fs::read_to_string(&path)
+            .await
             .map_err(|error| LspError::Other(format!("{}: {error}", path.display())))?;
         let mut documents = self.documents.lock().await;
-        match documents.get_mut(&uri) {
+        let opened = match documents.get_mut(&uri) {
             None => {
+                let synced_at = self.diagnostics_generation();
                 self.notify(
                     "textDocument/didOpen",
                     Some(json!({"textDocument": {"uri": uri, "languageId": language_id(&dotted_extension(&path)), "version": 1, "text": text}})),
                 );
-                documents.insert(uri.clone(), Document { version: 1, text });
-                drop(documents);
-                if !self.timings.post_open.is_zero() {
-                    tokio::time::sleep(self.timings.post_open).await;
-                }
+                documents.insert(
+                    uri.clone(),
+                    Document {
+                        version: 1,
+                        text,
+                        synced_at,
+                    },
+                );
+                true
             }
-            Some(document) if document.text == text => {}
+            Some(document) if document.text == text => false,
             Some(document) => {
                 document.version += 1;
                 document.text.clone_from(&text);
+                document.synced_at = self.diagnostics_generation();
                 let version = document.version;
                 self.notify("textDocument/didChange", Some(json!({"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": text}]})));
                 self.notify(
                     "textDocument/didSave",
                     Some(json!({"textDocument": {"uri": uri}, "text": text})),
                 );
+                false
             }
+        };
+        Ok((uri, opened))
+    }
+
+    fn diagnostics_generation(&self) -> u64 {
+        lock(&self.connection)
+            .as_ref()
+            .map_or(0, |connection| connection.diagnostics_generation())
+    }
+
+    // PERF-DIVERGENCE(pi-lsp-client src/lsp/client.ts): sleeps a fixed 1000 ms after `didOpen`
+    // and 500 ms before reading diagnostics; this port waits for the server's first publish for
+    // the document since its last sync and keeps those durations only as upper bounds.
+    /// Waits up to `bound` for diagnostics the server publishes for `uri` after its last sync.
+    async fn await_published(&self, uri: &str, bound: Duration) {
+        if bound.is_zero() {
+            return;
         }
-        Ok(uri)
+        let Some((synced_at, version)) = self
+            .documents
+            .lock()
+            .await
+            .get(uri)
+            .map(|document| (document.synced_at, document.version))
+        else {
+            return;
+        };
+        let Ok(connection) = self.connection() else {
+            return;
+        };
+        connection
+            .wait_for_diagnostics(uri, synced_at, version, bound)
+            .await;
     }
 
     async fn position_request(
@@ -585,10 +644,20 @@ impl LspClient {
     }
 
     /// Pull diagnostics (`textDocument/diagnostic`), falling back to the last published ones.
+    /// A server that announced pull diagnostics is asked at once; otherwise the pull waits for the
+    /// server's publish (bounded by `post_open` + `post_diagnostics` on first open).
     pub async fn diagnostics(&self, path: &Path) -> Result<Vec<Diagnostic>, LspError> {
-        let uri = self.open_file(path).await?;
-        if !self.timings.post_diagnostics.is_zero() {
-            tokio::time::sleep(self.timings.post_diagnostics).await;
+        let (uri, opened) = self.sync_file(path).await?;
+        let push_bound = if opened {
+            self.timings
+                .post_open
+                .saturating_add(self.timings.post_diagnostics)
+        } else {
+            self.timings.post_diagnostics
+        };
+        let pulls = *lock(&self.pull_diagnostics);
+        if !pulls {
+            self.await_published(&uri, push_bound).await;
         }
         match self
             .request(
@@ -613,6 +682,9 @@ impl LspClient {
                     lock(&self.pull_errors).push(error.to_string());
                 }
             }
+        }
+        if pulls {
+            self.await_published(&uri, push_bound).await;
         }
         Ok(self.connection()?.stored_diagnostics(&uri))
     }
@@ -687,6 +759,234 @@ pub fn absolute(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wait bound no test reaches: a call that runs into it fails the outer 30 s timeout.
+    const UNREACHED: Duration = Duration::from_secs(600);
+
+    fn publish(uri: &Value, version: i64, message: &str) -> Value {
+        let range =
+            json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}});
+        json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": version, "diagnostics": [{"range": range, "message": message, "severity": 1}]}})
+    }
+
+    fn pull_capable(id: &Value) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "result": {"capabilities": {"diagnosticProvider": {"interFileDependencies": false, "workspaceDiagnostics": false}}}})
+    }
+
+    /// A language server on an in-memory pipe: `answer` maps every message the client sends to
+    /// the frames written back, in order.
+    fn fake_server(
+        mut answer: impl FnMut(&Value) -> Vec<Value> + Send + 'static,
+    ) -> Arc<Connection> {
+        use crate::rpc::{read_frame, write_frame};
+
+        let (client_side, server_side) = tokio::io::duplex(1 << 16);
+        let (client_read, client_write) = tokio::io::split(client_side);
+        let (server_read, mut server_write) = tokio::io::split(server_side);
+        tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(server_read);
+            while let Ok(Some(body)) = read_frame(&mut reader).await {
+                let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+                    continue;
+                };
+                for reply in answer(&message) {
+                    if write_frame(&mut server_write, reply.to_string().as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        });
+        Connection::start(client_read, client_write)
+    }
+
+    /// A push-only server: `initialize` announces no pull provider, every other request is
+    /// unknown, and every `didOpen` is answered by one published error for that document.
+    fn push_only(message: &Value) -> Vec<Value> {
+        match (message["method"].as_str(), message.get("id")) {
+            (Some("initialize"), Some(id)) => {
+                vec![json!({"jsonrpc": "2.0", "id": id, "result": {"capabilities": {}}})]
+            }
+            (Some(_), Some(id)) => {
+                vec![
+                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}}),
+                ]
+            }
+            (Some("textDocument/didOpen"), None) => {
+                vec![publish(&message["params"]["textDocument"]["uri"], 1, "bad")]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn source_file(dir: &Path) -> PathBuf {
+        let file = dir.join("a.zig");
+        std::fs::write(&file, "x\n").expect("source");
+        file
+    }
+
+    /// A client whose `post_open` and `post_diagnostics` bounds are never reached.
+    async fn initialized_client(dir: &Path, connection: Arc<Connection>) -> LspClient {
+        let timings = ClientTimings {
+            startup_probe: Duration::ZERO,
+            post_open: UNREACHED,
+            post_diagnostics: UNREACHED,
+        };
+        let client = LspClient::with_connection(
+            dir.to_path_buf(),
+            ResolvedServer::new("fake", &["fake"], &[".zig"]),
+            timings,
+            connection,
+        );
+        client.initialize().await.expect("initialize");
+        client
+    }
+
+    async fn diagnostic_messages(client: &LspClient, file: &Path, call: &str) -> Vec<String> {
+        tokio::time::timeout(Duration::from_secs(30), client.diagnostics(file))
+            .await
+            .unwrap_or_else(|_| panic!("{call}: diagnostics wait for the bounds"))
+            .expect("diagnostics")
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
+            .collect()
+    }
+
+    // The fixed waits around `didOpen` and the diagnostics read are only upper bounds: a server
+    // that publishes at once is reported at once, on first open and again when unchanged.
+    #[tokio::test]
+    async fn given_a_server_that_publishes_promptly_when_asking_for_diagnostics_then_the_bounds_are_not_waited()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = source_file(dir.path());
+        let client = initialized_client(dir.path(), fake_server(push_only)).await;
+
+        for call in ["first open", "unchanged"] {
+            assert_eq!(
+                diagnostic_messages(&client, &file, call).await,
+                ["bad"],
+                "{call}"
+            );
+        }
+    }
+
+    // A server that announced `diagnosticProvider` is pulled at once instead of waiting for a
+    // publish that never comes.
+    #[tokio::test]
+    async fn given_a_pull_server_that_never_publishes_when_asking_for_diagnostics_then_the_pull_answers_at_once()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = source_file(dir.path());
+        let server = fake_server(
+            |message| match (message["method"].as_str(), message.get("id")) {
+                (Some("initialize"), Some(id)) => vec![pull_capable(id)],
+                (Some("textDocument/diagnostic"), Some(id)) => {
+                    let range = json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}});
+                    vec![
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"kind": "full", "items": [{"range": range, "message": "pulled", "severity": 1}]}}),
+                    ]
+                }
+                _ => push_only(message)
+                    .into_iter()
+                    .filter(|reply| reply.get("id").is_some())
+                    .collect(),
+            },
+        );
+        let client = initialized_client(dir.path(), server).await;
+
+        assert_eq!(
+            diagnostic_messages(&client, &file, "pull").await,
+            ["pulled"]
+        );
+    }
+
+    // When the announced pull fails, the published diagnostics are still read once they arrive.
+    #[tokio::test]
+    async fn given_a_pull_server_whose_pull_fails_when_asking_for_diagnostics_then_the_publish_is_read()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = source_file(dir.path());
+        let server = fake_server(
+            |message| match (message["method"].as_str(), message.get("id")) {
+                (Some("initialize"), Some(id)) => vec![pull_capable(id)],
+                (Some("textDocument/diagnostic"), Some(id)) => {
+                    vec![
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "internal error"}}),
+                    ]
+                }
+                _ => push_only(message),
+            },
+        );
+        let client = initialized_client(dir.path(), server).await;
+
+        assert_eq!(
+            diagnostic_messages(&client, &file, "pull fallback").await,
+            ["bad"]
+        );
+    }
+
+    // After an edit the wait is for the new document version: a late publish for the old version
+    // keeps it parked, and the publish for the new version ends it without the bound.
+    #[tokio::test]
+    async fn given_an_edited_file_when_a_stale_version_is_published_first_then_only_the_new_version_ends_the_wait()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = source_file(dir.path());
+        let (stale_read, stale_seen) = tokio::sync::oneshot::channel::<()>();
+        let mut stale_read = Some(stale_read);
+        let mut edited_uri = Value::Null;
+        let server = fake_server(move |message| {
+            match (message["method"].as_str(), message.get("id")) {
+                (Some("textDocument/didChange"), None) => {
+                    edited_uri = message["params"]["textDocument"]["uri"].clone();
+                    // The client answers this request only after it has read the stale publish.
+                    vec![
+                        publish(&edited_uri, 1, "stale"),
+                        json!({"jsonrpc": "2.0", "id": "after-stale", "method": "workspace/configuration", "params": {"items": []}}),
+                    ]
+                }
+                (None, Some(id)) if id.as_str() == Some("after-stale") => {
+                    if let Some(stale_read) = stale_read.take() {
+                        stale_read
+                            .send(())
+                            .expect("the test waits for the stale publish");
+                    }
+                    Vec::new()
+                }
+                (Some("test/publishFresh"), None) => vec![publish(&edited_uri, 2, "fresh")],
+                _ => push_only(message),
+            }
+        });
+        let client = initialized_client(dir.path(), Arc::clone(&server)).await;
+        assert_eq!(
+            diagnostic_messages(&client, &file, "first open").await,
+            ["bad"]
+        );
+
+        std::fs::write(&file, "y\n").expect("edit");
+        let mut edited = std::pin::pin!(client.diagnostics(&file));
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                biased;
+                _ = &mut edited => panic!("the stale version 1 publish ended the wait"),
+                seen = stale_seen => seen.expect("the stale publish reaches the client"),
+            }
+        })
+        .await
+        .expect("the server publishes the stale version");
+        assert!(server.notify("test/publishFresh", None));
+        let diagnostics = tokio::time::timeout(Duration::from_secs(30), edited)
+            .await
+            .expect("the version 2 publish ends the wait without the bound")
+            .expect("diagnostics");
+        let messages: Vec<String> = diagnostics
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
+            .collect();
+        assert_eq!(messages, ["fresh"]);
+    }
 
     fn spawn_path(server: ResolvedServer, root: &Path) -> Vec<PathBuf> {
         let client = LspClient::new(root.to_path_buf(), server, ClientTimings::immediate());

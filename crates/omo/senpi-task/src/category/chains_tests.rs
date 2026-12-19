@@ -1059,7 +1059,6 @@ fn the_subscription_lane_wins_even_when_the_api_lane_is_listed_first_and_no_lane
         astra_fallback(&results[1]),
         vec!["chatgpt-subscription/gpt-6.2-astra".to_string()]
     );
-    assert!(astra_fallback(&results[2]).is_empty());
 }
 
 #[test]

@@ -616,7 +616,7 @@ async fn run_output_tool(
             .and_then(Value::as_u64)
             .map(Duration::from_millis);
         manager
-            .wait(id, Some(shared.settings.wait_for(requested)))
+            .wait_for_reader(id, Some(shared.settings.wait_for(requested)))
             .await
     } else {
         manager.get(id)
@@ -1047,9 +1047,132 @@ impl Extension for TaskExtension {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::AgentSource;
+    use crate::agents::{AgentSource, bundled_agents};
+    use crate::models::ModelChoice;
     use crate::runner::{BoxFuture, RunOutcome, RunSpec};
+    use std::future::Future;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Writes `echo:<prompt>` once the test opens the gate.
+    struct GatedRunner {
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl TaskRunner for GatedRunner {
+        fn run<'a>(
+            &'a self,
+            spec: &'a RunSpec,
+            _cancel: CancelToken,
+            on_start: Box<dyn FnOnce(Option<u32>) + Send + 'a>,
+        ) -> BoxFuture<'a, RunOutcome> {
+            Box::pin(async move {
+                on_start(Some(1));
+                self.gate.acquire().await.expect("gate permit").forget();
+                std::fs::write(&spec.output_path, format!("echo:{}", spec.prompt)).expect("output");
+                RunOutcome {
+                    exit_code: Some(0),
+                    ..RunOutcome::default()
+                }
+            })
+        }
+    }
+
+    fn text_of(result: &ToolResult) -> String {
+        result
+            .content
+            .iter()
+            .map(|content| match content {
+                ToolContent::Text { text, .. } => text.clone(),
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    /// `task_output` with `wait` returns the result itself and suppresses the message delivery;
+    /// without `wait` the result is delivered as a message when the run settles.
+    #[tokio::test]
+    async fn task_output_wait_suppresses_only_the_result_it_returns() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let extension = TaskExtension {
+            agent_dir: Some(dir.path().join("agent")),
+            runner: Arc::new(GatedRunner {
+                gate: Arc::clone(&gate),
+            }),
+            available_models: Arc::new(Vec::<String>::new),
+            isolation: None,
+            observers: Vec::new(),
+            hooks: HookChain::default(),
+            addons: Vec::new(),
+            project_trusted: true,
+        };
+        let view = json!({"task": {"state_dir": dir.path().join("state")}});
+        let scope = TaskScope::detached(extension, dir.path().to_path_buf(), "session", view);
+        let manager = scope.manager();
+        let delivered: Arc<Mutex<Vec<String>>> = Arc::default();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let sink = Arc::clone(&delivered);
+        let signal = Arc::clone(&notify);
+        manager.set_on_settled(Some(Arc::new(move |record, _| {
+            lock(&sink).push(record.id.clone());
+            signal.notify_one();
+        })));
+        let request = SpawnRequest {
+            agent: bundled_agents().remove(0),
+            task: "read by task_output".to_owned(),
+            context: None,
+            name: Some("Job".into()),
+            choice: ModelChoice {
+                model: Some("p/m".into()),
+                ..ModelChoice::default()
+            },
+            cwd: dir.path().to_path_buf(),
+            background: true,
+            isolated: false,
+            group: None,
+            pane: None,
+            quiet: false,
+            owner_session: None,
+            root_session: None,
+        };
+        let read = manager.start(request.clone()).expect("start").id;
+        let output = run_output_tool(
+            Arc::clone(&scope.shared),
+            json!({"id": read, "wait": true}),
+            (*scope.info).clone(),
+        );
+        tokio::pin!(output);
+        // Poll once so the waiting call registered its reader before the run may settle.
+        std::future::poll_fn(|cx| {
+            assert!(output.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        gate.add_permits(1);
+        let result = output.await.expect("task_output");
+        let text = text_of(&result);
+        assert!(text.contains("status=\"completed\""), "{text}");
+        assert_eq!(
+            result.details,
+            Some(json!({"id": read, "status": "completed"}))
+        );
+        assert!(lock(&delivered).is_empty(), "{:?}", lock(&delivered));
+
+        let unread = manager.start(request).expect("start").id;
+        let result = run_output_tool(
+            Arc::clone(&scope.shared),
+            json!({"id": unread}),
+            (*scope.info).clone(),
+        )
+        .await
+        .expect("task_output");
+        assert!(text_of(&result).contains("still"), "{}", text_of(&result));
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), notify.notified())
+            .await
+            .expect("delivery");
+        assert_eq!(*lock(&delivered), [unread]);
+    }
 
     struct IdleRunner;
 

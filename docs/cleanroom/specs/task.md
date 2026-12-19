@@ -66,7 +66,9 @@ left empty; categories are user-configured).
   envelopes in order; background items return their id immediately and their envelope is later
   delivered to the session as a custom message (`task-result`, follow-up, triggers a turn).
 - `task_output {id, wait?, timeout_ms?}`: envelope of a settled task or its status line; `wait`
-  is clamped to `task.wait.{min,max}_ms` (default `task.wait.default_ms`).
+  is clamped to `task.wait.{min,max}_ms` (default `task.wait.default_ms`). A background run that
+  settles while a `wait` call is waiting on it is not also delivered as a message: that call
+  returns the result as its tool result, so a message would show the parent the same result twice.
 - `task_list {}`; `task_resume {id, prompt?, background?}` (not while active); `task_cancel {id}`
   (a run owned elsewhere is signalled by pid).
 - `/tasks` command: the list as a notification.
