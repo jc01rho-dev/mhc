@@ -17,6 +17,55 @@ async fn run_bounded_quit_cleanup_within<F: std::future::Future>(
     tokio::time::timeout(cap, work).await.is_ok()
 }
 
+/// senpi `endActiveRunWithinQuitBudget` (senpi#5753, senpi#8708): abort the active run, waiting at most `budget_ms`,
+/// and when the budget runs out first and the process exits, persist the message ends the held run already produced
+/// (`AgentSession::persist_pending_message_ends`) before `session_shutdown` runs. Arming the budget first makes the
+/// abort count against the same total the shutdown handlers share, so a turn an extension holds cannot delay the
+/// quit past it. `budget_ms` of 0 disables the budget and waits for the abort.
+async fn end_active_run_within_quit_budget(
+    session: &maho_core::agent_session::AgentSession,
+    budget_ms: u64,
+    process_exit: bool,
+) {
+    end_active_run_within_quit_budget_with(
+        budget_ms,
+        process_exit,
+        async {
+            session.arm_quit_budget_for_process_exit().await;
+        },
+        async {
+            session.abort().await;
+        },
+        || {
+            session.persist_pending_message_ends();
+        },
+    )
+    .await;
+}
+
+async fn end_active_run_within_quit_budget_with(
+    budget_ms: u64,
+    process_exit: bool,
+    arm_quit_budget: impl std::future::Future<Output = ()>,
+    abort: impl std::future::Future<Output = ()>,
+    persist_pending_message_ends: impl FnOnce(),
+) {
+    if process_exit {
+        arm_quit_budget.await;
+    }
+    if budget_ms == 0 {
+        abort.await;
+        return;
+    }
+    tokio::pin!(abort);
+    let ended = tokio::time::timeout(std::time::Duration::from_millis(budget_ms), &mut abort)
+        .await
+        .is_ok();
+    if !ended && process_exit {
+        persist_pending_message_ends();
+    }
+}
+
 /// Auth problems for a run's diagnostics (senpi `collectAuthDiagnostics`). Each credential notice
 /// appears once per process; with `persist_seen` it is also recorded as seen, so later runs stay quiet
 /// until the problem changes (senpi#3486).
@@ -618,11 +667,15 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
     );
     let reload_widget_sender = widget_sender.clone();
     let task_parent = Arc::new(std::sync::OnceLock::new());
+    // One MCP registry for this process: the startup runtime and every runtime a session
+    // replacement or reload rebuilds lease from it, and only a quit or a reload disposes it.
+    let mcp_registry = super::default_extensions::McpRegistryBinding::session_owned();
     // Builtins with the OAuth provider lanes, filtered by the builtin-extension settings selection.
     let base_factories = indicator.during_surface_write(|| {
-        super::default_extensions::assembled_factories(
+        super::default_extensions::assembled_factories_with_mcp_registry(
             widget_sender,
             task_parent.clone(),
+            mcp_registry.clone(),
             &settings,
             std::path::Path::new(&session_cwd),
             &agent_dir,
@@ -965,7 +1018,7 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
         .set_extension_runtime_factory(super::default_extensions::reloading_runtime_factory(
             reload_widget_sender,
             task_parent.clone(),
-            None,
+            mcp_registry,
             trust_config.resolved_extension_paths(),
             parsed.no_extensions,
             reload_session_profile,
@@ -1328,6 +1381,13 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
     let quit_cleanup_cap =
         std::time::Duration::from_millis(quit_budget_ms).saturating_add(QUIT_TEARDOWN_GRACE);
     let quit_cleanup = async {
+        // senpi `dispose({ processExit: true, endActiveRun: true })` (interactive-mode.ts): a person's quit ends the
+        // active run within the same quit budget the handlers share, and a quit that outlives it persists the message
+        // ends that run already produced before shutdown (senpi#8708). An RPC host closes its session through its own
+        // bounded abort, so it is left alone here.
+        if matches!(mode, AppMode::Interactive) {
+            end_active_run_within_quit_budget(&session, quit_budget_ms, true).await;
+        }
         session.emit_session_shutdown_for_quit(true).await;
         session.dispose().await;
         session.wait_for_tool_child_closed().await;
@@ -1756,5 +1816,91 @@ mod quit_cleanup_tests {
         assert!(
             super::spawn_startup_retention_prune(Some(0.5), None, "unused".into(), |_| {}).is_err()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn end_active_run_arms_budget_and_persists_only_on_process_exit_overrun() {
+        let events = std::sync::Mutex::new(Vec::<&'static str>::new());
+        super::end_active_run_within_quit_budget_with(
+            50,
+            true,
+            async {
+                events.lock().expect("events").push("arm");
+            },
+            async {
+                events.lock().expect("events").push("abort_start");
+                std::future::pending::<()>().await;
+            },
+            || {
+                events.lock().expect("events").push("persist");
+            },
+        )
+        .await;
+        assert_eq!(
+            *events.lock().expect("events"),
+            ["arm", "abort_start", "persist"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn end_active_run_skips_persist_when_abort_finishes_within_budget() {
+        let events = std::sync::Mutex::new(Vec::<&'static str>::new());
+        super::end_active_run_within_quit_budget_with(
+            50,
+            true,
+            async {
+                events.lock().expect("events").push("arm");
+            },
+            async {
+                events.lock().expect("events").push("abort_done");
+            },
+            || {
+                events.lock().expect("events").push("persist");
+            },
+        )
+        .await;
+        assert_eq!(*events.lock().expect("events"), ["arm", "abort_done"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn end_active_run_does_not_arm_or_persist_when_not_exiting_process() {
+        let events = std::sync::Mutex::new(Vec::<&'static str>::new());
+        super::end_active_run_within_quit_budget_with(
+            50,
+            false,
+            async {
+                events.lock().expect("events").push("arm");
+            },
+            async {
+                events.lock().expect("events").push("abort_start");
+                std::future::pending::<()>().await;
+            },
+            || {
+                events.lock().expect("events").push("persist");
+            },
+        )
+        .await;
+        assert_eq!(*events.lock().expect("events"), ["abort_start"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn end_active_run_with_zero_budget_waits_for_abort_without_timeout() {
+        let events = std::sync::Mutex::new(Vec::<&'static str>::new());
+        super::end_active_run_within_quit_budget_with(
+            0,
+            true,
+            async {
+                events.lock().expect("events").push("arm");
+            },
+            async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                events.lock().expect("events").push("abort_done");
+            },
+            || {
+                events.lock().expect("events").push("persist");
+            },
+        )
+        .await;
+        assert_eq!(*events.lock().expect("events"), ["arm", "abort_done"]);
     }
 }
