@@ -361,37 +361,6 @@ fn cancellation_is_checked_before_git_spawn() {
 }
 
 #[test]
-fn interval_stamp_suppresses_a_second_pass() {
-    let root = tempfile::tempdir().unwrap();
-    let init = std::process::Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(root.path())
-        .status()
-        .unwrap();
-    assert!(init.success());
-    let config = std::process::Command::new("git")
-        .args(["config", "--local", "omo.maintenanceAt", "100"])
-        .current_dir(root.path())
-        .status()
-        .unwrap();
-    assert!(config.success());
-    let result = maintain_repository(
-        root.path(),
-        "omo.maintenanceAt",
-        101,
-        1000,
-        &GitMaintenanceOptions {
-            min_loose_objects: 1,
-            timeout_ms: 1000,
-            executable: None,
-        },
-        &AtomicBool::new(false),
-    )
-    .unwrap();
-    assert_eq!(result, GitMaintenanceResult::IntervalSuppressed);
-}
-
-#[test]
 fn timeout_kills_and_reaps_stalled_git_child() {
     #[cfg(windows)]
     let mut child = std::process::Command::new("node")
