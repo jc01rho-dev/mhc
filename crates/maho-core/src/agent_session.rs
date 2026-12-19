@@ -1058,6 +1058,8 @@ struct AgentSessionState {
     /// The retry controller's spent accounts, copied wherever it notes or clears one, so the synchronous
     /// compaction-model resolver reads them without contending for the controller's async lock.
     spent_accounts: crate::retry_fallback::unusable::SpentAccounts,
+    /// senpi `_runLimitResets` / `_runLimitFailure` / `_runFallbackExhausted`.
+    run_limit: crate::retry_fallback::run_limit::RunLimit,
     compaction_abort_controller: Option<crate::compaction::lifecycle::CompactionAbortController>,
     /// senpi `_autoCompactionAbortController`: the active controller belongs to post-turn auto compaction.
     auto_compaction_owned: bool,
@@ -5570,6 +5572,7 @@ impl AgentSession {
             compaction_model_fallback_notice: None,
             fallback_unavailable_emitted: false,
             spent_accounts: Default::default(),
+            run_limit: Default::default(),
             compaction_abort_controller: None,
             auto_compaction_owned: false,
             compaction_signal_bridge: None,
@@ -6185,6 +6188,12 @@ impl AgentSession {
             && let Some(assistant) = message.as_assistant()
         {
             self.emit_server_fallback_aborted(assistant);
+            // senpi agent-session.ts:4847: a provider error records its limit reset and marks a limited run.
+            if assistant.stop_reason == StopReason::Error && !Self::is_local_failure(assistant) {
+                self.state()
+                    .run_limit
+                    .observe_provider_error(assistant, maho_ai::utils::diagnostics::now_ms());
+            }
             // senpi agent-session.ts:4086: billing/quota exhaustion and account limits make the entry (or the
             // whole account) unusable for this session, whether or not the chain has a candidate left.
             let error_message = assistant.error_message.as_deref();
