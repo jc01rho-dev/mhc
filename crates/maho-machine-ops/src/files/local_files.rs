@@ -7,7 +7,7 @@
 use std::fs::Metadata;
 use std::future::Future;
 use std::io::{self, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -428,12 +428,24 @@ impl LocalFileOps {
     }
 }
 
-fn glob_base_dir(absolute: bool, fixed: &[&str], cwd: &Path) -> PathBuf {
-    let mut joined = fixed.join("/");
-    if absolute && (joined.is_empty() || (cfg!(windows) && joined.ends_with(':'))) {
-        joined.push('/');
+fn pattern_anchor_len(pattern: &str) -> usize {
+    let mut len = 0;
+    for component in Path::new(pattern).components() {
+        match component {
+            Component::Prefix(prefix) => len += prefix.as_os_str().len(),
+            Component::RootDir => return len + 1,
+            _ => break,
+        }
     }
-    resolve(cwd, Path::new(&joined))
+    len
+}
+
+fn glob_base_dir(anchor: &str, fixed: &[&str], cwd: &Path) -> PathBuf {
+    let mut base = PathBuf::from(anchor);
+    for segment in fixed.iter().filter(|segment| !segment.is_empty()) {
+        base.push(segment);
+    }
+    resolve(cwd, &base)
 }
 
 /// Split a glob pattern into the directory its fixed leading segments name (resolved against `cwd`) and
@@ -441,7 +453,13 @@ fn glob_base_dir(absolute: bool, fixed: &[&str], cwd: &Path) -> PathBuf {
 /// before its last segment; one ending in a separator lists that directory like `*`. `None` when `..`
 /// follows a wildcard: where that lands is known only after matching.
 fn split_glob_base(pattern: &str, cwd: &Path) -> Option<(PathBuf, String)> {
-    let segments: Vec<&str> = pattern.split(['/', '\\']).collect();
+    let anchor_len = if is_absolute_pattern(pattern) {
+        pattern_anchor_len(pattern)
+    } else {
+        0
+    };
+    let (anchor, relative) = pattern.split_at(anchor_len);
+    let segments: Vec<&str> = relative.split(['/', '\\']).collect();
     let first_glob = segments
         .iter()
         .position(|segment| segment.contains(GLOB_SYNTAX));
@@ -450,7 +468,7 @@ fn split_glob_base(pattern: &str, cwd: &Path) -> Option<(PathBuf, String)> {
     if rest.contains(&"..") {
         return None;
     }
-    let base = glob_base_dir(is_absolute_pattern(pattern), fixed, cwd);
+    let base = glob_base_dir(anchor, fixed, cwd);
     let rest = rest.join("/");
     if rest.is_empty() {
         return Some((base, "*".to_owned()));
