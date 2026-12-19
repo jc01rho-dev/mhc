@@ -4495,6 +4495,501 @@ fn park_idle_child_memory_spills_resident_store_and_rehydrates_on_read() {
     assert_eq!(user_message_text(&rehydrated[0]), large_user);
 }
 
+fn usage_assistant(stop_reason: &str, total: u64, call_id: Option<&str>) -> AgentMessage {
+    let mut content = vec![json!({ "type": "text", "text": "reply ".repeat(40) })];
+    if let Some(id) = call_id {
+        content.push(json!({
+            "type": "toolCall",
+            "id": id,
+            "name": "bash",
+            "arguments": { "command": "QUJD".repeat(200) }
+        }));
+    }
+    let usage = maho_ai::types::Usage {
+        input: total,
+        total_tokens: total,
+        ..Default::default()
+    };
+    session_message_from_value(json!({
+        "role": "assistant",
+        "content": content,
+        "api": "faux",
+        "provider": "faux",
+        "model": "faux-1",
+        "usage": usage,
+        "stopReason": stop_reason,
+        "timestamp": 2
+    }))
+    .expect("assistant message")
+}
+
+fn tool_result(call_id: &str, text: &str) -> AgentMessage {
+    session_message_from_value(json!({
+        "role": "toolResult",
+        "toolCallId": call_id,
+        "toolName": "bash",
+        "content": [{ "type": "text", "text": text }],
+        "isError": false,
+        "timestamp": 3
+    }))
+    .expect("tool result")
+}
+
+/// Every shape `estimate_context_tokens` treats differently: kept and failed tool calls, a failed
+/// turn's usage, a zero usage, images, messages after the newest usage, and `excludeFromContext`
+/// messages before and after it.
+fn context_estimate_transcript(large: &str) -> Vec<AgentMessage> {
+    let excluded_bash = |timestamp: i64| {
+        session_message_from_value(json!({
+            "role": "bashExecution",
+            "command": "ls",
+            "output": "listing ".repeat(400),
+            "cancelled": false,
+            "truncated": false,
+            "excludeFromContext": true,
+            "timestamp": timestamp
+        }))
+        .expect("bash execution")
+    };
+    let image_user = session_message_from_value(json!({
+        "role": "user",
+        "content": [
+            { "type": "text", "text": "look" },
+            { "type": "image", "data": "aGVsbG8=".repeat(300), "mimeType": "image/png" }
+        ],
+        "timestamp": 1
+    }))
+    .expect("image user");
+    vec![
+        make_user_message("start", None, None),
+        excluded_bash(1),
+        usage_assistant("toolUse", 900, Some("kept")),
+        tool_result("kept", "kept output"),
+        usage_assistant("error", 5_000, Some("failed")),
+        tool_result("failed", &"failed output ".repeat(100)),
+        image_user,
+        usage_assistant("stop", 0, None),
+        usage_assistant("aborted", 7_000, Some("kept")),
+        tool_result("kept", "second kept output"),
+        make_user_message(large, None, None),
+        usage_assistant("stop", 1_200, None),
+        tool_result("orphan", "no call declared this"),
+        excluded_bash(4),
+        make_user_message(large, None, None),
+    ]
+}
+
+#[test]
+fn the_in_place_context_estimate_matches_the_estimate_over_the_whole_transcript() {
+    let session = test_session();
+    let messages = context_estimate_transcript(&"q".repeat(4 * 1024));
+    // Every prefix: no usage yet, usage last, failed turns before and after the newest usage.
+    for length in 0..=messages.len() {
+        session.agent.set_messages(messages[..length].to_vec());
+        assert_eq!(
+            session.estimate_runtime_context_tokens(),
+            crate::compaction::estimate_context_tokens(&session.runtime_context_values()).tokens,
+            "prefix of {length} messages"
+        );
+    }
+}
+
+#[test]
+fn the_in_place_context_estimate_hydrates_a_tokenized_transcript_like_the_full_one() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let session = test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
+    let large = "z".repeat(40 * 1024);
+    session
+        .agent
+        .set_messages(context_estimate_transcript(&large));
+    let untokenized = session.estimate_runtime_context_tokens();
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    store.externalize_string(&large);
+    store.spill_resident();
+    session.release_idle_runtime_messages();
+    assert!(
+        session.agent.with_messages(|messages| {
+            user_message_text(messages.last().expect("last"))
+                .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+        }),
+        "the trailing message must be tokenized for this test to exercise hydration"
+    );
+    assert_eq!(
+        session.estimate_runtime_context_tokens(),
+        crate::compaction::estimate_context_tokens(&session.runtime_context_values()).tokens
+    );
+    assert_eq!(session.estimate_runtime_context_tokens(), untokenized);
+}
+
+/// Print mode's exit reads `last_runtime_assistant` instead of scanning `messages()`: both pick
+/// the same message, aborted and errored ones included, after an idle spill and in a parked child.
+#[test]
+fn last_runtime_assistant_matches_the_messages_scan() {
+    let scan = |session: &AgentSession| {
+        session
+            .messages()
+            .iter()
+            .rev()
+            .find_map(AgentMessage::as_assistant)
+            .cloned()
+    };
+    let assistant_value = |text: &str, stop_reason: &str, timestamp: u64| {
+        json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": text }],
+            "api": "faux",
+            "provider": "faux",
+            "model": "faux-1",
+            "usage": maho_ai::types::Usage::default(),
+            "stopReason": stop_reason,
+            "errorMessage": (stop_reason != "stop").then_some("boom"),
+            "timestamp": timestamp
+        })
+    };
+    let assistant = |text: &str, stop_reason: &str, timestamp: u64| {
+        session_message_from_value(assistant_value(text, stop_reason, timestamp))
+            .expect("assistant message")
+    };
+    let failed = |message: &maho_ai::types::AssistantMessage| {
+        matches!(
+            message.stop_reason,
+            maho_ai::types::StopReason::Error | maho_ai::types::StopReason::Aborted
+        )
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let session = test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
+    session
+        .agent
+        .set_messages(vec![make_user_message("only", None, None)]);
+    assert_eq!(session.last_runtime_assistant(), None);
+    assert_eq!(scan(&session), None);
+
+    for stop_reason in ["stop", "aborted", "error"] {
+        session.agent.set_messages(vec![
+            make_user_message("q", None, None),
+            assistant("first", "stop", 1),
+            assistant("last", stop_reason, 2),
+            make_user_message("tail", None, None),
+        ]);
+        let latest = session.last_runtime_assistant().expect("an assistant");
+        assert_eq!(Some(&latest), scan(&session).as_ref(), "{stop_reason}");
+        assert_eq!(failed(&latest), stop_reason != "stop", "{stop_reason}");
+    }
+
+    let large = "r".repeat(40 * 1024);
+    let spilled = assistant(&large, "error", 3);
+    session.agent.set_messages(vec![
+        make_user_message("q", None, None),
+        spilled.clone(),
+        make_user_message("tail", None, None),
+    ]);
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    store.externalize_string(&large);
+    store.spill_resident();
+    session.release_idle_runtime_messages();
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    let latest = session.last_runtime_assistant();
+    assert_eq!(latest, scan(&session));
+    assert_eq!(
+        latest.as_ref(),
+        spilled.as_assistant(),
+        "hydrated like the scan"
+    );
+
+    let parked_dir = tempfile::tempdir().expect("tempdir");
+    let parked_path = parked_dir.path().to_str().expect("utf8 dir").to_owned();
+    let mut manager = SessionManager::create("/workspace", Some(&parked_path), None);
+    manager.append_message(json!({
+        "role": "user",
+        "content": [{ "type": "text", "text": "u".repeat(48 * 1024) }],
+        "timestamp": 1
+    }));
+    manager.append_message(assistant_value(&"a".repeat(24 * 1024), "aborted", 2));
+    let parked = test_session_with_manager(manager);
+    parked.rebuild_session_context().expect("rebuild context");
+    parked.park_idle_child_memory();
+    assert!(parked.agent.state().messages().is_empty());
+    let latest = parked.last_runtime_assistant().expect("an assistant");
+    assert_eq!(Some(&latest), scan(&parked).as_ref());
+    assert!(failed(&latest));
+}
+
+#[test]
+fn idle_release_keeps_the_cached_context_usage_instead_of_rehydrating_the_transcript() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "x".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    let cached = session.get_context_usage();
+    assert!(cached.is_some());
+
+    session.release_idle_runtime_messages();
+    assert!(
+        raw_first_user_text(&session)
+            .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+    );
+
+    // With the blobs gone, a recomputed usage can only count the tokens' own text; matching the
+    // usage from before the release shows the footer read reused it without hydrating anything.
+    let blobs = session
+        .with_session_manager(|manager| manager.resident_store().resolved_blobs_dir())
+        .expect("blobs dir");
+    std::fs::remove_dir_all(&blobs).expect("remove blobs");
+    assert_eq!(session.get_context_usage(), cached);
+    assert_ne!(
+        session.compute_context_usage(test_model().context_window),
+        cached,
+        "control: a recompute without the blobs differs"
+    );
+}
+
+#[tokio::test]
+async fn offloaded_idle_release_tokenizes_like_the_inline_release() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "o".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+
+    let start = session.begin_idle_release();
+    session
+        .release_idle_runtime_messages_offloaded(start, || true)
+        .await;
+
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert!(
+        raw_first_user_text(&session)
+            .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+    );
+    assert_eq!(user_message_text(&session.messages()[0]), large);
+}
+
+#[tokio::test]
+async fn offloaded_idle_release_is_discarded_once_the_session_is_no_longer_idle() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "r".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+
+    let start = session.begin_idle_release();
+    session
+        .release_idle_runtime_messages_offloaded(start, || false)
+        .await;
+
+    assert!(!session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(raw_first_user_text(&session), large);
+}
+
+#[tokio::test]
+async fn offloaded_idle_release_never_overwrites_a_transcript_that_changed_meanwhile() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "m".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    // A turn's message lands between the release's transcript read and its commit.
+    let writer = session.clone();
+    IDLE_RELEASE_BEFORE_COMMIT.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            writer
+                .agent
+                .set_messages(vec![make_user_message("moved on", None, None)]);
+        }));
+    });
+
+    let start = session.begin_idle_release();
+    session
+        .release_idle_runtime_messages_offloaded(start, || true)
+        .await;
+
+    assert!(!session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(raw_first_user_text(&session), "moved on");
+}
+
+#[tokio::test]
+async fn offloaded_idle_release_parks_nothing_once_a_run_started_or_a_park_moved_the_generation() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "p".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    // A resident string only a spill would move to the blob directory.
+    store.externalize_string(&"f".repeat(40 * 1024));
+    let resident = store.stats();
+    assert!(resident.blob_bytes > 0);
+
+    // The next prompt starts a run between the release's begin and its walk.
+    let start = session.begin_idle_release();
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session
+        .release_idle_runtime_messages_offloaded(start, || true)
+        .await;
+    assert_eq!(
+        store.stats().blob_bytes,
+        resident.blob_bytes,
+        "a release after a run started must not spill"
+    );
+    assert_eq!(store.stats().evicted_count, resident.evicted_count);
+    assert!(!session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(raw_first_user_text(&session), large);
+    session.agent_run_active.store(false, Ordering::SeqCst);
+
+    // A park moves the generation between the release's begin and its walk.
+    let start = session.begin_idle_release();
+    *lock(&session.idle_park_generation) += 1;
+    session
+        .release_idle_runtime_messages_offloaded(start, || true)
+        .await;
+    assert_eq!(
+        store.stats().blob_bytes,
+        resident.blob_bytes,
+        "a release after a park must not spill"
+    );
+    assert_eq!(store.stats().evicted_count, resident.evicted_count);
+    assert!(!session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(raw_first_user_text(&session), large);
+
+    // Control: with both guards holding, the same release spills and tokenizes.
+    let start = session.begin_idle_release();
+    session
+        .release_idle_runtime_messages_offloaded(start, || true)
+        .await;
+    assert_eq!(store.stats().blob_bytes, 0);
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+}
+
+/// A run or a park that comes in while the release tokenizes its copy discards that copy at the
+/// commit, so the copy's strings must not reach the session's store or blob directory either.
+#[test]
+fn idle_release_installs_nothing_once_a_run_started_or_a_park_moved_the_generation_mid_walk() {
+    for interruption in ["run", "park", "none"] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+        let large = "i".repeat(40 * 1024);
+        let session = session_with_a_spilled_transcript(&dir, &large);
+        // A string only the tokenized copy carries into the store.
+        session.agent.set_messages(vec![
+            make_user_message(&large, None, None),
+            make_user_message(&"j".repeat(40 * 1024), None, None),
+        ]);
+        let store = session.with_session_manager(|manager| manager.resident_store().clone());
+        let at_install = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (mover, seen, seen_store) = (session.clone(), at_install.clone(), store.clone());
+        IDLE_RELEASE_BEFORE_INSTALL.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                match interruption {
+                    "run" => mover.agent_run_active.store(true, Ordering::SeqCst),
+                    "park" => *lock(&mover.idle_park_generation) += 1,
+                    _ => {}
+                }
+                *seen.borrow_mut() = Some(seen_store.stats());
+            }));
+        });
+
+        let start = session.begin_idle_release();
+        let release = session.prepare_idle_release(&start, true);
+        let at_install = at_install.borrow_mut().take().expect("the hook ran");
+        if interruption == "none" {
+            assert!(release.is_some());
+            assert_ne!(
+                store.stats(),
+                at_install,
+                "control: the install spills the copy"
+            );
+        } else {
+            assert!(release.is_none(), "{interruption}");
+            assert_eq!(store.stats(), at_install, "{interruption}");
+        }
+    }
+}
+
+/// A run that starts after the release's walk but before its commit owns the transcript: the
+/// commit rechecks idleness under the agent state lock and leaves the transcript untokenized.
+#[tokio::test]
+async fn offloaded_idle_release_is_discarded_when_a_run_starts_right_before_the_commit() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "s".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    let runtime_generation = session.monitor_generation.load(Ordering::SeqCst);
+    let epoch = session.settlement_epoch.load(Ordering::SeqCst);
+    let runner = session.clone();
+    IDLE_RELEASE_BEFORE_COMMIT.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            runner.agent_run_active.store(true, Ordering::SeqCst);
+        }));
+    });
+
+    let start = session.begin_idle_release();
+    let idle = session.clone();
+    session
+        .release_idle_runtime_messages_offloaded(start, move || {
+            idle.settled_idle_unlocked(runtime_generation, epoch)
+        })
+        .await;
+    assert!(!session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(raw_first_user_text(&session), large);
+
+    // Control: once the run is over, the same check lets the release commit.
+    session.agent_run_active.store(false, Ordering::SeqCst);
+    let start = session.begin_idle_release();
+    let idle = session.clone();
+    session
+        .release_idle_runtime_messages_offloaded(start, move || {
+            idle.settled_idle_unlocked(runtime_generation, epoch)
+        })
+        .await;
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+}
+
+/// A local `/fork` of a compaction-trimmed mirror copies the persisted branch: before
+/// `firstKeptEntryId` it forks at the persisted parent, and an entry the trim dropped forks too.
+#[tokio::test]
+async fn fork_of_a_compaction_trimmed_mirror_copies_the_persisted_branch() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let id = |entry: &Value| entry["id"].as_str().expect("id").to_owned();
+    for include_entry in [false, true] {
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        let old =
+            manager.append_message(json!({ "role": "user", "content": "old", "timestamp": 1 }));
+        let reply = manager.append_message(json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "reply" }],
+            "api": "faux",
+            "provider": "faux",
+            "model": "faux-1",
+            "usage": maho_ai::types::Usage::default(),
+            "stopReason": "stop",
+            "timestamp": 2
+        }));
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 3 }));
+        manager.append_compaction("digest", &id(&kept), 10, None, None, None);
+        manager.append_message(json!({ "role": "user", "content": "after", "timestamp": 4 }));
+        assert!(!manager.contains_entry(&id(&old)), "the compaction trims");
+        let session = test_session_with_manager(manager);
+
+        let (target, expected) = if include_entry {
+            (&old, vec![id(&old)])
+        } else {
+            (&kept, vec![id(&old), id(&reply)])
+        };
+        let result = session
+            .fork(&id(target), include_entry)
+            .await
+            .expect("fork");
+        assert!(!result.cancelled);
+        let forked: Vec<String> = session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .map(id)
+            .collect();
+        assert_eq!(forked, expected, "include_entry {include_entry}");
+    }
+}
+
 fn assistant_text(message: &maho_ai::types::AssistantMessage) -> String {
     message
         .content
