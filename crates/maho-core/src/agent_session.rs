@@ -893,6 +893,13 @@ async fn wait_for_provider_retry_watchdog(
 pub type ExtensionCommandGate =
     Arc<dyn Fn(&str, &str, &maho_ext_api::SourceInfo) -> Option<String> + Send + Sync>;
 
+/// A session title request started with the turn it titles; that run's `agent_end` applies it.
+struct SessionTitleJob {
+    controller: maho_ai::utils::abort::AbortController,
+    session_id: String,
+    generation: tokio::task::JoinHandle<Result<Option<String>, String>>,
+}
+
 const fn host_only_telemetry() -> crate::telemetry_consent::TelemetryCallersVerdict {
     crate::telemetry_consent::HOST_ONLY_VERDICT
 }
@@ -1108,6 +1115,8 @@ struct AgentSessionState {
     branch_summary_abort_controller: Option<maho_ai::utils::abort::AbortController>,
     session_title_abort_controller: Option<maho_ai::utils::abort::AbortController>,
     pending_session_title_prompt: Option<String>,
+    /// The title request started with that prompt's turn, awaited by the same settle.
+    session_title_job: Option<SessionTitleJob>,
     active_compaction_log_attempt: Option<CompactionLogAttempt>,
     superseded_compaction_log_attempt_ids: BTreeSet<String>,
     resume_compaction_requirement: Option<(serde_json::Value, String)>,
@@ -4954,6 +4963,11 @@ impl crate::pending_input_journal::JournalSession for SessionJournal {
             .map(|session| session.with_session_manager(|manager| manager.entries()))
             .unwrap_or_default()
     }
+    fn has_custom_entry(&self, custom_type: &str) -> bool {
+        self.session().is_some_and(|session| {
+            session.with_session_manager(|manager| manager.has_custom_entry(custom_type))
+        })
+    }
     fn session_file(&self) -> Option<String> {
         self.session().and_then(|session| {
             session.with_session_manager(|manager| manager.session_file().map(str::to_owned))
@@ -5454,6 +5468,7 @@ impl AgentSession {
             branch_summary_abort_controller: None,
             session_title_abort_controller: None,
             pending_session_title_prompt: None,
+            session_title_job: None,
             active_compaction_log_attempt: None,
             superseded_compaction_log_attempt_ids: BTreeSet::new(),
             resume_compaction_requirement: None,
@@ -5961,8 +5976,18 @@ impl AgentSession {
             }
 
             let run_id = lock(&self.lifecycle).run_id.clone();
+            // PERF-DIVERGENCE(senpi agent-session.ts): upstream rebuilds the custody map on every
+            // message start; only a custom message carrying a lifecycle ticket during a run can
+            // consume custody, so the scan (a JSONL reload after compaction) is skipped otherwise.
+            let carries_ticket = run_id.is_some()
+                && value["role"] == "custom"
+                && crate::lifecycle_delivery::message_ticket(&value).is_some();
             let result = self.with_session_manager_mut(|manager| {
-                let entries = manager.entries_of_types(&["custom"]);
+                let entries = if carries_ticket {
+                    manager.entries_of_types(&["custom"])
+                } else {
+                    Vec::new()
+                };
                 let mut latest = indexmap::IndexMap::<String, Value>::new();
                 for entry in &entries {
                     if entry["type"] == "custom"
@@ -6204,11 +6229,13 @@ impl AgentSession {
             self.dispatch_agent_extension_event(&event, end_boundary.as_ref(), will_retry)
                 .await;
             if let Some((run_id, guard_start_leaf)) = bound_end {
+                // PERF-DIVERGENCE(senpi agent-session.ts): upstream scans a copy of the whole
+                // branch; only the `custom` entries after the bound leaf can hold the guard, so
+                // only those are materialized. The guard is identical.
                 let guard = self.with_session_manager(|manager| {
-                    crate::lifecycle_stop::goal_guard_after(
-                        &manager.branch(None),
-                        guard_start_leaf.as_deref(),
-                    )
+                    manager
+                        .latest_branch_after_of_types(guard_start_leaf.as_deref(), &["custom"])
+                        .and_then(|entries| crate::lifecycle_stop::goal_guard_after(&entries, None))
                 });
                 lock(&self.lifecycle_stop_facts).0 = Some(crate::lifecycle_stop::RunStopFacts {
                     run_id,
@@ -6345,9 +6372,11 @@ impl AgentSession {
             // A committed lifecycle delivery can predate its terminal record.
             if let Some(ticket) = message_ticket(message) {
                 let durable = self.with_session_manager(|manager| {
-                    crate::lifecycle_delivery::lifecycle_delivery_entries(&manager.entries())
-                        .get(&ticket)
-                        .cloned()
+                    crate::lifecycle_delivery::lifecycle_delivery_entries(
+                        &manager.entries_of_types(&["custom_message"]),
+                    )
+                    .get(&ticket)
+                    .cloned()
                 });
                 recovery = crate::session_recovery_identity::hint(recovery, durable.as_deref());
             }
@@ -6645,10 +6674,20 @@ impl AgentSession {
     }
 
     async fn emit_boundary(&self, event: maho_ext_api::ExtensionEvent) -> Result<bool, String> {
-        let Some(mut runner) = self.extension_runner_for(event.kind()).await else {
+        self.emit_boundary_with(event.kind(), || event).await
+    }
+
+    /// `emit_boundary` for an event whose payload is costly to build: `build` runs only when a
+    /// runner would receive the event.
+    async fn emit_boundary_with(
+        &self,
+        kind: maho_ext_api::EventKind,
+        build: impl FnOnce() -> maho_ext_api::ExtensionEvent,
+    ) -> Result<bool, String> {
+        let Some(mut runner) = self.extension_runner_for(kind).await else {
             return Ok(false);
         };
-        let result = Box::pin(runner.emit(event))
+        let result = Box::pin(runner.emit(build()))
             .await
             .map_err(|error| error.to_string())?;
         let maho_ext_api::EventResult::Boundary(result) = result else {
@@ -10055,6 +10094,11 @@ impl AgentSession {
             state.pending_session_title_prompt =
                 state.auto_title_sessions.then_some(title_prompt).flatten();
         }
+        // The request overlaps the turn; `settle_session_title` still applies it at `agent_end`.
+        self.cancel_session_title_job();
+        let title_prompt = self.state().pending_session_title_prompt.clone();
+        let title_job = title_prompt.and_then(|prompt| self.start_session_title(&prompt));
+        self.state().session_title_job = title_job;
         // Every large callee future in this function is built on the heap (`heap_future`): built
         // inline, each one takes its own slot in this frame in unoptimized builds, and the frames of
         // the prompt -> agent run -> retry recovery chain then overflow a 2 MiB thread stack.
@@ -10065,6 +10109,7 @@ impl AgentSession {
         .await;
         if let Err(error) = heap_future(|| self.finish_provider_turn()).await {
             self.state().pending_session_title_prompt = None;
+            self.cancel_session_title_job();
             // A turn the engine refused never ran, so it releases the barrier it armed (senpi#4106).
             if let Some(spec) = &options.tool_barrier
                 && self.agent.signal().is_none()
@@ -13211,17 +13256,25 @@ impl AgentSession {
                     "completed"
                 };
                 let can_continue = outcome == "completed";
-                let should_continue = self.emit_boundary(maho_ext_api::ExtensionEvent::AgentBeforeSettle {
-                    entries: Vec::new(),
-                    should_continue: false,
-                    context: json!({
-                        "outcome": outcome,
-                        "canContinue": can_continue,
-                        "contextEntries": self.with_session_manager(|manager| manager.branch(None)),
-                        "contextMessages": messages,
-                        "pendingMessages": [],
-                    }),
-                }).await?;
+                // PERF-DIVERGENCE(senpi agent-session.ts): upstream builds the whole settle payload
+                // before emitting; the branch copy and the JSON tree are only read by a handler, so
+                // they are built when a runner receives the event.
+                let should_continue = self
+                    .emit_boundary_with(maho_ext_api::EventKind::AgentBeforeSettle, || {
+                        maho_ext_api::ExtensionEvent::AgentBeforeSettle {
+                            entries: Vec::new(),
+                            should_continue: false,
+                            context: json!({
+                                "outcome": outcome,
+                                "canContinue": can_continue,
+                                "contextEntries": self
+                                    .with_session_manager(|manager| manager.branch(None)),
+                                "contextMessages": messages,
+                                "pendingMessages": [],
+                            }),
+                        }
+                    })
+                    .await?;
                 if should_continue && can_continue && !self.state().user_aborted {
                     self.flush_model_switch_markers();
                     if let Err(error) = heap_future(|| self.agent.continue_boundary()).await {
@@ -15538,20 +15591,15 @@ impl AgentSession {
         self.state().message_revision += 1;
         Ok(())
     }
-    pub fn admit_sdk_model(&self, resumed: bool) -> Result<(), String> {
+    /// `resumed_tokens` is `Some` for a resumed session: the `estimate_tokens` sum over its current
+    /// context messages, which the caller already holds.
+    pub fn admit_sdk_model(&self, resumed_tokens: Option<u64>) -> Result<(), String> {
         let model = self.model();
         if model.context_window == 0 {
             return Ok(());
         }
-        let live = if resumed {
-            self.with_session_manager(|manager| manager.current_context())
-                .messages
-                .iter()
-                .map(crate::compaction::compaction::estimate_tokens)
-                .sum()
-        } else {
-            0
-        };
+        let resumed = resumed_tokens.is_some();
+        let live = resumed_tokens.unwrap_or(0);
         let (budget, reducible) = self.model_budget(&model, live, !resumed)?;
         let admission = if resumed { "resume" } else { "start" };
         if budget.required_tokens <= budget.context_window {
@@ -16935,48 +16983,98 @@ impl AgentSession {
         self.state().prompt_templates.clone()
     }
 
+    /// senpi `_settleSessionTitle`: take the prompt this run owed a title and apply it now. The
+    /// auto-title belongs to the `agent_end` of the run that asked for it — its
+    /// `session_info_changed` must land after `agent_end` and before the settle. An abort drops the
+    /// pending prompt before this runs.
+    // PERF-DIVERGENCE(senpi agent-session.ts): upstream sends the title request here, after the
+    // turn's last response, so its round trip delays the settle. The port starts it with the turn
+    // (`start_session_title`) and only awaits and applies it here, so the round trip overlaps the
+    // turn while the `session_info_changed` keeps its place in the stream.
     async fn settle_session_title(&self) {
-        let (first_prompt, user_aborted) = {
+        let (first_prompt, job, user_aborted) = {
             let mut state = self.state();
             (
                 state.pending_session_title_prompt.take(),
+                state.session_title_job.take(),
                 state.user_aborted,
             )
         };
-        if user_aborted {
-            return;
-        }
-        let Some(first_prompt) = first_prompt else {
+        // An abort drops the title; a request it raced past still holds the request slot.
+        let Some(first_prompt) = first_prompt.filter(|_| !user_aborted) else {
+            if let Some(job) = job {
+                self.discard_session_title_job(job);
+            }
             return;
         };
-        self.generate_session_title_if_needed(&first_prompt).await;
+        match job {
+            Some(job) => self.finish_session_title(job).await,
+            None => self.generate_session_title_if_needed(&first_prompt).await,
+        }
+    }
+
+    /// Cancels the title request a turn started when that turn no longer owes a title: it was
+    /// refused, or a newer turn starts before it reached its `agent_end`.
+    fn cancel_session_title_job(&self) {
+        let job = self.state().session_title_job.take();
+        if let Some(job) = job {
+            self.discard_session_title_job(job);
+        }
+    }
+
+    /// Cancels a title request no turn will apply and frees the request slot when it still holds
+    /// this request's controller, so a later turn can start its own title.
+    fn discard_session_title_job(&self, job: SessionTitleJob) {
+        let signal = job.controller.signal();
+        {
+            let mut state = self.state();
+            if state
+                .session_title_abort_controller
+                .as_ref()
+                .is_some_and(|controller| controller.signal().same_signal(&signal))
+            {
+                state.session_title_abort_controller = None;
+            }
+        }
+        job.controller.abort(None);
     }
 
     pub async fn generate_session_title_if_needed(&self, prompt: &str) {
+        if let Some(job) = self.start_session_title(prompt) {
+            self.finish_session_title(job).await;
+        }
+    }
+
+    /// The request half of `generate_session_title_if_needed`, on its own task so it can overlap
+    /// the turn it titles. `None` when no title is owed or another request is in flight.
+    fn start_session_title(&self, prompt: &str) -> Option<SessionTitleJob> {
         if self.session_name().is_some()
             || crate::session_title_generator::should_skip_session_title(prompt)
         {
-            return;
+            return None;
         }
         let controller = maho_ai::utils::abort::AbortController::new();
         {
             let mut state = self.state();
             if state.disposed || state.session_title_abort_controller.is_some() {
-                return;
+                return None;
             }
             state.session_title_abort_controller = Some(controller.clone());
         }
         let signal = controller.signal();
         let session_id = self.session_id();
-        let generation = async {
-            let model = self.model();
+        let session = self.clone();
+        let first_prompt = prompt.to_owned();
+        let request_session_id = session_id.clone();
+        let generation = tokio::spawn(async move {
+            let model = session.model();
             // senpi `_generateSessionTitle`: `_getSummarizationRequestAuth`, not the compaction
             // wrapper — the title request carries no compatibility `extraBody`.
-            let auth = self.get_summarization_request_auth(&model).await?;
+            let auth = session.get_summarization_request_auth(&model).await?;
             // senpi passes `this.agent.streamFunction` (the SDK's settings-aware stream function).
             // Going through it keeps the runtime's consent gate, request transforms, and retry
             // settings instead of calling a provider directly.
-            let agent_stream_fn = self.agent.stream_function();
+            let agent_stream_fn = session.agent.stream_function();
             let stream_fn: crate::session_title_generator::TitleStreamFn = Arc::new(
                 move |model: &Model,
                       context: &maho_ai::types::Context,
@@ -16992,7 +17090,7 @@ impl AgentSession {
                 },
             );
             let options = crate::session_title_generator::GenerateSessionTitleOptions {
-                first_prompt: prompt.to_owned(),
+                first_prompt,
                 model: auth.model.clone(),
                 auth: crate::session_title_generator::SessionTitleAuth {
                     api_key: auth.api_key,
@@ -17005,24 +17103,39 @@ impl AgentSession {
                     extra_body: None,
                     env: auth.env,
                 },
-                session_id: session_id.clone(),
-                base_options: Some(self.session_title_base_options()),
-                retry: Some(self.session_title_retry_policy()),
-                signal: Some(signal.clone()),
+                session_id: request_session_id,
+                base_options: Some(session.session_title_base_options()),
+                retry: Some(session.session_title_retry_policy()),
+                signal: Some(signal),
                 stream_fn,
             };
             crate::session_title_generator::generate_session_title(&options).await
-        }
-        .await;
-        if signal.aborted() {
+        });
+        Some(SessionTitleJob {
+            controller,
+            session_id,
+            generation,
+        })
+    }
+
+    /// Awaits a started title request and names the session with its result.
+    async fn finish_session_title(&self, job: SessionTitleJob) {
+        let generation = match job.generation.await {
+            Ok(generation) => generation,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => Err(error.to_string()),
+        };
+        if job.controller.signal().aborted() {
             return;
         }
+        let session_id = job.session_id;
         self.state().session_title_abort_controller = None;
         match generation {
             Ok(Some(title)) if self.session_id() == session_id && self.session_name().is_none() => {
                 self.set_session_name(&title)
             }
-            Ok(_) => {}
+            // Both remaining Ok arms: a title is discarded when the session changed or already has a name.
+            Ok(None) | Ok(Some(_)) => {}
             Err(error) => {
                 let error = ExtensionError {
                     extension_path: "<runtime>".to_owned(),
@@ -23198,7 +23311,10 @@ impl AgentSession {
                 if let Some(known) = skills.iter_mut().find(|known| known.name == skill.name) {
                     if known.file_path == skill.file_path {
                         *known = skill;
-                    } else {
+                    } else if !crate::skills::is_same_skill_document(
+                        &known.file_path,
+                        &skill.file_path,
+                    ) {
                         push_unique(
                             &mut skill_diagnostics,
                             collision(
@@ -27891,9 +28007,13 @@ impl AgentSession {
     /// senpi `LifecycleSessionBinding` constructor (senpi#11209): a crashed receiver may hold durable custody but no
     /// transcript entry yet. Recovery owns that delivery already, so it is reserved before session_start can let the
     /// gateway enqueue a second carrier; consumed work marks the ledger interrupted first.
+    // PERF-DIVERGENCE(senpi agent-session.ts): upstream scans `getEntries()`; only custom_message entries can
+    // be deliveries, so just those are materialized.
     fn restore_queued_external_deliveries(&self) {
         let deliveries = self.with_session_manager(|manager| {
-            crate::lifecycle_delivery::lifecycle_delivery_entries(&manager.entries())
+            crate::lifecycle_delivery::lifecycle_delivery_entries(
+                &manager.entries_of_types(&["custom_message"]),
+            )
         });
         let active: Vec<crate::work_custody_record::WorkCustodyRecord> =
             lock(&self.work_obligations)
@@ -27933,8 +28053,10 @@ impl AgentSession {
                     let session = AgentSession { inner };
                     // Consumption writes the entry before message_end observes it in external admission.
                     session.with_session_manager(|manager| {
-                        crate::lifecycle_delivery::lifecycle_delivery_entries(&manager.entries())
-                            .contains_key(&ticket)
+                        crate::lifecycle_delivery::lifecycle_delivery_entries(
+                            &manager.entries_of_types(&["custom_message"]),
+                        )
+                        .contains_key(&ticket)
                     }) || lock(&session.work_obligations)
                         .as_ref()
                         .is_some_and(|registry| {

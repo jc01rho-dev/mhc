@@ -104,6 +104,54 @@ fn should_poll_git_head(repo_dir: &str) -> bool {
     is_wsl_environment() && is_windows_mounted_repo_path(repo_dir)
 }
 
+/// How long a git-probed branch is reused when the repository has no `reftable/tables.list` to
+/// stamp it with (a HEAD of `ref: refs/heads/.invalid` outside a reftable repository).
+const GIT_PROBE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Modification time and length of a file, or None when it cannot be read.
+type FileStamp = (std::time::SystemTime, u64);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
+/// The files a reftable branch switch rewrites: HEAD and the `tables.list` of the shared and the
+/// worktree's own reftable stacks (senpi watches the shared one). A `tables.list` is stamped by its
+/// contents: every reftable write (a ref update or a compaction) lists a newly named table, while a
+/// rewrite within one mtime tick can keep its modification time and length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeStamp {
+    head: Option<FileStamp>,
+    tables: Option<Vec<u8>>,
+    worktree_tables: Option<Vec<u8>>,
+}
+
+impl ProbeStamp {
+    fn of(paths: &GitPaths) -> Self {
+        let head_path = Path::new(&paths.head_path);
+        Self {
+            head: file_stamp(head_path),
+            tables: std::fs::read(Path::new(&paths.common_git_dir).join("reftable/tables.list"))
+                .ok(),
+            worktree_tables: head_path
+                .parent()
+                .and_then(|git_dir| std::fs::read(git_dir.join("reftable/tables.list")).ok()),
+        }
+    }
+
+    fn has_tables(&self) -> bool {
+        self.tables.is_some() || self.worktree_tables.is_some()
+    }
+}
+
+/// The branch `git symbolic-ref` reported, with the stamp read before it ran and when it ran.
+struct GitProbe {
+    stamp: ProbeStamp,
+    at: std::time::Instant,
+    branch: Option<String>,
+}
+
 /// Provides git branch and extension statuses - data not otherwise accessible to extensions.
 pub struct FooterDataProvider {
     cwd: Mutex<String>,
@@ -112,6 +160,8 @@ pub struct FooterDataProvider {
     git_paths: Mutex<Option<Option<GitPaths>>>,
     /// HEAD mtime at the last plain (non-probe) branch read; `refresh_branch` skips unchanged HEADs.
     head_mtime: Mutex<Option<std::time::SystemTime>>,
+    /// The last git-probed branch of a reftable HEAD; `refresh_branch` reuses it while its stamp holds.
+    git_probe: Mutex<Option<GitProbe>>,
     branch_change_callbacks: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
     available_provider_count: Mutex<usize>,
     subagent_cost: Mutex<Option<f64>>,
@@ -126,6 +176,7 @@ impl FooterDataProvider {
             cached_branch: Mutex::new(None),
             git_paths: Mutex::new(Some(find_git_paths(cwd))),
             head_mtime: Mutex::new(None),
+            git_probe: Mutex::new(None),
             branch_change_callbacks: Mutex::new(Vec::new()),
             available_provider_count: Mutex::new(0),
             subagent_cost: Mutex::new(None),
@@ -206,6 +257,7 @@ impl FooterDataProvider {
         *Self::lock(&self.cached_branch) = None;
         *Self::lock(&self.git_paths) = Some(find_git_paths(cwd));
         *Self::lock(&self.head_mtime) = None;
+        *Self::lock(&self.git_probe) = None;
         self.notify_branch_change();
     }
 
@@ -304,8 +356,9 @@ impl FooterDataProvider {
         // A reftable HEAD never changes on branch switches, so only plain reads may be skipped later.
         *Self::lock(&self.head_mtime) = if head.needs_git_probe { None } else { mtime };
         let next = if head.needs_git_probe {
-            self.resolve_git_branch()
+            self.probed_branch()
         } else {
+            *Self::lock(&self.git_probe) = None;
             head.branch
         };
         let mut cached = Self::lock(&self.cached_branch);
@@ -316,6 +369,36 @@ impl FooterDataProvider {
         if changed {
             self.notify_branch_change();
         }
+    }
+
+    /// The branch of a HEAD only git can resolve.
+    ///
+    /// PERF-DIVERGENCE(packages/coding-agent/src/core/footer-data-provider.ts): senpi runs
+    /// `git symbolic-ref` when its reftable watchers fire; this port is polled instead, and used to
+    /// spawn git on the UI thread at every footer poll. It now reuses the last probe while HEAD keeps
+    /// its modification time and length and the `reftable/tables.list` files senpi watches keep
+    /// their contents (a branch switch lists a new table), and without a `tables.list` for at most
+    /// [`GIT_PROBE_MAX_AGE`]. The stamp is read before git runs, so a switch during the probe is
+    /// seen at the next poll.
+    fn probed_branch(&self) -> Option<String> {
+        let Some(paths) = Self::lock(&self.git_paths).clone().flatten() else {
+            return self.resolve_git_branch();
+        };
+        let stamp = ProbeStamp::of(&paths);
+        if let Some(probe) = Self::lock(&self.git_probe).as_ref()
+            && probe.stamp == stamp
+            && (stamp.has_tables() || probe.at.elapsed() < GIT_PROBE_MAX_AGE)
+        {
+            return probe.branch.clone();
+        }
+        let at = std::time::Instant::now();
+        let branch = self.resolve_git_branch();
+        *Self::lock(&self.git_probe) = Some(GitProbe {
+            stamp,
+            at,
+            branch: branch.clone(),
+        });
+        branch
     }
 
     /// Whether the repo needs a git probe rather than a HEAD read (WSL over a Windows mount).
@@ -411,6 +494,70 @@ mod tests {
         provider.refresh_branch();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(provider.git_branch().as_deref(), Some("renamed"));
+    }
+
+    #[test]
+    fn a_reftable_branch_switch_is_seen_through_the_probe_cache() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(tmp.path())
+                .output()
+                .expect("git")
+        };
+        // Reftable needs git 2.45 or later; an older git has nothing to test here.
+        if !git(&["init", "-q", "--ref-format=reftable", "-b", "feature"])
+            .status
+            .success()
+        {
+            return;
+        }
+        let provider = FooterDataProvider::new(&tmp.path().to_string_lossy());
+        provider.refresh_branch();
+        assert_eq!(provider.git_branch().as_deref(), Some("feature"));
+        // An unchanged stamp answers from the last probe without running git: the planted answer
+        // is what the next poll reports.
+        FooterDataProvider::lock(&provider.git_probe)
+            .as_mut()
+            .expect("the reftable HEAD was probed")
+            .branch = Some("cached".to_owned());
+        provider.refresh_branch();
+        assert_eq!(provider.git_branch().as_deref(), Some("cached"));
+        assert!(
+            git(&["symbolic-ref", "HEAD", "refs/heads/other"])
+                .status
+                .success()
+        );
+        provider.refresh_branch();
+        assert_eq!(provider.git_branch().as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn a_probe_without_tables_list_is_reused_only_until_it_ages_out() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        init_repo(tmp.path());
+        std::fs::write(tmp.path().join(".git/HEAD"), "ref: refs/heads/.invalid\n").expect("write");
+        let provider = FooterDataProvider::new(&tmp.path().to_string_lossy());
+        provider.refresh_branch();
+        let probed = provider.git_branch();
+        let plant = |at: std::time::Instant| {
+            let mut probe = FooterDataProvider::lock(&provider.git_probe);
+            let probe = probe.as_mut().expect("the .invalid HEAD was probed");
+            assert!(!probe.stamp.has_tables());
+            probe.branch = Some("cached".to_owned());
+            probe.at = at;
+        };
+        plant(std::time::Instant::now());
+        provider.refresh_branch();
+        assert_eq!(provider.git_branch().as_deref(), Some("cached"));
+        plant(
+            std::time::Instant::now()
+                .checked_sub(GIT_PROBE_MAX_AGE)
+                .expect("an instant one max age ago"),
+        );
+        provider.refresh_branch();
+        assert_eq!(provider.git_branch(), probed);
     }
 }
 

@@ -1219,21 +1219,11 @@ impl SettingsManager {
 
     /// senpi `getTodoFirstTurnPlan`: the user's `todo.firstTurnPlan`, else `fallback`.
     pub fn get_todo_first_turn_plan_with_fallback(&self, fallback: &'static str) -> &'static str {
-        match self
-            .settings
-            .get("todo")
-            .and_then(|todo| todo.get("firstTurnPlan"))
-            .and_then(Value::as_str)
-        {
-            Some("force") => "force",
-            Some("remind") => "remind",
-            Some("off") => "off",
-            _ => fallback,
-        }
+        todo_first_turn_plan_with_fallback(&self.settings, fallback)
     }
 
     pub fn get_todo_first_turn_plan(&self) -> &'static str {
-        self.get_todo_first_turn_plan_with_fallback("force")
+        todo_first_turn_plan(&self.settings)
     }
 
     /// senpi `getAskUserSettings`.
@@ -2592,6 +2582,38 @@ impl SettingsManager {
                 notice,
             ));
         }
+    }
+}
+
+/// senpi `getTodoFirstTurnPlan` over merged settings: the user's `todo.firstTurnPlan`, else
+/// `fallback`.
+pub(crate) fn todo_first_turn_plan_with_fallback(
+    settings: &Settings,
+    fallback: &'static str,
+) -> &'static str {
+    match settings
+        .get("todo")
+        .and_then(|todo| todo.get("firstTurnPlan"))
+        .and_then(Value::as_str)
+    {
+        Some("force") => "force",
+        Some("remind") => "remind",
+        Some("off") => "off",
+        _ => fallback,
+    }
+}
+
+/// senpi `getTodoFirstTurnPlan` over merged settings: `remind` and `off` are honored; anything
+/// else is `force`.
+pub(crate) fn todo_first_turn_plan(settings: &Settings) -> &'static str {
+    match settings
+        .get("todo")
+        .and_then(|todo| todo.get("firstTurnPlan"))
+        .and_then(Value::as_str)
+    {
+        Some("remind") => "remind",
+        Some("off") => "off",
+        _ => "force",
     }
 }
 

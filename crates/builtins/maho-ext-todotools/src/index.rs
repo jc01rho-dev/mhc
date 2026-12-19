@@ -400,7 +400,7 @@ pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
                     let preset = maho_ext_prompt_preset::active_preset::resolve_active_preset_name(
                         ctx, None,
                     );
-                    let setting = maho_core::settings_manager::SettingsManager::create(
+                    let setting = maho_core::settings_snapshot::load_settings_snapshot(
                         &ctx.cwd.to_string_lossy(),
                         &ctx.agent_dir.to_string_lossy(),
                         &home,

@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use crate::settings_manager::{Settings, SettingsManager, SettingsScope, get_settings_directory};
+use crate::settings_manager::{
+    Settings, SettingsManager, SettingsScope, get_settings_directory, todo_first_turn_plan,
+    todo_first_turn_plan_with_fallback,
+};
 
 /// The global, project and merged settings of one `SettingsManager::create` load.
 pub struct SettingsSnapshot {
@@ -33,6 +36,16 @@ impl SettingsSnapshot {
 
     pub fn get_project(&self) -> &Settings {
         &self.project
+    }
+
+    /// Same as `SettingsManager::get_todo_first_turn_plan`.
+    pub fn get_todo_first_turn_plan(&self) -> &'static str {
+        todo_first_turn_plan(&self.merged)
+    }
+
+    /// Same as `SettingsManager::get_todo_first_turn_plan_with_fallback`.
+    pub fn get_todo_first_turn_plan_with_fallback(&self, fallback: &'static str) -> &'static str {
+        todo_first_turn_plan_with_fallback(&self.merged, fallback)
     }
 
     /// Same as `SettingsManager::global_settings_load_error`.
@@ -235,6 +248,7 @@ mod tests {
         let first = load_settings_snapshot(&cwd, &agent, &home, true);
         assert_eq!(first.get_global()["theme"], "dark");
         assert_eq!(first.get()["todo"]["firstTurnPlan"], "off");
+        assert_eq!(first.get_todo_first_turn_plan(), "off");
         let fresh = SettingsManager::create(&cwd, &agent, &home, true);
         assert_eq!(first.get(), fresh.get());
         assert_eq!(first.get_project(), fresh.get_project());
@@ -250,6 +264,7 @@ mod tests {
         let untrusted = load_settings_snapshot(&cwd, &agent, &home, false);
         assert!(untrusted.get_project().is_empty());
         assert!(untrusted.get().get("todo").is_none());
+        assert_eq!(untrusted.get_todo_first_turn_plan(), "force");
     }
 
     #[test]
