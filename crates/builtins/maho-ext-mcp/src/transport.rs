@@ -494,6 +494,16 @@ mod tests {
             Duration::from_millis(100),
         )
         .await;
+        // The capped close was dropped while it waited on the child, so the connection still owns the
+        // unwaited `Child`: the killed process stays a zombie, which answers a signal-0 probe. Closing
+        // again waits on that same child (stdin is already gone) and reaps it.
+        connection
+            .client
+            .get()
+            .expect("the connection keeps its client")
+            .close()
+            .await
+            .expect("the second close reaps the killed child");
         assert!(!crate::process_tree::is_process_alive(pid).await);
     }
 
