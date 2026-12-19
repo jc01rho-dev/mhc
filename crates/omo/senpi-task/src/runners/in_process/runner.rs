@@ -7,6 +7,10 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use crate::child_model_scope::{
+    AllowedProvidersGetter, ChildModelScopeRegistry, ChildScopedModel, child_model_scope,
+    refuse_unlisted_child_model,
+};
 use crate::host::HostError;
 use crate::runners::in_process::child_handle::{
     ChildCompletionPolicy, ChildSession, InProcessChildHandle, RunnerFailureKind,
@@ -45,6 +49,7 @@ pub struct ChildSpec {
     pub agent_dir: Option<String>,
     pub auth_storage: Option<HostHandle>,
     pub model_registry: Option<HostHandle>,
+    pub model_scope_source: Option<Arc<dyn ChildModelScopeRegistry>>,
     pub model_runtime: Option<HostHandle>,
     pub model: Option<HostHandle>,
     pub thinking_level: Option<String>,
@@ -91,6 +96,7 @@ pub struct InProcessRunnerOptions {
     pub ui_only_tool_names: Vec<String>,
     pub max_depth: Option<u32>,
     pub create_session: CreateChildSession,
+    pub allowed_providers: Option<AllowedProvidersGetter>,
 }
 
 pub struct StagedChild {
@@ -108,6 +114,7 @@ pub struct InProcessRunner {
     ui_only_tool_names: Vec<String>,
     max_depth: u32,
     create_session: CreateChildSession,
+    allowed_providers: Option<AllowedProvidersGetter>,
 }
 
 impl InProcessRunner {
@@ -117,6 +124,7 @@ impl InProcessRunner {
             ui_only_tool_names: options.ui_only_tool_names,
             max_depth: options.max_depth.unwrap_or(DEFAULT_MAX_CHILD_DEPTH),
             create_session: options.create_session,
+            allowed_providers: options.allowed_providers,
         }
     }
 
@@ -159,6 +167,9 @@ impl InProcessRunner {
             ));
         }
         let session_dir = require_child_session_dir(spec)?;
+        // Refused before the session file exists, so a refusal leaves nothing on disk.
+        let (allowed_spec, scoped_models) = self.allowed_child(spec)?;
+        let spec = &allowed_spec;
         let create_failed = |error: HostError| {
             RunnerError::caused_by(
                 RunnerFailureKind::SessionCreateFailed,
@@ -186,7 +197,8 @@ impl InProcessRunner {
             session_manager,
             &self.shared_parent_tools,
             &self.ui_only_tool_names,
-        );
+            scoped_models,
+        )?;
         let session = (self.create_session)(options).map_err(create_failed)?;
         if let Err(error) = super::pin_check::assert_pinned_model_honoured(spec, session.as_ref()) {
             super::child_handle::dispose_rejected_session(session.as_ref());
@@ -219,6 +231,39 @@ impl InProcessRunner {
         ))
     }
 
+    /// The live `task.allowedProviders` over a child (omo#16403 / #16715): its fixed model must
+    /// route to a listed provider, unlisted fallbacks are dropped, and it gets its model scope.
+    fn allowed_child(
+        &self,
+        spec: &ChildSpec,
+    ) -> Result<(ChildSpec, Option<Vec<ChildScopedModel>>), RunnerError> {
+        let allowed = self.allowed_providers.as_ref().and_then(|getter| getter());
+        let Some(allowed) = allowed.as_deref() else {
+            return Ok((spec.clone(), None));
+        };
+        refuse_unlisted_child_model(&spec.task_id, spec.selected_model.as_deref(), Some(allowed))?;
+        let scoped_models = child_model_scope(spec.model_scope_source.as_deref(), Some(allowed))?;
+        let fallback_models = spec.fallback_models.as_ref().map(|chain| {
+            chain
+                .iter()
+                .filter(|model| {
+                    omo_config_core::is_provider_allowed(
+                        &format!("{}/{}", model.provider, model.model_id),
+                        Some(allowed),
+                    )
+                })
+                .cloned()
+                .collect()
+        });
+        Ok((
+            ChildSpec {
+                fallback_models,
+                ..spec.clone()
+            },
+            scoped_models,
+        ))
+    }
+
     pub fn resume(
         &self,
         spec: &ChildSpec,
@@ -230,16 +275,17 @@ impl InProcessRunner {
         )?;
         assert_usable_session_file(session_path)?;
         let session_dir = require_child_session_dir(spec)?;
-        let spec = ChildSpec {
+        let (spec, scoped_models) = self.allowed_child(&ChildSpec {
             member_scoped_tools: Some(member_scoped_tools),
             ..spec.clone()
-        };
+        })?;
         let options = build_child_session_options(
             &spec,
             ChildSessionManager::open(session_path, session_dir, &spec.cwd),
             &self.shared_parent_tools,
             &self.ui_only_tool_names,
-        );
+            scoped_models,
+        )?;
         let session = (self.create_session)(options).map_err(|error| {
             RunnerError::caused_by(
                 RunnerFailureKind::SessionUnavailable,

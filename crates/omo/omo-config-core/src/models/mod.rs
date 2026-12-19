@@ -1,8 +1,10 @@
+pub mod allowed_providers;
 pub mod excluded_models;
 pub mod model_catalog_cycles;
 pub mod model_reference_resolution;
 pub mod models_distribution;
 
+pub use allowed_providers::{ALLOWED_PROVIDERS_SETTING, disallowed_provider, is_provider_allowed};
 pub use excluded_models::{excluded_model_pattern, is_excluded_model};
 pub use model_catalog_cycles::find_model_catalog_cycles;
 pub use model_reference_resolution::{

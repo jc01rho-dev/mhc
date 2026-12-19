@@ -4,6 +4,7 @@
 mod adversarial;
 pub mod agents;
 pub mod category;
+pub mod child_model_scope;
 pub mod completion;
 pub mod dag;
 mod delegate_adapter;
@@ -40,6 +41,11 @@ pub use isolation::OwnerProbe;
 pub use isolation::{IsolationRuntime, create_isolation_runtime, isolation_backends};
 
 pub use agents::resolve_task_agents;
+pub use child_model_scope::{
+    AvailableModels, ChildModelScopeEmptyError, ChildModelScopeNotAppliedError,
+    ChildModelScopePort, ChildModelScopeRegistry, ChildScopedModel, allowed_providers_from_config,
+    apply_child_model_scope, child_model_scope,
+};
 pub use completion::{
     ParentModelFallback, ParentModelFallbackPhase, ParentModelFallbackReason,
     describe_parent_model_fallback,

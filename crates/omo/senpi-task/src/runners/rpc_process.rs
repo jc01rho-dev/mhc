@@ -66,6 +66,10 @@ pub struct RpcProcessRunnerOptions {
     /// Spawn diagnostics sink (a rejected launch candidate, a dropped `--spawned-by`,
     /// 07f062a8a2): the default spawn builder routes them here instead of building silently.
     pub on_warning: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    /// omo.json `task.allowedProviders` (live): when set, the child gets its model scope from it.
+    pub allowed_providers: Option<crate::child_model_scope::AllowedProvidersGetter>,
+    /// The parent's available model values at launch, for the allowedProviders scope.
+    pub model_scope_source: Option<crate::child_model_scope::AvailableModelsGetter>,
 }
 
 type StartRefusal = (
@@ -88,6 +92,8 @@ pub struct RpcProcessRunner {
     model_admission: RpcModelAdmission,
     inherited_extensions: Vec<String>,
     designated_chain_only: bool,
+    allowed_providers: Option<crate::child_model_scope::AllowedProvidersGetter>,
+    model_scope_source: Option<crate::child_model_scope::AvailableModelsGetter>,
 }
 
 impl RpcProcessRunner {
@@ -136,6 +142,8 @@ impl RpcProcessRunner {
                 .unwrap_or_else(|| create_rpc_model_admission(RpcModelAdmissionOptions::default())),
             inherited_extensions: options.inherited_extensions,
             designated_chain_only: options.designated_chain_only,
+            allowed_providers: options.allowed_providers,
+            model_scope_source: options.model_scope_source,
         }
     }
 
@@ -160,6 +168,14 @@ impl RpcProcessRunner {
     /// Failed non-resume starts discard their child in a tracked background teardown.
     pub fn start(&self, spec_input: &RpcRunnerSpec) -> Result<Arc<RpcChildHandle>, RunnerFailure> {
         let mut spec = spec_input.clone();
+        let allowed = self.allowed_providers.as_ref().and_then(|getter| getter());
+        crate::child_model_scope::scope_rpc_spec(&mut spec, allowed.as_deref(), || {
+            self.model_scope_source
+                .as_ref()
+                .map(|source| source())
+                .unwrap_or_default()
+        })
+        .map_err(|error| RunnerFailure::new(error.failure.kind, error.failure.message))?;
         if let Some(resolve) = &self.exclude_models
             && let Some(chain) = &spec.fallback_models
         {
@@ -259,26 +275,35 @@ impl RpcProcessRunner {
         let started = match chain_refusal {
             Some(refusal) => Err(refusal),
             None => match &spec.resume_session_path {
-                None => handle
-                    .start_initial_prompt(&spec.prompt)
-                    .map(|()| None)
-                    .map_err(|error| {
-                        (
-                            RunnerFailureKind::ChildPromptFailed,
-                            error.to_string(),
-                            crate::manager::start_failure_cause::classify_start_cause(&error),
-                        )
-                    }),
-                Some(path) => client
-                    .switch_session(path)
-                    .map(|result| Some((path.clone(), result)))
-                    .map_err(|error| {
-                        (
-                            RunnerFailureKind::SessionUnavailable,
-                            error.to_string(),
-                            crate::manager::start_failure_cause::classify_start_cause(&error),
-                        )
-                    }),
+                None => match crate::runners::rpc::model_scope::apply_process_model_scope(
+                    client.as_ref(),
+                    &spec,
+                ) {
+                    Err(error) => Err((error.failure.kind, error.failure.message, None)),
+                    Ok(()) => handle
+                        .start_initial_prompt(&spec.prompt)
+                        .map(|()| None)
+                        .map_err(|error| {
+                            (
+                                RunnerFailureKind::ChildPromptFailed,
+                                error.to_string(),
+                                crate::manager::start_failure_cause::classify_start_cause(&error),
+                            )
+                        }),
+                },
+                Some(path) => match client.switch_session(path) {
+                    Err(error) => Err((
+                        RunnerFailureKind::SessionUnavailable,
+                        error.to_string(),
+                        crate::manager::start_failure_cause::classify_start_cause(&error),
+                    )),
+                    Ok(result) => crate::runners::rpc::model_scope::apply_process_model_scope(
+                        client.as_ref(),
+                        &spec,
+                    )
+                    .map(|()| Some((path.clone(), result)))
+                    .map_err(|error| (error.failure.kind, error.failure.message, None)),
+                },
             },
         };
         let resume = match started {
@@ -605,6 +630,57 @@ mod model_error_tests {
 #[cfg(all(test, unix))]
 mod startup_tests {
     use super::*;
+    #[test]
+    fn allowed_providers_with_no_available_model_refuses_before_spawn() {
+        let runner = RpcProcessRunner::new(RpcProcessRunnerOptions {
+            allowed_providers: Some(Arc::new(|| Some(vec!["opencodex".to_string()]))),
+            model_scope_source: Some(Arc::new(Vec::<serde_json::Value>::new)),
+            spawn_child: Some(Arc::new(|_| -> Arc<RpcChildProcess> {
+                panic!("a refused scope must not spawn a child")
+            })),
+            ..Default::default()
+        });
+        let failure = runner
+            .start(&RpcRunnerSpec {
+                task_id: "st_scope".into(),
+                ..Default::default()
+            })
+            .err()
+            .expect("refused");
+        assert_eq!(failure.kind, RunnerFailureKind::ModelUnavailable);
+
+        for spec in [
+            RpcRunnerSpec {
+                task_id: "st_unlisted".into(),
+                model: Some("opengateway/deepseek/v4".into()),
+                ..Default::default()
+            },
+            RpcRunnerSpec {
+                task_id: "st_empty".into(),
+                scoped_models: Some(Vec::new()),
+                ..Default::default()
+            },
+        ] {
+            let runner = RpcProcessRunner::new(RpcProcessRunnerOptions {
+                allowed_providers: Some(Arc::new(|| Some(vec!["opencodex".to_string()]))),
+                model_scope_source: Some(Arc::new(|| {
+                    vec![serde_json::json!({"provider": "opencodex", "id": "gpt-6"})]
+                })),
+                spawn_child: Some(Arc::new(|_| -> Arc<RpcChildProcess> {
+                    panic!("a refused child must not spawn")
+                })),
+                ..Default::default()
+            });
+            let failure = runner.start(&spec).err().expect("refused");
+            assert_eq!(
+                failure.kind,
+                RunnerFailureKind::ModelUnavailable,
+                "{}",
+                spec.task_id
+            );
+        }
+    }
+
     #[test]
     fn crashed_child_model_diagnostics_are_typed_and_teardowns_settle() {
         for (stderr, expected) in [

@@ -21,6 +21,8 @@ pub struct RunnerBuildContext {
     pub parent_registry: senpi_task::manager::parent_registry_context::ParentModelRegistryResolver,
     /// omo.json `exclude_models`, read once from the composed config.
     pub exclude_models: Vec<String>,
+    /// omo.json `task.allowedProviders` (live), read at every child launch.
+    pub allowed_providers: Option<senpi_task::child_model_scope::AllowedProvidersGetter>,
     /// The session's shared package-aware inherited list: every child-launch producer resolves the
     /// SAME list (#8492).
     pub resolve_inherited_extensions: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
@@ -47,6 +49,7 @@ pub struct EngineHostWiringInput {
     pub max_depth: u32,
     pub create_session: senpi_task::runners::in_process::runner::CreateChildSession,
     pub parent_registry: senpi_task::manager::parent_registry_context::ParentModelRegistryResolver,
+    pub allowed_providers: Option<senpi_task::child_model_scope::AllowedProvidersGetter>,
 }
 
 /// `composeEngineHostWiring`: one context, with the exclusion list already threaded.
@@ -57,6 +60,7 @@ pub fn compose_engine_host_wiring(input: EngineHostWiringInput) -> RunnerBuildCo
         create_session: input.create_session,
         parent_registry: input.parent_registry,
         exclude_models: exclude_models_of(&input.config),
+        allowed_providers: input.allowed_providers,
         resolve_inherited_extensions: Arc::new(Vec::new),
     }
 }
@@ -74,6 +78,7 @@ pub fn runner_build_options(
         parent_registry: context.parent_registry.clone(),
         rpc_options,
         exclude_models: context.exclude_models.clone(),
+        allowed_providers: context.allowed_providers.clone(),
     }
 }
 

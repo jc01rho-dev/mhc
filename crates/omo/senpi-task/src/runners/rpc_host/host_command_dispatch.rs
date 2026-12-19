@@ -60,6 +60,7 @@ pub fn dispatch_host_command(
             }
             client.command(command)
         }
+        Some("set_scoped_models") => client.command(command),
         _ => Err(HostError {
             message: format!("unhandled host session command: {command}"),
         }),
@@ -93,6 +94,24 @@ mod tests {
         assert_eq!(
             client.0.lock().unwrap().as_ref().unwrap()["sessionId"],
             "new-route"
+        );
+    }
+
+    #[test]
+    fn scoped_models_command_reaches_the_client() {
+        let client = Client(Default::default());
+        dispatch_host_command(
+            &client,
+            Some("route"),
+            serde_json::json!({
+                "type": "set_scoped_models",
+                "models": [{"model": {"provider": "opencodex", "id": "gpt-6"}}]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            client.0.lock().unwrap().as_ref().unwrap()["type"],
+            "set_scoped_models"
         );
     }
 }

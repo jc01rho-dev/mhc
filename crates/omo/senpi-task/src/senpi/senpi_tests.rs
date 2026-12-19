@@ -89,6 +89,7 @@ mod api_tripwire {
             model_runtime: None,
             model: None,
             thinking_level: None,
+            scoped_models: None,
             settings: RetryFallbackSettings::default(),
             tools: Some(vec!["read".to_string(), "bash".to_string()]),
             exclude_tools: None,

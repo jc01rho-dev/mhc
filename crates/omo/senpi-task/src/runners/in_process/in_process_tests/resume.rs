@@ -72,6 +72,7 @@ fn appending_runner() -> (InProcessRunner, Captured) {
             let session: Arc<dyn ChildSession> = FakeSession::immediate("persist", Some(on_prompt));
             Ok(session)
         }),
+        allowed_providers: None,
     });
     (runner, captured)
 }

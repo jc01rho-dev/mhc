@@ -344,6 +344,7 @@ fn given_a_session_that_fails_to_construct_when_start_is_called_then_a_typed_ses
         ui_only_tool_names: Vec::new(),
         max_depth: None,
         create_session: Arc::new(move |_options| Err(thrown.clone())),
+        allowed_providers: None,
     });
     let error = runner
         .start(&base_spec(&dir.path().to_string_lossy()))
@@ -1052,4 +1053,97 @@ fn staged_launch_does_not_prompt_until_begin() {
     fake.set_last_text("done");
     fake.resolve_prompt();
     assert_eq!(handle.wait_for_idle(), RunnerOutcome::completed("done"));
+}
+
+#[test]
+fn given_allowed_providers_when_child_starts_then_its_options_are_scoped_and_empty_scope_is_refused()
+ {
+    let dir = tmp();
+    let fake = FakeSession::new("child-session-1");
+    let session = Arc::clone(&fake);
+    let captured: Arc<Mutex<Vec<crate::runners::in_process::child_options::ChildSessionOptions>>> =
+        Arc::default();
+    let sink = Arc::clone(&captured);
+    let runner = InProcessRunner::new(InProcessRunnerOptions {
+        shared_parent_tools: Vec::new(),
+        ui_only_tool_names: Vec::new(),
+        max_depth: None,
+        create_session: Arc::new(move |options| {
+            sink.lock().expect("captured").push(options);
+            Ok(session.clone() as Arc<dyn ChildSession>)
+        }),
+        allowed_providers: Some(Arc::new(|| Some(vec!["opencodex".to_string()]))),
+    });
+    let scope_source: Arc<dyn crate::child_model_scope::ChildModelScopeRegistry> =
+        Arc::new(crate::child_model_scope::AvailableModels(vec![
+            model("opencodex", "gpt-6"),
+            model("opengateway", "deepseek/v4"),
+        ]));
+    let spec = ChildSpec {
+        model_scope_source: Some(scope_source),
+        ..base_spec(&dir.path().to_string_lossy())
+    };
+    let handle = runner.start(&spec).expect("start");
+    fake.wait_prompt_calls(1);
+    fake.resolve_prompt();
+    handle.wait_for_idle();
+    let options = captured
+        .lock()
+        .expect("captured")
+        .last()
+        .cloned()
+        .expect("options");
+    let scope = options.scoped_models.expect("scope");
+    assert_eq!(scope.len(), 1);
+    assert_eq!(scope[0].model["provider"], "opencodex");
+
+    let empty = InProcessRunner::new(InProcessRunnerOptions {
+        shared_parent_tools: Vec::new(),
+        ui_only_tool_names: Vec::new(),
+        max_depth: None,
+        create_session: Arc::new(|_| panic!("empty scope must not create a session")),
+        allowed_providers: Some(Arc::new(|| Some(vec!["opencodex".to_string()]))),
+    });
+    let error = empty
+        .start(&ChildSpec {
+            ..base_spec(&dir.path().to_string_lossy())
+        })
+        .err()
+        .expect("refused");
+    assert_eq!(error.kind(), RunnerFailureKind::ModelUnavailable);
+}
+
+#[test]
+fn given_allowed_providers_when_the_child_model_or_scope_is_refused_then_no_session_file_is_left() {
+    let runner = InProcessRunner::new(InProcessRunnerOptions {
+        shared_parent_tools: Vec::new(),
+        ui_only_tool_names: Vec::new(),
+        max_depth: None,
+        create_session: Arc::new(|_| panic!("a refused child must not create a session")),
+        allowed_providers: Some(Arc::new(|| Some(vec!["opencodex".to_string()]))),
+    });
+    let scope_source: Arc<dyn crate::child_model_scope::ChildModelScopeRegistry> = Arc::new(
+        crate::child_model_scope::AvailableModels(vec![model("opencodex", "gpt-6")]),
+    );
+    for spec in [
+        ChildSpec {
+            selected_model: Some("opengateway/deepseek/v4".to_string()),
+            model_scope_source: Some(scope_source),
+            ..ChildSpec::default()
+        },
+        ChildSpec::default(),
+    ] {
+        let dir = tmp();
+        let session_dir = dir.path().join("sessions");
+        let error = runner
+            .start(&ChildSpec {
+                selected_model: spec.selected_model,
+                model_scope_source: spec.model_scope_source,
+                ..base_spec(&session_dir.to_string_lossy())
+            })
+            .err()
+            .expect("refused");
+        assert_eq!(error.kind(), RunnerFailureKind::ModelUnavailable);
+        assert!(!session_dir.exists(), "{}", error.failure.message);
+    }
 }
