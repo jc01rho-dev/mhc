@@ -1530,6 +1530,27 @@ pub struct ForkProvenance {
     pub parent_session: String,
     pub inherited_through_entry_id: Option<String>,
 }
+/// The prefix of a host's resident-string token: a string a session host keeps out of an entry's
+/// resident form (see `SessionManager::for_each_entry_where`) is replaced by this prefix and the
+/// content hash of the text.
+pub const RESIDENT_STRING_PREFIX: &str = "\u{0}senpi-resident-string:v1:";
+
+/// Whether `value` holds a resident-string token anywhere, i.e. whether its resident form may hide
+/// text the materialized entry has. Pending nodes are kept on the heap, so deeply nested tool
+/// results cannot overflow the call stack (senpi#8747).
+pub fn contains_resident_token(value: &JsonValue) -> bool {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            JsonValue::String(text) if text.starts_with(RESIDENT_STRING_PREFIX) => return true,
+            JsonValue::Array(items) => pending.extend(items.iter().rev()),
+            JsonValue::Object(object) => pending.extend(object.values().rev()),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// A keep predicate over an entry's resident form (`SessionManager::for_each_entry_where`).
 pub type SessionEntryFilter<'a> = dyn Fn(&JsonValue) -> bool + 'a;
 pub trait SessionManager: ToolSessionManager {
@@ -1629,6 +1650,19 @@ pub trait SessionManager: ToolSessionManager {
             }
         }
         (len, branch.split_off(start))
+    }
+    /// The entries of `get_branch_tail(0, ..)` that `keep` accepts, where the walk stops at the
+    /// newest kept entry for which `satisfied` (called on each kept entry's `data` newest-first)
+    /// returns `true`, or covers the whole branch when none does. Hosts call `keep` on an entry's
+    /// resident form before materializing it, so rejected entries are never copied; `keep` follows
+    /// the rules of `for_each_entry_where`.
+    fn get_branch_tail_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        satisfied: &mut dyn FnMut(&JsonValue) -> bool,
+    ) -> Vec<SessionEntry> {
+        let (_, tail) = self.get_branch_tail(0, &mut |data| keep(data) && satisfied(data));
+        tail.into_iter().filter(|entry| keep(&entry.data)).collect()
     }
     /// Visits every entry on the current branch in root-to-leaf order without materializing large
     /// spilled string payloads. Callers that only inspect types, custom records, roles, timestamps
