@@ -2430,18 +2430,15 @@ mod queue_ownership_tests {
         let agent = Agent::new(options());
         let held = agent.normalize_prompt_input(AgentPromptInput::text("held"));
         let added = agent.normalize_prompt_input(AgentPromptInput::text("added"));
-        let before = agent.state().messages().to_vec();
 
         agent.set_messages(held.clone());
         agent.append_messages(added.clone());
 
         let mut expected = held;
         expected.extend(added);
-        assert_eq!(agent.state().messages(), expected.as_slice());
-        let mut via_set = before;
-        via_set.extend(expected.iter().cloned());
         let reference = Agent::new(options());
-        reference.set_messages(via_set);
+        reference.set_messages(expected.clone());
+        assert_eq!(agent.state().messages(), expected.as_slice());
         assert_eq!(agent.state().messages(), reference.state().messages());
     }
 
