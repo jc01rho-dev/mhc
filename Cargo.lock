@@ -7025,6 +7025,7 @@ dependencies = [
  "maho-config",
  "maho-ext-api",
  "maho-task",
+ "notify",
  "serde",
  "serde_json",
  "tempfile",

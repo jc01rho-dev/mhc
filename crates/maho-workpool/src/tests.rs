@@ -1107,3 +1107,252 @@ async fn acceptance_25_extra_tool_checks() {
     e.push(S, &pool, items(&["a"])).unwrap();
     assert_eq!(fake.s().started[0].1.tools, vec!["lookup".to_owned()]);
 }
+
+// ---- extra-tool bridge (§6) -------------------------------------------------------------------
+
+mod bridge_calls {
+    use super::*;
+    use crate::bridge::{self, CallRequest, CallResponse, DirWake, Executor};
+    use tokio::sync::Notify;
+
+    fn granting_pool(dir: &tempfile::TempDir) -> (PoolEngine, Arc<Fake>, String) {
+        let fake = Fake::with(|s| {
+            s.catalog = ToolCatalog {
+                parent: vec!["lookup".into()],
+                worker: Vec::new(),
+                denied: Vec::new(),
+            }
+        });
+        let e = engine(dir, &fake);
+        let ok = call(
+            &e,
+            &parent(),
+            json!({"op": "create", "name": "t", "agent": {"category": "quick", "prompt": "go"}, "tools": ["lookup"]}),
+        );
+        assert!(!ok.is_error, "{}", ok.text);
+        let pool = ok.details["pool_id"].as_str().unwrap().to_owned();
+        e.push(S, &pool, items(&["a"])).unwrap();
+        (e, fake, pool)
+    }
+
+    /// Runs the parent loop over `calls`/`records` as `start_call_server` does, and signals
+    /// `parked` once its first scan is done, right before it parks in `wait_for_work`.
+    fn parent_loop(
+        store: PoolStore,
+        execute: Executor,
+        records_dir: std::path::PathBuf,
+        parked: Arc<Notify>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let calls = DirWake::watch(&bridge::calls_dir(&store), false);
+            let records = DirWake::watch(&records_dir, true);
+            assert!(calls.is_watching() && records.is_watching());
+            let (mut calls_seen, mut records_seen) = (calls.subscribe(), records.subscribe());
+            let mut first = true;
+            loop {
+                calls_seen.mark_unchanged();
+                bridge::serve_once(&store, &execute).await;
+                if std::mem::take(&mut first) {
+                    parked.notify_one();
+                }
+                bridge::wait_for_work(&calls, &mut calls_seen, &records, &mut records_seen).await;
+            }
+        })
+    }
+
+    fn two_dirs(root: &tempfile::TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
+        let calls = root.path().join("calls");
+        let records = root.path().join("records");
+        std::fs::create_dir_all(&calls).unwrap();
+        std::fs::create_dir_all(&records).unwrap();
+        (calls, records)
+    }
+
+    /// Stays under `CALL_FALLBACK`, so only a directory event can finish the awaited step.
+    const BEFORE_FALLBACK: Duration = Duration::from_millis(900);
+
+    #[tokio::test]
+    async fn a_worker_call_is_served_when_its_request_wakes_the_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, fake, pool) = granting_pool(&dir);
+        let store = e.store().clone();
+        let calls = bridge::calls_dir(&store);
+        std::fs::create_dir_all(&calls).unwrap();
+        let execute: Executor = Arc::new(|name: String, params: Value| {
+            Box::pin(async move {
+                CallResponse {
+                    text: format!("{name} {params}"),
+                    is_error: false,
+                }
+            }) as BoxFuture<CallResponse>
+        });
+        // The parent finishes its first (empty) scan and parks before the request exists, so
+        // only the directory wake can serve the call before the 1 s fallback fires.
+        let parked = Arc::new(Notify::new());
+        let server = parent_loop(
+            store.clone(),
+            execute,
+            store.dir().to_path_buf(),
+            parked.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(10), parked.notified())
+            .await
+            .expect("the parent finishes its first scan");
+        let request = CallRequest {
+            pool_id: pool,
+            task_id: fake.started_ids()[0].clone(),
+            tool: "lookup".into(),
+            params: json!({"q": 1}),
+        };
+        let response = tokio::time::timeout(BEFORE_FALLBACK, bridge::call(&store, &request))
+            .await
+            .expect("the request wakes the parked parent before the fallback");
+        server.abort();
+        assert_eq!(
+            response,
+            CallResponse {
+                text: r#"lookup {"q":1}"#.into(),
+                is_error: false,
+            }
+        );
+        let left: Vec<_> = std::fs::read_dir(&calls).unwrap().collect();
+        assert!(left.is_empty(), "request and answer files are removed");
+    }
+
+    #[tokio::test]
+    async fn wait_for_work_reports_a_call_as_no_record_change() {
+        let root = tempfile::tempdir().unwrap();
+        let (calls_dir, records_dir) = two_dirs(&root);
+        let calls = DirWake::watch(&calls_dir, false);
+        let records = DirWake::watch(&records_dir, true);
+        assert!(calls.is_watching() && records.is_watching());
+        let (mut calls_seen, mut records_seen) = (calls.subscribe(), records.subscribe());
+        std::fs::write(calls_dir.join("x.req.json"), b"{}").unwrap();
+        let changed = tokio::time::timeout(
+            BEFORE_FALLBACK,
+            bridge::wait_for_work(&calls, &mut calls_seen, &records, &mut records_seen),
+        )
+        .await
+        .expect("a call wakes the parent before the fallback");
+        assert!(!changed, "a call is not a record change");
+    }
+
+    #[tokio::test]
+    async fn wait_for_work_reports_a_record_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let (calls_dir, records_dir) = two_dirs(&root);
+        let calls = DirWake::watch(&calls_dir, false);
+        let records = DirWake::watch(&records_dir, true);
+        assert!(calls.is_watching() && records.is_watching());
+        let (mut calls_seen, mut records_seen) = (calls.subscribe(), records.subscribe());
+        std::fs::write(records_dir.join("pool.json"), b"{}").unwrap();
+        tokio::time::timeout(BEFORE_FALLBACK, async {
+            loop {
+                if bridge::wait_for_work(&calls, &mut calls_seen, &records, &mut records_seen).await
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("a record creation is reported before the fallback");
+    }
+
+    #[tokio::test]
+    async fn wait_for_work_reports_a_record_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let (calls_dir, records_dir) = two_dirs(&root);
+        // The record exists before watching starts, so the removal is the only event.
+        let record = records_dir.join("pool.json");
+        std::fs::write(&record, b"{}").unwrap();
+        let calls = DirWake::watch(&calls_dir, false);
+        let records = DirWake::watch(&records_dir, true);
+        assert!(calls.is_watching() && records.is_watching());
+        let (mut calls_seen, mut records_seen) = (calls.subscribe(), records.subscribe());
+        std::fs::remove_file(&record).unwrap();
+        tokio::time::timeout(BEFORE_FALLBACK, async {
+            loop {
+                if bridge::wait_for_work(&calls, &mut calls_seen, &records, &mut records_seen).await
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("a record removal is reported before the fallback");
+    }
+
+    #[tokio::test]
+    async fn wait_for_work_uses_the_check_interval_when_a_watch_channel_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let (calls_dir, records_dir) = two_dirs(&root);
+        let calls = DirWake::watch(&calls_dir, false);
+        let records = DirWake::with_closed_channel(&records_dir);
+        assert!(calls.is_watching() && records.is_watching());
+        let (mut calls_seen, mut records_seen) = (calls.subscribe(), records.subscribe());
+        assert!(
+            records_seen.has_changed().is_err(),
+            "the records channel is closed"
+        );
+        let changed = tokio::time::timeout(
+            BEFORE_FALLBACK,
+            bridge::wait_for_work(&calls, &mut calls_seen, &records, &mut records_seen),
+        )
+        .await
+        .expect("a closed channel falls back to the check interval, not the 1 s wait");
+        assert!(!changed, "a closed channel reports no record change");
+    }
+
+    #[tokio::test]
+    async fn wait_for_work_uses_the_check_interval_without_a_watcher() {
+        let root = tempfile::tempdir().unwrap();
+        let (calls_dir, _) = two_dirs(&root);
+        let calls = DirWake::watch(&calls_dir, false);
+        // Watching a missing directory fails, as when no watcher can be started.
+        let records = DirWake::watch(&root.path().join("missing"), true);
+        assert!(calls.is_watching() && !records.is_watching());
+        let (mut calls_seen, mut records_seen) = (calls.subscribe(), records.subscribe());
+        let changed = tokio::time::timeout(
+            BEFORE_FALLBACK,
+            bridge::wait_for_work(&calls, &mut calls_seen, &records, &mut records_seen),
+        )
+        .await
+        .expect("without a watcher the parent checks at the check interval");
+        assert!(!changed, "an unwatched records directory reports no change");
+    }
+
+    #[test]
+    fn answer_wake_is_released_with_its_last_call_and_replaced_for_a_new_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let (calls_dir, _) = two_dirs(&root);
+        let first = bridge::answer_wake(&calls_dir);
+        assert!(first.is_watching());
+        let shared = bridge::answer_wake(&calls_dir);
+        assert!(
+            Arc::ptr_eq(&first, &shared),
+            "concurrent calls share one watcher"
+        );
+        let weak = Arc::downgrade(&first);
+        drop(first);
+        drop(shared);
+        assert!(
+            weak.upgrade().is_none(),
+            "the cache does not keep a watcher alive past its last call"
+        );
+        let held = bridge::answer_wake(&calls_dir);
+        // Replace the directory with one created while the old one still existed, so the two
+        // can never share an inode.
+        let replacement = root.path().join("calls-new");
+        std::fs::create_dir_all(&replacement).unwrap();
+        std::fs::remove_dir_all(&calls_dir).unwrap();
+        std::fs::rename(&replacement, &calls_dir).unwrap();
+        let renewed = bridge::answer_wake(&calls_dir);
+        assert!(renewed.is_watching());
+        if cfg!(unix) {
+            assert!(
+                !Arc::ptr_eq(&held, &renewed),
+                "a recreated directory gets a fresh watcher"
+            );
+        }
+    }
+}

@@ -28,6 +28,9 @@ pub struct FormatRequest {
     pub session_id: String,
     /// `None` reads `formatOnMutation` from the merged config of `cwd`.
     pub settings: Option<Settings>,
+    /// Whether the person trusts the project in `cwd`. Only then are formatters looked up in its
+    /// `node_modules/.bin` directories and its LSP settings applied.
+    pub project_trusted: bool,
 }
 
 /// What to do with the tool result.
@@ -259,15 +262,15 @@ impl FormatEngine {
         file: &Path,
         cwd: &Path,
         timeout: Duration,
+        project_trusted: bool,
     ) -> RunOutcome {
         self.runs
             .run(file, async {
-                if let Some(outcome) = self.lsp.format(cwd, file).await.outcome() {
+                if let Some(outcome) = self.lsp.format(cwd, file, project_trusted).await.outcome() {
                     return outcome;
                 }
-                let (program, args) = kind.command();
                 self.host
-                    .format_with_cli(kind.name(), program, args, file, cwd, timeout)
+                    .format_with_cli(kind, file, cwd, timeout, project_trusted)
                     .await
             })
             .await
@@ -280,11 +283,14 @@ impl FormatEngine {
         lane: &[usize],
         cwd: &Path,
         timeout: Duration,
+        project_trusted: bool,
     ) -> Vec<(usize, RunOutcome)> {
         let mut outcomes = Vec::with_capacity(lane.len());
         for &index in lane {
             let job = &jobs[index];
-            let outcome = self.format_file(job.kind, &job.file, cwd, timeout).await;
+            let outcome = self
+                .format_file(job.kind, &job.file, cwd, timeout, project_trusted)
+                .await;
             outcomes.push((index, outcome));
         }
         outcomes
@@ -347,7 +353,7 @@ impl FormatEngine {
         let ignored = git_ignored(&self.host, &cwd, &files).await;
         jobs.retain(|job| !ignored.contains(&job.file));
         if jobs.iter().any(|job| job.kind == FormatterKind::Prettier) {
-            let chosen = prettier_or_bun(&self.host, &cwd).await;
+            let chosen = prettier_or_bun(&self.host, &cwd, request.project_trusted).await;
             for job in &mut jobs {
                 if job.kind == FormatterKind::Prettier {
                     job.kind = chosen;
@@ -377,7 +383,13 @@ impl FormatEngine {
         let mut running = FuturesUnordered::new();
         let mut outcomes: Vec<(usize, RunOutcome)> = Vec::new();
         for (_, members) in &lanes {
-            running.push(self.format_lane(&jobs, members, &cwd, settings.timeout));
+            running.push(self.format_lane(
+                &jobs,
+                members,
+                &cwd,
+                settings.timeout,
+                request.project_trusted,
+            ));
             if running.len() >= FORMAT_CONCURRENCY
                 && let Some(finished) = running.next().await
             {
