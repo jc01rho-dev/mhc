@@ -1913,3 +1913,24 @@ fn windows_terminal_on_wsl_marks_direct_sessions() {
     ));
     assert_eq!(checks.load(Ordering::SeqCst), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn fd_has_input_reports_readable_bytes_and_peer_hangup() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let (mut reader, mut writer) = UnixStream::pair().expect("unix socket pair");
+    assert!(!fd_has_input(&reader));
+
+    writer.write_all(b"k").expect("write byte");
+    assert!(fd_has_input(&reader));
+
+    let mut buf = [0u8; 1];
+    reader.read_exact(&mut buf).expect("read byte");
+    assert_eq!(buf, *b"k");
+    assert!(!fd_has_input(&reader));
+
+    drop(writer);
+    assert!(fd_has_input(&reader));
+}
