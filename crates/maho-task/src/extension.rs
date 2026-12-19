@@ -66,7 +66,12 @@ pub struct TaskExtension {
     /// mhc's agent dir: user agents in `<dir>/agents`, task state in `<dir>/tasks`.
     pub agent_dir: Option<PathBuf>,
     pub runner: Arc<dyn TaskRunner>,
-    /// `provider/id` of the models with usable credentials (called once, lazily).
+    /// `provider/id` of the models with usable credentials, as they are when it is called. The
+    /// delegation tools call it lazily and keep what it returned, except while
+    /// `task.allowedProviders` holds launches to a list: then it is called again at each launch and
+    /// run (more than once for one `task` launch), so a login made since the session started puts
+    /// its models in a child's scope. A call runs on the calling thread, so a host that reads the
+    /// credentials anew answers from memory while they are unchanged (mhc: `cli/delegation.rs`).
     pub available_models: ModelLister,
     pub isolation: Option<Arc<dyn WorkspaceIsolation>>,
     pub observers: Vec<Arc<dyn TaskObserver>>,
