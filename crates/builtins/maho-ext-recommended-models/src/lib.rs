@@ -17,6 +17,8 @@ pub const RECOMMENDED_DEFAULT_MODELS: &[(&str, ThinkingLevel)] = &[
     ("claude-opus-5-5", ThinkingLevel::Medium),
     (recommended_fable_model(), ThinkingLevel::Xhigh),
     ("kimi-k3.1-pro", ThinkingLevel::Max),
+    ("gpt-6.3-astra", ThinkingLevel::Medium),
+    ("gpt-6.2-astra", ThinkingLevel::Xhigh),
     ("gpt-6-astra", ThinkingLevel::Xhigh),
     ("gpt-6.1-sol", ThinkingLevel::Medium),
     ("glm-5.3", ThinkingLevel::Max),
@@ -40,8 +42,8 @@ const GPT_PROVIDERS: &[&str] = &[
     "github-copilot",
     "opencode",
 ];
-// Copilot does not serve GPT-6.2 (omo #14149).
-const GPT_6_2_PROVIDERS: &[&str] = &["chatgpt-subscription", "openai", "opencode"];
+// Copilot serves neither GPT-6.2 nor GPT-6.3 (omo #14149).
+const GPT_6_2_PLUS_PROVIDERS: &[&str] = &["chatgpt-subscription", "openai", "opencode"];
 const GLM_PROVIDERS: &[&str] = &["zai-coding-plan", "opencode-go"];
 /// Providers serving a recommended model, best first (empty for an unknown id).
 pub fn ranked_providers(model_id: &str) -> &'static [&'static str] {
@@ -51,7 +53,7 @@ pub fn ranked_providers(model_id: &str) -> &'static [&'static str] {
         }
         "kimi-k3.1-pro" => KIMI_PROVIDERS,
         "gpt-6-astra" | "gpt-6.1-sol" => GPT_PROVIDERS,
-        "gpt-6.2-astra" | "gpt-6.2-sol" => GPT_6_2_PROVIDERS,
+        "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.3-astra" => GPT_6_2_PLUS_PROVIDERS,
         "glm-5.3" => GLM_PROVIDERS,
         _ => &[],
     }

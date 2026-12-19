@@ -91,16 +91,17 @@ pub fn resolve_unspecified_high_category_prompt_append(model: Option<&str>) -> &
     }
 }
 
-// ultrabrain and deep are each a single exact-model rung (#14155), so each gates on that one model
-// and disappears without it; the gate also pins resolution to that exact id.
-const GPT_ASTRA_GATE_MODELS: &[&str] = &["gpt-6.2-astra"];
+// ultrabrain and deep keep GPT-6.2 Astra behind the latest Astra (omo #16621), so each
+// gates on those two exact ids and disappears without them; the gate also pins resolution
+// to those exact ids.
+const GPT_ASTRA_GATE_MODELS: &[&str] = &["gpt-6.3-astra", "gpt-6.2-astra"];
 const ARCHITECT_GATE_MODELS: &[&str] = &["claude-fable-5-2", "claude-fable-5-1"];
 
 /// Declared in the TypeScript order: google, openai, anthropic, then kimi categories.
 pub const BUILTIN_CATEGORY_DEFAULTS: [BuiltinCategoryDefinition; 9] = [
     BuiltinCategoryDefinition {
         name: "visual-engineering",
-        config: config("google/gemini-4-argon", Some("low")),
+        config: config("anthropic/claude-fable-5-2", Some("max")),
         description: prompts::VISUAL_ENGINEERING_DESCRIPTION,
         caller_guidance: None,
         prompt_append: prompts::VISUAL_ENGINEERING_PROMPT_APPEND,
@@ -120,7 +121,7 @@ pub const BUILTIN_CATEGORY_DEFAULTS: [BuiltinCategoryDefinition; 9] = [
     },
     BuiltinCategoryDefinition {
         name: "ultrabrain",
-        config: config("chatgpt-subscription/gpt-6.2-astra", Some("max")),
+        config: config("chatgpt-subscription/gpt-6.3-astra", Some("max")),
         description: prompts::ULTRABRAIN_DESCRIPTION,
         caller_guidance: None,
         prompt_append: prompts::ULTRABRAIN_PROMPT_APPEND,
@@ -130,7 +131,7 @@ pub const BUILTIN_CATEGORY_DEFAULTS: [BuiltinCategoryDefinition; 9] = [
     },
     BuiltinCategoryDefinition {
         name: "deep",
-        config: config("chatgpt-subscription/gpt-6.2-astra", Some("medium")),
+        config: config("chatgpt-subscription/gpt-6.3-astra", Some("medium")),
         description: prompts::DEEP_DESCRIPTION,
         caller_guidance: Some(prompts::DEEP_CALLER_GUIDANCE),
         prompt_append: prompts::DEEP_PROMPT_APPEND,

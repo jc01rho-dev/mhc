@@ -22,6 +22,7 @@ const SOL_56_COPILOT: &str = "github-copilot/gpt-5.6-sol";
 const SOL_61: &str = "chatgpt-subscription/gpt-6.1-sol";
 const ASTRA: &str = "chatgpt-subscription/gpt-6-astra";
 const ASTRA_62: &str = "chatgpt-subscription/gpt-6.2-astra";
+const ASTRA_63: &str = "chatgpt-subscription/gpt-6.3-astra";
 
 fn resolve(
     active: &str,
@@ -460,13 +461,22 @@ fn keeps_the_chatgpt_subscription_ahead_of_the_openai_api_lane_for_geeky_heavy_a
 
 #[test]
 fn never_serves_geeky_heavy_from_gpt_6_astra() {
-    // omo a081fe1547 (#14155): the GPT-6 Astra rung is gone; only GPT-6.2 Astra serves geeky-heavy.
+    // omo a081fe1547 (#14155): the GPT-6 Astra rung is gone; only the GPT-6.2/6.3 Astra rungs serve
+    // geeky-heavy.
     let result = resolve(
         "geeky-heavy",
         &[ASTRA, "openai/gpt-6-astra", SOL_FAST],
         None,
     );
     assert!(matches!(result, ModelProfileResolution::Unavailable { .. }));
+}
+
+#[test]
+fn resolves_geeky_heavy_to_the_latest_astra_when_it_is_served() {
+    let result = resolve("geeky-heavy", &[ASTRA_62, ASTRA_63, SOL_FAST], None);
+    let resolved = resolved(&result);
+    assert_eq!(resolved.model_id, "gpt-6.3-astra");
+    assert_eq!(resolved.reasoning, Some("high"));
 }
 
 #[test]
@@ -602,7 +612,10 @@ fn a_profile_whose_registry_serves_nothing_reports_the_whole_chain() {
     let result = resolve("geeky-heavy", &["example/nothing"], None);
     assert_eq!(
         chain_of(&result),
-        ["chatgpt-subscription/gpt-6.2-astra".to_owned()]
+        [
+            "chatgpt-subscription/gpt-6.3-astra".to_owned(),
+            "chatgpt-subscription/gpt-6.2-astra".to_owned(),
+        ]
     );
 }
 

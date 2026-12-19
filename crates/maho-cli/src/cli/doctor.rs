@@ -630,6 +630,10 @@ mod routing_tests {
             )
         };
         assert_eq!(
+            report("gpt-6.3-astra")[0],
+            "WARN task categories: 2 of 9 usable with your connected providers (deep, ultrabrain)"
+        );
+        assert_eq!(
             report("gpt-6.2-astra")[0],
             "WARN task categories: 2 of 9 usable with your connected providers (deep, ultrabrain)"
         );

@@ -85,7 +85,7 @@ fn ultrabrain_on_cross_family_models_is_unavailable_and_never_falls_back() {
     let unavailable = expect_unavailable(resolve("ultrabrain", json!({}), &pre_gating(&[])));
     assert_eq!(
         unavailable.attempted_model.as_deref(),
-        Some("chatgpt-subscription/gpt-6.2-astra")
+        Some("chatgpt-subscription/gpt-6.3-astra")
     );
     assert!(!contains(&unavailable.available_categories, "ultrabrain"));
 }

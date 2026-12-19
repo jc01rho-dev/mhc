@@ -159,21 +159,21 @@ fn copilot_is_never_included_in_a_gpt_5_6_xhigh_rung() {
 }
 
 #[test]
-fn momus_takes_native_gpt_6_2_astra_xhigh_and_passes_over_gpt_6_astra_on_every_lane() {
-    // omo a081fe1547: GPT-6 Astra is passed over on every lane; the native GPT-6.2
+fn momus_takes_native_gpt_6_3_astra_xhigh_and_passes_over_gpt_6_astra_on_every_lane() {
+    // omo a081fe1547: GPT-6 Astra is passed over on every lane; the native GPT-6.3
     // Astra xhigh rung wins.
     let result = resolve(
         &AGENT_MODEL_REQUIREMENTS["momus"].fallback_chain,
         &[
             "chatgpt-subscription/gpt-6-astra",
             "github-copilot/gpt-6-astra",
-            "chatgpt-subscription/gpt-6.2-astra",
+            "chatgpt-subscription/gpt-6.3-astra",
         ],
     );
 
     assert_eq!(
         result,
-        provider_fallback("chatgpt-subscription/gpt-6.2-astra", "xhigh")
+        provider_fallback("chatgpt-subscription/gpt-6.3-astra", "xhigh")
     );
 }
 

@@ -183,11 +183,11 @@ fn the_gpt_lanes_default_to_astra_medium_on_the_subscription_lane() {
     };
     assert_eq!(
         config("ultrabrain"),
-        ("chatgpt-subscription/gpt-6.2-astra", Some("max"))
+        ("chatgpt-subscription/gpt-6.3-astra", Some("max"))
     );
     assert_eq!(
         config("deep"),
-        ("chatgpt-subscription/gpt-6.2-astra", Some("medium"))
+        ("chatgpt-subscription/gpt-6.3-astra", Some("medium"))
     );
     assert_eq!(
         config("unspecified-high"),
@@ -199,11 +199,11 @@ fn the_gpt_lanes_default_to_astra_medium_on_the_subscription_lane() {
 fn the_gpt_gates_open_on_their_own_models() {
     assert_eq!(
         definition("ultrabrain").requires_model.to_vec(),
-        vec!["gpt-6.2-astra"]
+        vec!["gpt-6.3-astra", "gpt-6.2-astra"]
     );
     assert_eq!(
         definition("deep").requires_model.to_vec(),
-        vec!["gpt-6.2-astra"]
+        vec!["gpt-6.3-astra", "gpt-6.2-astra"]
     );
     assert!(definition("unspecified-high").requires_model.is_empty());
 }
@@ -269,11 +269,11 @@ fn deep_selects_gpt_6_2_astra_with_no_older_astra_fallback() {
 #[test]
 fn fast_on_preferred_provider_never_blocks_exact_model_on_secondary() {
     for (category, fast, exact, secondary) in [
-        ("deep", "gpt-6.2-astra-fast", "gpt-6.2-astra", "openai"),
+        ("deep", "gpt-6.3-astra-fast", "gpt-6.3-astra", "openai"),
         (
             "ultrabrain",
-            "gpt-6.2-astra-fast",
-            "gpt-6.2-astra",
+            "gpt-6.3-astra-fast",
+            "gpt-6.3-astra",
             "opencode",
         ),
     ] {

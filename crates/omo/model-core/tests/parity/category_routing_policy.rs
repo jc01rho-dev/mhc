@@ -8,11 +8,6 @@ fn visual_engineering_prioritizes_fable_opus_then_kimi_k3_1_pro_and_kimi_k3() {
         CATEGORY_MODEL_REQUIREMENTS["visual-engineering"].fallback_chain,
         vec![
             entry(
-                &["google", "google-vertex", "opencode"],
-                "gemini-4-argon",
-                Some("low")
-            ),
-            entry(
                 &["anthropic", "anthropic-api", "github-copilot", "opencode"],
                 "claude-fable-5-2",
                 Some("max")

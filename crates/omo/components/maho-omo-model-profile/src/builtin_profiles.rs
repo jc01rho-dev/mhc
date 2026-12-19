@@ -27,9 +27,11 @@
 //! Every builtin is a lane; the retired `recommended` id starts the same default.
 //!
 //! Each Obsessive lane carries a one-line caution a picker renders in bold, and both Obsessive lanes
-//! head with GPT-6.2 Astra, keeping GPT-6 Astra (and, on Normal, the GPT-6.x Sol tiers) right behind.
+//! head with the latest GPT Astra, keeping GPT-6.2 Astra (and, on Normal, the GPT-6.x Sol tiers)
+//! right behind.
 
 use indexmap::IndexMap;
+use model_core::latest_models::GPT_ASTRA;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelProfileFamily {
@@ -108,11 +110,12 @@ const GPT_PROVIDERS: &[&str] = &[
     "github-copilot",
     "opencode",
 ];
-// Copilot does not serve GPT-6.2, so the GPT-6.2 Astra rung lists the other GPT providers and GPT-6 Astra
-// stays right behind it on all four (also covering a registry without 6.2). GPT-6.x Sol and its Fast tier
-// are served only on the two OpenAI lanes here, and Obsessive · Normal ends on GPT-5.6 Sol, which keeps
-// the profile on every GPT provider.
-const GPT_6_2_ASTRA_PROVIDERS: &[&str] = &["chatgpt-subscription", "openai", "opencode"];
+// Copilot does not serve GPT-6.2 or GPT-6.3, so the Astra rungs list the other GPT providers. A
+// latest-family rung is served by a newer family member but never an older one (#16242), so each
+// Obsessive lane keeps a literal GPT-6.2 Astra rung right behind its GPT-6.3 rung for a registry
+// without 6.3. GPT-6.x Sol and its Fast tier are served only on the two OpenAI lanes here, and
+// Obsessive · Normal ends on GPT-5.6 Sol, which keeps the profile on every GPT provider.
+const GPT_ASTRA_PROVIDERS: &[&str] = &["chatgpt-subscription", "openai", "opencode"];
 const GPT_SOL_PROVIDERS: &[&str] = &["chatgpt-subscription", "openai"];
 
 /// The one-line warning both Obsessive lanes carry: they are for one hard task, not everyday work.
@@ -149,7 +152,12 @@ const DAILY_HEAVY_MODELS: &[BuiltinRung] = &[
 ];
 const GEEKY_NORMAL_MODELS: &[BuiltinRung] = &[
     BuiltinRung {
-        providers: GPT_6_2_ASTRA_PROVIDERS,
+        providers: GPT_ASTRA_PROVIDERS,
+        model: GPT_ASTRA,
+        variant: Some("medium"),
+    },
+    BuiltinRung {
+        providers: GPT_ASTRA_PROVIDERS,
         model: "gpt-6.2-astra",
         variant: Some("medium"),
     },
@@ -179,11 +187,18 @@ const GEEKY_NORMAL_MODELS: &[BuiltinRung] = &[
         variant: Some("medium"),
     },
 ];
-const GEEKY_HEAVY_MODELS: &[BuiltinRung] = &[BuiltinRung {
-    providers: GPT_6_2_ASTRA_PROVIDERS,
-    model: "gpt-6.2-astra",
-    variant: Some("high"),
-}];
+const GEEKY_HEAVY_MODELS: &[BuiltinRung] = &[
+    BuiltinRung {
+        providers: GPT_ASTRA_PROVIDERS,
+        model: GPT_ASTRA,
+        variant: Some("high"),
+    },
+    BuiltinRung {
+        providers: GPT_ASTRA_PROVIDERS,
+        model: "gpt-6.2-astra",
+        variant: Some("high"),
+    },
+];
 
 // Key order is the order a picker renders. `deep` is deliberately NOT an id: builtin delegation
 // categories already carry that name, and the two axes never compete (a profile picks the MAIN

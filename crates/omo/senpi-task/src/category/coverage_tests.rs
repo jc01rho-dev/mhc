@@ -22,9 +22,10 @@ const ZAI_MODELS: [&str; 7] = [
     "glm-5.3-flash",
     "glm-5.3-highspeed",
 ];
-const ANTHROPIC_MODELS: [&str; 17] = [
+const ANTHROPIC_MODELS: [&str; 18] = [
     "claude-fable-5",
     "claude-fable-5-1",
+    "claude-fable-5-2",
     "claude-haiku-4-5",
     "claude-haiku-4-5-20251001",
     "claude-haiku-5-5",
