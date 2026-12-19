@@ -4723,6 +4723,7 @@ dependencies = [
  "maho-ext-host",
  "nix 0.28.0",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]

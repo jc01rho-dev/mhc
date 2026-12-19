@@ -277,6 +277,117 @@ mod tests {
         .await;
     }
     #[tokio::test]
+    async fn passed_payload_is_not_checked_twice() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&calls);
+        let handler = create_comment_checker_tool_result_handler(Arc::new(move |input| {
+            captured.lock().expect("record hook").push(input);
+            Box::pin(async move {
+                RunResult {
+                    status: RunStatus::Pass,
+                    message: String::new(),
+                    binary_path: None,
+                    exit_code: None,
+                    stdout: None,
+                    stderr: None,
+                }
+            })
+        }));
+        let ctx = context(Arc::new(Ui::default()), Path::new("/workspace"));
+        async fn emit(
+            handler: &maho_ext_api::ExtensionHandler,
+            ctx: &ExtensionContext,
+            input: JsonValue,
+        ) -> EventResult {
+            let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
+                tool_call_id: "call".into(),
+                parent_tool_call_id: None,
+                tool_name: "write".into(),
+                input,
+                content: vec![ToolContent::text("written")],
+                details: None,
+                is_error: false,
+                usage: None,
+            });
+            handler(&mut event, ctx).await.expect("run handler")
+        }
+        assert!(matches!(
+            emit(
+                &handler,
+                &ctx,
+                serde_json::json!({"path":"a.ts","content":"x"})
+            )
+            .await,
+            EventResult::None
+        ));
+        assert!(matches!(
+            emit(
+                &handler,
+                &ctx,
+                serde_json::json!({"path":"a.ts","content":"x"})
+            )
+            .await,
+            EventResult::None
+        ));
+        assert_eq!(calls.lock().expect("read hook").len(), 1);
+        emit(
+            &handler,
+            &ctx,
+            serde_json::json!({"path":"a.ts","content":"y"}),
+        )
+        .await;
+        emit(
+            &handler,
+            &ctx,
+            serde_json::json!({"path":"b.ts","content":"x"}),
+        )
+        .await;
+        assert_eq!(calls.lock().expect("read hook").len(), 3);
+    }
+    #[tokio::test]
+    async fn warned_payload_is_checked_again() {
+        let calls = Arc::new(Mutex::new(0usize));
+        let captured = Arc::clone(&calls);
+        let handler = create_comment_checker_tool_result_handler(Arc::new(move |_| {
+            *captured.lock().expect("count hook") += 1;
+            Box::pin(async move {
+                RunResult {
+                    status: RunStatus::Warning,
+                    message: "warning".into(),
+                    binary_path: None,
+                    exit_code: None,
+                    stdout: None,
+                    stderr: None,
+                }
+            })
+        }));
+        let ctx = context(Arc::new(Ui::default()), Path::new("/workspace"));
+        for _ in 0..2 {
+            let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
+                tool_call_id: "call".into(),
+                parent_tool_call_id: None,
+                tool_name: "write".into(),
+                input: serde_json::json!({"path":"a.ts","content":"x"}),
+                content: vec![ToolContent::text("written")],
+                details: None,
+                is_error: false,
+                usage: None,
+            });
+            let result = handler(&mut event, &ctx).await.expect("run handler");
+            let EventResult::ToolResult(result) = result else {
+                panic!("expected warning content");
+            };
+            assert_eq!(
+                result.content,
+                Some(vec![
+                    ToolContent::text("written"),
+                    ToolContent::text("\n\nwarning")
+                ])
+            );
+        }
+        assert_eq!(*calls.lock().expect("read hook"), 2);
+    }
+    #[tokio::test]
     async fn edit_warning() {
         check(
             "edit",
