@@ -1457,6 +1457,23 @@ fn notify_style(kind: maho_ext_api::NotificationType) -> NotificationStyle {
     }
 }
 
+/// The startup changelog's resumed-session test: a mounted remote host reads its cached history
+/// (`host_messages` is empty while a host is mounted but unfetched), a local session counts its
+/// transcript. Both counts are lazy so only the selected branch runs: a local session never reads
+/// `host_messages` (which copies the transcript), and a mounted host never reads the local count.
+/// Extracted so the branch stays testable without a live `InteractiveMode`.
+fn changelog_has_messages(
+    remote_host: bool,
+    remote_count: impl FnOnce() -> usize,
+    local_count: impl FnOnce() -> usize,
+) -> bool {
+    if remote_host {
+        remote_count() > 0
+    } else {
+        local_count() > 0
+    }
+}
+
 type AuthPromptReply = (
     tokio::sync::oneshot::Receiver<String>,
     tokio::sync::oneshot::Sender<Result<String, String>>,
@@ -2258,7 +2275,13 @@ impl InteractiveMode {
         &mut self,
         source: &maho_core::changelog_source::ChangelogSource,
     ) {
-        let has_messages = !self.host_messages().is_empty();
+        // PERF-DIVERGENCE(senpi interactive-mode.ts getChangelogForDisplay): a local session counts its transcript
+        // instead of copying (and rehydrating) it to test emptiness; a remote host keeps its cached history.
+        let has_messages = changelog_has_messages(
+            self.session_host.is_some(),
+            || self.host_messages().len(),
+            || self.session.message_count(),
+        );
         let last_version = self.changelog_seen(&source.id);
         let entries = crate::interactive_changelog::entries(&source.path);
         let display = crate::interactive_changelog::changelog_for_display(
@@ -15113,9 +15136,11 @@ impl InteractiveMode {
                     if let Some(frame) =
                         crate::components::ask_user_answer_chip::parse_ask_user_answer_frame(&text)
                     {
+                        // PERF-DIVERGENCE(senpi interactive-mode.ts addMessageToChat): only `custom` entries can
+                        // hold the ask_user headers, so the rest of the history is not cloned.
                         let entries = self
                             .session
-                            .with_session_manager(|manager| manager.entries());
+                            .with_session_manager(|manager| manager.entries_of_types(&["custom"]));
                         let headers =
                             crate::components::ask_user_answer_chip::get_ask_user_answer_headers(
                                 &entries,
@@ -17227,6 +17252,33 @@ mod tests {
     // `global_keybindings` test binary (see the `[[test]]` comment in `Cargo.toml`). So this exercises
     // the production decision function (`notify_style`) and replays each selected renderer's own
     // paint expression, so the assertions pin the exact styles production produces.
+    #[test]
+    fn changelog_has_messages_reads_remote_history_when_a_host_is_mounted() {
+        // Local session: empty transcript vs resumed transcript. The remote closure panics so a
+        // local session is proven to skip `host_messages` (which copies the whole transcript).
+        assert!(!changelog_has_messages(
+            false,
+            || panic!("remote count must not be read for a local session"),
+            || 0
+        ));
+        assert!(changelog_has_messages(
+            false,
+            || panic!("remote count must not be read for a local session"),
+            || 3
+        ));
+        // Mounted remote host: the cached remote history decides, never the local count.
+        assert!(!changelog_has_messages(
+            true,
+            || 0,
+            || panic!("local count must not be read while a host is mounted")
+        ));
+        assert!(changelog_has_messages(
+            true,
+            || 2,
+            || panic!("local count must not be read while a host is mounted")
+        ));
+    }
+
     #[test]
     fn notify_kind_selects_renderer() {
         use maho_ext_api::NotificationType;
