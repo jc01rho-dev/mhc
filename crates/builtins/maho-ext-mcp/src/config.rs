@@ -2,7 +2,10 @@ use crate::config_schema::*;
 use regex::Regex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+};
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -1186,27 +1189,44 @@ pub fn load_mcp_config(
             (Some(&claude_project_path), options.project_trusted, false),
             (Some(&claude_local_path), options.project_trusted, false),
         ];
+        let mut seen_paths: HashSet<&Path> = HashSet::new();
         for (path, trusted, state_file) in candidates {
             let Some(path) = path else { continue };
-            let raw = read_config(path, trusted, &mut diagnostics)?;
-            let raw = if state_file {
-                raw.map(claude_state_mcp_config)
-            } else {
-                raw
-            };
-            // A user-level Claude file is the user's own (literal secrets allowed, no overrides); a project one is a
-            // repository file.
-            let rules = if state_file || Some(path) == claude_config_path.as_ref() {
-                McpServerSource::Global
-            } else {
-                McpServerSource::Claude
-            };
-            let config = if trusted {
-                trusted_file(raw.clone(), options.env, path, rules)?
-            } else {
-                None
-            };
-            claude_configs.push((config, raw, path.clone(), trusted));
+            // The Claude directory and a project-local `.claude/` are the same file when the home is
+            // the project; read it once so a file mhc cannot use is one diagnostic, not two.
+            if !seen_paths.insert(path) {
+                continue;
+            }
+            // Claude Code writes these files, not mhc: one mhc cannot use is a diagnostic naming it,
+            // never a failed load that drops mhc's own servers too (as for a plugin's file).
+            let loaded = read_config(path, trusted, &mut diagnostics).and_then(|raw| {
+                let raw = if state_file {
+                    raw.map(claude_state_mcp_config)
+                } else {
+                    raw
+                };
+                // A user-level Claude file is the user's own (literal secrets allowed, no overrides); a project one is a
+                // repository file.
+                let rules = if state_file || Some(path) == claude_config_path.as_ref() {
+                    McpServerSource::Global
+                } else {
+                    McpServerSource::Claude
+                };
+                let config = if trusted {
+                    trusted_file(raw.clone(), options.env, path, rules)?
+                } else {
+                    None
+                };
+                Ok((config, raw))
+            });
+            match loaded {
+                Ok((config, raw)) => claude_configs.push((config, raw, path.clone(), trusted)),
+                Err(error) => diagnostics.push(format!(
+                    "Skipped the MCP servers of Claude Code config {}: {}",
+                    path.display(),
+                    error.0
+                )),
+            }
         }
     }
     let claude_settings = claude_configs

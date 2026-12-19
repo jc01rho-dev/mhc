@@ -2,8 +2,8 @@ pub use crate::extension_state::monitor_state_payload;
 #[cfg(test)]
 use crate::extension_state::remove_ended_monitor_state_dir;
 use crate::extension_state::{
-    Backgrounds, Lifecycle, bind_monitor_events, manifest_now_ms, publish_backgrounds,
-    send_completion_notice,
+    Backgrounds, FirstMonitorSync, Lifecycle, bind_monitor_events, manifest_now_ms,
+    publish_backgrounds, send_completion_notice,
 };
 use crate::manager::TerminalManager;
 use crate::tools::{
@@ -48,7 +48,7 @@ fn bind_completion(
             .lock()
             .expect("terminal backgrounds")
             .shift_remove(&id);
-        publish_backgrounds(&backgrounds, &sender);
+        publish_backgrounds(&backgrounds, &sender, &delivery);
         // Upstream `onBackgroundExit`: the manifest forgets the exited background session.
         if let Some(lifecycle) = lifecycle.lock().await.as_mut() {
             lifecycle
@@ -766,6 +766,15 @@ async fn stop_waiting(keeper: &Arc<Mutex<Option<crate::lease_keeper::LeaseKeeper
 
 impl Extension for TerminalExtension {
     fn register(&self, api: &mut ExtensionApi) {
+        self.register_with_first_sync(api);
+    }
+}
+
+impl TerminalExtension {
+    /// [`Extension::register`] that hands back the completion signal of the telemetry handler's
+    /// first manifest sync, so a test waits for that task instead of guessing how many scheduler
+    /// turns it needs.
+    pub fn register_with_first_sync(&self, api: &mut ExtensionApi) -> FirstMonitorSync {
         // The session cwd the child placement reads, set by the first session-start handler.
         let session_cwd: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
         let manager = Arc::new(Mutex::new(TerminalManager::default()));
@@ -856,6 +865,7 @@ impl Extension for TerminalExtension {
         let replay_monitors = monitors.clone();
         let replay_backgrounds = backgrounds.clone();
         let replay_last_durable = terminal_state.last_durable.clone();
+        let replay_delivery = terminal_state.delivery.clone();
         let replay_subscription = Arc::new(Mutex::new(Some(
             api.events
                 .on_native::<maho_ext_api::ExtensionRpcReplaySlot>(
@@ -882,6 +892,7 @@ impl Extension for TerminalExtension {
                             &monitors,
                             &backgrounds,
                             durable,
+                            &replay_delivery,
                         ) {
                             send(&name, &data);
                         }
@@ -1019,6 +1030,9 @@ impl Extension for TerminalExtension {
         let telemetry_sender = sender.clone();
         let start_telemetry = telemetry_task.clone();
         let telemetry_lifecycle = state_lifecycle.clone();
+        let first_sync = FirstMonitorSync::default();
+        let telemetry_first_sync = first_sync.clone();
+        let telemetry_delivery = completion_delivery.clone();
         api.on(
             EventKind::SessionStart,
             Arc::new(move |_, _| {
@@ -1026,6 +1040,8 @@ impl Extension for TerminalExtension {
                 let sender = telemetry_sender.clone();
                 let task = start_telemetry.clone();
                 let lifecycle = telemetry_lifecycle.clone();
+                let first_sync = telemetry_first_sync.clone();
+                let delivery = telemetry_delivery.clone();
                 Box::pin(async move {
                     let mut task = task
                         .lock()
@@ -1040,6 +1056,8 @@ impl Extension for TerminalExtension {
                             .subscribe_state(),
                         sender,
                         lifecycle,
+                        delivery,
+                        Some(first_sync.arm()),
                     ));
                     Ok(EventResult::None)
                 })
@@ -1051,7 +1069,7 @@ impl Extension for TerminalExtension {
             let sender = sender.clone();
             let stepped_aside = stepped_aside.clone();
             let notice_shown = notice_shown.clone();
-            let completion_delivery = completion_delivery.clone();
+            let delivery_state = terminal_state.clone();
             let configuration = configuration.clone();
             api.on(
                 kind,
@@ -1059,7 +1077,7 @@ impl Extension for TerminalExtension {
                     let sender = sender.clone();
                     let stepped_aside = stepped_aside.clone();
                     let notice_shown = notice_shown.clone();
-                    let completion_delivery = completion_delivery.clone();
+                    let delivery_state = delivery_state.clone();
                     let configuration = configuration.clone();
                     Box::pin(async move {
                         let model = match event {
@@ -1104,9 +1122,7 @@ impl Extension for TerminalExtension {
                             notice_shown.store(false, std::sync::atomic::Ordering::SeqCst);
                         }
                         sender.set_active_tools(active)?;
-                        *completion_delivery.lock().map_err(|_| {
-                            ExtensionFailure::new("terminal delivery state poisoned")
-                        })? = crate::notify::get_terminal_notification_delivery(
+                        let delivery = crate::notify::get_terminal_notification_delivery(
                             configuration
                                 .lock()
                                 .map_err(|_| {
@@ -1122,6 +1138,7 @@ impl Extension for TerminalExtension {
                             model.is_some(),
                             false,
                         );
+                        crate::extension_state::set_delivery(&delivery_state, delivery);
                         Ok(EventResult::None)
                     })
                 }),
@@ -1178,14 +1195,15 @@ impl Extension for TerminalExtension {
         let start_ensure = ensure_persistence.clone();
         let start_wake = terminal_state.wake_generation.clone();
         let start_last_durable = terminal_state.last_durable.clone();
-        api.on(EventKind::SessionStart,Arc::new(move |event,ctx| {let wake=start_wake.clone();let last_durable=start_last_durable.clone();let ensure=start_ensure.clone();let state=start_lifecycle.clone();let manager=lifecycle_manager.clone();let monitors=lifecycle_monitors.clone();let configuration=lifecycle_settings.clone();let sender=lifecycle_sender.clone();let digests=lifecycle_digests.clone();let keeper=lifecycle_keeper.clone();let decided=lifecycle_decided.clone();let restore_tasks=start_restore_tasks.clone();let grace_stop=start_grace_stop.clone();let recorded=start_recorded.clone();Box::pin(async move {
+        let start_delivery = terminal_state.delivery.clone();
+        api.on(EventKind::SessionStart,Arc::new(move |event,ctx| {let wake=start_wake.clone();let last_durable=start_last_durable.clone();let delivery=start_delivery.clone();let ensure=start_ensure.clone();let state=start_lifecycle.clone();let manager=lifecycle_manager.clone();let monitors=lifecycle_monitors.clone();let configuration=lifecycle_settings.clone();let sender=lifecycle_sender.clone();let digests=lifecycle_digests.clone();let keeper=lifecycle_keeper.clone();let decided=lifecycle_decided.clone();let restore_tasks=start_restore_tasks.clone();let grace_stop=start_grace_stop.clone();let recorded=start_recorded.clone();Box::pin(async move {
             *ensure.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=None;
             let Some((session_dir,terminal_dir))=terminal_state_dir(ctx) else {return Ok(EventResult::None);};
             let session_id=ctx.session_manager.session_id().to_owned();
             let encoded=maho_core::session_sidecar_store::encoded_session_id(&session_id);
             let reload=matches!(event,maho_ext_api::types::ExtensionEvent::SessionStart(event) if event.reason==maho_ext_api::types::SessionReason::Reload);
             let now=terminal_now_ms();
-            let on_durability:Arc<dyn Fn()+Send+Sync>={let (sender,monitors,state,wake,last_durable)=(sender.clone(),monitors.clone(),state.clone(),wake.clone(),last_durable.clone());Arc::new(move||crate::extension_state::publish_monitor_wake_state(&sender,&monitors,&state,&wake,&last_durable))};
+            let on_durability:Arc<dyn Fn()+Send+Sync>={let (sender,monitors,state,wake,last_durable,delivery)=(sender.clone(),monitors.clone(),state.clone(),wake.clone(),last_durable.clone(),delivery.clone());Arc::new(move||crate::extension_state::publish_monitor_wake_state(&sender,&monitors,&state,&wake,&last_durable,&delivery))};
             // A reload generation inherits the lease (same pid) and only rebinds the recorder so
             // manifest coverage continues; a fresh generation acquires the lease and restores.
             let mut lifecycle=crate::terminal_state::TerminalStateLifecycle::new(&session_dir,&session_id);
@@ -1367,6 +1385,7 @@ impl Extension for TerminalExtension {
         let bash_sender = sender.clone();
         let shutdown_sender = sender.clone();
         let lifecycle_delivery = completion_delivery.clone();
+        let lifecycle_state = terminal_state.clone();
         let lifecycle_notifier = notifier.clone();
         let lifecycle_monitors = monitors.clone();
         let lifecycle_configuration = configuration.clone();
@@ -1378,6 +1397,7 @@ impl Extension for TerminalExtension {
                 let monitors = lifecycle_monitors.clone();
                 let sender = start_sender.clone();
                 let lifecycle_delivery = lifecycle_delivery.clone();
+                let lifecycle_state = lifecycle_state.clone();
                 let configuration = lifecycle_configuration.clone();
                 Box::pin(async move {
                     use maho_ext_api::types::{
@@ -1400,10 +1420,7 @@ impl Extension for TerminalExtension {
                         ctx.model.is_some(),
                         false,
                     );
-                    *lifecycle_delivery
-                        .lock()
-                        .map_err(|_| ExtensionFailure::new("terminal delivery state poisoned"))? =
-                        delivery_mode;
+                    crate::extension_state::set_delivery(&lifecycle_state, delivery_mode);
                     notifier
                         .lock()
                         .map_err(|_| ExtensionFailure::new("monitor notifier state poisoned"))?
@@ -1535,7 +1552,7 @@ impl Extension for TerminalExtension {
                 let lifecycle = restored_lifecycle.clone();
                 let recorded = restored_recorded.clone();
                 Box::pin(async move {
-                    publish_backgrounds(&backgrounds, &sender);
+                    publish_backgrounds(&backgrounds, &sender, &delivery);
                     let entries = backgrounds
                         .lock()
                         .map_err(|_| ExtensionFailure::new("terminal backgrounds poisoned"))?
@@ -1641,9 +1658,10 @@ impl Extension for TerminalExtension {
                                     id: id.clone(),
                                     description: description.clone(),
                                     started_at_ms,
+                                    auto_detached: crate::tools::context::auto_detached_of(details),
                                 },
                             );
-                        publish_backgrounds(&backgrounds, &sender);
+                        publish_backgrounds(&backgrounds, &sender, &delivery);
                         crate::run_jobs::record_run_job(
                             &run_ctx,
                             &notifier,
@@ -1758,16 +1776,26 @@ impl Extension for TerminalExtension {
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .as_ref(),
                             );
-                            return tool_result(
-                                crate::tools::kill_bash::execute_kill_bash_with_monitors(
-                                    &manager,
-                                    &monitors,
-                                    terminal_dir.as_deref(),
-                                    id,
-                                    all,
-                                )
-                                .await,
-                            );
+                            // DIVERGENCE(terminal/tools/kill-bash.ts): see `kill_past_abort`.
+                            let (manager, monitors, id) =
+                                (manager.clone(), monitors.clone(), id.map(str::to_owned));
+                            return crate::tools::kill_bash::kill_past_abort(
+                                &call.signal,
+                                async move {
+                                    crate::tools::kill_bash::execute_kill_bash_with_monitors(
+                                        &manager,
+                                        &monitors,
+                                        terminal_dir.as_deref(),
+                                        id.as_deref(),
+                                        all,
+                                    )
+                                    .await
+                                },
+                                Arc::new(maho_ext_api::diagnostic),
+                            )
+                            .await
+                            .map_err(ToolError::Message)
+                            .and_then(tool_result);
                         }
                         let mut manager = manager
                             .lock()
@@ -2181,15 +2209,16 @@ impl Extension for TerminalExtension {
                 // directly; otherwise wake-source consumers keep the last non-zero monitor count.
                 if manager.is_some() {
                     let payload=monitor_state_payload(&[]);
-                    sender.events.emit("terminal_monitor_state",&payload);
+                    let _=sender.events.try_emit("terminal_monitor_state",&payload);
                     if let Err(error)=sender.rpc_emit("terminal_monitor_state",&payload) {maho_ext_api::diagnostic(&format!("monitor state RPC delivery failed: {error}"));}
-                    sender.events.emit("wake_source_state",&serde_json::json!({"source":"terminal-monitors","activeCount":0,"monitors":[]}));
+                    let _=sender.events.try_emit("wake_source_state",&serde_json::json!({"source":"terminal-monitors","activeCount":0,"monitors":[]}));
                 }
                 if let Some(manager)=manager {crate::manager::close_shared(&manager).await.map_err(|error|ExtensionFailure::new(error.to_string()))?;}
                 crate::session_bundle::teardown_parked_bundle_async(&session_id).await.map_err(|error|ExtensionFailure::new(error.to_string()))?;
             }
             Ok(EventResult::None)
         })}));
+        first_sync
     }
 }
 #[cfg(test)]
@@ -2469,6 +2498,8 @@ mod tests {
             registry.subscribe_state(),
             api,
             Arc::new(tokio::sync::Mutex::new(None)),
+            Arc::default(),
+            None,
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (_, initial) = events.recv().await.unwrap();
@@ -2718,6 +2749,7 @@ mod tests {
                 id: id1.clone(),
                 description: "test".to_owned(),
                 started_at_ms: 0.0,
+                auto_detached: false,
             },
         );
         let delivery = Arc::new(Mutex::new(Some(crate::notify::NotificationDelivery::Steer)));
@@ -4150,6 +4182,8 @@ mod persistence_tests {
             registry.subscribe_state(),
             api,
             Arc::new(tokio::sync::Mutex::new(None)),
+            Arc::default(),
+            None,
         );
         let (id, monitor_id) = registry
             .register_persistent_file(

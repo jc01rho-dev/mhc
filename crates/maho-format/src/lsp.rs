@@ -1,11 +1,13 @@
 //! Spec §5 step 1: the optional language-server formatting path.
 use crate::run::{RunOutcome, line_delta};
-use maho_lsp::LspError;
+use maho_lsp::config::ConfigPaths;
 use maho_lsp::edit::apply_text_edits;
 use maho_lsp::tools::LspTools;
 use maho_lsp::types::TextEdit;
+use maho_lsp::{LspError, LspManager};
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// What a language server answered to a formatting request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,10 +23,9 @@ pub enum LspAnswer {
 /// Name shown when the language server formatted the file.
 pub const LSP_FORMATTER_NAME: &str = "language server";
 
-/// Formats a file through a language server.
+/// Formats a file through a language server. `project_trusted` says whether the person trusts
+/// the project in `cwd` (its `lsp-client.json` files apply only then).
 pub trait LspFormat: Send + Sync {
-    /// `project_trusted`: the person trusts the project at `cwd`, so the language server is the
-    /// one this session's LSP tools resolve for that trust.
     fn format<'a>(
         &'a self,
         cwd: &'a Path,
@@ -48,9 +49,28 @@ impl LspAnswer {
     }
 }
 
-/// `textDocument/formatting` through the shared LSP pool.
+/// `textDocument/formatting` through the shared LSP pool, with the config files of the call's
+/// `cwd` resolved for that project's trust.
 pub struct LspPoolFormatter {
-    pub tools: LspTools,
+    pub manager: Arc<LspManager>,
+    /// User config directory holding `lsp-client.json` (mhc's agent dir).
+    pub agent_dir: Option<PathBuf>,
+    pub home: Option<PathBuf>,
+}
+
+impl LspPoolFormatter {
+    fn tools_for(&self, cwd: &Path, project_trusted: bool) -> LspTools {
+        let mut config =
+            ConfigPaths::standard(cwd, self.agent_dir.as_deref(), self.home.as_deref());
+        // The project's lsp-client.json belongs to the checkout: without a trust decision only
+        // the user's own config files apply.
+        if !project_trusted {
+            config.project.clear();
+        }
+        // The pool slot and the project `node_modules/.bin` follow the same trust.
+        LspTools::new(Arc::clone(&self.manager), config)
+            .with_trusted_project(project_trusted.then(|| cwd.to_path_buf()))
+    }
 }
 
 const METHOD_NOT_FOUND: i64 = -32601;
@@ -104,10 +124,7 @@ impl LspFormat for LspPoolFormatter {
         project_trusted: bool,
     ) -> maho_lsp::hooks::HookFuture<'a, LspAnswer> {
         Box::pin(async move {
-            let tools = self
-                .tools
-                .clone()
-                .with_trusted_project(project_trusted.then(|| cwd.to_path_buf()));
+            let tools = self.tools_for(cwd, project_trusted);
             if !server_running(&tools, path) {
                 return LspAnswer::Unavailable;
             }

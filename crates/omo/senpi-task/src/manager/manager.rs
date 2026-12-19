@@ -52,6 +52,7 @@ use crate::manager::types::{
 };
 use crate::run_stats::{RunStatsTracker, create_run_stats_tracker};
 use crate::runners::RunnerFailureKind;
+use crate::runners::rpc_host::HostSessionOpenError;
 use crate::runners::types::RpcRunnerSpec;
 use crate::shared::DagTaskOwner;
 use crate::state::{
@@ -499,15 +500,39 @@ fn refuse_self_resumed_turn(inner: &Inner, task_id: &str, reason: &str, disposit
     );
 }
 
+/// `start-failure.ts` `publicMessage`: a stable message per closed failure class; the raw error text
+/// never reaches it, so a path or secret inside a runner error cannot surface.
 pub fn public_start_failure_message(error: &ManagedRunnerError) -> &'static str {
     match error {
         ManagedRunnerError::Runner(failure) => match failure.kind {
             RunnerFailureKind::DepthExceeded => "In-process child depth limit exceeded.",
             RunnerFailureKind::SessionCreateFailed => "In-process child session creation failed.",
             RunnerFailureKind::ChildPromptFailed => "Child prompt failed to start.",
-            _ => GENERIC_START_FAILURE_MESSAGE,
+            RunnerFailureKind::ToolsUnavailable => {
+                "Parent kernel tools are unavailable for this child."
+            }
+            RunnerFailureKind::ModelUnavailable => "The task child cannot serve this model.",
+            RunnerFailureKind::SessionUnavailable => {
+                "The task host could not open the child session."
+            }
+            RunnerFailureKind::ChildUnresponsive => {
+                "The child stopped answering. Action: inspect task_output; run it again with task."
+            }
+            RunnerFailureKind::AsyncWorkPending => {
+                "The child ended its turn while its own async work was still pending."
+            }
+            RunnerFailureKind::ChildTurnFailed => GENERIC_START_FAILURE_MESSAGE,
         },
-        _ => GENERIC_START_FAILURE_MESSAGE,
+        ManagedRunnerError::HostSessionOpen(open) => match open {
+            HostSessionOpenError::Host { .. } => "The task host is unavailable.",
+            HostSessionOpenError::SessionPathInUse { .. } => {
+                "The task host refused the child session (session_path_in_use)."
+            }
+            HostSessionOpenError::Refused { .. } => "The task host refused the child session.",
+        },
+        ManagedRunnerError::TeamRespawnLaunch { .. } | ManagedRunnerError::Other(_) => {
+            GENERIC_START_FAILURE_MESSAGE
+        }
     }
 }
 

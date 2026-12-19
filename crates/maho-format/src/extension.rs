@@ -11,9 +11,7 @@ use maho_ext_api::{
     EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, ToolContent,
     ToolResultEventResult,
 };
-use maho_lsp::config::ConfigPaths;
 use maho_lsp::manager::LspManagerOptions;
-use maho_lsp::tools::LspTools;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -46,12 +44,11 @@ impl FormatExtension {
 impl Extension for FormatExtension {
     fn register(&self, api: &mut ExtensionApi) {
         let lsp: Arc<dyn LspFormat> = if self.use_lsp {
-            let config =
-                ConfigPaths::standard(&api.cwd, self.agent_dir.as_deref(), self.home.as_deref());
-            let manager = maho_lsp::extension::shared_manager(&LspManagerOptions::default());
-            // Each request carries the session's project trust: it picks the pool slot.
+            // Each call resolves the config files for its own cwd and project trust.
             Arc::new(LspPoolFormatter {
-                tools: LspTools::new(manager, config),
+                manager: maho_lsp::extension::shared_manager(&LspManagerOptions::default()),
+                agent_dir: self.agent_dir.clone(),
+                home: self.home.clone(),
             })
         } else {
             Arc::new(NoLsp)
@@ -76,10 +73,8 @@ impl Extension for FormatExtension {
                         details: event.details.clone(),
                         cwd: ctx.cwd.clone(),
                         session_id: ctx.session_manager.session_id().to_owned(),
-                        project_trusted: ctx
-                            .actions()
-                            .is_ok_and(|actions| actions.is_project_trusted()),
                         settings,
+                        project_trusted: ctx.is_project_trusted(),
                     };
                     let report = engine.process(&request).await;
                     for warning in &report.warnings {

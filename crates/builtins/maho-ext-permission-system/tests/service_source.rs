@@ -19,6 +19,7 @@ fn request(id: &str) -> Request {
 fn rule(pattern: &str, action: Action) -> Rule {
     Rule {
         preset: false,
+        narrow_only: false,
         permission: "bash".into(),
         pattern: pattern.into(),
         action,
@@ -58,6 +59,7 @@ async fn empty_patterns_settle_without_pending_and_emit_allow() {
 async fn directory_approval_and_session_override_preserve_scope() {
     let directory = Rule {
         preset: false,
+        narrow_only: false,
         permission: "edit".into(),
         pattern: "/tmp/project/*".into(),
         action: Action::Allow,

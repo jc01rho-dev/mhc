@@ -4,6 +4,8 @@ mod builtin;
 pub mod category_shadow;
 mod loader;
 mod policy;
+mod prompt_append;
+mod prompt_append_read;
 mod resolve;
 mod schema;
 mod task_agents;
@@ -15,13 +17,22 @@ pub use builtin::{
     canonical_agent_name, curated_readonly_agent_names, ulw_reviewer_agent_names,
 };
 pub use loader::{
-    AgentRegistry, load_agents, load_agents_with_registry, map_omo_config_agents, register_agent,
+    AgentRegistry, load_agents, load_agents_with_registry, map_omo_config_agents,
+    map_omo_config_agents_with_appends, register_agent,
 };
 pub use policy::{
     AGENT_INTERACTION_POLICIES, AGENT_INVOCATION_CONDITIONS, AgentInteractionPolicy,
     AgentInvocationCondition, EmptySkillInvocations, InvocationGuardVerdict, PlanArtifactReference,
     SkillInvocationState, evaluate_invocation_guard, interaction_policy_for_agent,
     invocation_condition_for_agent, one_shot_agent_names, plan_gated_agent_names,
+};
+pub use prompt_append::{
+    PromptAppendDiagnostic, PromptAppendRoots, PromptAppendScope, ResolvedAgentPromptAppends,
+    load_agent_prompt_appends, prompt_append_failure_message, prompt_append_scope,
+    resolve_agent_prompt_appends, resolve_prompt_append,
+};
+pub use prompt_append_read::{
+    PROMPT_APPEND_MAX_BYTES, PromptAppendFailureReason, PromptAppendResolution,
 };
 pub use resolve::{
     AgentExecutionMode, AgentPersona, AgentResolutionResult, ResolveAgentOptions, ResolvedAgent,
@@ -37,3 +48,7 @@ pub use types::{
 #[cfg(test)]
 #[path = "agents_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "prompt_append_tests.rs"]
+mod prompt_append_tests;

@@ -437,6 +437,56 @@ mod lifecycle {
     }
 
     #[test]
+    fn when_the_log_contains_quoted_credential_assignments_then_the_status_tail_masks_the_values() {
+        let root = tempdir().expect("tempdir");
+        let repo = create_repo(root.path());
+        let mirror = MirrorSync::new(&repo);
+        fs::write(
+            mirror_log_path(&repo.dir),
+            [
+                "--- 2026-08-09T00:00:00 abc1234 on main ---",
+                "hook: password=\"hunter2Abrx9\"",
+                "hook: api_key: 'Qx9realSecretVal'",
+                "exit=1",
+            ]
+            .join("\n"),
+        )
+        .expect("write log");
+
+        let tail = mirror.status().last_log_lines.join("\n");
+
+        assert!(!tail.contains("hunter2Abrx9"), "{tail}");
+        assert!(!tail.contains("Qx9realSecretVal"), "{tail}");
+        assert!(tail.contains("hook: ***"), "{tail}");
+        assert!(tail.contains("exit=1"), "{tail}");
+    }
+
+    #[test]
+    fn when_the_log_contains_credential_assignments_with_quoted_keys_then_the_status_tail_masks_the_values()
+     {
+        let root = tempdir().expect("tempdir");
+        let repo = create_repo(root.path());
+        let mirror = MirrorSync::new(&repo);
+        fs::write(
+            mirror_log_path(&repo.dir),
+            [
+                "--- 2026-08-09T00:00:00 abc1234 on main ---",
+                "hook: {\"password\": \"hunter2Abrx9\"}",
+                "hook: 'api_key': 'Qx9realSecretVal'",
+                "exit=1",
+            ]
+            .join("\n"),
+        )
+        .expect("write log");
+
+        let tail = mirror.status().last_log_lines.join("\n");
+
+        assert!(!tail.contains("hunter2Abrx9"), "{tail}");
+        assert!(!tail.contains("Qx9realSecretVal"), "{tail}");
+        assert!(tail.contains("exit=1"), "{tail}");
+    }
+
+    #[test]
     fn when_set_is_called_twice_then_the_second_url_wins() {
         let root = tempdir().expect("tempdir");
         let repo = create_repo(root.path());

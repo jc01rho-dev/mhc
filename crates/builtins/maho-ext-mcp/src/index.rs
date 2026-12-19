@@ -463,15 +463,20 @@ pub fn register_mcp_lifecycle_with_tool_search(
                     }
                     publish_skill_warnings(&events, &warnings);
                 }
-                let block =
-                    crate::instructions::refresh_mcp_instructions_for_session(&service).await;
+                // Upstream `injectMcpInstructions(service, event.systemPrompt, ctx.sessionManager?.getSessionId?.())`
+                // (senpi#8251): only this session's servers contribute. The block is rebuilt here every turn, so the
+                // upstream attach-time build has nothing to read it before this one replaces it.
+                let session_id = ctx.session_manager.session_id().to_owned();
+                let injected = crate::instructions::inject_mcp_instructions_for_session(
+                    &mut service,
+                    &event.system_prompt,
+                    Some(&session_id),
+                )
+                .await;
                 Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
                     system_prompt_parts: None,
                     message: None,
-                    system_prompt: crate::instructions::inject_mcp_instructions(
-                        &block,
-                        &event.system_prompt,
-                    ),
+                    system_prompt: injected,
                 }))
             })
         }),

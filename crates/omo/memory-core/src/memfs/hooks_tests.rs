@@ -532,6 +532,10 @@ mod hook_behaviour {
 
         let credentials = [
             "password: hunter2Abrx9",
+            // a quoted key and a quoted value are screened as one assignment (#16438)
+            "\"password\": \"hunter2Abrx9\"",
+            "'api_key': 'Qx9realSecretVal'",
+            "\"token\":\"Qx9realSecretVal\"",
             "token=nullable-9fQ2xK7",
             "Authorization: Bearer abcdef123456",
             // a quoted Bearer value is screened like an unquoted one (MEDIUM parity)

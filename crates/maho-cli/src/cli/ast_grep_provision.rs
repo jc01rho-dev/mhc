@@ -9,6 +9,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use maho_ext_api::{EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent};
 use omo_utils::ast_grep::{
@@ -33,18 +34,37 @@ fn runtime_dir() -> String {
     ast_grep_runtime_dir(&base, node_platform(), node_arch())
 }
 
+/// Time allowed to open the connection.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Upper bound for the whole download, body included.
+pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Downloads the pinned release with a blocking HTTP client on the provisioning thread.
 fn fetch(url: &str) -> Result<SgFetchResponse, String> {
-    let client = reqwest::blocking::Client::builder()
-        .build()
-        .map_err(|error| error.to_string())?;
-    let response = client.get(url).send().map_err(|error| error.to_string())?;
-    let status = response.status().as_u16();
-    let body = response
-        .bytes()
-        .map_err(|error| error.to_string())?
-        .to_vec();
-    Ok(SgFetchResponse { status, body })
+    fetch_with(CONNECT_TIMEOUT, TOTAL_TIMEOUT)(url)
+}
+
+/// [`fetch`] with explicit limits: the download runs on a detached background thread, so a server
+/// that accepts the connection and never answers would otherwise hold that thread for the whole
+/// process. The bounds end the attempt with an error the provisioner logs and drops.
+pub fn fetch_with(
+    connect: Duration,
+    total: Duration,
+) -> impl Fn(&str) -> Result<SgFetchResponse, String> {
+    move |url: &str| {
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(connect)
+            .timeout(total)
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = client.get(url).send().map_err(|error| error.to_string())?;
+        let status = response.status().as_u16();
+        let body = response
+            .bytes()
+            .map_err(|error| error.to_string())?
+            .to_vec();
+        Ok(SgFetchResponse { status, body })
+    }
 }
 
 /// The provisioning target, exposed so tests can assert it matches the resolver candidate.

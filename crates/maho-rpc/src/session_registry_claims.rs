@@ -162,29 +162,46 @@ pub fn follow_running_session(
     *entry.durable_session_id = Some(current_id);
 }
 
+/// senpi `reserveSwitchTarget`'s key half (senpi#4565): resolves the file's key off the caller's thread, so the
+/// reservation decision that follows runs in one synchronous step and never probes the filesystem while a registry
+/// lock is held.
+pub async fn switch_target_key(session_path: &str) -> SwitchTargetKey {
+    SwitchTargetKey(
+        crate::session_path_key::canonical_session_path_async(std::path::Path::new(session_path))
+            .await
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// The key a `switch_session` target is reserved under, made only by [`switch_target_key`]: a raw `session_path` (a
+/// symlink, a relative spelling, macOS `/tmp` for `/private/tmp`) can never be handed to [`reserve_switch_target`] in
+/// its place, where it would slip past the held-file check.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SwitchTargetKey(String);
+
 /// senpi `reserveSwitchTarget` (senpi#6495): reserves the file a `switch_session` names before the runtime replaces
-/// anything. A file another handle of this host holds (open, opening or closing) is refused, so two handles never run
-/// one transcript. Answers the key reserved, `None` when the switch names the entry's own file (`entry_key`).
+/// anything, under the key [`switch_target_key`] resolved off the host thread. A file another handle of this host holds
+/// (open, opening or closing) is refused, so two handles never run one transcript. Answers the key reserved, `None`
+/// when the switch names the entry's own file (`entry_key`).
 pub fn reserve_switch_target(
     entry_key: Option<&str>,
     reservations: &mut HashSet<String>,
-    session_path: &str,
+    key: &SwitchTargetKey,
 ) -> Result<Option<String>, RpcSessionRegistryError> {
-    let key = crate::session_path_key::canonical_session_path(std::path::Path::new(session_path))
-        .to_string_lossy()
-        .into_owned();
-    if entry_key == Some(key.as_str()) {
+    let key = key.0.as_str();
+    if entry_key == Some(key) {
         return Ok(None);
     }
-    if reservations.contains(&key) {
+    if reservations.contains(key) {
         return Err(RpcSessionRegistryError::new(
             "session_path_in_use",
             Some("another handle of this host holds the session file"),
             Some(serde_json::json!({"reason": "held_by_another_handle"})),
         ));
     }
-    reservations.insert(key.clone());
-    Ok(Some(key))
+    reservations.insert(key.to_owned());
+    Ok(Some(key.to_owned()))
 }
 
 /// `reserve_switch_target`'s give-back: drops the reservation unless the switch left the entry on that file
@@ -392,21 +409,22 @@ mod tests {
             canonical("held.jsonl"),
             canonical("free.jsonl"),
         );
+        let target = |key: &str| SwitchTargetKey(key.to_owned());
         let mut reservations = HashSet::from([own.clone(), held.clone()]);
 
-        let refused =
-            reserve_switch_target(Some(own.as_str()), &mut reservations, &held).unwrap_err();
+        let refused = reserve_switch_target(Some(own.as_str()), &mut reservations, &target(&held))
+            .unwrap_err();
         assert_eq!(refused.code, "session_path_in_use");
         assert_eq!(
             refused.detail,
             Some(serde_json::json!({"reason": "held_by_another_handle"}))
         );
         assert_eq!(
-            reserve_switch_target(Some(own.as_str()), &mut reservations, &own).unwrap(),
+            reserve_switch_target(Some(own.as_str()), &mut reservations, &target(&own)).unwrap(),
             None
         );
 
-        let key = reserve_switch_target(Some(own.as_str()), &mut reservations, &free)
+        let key = reserve_switch_target(Some(own.as_str()), &mut reservations, &target(&free))
             .unwrap()
             .unwrap();
         assert_eq!(key, free);
@@ -414,11 +432,37 @@ mod tests {
         give_back_switch_target(Some(own.as_str()), &mut reservations, &key);
         assert!(!reservations.contains(&free));
 
-        let key = reserve_switch_target(Some(own.as_str()), &mut reservations, &free)
+        let key = reserve_switch_target(Some(own.as_str()), &mut reservations, &target(&free))
             .unwrap()
             .unwrap();
         give_back_switch_target(Some(free.as_str()), &mut reservations, &key);
         assert!(reservations.contains(&free));
+    }
+
+    // senpi#4565/#8467: the switch target's key is resolved off the host thread, so the reservation is taken for the
+    // real spelling of the file even when the switch names an alias of it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_switch_target_named_by_an_alias_reserves_the_real_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        let real = real_dir.join("s.jsonl");
+        std::fs::write(&real, "").unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&real_dir, &alias).unwrap();
+
+        let mut reservations = HashSet::new();
+        let key = switch_target_key(&alias.join("s.jsonl").to_string_lossy()).await;
+        assert_eq!(
+            reserve_switch_target(Some("/other"), &mut reservations, &key).unwrap(),
+            Some(key.0.clone())
+        );
+        // The same file under its own spelling is the one already reserved.
+        let own = switch_target_key(&real.to_string_lossy()).await;
+        assert_eq!(own, key);
+        let refused = reserve_switch_target(Some("/other"), &mut reservations, &own).unwrap_err();
+        assert_eq!(refused.code, "session_path_in_use");
     }
 
     #[tokio::test(start_paused = true)]

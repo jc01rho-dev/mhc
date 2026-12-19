@@ -23,11 +23,11 @@ pub struct FormatRequest {
     pub details: Option<Value>,
     pub cwd: PathBuf,
     pub session_id: String,
-    /// The person trusts the project at `cwd`: the language-server path uses the server this
-    /// session's LSP tools resolve for that trust.
-    pub project_trusted: bool,
     /// `None` reads `formatOnMutation` from the merged config of `cwd`.
     pub settings: Option<Settings>,
+    /// Whether the person trusts the project in `cwd`. Only then are formatters looked up in its
+    /// `node_modules/.bin` directories and its LSP settings applied.
+    pub project_trusted: bool,
 }
 
 /// What to do with the tool result.
@@ -91,7 +91,7 @@ pub fn missing_warning(formatter: &str) -> String {
 /// `git check-ignore` relative to `cwd`; any git failure means "not ignored". `git` is looked up
 /// on the process `PATH`, not on the host's formatter search path.
 async fn git_ignored(host: &Host, cwd: &Path, file: &Path) -> bool {
-    let Some(git) = Host::default().resolve_binary(cwd, "git") else {
+    let Some(git) = Host::default().resolve_binary(cwd, "git", false) else {
         return false;
     };
     let args: Vec<OsString> = vec![
@@ -131,9 +131,8 @@ impl FormatEngine {
                 if let Some(outcome) = self.lsp.format(cwd, file, project_trusted).await.outcome() {
                     return outcome;
                 }
-                let (program, args) = kind.command();
                 self.host
-                    .format_with_cli(kind.name(), program, args, file, cwd, timeout)
+                    .format_with_cli(kind, file, cwd, timeout, project_trusted)
                     .await
             })
             .await
@@ -178,7 +177,8 @@ impl FormatEngine {
                 kind = match prettier {
                     Some(kind) => kind,
                     None => {
-                        let chosen = prettier_or_bun(&self.host, &cwd).await;
+                        let chosen =
+                            prettier_or_bun(&self.host, &cwd, request.project_trusted).await;
                         prettier = Some(chosen);
                         chosen
                     }

@@ -38,7 +38,7 @@ pub const SECRET_PATTERN_SOURCES: [(SecretPatternClass, &str, &str); 5] = [
     ),
     (
         SecretPatternClass::CredentialAssignment,
-        r#"\b(?:bearer|token|api[_-]?key|secret|password|passwd|pwd)\s*[=:]\s*["']?(?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))(?![^\s"'<>,}\])]))[^\s"'<>,}\])]{1,256}"#,
+        r##"\b(?:bearer|token|api[_-]?key|secret|password|passwd|pwd)["']?\s*[=:]\s*(?:"(?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))")(?=[^\s<"])(?:\\[^\r\n]|[^"\\\r\n]){1,256}"|'(?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))')(?=[^\s<'])(?:\\[^\r\n]|[^'\\\r\n]){1,256}'|["'](?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))(?![^\s"'<>,}\])]))[^\s"'<>,}\])]{1,256}|(?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))(?![^\s"'<>,}\])]))[^\s"'<>,}\])]{1,256})"##,
         "i",
     ),
     (
@@ -57,7 +57,8 @@ pub const SECRET_PATTERN_SOURCES: [(SecretPatternClass, &str, &str); 5] = [
         "",
     ),
 ];
-const SPLIT_CREDENTIAL_ASSIGNMENT: &str = r#"(?:a\s*u\s*t\s*h\s*o\s*r\s*i\s*z\s*a\s*t\s*i\s*o\s*n|p\s*a\s*s\s*s\s*w\s*(?:o\s*r\s*)?d|s\s*e\s*c\s*r\s*e\s*t|t\s*o\s*k\s*e\s*n|a\s*p\s*i\s*[_-]?\s*k\s*e\s*y)\s*[:=]\s*(?:["'](?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))(?![^\s"'<>,}\])]))[^\s"'<>,}\])]{5,256}|(?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))(?![^\s"'<>,}\])]))[^\s"'<>,}\])]{6,256})"#;
+
+const SPLIT_CREDENTIAL_ASSIGNMENT: &str = r##"(?:a\s*u\s*t\s*h\s*o\s*r\s*i\s*z\s*a\s*t\s*i\s*o\s*n|p\s*a\s*s\s*s\s*w\s*(?:o\s*r\s*)?d|s\s*e\s*c\s*r\s*e\s*t|t\s*o\s*k\s*e\s*n|a\s*p\s*i\s*[_-]?\s*k\s*e\s*y)["']?\s*[:=]\s*(?:"(?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))")(?=[^\s<"])(?:\\[^\r\n]|[^"\\\r\n]){6,256}"|'(?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))')(?=[^\s<'])(?:\\[^\r\n]|[^'\\\r\n]){6,256}'|["'](?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))(?![^\s"'<>,}\])]))[^\s"'<>,}\])]{5,256}|(?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))(?![^\s"'<>,}\])]))[^\s"'<>,}\])]{6,256})"##;
 
 /// Compiled once. Upstream keeps a non-global and a global copy of every pattern
 /// only because a JavaScript `RegExp` carries `lastIndex` state; `regress`
@@ -124,7 +125,7 @@ pub fn redact_secret_like_material(value: &str) -> String {
     if spans.is_empty() {
         return value.to_owned();
     }
-    mask_spans(value, spans)
+    mask_spans(value, spans, mask_span)
 }
 
 struct SecretShadow {
@@ -358,13 +359,71 @@ fn merge_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     merged
 }
 
-fn mask_spans(value: &str, spans: Vec<(usize, usize)>) -> String {
+/// A key written as a string (`apiKey": "..."`) up to the opening quote of its quoted value,
+/// then that value: upstream `QUOTED_KEY_QUOTED_VALUE = /^([^"'\r\n]*["']\s*[:=]\s*)(["'])[^\r\n]*\2$/`.
+/// The backreference is the only place upstream relies on a regex capture repeating, so the
+/// pattern is read here as a plain walk: the first quote or line break ends the key, the
+/// separator follows optional whitespace, and the value stays on the line and ends with the same
+/// quote it opened with (an interior escaped quote is just another unit).
+fn quoted_key_quoted_value(units: &[u16]) -> Option<(usize, u16)> {
+    let prefix_end = units
+        .iter()
+        .position(|unit| matches!(*unit, 0x22 | 0x27 | 0x0D | 0x0A))?;
+    if matches!(units[prefix_end], 0x0D | 0x0A) {
+        return None;
+    }
+    let value_start = (prefix_end + 1..).find(|index| {
+        units
+            .get(*index)
+            .is_some_and(|unit| !is_js_whitespace_unit(*unit))
+    })?;
+    if !matches!(units[value_start], 0x3A | 0x3D) {
+        return None;
+    }
+    let quote_end = (value_start + 1..).find(|index| {
+        units
+            .get(*index)
+            .is_some_and(|unit| !is_js_whitespace_unit(*unit))
+    })?;
+    let quote = *units.get(quote_end)?;
+    if !matches!(quote, 0x22 | 0x27) {
+        return None;
+    }
+    let rest = units.get(quote_end + 1..)?;
+    let closes = !rest.is_empty()
+        && rest.last() == Some(&quote)
+        && !rest.iter().any(|unit| matches!(*unit, 0x0D | 0x0A));
+    closes.then_some((quote_end, quote))
+}
+
+/// A credential written as a quoted key and a quoted value (JSON, YAML) keeps its key, separator
+/// and quotes, and only the value between the quotes is masked, so `{"apiKey":"v"}` stays
+/// readable JSON (`{"apiKey":"***"}`). Anything else is masked whole (upstream `maskSpan`).
+fn mask_span(units: &[u16]) -> Vec<u16> {
+    let Some((quote_end, quote)) = quoted_key_quoted_value(units) else {
+        return MASK.encode_utf16().collect();
+    };
+    // Everything before the opening quote (`key":`), then that quote once, the mask and the
+    // closing quote, as upstream `maskSpan` returns `${key}${quote}${MASK}${quote}`.
+    let mut masked = units[..quote_end].to_vec();
+    masked.push(quote);
+    masked.extend(MASK.encode_utf16());
+    masked.push(quote);
+    masked
+}
+
+/// Mask a span whole, whatever it holds (the SCP userinfo path only masks a name).
+fn mask_whole(_units: &[u16]) -> Vec<u16> {
+    MASK.encode_utf16().collect()
+}
+
+fn mask_spans(value: &str, spans: Vec<(usize, usize)>, mask: fn(&[u16]) -> Vec<u16>) -> String {
     let units: Vec<u16> = value.encode_utf16().collect();
     let mut output = Vec::new();
     let mut cursor = 0;
     for (start, end) in spans {
         output.extend_from_slice(&units[cursor..start]);
-        output.extend(MASK.encode_utf16());
+        output.extend(mask(&units[start..end]));
         cursor = end;
     }
     output.extend_from_slice(&units[cursor..]);
@@ -583,7 +642,7 @@ fn redact_scp_userinfo(input: &str) -> String {
         .find_from_ucs2(&units, 0)
         .filter_map(|matched| matched.group(2).map(|range| (range.start, range.end)))
         .collect();
-    mask_spans(input, spans)
+    mask_spans(input, spans, mask_whole)
 }
 
 /// Mask credentials in a URL, or in free text containing URLs.
@@ -919,6 +978,130 @@ mod quoted_assignment_tests {
             "client_secret: 'abcd'",
         ] {
             assert!(!contains_secret_like_material(line), "allowed: {line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod quoted_value_tests {
+    use super::*;
+
+    // #16438: a quoted value runs to its matching closing quote, so spaces, the other quote
+    // and an escaped quote stay inside the masked value.
+    #[test]
+    fn quoted_assignment_spans_the_whole_assignment() {
+        for text in [
+            "password=\"hunter2Abrx9\"",
+            "api_key: 'Qx9realSecretVal'",
+            "password=hunter2Abrx9",
+            "secret = \"hunter two words 9x\"",
+            "token: 'it\\\"s9xQ'",
+        ] {
+            assert_eq!(
+                scan_secret_like_material(text),
+                vec![SecretMatch {
+                    class: SecretPatternClass::CredentialAssignment,
+                    start: 0,
+                    end: text.encode_utf16().count(),
+                }],
+                "{text}"
+            );
+            assert_eq!(redact_secret_like_material(text), "***", "{text}");
+        }
+    }
+
+    #[test]
+    fn quoted_assignment_inside_code_stops_at_the_closing_quote() {
+        assert_eq!(
+            redact_secret_like_material("connect({ password: \"hunter2Abrx9\", user: \"bob\" })"),
+            "connect({ ***, user: \"bob\" })"
+        );
+    }
+
+    #[test]
+    fn quoted_key_keeps_the_key_and_masks_only_the_value() {
+        let json = "{\"apiKey\":\"sk-proj-abcDEF123_456\",\"url\":\"https://example.com/x\"}";
+        assert_eq!(
+            redact_secret_like_material(json),
+            "{\"apiKey\":\"***\",\"url\":\"https://example.com/x\"}"
+        );
+        let object = "{\"user\":\"bob\",\"password\":\"hunter2Abrx9\",\"n\":3}";
+        assert_eq!(
+            redact_secret_like_material(object),
+            "{\"user\":\"bob\",\"password\":\"***\",\"n\":3}"
+        );
+    }
+
+    #[test]
+    fn escaped_quote_stays_inside_the_masked_value() {
+        let json = r#"{"password":"abc\"SuffixExample9","user":"keepme"}"#;
+        let masked = redact_secret_like_material(json);
+        assert_eq!(masked, "{\"password\":\"***\",\"user\":\"keepme\"}");
+        assert!(!masked.contains("SuffixExample9"));
+    }
+
+    #[test]
+    fn even_backslash_run_closes_the_value_and_odd_run_does_not() {
+        let even = r#"{"password":"abcdef\\","user":"keepme"}"#;
+        assert_eq!(
+            redact_secret_like_material(even),
+            "{\"password\":\"***\",\"user\":\"keepme\"}"
+        );
+        let odd = r#"token = "a\\\"bcSuffix9" next"#;
+        assert_eq!(redact_secret_like_material(odd), "*** next");
+    }
+
+    #[test]
+    fn split_key_with_a_quoted_value_is_a_split_assignment() {
+        for text in [
+            "p a s s w o r d = \"hunter2Abrx9\"",
+            "\"p a s s w o r d\" : \"hunter2Abrx9\"",
+        ] {
+            let classes: Vec<SecretPatternClass> = scan_secret_like_material(text)
+                .into_iter()
+                .map(|span| span.class)
+                .collect();
+            assert_eq!(
+                classes,
+                vec![SecretPatternClass::SplitCredentialAssignment],
+                "{text}"
+            );
+        }
+        assert_eq!(
+            redact_secret_like_material("\"p a s s w o r d\" : \"hunter2Abrx9\""),
+            "\"p a s s w o r d\" : \"***\""
+        );
+    }
+
+    #[test]
+    fn quoted_references_and_placeholders_are_not_credentials() {
+        for text in [
+            "password=\"\"",
+            "password: ''",
+            "password: \" \"",
+            "token = \"${GITHUB_TOKEN}\"",
+            "api_key: '$API_KEY'",
+            "secret: \"process.env.SECRET\"",
+            "token: '{{ secrets.TOKEN }}'",
+            "secret: \"<your-key>\"",
+            "password: \"changeme\"",
+            "token: 'null'",
+            "secret: \"[REDACTED]\"",
+            "\"password\": \"${VAR}\"",
+            "\"password\": \"\"",
+            "'token': '$TOKEN'",
+            "\"api_key\": \"<your-key>\"",
+            "\"password\": null",
+            "\"secret\": \"changeme\"",
+            "\"token\": \"{{ secrets.TOKEN }}\"",
+        ] {
+            assert!(!contains_secret_like_material(text), "{text}");
+        }
+        for text in [
+            "token = \"${FOO}realsecret\"",
+            "password: 'process.env.X||hunter2real'",
+        ] {
+            assert!(contains_secret_like_material(text), "{text}");
         }
     }
 }

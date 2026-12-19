@@ -57,7 +57,7 @@ async fn roster_for(
     match account_devices(remote.client.as_ref()).await {
         Ok(read) => Ok(read.devices),
         Err(message) => Err(refusal(
-            "host_unavailable",
+            "device_unavailable",
             "This device's device service could not list the account's devices.",
             "Retry when the device service is reachable.",
             Some(json!({ "device": device, "reason": message })),
@@ -201,7 +201,7 @@ async fn other_holder(
         AccountAttempt::Unavailable(unavailable) => return Some(unavailable),
         AccountAttempt::Failed(message) => {
             return Some(refusal(
-                "host_unavailable",
+                "device_unavailable",
                 "The account's session listing could not be read to confirm the session's device.",
                 "Retry when the device service is reachable.",
                 Some(json!({ "reason": message })),
@@ -362,7 +362,7 @@ pub async fn resolve_address(
             Ok(AccountRead::None) => OneRead::None,
             Ok(AccountRead::Unavailable(unavailable)) => OneRead::Refused(unavailable),
             Err(message) => OneRead::Refused(refusal(
-                "host_unavailable",
+                "device_unavailable",
                 "The account's session listing could not be reached.",
                 "Retry when the device service is reachable.",
                 Some(json!({ "reason": message })),
@@ -616,7 +616,7 @@ mod tests {
         };
         let pin_err = resolve_sync(&ctx, "0bb00001-0000-4000-8000-000000000001", &pinned_opts)
             .expect_err("pin without remote");
-        assert_eq!(pin_err.code.as_str(), "host_unavailable");
+        assert_eq!(pin_err.code.as_str(), "device_unavailable");
         assert_eq!(
             pin_err.details.as_ref().and_then(|d| d.get("reason")),
             Some(&json!("remote_unavailable"))
@@ -746,7 +746,7 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(incomplete.code.as_str(), "host_unavailable");
+        assert_eq!(incomplete.code.as_str(), "device_unavailable");
         assert!(
             incomplete
                 .message
@@ -771,7 +771,7 @@ mod tests {
             Some(HERE_LIVE),
             Some(&answered),
         );
-        assert_eq!(unanswered.code.as_str(), "host_unavailable");
+        assert_eq!(unanswered.code.as_str(), "device_unavailable");
         assert!(unanswered.message.contains("was too slow for the lookup"));
         assert!(unanswered.message.contains("did not answer"));
         assert!(
@@ -798,7 +798,7 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(wake.code.as_str(), "host_unavailable");
+        assert_eq!(wake.code.as_str(), "device_unavailable");
         assert!(wake.message.contains("cannot carry a wake"));
 
         let missing_on_b = thread_missing_on_device("no-such", "b7c41e09d2a64f1e", "Studio Laptop");

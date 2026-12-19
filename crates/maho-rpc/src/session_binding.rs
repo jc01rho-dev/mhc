@@ -214,6 +214,16 @@ pub fn session_event_record(
             chain_key,
             last_error,
         } => json!({"type":"retry_fallback_exhausted","chainKey":chain_key,"lastError":last_error}),
+        E::RetryFallbackUnavailable {
+            model,
+            error,
+            reset_at,
+        } => {
+            let mut record =
+                json!({"type":"retry_fallback_unavailable","model":model,"error":error});
+            optional!(record, "resetAt", reset_at);
+            record
+        }
         E::RetryFallbackSucceeded { model, chain_key } => {
             json!({"type":"retry_fallback_succeeded","model":model,"chainKey":chain_key})
         }

@@ -14,12 +14,13 @@ pub mod transport;
 pub mod vocabulary;
 
 pub use client::{
-    CommandOutcome, ConnectOptions, HANDSHAKE_TIMEOUT_MS, ListingResult, LocalApiClient,
-    REQUEST_TIMEOUT_MS, connect_local_api,
+    CommandOutcome, ConnectOptions, HANDSHAKE_TIMEOUT_MS, ListingQuery, ListingResult,
+    LocalApiClient, OpenWork, REQUEST_TIMEOUT_MS, connect_local_api,
 };
 pub use errors::{InsecureStateCause, LocalApiError};
 pub use policy::{Policy, PolicyBlocker, PolicyUnacked};
 pub use protocol::{
-    ClientInfo, LOCAL_API_VERSION, ListingRow, ListingSettledBy, ListingWait, ListingWaitKind,
-    Status, Welcome, validate_listing_row, validate_sessions_list_rows,
+    ClientInfo, EngineFailure, EngineHealthRow, EngineHealthState, LOCAL_API_VERSION, ListingRow,
+    ListingSettledBy, ListingWait, ListingWaitKind, Status, Welcome, validate_listing_row,
+    validate_sessions_list_rows,
 };

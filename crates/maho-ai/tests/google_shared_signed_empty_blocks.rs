@@ -41,30 +41,69 @@ fn model_turn(contents: &Value) -> Value {
 }
 
 fn signed_parts(turn: &Value) -> Vec<Value> {
+    signed_parts_with(turn, VALID_SIG)
+}
+
+fn signed_parts_with(turn: &Value, signature: &str) -> Vec<Value> {
     turn["parts"]
         .as_array()
         .expect("parts is an array")
         .iter()
-        .filter(|part| part["thoughtSignature"] == json!(VALID_SIG))
+        .filter(|part| part["thoughtSignature"] == json!(signature))
         .cloned()
         .collect()
 }
 
+// senpi#8813: foreign thinking must not become a visible reply, even with a valid-looking signature.
 #[test]
-fn keeps_a_signed_empty_thinking_block_so_its_signature_is_echoed_back() {
-    let model = model("gemini-3-pro-preview");
-    let contents = contents_for(
-        &model,
-        "gemini-3-pro-preview",
-        vec![
-            thinking_with_signature("", VALID_SIG),
-            tool_call("call_1", "bash", json!({ "command": "ls" })),
-        ],
-    );
+fn keeps_only_the_visible_claude_reply_on_google_targets() {
+    let claude = text_model("anthropic-messages", "anthropic", "claude");
+    for api in ["google-generative-ai", "google-vertex"] {
+        let target = text_model(api, "google", "gemini-3-pro-preview");
+        let contents = serde_json::to_value(convert_messages(
+            &target,
+            &context(vec![
+                user_text("Hi"),
+                assistant(
+                    &claude,
+                    vec![
+                        thinking_with_signature("private plan", VALID_SIG),
+                        thinking("unsigned plan"),
+                        text_with_signature("Answer", VALID_SIG),
+                    ],
+                    StopReason::Stop,
+                ),
+            ]),
+            ConvertMessagesOptions::default(),
+        ))
+        .expect("contents serialize");
 
-    let signed = signed_parts(&model_turn(&contents));
-    assert_eq!(signed.len(), 1);
-    assert_eq!(signed[0]["thought"], json!(true));
+        assert_eq!(
+            contents[1],
+            json!({ "role": "model", "parts": [{ "text": "Answer" }] }),
+            "{api}"
+        );
+    }
+}
+
+#[test]
+fn echoes_the_same_models_signed_empty_thinking_block() {
+    // senpi#8813: URL-safe base64 signatures are valid Google bytes too.
+    for signature in [VALID_SIG, "-_8="] {
+        let model = model("gemini-3-pro-preview");
+        let contents = contents_for(
+            &model,
+            "gemini-3-pro-preview",
+            vec![
+                thinking_with_signature("", signature),
+                tool_call("call_1", "bash", json!({ "command": "ls" })),
+            ],
+        );
+
+        let signed = signed_parts_with(&model_turn(&contents), signature);
+        assert_eq!(signed.len(), 1, "{signature}");
+        assert_eq!(signed[0]["thought"], json!(true), "{signature}");
+    }
 }
 
 #[test]
@@ -103,7 +142,7 @@ fn still_drops_unsigned_empty_blocks() {
     assert!(turn["parts"][0].get("functionCall").is_none());
     assert_eq!(
         turn["parts"][0]["text"],
-        json!("[Tool Call: bash (id: call_1)]\nArguments: {\n  \"command\": \"ls\"\n}")
+        json!("Previously used bash (id: call_1) with input {\"command\":\"ls\"}.")
     );
 }
 
@@ -128,7 +167,7 @@ fn still_drops_signed_empty_blocks_from_a_different_provider_or_model() {
     assert!(turn["parts"][0].get("functionCall").is_none());
     assert_eq!(
         turn["parts"][0]["text"],
-        json!("[Tool Call: bash (id: call_1)]\nArguments: {\n  \"command\": \"ls\"\n}")
+        json!("Previously used bash (id: call_1) with input {\"command\":\"ls\"}.")
     );
     assert!(!turn.to_string().contains(VALID_SIG));
 }

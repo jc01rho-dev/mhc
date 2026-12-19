@@ -273,6 +273,11 @@ pub fn session_event_from_record(record: &Value) -> Option<AgentSessionEvent> {
             chain_key: get(record, "chainKey")?,
             last_error: get(record, "lastError")?,
         }),
+        "retry_fallback_unavailable" => Some(E::RetryFallbackUnavailable {
+            model: get(record, "model")?,
+            error: get(record, "error")?,
+            reset_at: get(record, "resetAt"),
+        }),
         "retry_fallback_succeeded" => Some(E::RetryFallbackSucceeded {
             model: get(record, "model")?,
             chain_key: get(record, "chainKey")?,
@@ -624,6 +629,44 @@ mod tests {
             session_event_from_record(&with_scope),
             Some(AgentSessionEvent::RetryFallbackApplied { ref scope, .. }) if scope == "turn"
         ));
+    }
+
+    /// senpi#8758: `retry_fallback_unavailable` roundtrips with and without `resetAt`
+    /// (Some is present on the record, None is omitted and restores as None).
+    #[test]
+    fn retry_fallback_unavailable_roundtrips_with_and_without_reset_at() {
+        let with_reset = AgentSessionEvent::RetryFallbackUnavailable {
+            model: "faux/faux-1".into(),
+            error: "You have hit your session limit".into(),
+            reset_at: Some(1_700_018_000_000),
+        };
+        let record = session_event_record(&with_reset).expect("serialize");
+        assert_eq!(
+            record,
+            json!({
+                "type": "retry_fallback_unavailable",
+                "model": "faux/faux-1",
+                "error": "You have hit your session limit",
+                "resetAt": 1700018000000_i64
+            })
+        );
+        assert_roundtrips(&with_reset);
+
+        let without_reset = AgentSessionEvent::RetryFallbackUnavailable {
+            model: "faux/faux-1".into(),
+            error: "credit balance exhausted".into(),
+            reset_at: None,
+        };
+        let record = session_event_record(&without_reset).expect("serialize");
+        assert_eq!(
+            record,
+            json!({
+                "type": "retry_fallback_unavailable",
+                "model": "faux/faux-1",
+                "error": "credit balance exhausted"
+            })
+        );
+        assert_roundtrips(&without_reset);
     }
 
     fn model() -> maho_ext_api::Model {

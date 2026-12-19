@@ -273,18 +273,19 @@ async fn session_instructions_prefer_live_values_and_fall_back_only_when_disconn
         .clone();
     let client = connection.client().unwrap();
     *client.instructions.write().await = Some("live".into());
-    let live = maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&service).await;
+    let live =
+        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&mut service, None).await;
     assert!(live.contains("live"));
     assert!(!live.contains("cached"));
     *client.instructions.write().await = None;
     assert!(
-        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&service)
+        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&mut service, None)
             .await
             .is_empty()
     );
     connection.bump_generation().await.unwrap();
     assert!(
-        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&service)
+        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&mut service, None)
             .await
             .contains("cached")
     );
@@ -977,4 +978,116 @@ async fn a_restricted_role_syncs_only_the_builtin_extension_servers() {
     open.dispose().await.unwrap();
     restricted.dispose().await.unwrap();
     registry.dispose().await.unwrap();
+}
+
+/// senpi#8251 (2514-mcp-session-binding.test.ts): a session's system prompt carries only the instructions of the
+/// servers it declares, so a server one project declares never reaches a peer session's prompt.
+#[tokio::test]
+async fn session_instructions_carry_only_the_servers_that_session_declares() {
+    use maho_ext_mcp::instructions::{
+        inject_mcp_instructions_for_session, refresh_mcp_instructions_for_session,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let peer = tempfile::tempdir().unwrap();
+    let mut service = McpService::new(Arc::new(HostMcpRegistry::default()), 1);
+    let declaration =
+        |name: &str, instructions: &str| maho_ext_api::RegisteredMcpServerDeclaration {
+            name: name.into(),
+            config: maho_ext_api::McpServerDeclaration {
+                transport: Some(maho_ext_api::McpTransport::Stdio),
+                command: Some(support::node()),
+                args: Some(vec![
+                    support::senpi("packages/coding-agent/test/mcp/fixtures/stdio-server.ts"),
+                    "--instructions".into(),
+                    instructions.into(),
+                ]),
+                ..Default::default()
+            },
+            extension_path: "fixture-extension".into(),
+            registration_cwd: cwd.path().into(),
+        };
+    // Alpha declares the shared server and one of its own; bravo, in another project, declares only the shared one.
+    // The session is bound before its attach, as the session_start hook does.
+    service.session_binding().bind_session("alpha");
+    service
+        .attach_session(
+            cwd.path(),
+            root.path(),
+            &BTreeMap::new(),
+            true,
+            &[
+                declaration("fx", "shared fx guidance"),
+                declaration("extra", "alpha-only guidance"),
+            ],
+        )
+        .await
+        .unwrap();
+    // A block built before the servers connect must not stick: the turn after the connect carries them.
+    refresh_mcp_instructions_for_session(&mut service, Some("alpha")).await;
+    for name in ["fx", "extra"] {
+        service.connect_server(name).await.unwrap();
+    }
+    let alpha = inject_mcp_instructions_for_session(&mut service, "base", Some("alpha"))
+        .await
+        .expect("alpha's prompt carries its servers' instructions");
+    assert!(
+        alpha.contains("<mcp_instructions server=\"extra\">"),
+        "{alpha}"
+    );
+    assert!(
+        alpha.contains("<mcp_instructions server=\"fx\">"),
+        "{alpha}"
+    );
+    // A changed live value reaches the next turn's prompt.
+    let connection = service.connections["fx"]
+        .entry
+        .lock()
+        .await
+        .connection
+        .clone();
+    let client = connection.client().unwrap();
+    *client.instructions.write().await = Some("rotated fx guidance".into());
+    let rotated = inject_mcp_instructions_for_session(&mut service, "base", Some("alpha"))
+        .await
+        .expect("alpha's prompt carries its servers' instructions");
+    assert!(rotated.contains("rotated fx guidance"), "{rotated}");
+    // Without a session id, the first read builds the merged view.
+    let merged = inject_mcp_instructions_for_session(&mut service, "base", None)
+        .await
+        .expect("the merged view carries every server's instructions");
+    assert!(
+        merged.contains("<mcp_instructions server=\"extra\">"),
+        "{merged}"
+    );
+
+    service.session_binding().bind_session("bravo");
+    service
+        .attach_session(
+            peer.path(),
+            root.path(),
+            &BTreeMap::new(),
+            true,
+            &[declaration("fx", "shared fx guidance")],
+        )
+        .await
+        .unwrap();
+    let bravo = inject_mcp_instructions_for_session(&mut service, "base", Some("bravo"))
+        .await
+        .expect("bravo's prompt carries the shared server's instructions");
+    assert!(
+        bravo.contains("<mcp_instructions server=\"fx\">"),
+        "{bravo}"
+    );
+    assert!(!bravo.contains("alpha-only guidance"), "{bravo}");
+    // The replaced binding's session keeps no block, and a rebuild for it never borrows bravo's servers.
+    assert_eq!(service.mcp_instructions(Some("alpha")), "");
+    assert_eq!(
+        inject_mcp_instructions_for_session(&mut service, "base", Some("alpha")).await,
+        None
+    );
+    service.dispose().await.unwrap();
+    assert_eq!(service.mcp_instructions(Some("bravo")), "");
+    assert_eq!(service.mcp_instructions(None), "");
+    service.registry.dispose().await.unwrap();
 }
