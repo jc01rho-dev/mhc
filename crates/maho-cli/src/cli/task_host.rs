@@ -168,15 +168,13 @@ impl HostAssembly {
                     .map_err(|e| e.to_string())
             }),
             open: Arc::new(move |socket, path| {
-                let pin = spec
-                    .model
-                    .as_deref()
-                    .and_then(|reference| reference.split_once('/'))
-                    .map(|(provider, id)| {
-                        senpi_task::runners::pinned_model_equivalence::CatalogModelIdentity::new(
-                            provider, id,
-                        )
-                    });
+                // A recovered child takes the allowlist read now, not the scope it started under.
+                let mut spec = senpi_task::runners::types::RpcRunnerSpec {
+                    scoped_models: None,
+                    ..spec.clone()
+                };
+                open.scope_spec(&mut spec)
+                    .map_err(|failure| failure.message)?;
                 open.open(
                     &spec,
                     session_context::build_child_context(&spec),
@@ -185,8 +183,8 @@ impl HostAssembly {
                     &attempts,
                 )
                 .and_then(|(port, opened, _)| {
-                    open_session::open_task_host_session(port.clone(), opened, pin.as_ref(), &spec)
-                        .map(|opened| (port, opened.session))
+                    open_session::hold_task_host_model_scope(&*port, &spec)
+                        .map(|()| (port, opened.session))
                         .map_err(HostSessionOpenError::from)
                 })
                 .map_err(|e| e.to_string())
@@ -194,6 +192,21 @@ impl HostAssembly {
             notice: Arc::new(|notice| eprintln!("task host recovery: {notice}")),
             attach_only: self.session_context.contains_key("shard_key"),
         }
+    }
+    /// omo.json `task.allowedProviders`, read now, over a host child's spec (omo#16403 / #16715).
+    fn scope_spec(
+        &self,
+        spec: &mut senpi_task::runners::types::RpcRunnerSpec,
+    ) -> Result<(), senpi_task::runners::RunnerFailure> {
+        let allowed = self.allowed_providers.as_ref().and_then(|getter| getter());
+        senpi_task::child_model_scope::scope_rpc_spec(spec, allowed.as_deref(), || {
+            (self.parent)()
+                .map(|session| {
+                    super::task_runners::available_model_values(session.model_registry())
+                })
+                .unwrap_or_default()
+        })
+        .map_err(|error| error.failure)
     }
     pub fn block<T: Send + 'static, E: From<HostError> + Send + 'static>(
         &self,
@@ -462,24 +475,9 @@ pub struct ProductionHostRunner {
 impl ProductionHostRunner {
     fn start_rpc(&self, rpc: senpi_task::runners::types::RpcRunnerSpec) -> ManagedRunnerResult {
         let mut rpc = rpc;
-        if rpc.scoped_models.is_none()
-            && let Some(getter) = &self.assembly.allowed_providers
-        {
-            let allowed = getter();
-            if allowed.is_some() {
-                let models = (self.assembly.parent)()
-                    .map(|session| {
-                        super::task_runners::available_model_values(session.model_registry())
-                    })
-                    .unwrap_or_default();
-                let scope = senpi_task::child_model_scope::child_model_scope(
-                    Some(&senpi_task::child_model_scope::AvailableModels(models)),
-                    allowed.as_deref(),
-                )
-                .map_err(|error| ManagedRunnerError::Runner(error.failure))?;
-                rpc.scoped_models = scope;
-            }
-        }
+        self.assembly
+            .scope_spec(&mut rpc)
+            .map_err(ManagedRunnerError::Runner)?;
         if let Some(reference) = rpc.model.as_deref() {
             let decorators = maho_omo_task::planner_explicit_pin::split_model_decorators(reference);
             rpc.model = Some(decorators.base);

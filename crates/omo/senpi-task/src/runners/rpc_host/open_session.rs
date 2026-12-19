@@ -23,16 +23,7 @@ pub fn open_task_host_session(
     pinned: Option<&CatalogModelIdentity>,
     spec: &RpcRunnerSpec,
 ) -> Result<OpenedHostSession, HostError> {
-    if let Some(scope) = spec.scoped_models.as_deref()
-        && let Err(error) = hold_host_model_scope(client.as_ref(), &spec.task_id, scope)
-    {
-        if let Err(close) = client.close() {
-            eprintln!("failed model scope cleanup: {close}");
-        }
-        return Err(HostError {
-            message: format!("model_unavailable: ChildModelScopeNotAppliedError: {error}"),
-        });
-    }
+    hold_task_host_model_scope(client.as_ref(), spec)?;
     if opened.attached {
         return Ok(opened);
     }
@@ -130,12 +121,24 @@ impl ChildModelScopePort for HostScopePort<'_> {
     }
 }
 
-fn hold_host_model_scope(
+/// Holds `spec`'s `task.allowedProviders` model scope on an opened host session; a scope the
+/// session does not hold closes it and fails `model_unavailable`.
+pub fn hold_task_host_model_scope(
     client: &dyn HostSessionPort,
-    task_id: &str,
-    scope: &[ChildScopedModel],
-) -> Result<(), crate::child_model_scope::ChildModelScopeNotAppliedError> {
-    apply_child_model_scope(task_id, scope, &HostScopePort { client })
+    spec: &RpcRunnerSpec,
+) -> Result<(), HostError> {
+    let Some(scope) = spec.scoped_models.as_deref() else {
+        return Ok(());
+    };
+    if let Err(error) = apply_child_model_scope(&spec.task_id, scope, &HostScopePort { client }) {
+        if let Err(close) = client.close() {
+            eprintln!("failed model scope cleanup: {close}");
+        }
+        return Err(HostError {
+            message: format!("model_unavailable: ChildModelScopeNotAppliedError: {error}"),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

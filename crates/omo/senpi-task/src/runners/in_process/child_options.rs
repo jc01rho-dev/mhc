@@ -4,7 +4,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use crate::agents::curated_readonly_agent_names;
-use crate::child_model_scope::{ChildScopedModel, child_model_scope};
+use crate::child_model_scope::ChildScopedModel;
 use crate::runners::in_process::child_handle::RunnerFailureKind;
 use crate::runners::in_process::curated_readonly_bash::CuratedReadonlyBashTool;
 use crate::runners::in_process::runner::ChildSpec;
@@ -132,9 +132,8 @@ pub fn build_child_session_options(
     session_manager: ChildSessionManager,
     shared_parent_tools: &[ChildToolRef],
     ui_only_tool_names: &[String],
-    allowed_providers: Option<&[String]>,
+    scoped_models: Option<Vec<ChildScopedModel>>,
 ) -> Result<ChildSessionOptions, RunnerError> {
-    let scoped_models = child_model_scope(spec.model_scope_source.as_deref(), allowed_providers)?;
     let merged = merge_child_custom_tools(
         shared_parent_tools,
         spec.member_scoped_tools.as_deref(),

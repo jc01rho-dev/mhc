@@ -2167,6 +2167,27 @@ fn allowed_providers_intersects_layers_and_harness_blocks() {
 }
 
 #[test]
+fn allowed_providers_disjoint_or_explicitly_empty_layers_allow_nothing() {
+    for project in [
+        r#"{ "task": { "allowedProviders": ["anthropic"] } }"#,
+        r#"{ "task": { "allowedProviders": [] } }"#,
+    ] {
+        let (_root, home, cwd) = exclude_models_fixture(
+            r#"{ "task": { "allowedProviders": ["opencodex"] } }"#,
+            project,
+        );
+
+        let result = load_senpi(&home, &cwd, None);
+
+        assert_eq!(
+            allowed_providers_of(&result.config),
+            Some(Vec::new()),
+            "{project}"
+        );
+    }
+}
+
+#[test]
 fn allowed_providers_malformed_or_empty_allows_nothing_and_reports_the_path() {
     let (_root, home, cwd) = exclude_models_fixture(
         r#"{ "task": { "allowedProviders": ["opencodex"] } }"#,

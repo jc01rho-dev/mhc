@@ -361,6 +361,10 @@ pub fn native_child_sdk_options(
     };
     let mut scoped_models = Vec::new();
     if let Some(models) = &child.scoped_models {
+        // An empty scope means every model to the session, so a set but empty scope never starts one.
+        if models.is_empty() {
+            return Err(failure("Child scoped models are empty".to_string()));
+        }
         for entry in models {
             let model = serde_json::from_value::<maho_ai::types::Model>(entry.model.clone())
                 .map_err(|error| failure(format!("Invalid child scoped model: {error}")))?;

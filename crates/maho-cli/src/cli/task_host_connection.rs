@@ -193,7 +193,15 @@ impl HostRpcClient for LiveClient {
                     })?;
                     client.set_session_context(patch).await.map(|_| ())
                 }
-                "set_scoped_models" => client.set_scoped_models(command["models"].clone()).await,
+                "set_scoped_models" => {
+                    match command.get("models").filter(|models| models.is_array()) {
+                        Some(models) => client.set_scoped_models(models.clone()).await,
+                        None => Err(std::io::Error::other(
+                            "set_scoped_models needs a models array",
+                        )
+                        .into()),
+                    }
+                }
                 _ => Err(std::io::Error::other("unsupported hosted command").into()),
             }
         })

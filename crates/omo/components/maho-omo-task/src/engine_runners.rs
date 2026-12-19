@@ -212,7 +212,7 @@ pub struct TaskRunnerBuildOptions {
     pub rpc_options: senpi_task::runners::rpc_process::RpcProcessRunnerOptions,
     /// omo.json `exclude_models`, honored by every in-process and process child this build creates.
     pub exclude_models: Vec<String>,
-    /// omo.json `task.allowedProviders` (live), honored by every in-process child.
+    /// omo.json `task.allowedProviders` (live), honored by every in-process and process child.
     pub allowed_providers: Option<senpi_task::child_model_scope::AllowedProvidersGetter>,
 }
 pub fn build_task_runners(
@@ -224,10 +224,24 @@ pub fn build_task_runners(
         max_depth,
         create_session,
         parent_registry,
-        rpc_options,
+        mut rpc_options,
         exclude_models,
         allowed_providers,
     } = build;
+    // A process child honors the same live allowlist, scoped from the same parent registry.
+    if let Some(allowed) = &allowed_providers {
+        if rpc_options.allowed_providers.is_none() {
+            rpc_options.allowed_providers = Some(allowed.clone());
+        }
+        if rpc_options.model_scope_source.is_none() {
+            let scope_registry = parent_registry.clone();
+            rpc_options.model_scope_source = Some(std::sync::Arc::new(move || {
+                scope_registry()
+                    .map(|registry| registry.available_models())
+                    .unwrap_or_default()
+            }));
+        }
+    }
     let in_process = match get_shared_parent_tools {
         Some(shared_parent_tools) => {
             build_live_in_process_runner(LiveInProcessRunnerBuildContext {
