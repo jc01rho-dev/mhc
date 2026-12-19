@@ -479,7 +479,7 @@ fn an_op_the_daemon_does_not_serve_answers_unsupported_and_an_unconfigured_devic
         &maho_omo_gateway::thread::remote::agentd::ports::outcome_of(&error),
         "c",
     );
-    assert_eq!(failure.code.as_str(), "host_unavailable");
+    assert_eq!(failure.code.as_str(), "device_unavailable");
     let details = failure.details.as_ref().and_then(|value| value.as_object());
     assert_eq!(
         details

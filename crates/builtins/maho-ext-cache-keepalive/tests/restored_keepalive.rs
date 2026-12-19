@@ -19,13 +19,23 @@ struct Host {
     entry_reads: AtomicUsize,
     /// Live context reads (`get_context_agent_messages`), the fast transcript read.
     context_reads: AtomicUsize,
+    /// Whether `get_context_agent_messages` returns the hydrated context (`false` exercises the
+    /// `build_context_messages` fallback path).
+    use_live_context: bool,
     /// Error notifications; `None` makes any notification fail the test.
     notices: Mutex<Option<Vec<String>>>,
     activity: Arc<Mutex<Vec<(u64, UserActivityListener)>>>,
     next_listener: std::sync::atomic::AtomicU64,
+    builds: std::sync::atomic::AtomicU64,
 }
 impl Host {
     fn new(keep_alive: bool) -> Arc<Self> {
+        Self::with_live_context(keep_alive, true)
+    }
+    fn without_live_context(keep_alive: bool) -> Arc<Self> {
+        Self::with_live_context(keep_alive, false)
+    }
+    fn with_live_context(keep_alive: bool, use_live_context: bool) -> Arc<Self> {
         let model = model();
         Arc::new(Self {
             entries: Mutex::new(restored_entries(&model)),
@@ -33,9 +43,11 @@ impl Host {
             keep_alive: keep_alive.into(),
             entry_reads: AtomicUsize::new(0),
             context_reads: AtomicUsize::new(0),
+            use_live_context,
             notices: Mutex::new(None),
             activity: Arc::default(),
             next_listener: Default::default(),
+            builds: Default::default(),
         })
     }
     fn push(&self, entry: SessionEntry) {
@@ -81,9 +93,12 @@ impl SessionManager for Host {
     fn get_branch(&self) -> Vec<SessionEntry> {
         self.entries.lock().expect("entries").clone()
     }
-    /// The host's hydrated context at the current leaf; `None` (fall back to the entries) when a
-    /// message does not decode, like a host without a hydrated view.
+    /// The host's hydrated context at the current leaf; `None` (fall back to `build_context_messages`
+    /// / entries) when disabled or when a message does not decode, like a host without a hydrated view.
     fn get_context_agent_messages(&self) -> Option<Vec<AgentMessage>> {
+        if !self.use_live_context {
+            return None;
+        }
         self.context_reads.fetch_add(1, Ordering::SeqCst);
         let entries = self.entries.lock().expect("entries");
         let data = entries
@@ -124,6 +139,14 @@ impl SessionManager for Host {
             .map(|entry| entry.id.clone())
     }
     fn get_session_name(&self) -> Option<String> {
+        None
+    }
+    /// Counts every context the extension asks for, so a test can tell a session start that kept
+    /// the built context from one that only read the last usage out of it. Answering `None` keeps
+    /// the host on its plain `build_session_context(&entries)` projection.
+    fn build_context_messages(&self) -> Option<Vec<JsonValue>> {
+        self.builds
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         None
     }
 }
@@ -510,6 +533,57 @@ async fn restored_keepalive_waits_for_first_activity_after_every_session_start_r
     }
 }
 
+/// senpi#8528: `session_start` reads the last assistant usage and timestamp from the built context
+/// and keeps nothing else, so a reopened session that runs no turn does not hold its transcript
+/// twice; a ping that fires first builds the context when it fires.
+#[tokio::test(start_paused = true)]
+async fn a_ping_before_any_turn_builds_the_context_instead_of_reusing_a_session_start_copy() {
+    let host = Host::without_live_context(true);
+    let (warmed, mut warms) = tokio::sync::mpsc::unbounded_channel();
+    let keepalive = CacheKeepalive {
+        warm: Arc::new(move |_, messages, _, _| {
+            let warmed = warmed.clone();
+            Box::pin(async move {
+                let _receiver_alive = warmed.send(messages.len());
+                Ok::<_, ExtensionFailure>(
+                    maho_ai::api::warm_prompt_cache::WarmPromptCacheResult::Unsupported,
+                )
+            })
+        }),
+        prewarm: Arc::new(|_, _, _| {
+            Box::pin(async { panic!("anthropic sessions are not prewarmed") })
+        }),
+    };
+    let mut runner =
+        maho_ext_host::ExtensionRunner::from_static(vec![Box::new(keepalive)], context(&host));
+    runner.bind_core(host.clone(), context(&host));
+    runner
+        .bind_context_actions(host.clone())
+        .expect("bind context actions");
+    runner
+        .emit(ExtensionEvent::SessionStart(SessionStartEvent {
+            sizes_only: false,
+            reason: SessionReason::Resume,
+            initial_model_provenance: None,
+            previous_session_file: None,
+            attended: None,
+        }))
+        .await
+        .expect("session start");
+    assert!(runner.errors.is_empty(), "{:?}", runner.errors);
+    // The usage and timestamp still come from the built context: without them nothing would arm.
+    assert_eq!(host.builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    host.record_user_activity(UserActivityKind::Draft);
+    let sent = tokio::time::timeout(std::time::Duration::from_secs(5), warms.recv())
+        .await
+        .expect("activity arms the keep-alive")
+        .expect("warm request");
+    // The ping built the context itself instead of a session-start copy being kept for it.
+    assert_eq!(sent, 1);
+    assert_eq!(host.builds.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
 /// index.ts `if (event.sizesOnly) return;`: a sizes-only `session_start` neither starts the
 /// session prewarm nor arms the keep-alive, so nothing subscribes to user activity and activity
 /// cannot trigger a warm. A normal start on the same runner then subscribes, proving the probe.
@@ -623,10 +697,10 @@ async fn session_start_reads_the_transcript_only_with_the_keepalive_on() {
     }
 }
 
-/// Turning the keep-alive on after a disabled `session_start` warms with exactly the messages that
-/// start restored before (one cached turn, whose elapsed wait fires the ping at once), not the two
-/// messages of the current context. The runner forwards only `get_entries`, so both restore paths
-/// read once here; `PendingRestore::read`'s choice between them is covered by its unit test.
+/// Turning the keep-alive on after a disabled `session_start` restores `usage` and `last` from
+/// the remembered `session_start` leaf (whose elapsed wait fires the ping at once, even when a
+/// later assistant message was appended with a fresh timestamp) and holds no copy of the
+/// transcript (senpi#8528): the ping builds the current context when it fires.
 #[tokio::test]
 async fn keepalive_enabled_mid_session_warms_with_the_session_start_messages() {
     for later_message in [false, true] {
@@ -651,8 +725,19 @@ async fn keepalive_enabled_mid_session_warms_with_the_session_start_messages() {
             .await
             .expect("activity arms the enabled keep-alive at the restored timestamp")
             .expect("warm request");
-        assert_eq!(warmed, 1, "later message {later_message}");
-        assert_eq!(host.reads(), 1, "later message {later_message}");
+        let expected_warmed = if later_message { 2 } else { 1 };
+        assert_eq!(warmed, expected_warmed, "later message {later_message}");
+        // One read to resolve the pending restore at the remembered leaf (live context when only
+        // custom entries were appended, entry rebuild otherwise) plus one ping-time context build.
+        let expected_reads = if later_message { (1, 1) } else { (2, 0) };
+        assert_eq!(
+            (
+                host.context_reads.load(Ordering::SeqCst),
+                host.entry_reads.load(Ordering::SeqCst),
+            ),
+            expected_reads,
+            "later message {later_message}"
+        );
         assert!(runner.errors.is_empty(), "{:?}", runner.errors);
     }
 }
@@ -721,7 +806,9 @@ async fn later_session_start_drops_the_earlier_pending_restore() {
         } else {
             assert!(warms.try_recv().is_err(), "warmed without a restore");
         }
-        assert_eq!(host.reads(), reads, "decodable {decodable}");
+        // senpi#8528: an armed ping builds the current context once; a failed start reads nothing more.
+        let expected_reads = if decodable { reads + 1 } else { reads };
+        assert_eq!(host.reads(), expected_reads, "decodable {decodable}");
     }
 }
 

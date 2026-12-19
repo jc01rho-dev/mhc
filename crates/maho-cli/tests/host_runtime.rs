@@ -1016,7 +1016,8 @@ mod supervisor_policy {
     use maho_core::project_trust::AppMode;
 
     const SUPERVISOR_TOOLS: [&str; 2] = ["supervisor_submit_work", "supervisor_work_status"];
-    const MEMORY_WRITE_TOOLS: [&str; 2] = ["memory", "memory_apply_patch"];
+    const MEMORY_WRITE_TOOLS: [&str; 3] =
+        ["memory", "memory_apply_patch", "onboarding_memory_apply"];
 
     /// Mounts one runtime the way the shared host does for `open_session` with `context`.
     async fn mount_with_context(
@@ -1329,11 +1330,15 @@ mod supervisor_policy {
         }
         let families: Vec<&String> = after
             .iter()
-            .filter(|name| name.starts_with("task_") || name.starts_with("team_"))
+            .filter(|name| {
+                ["task_", "team_", "thread_", "desktop_"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+            })
             .collect();
         assert!(
             families.is_empty(),
-            "the task/team families must be withheld: {families:?}"
+            "the task/team/thread/desktop families must be withheld: {families:?}"
         );
         for name in PINNED_DENY_KEPT {
             assert_eq!(
@@ -1973,11 +1978,15 @@ mod supervisor_policy {
         }
         let families: Vec<&String> = after
             .iter()
-            .filter(|name| name.starts_with("task_") || name.starts_with("team_"))
+            .filter(|name| {
+                ["task_", "team_", "thread_", "desktop_"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+            })
             .collect();
         assert!(
             families.is_empty(),
-            "the task/team families must be withheld: {families:?}"
+            "the task/team/thread/desktop families must be withheld: {families:?}"
         );
         for name in MEMORY_WRITE_TOOLS.into_iter().chain(["read"]) {
             assert!(after.contains(name), "{name} stays: {after:?}");

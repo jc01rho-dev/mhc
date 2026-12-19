@@ -90,11 +90,27 @@ fn loaded_config(
 
 fn config_lines(
     loaded: &maho_omo_config_resolution::SenpiOmoConfigResult,
+    cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> Vec<String> {
     let home = env.get("HOME").map(String::as_str);
+    // The task engine drops an unreadable `agents.<name>.prompt_append` file reference; doctor
+    // reports it from the same resolution (omo #9560).
+    let prompt_appends = senpi_task::agents::resolve_agent_prompt_appends(
+        &loaded.config,
+        cwd,
+        &loaded.loaded.layers,
+        env,
+    );
     omo_config_core::omo_config_diagnostic_lines(&loaded.loaded.diagnostics, home)
         .into_iter()
+        .chain(prompt_appends.diagnostics.into_iter().map(|diagnostic| {
+            format!(
+                "config: {}: {}",
+                omo_config_core::display_omo_config_path(&diagnostic.path, home),
+                diagnostic.message
+            )
+        }))
         .map(|line| format!("WARN {line}"))
         .collect()
 }
@@ -350,7 +366,7 @@ fn category_coverage(
 
 pub fn doctor_lines(cwd: &Path, env: &BTreeMap<String, String>, agent_dir: &str) -> Vec<String> {
     let loaded = loaded_config(cwd, env);
-    let mut lines = config_lines(&loaded, env);
+    let mut lines = config_lines(&loaded, cwd, env);
     lines.extend(trust_lines(cwd, env, agent_dir));
     let now_ms = chrono::Utc::now().timestamp_millis();
     lines.extend(super::doctor_anthropic::anthropic_subscription_lines(
@@ -605,7 +621,7 @@ mod routing_tests {
     use serde_json::json;
 
     #[test]
-    fn doctor_counts_all_ten_builtins_and_only_exact_gpt_lanes() {
+    fn doctor_counts_all_nine_builtins_and_only_exact_gpt_lanes() {
         let report = |id| {
             category_coverage(
                 &json!({}),
@@ -615,13 +631,13 @@ mod routing_tests {
         };
         assert_eq!(
             report("gpt-6.2-astra")[0],
-            "WARN task categories: 2 of 10 usable with your connected providers (deep-high, ultrabrain)"
+            "WARN task categories: 2 of 9 usable with your connected providers (deep, ultrabrain)"
         );
         assert_eq!(
             report("gpt-6.2-sol")[0],
-            "WARN task categories: 2 of 10 usable with your connected providers (deep-low, unspecified-low)"
+            "WARN task categories: 1 of 9 usable with your connected providers (unspecified-low)"
         );
-        assert!(report("gpt-6.2-sol-fast")[0].starts_with("WARN task categories: 0 of 10 "));
+        assert!(report("gpt-6.2-sol-fast")[0].starts_with("WARN task categories: 0 of 9 "));
     }
 
     #[tokio::test]

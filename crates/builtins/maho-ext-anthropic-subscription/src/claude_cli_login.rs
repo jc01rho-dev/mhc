@@ -215,6 +215,33 @@ mod tests {
         );
     }
 
+    /// senpi 5768-claude-cli-credential-fifo.test.ts: a FIFO swapped in between the check and the open is refused
+    /// by the post-open check instead of blocking the open (and with it every later usage poll).
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_swapped_in_for_the_checked_credential_file_is_refused_not_blocked_on() {
+        let root = tempfile::tempdir().expect("temp");
+        let dir = mail_dir(root.path());
+        write_login(&dir, "synthetic", 100);
+        let file = dir.join(".credentials.json");
+        let checked = std::fs::symlink_metadata(&file).expect("checked");
+        std::fs::remove_file(&file).expect("remove");
+        nix::unistd::mkfifo(
+            &file,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .expect("fifo");
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            done.send(read_unlinked(&file, &checked))
+                .expect("the test is still waiting");
+        });
+        let read = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the read must not block on a FIFO");
+        assert_eq!(read, None);
+    }
+
     #[test]
     fn parse_tells_the_four_outcomes_apart() {
         let live = serde_json::json!({"claudeAiOauth":{"accessToken":"t","expiresAt":100}});

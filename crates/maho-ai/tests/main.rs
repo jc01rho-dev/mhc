@@ -5,6 +5,8 @@
 pub mod anthropic_replay;
 #[path = "anthropic_tool_references.rs"]
 pub mod anthropic_tool_references;
+#[path = "chatgpt_subscription_system_prompt_prefix.rs"]
+pub mod chatgpt_subscription_system_prompt_prefix;
 #[path = "core_types.rs"]
 pub mod core_types;
 #[path = "cursor_agent_wire.rs"]
@@ -53,6 +55,8 @@ pub mod openai_responses;
 pub mod provider_async_hooks;
 #[path = "replay_misc.rs"]
 pub mod replay_misc;
+#[path = "replay_recovery.rs"]
+pub mod replay_recovery;
 #[path = "replay_support.rs"]
 pub mod replay_support;
 #[path = "task_13_qa.rs"]

@@ -6,12 +6,32 @@
 
 use std::sync::OnceLock;
 
-/// The engine's own CalVer-style version. maho keeps senpi's version string shape: a release build's
-/// `MHC_BUILD_VERSION` (what `mhc --version` prints), else the crate version.
-pub const ENGINE_VERSION: &str = match option_env!("MHC_BUILD_VERSION") {
-    Some(version) => version,
-    None => env!("CARGO_PKG_VERSION"),
-};
+static ENGINE_VERSION: OnceLock<&'static str> = OnceLock::new();
+
+/// The engine's own CalVer-style version: the one the binary registered with [`set_engine_version`]
+/// (`mhc` registers its release `MHC_BUILD_VERSION`, what `mhc --version` prints), else the crate
+/// version. The binary supplies it at runtime instead of this crate reading the build environment,
+/// so a new release version recompiles only the binary crate rather than maho-core and every crate
+/// that depends on it.
+pub fn engine_version() -> &'static str {
+    registered_or_crate_version(&ENGINE_VERSION)
+}
+
+/// Registers the running binary's version. Call it before anything reads [`engine_version`]; the
+/// first registration wins.
+pub fn set_engine_version(version: &'static str) {
+    register_version(&ENGINE_VERSION, version);
+}
+
+fn registered_or_crate_version(slot: &OnceLock<&'static str>) -> &'static str {
+    slot.get().copied().unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+fn register_version(slot: &OnceLock<&'static str>, version: &'static str) {
+    if slot.set(version).is_err() {
+        debug_assert!(slot.get().is_some());
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineOrdinalScheme {
@@ -106,7 +126,7 @@ fn built() -> &'static EngineBuildIdentity {
             .ok()
             .filter(|value| !value.is_empty());
         engine_build_identity_from(&EngineBuildInput {
-            version: ENGINE_VERSION.to_owned(),
+            version: engine_version().to_owned(),
             epoch,
             sha7,
         })
@@ -395,5 +415,19 @@ mod tests {
             ),
             -1
         );
+    }
+
+    #[test]
+    fn the_binary_registers_the_engine_version_at_runtime() {
+        // A local slot, not the process-wide one: other tests in this binary read engine_version().
+        let slot = OnceLock::new();
+        assert_eq!(
+            registered_or_crate_version(&slot),
+            env!("CARGO_PKG_VERSION")
+        );
+        register_version(&slot, "2026.12.15-2");
+        assert_eq!(registered_or_crate_version(&slot), "2026.12.15-2");
+        register_version(&slot, "2026.12.15-3");
+        assert_eq!(registered_or_crate_version(&slot), "2026.12.15-2");
     }
 }

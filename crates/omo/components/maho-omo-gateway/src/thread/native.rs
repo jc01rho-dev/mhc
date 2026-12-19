@@ -48,7 +48,7 @@ pub struct ThreadHostWire {
 pub type SessionControlProvider =
     Arc<dyn Fn() -> Option<Arc<dyn SessionControlActionsPort>> + Send + Sync>;
 
-/// What the engine side binds. With no wire every session-control tool answers `host_unavailable`; with no session
+/// What the engine side binds. With no wire every session-control tool answers `device_unavailable`; with no session
 /// control the session takes no delivery, so a send to it waits queued.
 #[derive(Clone, Default)]
 pub struct NativeThreadHost {
@@ -109,7 +109,7 @@ fn unconnected_resolve() -> GatewayResolve {
     Arc::new(|_, _| {
         Box::pin(async {
             GatewayResolution::Error(super::errors::thread_tool_failure(
-                "host_unavailable",
+                "device_unavailable",
                 "Native thread addressing is not connected",
                 "Use a host with thread addressing",
                 None,
@@ -195,7 +195,7 @@ impl Extension for NativeThreadComponent {
                         cwd: ctx.cwd.clone(),
                         env: maho_core::config::current_env().into_iter().collect(),
                         engine_version: Some(
-                            maho_core::engine_build_identity::ENGINE_VERSION.to_owned(),
+                            maho_core::engine_build_identity::engine_version().to_owned(),
                         ),
                         warn: Arc::new(maho_ext_api::diagnostic),
                     });
@@ -293,7 +293,7 @@ impl Extension for NativeThreadComponent {
                             caller_reply_targets: Arc::new(Vec::new),
                             caller_reply_senders: Arc::new(Vec::new),
                             installed_engine_version: Some(Arc::new(|| {
-                                Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
+                                Some(maho_core::engine_build_identity::engine_version().to_owned())
                             })),
                             remote_thread_port: remote_thread_port.clone(),
                             // A row another device's service handed in (a relayed delivery or sub-session

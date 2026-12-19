@@ -2267,7 +2267,7 @@ impl InteractiveMode {
             let latest = crate::interactive_changelog::latest_version_in_markdown(&markdown)
                 .unwrap_or_else(|| {
                     maho_core::config::display_version(
-                        maho_core::engine_build_identity::ENGINE_VERSION,
+                        maho_core::engine_build_identity::engine_version(),
                     )
                 });
             let condensed = format!(
@@ -2589,7 +2589,7 @@ impl InteractiveMode {
         // The header names the command the user runs (`mhc`), not the engine brand.
         let app = maho_core::config::app_command();
         let version =
-            maho_core::config::display_version(maho_core::engine_build_identity::ENGINE_VERSION);
+            maho_core::config::display_version(maho_core::engine_build_identity::engine_version());
         if let Some(chrome) = &self.chrome {
             let component = chrome.create_welcome_content(&app, &version);
             let header: HeaderSlot = Rc::new(RefCell::new(
@@ -13148,6 +13148,13 @@ impl InteractiveMode {
                         why: last_error.clone(), extra: Vec::new(), expanded_line: None,
                     });
                 }
+                self.set_extension_status(FALLBACK_STATUS_KEY, None);
+            }
+            AgentSessionEvent::RetryFallbackUnavailable { model, .. } => {
+                self.show_notice_box(crate::components::earendil_announcement::NoticeSpec {
+                    title: format!("✕ No fallback model · {model}"), tone: Some(crate::theme::ThemeColor::Error),
+                    why: "Its usage limit ended the turn and no fallback chain governs it, so every turn fails until the limit resets. Switch models, or add a chain in retry.fallbackChains.".into(), extra: Vec::new(), expanded_line: None,
+                });
                 self.set_extension_status(FALLBACK_STATUS_KEY, None);
             }
             AgentSessionEvent::ServerFallbackAborted { from, to, chain_configured } => self.show_notice_box(crate::components::earendil_announcement::NoticeSpec {

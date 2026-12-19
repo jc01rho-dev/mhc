@@ -239,8 +239,8 @@ fn senpi_final_section(plan: &UlwLoopPlan, goal: &UlwLoopItem, aggregate: bool) 
     vec![
         "Final story — run the single-reviewer quality gate before update_goal:".into(),
         "- Run manual QA yourself and write the non-empty artifact under currentAttemptDir; set manualQa.by to \"main-session\".".into(),
-        "- Spawn exactly one gate reviewer with task(category: \"deep-high\").".into(),
-        "- If that task fails with any model_unavailable failure, retry with category:deep-low, then category:unspecified-high, then category:unspecified-low.".into(),
+        "- Spawn exactly one gate reviewer with task(category: \"deep\").".into(),
+        "- If that task fails with any model_unavailable failure, retry with category:unspecified-high, then category:unspecified-low.".into(),
         "- Set gateReview.by to the exact category:<name> literal used for the successful task.".into(),
         "- Build the gate JSON with ulw-loop checkpoint --print-template, then fill manualQa, gateReview, iteration, and criteriaCoverage.".into(),
         "- Require passed manualQa, approved gateReview, passed iteration, and complete criteriaCoverage before update_goal({status: \"complete\"}).".into(),

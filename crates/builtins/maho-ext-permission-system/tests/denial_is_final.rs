@@ -103,6 +103,7 @@ fn external_directory_prompt_lists_the_requested_spellings() {
 fn the_no_ui_refusal_is_delivered_as_a_system_refusal_stated_once() {
     let rules = vec![Rule {
         preset: false,
+        narrow_only: false,
         permission: "bash".into(),
         pattern: "*".into(),
         action: Action::Ask,

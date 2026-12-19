@@ -10,7 +10,7 @@
 //!   2026-11-14).
 //!
 //! A host that is not running is then reported by the connection that follows the ensure: the carrier's open answers
-//! `host_unavailable:<socket>` and the row stays queued, which is the answer a failed ensure gives too. The narrow
+//! `device_unavailable:<socket>` and the row stays queued, which is the answer a failed ensure gives too. The narrow
 //! [`EnsureHost`] return keeps the seam where the real spawn binds.
 
 use std::sync::Arc;

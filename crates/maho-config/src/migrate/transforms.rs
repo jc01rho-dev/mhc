@@ -269,16 +269,16 @@ pub fn reasoning_unification(document: &Value) -> Result<(Value, Vec<String>), S
     Ok((out, diagnostics))
 }
 
-/// Plan `2026-09-category-deep-split`.
-pub fn category_split(document: &Value) -> (Value, Vec<String>) {
+/// Plan `2026-12-category-deep-merge`.
+pub fn category_merge(document: &Value) -> (Value, Vec<String>) {
     let mut out = document.clone();
     let diagnostics = rename_legacy_categories(&mut out)
         .into_iter()
         .map(|rename| {
             if rename.renamed {
-                format!("{}: renamed deep to deep-low", rename.path)
+                format!("{}: renamed to deep", rename.path)
             } else {
-                format!("{}: dropped (deep-low already exists)", rename.path)
+                format!("{}: dropped (deep already exists)", rename.path)
             }
         })
         .collect();

@@ -169,10 +169,13 @@ struct State {
     attempts: u64,
     cost: f64,
     last: Option<i64>,
-    messages: Vec<AgentMessage>,
+    /// The last turn's messages (the agent's own array, shared). `None` after a session start: the
+    /// ping builds the context when it fires, so an idle reopened session keeps no copy of its
+    /// transcript here (senpi#8525, senpi#8528).
+    messages: Option<Vec<AgentMessage>>,
     usage: Option<Usage>,
-    /// Set while `messages`, `usage` and `last` still wait for the transcript a `session_start`
-    /// skipped because the keep-alive was off; `arm` reads it once the keep-alive is on.
+    /// Set while `usage` and `last` still wait for the transcript a `session_start` skipped
+    /// because the keep-alive was off; `arm` reads it once the keep-alive is on.
     restore: Option<PendingRestore>,
     work: Option<tokio::task::JoinHandle<()>>,
     retired: Vec<tokio::task::JoinHandle<()>>,
@@ -204,7 +207,7 @@ impl PendingRestore {
             unchanged.is_some()
         });
         if unchanged == Some(true) {
-            context_messages(session)
+            build_context_agent_messages(session)
         } else {
             messages_at_leaf(session, Some(self.leaf.as_str()))
         }
@@ -227,16 +230,21 @@ fn restore_at_start(ctx: &ExtensionContext) -> Restored {
     {
         return Restored::Pending(leaf);
     }
-    Restored::Loaded(context_messages(ctx.session_manager.as_ref()))
+    Restored::Loaded(build_context_agent_messages(ctx.session_manager.as_ref()))
 }
-fn context_messages(session: &dyn SessionManager) -> Result<Vec<AgentMessage>, ExtensionFailure> {
-    if let Some(messages) = session.get_context_agent_messages() {
+/// senpi `(await sessionManager.buildSessionContext()).messages`, shared by `session_start` and a
+/// ping that fires before any turn ended: the host agent's live messages when it holds them, else
+/// the context the host builds itself, else a projection of every session entry.
+fn build_context_agent_messages(
+    session_manager: &dyn SessionManager,
+) -> Result<Vec<AgentMessage>, ExtensionFailure> {
+    if let Some(messages) = session_manager.get_context_agent_messages() {
         return Ok(messages);
     }
     // PERF-DIVERGENCE(senpi cache-keepalive): same `buildSessionContext().messages`, but built by the host from its own view instead of from a copy of every session entry.
-    match session.build_context_messages() {
+    match session_manager.build_context_messages() {
         Some(messages) => decode_messages(messages),
-        None => messages_at_leaf(session, session.get_leaf_id().as_deref()),
+        None => messages_at_leaf(session_manager, session_manager.get_leaf_id().as_deref()),
     }
 }
 fn messages_at_leaf(
@@ -261,11 +269,13 @@ fn decode_messages(
         })
         .collect()
 }
-fn restore_messages(state: &mut State, messages: Vec<AgentMessage>) {
+/// senpi#8528: read the last assistant usage and timestamp from the restored context and hold
+/// nothing from it; `messages` stays `None` until a turn ends, and a ping builds its own context.
+fn restore_messages(state: &mut State, messages: &[AgentMessage]) {
     state.restore = None;
-    state.usage = last_assistant_usage(&messages).map(|(usage, _)| *usage);
-    state.last = last_assistant_timestamp(&messages);
-    state.messages = messages;
+    state.usage = last_assistant_usage(messages).map(|(usage, _)| *usage);
+    state.last = last_assistant_timestamp(messages);
+    state.messages = None;
 }
 /// Reads the transcript a disabled `session_start` skipped, unless a newer start or a completed
 /// turn replaced the pending restore meanwhile. A failed read drops the pending restore: it fails
@@ -291,7 +301,7 @@ fn resolve_restore(
     }
     match read {
         Ok(messages) => {
-            restore_messages(&mut state, messages);
+            restore_messages(&mut state, &messages);
             Ok(())
         }
         Err(error) => {
@@ -477,11 +487,23 @@ fn arm(
                 return;
             }
             state.attempts += 1;
-            (model, state.messages.clone(), ctx, state.attempts)
+            (model, state.messages.clone(), ctx.clone(), state.attempts)
+        };
+        // senpi `lastMessages ?? (await current.sessionManager.buildSessionContext()).messages`: a ping
+        // before any turn this session ran builds the context when it fires instead of holding a copy.
+        let messages = match request.1 {
+            Some(messages) => messages,
+            None => match build_context_agent_messages(ctx.session_manager.as_ref()) {
+                Ok(messages) => messages,
+                Err(error) => {
+                    request.2.ui.notify(&error.message, NotificationType::Error);
+                    return;
+                }
+            },
         };
         let result = warm(
             request.0.clone(),
-            request.1,
+            messages,
             request.2.clone(),
             task_sender.clone(),
         )
@@ -593,7 +615,7 @@ impl Extension for CacheKeepalive {
             attempts: 0,
             cost: 0.0,
             last: None,
-            messages: vec![],
+            messages: None,
             usage: None,
             restore: None,
             work: None,
@@ -732,17 +754,17 @@ impl Extension for CacheKeepalive {
                                         state.cost = 0.0;
                                         match restored.expect("session-start restoration") {
                                             Restored::Loaded(messages) => {
-                                                // A failed read keeps the previous messages, as
+                                                // A failed read keeps the previous state, as
                                                 // before, but not a previous session's leaf.
                                                 state.restore = None;
-                                                restore_messages(&mut state, messages?);
+                                                restore_messages(&mut state, &messages?);
                                             }
                                             Restored::Pending(leaf) => {
                                                 state.restore = Some(PendingRestore {
                                                     leaf,
                                                     generation: state.generation,
                                                 });
-                                                state.messages.clear();
+                                                state.messages = None;
                                                 state.usage = None;
                                                 state.last = None;
                                             }
@@ -762,7 +784,7 @@ impl Extension for CacheKeepalive {
                                             state.startup.release();
                                             state.arm_on_settle = true;
                                             state.restore = None;
-                                            state.messages = messages.clone();
+                                            state.messages = Some(messages.clone());
                                             state.usage = last_assistant_usage(messages)
                                                 .map(|(usage, _)| *usage);
                                             state.last =
@@ -894,7 +916,7 @@ mod tests {
             attempts: 2,
             cost: 0.25,
             last: None,
-            messages: vec![],
+            messages: None,
             usage: None,
             restore: None,
             work: Some(task),
@@ -918,8 +940,8 @@ mod tests {
         assert_eq!(state.entries.len(), 1);
     }
 
-    /// A host offering both transcript reads, counting each. The runner's `ContextSessionManager`
-    /// forwards only `get_entries`, so which read `PendingRestore::read` picks is visible only here.
+    /// A minimal host offering both transcript reads, counting each, to pin `PendingRestore::read`
+    /// path selection directly.
     struct Counted {
         entries: Vec<SessionEntry>,
         context_reads: std::sync::atomic::AtomicUsize,
