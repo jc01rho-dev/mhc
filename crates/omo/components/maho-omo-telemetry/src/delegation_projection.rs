@@ -262,7 +262,7 @@ mod tests {
         let mut record = create_task_record(
             TaskRecordInput {
                 execution_mode: "in-process".into(),
-                category: Some("deep-low".into()),
+                category: Some("deep".into()),
                 task_seq: Some(3),
                 config_generation: Some(2),
                 background_mode: Some(BackgroundMode::Foreground),
@@ -350,7 +350,7 @@ mod tests {
             json!(props),
             json!({
                 "$session_id":"hashed-parent", "task_seq":3,"run_epoch":0,"status":"completed","start_reason":"initial_spawn",
-                "category":"deep-low","agent_type":"none","owner_kind":"plain_child","background_mode":"foreground","execution_mode":"in-process",
+                "category":"deep","agent_type":"none","owner_kind":"plain_child","background_mode":"foreground","execution_mode":"in-process",
                 "provider":"anthropic","model_id":"claude-opus-5","reasoning_effort":"high","model_source":"category","fallback_attempts":0,"config_generation":2,
                 "duration_ms":1234,"duration_status":"monotonic","turns":4,"tool_calls":9,"input_tokens":100,"output_tokens":20,"cache_read_tokens":30,
                 "cache_write_tokens":40,"total_tokens":190,"token_status":"complete","cost_usd":0.5,"cost_status":"reported","stats_status":"complete",
