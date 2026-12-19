@@ -5110,6 +5110,7 @@ dependencies = [
 name = "maho-format"
 version = "0.0.0"
 dependencies = [
+ "futures",
  "maho-config",
  "maho-ext-api",
  "maho-lsp",
@@ -5125,6 +5126,7 @@ dependencies = [
  "chrono",
  "maho-config",
  "maho-ext-api",
+ "notify",
  "serde",
  "serde_json",
  "tempfile",
