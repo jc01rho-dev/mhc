@@ -27430,19 +27430,6 @@ fn bash_agent_message(command: &str) -> AgentMessage {
     ))
 }
 
-fn session_with_a_spilled_transcript(dir: &str, large: &str) -> AgentSession {
-    let session = test_session_with_manager(SessionManager::create("/workspace", Some(dir), None));
-    session.agent.set_model(test_model());
-    session
-        .agent
-        .set_messages(vec![make_user_message(large, None, None)]);
-    let store = session.with_session_manager(|manager| manager.resident_store().clone());
-    store.externalize_string(large);
-    store.spill_resident();
-    assert!(store.stats().evicted_count > 0);
-    session
-}
-
 /// The next run's hydrate, as a prompt runs it before the provider request.
 fn hydrate_for_the_next_run(session: &AgentSession) -> Vec<AgentMessage> {
     session.agent_run_active.store(true, Ordering::SeqCst);
