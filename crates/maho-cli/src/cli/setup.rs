@@ -44,7 +44,7 @@ pub fn startup_process_env(
 
 /// Where Python children keep their bytecode, so bundled skill scripts never write `__pycache__`
 /// into the install directory: `<user cache dir>/mhc/pycache`. `None` when no cache dir is known.
-fn python_pycache_prefix(env: &HashMap<String, String>) -> Option<String> {
+pub(crate) fn python_pycache_prefix(env: &HashMap<String, String>) -> Option<String> {
     let non_empty = |key: &str| env.get(key).filter(|value| !value.is_empty());
     let cache_dir = if cfg!(windows) {
         std::path::PathBuf::from(non_empty("LOCALAPPDATA").or_else(|| non_empty("APPDATA"))?)

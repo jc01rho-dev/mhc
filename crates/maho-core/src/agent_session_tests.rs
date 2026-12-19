@@ -11736,6 +11736,33 @@ fn late_search_tool_registration_does_not_expose_it_as_direct() {
 }
 
 #[test]
+fn batched_extension_tool_install_activates_each_direct_tool_once() {
+    use maho_ext_api::ExtensionSessionActions;
+    let session = test_session();
+    session.state().extension_tool_context = Some((
+        maho_ext_api::ExtensionRuntime::default(),
+        Arc::new(|| Err("unused context".into())),
+    ));
+    let registered = |definition: ToolDefinition| maho_ext_api::RegisteredTool {
+        definition,
+        source_info: empty_source_info(),
+    };
+    let mut searched = test_definition("lookup");
+    searched.exposure = Some(ToolExposure::Search);
+    let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+    actions
+        .install_registered_tools(vec![
+            registered(test_definition("late")),
+            registered(searched),
+            registered(test_definition("late")),
+        ])
+        .unwrap();
+    assert_eq!(session.get_active_tool_names(), vec!["late".to_owned()]);
+    assert!(session.get_registered_tool("late").is_some());
+    assert!(session.get_registered_tool("lookup").is_some());
+}
+
+#[test]
 fn armed_eval_only_tools_are_withheld_and_restorable() {
     let session = test_session_with_eval_only(vec!["workflow".to_owned()]);
     session.register_tool_definition(
@@ -17967,6 +17994,56 @@ async fn emitted_messages_carry_their_recovery_owner_into_the_transcript() {
 }
 
 #[test]
+fn typed_assistant_recovery_key_matches_the_serialized_key() {
+    let mut assistant =
+        maho_ai::providers::faux::faux_assistant_message("reply", Default::default());
+    for timestamp in [0, 1_765_000_000_123, -5, i64::MAX] {
+        assistant.timestamp = timestamp;
+        let message = AgentMessage::Llm(maho_ai::types::Message::Assistant(Arc::new(
+            assistant.clone(),
+        )));
+        let value = session_message_to_value(&message).expect("assistant serializes");
+        assert_eq!(value["role"], "assistant");
+        assert_eq!(
+            assistant_recovery_key(&assistant),
+            recovery_message_key(&message, &value)
+        );
+    }
+}
+
+#[test]
+fn a_typed_assistant_stream_keeps_one_recovery_carrier() {
+    let session = test_session();
+    *lock(&session.recovery_identity) =
+        Some(crate::session_recovery_identity::SessionRecoveryIdentity::new("epoch-1".into()));
+    let message = AgentMessage::Llm(maho_ai::types::Message::Assistant(Arc::new(
+        maho_ai::providers::faux::faux_assistant_message("reply", Default::default()),
+    )));
+    let start = session
+        .observe_recovery(&maho_agent::types::AgentEvent::MessageStart {
+            message: message.clone(),
+            streaming: Some(true),
+        })
+        .expect("start mints");
+    let partial = maho_ai::providers::faux::faux_assistant_message("reply", Default::default());
+    let update = session
+        .observe_recovery(&maho_agent::types::AgentEvent::MessageUpdate {
+            message: message.clone(),
+            assistant_message_event: maho_ai::types::AssistantMessageEvent::Done {
+                reason: maho_ai::types::DoneReason::Stop,
+                message: partial,
+            },
+        })
+        .expect("update carries the start carrier");
+    let end = session
+        .observe_recovery(&maho_agent::types::AgentEvent::MessageEnd { message })
+        .expect("end carries");
+    assert_eq!(start, update);
+    assert_eq!(start, end);
+    assert_eq!(start.epoch, "epoch-1");
+}
+
+#[test]
 fn a_session_without_compact_updates_mints_no_recovery_carrier() {
     let session = test_session();
     *lock(&session.recovery_identity) = None;
@@ -18856,6 +18933,120 @@ async fn dropped_message_end_releases_pending_persistence_owner() {
             .with_session_manager(|manager| manager.entries())
             .iter()
             .all(|entry| entry["message"]["role"] != "assistant")
+    );
+}
+
+/// senpi#8708: an extension that holds a turn past the quit budget keeps a finished message end queued behind it.
+/// The quit persists that end before shutdown, once, and the held processing, when its handler lets it go (with or
+/// without replacing the message), delivers it without a second entry. Returns the persisted assistant entries.
+async fn assistant_entries_after_a_quit_persisted_a_held_end_that_then_resumes(
+    replace: bool,
+) -> usize {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_str().expect("root");
+    let session = retry_session(Vec::new(), 0);
+    session.with_session_manager_mut(|manager| {
+        *manager = SessionManager::create(root, Some(root), None);
+    });
+    let (entered_tx, mut entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let hold = Arc::new(Mutex::new(Some((entered_tx, release_rx))));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:quit-held-message-end>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::MessageEnd,
+        vec![Arc::new(move |event, _| {
+            let held = lock(&hold).take();
+            let replacement = match event {
+                maho_ext_api::ExtensionEvent::MessageEnd { message } if replace => {
+                    let mut message = message.clone();
+                    if let AgentMessage::Llm(maho_ai::types::Message::Assistant(assistant)) =
+                        &mut message
+                    {
+                        std::sync::Arc::make_mut(assistant).error_message =
+                            Some("replaced while held".into());
+                    }
+                    Some(message)
+                }
+                _ => None,
+            };
+            Box::pin(async move {
+                // Holds the end the way an extension holding the turn past the quit budget does.
+                if let Some((entered, release)) = held {
+                    entered.send(()).expect("the test awaits the hold");
+                    release.await.expect("the test releases the hold");
+                }
+                Ok(match replacement {
+                    Some(message) => maho_ext_api::EventResult::MessageEnd {
+                        message: Some(message),
+                    },
+                    None => maho_ext_api::EventResult::None,
+                })
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let assistant =
+        maho_ai::providers::faux::faux_assistant_message("finished payload", Default::default());
+    let ended = AgentMessage::from(maho_ai::types::Message::Assistant(Arc::new(assistant)));
+    let mut event = Box::pin(session.process_agent_event(
+        maho_agent::types::AgentEvent::MessageEnd { message: ended },
+        maho_ai::utils::abort::AbortController::new().signal(),
+    ));
+    // The handler holds the end: it is queued, and nothing is persisted yet.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            entered = &mut entered_rx => entered.expect("handler entered"),
+            () = event.as_mut() => panic!("the held end settled before its handler let it go"),
+        }
+    })
+    .await
+    .expect("handler entered in time");
+    assert_eq!(session.state().messages_awaiting_persistence.len(), 1);
+    let persisted_assistants = || {
+        session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .filter(|entry| entry["message"]["role"] == "assistant")
+            .count()
+    };
+    assert_eq!(persisted_assistants(), 0);
+    // The quit persists it once before shutdown.
+    session.persist_pending_message_ends();
+    assert_eq!(persisted_assistants(), 1);
+    assert!(session.state().messages_awaiting_persistence.is_empty());
+    // The held processing resumes after the quit took its end.
+    release_tx.send(()).expect("the handler awaits its release");
+    tokio::time::timeout(std::time::Duration::from_secs(5), event)
+        .await
+        .expect("the held end settles once released");
+    persisted_assistants()
+}
+
+#[tokio::test]
+async fn quit_persists_a_held_message_end_once_and_its_resume_writes_no_second_entry() {
+    assert_eq!(
+        assistant_entries_after_a_quit_persisted_a_held_end_that_then_resumes(false).await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_held_message_end_replaced_after_the_quit_persisted_it_writes_no_second_entry() {
+    assert_eq!(
+        assistant_entries_after_a_quit_persisted_a_held_end_that_then_resumes(true).await,
+        1
     );
 }
 

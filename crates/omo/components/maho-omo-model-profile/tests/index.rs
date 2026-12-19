@@ -26,6 +26,7 @@ const SOL_61_FAST: (&str, &str) = ("chatgpt-subscription", "gpt-6.1-sol-fast");
 const SOL_FAST: (&str, &str) = ("chatgpt-subscription", "gpt-6-sol-fast");
 const ASTRA: (&str, &str) = ("chatgpt-subscription", "gpt-6-astra");
 const ASTRA_62: (&str, &str) = ("chatgpt-subscription", "gpt-6.2-astra");
+const ASTRA_63: (&str, &str) = ("chatgpt-subscription", "gpt-6.3-astra");
 const UNRELATED: (&str, &str) = ("example", "nothing-in-any-chain");
 
 fn fixture(pairs: &[(&str, &str)]) -> Vec<maho_ai::model::Model> {
@@ -562,7 +563,7 @@ async fn geeky_normal_with_only_copilot_applies_gpt_56_sol_medium() {
 async fn geeky_heavy_applies_astra_high() {
     let harness = start(
         json!({"model_profile": "geeky-heavy"}),
-        Arc::new(TestRegistry::new(fixture(&[ASTRA_62, SOL_FAST]))),
+        Arc::new(TestRegistry::new(fixture(&[ASTRA_62, ASTRA_63, SOL_FAST]))),
         "session-1",
         ExtensionMode::Rpc,
         STARTUP,
@@ -571,7 +572,7 @@ async fn geeky_heavy_applies_astra_high() {
     .await;
     assert_eq!(
         selectors(&harness.session_models()),
-        ["chatgpt-subscription/gpt-6.2-astra"]
+        ["chatgpt-subscription/gpt-6.3-astra"]
     );
     assert_eq!(
         harness.session_thinking_levels(),

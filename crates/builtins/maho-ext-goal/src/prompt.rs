@@ -225,6 +225,7 @@ mod refusal_tests {
             "gpt-6-astra",
             "openai/gpt-6-astra-fast",
             "gpt-6.2-astra",
+            "gpt-6.3-astra",
             "openai/gpt-6.2-astra-ultrafast",
             "openai-gpt-62-astra",
             "gpt-6.2-astra:high",

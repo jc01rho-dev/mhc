@@ -2654,9 +2654,15 @@ pub fn infer_openai_thinking_level_map(model: &Model) -> Option<ThinkingLevelMap
         return Some(map.clone());
     }
     if OPENAI_THINKING_APIS.contains(&model.api.as_str())
-        && ["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"]
-            .iter()
-            .any(|id| matches_model_family(&model.id, id))
+        && [
+            "gpt-6-astra",
+            "gpt-6.1-sol",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
+        ]
+        .iter()
+        .any(|id| matches_model_family(&model.id, id))
     {
         return Some(gpt_6_astra_thinking_level_map());
     }
@@ -2726,6 +2732,7 @@ const XHIGH_MODEL_IDS: &[&str] = &[
     "gpt-6.1-sol",
     "gpt-6.2-astra",
     "gpt-6.2-sol",
+    "gpt-6.3-astra",
     "gpt-6-sol",
     "gpt-6-luna",
     "deepseek-v4-pro",
@@ -2804,6 +2811,7 @@ const OPENAI_MAX_MODEL_IDS: &[&str] = &[
     "gpt-6.1-sol",
     "gpt-6.2-astra",
     "gpt-6.2-sol",
+    "gpt-6.3-astra",
     "gpt-6-sol",
     "gpt-6-luna",
 ];

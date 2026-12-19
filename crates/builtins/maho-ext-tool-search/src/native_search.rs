@@ -280,6 +280,7 @@ mod tests {
                 api: "anthropic-messages",
                 id: "claude-opus-5",
                 provider: "openmodel",
+                base_url: "https://api.anthropic.com",
                 supports_tool_references: None
             }),
             upstream_payload()
@@ -291,6 +292,7 @@ mod tests {
             api: "anthropic-messages",
             id: "claude-opus-5",
             provider: "anthropic",
+            base_url: "https://api.anthropic.com",
             supports_tool_references: None,
         });
         assert_eq!(

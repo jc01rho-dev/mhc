@@ -532,58 +532,109 @@ fn user_diagnostics_exclude_keys_dropped_only_by_the_project_source() {
 }
 
 #[test]
-fn category_deep_split_renames_every_reference_and_reports_it() {
+fn category_deep_merge_renames_every_reference_and_reports_it() {
     let document = json!({
-        "categories": { "deep": { "model": "openai/gpt-6-astra", "reasoning": "high" } },
-        "[senpi]": { "memory": { "reflection": { "category": "deep" } } },
-        "teams": { "r": { "members": [{ "name": "one", "kind": "category", "category": "deep", "prompt": "go" }] } },
+        "categories": { "deep-high": { "model": "openai/gpt-6-astra", "reasoning": "high" } },
+        "[senpi]": { "memory": { "reflection": { "category": "deep-low" } } },
+        "teams": { "r": { "members": [{ "name": "one", "kind": "category", "category": "deep-high", "prompt": "go" }] } },
     });
-    let result = config_migration::transform_category_deep_split(&document);
+    let result = config_migration::transform_category_deep_merge(&document);
     assert_eq!(
         Value::Object(result.document),
         json!({
-            "categories": { "deep-low": { "model": "openai/gpt-6-astra", "reasoning": "high" } },
-            "[senpi]": { "memory": { "reflection": { "category": "deep-low" } } },
-            "teams": { "r": { "members": [{ "name": "one", "kind": "category", "category": "deep-low", "prompt": "go" }] } },
+            "categories": { "deep": { "model": "openai/gpt-6-astra", "reasoning": "high" } },
+            "[senpi]": { "memory": { "reflection": { "category": "deep" } } },
+            "teams": { "r": { "members": [{ "name": "one", "kind": "category", "category": "deep", "prompt": "go" }] } },
         })
     );
     assert_eq!(
         result.diagnostics,
         vec![
-            "categories.deep renamed to deep-low".to_string(),
-            "[senpi].memory.reflection.category renamed to deep-low".to_string(),
-            "teams.r.members.0.category renamed to deep-low".to_string(),
+            "categories.deep-high renamed to deep".to_string(),
+            "[senpi].memory.reflection.category renamed to deep".to_string(),
+            "teams.r.members.0.category renamed to deep".to_string(),
         ]
     );
 }
 
 #[test]
-fn category_deep_split_keeps_the_canonical_entry_and_reports_the_drop() {
-    let document = json!({ "categories": { "deep": { "model": "legacy/model" }, "deep-low": { "model": "canonical/model" } } });
-    let result = config_migration::transform_category_deep_split(&document);
+fn category_deep_merge_keeps_the_first_split_entry_and_removes_the_later() {
+    let document = json!({ "categories": { "deep-high": { "model": "first/model" }, "deep-low": { "model": "second/model" } } });
+    let result = config_migration::transform_category_deep_merge(&document);
     assert_eq!(
         Value::Object(result.document),
-        json!({ "categories": { "deep-low": { "model": "canonical/model" } } })
+        json!({ "categories": { "deep": { "model": "first/model" } } })
     );
     assert_eq!(
         result.diagnostics,
-        vec!["categories.deep removed: deep-low is already configured".to_string()]
+        vec![
+            "categories.deep-high renamed to deep".to_string(),
+            "categories.deep-low removed: deep is already configured".to_string(),
+        ]
     );
 }
 
 #[test]
-fn category_deep_split_leaves_a_clean_document_untouched() {
-    let document = json!({ "categories": { "deep-high": { "model": "openai/gpt-6-astra" } }, "task": { "default_concurrency": 4 } });
-    let result = config_migration::transform_category_deep_split(&document);
+fn category_deep_merge_follows_document_order_not_key_order() {
+    let document = json!({ "categories": { "deep-low": { "model": "first/model" }, "deep-high": { "model": "second/model" } } });
+    let result = config_migration::transform_category_deep_merge(&document);
+    assert_eq!(
+        Value::Object(result.document),
+        json!({ "categories": { "deep": { "model": "first/model" } } })
+    );
+    assert_eq!(
+        result.diagnostics,
+        vec![
+            "categories.deep-low renamed to deep".to_string(),
+            "categories.deep-high removed: deep is already configured".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn category_deep_merge_keeps_a_later_canonical_entry_over_both_split_names() {
+    let document = json!({ "categories": { "deep-low": { "model": "low/model" }, "deep-high": { "model": "high/model" }, "deep": { "model": "canonical/model" } } });
+    let result = config_migration::transform_category_deep_merge(&document);
+    assert_eq!(
+        Value::Object(result.document),
+        json!({ "categories": { "deep": { "model": "canonical/model" } } })
+    );
+    assert_eq!(
+        result.diagnostics,
+        vec![
+            "categories.deep-low removed: deep is already configured".to_string(),
+            "categories.deep-high removed: deep is already configured".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn category_deep_merge_keeps_the_canonical_entry_and_reports_the_drop() {
+    let document = json!({ "categories": { "deep-low": { "model": "legacy/model" }, "deep": { "model": "canonical/model" } } });
+    let result = config_migration::transform_category_deep_merge(&document);
+    assert_eq!(
+        Value::Object(result.document),
+        json!({ "categories": { "deep": { "model": "canonical/model" } } })
+    );
+    assert_eq!(
+        result.diagnostics,
+        vec!["categories.deep-low removed: deep is already configured".to_string()]
+    );
+}
+
+#[test]
+fn category_deep_merge_leaves_a_clean_document_untouched() {
+    let document = json!({ "categories": { "deep": { "model": "openai/gpt-6-astra" } }, "task": { "default_concurrency": 4 } });
+    let result = config_migration::transform_category_deep_merge(&document);
     assert_eq!(Value::Object(result.document), document);
     assert!(result.diagnostics.is_empty());
 }
 
 #[test]
-fn category_deep_split_migration_id_stays_the_shipped_value() {
+fn category_deep_merge_migration_id_differs_from_the_shipped_split_id() {
     assert_eq!(
-        config_migration::CATEGORY_DEEP_SPLIT_MIGRATION_ID,
-        "2026-09-category-deep-split"
+        config_migration::CATEGORY_DEEP_MERGE_MIGRATION_ID,
+        "2026-12-category-deep-merge"
     );
 }
 

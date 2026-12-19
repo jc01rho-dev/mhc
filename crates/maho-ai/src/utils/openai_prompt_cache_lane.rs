@@ -262,6 +262,7 @@ mod tests {
             "gpt-5.10",
             "gpt-6-astra",
             "gpt-6.2-astra",
+            "gpt-6.3-astra",
             "gpt-7",
         ] {
             assert_eq!(

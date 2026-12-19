@@ -1,6 +1,7 @@
 mod bundled_snapshot;
 mod get_model_capabilities;
 mod gpt_6_2_entries;
+mod gpt_6_3_entries;
 mod registry_model_source;
 mod runtime_model_readers;
 mod supplemental_entries;

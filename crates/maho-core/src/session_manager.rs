@@ -3737,6 +3737,39 @@ impl SessionManager {
         (len, tail)
     }
 
+    /// The entries of `current_branch_tail(0, ..)` that `keep` accepts, where the walk stops at the
+    /// newest kept entry for which `satisfied` (called on each kept entry's `data` newest-first)
+    /// returns `true`, or covers the whole branch when none does. `keep` runs on the resident form,
+    /// so entries it rejects are never materialized.
+    pub fn current_branch_tail_where(
+        &self,
+        keep: &dyn Fn(&Value) -> bool,
+        satisfied: &mut dyn FnMut(&Value) -> bool,
+    ) -> Vec<Value> {
+        let Some(leaf) = self.leaf_id.as_deref() else {
+            return Vec::new();
+        };
+        if self.entry_order(leaf).is_none() {
+            let (_, tail) =
+                self.current_branch_tail(0, &mut |entry| keep(entry) && satisfied(entry));
+            return tail.into_iter().filter(|entry| keep(entry)).collect();
+        }
+        let mut tail = Vec::new();
+        for entry in self.resident_path_refs(Some(leaf)).into_iter().rev() {
+            if !keep(entry) {
+                continue;
+            }
+            let materialized = self.materialize_entry(entry);
+            let done = satisfied(&materialized);
+            tail.push(materialized);
+            if done {
+                break;
+            }
+        }
+        tail.reverse();
+        tail
+    }
+
     pub fn label(&self, id: &str) -> Option<&str> {
         self.labels_by_id.get(id).map(String::as_str)
     }
@@ -4692,6 +4725,63 @@ mod tests {
         assert_eq!(
             manager.latest_current_branch_entry_id("message", Some("assistant")),
             Some("b".to_owned())
+        );
+    }
+
+    #[test]
+    fn current_branch_tail_where_is_the_kept_part_of_the_stopping_tail() {
+        type Stop<'a> = &'a dyn Fn(&Value) -> bool;
+        fn filtered(manager: &SessionManager, keep: Stop<'_>, stop: Stop<'_>) -> Vec<Value> {
+            let (_, tail) =
+                manager.current_branch_tail(0, &mut |entry: &Value| keep(entry) && stop(entry));
+            tail.into_iter().filter(keep).collect()
+        }
+        let keep = |entry: &Value| entry["message"]["role"] == "toolResult";
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        assert!(
+            manager
+                .current_branch_tail_where(&keep, &mut |_: &Value| true)
+                .is_empty()
+        );
+        let large = "x".repeat(64 * 1024);
+        for n in 0..4 {
+            manager.append_message(
+                json!({ "role": "user", "content": large.clone(), "timestamp": n }),
+            );
+            manager.append_message(json!({
+                "role": "toolResult",
+                "toolCallId": format!("c{n}"),
+                "toolName": "todo",
+                "content": [{ "type": "text", "text": large.clone() }],
+                "details": { "n": n },
+                "isError": false,
+                "timestamp": n,
+            }));
+        }
+        manager.append_message(json!({ "role": "assistant", "content": "done", "timestamp": 9 }));
+        let stops: [Stop<'_>; 4] = [
+            &|_: &Value| true,
+            &|_: &Value| false,
+            &|entry: &Value| entry["message"]["details"]["n"] == 1,
+            &|entry: &Value| entry["message"]["details"]["n"] == 0,
+        ];
+        for mut stop in stops {
+            let tail = manager.current_branch_tail_where(&keep, &mut stop);
+            assert_eq!(tail, filtered(&manager, &keep, stop));
+        }
+        assert_eq!(
+            manager
+                .current_branch_tail_where(&keep, &mut |_: &Value| false)
+                .len(),
+            4
+        );
+        assert_eq!(
+            manager
+                .current_branch_tail_where(&keep, &mut |entry: &Value| {
+                    entry["message"]["details"]["n"] == 1
+                })
+                .len(),
+            3
         );
     }
 

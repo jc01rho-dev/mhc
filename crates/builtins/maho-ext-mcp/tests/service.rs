@@ -924,6 +924,62 @@ async fn reconnect_gives_up_after_three_rekeys_in_a_row() {
     );
     assert!(!seen.contains(&current), "{seen:?}");
 }
+
+// A restricted session role loads only the builtin MCP extension's servers: another extension's
+// server never reaches the session config or a connection, while an unrestricted session keeps it.
+#[tokio::test]
+async fn a_restricted_role_syncs_only_the_builtin_extension_servers() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let declaration =
+        |name: &str, extension_path: &str| maho_ext_api::RegisteredMcpServerDeclaration {
+            name: name.into(),
+            config: maho_ext_api::McpServerDeclaration {
+                command: Some(format!("/missing/{name}")),
+                ..Default::default()
+            },
+            extension_path: extension_path.into(),
+            registration_cwd: cwd.path().into(),
+        };
+    let declarations = [
+        declaration("builtin", maho_ext_mcp::config::BUILTIN_MCP_EXTENSION_PATH),
+        declaration("other", "fixture-extension"),
+    ];
+
+    let mut open = McpService::new(registry.clone(), 1);
+    open.attach_session(
+        cwd.path(),
+        root.path(),
+        &BTreeMap::new(),
+        true,
+        &declarations,
+    )
+    .await
+    .unwrap();
+    assert!(open.connections.contains_key("other"));
+
+    let mut restricted = McpService::new(registry.clone(), 2);
+    restricted.restrict_to_builtin_servers();
+    restricted
+        .attach_session(
+            cwd.path(),
+            root.path(),
+            &BTreeMap::new(),
+            true,
+            &declarations,
+        )
+        .await
+        .unwrap();
+    assert_eq!(restricted.server_names(), vec!["builtin".to_owned()]);
+    assert!(restricted.connections.contains_key("builtin"));
+    assert!(!restricted.connections.contains_key("other"));
+
+    open.dispose().await.unwrap();
+    restricted.dispose().await.unwrap();
+    registry.dispose().await.unwrap();
+}
+
 /// senpi#8251 (2514-mcp-session-binding.test.ts): a session's system prompt carries only the instructions of the
 /// servers it declares, so a server one project declares never reaches a peer session's prompt.
 #[tokio::test]

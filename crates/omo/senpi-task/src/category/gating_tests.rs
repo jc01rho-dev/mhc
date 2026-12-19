@@ -54,14 +54,10 @@ fn architect_resolves_on_copilots_dotted_fable_id() {
 }
 
 #[test]
-fn deep_low_is_unavailable_on_gpt_6_sol_alone() {
-    let result = resolve(
-        "deep-low",
-        json!({}),
-        &models_of(&[("openai", "gpt-6-sol")]),
-    );
+fn deep_is_unavailable_on_gpt_6_sol_alone() {
+    let result = resolve("deep", json!({}), &models_of(&[("openai", "gpt-6-sol")]));
     assert_eq!(result.kind(), "model_unavailable");
-    assert!(!contains(result.available_categories(), "deep-low"));
+    assert!(!contains(result.available_categories(), "deep"));
 }
 
 #[test]
@@ -89,7 +85,7 @@ fn ultrabrain_on_cross_family_models_is_unavailable_and_never_falls_back() {
     let unavailable = expect_unavailable(resolve("ultrabrain", json!({}), &pre_gating(&[])));
     assert_eq!(
         unavailable.attempted_model.as_deref(),
-        Some("chatgpt-subscription/gpt-6.2-astra")
+        Some("chatgpt-subscription/gpt-6.3-astra")
     );
     assert!(!contains(&unavailable.available_categories, "ultrabrain"));
 }
@@ -125,53 +121,37 @@ fn ultrabrain_is_unavailable_on_older_fast_sol_or_copilot_models() {
 }
 
 #[test]
-fn neither_deep_lane_falls_back_to_cross_family_models() {
+fn deep_never_falls_back_to_cross_family_models() {
     let models = pre_gating(&[]);
-    let low = resolve("deep-low", json!({}), &models);
-    let high = resolve("deep-high", json!({}), &models);
-    assert_eq!(low.kind(), "model_unavailable");
-    assert_eq!(high.kind(), "model_unavailable");
-    assert!(!contains(low.available_categories(), "deep-low"));
-    assert!(!contains(low.available_categories(), "deep-high"));
+    let result = resolve("deep", json!({}), &models);
+    assert_eq!(result.kind(), "model_unavailable");
+    assert!(!contains(result.available_categories(), "deep"));
 }
 
 #[test]
-fn deep_high_resolves_on_gpt_6_2_astra_while_deep_low_stays_unavailable() {
+fn deep_resolves_on_gpt_6_2_astra_at_medium() {
     let models = models_of(&[("openai", "gpt-6.2-astra")]);
-    let resolved = expect_resolved(resolve("deep-high", json!({}), &models));
+    let resolved = expect_resolved(resolve("deep", json!({}), &models));
     assert_eq!(
         spec_triple(&resolved),
-        ("openai", "gpt-6.2-astra", Some("high"))
+        ("openai", "gpt-6.2-astra", Some("medium"))
     );
-    assert!(contains(&resolved.available_categories, "deep-high"));
-    assert!(!contains(&resolved.available_categories, "deep-low"));
+    assert!(contains(&resolved.available_categories, "deep"));
+}
+
+#[test]
+fn deep_is_unavailable_on_gpt_6_2_sol_alone() {
     assert_eq!(
-        resolve("deep-low", json!({}), &models).kind(),
+        resolve("deep", json!({}), &models_of(&[("openai", "gpt-6.2-sol")])).kind(),
         "model_unavailable"
     );
 }
 
 #[test]
-fn deep_low_resolves_on_gpt_6_2_sol_while_deep_high_stays_unavailable() {
-    let models = models_of(&[("openai", "gpt-6.2-sol")]);
-    let resolved = expect_resolved(resolve("deep-low", json!({}), &models));
-    assert_eq!(
-        spec_triple(&resolved),
-        ("openai", "gpt-6.2-sol", Some("medium"))
-    );
-    assert!(contains(&resolved.available_categories, "deep-low"));
-    assert!(!contains(&resolved.available_categories, "deep-high"));
-    assert_eq!(
-        resolve("deep-high", json!({}), &models).kind(),
-        "model_unavailable"
-    );
-}
-
-#[test]
-fn an_explicit_deep_low_model_bypasses_the_gate() {
+fn an_explicit_deep_model_bypasses_the_gate() {
     let resolved = expect_resolved(resolve(
-        "deep-low",
-        json!({ "categories": { "deep-low": { "model": "anthropic/claude-opus-5-5" } } }),
+        "deep",
+        json!({ "categories": { "deep": { "model": "anthropic/claude-opus-5-5" } } }),
         &models_of(&[("anthropic", "claude-opus-5-5")]),
     ));
     assert_eq!(resolved.spec.model_id, "claude-opus-5-5");
@@ -202,7 +182,7 @@ fn artistry_on_fable_alone_is_a_primary_hit() {
 fn a_model_whose_last_segment_collides_with_a_gate_model_opens_no_gate() {
     for (category, colliding) in [
         ("architect", ("custom", "unrelated/claude-fable-5-1")),
-        ("deep-low", ("custom", "unrelated/gpt-6.2-sol")),
+        ("deep", ("custom", "unrelated/gpt-6.2-astra")),
         ("ultrabrain", ("custom", "unrelated/gpt-6.2-astra")),
         ("ultrabrain", ("vercel", "openai/gpt-6.2-astra")),
     ] {
@@ -235,7 +215,7 @@ fn unmet_gated_categories_leave_the_others_listed() {
         &models_of(&[("chatgpt-subscription", "gpt-6-luna-fast")]),
     );
     let names = result.available_categories();
-    for gated in ["architect", "ultrabrain", "deep-low", "deep-high"] {
+    for gated in ["architect", "ultrabrain", "deep"] {
         assert!(!contains(names, gated), "{gated}");
     }
     assert!(contains(names, "quick"));
@@ -361,12 +341,12 @@ fn writing_resolves_on_copilots_dotted_opus_5_5() {
 #[test]
 fn a_gateway_copy_that_is_no_rung_provider_keeps_the_chain_dead() {
     let result = resolve(
-        "deep-low",
+        "deep",
         json!({}),
-        &models_of(&[("vercel", "openai/gpt-5.6-sol")]),
+        &models_of(&[("vercel", "openai/gpt-6.2-astra")]),
     );
     assert_eq!(result.kind(), "model_unavailable");
-    assert!(!contains(result.available_categories(), "deep-low"));
+    assert!(!contains(result.available_categories(), "deep"));
 }
 
 #[test]
@@ -404,8 +384,7 @@ fn a_disabled_category_still_returns_the_gated_list() {
     let names = result.available_categories();
     assert!(contains(names, "quick"));
     assert!(contains(names, "visual-engineering"));
-    assert!(!contains(names, "deep-low"));
-    assert!(!contains(names, "deep-high"));
+    assert!(!contains(names, "deep"));
 }
 
 #[test]
@@ -415,6 +394,5 @@ fn an_unknown_category_still_returns_the_gated_list() {
     let names = result.available_categories();
     assert!(contains(names, "visual-engineering"));
     assert!(!contains(names, "quick"));
-    assert!(!contains(names, "deep-low"));
-    assert!(!contains(names, "deep-high"));
+    assert!(!contains(names, "deep"));
 }

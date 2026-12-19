@@ -55,6 +55,13 @@ extensions, skills, prompts, themes, `SYSTEM.md` or `APPEND_SYSTEM.md` in `.omo/
 project folder or a parent. Other runs treat such a project as untrusted until a decision is saved,
 `--approve` is passed or `defaultProjectTrust` allows it.
 
+The TUI asks for a trust decision when the project holds settings, MCP or LSP config, a `loop.md`,
+extensions, skills, prompts, themes, `SYSTEM.md` or `APPEND_SYSTEM.md` in `.omo/` (or the legacy
+`.pi/`), agent definitions in `.omo/agents` (`.pi/agents` is not read), an MCP file (`.mcp.json`),
+Claude Code commands or skills (`.claude/commands`, `.claude/skills`), `.agents/skills`, or a
+`node_modules/.bin` directory in the project folder or a parent. Other runs treat such a project as untrusted until a
+decision is saved, `--approve` is passed or `defaultProjectTrust` allows it.
+
 ## Main options
 
 | Area | Flags |

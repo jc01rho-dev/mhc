@@ -107,8 +107,14 @@ pub fn register_image_placeholder_hook(api: &mut maho_ext_api::ExtensionApi) {
                     if !describes_images_for(&runtime, ctx)? {
                         return Ok(maho_ext_api::EventResult::None);
                     }
-                    let (maho_ext_api::ExtensionEvent::Context { messages, .. }, Some(model)) =
-                        (event, ctx.model.as_ref())
+                    let (
+                        maho_ext_api::ExtensionEvent::Context {
+                            messages,
+                            entry_ids,
+                            ..
+                        },
+                        Some(model),
+                    ) = (event, ctx.model.as_ref())
                     else {
                         return Ok(maho_ext_api::EventResult::None);
                     };
@@ -117,6 +123,10 @@ pub fn register_image_placeholder_hook(api: &mut maho_ext_api::ExtensionApi) {
                     ) else {
                         return Ok(maho_ext_api::EventResult::None);
                     };
+                    // The replaced message keeps its session entry identity. The entry ids are
+                    // stamped lazily from the messages they first see, so resolve them while the
+                    // event still holds the projected messages, before the in-place replacement.
+                    entry_ids.get(messages.as_slice());
                     *messages = next.clone();
                     Ok(maho_ext_api::EventResult::Context {
                         messages: Some(next),

@@ -61,6 +61,27 @@ impl ExtensionSessionActions for SessionActions {
     ) -> Result<(), ExtensionFailure> {
         self.0.register_tool(tool.definition)
     }
+    fn install_registered_tools(
+        &self,
+        tools: Vec<maho_ext_api::RegisteredTool>,
+    ) -> Result<(), ExtensionFailure> {
+        if self
+            .0
+            .reject_installs
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("session install rejected".into());
+        }
+        self.0
+            .install_batches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(tools.len());
+        for tool in tools {
+            self.install_registered_tool(tool)?;
+        }
+        Ok(())
+    }
     fn register_removed_tool_hint(&self, _: &str, _: &str) -> Result<(), ExtensionFailure> {
         Err("unused".into())
     }
@@ -108,6 +129,8 @@ fn search_service(registrar: Arc<RecordingRegistrar>) -> ToolSearchService {
 struct RecordingRegistrar {
     registered: Mutex<Vec<String>>,
     active: Mutex<Vec<String>>,
+    install_batches: Mutex<Vec<usize>>,
+    reject_installs: std::sync::atomic::AtomicBool,
 }
 impl McpToolRegistrar for RecordingRegistrar {
     fn get_active_tools(&self) -> Result<Vec<String>, ExtensionFailure> {
@@ -482,6 +505,181 @@ fn retained_registrar_publishes_replacements_and_rejects_stale_sdk_scope() {
     assert_eq!(observed.registered.lock().unwrap().len(), 2);
 }
 
+/// A builtin MCP registrar over a committed scope whose session installs into `observed`. Returns the runtime, the
+/// scope the registrar registers through, the observed session, and the registrar.
+fn bound_session_registrar() -> (
+    ExtensionRuntime,
+    ExtensionRuntime,
+    Arc<RecordingRegistrar>,
+    maho_ext_mcp::tool_registrar::SessionMcpToolRegistrar,
+) {
+    let runtime = ExtensionRuntime::default();
+    let observed = registrar_with_base();
+    runtime.bind_session_actions(Arc::new(SessionActions(observed.clone())));
+    let scope = runtime.registration_scope();
+    scope.commit_registration().unwrap();
+    let api = maho_ext_api::ExtensionApi::new(
+        maho_ext_api::LoadedExtension::new(
+            "<builtin:mcp>",
+            Default::default(),
+            maho_ext_api::SourceInfo {
+                source: "builtin".into(),
+                ..Default::default()
+            },
+        ),
+        Default::default(),
+        Default::default(),
+        scope.clone(),
+    );
+    let registrar = maho_ext_mcp::tool_registrar::SessionMcpToolRegistrar::from_api(&api);
+    (runtime, scope, observed, registrar)
+}
+
+fn fixture_tool(name: &str) -> ToolDefinition {
+    ToolDefinition::new(
+        name,
+        "fixture",
+        json!({"type":"object"}),
+        Arc::new(|_| Box::pin(async { Ok(maho_ext_api::ToolResult::text("ok")) })),
+    )
+}
+
+fn invalid_fixture_tool(name: &str) -> ToolDefinition {
+    let mut tool = fixture_tool(name);
+    tool.parameters = json!("not an object schema");
+    tool
+}
+
+fn published_names(runtime: &ExtensionRuntime) -> Vec<String> {
+    runtime
+        .live_tools("<builtin:mcp>")
+        .unwrap()
+        .into_iter()
+        .map(|tool| tool.definition.name)
+        .collect()
+}
+
+#[test]
+fn retained_registrar_installs_an_active_set_registration_as_one_batch() {
+    let (runtime, _scope, observed, registrar) = bound_session_registrar();
+    maho_ext_mcp::active_set::register_tools_preserving_active_set_with(
+        &registrar,
+        vec![
+            fixture_tool("mcp_fx_c"),
+            fixture_tool("mcp_fx_a"),
+            fixture_tool("mcp_fx_b"),
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(*observed.install_batches.lock().unwrap(), vec![3]);
+    assert_eq!(
+        *observed.registered.lock().unwrap(),
+        vec!["mcp_fx_a", "mcp_fx_b", "mcp_fx_c"]
+    );
+    assert_eq!(
+        published_names(&runtime),
+        vec!["mcp_fx_a", "mcp_fx_b", "mcp_fx_c"]
+    );
+    assert_eq!(observed.get_active_tools().unwrap(), vec!["base"]);
+}
+
+#[test]
+fn batch_registration_publishes_each_tools_renderers_with_the_batch() {
+    let (runtime, _scope, observed, registrar) = bound_session_registrar();
+    registrar
+        .register_tools(vec![
+            (
+                fixture_tool("mcp_fx_a"),
+                Some(maho_ext_mcp::tool_registrar::McpToolRenderers {
+                    render_call: None,
+                    render_result: None,
+                }),
+            ),
+            (fixture_tool("mcp_fx_b"), None),
+        ])
+        .unwrap();
+    assert_eq!(*observed.install_batches.lock().unwrap(), vec![2]);
+    assert_eq!(published_names(&runtime), vec!["mcp_fx_a", "mcp_fx_b"]);
+    assert!(
+        runtime
+            .live_erased_tool_renderer("<builtin:mcp>", "mcp_fx_a")
+            .is_some_and(|renderers| renderers.is_some())
+    );
+    assert!(
+        runtime
+            .live_erased_tool_renderer("<builtin:mcp>", "mcp_fx_b")
+            .is_some_and(|renderers| renderers.is_none())
+    );
+}
+
+#[test]
+fn batch_registration_installs_and_publishes_the_valid_prefix_before_an_invalid_definition() {
+    let (runtime, _scope, observed, registrar) = bound_session_registrar();
+    assert!(
+        registrar
+            .register_tools(vec![
+                (fixture_tool("mcp_fx_a"), None),
+                (invalid_fixture_tool("mcp_fx_bad"), None),
+                (fixture_tool("mcp_fx_c"), None),
+            ])
+            .is_err()
+    );
+    assert_eq!(*observed.install_batches.lock().unwrap(), vec![1]);
+    assert_eq!(*observed.registered.lock().unwrap(), vec!["mcp_fx_a"]);
+    assert_eq!(published_names(&runtime), vec!["mcp_fx_a"]);
+}
+
+#[test]
+fn batch_registration_without_a_valid_definition_installs_and_publishes_nothing() {
+    let (runtime, _scope, observed, registrar) = bound_session_registrar();
+    registrar.register_tools(Vec::new()).unwrap();
+    assert!(
+        registrar
+            .register_tools(vec![
+                (invalid_fixture_tool("mcp_fx_bad"), None),
+                (fixture_tool("mcp_fx_a"), None),
+            ])
+            .is_err()
+    );
+    assert!(observed.install_batches.lock().unwrap().is_empty());
+    assert!(runtime.live_tools("<builtin:mcp>").is_none());
+    // A stale SDK scope rejects the first definition the same way.
+    let (runtime, scope, observed, registrar) = bound_session_registrar();
+    scope.invalidate_registration("removed");
+    assert!(
+        registrar
+            .register_tools(vec![(fixture_tool("mcp_fx_a"), None)])
+            .is_err()
+    );
+    assert!(observed.install_batches.lock().unwrap().is_empty());
+    assert!(runtime.live_tools("<builtin:mcp>").is_none());
+}
+
+#[test]
+fn a_failed_session_install_records_none_of_the_batch() {
+    let (runtime, _scope, observed, registrar) = bound_session_registrar();
+    observed
+        .reject_installs
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        registrar
+            .register_tools(vec![
+                (fixture_tool("mcp_fx_a"), None),
+                (fixture_tool("mcp_fx_b"), None),
+            ])
+            .is_err()
+    );
+    assert!(runtime.live_tools("<builtin:mcp>").is_none());
+    observed
+        .reject_installs
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    registrar
+        .register_tools(vec![(fixture_tool("mcp_fx_c"), None)])
+        .unwrap();
+    assert_eq!(published_names(&runtime), vec!["mcp_fx_c"]);
+}
+
 #[test]
 fn empty_generation_removes_managed_tools_and_shared_search_feed() {
     let registrar = registrar_with_base();
@@ -505,6 +703,109 @@ fn empty_generation_removes_managed_tools_and_shared_search_feed() {
     .unwrap();
     assert_eq!(registrar.get_active_tools().unwrap(), vec!["base"]);
     assert!(search.get_catalog().unwrap().is_empty());
+}
+
+#[test]
+fn registration_keeps_another_extensions_mcp_prefixed_tool_active() {
+    // senpi#8546: ownership is proven by the names MCP registered, never by the `mcp_` prefix, so an
+    // `mcp__vendor__*` bridge another extension registered stays a base tool across startup, a server
+    // connect and a refresh.
+    let registrar = RecordingRegistrar::default();
+    registrar
+        .set_active_tools(vec![
+            "read".into(),
+            "bash".into(),
+            "mcp__vendor__ping".into(),
+        ])
+        .expect("seed active");
+    let registrar = Arc::new(registrar);
+    let mut search = search_service(registrar.clone());
+    let mut registry = McpTierBRegistry::default();
+    for catalog in [
+        vec![entry("fx", "tool_1")],
+        vec![entry("fx", "tool_1"), entry("fx", "tool_2")],
+        vec![entry("fx", "tool_1"), entry("fx", "tool_2")],
+    ] {
+        register_mcp_tier_b_tools(
+            registrar.clone(),
+            input(catalog.clone(), catalog, false, Vec::new()),
+            Some(&mut search),
+            &mut registry,
+            None,
+        )
+        .expect("registration");
+        assert_eq!(
+            registrar.get_active_tools().expect("active")[..3].to_vec(),
+            vec![
+                "read".to_owned(),
+                "bash".to_owned(),
+                "mcp__vendor__ping".to_owned()
+            ],
+            "a foreign mcp_-prefixed tool stays active"
+        );
+    }
+}
+
+#[test]
+fn a_name_mcp_registered_stays_owned_and_is_dropped_once_it_leaves_the_catalog() {
+    // senpi#8546: the owned-name record still removes a stale MCP name that left the catalog, even when
+    // something re-activates it outside MCP. Ownership by record, not by prefix.
+    let registrar = registrar_with_base();
+    let mut search = search_service(registrar.clone());
+    let mut registry = McpTierBRegistry::default();
+    register_mcp_tier_b_tools(
+        registrar.clone(),
+        input(
+            vec![entry("fx", "tool_1"), entry("fx", "old")],
+            vec![entry("fx", "tool_1"), entry("fx", "old")],
+            false,
+            Vec::new(),
+        ),
+        Some(&mut search),
+        &mut registry,
+        None,
+    )
+    .expect("first registration");
+    register_mcp_tier_b_tools(
+        registrar.clone(),
+        input(
+            vec![entry("fx", "tool_1")],
+            vec![entry("fx", "tool_1")],
+            false,
+            Vec::new(),
+        ),
+        Some(&mut search),
+        &mut registry,
+        None,
+    )
+    .expect("second registration");
+    assert!(
+        !registrar
+            .get_active_tools()
+            .expect("active")
+            .contains(&"mcp_fx_old".into())
+    );
+    // Re-activated outside MCP two generations later; the next registration drops it again.
+    let mut reactivated = registrar.get_active_tools().expect("active");
+    reactivated.push("mcp_fx_old".into());
+    registrar.set_active_tools(reactivated).expect("reactivate");
+    register_mcp_tier_b_tools(
+        registrar.clone(),
+        input(
+            vec![entry("fx", "tool_1")],
+            vec![entry("fx", "tool_1")],
+            false,
+            Vec::new(),
+        ),
+        Some(&mut search),
+        &mut registry,
+        None,
+    )
+    .expect("third registration");
+    assert_eq!(
+        registrar.get_active_tools().expect("active"),
+        vec!["base".to_owned(), "mcp_fx_tool_1".to_owned()]
+    );
 }
 
 #[test]

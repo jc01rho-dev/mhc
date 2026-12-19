@@ -33,20 +33,23 @@ impl SkillResolver for DirSkillResolver {
     }
 }
 
-/// The roots `load_skills` searches, in order: `<cwd>/.omo/skills`, `<cwd>/.agents/skills`, the
+/// The roots `load_skills` searches, in order: `<cwd>/.omo/skills` and `<cwd>/.agents/skills` (only
+/// when `project_trusted`: an untrusted project must not inject a skill's prompt text), the
 /// caller's `extra` roots, then the bundled root from the shared `maho-skills` resolver (validated
 /// `MAHO_SKILLS_ROOT` override with its once-per-process notice, else the executable sibling;
 /// Delta D2). Each root appears once.
 pub fn skill_roots(
     cwd: &Path,
+    project_trusted: bool,
     extra: &[PathBuf],
     resolver: &maho_skills::RootResolver,
     notices: &maho_skills::NoticeContext<'_>,
 ) -> Vec<PathBuf> {
-    let mut roots = vec![
-        cwd.join(".omo").join("skills"),
-        cwd.join(".agents").join("skills"),
-    ];
+    let mut roots = Vec::new();
+    if project_trusted {
+        roots.push(cwd.join(".omo").join("skills"));
+        roots.push(cwd.join(".agents").join("skills"));
+    }
     roots.extend(extra.iter().cloned());
     roots.extend(resolver.resolve(None, notices));
     let mut seen = std::collections::HashSet::new();
@@ -131,7 +134,7 @@ mod tests {
         let cwd = dir.path().join("work");
         for _ in 0..2 {
             // No extra roots: the bundled root can only come from the resolver.
-            let roots = skill_roots(&cwd, &[], &resolver, &notices);
+            let roots = skill_roots(&cwd, true, &[], &resolver, &notices);
             assert_eq!(roots.last(), Some(&bin.join("skills")), "{roots:?}");
             assert_eq!(
                 roots
