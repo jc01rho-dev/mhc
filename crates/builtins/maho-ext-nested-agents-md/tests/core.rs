@@ -1,6 +1,7 @@
 use maho_ext_nested_agents_md::core::{
-    containment::resolve_and_contain, inject_directory_context::inject_directory_context,
-    injection_cache::InjectionCache, truncate::truncate_bytes, types::InjectionConfig,
+    containment::resolve_and_contain, find_agents_md_up::find_agents_md_up_skipping,
+    inject_directory_context::inject_directory_context, injection_cache::InjectionCache,
+    truncate::truncate_bytes, types::InjectionConfig,
 };
 use std::path::Path;
 #[test]
@@ -190,4 +191,62 @@ fn instruction_symlink_outside_project_is_not_injected() {
     assert!(result.injected_files.is_empty());
     assert_eq!(result.errors.len(), 1);
     assert_eq!(cache.get_cache_size("s"), 0);
+}
+
+#[test]
+fn skipped_directories_are_not_collected() {
+    let root = tempfile::tempdir().unwrap();
+    let leaf = root.path().join("a/b/c");
+    std::fs::create_dir_all(&leaf).unwrap();
+    for dir in ["a", "a/b", "a/b/c"] {
+        std::fs::write(root.path().join(dir).join("AGENTS.md"), "rules").unwrap();
+    }
+    let names = ["AGENTS.md".to_owned()];
+    let skipped = root.path().join("a/b");
+    assert_eq!(
+        find_agents_md_up_skipping(&leaf, root.path(), &names, |dir| dir == skipped),
+        vec![root.path().join("a/AGENTS.md"), leaf.join("AGENTS.md")]
+    );
+}
+
+#[test]
+fn already_injected_directories_are_skipped_on_repeat_read() {
+    let root = tempfile::tempdir().unwrap();
+    let leaf = root.path().join("a/b");
+    std::fs::create_dir_all(&leaf).unwrap();
+    for dir in ["a", "a/b"] {
+        std::fs::write(root.path().join(dir).join("AGENTS.md"), dir).unwrap();
+    }
+    let target = leaf.join("file.txt");
+    std::fs::write(&target, "body").unwrap();
+    let mut cache = InjectionCache::default();
+    let config = InjectionConfig::default();
+    let first = inject_directory_context(&target, root.path(), &mut cache, "s", &config);
+    assert_eq!(first.injected_files.len(), 2);
+    let second = inject_directory_context(&target, root.path(), &mut cache, "s", &config);
+    assert!(second.injected_files.is_empty());
+    assert!(second.injected_text.is_empty());
+    assert!(second.errors.is_empty());
+    assert_eq!(cache.get_cache_size("s"), 2);
+}
+
+#[test]
+fn nested_file_name_is_not_reinjected_on_repeat_read() {
+    let root = tempfile::tempdir().unwrap();
+    let rules = root.path().join("a/.claude");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(rules.join("CLAUDE.md"), "rules").unwrap();
+    let target = root.path().join("a/file.txt");
+    std::fs::write(&target, "body").unwrap();
+    let mut cache = InjectionCache::default();
+    let config = InjectionConfig {
+        file_names: vec![".claude/CLAUDE.md".to_owned()],
+        ..InjectionConfig::default()
+    };
+    let first = inject_directory_context(&target, root.path(), &mut cache, "s", &config);
+    assert_eq!(first.injected_files.len(), 1);
+    let second = inject_directory_context(&target, root.path(), &mut cache, "s", &config);
+    assert!(second.injected_files.is_empty());
+    assert!(second.injected_text.is_empty());
+    assert_eq!(cache.get_cache_size("s"), 1);
 }
