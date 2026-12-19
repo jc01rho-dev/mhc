@@ -96,7 +96,7 @@ pub fn mcp_client_info() -> crate::modern::wire::ModernClientInfo {
     crate::modern::wire::ModernClientInfo {
         name: maho_core::config::app_name(),
         title: Some(maho_core::config::app_title()),
-        version: maho_core::engine_build_identity::ENGINE_VERSION.into(),
+        version: maho_core::engine_build_identity::engine_version().into(),
     }
 }
 /// Upstream dispatch `probeOptions`: empty client capabilities, only the modern version.

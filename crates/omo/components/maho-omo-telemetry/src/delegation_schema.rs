@@ -28,7 +28,7 @@ pub fn build_delegation_completed_schema(providers: &[&str], models: &[&str]) ->
         .into_iter()
         .chain(["custom", "none"])
         .collect();
-    let categories: Vec<_> = crate::product_identity::builtin_category_names()
+    let categories: Vec<_> = crate::event_schemas::telemetry_category_names()
         .into_iter()
         .chain(["custom", "none"])
         .collect();

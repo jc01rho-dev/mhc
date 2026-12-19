@@ -94,12 +94,14 @@ fn always(prefixes: &[&str]) -> Ruleset {
             [
                 Rule {
                     preset: false,
+                    narrow_only: false,
                     permission: "bash".into(),
                     pattern: (*prefix).into(),
                     action: Action::Allow,
                 },
                 Rule {
                     preset: false,
+                    narrow_only: false,
                     permission: "bash".into(),
                     pattern: format!("{prefix} *"),
                     action: Action::Allow,
@@ -583,6 +585,7 @@ fn remembered(command: &str) -> Ruleset {
         .flat_map(|request| {
             request.always.into_iter().map(|pattern| Rule {
                 preset: false,
+                narrow_only: false,
                 permission: "bash".into(),
                 pattern,
                 action: Action::Allow,

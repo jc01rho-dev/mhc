@@ -81,7 +81,7 @@ pub async fn account_listing(remote: &RemoteThreadSurface) -> Result<RemoteListi
 /// Refusal when a thread was last listed on `device`, whose listing round did not include its threads in full (#14304).
 pub fn listing_incomplete(device: &str) -> ThreadToolFailure {
     thread_tool_failure(
-        "host_unavailable",
+        "device_unavailable",
         format!(
             "The thread was last listed on {device}, whose threads this listing round did not include in full."
         ),
@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn listing_incomplete_uses_the_partial_round_wording_and_not_set_up_matches_unset_states() {
         let refused = listing_incomplete("b7c4");
-        assert_eq!(refused.code.as_str(), "host_unavailable");
+        assert_eq!(refused.code.as_str(), "device_unavailable");
         assert!(
             refused
                 .message

@@ -86,7 +86,7 @@ async fn with_aliases(
             listed.aliases_unavailable = Some(if error.signed_out() {
                 "sign_in".to_owned()
             } else {
-                "host_unavailable".to_owned()
+                "device_unavailable".to_owned()
             });
             listed
         }
@@ -113,7 +113,9 @@ pub async fn list_across(
                 .as_ref()
                 .and_then(|details| details.get("state"))
                 .and_then(Value::as_str);
-            if !all_scope && refusal.code.as_str() == "host_unavailable" && remote_not_set_up(state)
+            if !all_scope
+                && refusal.code.as_str() == "device_unavailable"
+                && remote_not_set_up(state)
             {
                 return local;
             }
@@ -152,7 +154,7 @@ pub async fn list_across(
     let account = match account_read {
         Ok(AccountRead::Account(account)) if account.here.is_some() => account,
         _ => {
-            local.remote_unavailable = Some("host_unavailable".to_owned());
+            local.remote_unavailable = Some("device_unavailable".to_owned());
             return with_aliases(remote, local, &ids, &[]).await;
         }
     };
@@ -598,7 +600,10 @@ mod tests {
         assert_eq!(quiet.aliases_unavailable, None);
 
         let loud = block_on(list_across(Some(&unset_surface), local.clone(), true, None));
-        assert_eq!(loud.remote_unavailable.as_deref(), Some("host_unavailable"));
+        assert_eq!(
+            loud.remote_unavailable.as_deref(),
+            Some("device_unavailable")
+        );
         assert_eq!(loud.aliases_unavailable.as_deref(), Some("not_asked"));
 
         let devices_err_surface = build_surface(TestSurface {

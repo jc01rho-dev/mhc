@@ -159,21 +159,47 @@ pub async fn execute_reflection_run(
                 if let Some(append) = launched.borrow_mut().take() {
                     append()?;
                 }
-                let args = match input_ref.sandbox {
-                    Some(sandbox) => sandbox(args)?,
-                    None => args,
+                #[cfg(unix)]
+                let mut args = args;
+                #[cfg(unix)]
+                let mut broker = input_ref
+                    .sandbox
+                    .is_some()
+                    .then(|| {
+                        super::spawn_supervisor::start_reflection_lock_broker(
+                            &mut args.env,
+                            &args.cwd,
+                        )
+                    })
+                    .transpose()?;
+                let sandboxed = match input_ref.sandbox {
+                    Some(sandbox) => sandbox(args),
+                    None => Ok(args),
                 };
-                super::spawn_supervisor::run_reflection_child(
-                    &args,
-                    ReflectionChildOptions {
-                        termination_grace_ms: input_ref.options.termination_grace_ms,
-                        max_output_bytes: input_ref.options.max_output_bytes,
-                        supervisor_command: input_ref.options.supervisor_command,
-                        supervisor_args: input_ref.options.supervisor_args,
-                        launched_at: input_ref.options.launched_at,
-                    },
-                )
-                .await
+                let result = match sandboxed {
+                    Ok(args) => {
+                        super::spawn_supervisor::run_reflection_child(
+                            &args,
+                            ReflectionChildOptions {
+                                termination_grace_ms: input_ref.options.termination_grace_ms,
+                                max_output_bytes: input_ref.options.max_output_bytes,
+                                supervisor_command: input_ref.options.supervisor_command,
+                                supervisor_args: input_ref.options.supervisor_args,
+                                launched_at: input_ref.options.launched_at,
+                            },
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
+                #[cfg(unix)]
+                if let Some(task) = broker.as_mut() {
+                    let closed = task.close().await;
+                    if result.is_ok() {
+                        closed?;
+                    }
+                }
+                result
             }
         },
     )

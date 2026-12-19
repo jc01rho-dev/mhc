@@ -136,8 +136,8 @@ pub struct Connection {
     eof: Arc<tokio::sync::Notify>,
     /// Fires on [`Connection::close`]: stops before the next frame, never inside the current one.
     closing: Arc<tokio::sync::Notify>,
-    /// Fires once the peer is closed, from every path that sets `closed`.
-    closed_signal: Arc<tokio::sync::Notify>,
+    /// Transitions to `true` once the peer is closed, from every path that sets `closed`.
+    closed_signal: Arc<watch::Sender<bool>>,
     diagnostics: Arc<Mutex<HashMap<String, Published>>>,
     /// Sequence number of the latest `publishDiagnostics`; bumped after it is stored.
     published: Arc<watch::Sender<u64>>,
@@ -173,7 +173,7 @@ impl Connection {
             closed: Arc::new(AtomicBool::new(false)),
             eof: Arc::new(tokio::sync::Notify::new()),
             closing: Arc::new(tokio::sync::Notify::new()),
-            closed_signal: Arc::new(tokio::sync::Notify::new()),
+            closed_signal: Arc::new(watch::Sender::new(false)),
             diagnostics: Arc::default(),
             published: Arc::new(watch::Sender::new(0)),
         });
@@ -222,7 +222,7 @@ impl Connection {
             }
             drop(writer);
             closed.store(true, Ordering::SeqCst);
-            closed_signal.notify_waiters();
+            closed_signal.send_replace(true);
             lock(&pending).clear();
         });
         let closed = Arc::clone(&connection.closed);
@@ -242,7 +242,7 @@ impl Connection {
             // instead of leaving them parked until their timeouts fire.
             eof.notify_one();
             closed.store(true, Ordering::SeqCst);
-            closed_signal.notify_waiters();
+            closed_signal.send_replace(true);
             lock(&pending).clear();
         });
         connection
@@ -255,7 +255,7 @@ impl Connection {
     /// the whole message before EOF. Only reader EOF aborts a blocked write.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        self.closed_signal.notify_waiters();
+        self.closed_signal.send_replace(true);
         self.closing.notify_one();
     }
 
@@ -263,17 +263,14 @@ impl Connection {
         self.closed.load(Ordering::SeqCst) || self.outgoing.is_closed()
     }
 
-    /// Resolves once the peer is closed. The flag is checked before parking so a close that already
-    /// happened is never missed.
+    /// Resolves once the peer is closed. Subscribed before checking `is_closed`, so a close
+    /// between the check and parking is never missed.
     pub async fn wait_closed(&self) {
+        let mut closed = self.closed_signal.subscribe();
         if self.is_closed() {
             return;
         }
-        let notified = self.closed_signal.notified();
-        if self.is_closed() {
-            return;
-        }
-        notified.await;
+        let _closed = closed.wait_for(|&closed| closed).await;
     }
 
     /// Sends a request and waits up to `timeout` for its response.
@@ -671,6 +668,33 @@ mod tests {
             .await
             .expect("the peer's EOF ends the wait");
         assert!(connection.is_closed());
+    }
+
+    #[tokio::test]
+    async fn wait_closed_observes_close_before_first_poll_and_while_parked() {
+        let (client_in, _server_out) = tokio::io::duplex(1 << 16);
+        let (client_out, _server_in) = tokio::io::duplex(1 << 16);
+        let connection = Connection::start(client_in, client_out);
+        let closed = connection.wait_closed();
+        connection.close();
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .expect("close before first poll wakes wait_closed");
+
+        let (client_in, _server_out) = tokio::io::duplex(1 << 16);
+        let (client_out, _server_in) = tokio::io::duplex(1 << 16);
+        let connection = Connection::start(client_in, client_out);
+        let mut first = std::pin::pin!(connection.wait_closed());
+        let mut second = std::pin::pin!(connection.wait_closed());
+        assert!(still_waiting(first.as_mut()).await);
+        assert!(still_waiting(second.as_mut()).await);
+        connection.close();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            first.await;
+            second.await;
+        })
+        .await
+        .expect("close wakes all parked wait_closed waiters");
     }
 
     #[tokio::test]

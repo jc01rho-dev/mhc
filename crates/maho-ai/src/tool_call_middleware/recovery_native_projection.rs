@@ -6,7 +6,7 @@ use crate::types::{AssistantMessage, AssistantMessageEvent, ContentBlock, ToolCa
 use crate::utils::assistant_capture::{FrozenProgress, push_assistant_progress};
 use crate::utils::event_stream::AssistantMessageEventStream;
 
-use super::types::{StreamParserEvent, ToolCallFormat};
+use super::types::{RecoveryProtocol, StreamParserEvent};
 
 #[derive(Clone, Copy)]
 struct ContentRange {
@@ -51,7 +51,14 @@ pub struct RecoveryNativeProjection {
 }
 
 impl RecoveryNativeProjection {
-    pub fn new(stream: AssistantMessageEventStream, protocol: ToolCallFormat) -> Self {
+    pub fn new(stream: AssistantMessageEventStream, protocol: impl Into<RecoveryProtocol>) -> Self {
+        let protocol = protocol.into();
+        let recovered_id_prefix = match protocol {
+            // A replay recovery runs once per turn, so a random prefix keeps a recovered call from
+            // colliding with the copied transcript it was read out of.
+            RecoveryProtocol::GoogleReplay => format!("recovered-{}-", uuid::Uuid::new_v4()),
+            RecoveryProtocol::Format(format) => format!("recovered-{}-", format.as_str()),
+        };
         Self {
             stream,
             ranges_by_inner_index: HashMap::new(),
@@ -61,7 +68,7 @@ impl RecoveryNativeProjection {
             reserved_ids: HashSet::new(),
             recovered_ids: HashSet::new(),
             recovered_id_by_parser_index: HashMap::new(),
-            recovered_id_prefix: format!("recovered-{}-", protocol.as_str()),
+            recovered_id_prefix,
             highest_projected_inner_index: -1,
             next_recovered_id: 0,
         }
@@ -400,6 +407,7 @@ mod tests {
     use serde_json::Map;
 
     use super::*;
+    use crate::tool_call_middleware::types::ToolCallFormat;
     use crate::types::{StopReason, TextContent, Usage};
 
     fn message(content: Vec<ContentBlock>) -> AssistantMessage {
