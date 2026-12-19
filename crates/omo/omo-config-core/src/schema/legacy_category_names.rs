@@ -2,10 +2,11 @@ use serde_json::{Map, Value};
 
 /// Retired builtin category keys and the canonical key that replaced them.
 ///
-/// `deep` was split into `deep-low` (default lane) and `deep-high` (escalation lane) in 2026-09.
-/// A config written against the old name keeps working: the key is canonicalized to `deep-low` when
-/// the config is loaded, and the startup migration rewrites the file itself.
-pub const LEGACY_CATEGORY_NAME_ALIASES: [(&str, &str); 1] = [("deep", "deep-low")];
+/// The 2026-09 split of `deep` into `deep-low` and `deep-high` was folded back into one `deep` lane
+/// (#16620). A config written against either split name keeps working: the key is canonicalized to
+/// `deep` when the config is loaded, and the startup migration rewrites the file itself.
+pub const LEGACY_CATEGORY_NAME_ALIASES: [(&str, &str); 2] =
+    [("deep-low", "deep"), ("deep-high", "deep")];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyCategoryRename {
@@ -55,7 +56,9 @@ fn canonicalize_categories_record(
             result.insert(name.clone(), definition.clone());
             continue;
         }
-        let dropped = categories.contains_key(&canonical);
+        // Two legacy names can share one canonical key: the canonical key itself wins, then the first
+        // legacy entry in document order, and every later one is reported as dropped.
+        let dropped = categories.contains_key(&canonical) || result.contains_key(&canonical);
         renames.push(LegacyCategoryRename {
             canonical: canonical.clone(),
             dropped,

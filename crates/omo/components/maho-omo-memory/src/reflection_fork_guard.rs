@@ -33,12 +33,16 @@ const EFFECT_TOOLS: &[&str] = &[
     "ast_grep_replace",
     "generate_image",
     "computer",
+    "computer_actions",
+    "omo_desktop_toolkit",
+    "omo_browser_bridge",
+    "onboarding_understand",
     "task",
     "dag",
     "workflow",
     "workpool",
 ];
-const EFFECT_TOOL_PREFIXES: &[&str] = &["task_", "team_"];
+const EFFECT_TOOL_PREFIXES: &[&str] = &["task_", "team_", "thread_", "desktop_"];
 /// Shell words that only shape control flow, so the program word after them is the real one.
 const KEYWORDS: &[&str] = &[
     "{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "esac",
@@ -1329,6 +1333,12 @@ mod tests {
             "workpool",
             "generate_image",
             "computer",
+            "computer_actions",
+            "omo_desktop_toolkit",
+            "omo_browser_bridge",
+            "onboarding_understand",
+            "thread_create",
+            "desktop_send",
             "lsp_rename",
             "ast_grep_replace",
             "mcp_filesystem_write_file",

@@ -1,7 +1,9 @@
 use super::sandbox_bwrap_probe::{
     SandboxUsability, probe_bwrap_usability, probe_sandbox_exec_usability,
 };
-use super::sandbox_contracts::{SandboxError, SandboxPolicy, SandboxTransform};
+use super::sandbox_contracts::{
+    SandboxError, SandboxPathRule, SandboxPolicy, SandboxRule, SandboxTransform,
+};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -23,6 +25,8 @@ pub struct PathSandboxInput<'a> {
     /// sandbox; `None` is the real smoke probe, which only spawns when the resolved path exists on
     /// this machine.
     pub probe: Option<&'a dyn Fn(&str) -> SandboxUsability>,
+    /// Paths that must stay read-only (memory root, agent code and configuration).
+    pub protected_dirs: &'a [PathBuf],
 }
 fn default_probe(platform: &str, executable: &str) -> SandboxUsability {
     if !Path::new(executable).exists() {
@@ -43,8 +47,7 @@ fn identity(warning: Option<String>) -> SandboxTransform {
         inner_command: String::new(),
         profile: None,
         temp_dir: None,
-        writable_dirs: vec![],
-        readonly_dirs: vec![],
+        rules: vec![],
         writable_files: vec![],
     }
 }
@@ -113,6 +116,24 @@ pub fn build_path_sandbox_transform(
         .iter()
         .map(|path| canonical(path))
         .collect::<Result<Vec<_>, _>>()?;
+    let readonly_dirs = if input.platform == "linux" {
+        input
+            .readonly_dirs
+            .iter()
+            .map(|path| canonical(path))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        vec![]
+    };
+    let protected_dirs = input
+        .protected_dirs
+        .iter()
+        .filter(|path| path.exists())
+        .map(|path| canonical(path))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|path| writable_dirs.iter().any(|dir| path.starts_with(dir)))
+        .collect::<Vec<_>>();
     let writable_files = input
         .session_executable
         .and_then(installed_version_lock)
@@ -171,6 +192,19 @@ pub fn build_path_sandbox_transform(
             builder.mode(0o700);
         }
         builder.create(&temp).map_err(SandboxError::Io)?;
+        let mut protected_logical: Vec<PathBuf> = Vec::new();
+        for path in input.protected_dirs {
+            if let Ok(real) = path.canonicalize() {
+                protected_logical.push(memory_core::support::paths::strip_verbatim_prefix(&real));
+            }
+            protected_logical.push(logical_rule_path(path));
+        }
+        protected_logical.sort();
+        protected_logical.dedup();
+        let mut rules: Vec<SandboxPathRule> = writable_dirs.iter().cloned().map(writable).collect();
+        rules.push(writable(temp.clone()));
+        rules.extend(protected_logical.iter().cloned().map(readonly));
+        rules.extend(readonly_dirs.iter().cloned().map(readonly));
         let quote = |path: &Path| {
             serde_json::Value::String(path.to_string_lossy().into_owned()).to_string()
         };
@@ -179,14 +213,21 @@ pub fn build_path_sandbox_transform(
             "(allow default)".into(),
             "(deny file-write*)".into(),
         ];
-        for path in writable_dirs.iter().chain(std::iter::once(&temp)) {
-            lines.push(format!("(allow file-write* (subpath {}))", quote(path)));
+        for rule in order_rules(rules) {
+            let head = match rule.rule {
+                SandboxRule::Writable => "allow",
+                SandboxRule::ReadOnly => "deny",
+            };
+            lines.push(format!(
+                "({head} file-write* (subpath {}))",
+                quote(&rule.path)
+            ));
         }
-        for path in locks {
+        for path in &locks {
             lines.push(format!(
                 "(allow file-write* (literal {}) (subpath {}))",
-                quote(&path),
-                quote(&path)
+                quote(path),
+                quote(path)
             ));
         }
         for path in &writable_files {
@@ -196,11 +237,11 @@ pub fn build_path_sandbox_transform(
             "(allow file-write* (literal \"/dev/null\"))".into(),
             "(allow file-write* (literal \"/dev/tty\"))".into(),
         ]);
-        for path in payloads {
-            lines.push(format!("(allow file-read* (literal {}))", quote(&path)));
+        for path in &payloads {
+            lines.push(format!("(allow file-read* (literal {}))", quote(path)));
         }
-        for path in foreign {
-            lines.push(format!("(deny file-read* (subpath {}))", quote(&path)));
+        for path in &foreign {
+            lines.push(format!("(deny file-read* (subpath {}))", quote(path)));
         }
         (Some(lines.join("\n")), Some(temp))
     } else {
@@ -226,15 +267,13 @@ pub fn build_path_sandbox_transform(
             input.surface, input.command
         ))));
     };
-    let readonly_dirs = if input.surface == "facts" && input.platform == "linux" {
-        input
-            .readonly_dirs
-            .iter()
-            .map(|path| canonical(path))
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        vec![]
-    };
+    let bwrap_rules = writable_dirs
+        .iter()
+        .cloned()
+        .map(writable)
+        .chain(readonly_dirs.iter().cloned().map(readonly))
+        .chain(protected_dirs.iter().cloned().map(readonly))
+        .collect();
     Ok(SandboxTransform {
         was_sandboxed: true,
         warning: None,
@@ -243,10 +282,55 @@ pub fn build_path_sandbox_transform(
         inner_command,
         profile,
         temp_dir,
-        writable_dirs,
-        readonly_dirs,
+        rules: order_rules(bwrap_rules),
         writable_files,
     })
+}
+fn writable(path: PathBuf) -> SandboxPathRule {
+    SandboxPathRule {
+        path,
+        rule: SandboxRule::Writable,
+    }
+}
+fn readonly(path: PathBuf) -> SandboxPathRule {
+    SandboxPathRule {
+        path,
+        rule: SandboxRule::ReadOnly,
+    }
+}
+fn order_rules(mut rules: Vec<SandboxPathRule>) -> Vec<SandboxPathRule> {
+    rules.sort_by_key(|r| {
+        (
+            r.path.components().count(),
+            matches!(r.rule, SandboxRule::ReadOnly),
+            r.path.clone(),
+        )
+    });
+    let mut ordered: Vec<SandboxPathRule> = Vec::new();
+    for rule in rules {
+        if ordered.last().is_some_and(|last| last.path == rule.path) {
+            if let Some(last) = ordered.last_mut() {
+                last.rule = rule.rule;
+            }
+        } else {
+            ordered.push(rule);
+        }
+    }
+    ordered
+}
+/// Parent canonicalized, slot name kept as written (a symlink is named and resolved separately).
+fn logical_rule_path(path: &Path) -> PathBuf {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return path.to_path_buf();
+    };
+    match (parent.canonicalize(), path.file_name()) {
+        (Ok(parent), Some(name)) => {
+            let mut resolved = memory_core::support::paths::strip_verbatim_prefix(&parent);
+            resolved.push(name);
+            resolved
+        }
+        _ => path.to_path_buf(),
+    }
 }
 fn is_version_name(version: &str) -> bool {
     !version.is_empty()
@@ -255,6 +339,16 @@ fn is_version_name(version: &str) -> bool {
         && version
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+}
+pub(crate) fn versioned_install_root(executable: &Path) -> Option<PathBuf> {
+    let executable = std::fs::canonicalize(executable).ok()?;
+    let version_dir = executable.parent()?;
+    let versions = version_dir.parent()?;
+    let root = versions.parent()?;
+    (versions.file_name()? == "versions"
+        && is_version_name(version_dir.file_name()?.to_str()?)
+        && root.join("current.json").is_file())
+    .then(|| root.to_path_buf())
 }
 /// Shared session lock for a versioned install, `R/versions/<v>.lock`, opened by `session_lease`.
 /// `None` for a dev or flat binary, or when the lock file does not exist yet. bwrap cannot bind a missing path.
@@ -303,6 +397,7 @@ mod tests {
             env,
             session_executable: None,
             probe: Some(&usable),
+            protected_dirs: &[],
         }
     }
     fn usable(_executable: &str) -> SandboxUsability {
@@ -490,13 +585,17 @@ mod tests {
         input.readonly_dirs = &readonly;
         let transform = build_path_sandbox_transform(&input, &|_| Some("bwrap".into())).unwrap();
         assert!(transform.was_sandboxed);
-        let canonical_readonly = readonly
-            .iter()
-            .map(|path| {
-                memory_core::support::paths::strip_verbatim_prefix(&path.canonicalize().unwrap())
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(transform.readonly_dirs, canonical_readonly);
+        let broker = memory_core::support::paths::strip_verbatim_prefix(
+            &readonly[0].canonicalize().unwrap(),
+        );
+        assert!(
+            transform
+                .rules
+                .iter()
+                .any(|rule| rule.path == broker && rule.rule == SandboxRule::ReadOnly),
+            "{:?}",
+            transform.rules
+        );
     }
     #[test]
     fn linux_reflection_still_refuses_host_lock_paths() {

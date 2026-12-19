@@ -10,6 +10,7 @@ use crate::get_entries_page::{
 use crate::rpc_types::{
     RPC_ERROR_ENTRY_NOT_FOUND, RPC_ERROR_INVALID_ARGUMENT, RPC_ERROR_RESPONSE_TOO_LARGE,
 };
+use maho_core::session_manager::SessionManager;
 use serde_json::{Value, json};
 
 /// The arguments of one `get_entries`.
@@ -29,6 +30,27 @@ pub struct GetEntriesRefusal {
 
 fn refuse(message: String, code: &'static str) -> GetEntriesRefusal {
     GetEntriesRefusal { message, code }
+}
+
+/// Answers `get_entries` from a session (senpi#8731): a tail without `since` or `before` reads only its last
+/// `tail + 1` entries, the extra one letting the window report `hasMore` and `next_before` even when the byte cap
+/// binds. Named bounds still read the whole history to validate both ids and keep their error precedence.
+pub fn answer_session_get_entries(
+    manager: &SessionManager,
+    args: &GetEntriesArgs,
+) -> Result<Value, GetEntriesRefusal> {
+    let tail = if args.since.is_none() && args.before.is_none() {
+        entry_page_bounds(&args.page)
+            .ok()
+            .and_then(|bounds| bounds.tail)
+    } else {
+        None
+    };
+    let entries = match tail {
+        Some(tail) => manager.entries_tail(tail.saturating_add(1)),
+        None => manager.entries(),
+    };
+    answer_get_entries(&entries, manager.leaf_id(), args)
 }
 
 /// Answers `get_entries` over a session's entries in append order and its leaf id.
@@ -177,6 +199,98 @@ mod tests {
             RPC_ERROR_INVALID_ARGUMENT
         );
     }
+    #[test]
+    fn a_session_answer_matches_the_full_walk_for_tails_cursors_and_navigation() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        let ids: Vec<String> = (0..40)
+            .map(|i| {
+                manager.append_custom("probe", Some(json!({ "i": i })))["id"]
+                    .as_str()
+                    .expect("entry id")
+                    .to_owned()
+            })
+            .collect();
+        let compare = |manager: &SessionManager, args: GetEntriesArgs| {
+            let full = answer_get_entries(&manager.entries(), manager.leaf_id(), &args);
+            assert_eq!(answer_session_get_entries(manager, &args), full);
+        };
+        let tail = |tail: Value, max_bytes: Option<Value>| EntryPageRequest {
+            tail: Some(tail),
+            max_bytes,
+            ..Default::default()
+        };
+        compare(
+            &manager,
+            GetEntriesArgs {
+                page: tail(json!(8), None),
+                ..Default::default()
+            },
+        );
+        compare(
+            &manager,
+            GetEntriesArgs {
+                page: tail(json!(8), Some(json!(256))),
+                ..Default::default()
+            },
+        );
+        compare(
+            &manager,
+            GetEntriesArgs {
+                page: tail(json!(99), None),
+                ..Default::default()
+            },
+        );
+        compare(
+            &manager,
+            GetEntriesArgs {
+                page: tail(json!(0), None),
+                ..Default::default()
+            },
+        );
+        compare(
+            &manager,
+            GetEntriesArgs {
+                since: Some(ids[35].clone()),
+                page: tail(json!(8), None),
+                ..Default::default()
+            },
+        );
+        compare(
+            &manager,
+            GetEntriesArgs {
+                before: Some(ids[20].clone()),
+                page: tail(json!(8), None),
+                ..Default::default()
+            },
+        );
+        let paged = answer_session_get_entries(
+            &manager,
+            &GetEntriesArgs {
+                page: tail(json!(8), None),
+                ..Default::default()
+            },
+        )
+        .expect("tail page");
+        assert_eq!(paged["hasMore"], true);
+        assert_eq!(paged["next_before"], ids[32].as_str());
+        manager.set_leaf(Some(ids[10].as_str())).expect("navigate");
+        compare(
+            &manager,
+            GetEntriesArgs {
+                page: tail(json!(8), None),
+                ..Default::default()
+            },
+        );
+        manager.append_custom("after branch", None);
+        compare(
+            &manager,
+            GetEntriesArgs {
+                page: tail(json!(8), None),
+                ..Default::default()
+            },
+        );
+    }
+
     #[test]
     fn an_unpaged_read_past_the_budget_is_refused() {
         let _budget = crate::get_entries_page::set_response_byte_budget_for_testing(40);
