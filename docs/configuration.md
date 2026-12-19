@@ -14,11 +14,12 @@ without copying anything. Only the environment-variable prefix stays mhc's own (
 | `~/.omo/agent/auth.json` | Stored API keys and OAuth credentials (`/login`, `/logout`). |
 | `~/.omo/agent/keybindings.json` | Keybinding overrides (`/hotkeys` lists the current bindings). |
 | `~/.omo/agent/trust.json` | Saved project-trust decisions (`/trust`). |
-| `~/.omo/agent/mcp.json` | MCP servers; also read from `<project>/.omo/mcp.json` and `<project>/.mcp.json`. |
+| `~/.omo/agent/mcp.json` | MCP servers; also read from `<project>/.omo/mcp.json`, `<project>/.mcp.json` and `<project>/.claude/.mcp.json` (the project files only when the project is trusted). |
 | `~/.omo/agent/sessions/` | Session transcripts, one directory per project. Override with `--session-dir` or `MAHO_CODING_AGENT_SESSION_DIR`. |
 | `~/.omo/agent/skills/`, `prompts/`, `themes/`, `extensions/` | User skills, prompt templates, themes and extension markers. |
 | `~/.omo/omo.jsonc` (or `omo.json`) | OmO harness config: `agents`, `categories`, `task`, `memory`, `team_mode`, ... The JSON Schema ships as `omo.schema.json` beside the binary. |
 | `<project>/.omo/settings.json` | Project settings overrides (used only when the project is trusted). |
+| `<project>/.omo/` and the legacy `<project>/.pi/` | Project `skills/`, `prompts/`, `themes/`, `extensions/` and `hooks/` (loaded only when the project is trusted). |
 | `<project>/.omo/omo.jsonc` | Project OmO config, merged over the user file; the nearest ancestor directories are searched. |
 | `<project>/AGENTS.md`, `CLAUDE.md` | Project instructions (disable with `--no-context-files`). |
 

@@ -3,14 +3,13 @@
 
 use std::collections::BTreeSet;
 
-use memory_core::git::GitMemoryRepo;
 use memory_core::identity::layout::MemoryIdentityPaths;
 use memory_core::reflection::{HostSweepOptions, HostSweepResult, sweep_host_identities};
 use memory_core::retention::{
     DEFAULT_RUNTIME_MAX_BYTES, DEFAULT_RUNTIME_RETENTION, ForeignMemoryRuntimeSettings,
-    LegacyRecallRunsOutcome, RETENTION_STAMP_CONFIG_KEY, RetentionContext,
-    RetentionHostSweepStepOptions, RuntimeRetentionOptions, RuntimeRetentionPolicy, WarnFn,
-    create_retention_host_sweep_step, run_runtime_retention, summarize_runtime_retention,
+    LegacyRecallRunsOutcome, MaintenanceStamp, RetentionContext, RetentionHostSweepStepOptions,
+    RuntimeRetentionOptions, RuntimeRetentionPolicy, WarnFn, create_retention_host_sweep_step,
+    run_runtime_retention, summarize_runtime_retention, write_maintenance_stamp,
 };
 
 fn layer_number(settings: &serde_json::Value, identity: &str, key: &str) -> Option<f64> {
@@ -60,7 +59,6 @@ pub type RetentionLog<'a> = &'a dyn Fn(&str);
 pub struct MaintenanceRetentionInput<'a> {
     pub identity: &'a str,
     pub paths: &'a MemoryIdentityPaths,
-    pub repo: &'a GitMemoryRepo,
     pub cancel: &'a dyn Fn() -> bool,
     pub now: &'a dyn Fn() -> i64,
     pub policy: Option<RuntimeRetentionPolicy>,
@@ -134,10 +132,12 @@ pub fn run_maintenance_retention(input: &MaintenanceRetentionInput<'_>) -> Resul
             .any(|reason| reason == "measure-over-budget")
     });
     if report.cursor.is_none() || cap_stalled {
-        input
-            .repo
-            .config_set(RETENTION_STAMP_CONFIG_KEY, &(input.now)().to_string())
-            .map_err(|error| error.to_string())?;
+        write_maintenance_stamp(
+            &input.paths.runtime,
+            MaintenanceStamp::RetentionAt,
+            (input.now)(),
+        )
+        .map_err(|error| error.to_string())?;
     }
     if let Some(cap) = &report.cap
         && cap.exceeded_bytes > 0

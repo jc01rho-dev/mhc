@@ -469,16 +469,35 @@ fn start_call_server(engine: &PoolEngine) {
         }) as BoxFuture<CallResponse>
     });
     handle.spawn(async move {
-        // Whether any pool grants extra tools is re-read every 50 checks (5 s), so a session
-        // without such pools only lists its records occasionally.
+        // PERF-DIVERGENCE(docs/cleanroom/specs/workpool.md §6): the server checks every 100 ms and
+        // re-reads every record every 5 s; this port wakes on a change of `calls/` or the store
+        // directory (1 s fallback) and re-checks granting pools on a record change or every 5 s.
+        // Both directories are watched from the start: `calls/` for worker requests, the store
+        // directory for record changes that may grant or withdraw tools.
+        let (calls, records) = {
+            let (calls_dir, records_dir) = (bridge::calls_dir(&store), store.dir().to_path_buf());
+            if let Err(error) = std::fs::create_dir_all(&calls_dir) {
+                maho_ext_api::diagnostic(&format!(
+                    "workpool: cannot watch for worker tool calls: {error}"
+                ));
+            }
+            (
+                bridge::DirWake::watch(&calls_dir, false),
+                bridge::DirWake::watch(&records_dir, true),
+            )
+        };
+        let (mut calls_seen, mut records_seen) = (calls.subscribe(), records.subscribe());
+        // Whether any pool grants extra tools is re-read on a record change, and otherwise every
+        // few seconds, so a session without such pools only lists its records occasionally.
         let mut granting = false;
         let mut scan = bridge::GrantScan::default();
-        let mut tick: u32 = 0;
+        let mut records_changed = true;
+        let mut scanned_at = std::time::Instant::now();
         loop {
             if runtime().is_none() {
                 return;
             }
-            if tick.is_multiple_of(50) {
+            if records_changed || scanned_at.elapsed() >= bridge::GRANT_RECHECK {
                 let (store, mut cached) = (store.clone(), std::mem::take(&mut scan));
                 let scanned = bridge::blocking(move || {
                     let now = cached.has_granting_pools(&store);
@@ -491,12 +510,14 @@ fn start_call_server(engine: &PoolEngine) {
                         "workpool: cannot list pools granting tools: {error}"
                     )),
                 }
+                scanned_at = std::time::Instant::now();
             }
-            tick = tick.wrapping_add(1);
             if granting {
+                calls_seen.mark_unchanged();
                 bridge::serve_once(&store, &execute).await;
             }
-            tokio::time::sleep(bridge::CALL_CHECK).await;
+            records_changed =
+                bridge::wait_for_work(&calls, &mut calls_seen, &records, &mut records_seen).await;
         }
     });
 }

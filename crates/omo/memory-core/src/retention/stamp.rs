@@ -1,7 +1,8 @@
 //! Port of `retention/stamp.ts`: the resume points of an interrupted pass. `runtime/retention.json`
 //! holds only the store walk's cursor and, in its own `cap` field, the size cap's resume point; it
 //! is written only when one of them stopped early and deleted when neither did. The completion
-//! stamp lives in the memory repo's git config (`omo.retentionAt`), written by the caller.
+//! stamp lives in `runtime/maintenance.json` (see [`write_maintenance_stamp`]), written by the
+//! caller.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,11 +12,86 @@ use serde_json::{Map, Value, json};
 use super::budget::RetentionCursor;
 use super::cap::RuntimeCapCursor;
 use super::policy::write_private_file;
-use crate::fs::resilient::{read_to_string, remove_file, rename};
+use crate::fs::resilient::{create_dir_all, read_to_string, remove_file, rename};
 use crate::support::random::random_uuid;
 
-pub const RETENTION_STAMP_CONFIG_KEY: &str = "omo.retentionAt";
 const CURSOR_FILE: &str = "retention.json";
+const STAMPS_FILE: &str = "maintenance.json";
+
+/// When the identity's repo maintenance (`maintenanceAt`) and runtime retention (`retentionAt`)
+/// last completed. They live in `runtime/maintenance.json`, never in the memory repo's git config:
+/// a reflection or dream worktree shares that config, and its completion gate rejects any change
+/// to it made while the worktree is open (omo #15914).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenanceStamp {
+    MaintenanceAt,
+    RetentionAt,
+}
+
+impl MaintenanceStamp {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::MaintenanceAt => "maintenanceAt",
+            Self::RetentionAt => "retentionAt",
+        }
+    }
+}
+
+pub fn maintenance_stamp_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join(STAMPS_FILE)
+}
+
+/// The stored completion time of one stamp; `None` when the file is missing, unreadable or holds no
+/// finite number for it, so the next pass is due.
+pub fn read_maintenance_stamp(runtime_dir: &Path, stamp: MaintenanceStamp) -> Option<i64> {
+    read_maintenance_stamps(runtime_dir)
+        .into_iter()
+        .find_map(|(stored, at)| (stored == stamp).then_some(at))
+}
+
+/// Records one stamp; every writer holds the identity's maintenance lock, so this read-modify-write
+/// never loses the other stamp.
+pub fn write_maintenance_stamp(
+    runtime_dir: &Path,
+    stamp: MaintenanceStamp,
+    at: i64,
+) -> io::Result<()> {
+    let mut stamps = read_maintenance_stamps(runtime_dir);
+    stamps.retain(|(stored, _)| *stored != stamp);
+    stamps.push((stamp, at));
+    let mut body = Map::new();
+    body.insert("version".to_string(), json!(1));
+    for (stored, at) in &stamps {
+        body.insert(stored.key().to_string(), json!(at));
+    }
+    // The maintenance pass stamps before it opens any other runtime file, so the writer owns
+    // creating the tree rather than depending on a bind having made it first.
+    create_dir_all(runtime_dir)?;
+    write_json_atomically(&maintenance_stamp_path(runtime_dir), &Value::Object(body))
+}
+
+fn read_maintenance_stamps(runtime_dir: &Path) -> Vec<(MaintenanceStamp, i64)> {
+    let Ok(raw) = read_to_string(&maintenance_stamp_path(runtime_dir)) else {
+        return Vec::new();
+    };
+    let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let stored = |stamp: MaintenanceStamp| {
+        parsed
+            .get(stamp.key())
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .map(|value| (stamp, value as i64))
+    };
+    [
+        MaintenanceStamp::MaintenanceAt,
+        MaintenanceStamp::RetentionAt,
+    ]
+    .into_iter()
+    .filter_map(stored)
+    .collect()
+}
 
 pub fn retention_cursor_path(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join(CURSOR_FILE)
@@ -98,8 +174,6 @@ pub fn write_retention_resume_points(
     runtime_dir: &Path,
     points: &RetentionResumePoints,
 ) -> io::Result<()> {
-    let target = retention_cursor_path(runtime_dir);
-    let temporary = target.with_file_name(format!("{CURSOR_FILE}.tmp-{}", random_uuid()));
     let mut body = Map::new();
     body.insert("version".to_string(), json!(1));
     if let Some(cursor) = &points.cursor {
@@ -124,9 +198,21 @@ pub fn write_retention_resume_points(
             body.insert("capStalled".to_string(), json!(true));
         }
     }
-    let line = format!("{}\n", Value::Object(body));
+    write_json_atomically(&retention_cursor_path(runtime_dir), &Value::Object(body))
+}
+
+fn write_json_atomically(target: &Path, value: &Value) -> io::Result<()> {
+    let temporary = target.with_file_name(format!(
+        "{}.tmp-{}",
+        target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        random_uuid()
+    ));
+    let line = format!("{value}\n");
     let written =
-        write_private_file(&temporary, line.as_bytes()).and_then(|()| rename(&temporary, &target));
+        write_private_file(&temporary, line.as_bytes()).and_then(|()| rename(&temporary, target));
     if written.is_err() {
         let _ = remove_file(&temporary);
     }
