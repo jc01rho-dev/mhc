@@ -155,7 +155,7 @@ fn test_final_omo_senpi_teaches_single_gate_chain() {
     });
     for term in [
         "main-session",
-        "category: \"deep-high\"",
+        "category: \"deep\"",
         "unspecified-high",
         "unspecified-low",
         "gateReview.by",

@@ -1,5 +1,5 @@
 //! One language server: a local child process or a link through the `mhc-lsp` daemon.
-use crate::config::{ResolvedServer, additional_path_bases};
+use crate::config::ResolvedServer;
 use crate::error::LspError;
 use crate::limits;
 use crate::rpc::{Connection, RequestError};
@@ -17,14 +17,13 @@ use tokio::sync::{mpsc, watch};
 /// Waits around document sync and initialization (some servers need them before answering).
 #[derive(Clone, Copy, Debug)]
 pub struct ClientTimings {
-    /// After spawning, before checking that the process is still running.
+    /// After a spawned server's connection closes: for its exit to be observed and then its stderr
+    /// to drain, at most (one budget for both).
     pub startup_probe: Duration,
     /// After the first `didOpen` of a document.
     pub post_open: Duration,
     /// Before asking for diagnostics.
     pub post_diagnostics: Duration,
-    /// After `initialized`.
-    pub initialize_settle: Duration,
 }
 
 impl Default for ClientTimings {
@@ -33,19 +32,18 @@ impl Default for ClientTimings {
             startup_probe: Duration::from_millis(100),
             post_open: Duration::from_millis(1000),
             post_diagnostics: Duration::from_millis(500),
-            initialize_settle: Duration::from_millis(300),
         }
     }
 }
 
 impl ClientTimings {
-    /// No waits (tests, in-process servers).
+    /// No waits (tests, in-process servers). A closed connection still yields once so an exit the
+    /// reaper is about to publish is reported.
     pub fn immediate() -> Self {
         Self {
             startup_probe: Duration::ZERO,
             post_open: Duration::ZERO,
             post_diagnostics: Duration::ZERO,
-            initialize_settle: Duration::ZERO,
         }
     }
 }
@@ -84,6 +82,8 @@ pub fn dotted_extension(path: &Path) -> String {
 struct ProcessHandle {
     pid: Option<u32>,
     exit: watch::Receiver<Option<Option<i32>>>,
+    /// `true` once everything the process wrote to stderr has been read (or it had no stderr).
+    stderr_done: watch::Receiver<bool>,
     kill: mpsc::UnboundedSender<()>,
 }
 
@@ -167,14 +167,14 @@ impl LspClient {
     }
 
     /// Environment the server is spawned with: ours, the server's overlay, `PATH` extended with
-    /// `<root>/node_modules/.bin`.
+    /// `<root>/node_modules/.bin` when `root` is the trusted project directory.
     pub fn spawn_env(&self) -> Vec<(String, String)> {
         let base = std::env::var("PATH")
             .or_else(|_| std::env::var("Path"))
             .unwrap_or_default();
         let base = self.server.env.get("PATH").cloned().unwrap_or(base);
         let mut parts: Vec<PathBuf> = std::env::split_paths(&base).collect();
-        parts.extend(additional_path_bases(&self.root));
+        parts.extend(self.server.project_bin_dirs(&self.root));
         let path = std::env::join_paths(parts.iter().filter(|part| !part.as_os_str().is_empty()))
             .map(|joined| joined.to_string_lossy().into_owned())
             .unwrap_or(base);
@@ -217,6 +217,7 @@ impl LspClient {
         })?;
         let (stdin, stdout, stderr) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let (stderr_done_sender, stderr_done) = watch::channel(stderr.is_none());
         if let Some(mut stderr) = stderr {
             let tail = Arc::clone(&self.stderr);
             tokio::spawn(async move {
@@ -231,6 +232,7 @@ impl LspClient {
                         tail.pop_front();
                     }
                 }
+                let _sent = stderr_done_sender.send(true);
             });
         }
         let pid = child.id();
@@ -246,25 +248,12 @@ impl LspClient {
             };
             let _sent = exit_sender.send(Some(status.ok().and_then(|status| status.code())));
         });
-        *lock(&self.process) = Some(ProcessHandle { pid, exit, kill });
-        if !self.timings.startup_probe.is_zero() {
-            tokio::time::sleep(self.timings.startup_probe).await;
-        }
-        if let Some(code) = lock(&self.process)
-            .as_ref()
-            .and_then(ProcessHandle::exit_code)
-        {
-            let tail = self.stderr_tail(usize::MAX);
-            let tail = tail
-                .chars()
-                .rev()
-                .take(2000)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<String>();
-            return Err(self.exited_error(code, Some(tail)));
-        }
+        *lock(&self.process) = Some(ProcessHandle {
+            pid,
+            exit,
+            stderr_done,
+            kill,
+        });
         let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
             return Err(LspError::Spawn(format!(
                 "LSP server {} has no stdio pipes",
@@ -306,6 +295,49 @@ impl LspClient {
             .and_then(ProcessHandle::exit_code)
     }
 
+    /// Exit code of the owned process once it has exited, waiting at most `startup_probe` in all:
+    /// for the exit, then, in what is left, for its stderr to drain (a child that inherited the
+    /// pipe can hold it open past the exit). `None` when there is no owned process or it is still
+    /// running.
+    async fn observed_exit(&self) -> Option<Option<i32>> {
+        let (mut exit, mut stderr_done) = lock(&self.process)
+            .as_ref()
+            .map(|process| (process.exit.clone(), process.stderr_done.clone()))?;
+        let deadline = tokio::time::Instant::now() + self.timings.startup_probe;
+        if self.timings.startup_probe.is_zero() {
+            tokio::task::yield_now().await;
+        }
+        let code = tokio::time::timeout_at(deadline, exit.wait_for(Option::is_some))
+            .await
+            .ok()?
+            .ok()
+            .map(|code| (*code).flatten())?;
+        let _drained = matches!(
+            tokio::time::timeout_at(deadline, stderr_done.wait_for(|&done| done)).await,
+            Ok(Ok(_))
+        );
+        Some(code)
+    }
+
+    /// A server that died while answering a request: its exit code and its last stderr chunks.
+    fn request_exit_error(&self, code: Option<i32>) -> LspError {
+        self.exited_error(code, Some(self.stderr_tail(10)))
+    }
+
+    /// A server that died while starting: its exit code and the end of everything it printed.
+    fn startup_exit_error(&self, code: Option<i32>) -> LspError {
+        let tail = self.stderr_tail(usize::MAX);
+        let tail = tail
+            .chars()
+            .rev()
+            .take(2000)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<String>();
+        self.exited_error(code, Some(tail))
+    }
+
     fn connection(&self) -> Result<Arc<Connection>, LspError> {
         lock(&self.connection)
             .clone()
@@ -322,9 +354,23 @@ impl LspClient {
 
     /// Sends a request with the server's request timeout.
     pub async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, LspError> {
+        self.send_request(method, params, Self::request_exit_error)
+            .await
+    }
+
+    /// [`Self::request`], with `exited` building the error for an owned process that exited (its
+    /// exit is observed once per request).
+    async fn send_request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        exited: fn(&Self, Option<i32>) -> LspError,
+    ) -> Result<Value, LspError> {
         let connection = self.connection()?;
-        if let Some(code) = self.process_exit() {
-            return Err(self.exited_error(code, Some(self.stderr_tail(10))));
+        if self.process_exit().is_some()
+            && let Some(code) = self.observed_exit().await
+        {
+            return Err(exited(self, code));
         }
         let timeout = self
             .server
@@ -340,17 +386,14 @@ impl LspClient {
                 code: failure.code,
                 message: failure.message,
             }),
-            Err(RequestError::Closed) => {
-                tokio::task::yield_now().await;
-                match self.process_exit() {
-                    Some(code) => Err(self.exited_error(code, Some(self.stderr_tail(10)))),
-                    None => Err(LspError::ConnectionClosed {
-                        server_id: self.server.id.clone(),
-                        root: self.root.display().to_string(),
-                        message: None,
-                    }),
-                }
-            }
+            Err(RequestError::Closed) => match self.observed_exit().await {
+                Some(code) => Err(exited(self, code)),
+                None => Err(LspError::ConnectionClosed {
+                    server_id: self.server.id.clone(),
+                    root: self.root.display().to_string(),
+                    message: None,
+                }),
+            },
         }
     }
 
@@ -402,15 +445,17 @@ impl LspClient {
         if let Some(options) = self.server.initialization.clone() {
             params["initializationOptions"] = options;
         }
-        self.request("initialize", Some(params)).await?;
+        // PERF-DIVERGENCE(pi-lsp-client src/lsp/client.ts): sleeps 100 ms after spawning to see
+        // whether the server died and 300 ms after `initialized`; this port sends `initialize` at
+        // once, reports a server that dies before answering it from its observed exit, and does
+        // not settle (requests after `initialized` are ordered behind it on the same stream).
+        self.send_request("initialize", Some(params), Self::startup_exit_error)
+            .await?;
         self.notify("initialized", Some(json!({})));
         self.notify(
             "workspace/didChangeConfiguration",
             Some(json!({"settings": {"json": {"validate": {"enable": true}}}})),
         );
-        if !self.timings.initialize_settle.is_zero() {
-            tokio::time::sleep(self.timings.initialize_settle).await;
-        }
         Ok(())
     }
 
@@ -636,5 +681,33 @@ pub fn absolute(path: &Path) -> PathBuf {
         std::env::current_dir()
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spawn_path(server: ResolvedServer, root: &Path) -> Vec<PathBuf> {
+        let client = LspClient::new(root.to_path_buf(), server, ClientTimings::immediate());
+        client
+            .spawn_env()
+            .into_iter()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| std::env::split_paths(&value).collect())
+            .unwrap_or_default()
+    }
+
+    // RevSecurity #3: only the trusted project folder's own `node_modules/.bin` joins the PATH.
+    #[test]
+    fn given_project_trust_when_spawning_then_only_the_project_folder_bin_is_on_path() {
+        let project = Path::new("/work/app");
+        let mut server = ResolvedServer::new("zls", &["zls"], &[".zig"]);
+        let bin = project.join("node_modules").join(".bin");
+        assert!(!spawn_path(server.clone(), project).contains(&bin));
+        server.trusted_project = Some(project.to_path_buf());
+        assert!(spawn_path(server.clone(), project).contains(&bin));
+        let nested = project.join("sub");
+        assert!(!spawn_path(server, &nested).contains(&nested.join("node_modules").join(".bin")));
     }
 }

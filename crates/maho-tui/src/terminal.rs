@@ -595,9 +595,13 @@ impl TerminalIo for ProcessIo {
 /// Whether stdin has bytes (or a hangup) to read right now: a zero-timeout `poll(2)`.
 #[cfg(unix)]
 pub fn stdin_has_input() -> bool {
+    fd_has_input(rustix::stdio::stdin())
+}
+
+#[cfg(unix)]
+fn fd_has_input(fd: impl std::os::fd::AsFd) -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    let stdin = rustix::stdio::stdin();
-    let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+    let mut fds = [PollFd::new(&fd, PollFlags::IN)];
     let now = Timespec {
         tv_sec: 0,
         tv_nsec: 0,

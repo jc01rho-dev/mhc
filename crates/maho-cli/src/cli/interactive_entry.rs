@@ -101,6 +101,23 @@ fn native_snapshots_if_lock_free<T, U>(
     Some((native, poll_now(patch)?))
 }
 
+fn frame_wait_ms(
+    shutdown_requested: bool,
+    had_parked_actions: bool,
+    animating: bool,
+    has_parked_actions: bool,
+    has_pending_autocomplete: bool,
+    frame_ms: u64,
+) -> u64 {
+    if shutdown_requested {
+        0
+    } else if had_parked_actions || animating || has_parked_actions || has_pending_autocomplete {
+        frame_ms
+    } else {
+        frame_ms.max(IDLE_POLL_INTERVAL_MS)
+    }
+}
+
 fn poll_now<T>(fut: impl std::future::Future<Output = T>) -> Option<T> {
     let mut fut = std::pin::pin!(fut);
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
@@ -788,17 +805,14 @@ pub async fn run(
             // A frame the throttle deferred (content changed within one frame interval of the last
             // paint) is due at a set time, like senpi's `scheduleRender` timer: the wait ends then,
             // or that paint would trail by a whole idle interval.
-            let wait_ms = if mode.shutdown_requested {
-                0
-            } else if had_parked_actions
-                || mode.frame_is_animating()
-                || mode.has_parked_actions()
-                || mode.has_pending_autocomplete()
-            {
-                frame_ms
-            } else {
-                frame_ms.max(IDLE_POLL_INTERVAL_MS)
-            };
+            let wait_ms = frame_wait_ms(
+                mode.shutdown_requested,
+                had_parked_actions,
+                mode.frame_is_animating(),
+                mode.has_parked_actions(),
+                mode.has_pending_autocomplete(),
+                frame_ms,
+            );
             let wait_now = u64::try_from(clock.elapsed().as_millis()).map_err(|error| error.to_string())?;
             let wait_ms = screen.base().render_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms));
             #[cfg(unix)]
@@ -807,7 +821,6 @@ pub async fn run(
                     let (terminate, hangup) = &mut signals;
                     let signalled = tokio::select! {
                         biased;
-                        () = parked_wake.notify.notified() => false,
                         signalled = std::future::poll_fn(|context| {
                             if terminate.poll_recv(context).is_ready() || hangup.poll_recv(context).is_ready() {
                                 std::task::Poll::Ready(true)
@@ -815,6 +828,7 @@ pub async fn run(
                                 std::task::Poll::Pending
                             }
                         }) => signalled,
+                        () = parked_wake.notify.notified() => false,
                         () = input.wait(terminal.input_wait_ms(wait_ms)) => false,
                     };
                     if signalled {
@@ -1575,5 +1589,54 @@ mod tests {
         let mut released = Some(reporter);
         clear_resume_record_on_exit(false, &mut released);
         assert!(!released.as_ref().expect("reporter").is_reporting());
+    }
+
+    #[test]
+    fn frame_wait_ms_chooses_zero_frame_or_idle_interval() {
+        assert_eq!(frame_wait_ms(true, false, false, false, false, 16), 0);
+        assert_eq!(frame_wait_ms(true, true, true, true, true, 16), 0);
+        assert_eq!(frame_wait_ms(false, true, false, false, false, 16), 16);
+        assert_eq!(frame_wait_ms(false, false, true, false, false, 16), 16);
+        assert_eq!(frame_wait_ms(false, false, false, true, false, 16), 16);
+        assert_eq!(frame_wait_ms(false, false, false, false, true, 16), 16);
+        assert_eq!(
+            frame_wait_ms(false, false, false, false, false, 16),
+            IDLE_POLL_INTERVAL_MS
+        );
+        let long_frame = IDLE_POLL_INTERVAL_MS + 50;
+        assert_eq!(
+            frame_wait_ms(false, false, false, false, false, long_frame),
+            long_frame
+        );
+    }
+
+    #[tokio::test]
+    async fn parked_wake_records_woken_and_notifies_waiter() {
+        use std::future::Future;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let wake = Arc::new(ParkedWake::default());
+        let waker = std::task::Waker::from(Arc::clone(&wake));
+        assert!(!wake.woken.load(Ordering::SeqCst));
+
+        waker.wake_by_ref();
+        assert!(wake.woken.load(Ordering::SeqCst));
+        tokio::time::timeout(std::time::Duration::from_secs(5), wake.notify.notified())
+            .await
+            .expect("stored wake permit resolves immediately");
+
+        wake.woken.store(false, Ordering::SeqCst);
+        let mut parked = std::pin::pin!(wake.notify.notified());
+        std::future::poll_fn(|cx| {
+            assert!(parked.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        waker.wake();
+        assert!(wake.woken.load(Ordering::SeqCst));
+        tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+            .await
+            .expect("waker notifies parked waiter");
     }
 }

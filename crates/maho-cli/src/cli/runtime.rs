@@ -27,20 +27,42 @@ async fn end_active_run_within_quit_budget(
     budget_ms: u64,
     process_exit: bool,
 ) {
+    end_active_run_within_quit_budget_with(
+        budget_ms,
+        process_exit,
+        async {
+            session.arm_quit_budget_for_process_exit().await;
+        },
+        async {
+            session.abort().await;
+        },
+        || {
+            session.persist_pending_message_ends();
+        },
+    )
+    .await;
+}
+
+async fn end_active_run_within_quit_budget_with(
+    budget_ms: u64,
+    process_exit: bool,
+    arm_quit_budget: impl std::future::Future<Output = ()>,
+    abort: impl std::future::Future<Output = ()>,
+    persist_pending_message_ends: impl FnOnce(),
+) {
     if process_exit {
-        session.arm_quit_budget_for_process_exit().await;
+        arm_quit_budget.await;
     }
     if budget_ms == 0 {
-        session.abort().await;
+        abort.await;
         return;
     }
-    let abort = session.abort();
     tokio::pin!(abort);
     let ended = tokio::time::timeout(std::time::Duration::from_millis(budget_ms), &mut abort)
         .await
         .is_ok();
     if !ended && process_exit {
-        session.persist_pending_message_ends();
+        persist_pending_message_ends();
     }
 }
 
@@ -128,6 +150,9 @@ pub fn register_launch_engine_only_env() {
 
 pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), String> {
     super::setup::register_builtin_apis();
+    maho_core::engine_build_identity::set_engine_version(
+        crate::native_update::release::current_version(),
+    );
     register_launch_engine_only_env();
     let stdin_tty = std::io::stdin().is_terminal();
     let mode = startup::resolve_app_mode(&parsed, stdin_tty, std::io::stdout().is_terminal());
@@ -1791,5 +1816,91 @@ mod quit_cleanup_tests {
         assert!(
             super::spawn_startup_retention_prune(Some(0.5), None, "unused".into(), |_| {}).is_err()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn end_active_run_arms_budget_and_persists_only_on_process_exit_overrun() {
+        let events = std::sync::Mutex::new(Vec::<&'static str>::new());
+        super::end_active_run_within_quit_budget_with(
+            50,
+            true,
+            async {
+                events.lock().expect("events").push("arm");
+            },
+            async {
+                events.lock().expect("events").push("abort_start");
+                std::future::pending::<()>().await;
+            },
+            || {
+                events.lock().expect("events").push("persist");
+            },
+        )
+        .await;
+        assert_eq!(
+            *events.lock().expect("events"),
+            ["arm", "abort_start", "persist"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn end_active_run_skips_persist_when_abort_finishes_within_budget() {
+        let events = std::sync::Mutex::new(Vec::<&'static str>::new());
+        super::end_active_run_within_quit_budget_with(
+            50,
+            true,
+            async {
+                events.lock().expect("events").push("arm");
+            },
+            async {
+                events.lock().expect("events").push("abort_done");
+            },
+            || {
+                events.lock().expect("events").push("persist");
+            },
+        )
+        .await;
+        assert_eq!(*events.lock().expect("events"), ["arm", "abort_done"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn end_active_run_does_not_arm_or_persist_when_not_exiting_process() {
+        let events = std::sync::Mutex::new(Vec::<&'static str>::new());
+        super::end_active_run_within_quit_budget_with(
+            50,
+            false,
+            async {
+                events.lock().expect("events").push("arm");
+            },
+            async {
+                events.lock().expect("events").push("abort_start");
+                std::future::pending::<()>().await;
+            },
+            || {
+                events.lock().expect("events").push("persist");
+            },
+        )
+        .await;
+        assert_eq!(*events.lock().expect("events"), ["abort_start"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn end_active_run_with_zero_budget_waits_for_abort_without_timeout() {
+        let events = std::sync::Mutex::new(Vec::<&'static str>::new());
+        super::end_active_run_within_quit_budget_with(
+            0,
+            true,
+            async {
+                events.lock().expect("events").push("arm");
+            },
+            async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                events.lock().expect("events").push("abort_done");
+            },
+            || {
+                events.lock().expect("events").push("persist");
+            },
+        )
+        .await;
+        assert_eq!(*events.lock().expect("events"), ["arm", "abort_done"]);
     }
 }

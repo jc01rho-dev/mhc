@@ -31,6 +31,9 @@ pub fn prune_python_bytecode_cache(
     now: SystemTime,
     max_entries: usize,
 ) -> PruneResult {
+    if !std::fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
+        return PruneResult::default();
+    }
     let cutoff = now
         .checked_sub(Duration::from_millis(PYTHON_BYTECODE_MAX_AGE_MS))
         .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -99,8 +102,18 @@ static PRUNED: OnceLock<()> = OnceLock::new();
 /// The prefix this process may prune: the one [`super::setup::startup_process_env`] would set, or
 /// `None` when the user set `PYTHONDONTWRITEBYTECODE` or `PYTHONPYCACHEPREFIX` (even to an empty
 /// string), since then the cache is theirs.
+fn env_has_var(env: &HashMap<String, String>, name: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        env.keys().any(|key| key.eq_ignore_ascii_case(name))
+    } else {
+        env.contains_key(name)
+    }
+}
+
 pub fn owned_python_pycache_prefix(env: &HashMap<String, String>) -> Option<PathBuf> {
-    if env.contains_key("PYTHONDONTWRITEBYTECODE") || env.contains_key("PYTHONPYCACHEPREFIX") {
+    if env_has_var(env, "PYTHONDONTWRITEBYTECODE", cfg!(windows))
+        || env_has_var(env, "PYTHONPYCACHEPREFIX", cfg!(windows))
+    {
         return None;
     }
     super::setup::python_pycache_prefix(env).map(PathBuf::from)
@@ -226,6 +239,23 @@ mod tests {
         assert!(prefix.join("linked-dir").exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn prune_does_not_follow_a_symlink_root() {
+        let now = SystemTime::now();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = dir.path().join("outside");
+        let stale = outside.join("mod.cpython-312.pyc");
+        bytecode(&stale, ago(now, PYTHON_BYTECODE_MAX_AGE_MS + 60_000));
+        let link = dir.path().join("pycache-link");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink root");
+
+        let result = prune_python_bytecode_cache(&link, now, PYTHON_BYTECODE_PRUNE_MAX_ENTRIES);
+
+        assert_eq!(result, PruneResult::default());
+        assert!(stale.exists());
+    }
+
     #[test]
     fn prune_without_a_prefix_directory_does_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -263,5 +293,8 @@ mod tests {
                 "{set}"
             );
         }
+        let mixed_case = env(&[("PythonPycachePrefix", "/custom")]);
+        assert!(env_has_var(&mixed_case, "PYTHONPYCACHEPREFIX", true));
+        assert!(!env_has_var(&mixed_case, "PYTHONPYCACHEPREFIX", false));
     }
 }

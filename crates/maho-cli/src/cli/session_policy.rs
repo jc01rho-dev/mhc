@@ -38,7 +38,8 @@ pub struct SessionPolicy {
 
 /// The exclusion entries of `effect_tools = "deny"`: exactly the effect set a memory-write-denied
 /// session also loses (maho-omo-memory `MEMORY_WRITE_DENY_EXCLUDED_TOOL_NAMES`, then the
-/// `task_*`/`team_*` families as `prefix*` patterns), without the memory write tools.
+/// `task_*`/`team_*`/`thread_*`/`desktop_*` families as `prefix*` patterns), without the memory
+/// write tools.
 pub fn effect_tools_deny_exclusions() -> Vec<String> {
     use maho_omo_memory::write_policy::{
         MEMORY_WRITE_DENY_EXCLUDED_TOOL_NAMES, MEMORY_WRITE_DENY_EXCLUDED_TOOL_PREFIXES,
@@ -399,6 +400,9 @@ mod tests {
             "workpool",
             "task_*",
             "team_*",
+            "thread_*",
+            "desktop_*",
+            "onboarding_memory_apply",
         ] {
             assert!(policy.excluded_tool_names().contains(entry), "{entry}");
         }
@@ -538,6 +542,9 @@ mod tests {
             "workpool",
             "task_*",
             "team_*",
+            "thread_*",
+            "desktop_*",
+            "computer_actions",
             "edit",
             "write",
         ] {

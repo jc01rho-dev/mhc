@@ -73,6 +73,7 @@ fn scope(
         observers: Vec::new(),
         hooks: HookChain::default(),
         addons: vec![Arc::new(TeamAddon::default()) as Arc<dyn TaskAddon>],
+        project_trusted: false,
     };
     TaskScope::detached_in(
         extension,

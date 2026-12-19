@@ -43,9 +43,6 @@ const ANTHROPIC_MODELS: [&str; 17] = [
 ];
 // The GPT-6.2 Astra lanes list the providers serving that exact model; Copilot does not serve GPT-6.2.
 const ASTRA_PROVIDERS: [&str; 3] = ["chatgpt-subscription", "openai", "opencode"];
-// GPT-6.2 Sol is served only on the two OpenAI lanes.
-const SOL_PROVIDERS: [&str; 2] = ["chatgpt-subscription", "openai"];
-
 fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_string()).collect()
 }
@@ -76,8 +73,7 @@ fn a_zai_only_registry_serves_three_categories_and_names_each_gaps_providers() {
         vec![
             "architect",
             "artistry",
-            "deep-high",
-            "deep-low",
+            "deep",
             "ultrabrain",
             "visual-engineering",
             "writing"
@@ -101,7 +97,7 @@ fn a_zai_only_registry_serves_three_categories_and_names_each_gaps_providers() {
             "opencode"
         ])
     );
-    assert_eq!(providers_of("deep-high"), strings(&ASTRA_PROVIDERS));
+    assert_eq!(providers_of("deep"), strings(&ASTRA_PROVIDERS));
     assert!(
         !providers_of("writing")
             .iter()
@@ -127,8 +123,7 @@ fn an_anthropic_only_registry_serves_the_claude_categories_and_names_the_gpt_pro
     assert_eq!(
         coverage.unusable,
         vec![
-            gap("deep-high", &ASTRA_PROVIDERS),
-            gap("deep-low", &SOL_PROVIDERS),
+            gap("deep", &ASTRA_PROVIDERS),
             gap("ultrabrain", &ASTRA_PROVIDERS),
         ]
     );
@@ -149,13 +144,13 @@ fn a_pinned_builtin_is_usable_and_a_disabled_one_is_neither_usable_nor_a_gap() {
 }
 
 #[test]
-fn deep_high_gaps_leave_out_the_connected_openai_lane() {
+fn deep_gaps_leave_out_the_connected_openai_lane() {
     let coverage = coverage(json!({}), &registry_of("openai", &["gpt-4o"]));
     assert_eq!(
         coverage
             .unusable
             .iter()
-            .find(|gap| gap.name == "deep-high")
+            .find(|gap| gap.name == "deep")
             .map(|gap| gap.providers.clone()),
         Some(strings(&["chatgpt-subscription", "opencode"]))
     );

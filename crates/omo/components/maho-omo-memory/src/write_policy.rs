@@ -32,16 +32,26 @@ pub const MEMORY_WRITE_DENY_VALUE: &str = "deny";
 pub const MEMORY_WRITE_DENIED_CODE: &str = "memory_write_denied";
 /// Field of the memory-binding entry data that records the denial.
 pub const BINDING_MEMORY_WRITE_FIELD: &str = "memoryWrite";
-/// The memory write tool names a denied session must never run.
-pub const MEMORY_WRITE_TOOL_NAMES: [&str; 2] = [MEMORY_TOOL_NAME, MEMORY_APPLY_PATCH_TOOL_NAME];
+/// The memory write tool names a denied session must never run; [`ONBOARDING_MEMORY_APPLY_TOOL_NAME`]
+/// commits the facts a person picked during the onboarding tour.
+pub const MEMORY_WRITE_TOOL_NAMES: [&str; 3] = [
+    MEMORY_TOOL_NAME,
+    MEMORY_APPLY_PATCH_TOOL_NAME,
+    ONBOARDING_MEMORY_APPLY_TOOL_NAME,
+];
+/// The onboarding tool that commits selected facts to memory: it writes memory, so a
+/// memory-write-denied session withholds and refuses it, and an effect-tool-denied one keeps it.
+pub const ONBOARDING_MEMORY_APPLY_TOOL_NAME: &str = "onboarding_memory_apply";
 /// Tools a denied session never registers because they write without consulting the memory
 /// filesystem policy or the tool-call write guard: shells and process steering (terminal family,
 /// `powershell`), code execution (`eval`), the GPT `apply_patch` builtin (plain file writes), the
 /// other direct file writers (`lsp_rename`/`lsp_format` workspace edits, `ast_grep_replace`,
-/// `generate_image` to any output path), desktop control (`computer`), and every child-session
-/// spawner (`task`, `dag`, `workflow`, `workpool`; a child rebuilds its own unguarded builtins).
-/// Decision and conversation sessions need none of them.
-pub const MEMORY_WRITE_DENY_EXCLUDED_TOOL_NAMES: [&str; 18] = [
+/// `generate_image` to any output path), desktop control (`computer`, `computer_actions`, the
+/// `omo_desktop_toolkit` that acquires the hosting app's `desktop_*` tools, the `omo_browser_bridge`
+/// that steers the browser skill), every child-session spawner (`task`, `dag`, `workflow`, `workpool`;
+/// a child rebuilds its own unguarded builtins), and `onboarding_understand`, which sends other
+/// agents' transcripts to a model. Decision and conversation sessions need none of them.
+pub const MEMORY_WRITE_DENY_EXCLUDED_TOOL_NAMES: [&str; 22] = [
     "bash",
     "bash_input",
     "bash_output",
@@ -56,13 +66,21 @@ pub const MEMORY_WRITE_DENY_EXCLUDED_TOOL_NAMES: [&str; 18] = [
     "ast_grep_replace",
     "generate_image",
     "computer",
+    "computer_actions",
+    "omo_desktop_toolkit",
+    "omo_browser_bridge",
+    "onboarding_understand",
     "task",
     "dag",
     "workflow",
     "workpool",
 ];
-/// Name prefixes of the task and team tool families, excluded as `<prefix>*` patterns.
-pub const MEMORY_WRITE_DENY_EXCLUDED_TOOL_PREFIXES: [&str; 2] = ["task_", "team_"];
+/// Name prefixes of the tool families excluded as `<prefix>*` patterns. `task_`/`team_` are the
+/// child-session and team spawners; `thread_` is the whole gateway thread family, which launches,
+/// steers and closes other sessions (a restricted role excludes `eval`, so these arrive as direct
+/// tools); `desktop_` is what a hosting app grants through `omo_desktop_toolkit`.
+pub const MEMORY_WRITE_DENY_EXCLUDED_TOOL_PREFIXES: [&str; 4] =
+    ["task_", "team_", "thread_", "desktop_"];
 
 /// Every exclusion entry a memory-write-denied session adds: exact names, then `prefix*` patterns
 /// (the session's tool exclusion matches a trailing `*` as a name prefix).
@@ -945,12 +963,19 @@ mod tests {
         for entry in [
             "memory",
             "memory_apply_patch",
+            "onboarding_memory_apply",
             "bash",
             "apply_patch",
             "eval",
             "workpool",
+            "computer_actions",
+            "omo_desktop_toolkit",
+            "omo_browser_bridge",
+            "onboarding_understand",
             "task_*",
             "team_*",
+            "thread_*",
+            "desktop_*",
         ] {
             assert!(
                 exclusions.iter().any(|excluded| excluded == entry),
@@ -960,6 +985,8 @@ mod tests {
         for name in [
             "task_send",
             "team_wait",
+            "thread_create",
+            "desktop_send",
             "dag",
             "monitor",
             "lsp_rename",
@@ -979,9 +1006,41 @@ mod tests {
             "tasks",
             "lsp_diagnostics",
             "ast_grep_search",
+            "onboarding_session_history",
         ] {
             assert!(!memory_write_deny_excludes_tool(name), "{name}");
         }
+    }
+
+    #[test]
+    fn the_onboarding_apply_tool_is_a_memory_writer_and_the_others_are_effects() {
+        // Given a memory-write-denied session and an effect-tool-denied one
+        let recall_only = |name: &str| memory_write_block(true, None, name, &Value::Null);
+        let effect_only = |name: &str| effect_tools_block(true, name, &Value::Null);
+        // When / Then: the apply tool is a memory write, the rest are effects
+        assert!(is_memory_write_tool_call(
+            "onboarding_memory_apply",
+            &Value::Null
+        ));
+        assert!(
+            recall_only("onboarding_memory_apply")
+                .is_some_and(|reason| reason.starts_with(MEMORY_WRITE_DENIED_CODE))
+        );
+        assert_eq!(effect_only("onboarding_memory_apply"), None);
+        for name in [
+            "thread_create",
+            "thread_send",
+            "computer_actions",
+            "omo_desktop_toolkit",
+            "desktop_send",
+            "omo_browser_bridge",
+            "onboarding_understand",
+        ] {
+            let reason = effect_only(name).unwrap_or_else(|| panic!("{name} must be refused"));
+            assert!(reason.starts_with(EFFECT_TOOLS_DENIED_CODE), "{reason}");
+        }
+        // And the read-only onboarding history stays available
+        assert_eq!(effect_only("onboarding_session_history"), None);
     }
 
     #[test]

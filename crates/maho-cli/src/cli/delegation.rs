@@ -32,8 +32,8 @@ pub fn isolation(agent_dir: &std::path::Path) -> maho_isolation::TaskIsolation {
     isolation
 }
 
-/// The delegation extension for this process.
-pub fn extension() -> maho_task::TaskExtension {
+/// The delegation extension for this process, built under the session's `project_trusted`.
+pub fn extension(project_trusted: bool) -> maho_task::TaskExtension {
     let agent_dir = PathBuf::from(maho_core::config::get_agent_dir());
     let skill_roots: Vec<PathBuf> = std::iter::once(agent_dir.join("skills"))
         .chain(maho_skills::bundled_skills_root())
@@ -56,5 +56,6 @@ pub fn extension() -> maho_task::TaskExtension {
             Arc::new(maho_workflow::WorkflowAddon { skill_roots }),
             Arc::new(workpool),
         ],
+        project_trusted,
     }
 }
