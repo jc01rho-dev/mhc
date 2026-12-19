@@ -538,7 +538,7 @@ async fn run_policy_scenario() {
     let source=vec![serde_json::from_value(serde_json::json!({"role":"assistant","content":[{"type":"toolCall","id":"call","name":"read","arguments":{}}],"api":"faux","provider":"faux","model":"m","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":0})).expect("native compaction scenario invariant"),serde_json::from_value(serde_json::json!({"role":"toolResult","toolCallId":"call","toolName":"read","content":[{"type":"text","text":"x".repeat(30000)}],"isError":false,"timestamp":0})).expect("native compaction scenario invariant")];
     let mut event = ExtensionEvent::Context {
         messages: source.clone(),
-        entry_ids: Vec::new(),
+        entry_ids: ContextEntryIds::default(),
         source: ContextEventSource::Agent,
     };
     let result = api.registered.handlers[&EventKind::Context][0](&mut event, &ctx)
@@ -561,7 +561,7 @@ async fn run_policy_scenario() {
         .tool_admission_enabled = true;
     let mut event = ExtensionEvent::Context {
         messages: source,
-        entry_ids: Vec::new(),
+        entry_ids: ContextEntryIds::default(),
         source: ContextEventSource::Agent,
     };
     let result = api.registered.handlers[&EventKind::Context][0](&mut event, &ctx)
@@ -2719,6 +2719,190 @@ fn live_lane_policy_refuses_a_relative_session_cwd_instead_of_failing_open() {
         )
         .expect("foreign lane never reads settings")
     );
+}
+
+/// The lane flags as computed before the settings snapshot: a fresh `SettingsManager`, the whole
+/// environment and both whole settings scopes.
+#[cfg(test)]
+fn old_lane_flags(ctx: &ExtensionContext) -> Result<(bool, bool), String> {
+    use serde_json::Value;
+    let provider = ctx.model.as_ref().map(|model| model.provider.as_str());
+    if provider != Some("anthropic-subscription") {
+        return Ok((false, false));
+    }
+    let cwd = maho_ext_anthropic_subscription::session_cwd::require_anthropic_subscription_cwd(
+        Some(&ctx.cwd),
+    )
+    .map_err(|error| error.to_string())?
+    .to_string_lossy()
+    .into_owned();
+    let manager = maho_core::settings_manager::SettingsManager::create(
+        &cwd,
+        &ctx.agent_dir.to_string_lossy(),
+        &maho_core::config::home_dir(),
+        (ctx.is_project_trusted_fn)(),
+    );
+    let compaction_model = manager
+        .get_value("compaction")
+        .and_then(|compaction| compaction.get("model"))
+        .and_then(Value::as_str);
+    let failed = manager.global_settings_load_error().is_some()
+        || manager.project_settings_load_error().is_some();
+    let environment: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let settings = maho_ext_anthropic_subscription::settings::load(
+        &Value::Object(manager.get_global().clone()),
+        &Value::Object(manager.get_project().clone()),
+        &environment,
+    );
+    let resume_mode = settings.values.get("resumeMode").and_then(Value::as_str);
+    let owner = settings
+        .values
+        .get("compactionOwner")
+        .and_then(Value::as_str);
+    let disables = compaction_model.is_none_or(str::is_empty)
+        && !failed
+        && maho_ext_compaction::lane_policy::is_sdk_native_compaction_lane(
+            provider,
+            resume_mode,
+            owner,
+        );
+    Ok((disables, !failed && resume_mode != Some("off")))
+}
+
+#[cfg(test)]
+fn write_settled(path: &Path, content: &str) {
+    std::fs::write(path, content).expect("write settings");
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| {
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+        })
+        .expect("age settings");
+}
+
+#[test]
+fn live_lane_flags_match_a_fresh_settings_manager_load() {
+    let globals = [
+        None,
+        Some(r#"{"anthropicSubscriptionProvider":{"compactionOwner":"sdk"}}"#),
+        Some(r#"{"claudeSdkOauthProvider":{"resumeMode":"off","compactionOwner":"sdk"}}"#),
+        Some(
+            r#"{"anthropicSubscriptionProvider":null,"claudeSdkOauthProvider":{"compactionOwner":"sdk"}}"#,
+        ),
+        Some(
+            r#"{"compaction":{"model":"deepseek/chat"},"anthropicSubscriptionProvider":{"compactionOwner":"sdk"}}"#,
+        ),
+        Some(
+            r#"{"compaction":{"model":""},"anthropicSubscriptionProvider":{"compactionOwner":"sdk"}}"#,
+        ),
+        Some("{ not json }"),
+    ];
+    let projects = [
+        None,
+        Some(r#"{"anthropicSubscriptionProvider":{"resumeMode":"off"}}"#),
+        Some(r#"{"anthropicSubscriptionProvider":{"compactionOwner":"senpi"}}"#),
+        Some("{ not json }"),
+    ];
+    for global in globals {
+        for project in projects {
+            for trusted in [true, false] {
+                let (_temp, mut ctx) = lane_context(None);
+                if let Some(content) = global {
+                    write_settled(&ctx.agent_dir.join("settings.json"), content);
+                }
+                let project_config = ctx.cwd.join(maho_core::config::config_dir_name());
+                std::fs::create_dir_all(&project_config).expect("project config dir");
+                if let Some(content) = project {
+                    write_settled(&project_config.join("settings.json"), content);
+                }
+                ctx.is_project_trusted_fn = Arc::new(move || trusted);
+                let expected = old_lane_flags(&ctx).expect("absolute session cwd");
+                let policy = std::sync::Mutex::default();
+                // The second round reads the cached snapshot of the settled files.
+                for _ in 0..2 {
+                    assert_eq!(
+                        maho_ext_compaction::lane_policy::live_context_lane_flags(&policy, &ctx)
+                            .expect("absolute session cwd"),
+                        expected,
+                        "global {global:?}, project {project:?}, trusted {trusted}"
+                    );
+                    assert_eq!(
+                        maho_ext_compaction::lane_policy::live_disables_senpi_compaction(
+                            &policy, &ctx
+                        )
+                        .expect("absolute session cwd"),
+                        expected.0
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn live_lane_cwd_check_fails_exactly_when_the_lane_policy_fails() {
+    let (_temp, mut ctx) = lane_context(None);
+    let policy = std::sync::Mutex::default();
+    maho_ext_compaction::lane_policy::live_lane_session_cwd_check(&ctx).expect("absolute cwd");
+    ctx.cwd = std::path::PathBuf::from("relative");
+    let expected = maho_ext_compaction::lane_policy::live_disables_senpi_compaction(&policy, &ctx)
+        .expect_err("relative cwd refused")
+        .to_string();
+    let check = maho_ext_compaction::lane_policy::live_lane_session_cwd_check(&ctx)
+        .expect_err("relative cwd refused");
+    assert_eq!(check.to_string(), expected);
+    let flags = maho_ext_compaction::lane_policy::live_context_lane_flags(&policy, &ctx)
+        .expect_err("relative cwd refused");
+    assert_eq!(flags.to_string(), expected);
+    assert_eq!(
+        old_lane_flags(&ctx).expect_err("relative cwd refused"),
+        expected
+    );
+    ctx.model = None;
+    maho_ext_compaction::lane_policy::live_lane_session_cwd_check(&ctx)
+        .expect("foreign lane never checks the cwd");
+    assert_eq!(
+        maho_ext_compaction::lane_policy::live_context_lane_flags(&policy, &ctx)
+            .expect("foreign lane"),
+        (false, false)
+    );
+}
+
+#[tokio::test]
+async fn message_end_outside_the_post_compaction_window_still_refuses_a_relative_lane_cwd() {
+    let (temp, mut ctx) = lane_context(None);
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("compaction", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    maho_ext_compaction::CompactionExtension.register(&mut api);
+    // A fresh session is outside the post-compaction window, where MessageEnd skips the lane policy.
+    for cwd in [
+        temp.path().join("project"),
+        std::path::PathBuf::from("relative"),
+    ] {
+        ctx.cwd = cwd;
+        let mut errors = Vec::new();
+        for handler in &api.registered.handlers[&EventKind::MessageEnd] {
+            let mut event = ExtensionEvent::MessageEnd {
+                message: serde_json::from_value(
+                    serde_json::json!({"role":"user","content":"hi","timestamp":0}),
+                )
+                .expect("user message"),
+            };
+            if let Err(error) = handler(&mut event, &ctx).await {
+                errors.push(error.to_string());
+            }
+        }
+        let expected = maho_ext_compaction::lane_policy::live_lane_session_cwd_check(&ctx)
+            .err()
+            .map(|error| error.to_string());
+        assert_eq!(errors, Vec::from_iter(expected));
+        assert_eq!(errors.is_empty(), ctx.cwd.is_absolute());
+    }
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ pub enum AnthropicToolSearchTarget<'a> {
         api: &'a str,
         id: &'a str,
         provider: &'a str,
+        base_url: &'a str,
         supports_tool_references: Option<bool>,
     },
 }
@@ -19,6 +20,7 @@ pub fn supports_anthropic_native_tool_search(
             api,
             id,
             provider,
+            base_url,
             supports_tool_references,
         } => {
             if *api != "anthropic-messages" {
@@ -27,13 +29,21 @@ pub fn supports_anthropic_native_tool_search(
             if let Some(supported) = supports_tool_references {
                 return *supported;
             }
-            if *provider != "anthropic" || id.contains("haiku") {
+            // senpi#7257: only api.anthropic.com is first-party. A gateway configured under the
+            // `anthropic` provider id keeps the id but not the capability.
+            if *provider != "anthropic"
+                || !maho_ai::utils::prompt_cache_ttl::is_anthropic_api_base_url(base_url)
+                || id.contains("haiku")
+            {
                 return false;
+            }
+            if *id == "claude-mythos-preview" {
+                return true;
             }
             let Some(tail) = id.strip_prefix("claude-") else {
                 return false;
             };
-            let Some(tail) = ["opus-", "sonnet-", "fable-"]
+            let Some(tail) = ["opus-", "sonnet-", "fable-", "mythos-"]
                 .iter()
                 .find_map(|family| tail.strip_prefix(family))
             else {
@@ -72,6 +82,7 @@ mod tests {
             api: "anthropic-messages",
             id,
             provider: "anthropic",
+            base_url: "https://api.anthropic.com",
             supports_tool_references: None,
         }))
     }
@@ -92,6 +103,25 @@ mod tests {
         assert!(upstream_support("claude-sonnet-4-5-20250929"));
     }
     #[test]
+    fn upstream_mythos_versioned_ids() {
+        assert!(upstream_support("claude-mythos-5-1"));
+        assert!(upstream_support("claude-mythos-preview"));
+    }
+    #[test]
+    fn upstream_mythos_needs_the_first_party_endpoint() {
+        let gateway = |base_url: &str| {
+            supports_anthropic_native_tool_search(Some(&AnthropicToolSearchTarget::Model {
+                api: "anthropic-messages",
+                id: "claude-mythos-5-1",
+                provider: "anthropic",
+                base_url,
+                supports_tool_references: None,
+            }))
+        };
+        assert!(!gateway("https://gateway.example.com/v1"));
+        assert!(gateway("https://api.anthropic.com/v1"));
+    }
+    #[test]
     fn upstream_opus_4_1() {
         assert!(!upstream_support("claude-opus-4-1"));
     }
@@ -110,6 +140,7 @@ mod tests {
                 api: "anthropic-messages",
                 id: "claude-opus-4-1",
                 provider: "openmodel",
+                base_url: "https://api.anthropic.com",
                 supports_tool_references: Some(true)
             }
         )));
@@ -146,6 +177,7 @@ mod tests {
                     api: "anthropic-messages",
                     id,
                     provider: "anthropic",
+                    base_url: "https://api.anthropic.com",
                     supports_tool_references: None
                 })),
                 expected
@@ -159,6 +191,7 @@ mod tests {
                 api: "anthropic-messages",
                 id: "proxy",
                 provider: "gateway",
+                base_url: "https://api.anthropic.com",
                 supports_tool_references: Some(true)
             }
         )));
@@ -170,6 +203,7 @@ mod tests {
                 api: "anthropic-messages",
                 id: "claude-opus-4-5x",
                 provider: "anthropic",
+                base_url: "https://api.anthropic.com",
                 supports_tool_references: None
             }
         )));
