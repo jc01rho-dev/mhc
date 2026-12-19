@@ -76,6 +76,7 @@ pub(super) fn capturing_runner(
             .collect(),
         max_depth,
         create_session: create,
+        allowed_providers: None,
     });
     (runner, captured)
 }

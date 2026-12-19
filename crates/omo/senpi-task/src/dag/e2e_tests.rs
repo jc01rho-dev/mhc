@@ -1219,6 +1219,7 @@ fn real_inprocess_dag_child_omits_spawn_capable_parent_tools() {
                 false,
             ))))
         }),
+        allowed_providers: None,
     });
     let managed = crate::manager::runner::create_in_process_managed_runner(
         runner,

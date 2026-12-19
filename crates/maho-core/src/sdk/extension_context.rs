@@ -108,6 +108,21 @@ impl SessionManager for SessionView {
             },
         )
     }
+    fn get_branch_tail_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        satisfied: &mut dyn FnMut(&JsonValue) -> bool,
+    ) -> Vec<SessionEntry> {
+        (self.session)().map_or_else(Vec::new, |session| {
+            session.with_session_manager(|manager| {
+                manager
+                    .current_branch_tail_where(keep, satisfied)
+                    .into_iter()
+                    .map(entry)
+                    .collect()
+            })
+        })
+    }
     fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&JsonValue)) {
         if let Some(session) = (self.session)() {
             session.with_session_manager(|manager| manager.visit_branch_unmaterialized(visit));

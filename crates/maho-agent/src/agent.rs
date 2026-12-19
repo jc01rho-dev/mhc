@@ -627,6 +627,13 @@ impl Agent {
         read(state.messages().last())
     }
 
+    /// `with_messages` plus the transcript's revision, read under the same lock, for a caller that
+    /// later commits a derived transcript through `set_messages_if_unchanged`.
+    pub fn with_messages_at_revision<T>(&self, read: impl FnOnce(&[AgentMessage], u64) -> T) -> T {
+        let state = lock(&self.inner.state);
+        read(state.messages(), state.messages_revision())
+    }
+
     /// `state.messages.length > 0` without cloning the transcript.
     pub fn has_messages(&self) -> bool {
         !lock(&self.inner.state).messages().is_empty()
@@ -715,6 +722,32 @@ impl Agent {
     /// replaced.
     pub fn append_messages(&self, messages: Vec<AgentMessage>) {
         lock(&self.inner.state).append_messages(messages);
+    }
+
+    /// Assign `state.messages` only when nothing assigned or appended a message since `revision`
+    /// (from `with_messages_at_revision`) and `commit` agrees; returns whether it did. `commit` runs
+    /// under the state lock just before the assignment, so whatever it publishes changes together
+    /// with the transcript for a reader that checks it inside `with_messages`.
+    pub fn set_messages_if_unchanged(
+        &self,
+        revision: u64,
+        messages: Vec<AgentMessage>,
+        commit: impl FnOnce(&AgentState) -> bool,
+    ) -> bool {
+        let mut state = lock(&self.inner.state);
+        if state.messages_revision() != revision || !commit(&state) {
+            return false;
+        }
+        state.set_messages(messages);
+        true
+    }
+
+    /// Assign `state.messages` and run `publish` under the same state lock, so a reader that reads
+    /// what `publish` changes inside `with_messages` sees it beside the assignment.
+    pub fn set_messages_with(&self, messages: Vec<AgentMessage>, publish: impl FnOnce()) {
+        let mut state = lock(&self.inner.state);
+        publish();
+        state.set_messages(messages);
     }
 
     pub fn set_system_prompt(&self, system_prompt: impl Into<String>) {
@@ -2455,5 +2488,24 @@ mod queue_ownership_tests {
         assert!(!(give_back.restorable)());
         assert!(!(give_back.restore)());
         assert!(!agent.has_queued_messages());
+    }
+
+    #[test]
+    fn a_transcript_commit_is_refused_once_the_transcript_moved() {
+        let agent = Agent::new(options());
+        let first = agent.normalize_prompt_input(AgentPromptInput::text("first"));
+        let derived = agent.normalize_prompt_input(AgentPromptInput::text("derived"));
+        let revision = agent.with_messages_at_revision(|_, revision| revision);
+        // Any assignment between the read and the commit invalidates the read revision.
+        agent.set_messages(first.clone());
+        assert!(!agent.set_messages_if_unchanged(revision, derived.clone(), |_| true));
+        assert_eq!(agent.state().messages(), first.as_slice());
+        // A commit the caller declines under the lock leaves the transcript alone.
+        let revision = agent.with_messages_at_revision(|_, revision| revision);
+        assert!(!agent.set_messages_if_unchanged(revision, derived.clone(), |_| false));
+        assert_eq!(agent.state().messages(), first.as_slice());
+        // A commit against the current revision lands.
+        assert!(agent.set_messages_if_unchanged(revision, derived.clone(), |_| true));
+        assert_eq!(agent.state().messages(), derived.as_slice());
     }
 }

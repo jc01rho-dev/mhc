@@ -23,6 +23,10 @@ pub trait ChildModelRegistry: Any + Send + Sync {
     fn auth_storage(&self) -> HostHandle;
     /// The registry's model runtime, when it exposes one.
     fn model_runtime(&self) -> Option<HostHandle>;
+    /// The host's available model values (`getAvailable`), for a child's model scope.
+    fn available_models(&self) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
 }
 
 /// Returns the parent's live registry; `None` before the first live context, so the child keeps
@@ -79,7 +83,10 @@ fn registry_context(
         model,
         thinking_level: as_senpi_thinking_level(spec.variant.as_deref())
             .map(|level| level.as_str().to_string()),
-        model_registry: Some(registry as HostHandle),
+        model_registry: Some(registry.clone() as HostHandle),
+        model_scope_source: Some(Arc::new(crate::child_model_scope::AvailableModels(
+            registry.available_models(),
+        ))),
         agent_dir: None,
     }
 }

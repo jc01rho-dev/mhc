@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::child_model_scope::ChildScopedModel;
 pub use crate::runners::rpc::native_run_pause::{NativeResumeReceipt, NativeRunPause};
 pub use crate::runners::task_parent_control::{
     EngineHoldInputResult, EngineInheritReceipt, EngineResumeReceipt, HeldGuidanceInput,
@@ -107,6 +108,9 @@ pub struct RpcRunnerSpec {
     pub model: Option<String>,
     pub reasoning: Option<String>,
     pub variant: Option<String>,
+    /// The model scope the child must hold under `task.allowedProviders` (never empty;
+    /// see [`crate::child_model_scope::child_model_scope`]).
+    pub scoped_models: Option<Vec<ChildScopedModel>>,
     pub extensions: Option<Vec<String>>,
     pub member_env: Option<BTreeMap<String, String>>,
     /// Parent's explicit non-default permission preset; `None` keeps the child on its default.

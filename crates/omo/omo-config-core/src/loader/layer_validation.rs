@@ -194,8 +194,69 @@ fn parse_layer_record(record: &Map<String, Value>) -> Result<Value, Issues> {
     safe_parse(&omo_config_layer_schema(), &Value::Object(record.clone()))
 }
 
+fn is_provider_list(value: &Value) -> bool {
+    value.as_array().is_some_and(|entries| {
+        entries
+            .iter()
+            .all(|entry| entry.as_str().is_some_and(|name| !name.trim().is_empty()))
+    })
+}
+
+/// A `task.allowedProviders` (omo#10378) a file sets but gets wrong — at the top level, in a
+/// `[harness]` block or in a profile — becomes an empty list before validation instead of being
+/// pruned: an allowlist dropped from the file (or a file rejected because nothing else was in it)
+/// would allow every provider, so a malformed one allows none.
+fn deny_malformed_allowlists(value: &Value) -> (Value, Vec<String>) {
+    let mut issue_paths = Vec::new();
+    let visited = visit_allowlists(value, &[], &mut issue_paths);
+    (visited, issue_paths)
+}
+
+fn visit_allowlists(value: &Value, at: &[String], issue_paths: &mut Vec<String>) -> Value {
+    let Some(map) = value.as_object() else {
+        return value.clone();
+    };
+    let mut next = map.clone();
+    if let Some(Value::Object(task)) = map.get("task")
+        && let Some(allowed) = task.get("allowedProviders")
+        && !is_provider_list(allowed)
+    {
+        let mut fixed = task.clone();
+        fixed.insert("allowedProviders".into(), Value::Array(Vec::new()));
+        next.insert("task".into(), Value::Object(fixed));
+        let mut path = at.to_vec();
+        path.push("task".into());
+        path.push("allowedProviders".into());
+        issue_paths.push(path.join("."));
+    }
+    for (key, child) in map {
+        if key.as_str() == "profiles" {
+            if let Value::Object(profiles) = child {
+                let mut replaced = Map::new();
+                for (name, profile) in profiles {
+                    let mut child_at = at.to_vec();
+                    child_at.push("profiles".to_string());
+                    child_at.push(name.to_string());
+                    replaced.insert(
+                        name.to_string(),
+                        visit_allowlists(profile, &child_at, issue_paths),
+                    );
+                }
+                next.insert("profiles".to_string(), Value::Object(replaced));
+            }
+        } else if key.starts_with('[') && key.ends_with(']') {
+            let mut child_at = at.to_vec();
+            child_at.push(key.to_string());
+            let visited = visit_allowlists(child, &child_at, issue_paths);
+            next.insert(key.to_string(), visited);
+        }
+    }
+    Value::Object(next)
+}
+
 pub fn validate_config_layer(path: &str, data: &Value) -> OmoConfigLayerValidation {
     let (unsafe_issues, sanitized) = sanitize_unsafe_keys(data, &[]);
+    let (sanitized, malformed_allowlists) = deny_malformed_allowlists(&sanitized);
     let record = match &sanitized {
         Value::Object(map) => Some(map.clone()),
         _ => None,
@@ -206,11 +267,21 @@ pub fn validate_config_layer(path: &str, data: &Value) -> OmoConfigLayerValidati
             unsafe_issue_paths.push(joined_path(&issue.path, key));
         }
     }
-    let mut diagnostics: Vec<OmoConfigDiagnostic> = if unsafe_issue_paths.is_empty() {
-        Vec::new()
-    } else {
-        vec![unknown_keys_diagnostic(path, &unsafe_issue_paths)]
-    };
+    let mut diagnostics: Vec<OmoConfigDiagnostic> = Vec::new();
+    if !unsafe_issue_paths.is_empty() {
+        diagnostics.push(unknown_keys_diagnostic(path, &unsafe_issue_paths));
+    }
+    if !malformed_allowlists.is_empty() {
+        diagnostics.push(OmoConfigDiagnostic {
+            kind: DIAGNOSTIC_VALIDATION,
+            message: format!(
+                "Invalid omo config at {path}: {} must be a list of provider ids; it allows no provider until fixed",
+                malformed_allowlists.join(", ")
+            ),
+            path: path.to_string(),
+            issue_paths: malformed_allowlists,
+        });
+    }
 
     match safe_parse(&omo_config_layer_schema(), &sanitized) {
         Ok(_) => match record {

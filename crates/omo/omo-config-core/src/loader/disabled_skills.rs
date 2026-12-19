@@ -88,6 +88,64 @@ pub fn collect_disabled_skills(options: &CollectDisabledSkillsOptions<'_>) -> Ve
     collect_unioned_list(UnionedListKey::DisabledSkills, options)
 }
 
+/// The `task.allowedProviders` delegation allowlist across every loaded layer, or `None` when
+/// no scope sets it. An INTERSECTION, like `enabled_skills`: a project layer can only narrow what
+/// the user file allows. Fail closed: a scope that sets it to anything but a list of provider ids
+/// contributes an empty list, so a malformed value allows no provider instead of being pruned back
+/// to every provider.
+pub fn collect_allowed_providers(
+    options: &CollectDisabledSkillsOptions<'_>,
+) -> Option<Vec<String>> {
+    let mut allowed: Option<Vec<String>> = None;
+    for layer in options.layers {
+        let Some(config) = to_record(Some(&layer.config)) else {
+            continue;
+        };
+        let profile = options.profile.and_then(|name| {
+            to_record(config.get("profiles")).and_then(|profiles| to_record(profiles.get(name)))
+        });
+        let mut scopes = scopes_of(config, options.harness);
+        if let Some(profile) = profile {
+            scopes.extend(scopes_of(profile, options.harness));
+        }
+        for scope in scopes {
+            let Some(task) = scope.and_then(|scope| to_record(scope.get("task"))) else {
+                continue;
+            };
+            let Some(value) = task.get("allowedProviders") else {
+                continue;
+            };
+            let names: Vec<String> = match value {
+                Value::Array(entries)
+                    if entries.iter().all(|entry| {
+                        entry.as_str().is_some_and(|name| !name.trim().is_empty())
+                    }) =>
+                {
+                    let mut seen = HashSet::new();
+                    entries
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| seen.insert((*name).to_string()))
+                        .map(str::to_string)
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            allowed = match allowed {
+                None => Some(names),
+                Some(current) => Some(
+                    current
+                        .into_iter()
+                        .filter(|name| names.contains(name))
+                        .collect(),
+                ),
+            };
+        }
+    }
+    allowed
+}
+
 /// The `exclude_models` denylist across every loaded layer, unioned by the same rule as
 /// `disabled_skills`: a project layer cannot let back in a model the user layer keeps out.
 pub fn collect_excluded_models(options: &CollectDisabledSkillsOptions<'_>) -> Vec<String> {

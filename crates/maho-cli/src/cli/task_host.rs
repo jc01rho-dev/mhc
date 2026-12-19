@@ -74,6 +74,8 @@ pub struct HostAssembly {
     /// The parent's `-e`/`--extension` entries (`RpcHostRunner` `inheritedExtensions`): the host a child
     /// opens on is launched with them, so a provider only an extension registers is served there too.
     pub inherited_extensions: Vec<String>,
+    /// omo.json `task.allowedProviders` (live): when set, a host-session child gets its model scope.
+    pub allowed_providers: Option<senpi_task::child_model_scope::AllowedProvidersGetter>,
 }
 impl HostAssembly {
     /// `rpc-host.ts` `start`: a child without its own extension list launches its host with the parent's.
@@ -166,6 +168,13 @@ impl HostAssembly {
                     .map_err(|e| e.to_string())
             }),
             open: Arc::new(move |socket, path| {
+                // A recovered child takes the allowlist read now, not the scope it started under.
+                let mut spec = senpi_task::runners::types::RpcRunnerSpec {
+                    scoped_models: None,
+                    ..spec.clone()
+                };
+                open.scope_spec(&mut spec)
+                    .map_err(|failure| failure.message)?;
                 open.open(
                     &spec,
                     session_context::build_child_context(&spec),
@@ -173,12 +182,31 @@ impl HostAssembly {
                     path.into(),
                     &attempts,
                 )
-                .map(|(port, opened, _)| (port, opened.session))
+                .and_then(|(port, opened, _)| {
+                    open_session::hold_task_host_model_scope(&*port, &spec)
+                        .map(|()| (port, opened.session))
+                        .map_err(HostSessionOpenError::from)
+                })
                 .map_err(|e| e.to_string())
             }),
             notice: Arc::new(|notice| eprintln!("task host recovery: {notice}")),
             attach_only: self.session_context.contains_key("shard_key"),
         }
+    }
+    /// omo.json `task.allowedProviders`, read now, over a host child's spec (omo#16403 / #16715).
+    fn scope_spec(
+        &self,
+        spec: &mut senpi_task::runners::types::RpcRunnerSpec,
+    ) -> Result<(), senpi_task::runners::RunnerFailure> {
+        let allowed = self.allowed_providers.as_ref().and_then(|getter| getter());
+        senpi_task::child_model_scope::scope_rpc_spec(spec, allowed.as_deref(), || {
+            (self.parent)()
+                .map(|session| {
+                    super::task_runners::available_model_values(session.model_registry())
+                })
+                .unwrap_or_default()
+        })
+        .map_err(|error| error.failure)
     }
     pub fn block<T: Send + 'static, E: From<HostError> + Send + 'static>(
         &self,
@@ -447,6 +475,9 @@ pub struct ProductionHostRunner {
 impl ProductionHostRunner {
     fn start_rpc(&self, rpc: senpi_task::runners::types::RpcRunnerSpec) -> ManagedRunnerResult {
         let mut rpc = rpc;
+        self.assembly
+            .scope_spec(&mut rpc)
+            .map_err(ManagedRunnerError::Runner)?;
         if let Some(reference) = rpc.model.as_deref() {
             let decorators = maho_omo_task::planner_explicit_pin::split_model_decorators(reference);
             rpc.model = Some(decorators.base);
@@ -613,6 +644,7 @@ mod blocking_tests {
             agent_dir: Default::default(),
             parent: std::sync::Arc::new(|| None),
             inherited_extensions: Vec::new(),
+            allowed_providers: None,
         };
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
@@ -645,6 +677,7 @@ mod blocking_tests {
             agent_dir: Default::default(),
             parent: std::sync::Arc::new(|| None),
             inherited_extensions: vec!["/parent/provider.ts".into()],
+            allowed_providers: None,
         };
         let inherited = senpi_task::runners::types::RpcRunnerSpec::default();
         assert_eq!(

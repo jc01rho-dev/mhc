@@ -4,6 +4,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use crate::agents::curated_readonly_agent_names;
+use crate::child_model_scope::ChildScopedModel;
 use crate::runners::in_process::child_handle::RunnerFailureKind;
 use crate::runners::in_process::curated_readonly_bash::CuratedReadonlyBashTool;
 use crate::runners::in_process::runner::ChildSpec;
@@ -52,6 +53,7 @@ pub struct ChildSessionOptions {
     pub model_runtime: Option<HostHandle>,
     pub model: Option<HostHandle>,
     pub thinking_level: Option<String>,
+    pub scoped_models: Option<Vec<ChildScopedModel>>,
     pub settings: RetryFallbackSettings,
     /// The allowlist; `tools` alone does not deny.
     pub tools: Option<Vec<String>>,
@@ -130,7 +132,8 @@ pub fn build_child_session_options(
     session_manager: ChildSessionManager,
     shared_parent_tools: &[ChildToolRef],
     ui_only_tool_names: &[String],
-) -> ChildSessionOptions {
+    scoped_models: Option<Vec<ChildScopedModel>>,
+) -> Result<ChildSessionOptions, RunnerError> {
     let merged = merge_child_custom_tools(
         shared_parent_tools,
         spec.member_scoped_tools.as_deref(),
@@ -148,7 +151,7 @@ pub fn build_child_session_options(
     if curated {
         custom_tools.push(Arc::new(CuratedReadonlyBashTool::new(&spec.cwd, None)));
     }
-    ChildSessionOptions {
+    Ok(ChildSessionOptions {
         cwd: spec.cwd.clone(),
         session_manager: Arc::new(session_manager),
         workpool_identity: spec
@@ -170,6 +173,7 @@ pub fn build_child_session_options(
         model_runtime: spec.model_runtime.clone(),
         model: spec.model.clone(),
         thinking_level: spec.thinking_level.clone(),
+        scoped_models,
         settings: create_runtime_fallback_settings(
             spec.selected_model.as_deref(),
             spec.fallback_models.as_deref(),
@@ -177,5 +181,5 @@ pub fn build_child_session_options(
         ),
         tools: spec.tool_allowlist.clone(),
         exclude_tools: spec.tool_denylist.clone(),
-    }
+    })
 }

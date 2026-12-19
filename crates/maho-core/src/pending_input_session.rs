@@ -241,16 +241,12 @@ impl SessionPendingInputs {
             unrestored_requeued: Arc::new(Mutex::new(Vec::new())),
             clears_gate: Arc::new(Mutex::new(())),
         });
+        // PERF-DIVERGENCE(senpi pending-input-session.ts): upstream scans `getEntries()`; the session answers
+        // from its unmaterialized entries instead of copying the history.
         let journaled = inputs
             .options
             .session_manager
-            .entries()
-            .iter()
-            .any(|entry| {
-                entry.get("type").and_then(Value::as_str) == Some("custom")
-                    && entry.get("customType").and_then(Value::as_str)
-                        == Some(PENDING_INPUT_TRANSITION)
-            });
+            .has_custom_entry(PENDING_INPUT_TRANSITION);
         if journaled {
             let opening = inputs.store();
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
