@@ -2,7 +2,10 @@ use crate::config_schema::*;
 use regex::Regex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+};
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -1186,27 +1189,44 @@ pub fn load_mcp_config(
             (Some(&claude_project_path), options.project_trusted, false),
             (Some(&claude_local_path), options.project_trusted, false),
         ];
+        let mut seen_paths: HashSet<&Path> = HashSet::new();
         for (path, trusted, state_file) in candidates {
             let Some(path) = path else { continue };
-            let raw = read_config(path, trusted, &mut diagnostics)?;
-            let raw = if state_file {
-                raw.map(claude_state_mcp_config)
-            } else {
-                raw
-            };
-            // A user-level Claude file is the user's own (literal secrets allowed, no overrides); a project one is a
-            // repository file.
-            let rules = if state_file || Some(path) == claude_config_path.as_ref() {
-                McpServerSource::Global
-            } else {
-                McpServerSource::Claude
-            };
-            let config = if trusted {
-                trusted_file(raw.clone(), options.env, path, rules)?
-            } else {
-                None
-            };
-            claude_configs.push((config, raw, path.clone(), trusted));
+            // The Claude directory and a project-local `.claude/` are the same file when the home is
+            // the project; read it once so a file mhc cannot use is one diagnostic, not two.
+            if !seen_paths.insert(path) {
+                continue;
+            }
+            // Claude Code writes these files, not mhc: one mhc cannot use is a diagnostic naming it,
+            // never a failed load that drops mhc's own servers too (as for a plugin's file).
+            let loaded = read_config(path, trusted, &mut diagnostics).and_then(|raw| {
+                let raw = if state_file {
+                    raw.map(claude_state_mcp_config)
+                } else {
+                    raw
+                };
+                // A user-level Claude file is the user's own (literal secrets allowed, no overrides); a project one is a
+                // repository file.
+                let rules = if state_file || Some(path) == claude_config_path.as_ref() {
+                    McpServerSource::Global
+                } else {
+                    McpServerSource::Claude
+                };
+                let config = if trusted {
+                    trusted_file(raw.clone(), options.env, path, rules)?
+                } else {
+                    None
+                };
+                Ok((config, raw))
+            });
+            match loaded {
+                Ok((config, raw)) => claude_configs.push((config, raw, path.clone(), trusted)),
+                Err(error) => diagnostics.push(format!(
+                    "Skipped the MCP servers of Claude Code config {}: {}",
+                    path.display(),
+                    error.0
+                )),
+            }
         }
     }
     let claude_settings = claude_configs
@@ -1411,6 +1431,46 @@ pub fn resolve_skill_mcp_server(
         agent_dir,
     )
 }
+/// The path the builtin MCP extension (`maho-mcp-builtins`, mounted as `<builtin:mcp-builtins>`)
+/// declares its remote read-only servers from.
+pub const BUILTIN_MCP_EXTENSION_PATH: &str = "<builtin:mcp-builtins>";
+
+/// Whether a session context asks for a restricted role: `memory_write` or `effect_tools` set to
+/// `deny` (the `open_session.context` keys of the session role policy).
+pub fn role_restricted(context: &BTreeMap<String, String>) -> bool {
+    ["memory_write", "effect_tools"]
+        .into_iter()
+        .any(|key| context.get(key).is_some_and(|value| value == "deny"))
+}
+
+/// A server the builtin MCP extension declared and nothing else replaced: its owner is known by
+/// where it was registered, not by its name.
+pub fn is_builtin_extension_server(server: &ResolvedMcpServer) -> bool {
+    server.source == McpServerSource::Extension
+        && server.source_path == Path::new(BUILTIN_MCP_EXTENSION_PATH)
+}
+
+/// Keeps only the builtin MCP extension's servers, for a session with a restricted role. Such a
+/// session may call only the read-only builtin tools, and the memory guard checks those by exposed
+/// name; dropping every other server (user, project, Claude, plugin, skill, or one that took a
+/// builtin's name) means no other server can answer to such a name, and none is spawned.
+pub fn retain_role_restricted_servers(config: &mut ResolvedMcpConfig) {
+    let dropped: Vec<String> = config
+        .servers
+        .iter()
+        .filter(|(_, server)| !is_builtin_extension_server(server))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in dropped {
+        if let Some(server) = config.servers.remove(&name) {
+            config.diagnostics.push(format!(
+                "MCP server '{name}' ({} config at {}) is not loaded: this session's role allows only the builtin read-only servers.",
+                server.source,
+                server.source_path.display()
+            ));
+        }
+    }
+}
 pub fn visit_spawnable_mcp_servers(
     config: &ResolvedMcpConfig,
     mut visit: impl FnMut(&str, &ResolvedMcpServer),
@@ -1465,4 +1525,76 @@ pub fn merge_extension_mcp_servers_in(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod role_restriction_tests {
+    use super::*;
+
+    fn server(name: &str, source: McpServerSource, path: &str) -> (String, ResolvedMcpServer) {
+        (
+            name.to_owned(),
+            ResolvedMcpServer {
+                name: name.to_owned(),
+                source,
+                source_path: path.into(),
+                state: McpServerState::Enabled,
+                problem: None,
+                transport: None,
+                config_hash: None,
+                config: None,
+            },
+        )
+    }
+
+    #[test]
+    fn a_restricted_session_keeps_only_the_builtin_extension_servers() {
+        // Given the builtin context7 server, a user server that took the grep_app name, a user
+        // server whose name makes its gateway `mcp_grep`, and another extension's server
+        let mut config = ResolvedMcpConfig {
+            settings: McpSettings::default(),
+            servers: [
+                server(
+                    "context7",
+                    McpServerSource::Extension,
+                    BUILTIN_MCP_EXTENSION_PATH,
+                ),
+                server(
+                    "grep_app",
+                    McpServerSource::Global,
+                    "/home/u/.omo/agent/mcp.json",
+                ),
+                server("grep", McpServerSource::Project, "/work/.omo/mcp.json"),
+                server("docs", McpServerSource::Extension, "<builtin:other>"),
+            ]
+            .into_iter()
+            .collect(),
+            diagnostics: Vec::new(),
+        };
+        // When the restricted role is applied
+        retain_role_restricted_servers(&mut config);
+        // Then only the builtin declaration is left, and each dropped server is reported
+        assert_eq!(config.servers.keys().collect::<Vec<_>>(), vec!["context7"]);
+        assert_eq!(config.diagnostics.len(), 3, "{:?}", config.diagnostics);
+        assert!(
+            config
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("'grep_app'"))
+        );
+    }
+
+    #[test]
+    fn only_a_deny_value_restricts_the_role() {
+        let context = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        assert!(role_restricted(&context(&[("memory_write", "deny")])));
+        assert!(role_restricted(&context(&[("effect_tools", "deny")])));
+        assert!(!role_restricted(&context(&[("memory_write", "allow")])));
+        assert!(!role_restricted(&context(&[("tools_exclude", "bash")])));
+    }
 }

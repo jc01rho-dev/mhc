@@ -201,6 +201,7 @@ pub fn build_builtin_profiles(released: bool, warn: &mut dyn FnMut(&str)) -> Bui
             "geeky",
             "normal",
             vec![
+                recommended_rung("gpt-6.3-astra", Some("medium")),
                 recommended_rung("gpt-6.2-astra", Some("medium")),
                 recommended_rung("gpt-6.2-sol", Some("medium")),
                 recommended_rung("gpt-6.1-sol", Some("medium")),
@@ -212,6 +213,7 @@ pub fn build_builtin_profiles(released: bool, warn: &mut dyn FnMut(&str)) -> Bui
             "geeky",
             "heavy",
             vec![
+                recommended_rung("gpt-6.3-astra", Some("xhigh")),
                 recommended_rung("gpt-6.2-astra", Some("xhigh")),
                 recommended_rung("gpt-6-astra", None),
                 recommended_rung("gpt-6.2-sol", Some("high")),

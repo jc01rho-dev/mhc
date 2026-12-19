@@ -9,7 +9,7 @@ use crate::executor::{
 use crate::lock;
 use crate::scheduler::{SchedulerOptions, WorkflowScheduler};
 use crate::settings::DagSettings;
-use crate::skills::{DirSkillResolver, skill_roots};
+use crate::skills::{DirSkillResolver, SkillResolver, skill_roots};
 use crate::state::codes;
 use crate::store::WorkflowStore;
 use crate::tool::{self, Caller, TOOL_NAME};
@@ -172,14 +172,40 @@ impl NodeExecutor for TaskExecutor {
     }
 }
 
-static SCHEDULERS: Mutex<Option<HashMap<PathBuf, Arc<WorkflowScheduler>>>> = Mutex::new(None);
+type SchedulerKey = (PathBuf, String);
+type SchedulerMap = HashMap<SchedulerKey, Arc<WorkflowScheduler>>;
+
+/// One scheduler per task state directory and session: its executor and skill lookup act for that
+/// session (its cwd, its project trust), also when sessions share a configured `task.state_dir`.
+static SCHEDULERS: Mutex<Option<SchedulerMap>> = Mutex::new(None);
+
+/// The `load_skills` lookup of the session that owns a scheduler. The roots are worked out at each
+/// lookup from the session's live trust, so the project's own skills follow its current trust.
+struct SessionSkills {
+    scope: TaskScope,
+    extra: Vec<PathBuf>,
+}
+
+impl SkillResolver for SessionSkills {
+    fn resolve(&self, name: &str) -> Option<String> {
+        let roots = skill_roots(
+            self.scope.cwd(),
+            self.scope.project_trusted(),
+            &self.extra,
+            &maho_skills::RootResolver::default(),
+            &maho_skills::NoticeContext::diagnostic(),
+        );
+        DirSkillResolver { roots }.resolve(name)
+    }
+}
 
 /// The `workflow` tool and `/dag` as a task addon.
 #[derive(Clone, Debug, Default)]
 pub struct WorkflowAddon {
-    /// Extra skill roots searched for `load_skills` (after `<cwd>/.omo/skills` and
-    /// `<cwd>/.agents/skills`), e.g. the agent dir's `skills/`. The bundled root is always added
-    /// last, resolved by the shared `maho-skills` resolver (Delta D2).
+    /// Extra skill roots searched for `load_skills` (after the project's own `<cwd>/.omo/skills` and
+    /// `<cwd>/.agents/skills`, which only a trusted project adds), e.g. the agent dir's `skills/`.
+    /// The bundled root is always added last, resolved by the shared `maho-skills` resolver
+    /// (Delta D2).
     pub skill_roots: Vec<PathBuf>,
 }
 
@@ -206,29 +232,29 @@ fn spawn_heartbeat(scheduler: &Arc<WorkflowScheduler>) {
 }
 
 impl WorkflowAddon {
-    /// The scheduler of the calling session's task state directory; created on first use, which
-    /// also recovers the session's orphaned runs and starts the retention sweep.
+    /// The scheduler of the calling session in its task state directory; created on first use,
+    /// which also recovers the session's orphaned runs and starts the retention sweep.
     pub fn scheduler(&self, scope: &TaskScope) -> Arc<WorkflowScheduler> {
         let root = scope.manager().state().root.clone();
+        let key = (root.clone(), scope.session_id().to_owned());
         let mut map = lock(&SCHEDULERS);
         let map = map.get_or_insert_with(HashMap::new);
-        if let Some(existing) = map.get(&root) {
+        if let Some(existing) = map.get(&key) {
             return Arc::clone(existing);
         }
-        let roots = skill_roots(
-            scope.cwd(),
-            &self.skill_roots,
-            &maho_skills::RootResolver::default(),
-            &maho_skills::NoticeContext::diagnostic(),
-        );
         let scheduler = WorkflowScheduler::new(SchedulerOptions {
             store: WorkflowStore::in_state_dir(&root),
             settings: DagSettings::from_view(Some(scope.view())),
             executor: Arc::new(TaskExecutor::new(scope.clone())),
-            skills: Arc::new(DirSkillResolver { roots }),
+            // Worked out at each lookup, so the project's own skills follow the session's
+            // current trust: the scheduler outlives the call that created it.
+            skills: Arc::new(SessionSkills {
+                scope: scope.clone(),
+                extra: self.skill_roots.clone(),
+            }),
             retry_base: Duration::from_secs(1),
         });
-        map.insert(root, Arc::clone(&scheduler));
+        map.insert(key, Arc::clone(&scheduler));
         scheduler.recover(scope.session_id());
         spawn_heartbeat(&scheduler);
         let sweeper = Arc::clone(&scheduler);
@@ -303,6 +329,7 @@ impl TaskAddon for WorkflowAddon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn failed(error: Option<&str>, exit_code: Option<i32>) -> TaskRecord {
         serde_json::from_value(json!({
@@ -345,6 +372,116 @@ mod tests {
             ChildOutcome::Completed {
                 output: "out".into()
             }
+        );
+    }
+
+    struct IdleRunner;
+
+    impl maho_task::TaskRunner for IdleRunner {
+        fn run<'a>(
+            &'a self,
+            _spec: &'a maho_task::RunSpec,
+            _cancel: maho_task::CancelToken,
+            _on_start: Box<dyn FnOnce(Option<u32>) + Send + 'a>,
+        ) -> maho_task::runner::BoxFuture<'a, maho_task::RunOutcome> {
+            Box::pin(async { maho_task::RunOutcome::default() })
+        }
+    }
+
+    /// A project with its own skill `s` and a user skill root with another `s`.
+    fn skills_fixture(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+        let cwd = dir.join("work");
+        let user_skills = dir.join("user-skills");
+        for (root, body) in [
+            (cwd.join(".omo/skills"), "PROJECT"),
+            (user_skills.clone(), "USER"),
+        ] {
+            std::fs::create_dir_all(root.join("s")).expect("skill dir");
+            std::fs::write(
+                root.join("s/SKILL.md"),
+                format!("---\nname: s\n---\n{body}"),
+            )
+            .expect("skill");
+        }
+        (cwd, user_skills)
+    }
+
+    /// A detached scope of `session` whose project trust is read from `trusted`.
+    fn scope(cwd: PathBuf, session: &str, view: Value, trusted: &Arc<AtomicBool>) -> TaskScope {
+        let scope = TaskScope::detached(
+            maho_task::TaskExtension {
+                agent_dir: None,
+                runner: Arc::new(IdleRunner),
+                available_models: Arc::new(Vec::<String>::new),
+                isolation: None,
+                observers: Vec::new(),
+                hooks: Default::default(),
+                addons: Vec::new(),
+                project_trusted: false,
+            },
+            cwd,
+            session,
+            view,
+        );
+        let trusted = Arc::clone(trusted);
+        scope.bind_project_trust(Arc::new(move || trusted.load(Ordering::SeqCst)));
+        scope
+    }
+
+    /// A node's `load_skills` finds the project's own skill only while its session trusts the
+    /// project; an untrusted project's skill neither loads nor shadows the user's.
+    #[test]
+    fn a_nodes_project_skills_follow_the_trust_of_its_session() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (cwd, user_skills) = skills_fixture(dir.path());
+        let trusted = Arc::new(AtomicBool::new(false));
+        let skills = SessionSkills {
+            scope: scope(cwd, "S", json!({}), &trusted),
+            extra: vec![user_skills],
+        };
+        // Untrusted, the user's skill of that name is the one that loads.
+        assert_eq!(skills.resolve("s").as_deref(), Some("USER"));
+        // Trusted, the project's own skill comes first.
+        trusted.store(true, Ordering::SeqCst);
+        assert_eq!(skills.resolve("s").as_deref(), Some("PROJECT"));
+        // The scheduler outlives the call that created it: a later change of trust applies.
+        trusted.store(false, Ordering::SeqCst);
+        assert_eq!(skills.resolve("s").as_deref(), Some("USER"));
+    }
+
+    /// Two sessions sharing one task state directory get their own scheduler, each acting under
+    /// its own session's trust; a trust withdrawn later reaches the cached scheduler.
+    #[test]
+    fn sessions_sharing_a_state_dir_keep_their_own_trust() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (cwd, user_skills) = skills_fixture(dir.path());
+        let view = json!({"task": {"state_dir": dir.path().join("state")}});
+        let addon = WorkflowAddon {
+            skill_roots: vec![user_skills],
+        };
+        let trusted = Arc::new(AtomicBool::new(true));
+        let untrusted = Arc::new(AtomicBool::new(false));
+        let first = scope(cwd.clone(), "A", view.clone(), &trusted);
+        let second = scope(cwd, "B", view, &untrusted);
+        assert_eq!(first.manager().state().root, second.manager().state().root);
+
+        let trusted_scheduler = addon.scheduler(&first);
+        let untrusted_scheduler = addon.scheduler(&second);
+        assert!(!Arc::ptr_eq(&trusted_scheduler, &untrusted_scheduler));
+        assert!(Arc::ptr_eq(&trusted_scheduler, &addon.scheduler(&first)));
+        assert_eq!(
+            trusted_scheduler.skills.resolve("s").as_deref(),
+            Some("PROJECT")
+        );
+        assert_eq!(
+            untrusted_scheduler.skills.resolve("s").as_deref(),
+            Some("USER")
+        );
+
+        trusted.store(false, Ordering::SeqCst);
+        assert_eq!(
+            addon.scheduler(&first).skills.resolve("s").as_deref(),
+            Some("USER")
         );
     }
 }

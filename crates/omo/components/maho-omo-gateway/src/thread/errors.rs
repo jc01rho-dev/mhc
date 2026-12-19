@@ -38,7 +38,7 @@ pub const THREAD_ERROR_CODES: &[&str] = &[
     "unsupported",
     "overloaded",
     "transport_closed",
-    "host_unavailable",
+    "device_unavailable",
     "internal_error",
     "model_not_found",
     "model_ambiguous",
@@ -173,6 +173,17 @@ mod tests {
             );
         }
         assert!(ThreadErrorCode::parse("nope").is_none());
+    }
+
+    #[test]
+    fn device_unavailable_replaces_the_retired_host_code() {
+        // Upstream code-yeongyu/oh-my-openagent#16510: the device-facing code is
+        // `device_unavailable` with no compatibility alias; the retired name parses
+        // as unknown and is not declared.
+        assert!(THREAD_ERROR_CODES.contains(&"device_unavailable"));
+        assert!(!THREAD_ERROR_CODES.contains(&"host_unavailable"));
+        assert!(ThreadErrorCode::parse("device_unavailable").is_some());
+        assert!(ThreadErrorCode::parse("host_unavailable").is_none());
     }
 
     #[test]

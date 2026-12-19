@@ -462,7 +462,7 @@ async fn resolve_target(
         .await
         .map_err(|error| TargetFailure::Plain {
             code: RemoteExit::Failed.code(),
-            error_code: "host_unavailable",
+            error_code: "device_unavailable",
             message: error.reason,
         })?;
     if let Some(query) = &target.device {
@@ -514,7 +514,7 @@ async fn resolve_target(
             .await
             .map_err(|error| TargetFailure::Plain {
                 code: RemoteExit::Failed.code(),
-                error_code: "host_unavailable",
+                error_code: "device_unavailable",
                 message: error.reason,
             })?;
     let matches = match_session_rows(&listing.rows, &target.session);

@@ -481,13 +481,57 @@ impl SessionManager for ContextSessionManager {
         self.active();
         self.session.get_session_dir()
     }
+    fn is_spawned_child(&self) -> bool {
+        self.active();
+        self.session.is_spawned_child()
+    }
     fn get_entries(&self) -> Vec<SessionEntry> {
         self.active();
         self.session.get_entries()
     }
+    // PERF-DIVERGENCE(runner.ts): upstream's `runner.sessionManager` is the host session object
+    // itself; this adapter forwards every overridable read so the host's cheap answers are used
+    // instead of the trait defaults that copy `get_entries()` / `get_branch()`.
+    fn get_entries_of_kinds(&self, kinds: &[&str]) -> Vec<SessionEntry> {
+        self.active();
+        self.session.get_entries_of_kinds(kinds)
+    }
+    fn for_each_entry(&self, visit: &mut dyn FnMut(SessionEntry)) {
+        self.active();
+        self.session.for_each_entry(visit)
+    }
+    fn build_context_messages(&self) -> Option<Vec<JsonValue>> {
+        self.active();
+        self.session.build_context_messages()
+    }
     fn get_branch(&self) -> Vec<SessionEntry> {
         self.active();
         self.session.get_branch()
+    }
+    fn has_entry(&self, id: &str) -> bool {
+        self.active();
+        self.session.has_entry(id)
+    }
+    fn reduce_history(
+        &self,
+        initial: JsonValue,
+        reduce: &mut dyn FnMut(JsonValue, &SessionEntry) -> JsonValue,
+    ) -> JsonValue {
+        self.active();
+        self.session.reduce_history(initial, reduce)
+    }
+    fn reduce_history_memoized(
+        &self,
+        key: usize,
+        initial: fn() -> JsonValue,
+        add: fn(&mut JsonValue, &JsonValue),
+    ) -> JsonValue {
+        self.active();
+        self.session.reduce_history_memoized(key, initial, add)
+    }
+    fn get_usage_totals(&self) -> Option<JsonValue> {
+        self.active();
+        self.session.get_usage_totals()
     }
     fn get_branch_tail(
         &self,
@@ -496,6 +540,14 @@ impl SessionManager for ContextSessionManager {
     ) -> (usize, Vec<SessionEntry>) {
         self.active();
         self.session.get_branch_tail(min_entries, satisfied)
+    }
+    fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&JsonValue)) {
+        self.active();
+        self.session.visit_branch_unmaterialized(visit)
+    }
+    fn get_context_agent_messages(&self) -> Option<Vec<AgentMessage>> {
+        self.active();
+        self.session.get_context_agent_messages()
     }
     fn get_leaf_id(&self) -> Option<String> {
         self.active();
@@ -1464,7 +1516,7 @@ impl ExtensionRunner {
         let messages = context_runner
             .emit_context_owned_from(
                 messages,
-                &[],
+                ContextEntryIds::default(),
                 exclude_path.as_deref(),
                 ContextEventSource::Projection,
             )
@@ -3130,11 +3182,12 @@ impl ExtensionRunner {
         Ok(modified.then_some(current_message))
     }
     /// `entry_ids` stamps each message with its session entry (senpi `emitContext` copying
-    /// `getSessionContextEntryId` onto the cloned messages); missing positions are unstamped.
+    /// `getSessionContextEntryId` onto the cloned messages); a handler reads them through
+    /// `entry_ids.get(messages)`.
     pub async fn emit_context(
         &mut self,
         messages: &[AgentMessage],
-        entry_ids: &[Option<String>],
+        entry_ids: ContextEntryIds,
         exclude_path: Option<&str>,
     ) -> Result<Vec<AgentMessage>, ExtensionFailure> {
         self.emit_context_owned(messages.to_vec(), entry_ids, exclude_path)
@@ -3144,7 +3197,7 @@ impl ExtensionRunner {
     pub async fn emit_context_owned(
         &mut self,
         messages: Vec<AgentMessage>,
-        entry_ids: &[Option<String>],
+        entry_ids: ContextEntryIds,
         exclude_path: Option<&str>,
     ) -> Result<Vec<AgentMessage>, OwnedContextDispatchError> {
         self.emit_context_owned_from(messages, entry_ids, exclude_path, ContextEventSource::Agent)
@@ -3153,7 +3206,7 @@ impl ExtensionRunner {
     pub async fn emit_context_owned_from(
         &mut self,
         messages: Vec<AgentMessage>,
-        entry_ids: &[Option<String>],
+        entry_ids: ContextEntryIds,
         exclude_path: Option<&str>,
         source: ContextEventSource,
     ) -> Result<Vec<AgentMessage>, OwnedContextDispatchError> {
@@ -3214,9 +3267,6 @@ impl ExtensionRunner {
                 == Some(false)
         });
         let mut fallback = (!read_only).then(|| messages.clone());
-        let entry_ids = (0..messages.len())
-            .map(|index| entry_ids.get(index).cloned().flatten())
-            .collect();
         let mut event = ExtensionEvent::Context {
             messages,
             entry_ids,
@@ -3249,18 +3299,8 @@ impl ExtensionRunner {
                         ..
                     } = &mut event
                     {
-                        *entry_ids = next
-                            .iter()
-                            .enumerate()
-                            .map(|(index, message)| {
-                                entry_ids
-                                    .get(index)
-                                    .cloned()
-                                    .flatten()
-                                    .filter(|_| messages.get(index) == Some(message))
-                            })
-                            .collect();
-                        *messages = next;
+                        let previous = std::mem::replace(messages, next);
+                        entry_ids.replace(previous, messages);
                     }
                 }
                 Ok(_) => {}

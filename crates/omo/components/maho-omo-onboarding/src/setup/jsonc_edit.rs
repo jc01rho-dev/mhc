@@ -373,14 +373,14 @@ mod tests {
         let next = insert_jsonc_member(
             text,
             &path(&["[native]", "categories"]),
-            "deep-low",
+            "deep",
             &json!({"model": "c/d"}),
         )
         .expect("insert");
         assert!(next.contains("// mine"));
         assert_eq!(
             parse_jsonc(&next).expect("parse"),
-            json!({"[native]": {"categories": {"quick": {"model": "a/b"}, "deep-low": {"model": "c/d"}}}})
+            json!({"[native]": {"categories": {"quick": {"model": "a/b"}, "deep": {"model": "c/d"}}}})
         );
     }
 

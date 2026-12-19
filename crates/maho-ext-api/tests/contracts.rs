@@ -1341,3 +1341,193 @@ fn default_memoized_history_fold_walks_entries_once_per_call_without_materializi
     );
     assert_eq!(host.visits.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
+
+/// A host whose history is a fixed list: the default `for_each_entry_where` must filter it.
+struct HistorySession(Vec<SessionEntry>);
+impl ToolSessionManager for HistorySession {
+    fn session_id(&self) -> &str {
+        "history"
+    }
+    fn session_file(&self) -> Option<&std::path::Path> {
+        None
+    }
+}
+impl SessionManager for HistorySession {
+    fn get_entries(&self) -> Vec<SessionEntry> {
+        self.0.clone()
+    }
+    fn get_branch(&self) -> Vec<SessionEntry> {
+        self.0.clone()
+    }
+    fn get_leaf_id(&self) -> Option<String> {
+        None
+    }
+    fn get_session_name(&self) -> Option<String> {
+        None
+    }
+}
+
+/// A host that answers `for_each_entry_where` without materializing the entries it rejects, so the
+/// keep predicate must reach it instead of being applied to a whole materialized history.
+struct FilteringSession {
+    entries: Vec<SessionEntry>,
+    materialized: std::sync::atomic::AtomicUsize,
+}
+impl ToolSessionManager for FilteringSession {
+    fn session_id(&self) -> &str {
+        "filtering"
+    }
+    fn session_file(&self) -> Option<&std::path::Path> {
+        None
+    }
+}
+impl SessionManager for FilteringSession {
+    fn get_entries(&self) -> Vec<SessionEntry> {
+        panic!("the host filters the resident entries; it never materializes the whole history")
+    }
+    fn get_branch(&self) -> Vec<SessionEntry> {
+        Vec::new()
+    }
+    fn get_leaf_id(&self) -> Option<String> {
+        None
+    }
+    fn get_session_name(&self) -> Option<String> {
+        None
+    }
+    fn for_each_entry_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        visit: &mut dyn FnMut(SessionEntry),
+    ) {
+        for entry in self.entries.iter().filter(|entry| keep(&entry.data)) {
+            self.materialized
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            visit(entry.clone());
+        }
+    }
+}
+
+fn typed_entry(id: &str, data: JsonValue) -> SessionEntry {
+    SessionEntry {
+        id: id.into(),
+        parent_id: None,
+        timestamp: String::new(),
+        kind: data["type"].as_str().unwrap_or_default().into(),
+        data,
+    }
+}
+
+/// The default implementation keeps exactly the entries `for_each_entry` visits for which `keep`
+/// holds, in the same order.
+#[test]
+fn for_each_entry_where_visits_the_kept_entries_of_for_each_entry_in_order() {
+    let session = HistorySession(vec![
+        typed_entry(
+            "a",
+            serde_json::json!({"type": "message", "message": {"role": "user"}}),
+        ),
+        typed_entry(
+            "b",
+            serde_json::json!({"type": "custom", "customType": "x"}),
+        ),
+        typed_entry(
+            "c",
+            serde_json::json!({"type": "message", "message": {"role": "assistant"}}),
+        ),
+        typed_entry(
+            "d",
+            serde_json::json!({"type": "message", "message": {"role": "user"}}),
+        ),
+    ]);
+    let keep = |data: &JsonValue| data["message"]["role"] == "user";
+    let mut kept = Vec::new();
+    session.for_each_entry_where(&keep, &mut |entry| kept.push(entry));
+    let mut all = Vec::new();
+    session.for_each_entry(&mut |entry| all.push(entry));
+    let expected = all
+        .into_iter()
+        .filter(|entry| keep(&entry.data))
+        .collect::<Vec<_>>();
+    assert_eq!(kept, expected);
+    assert_eq!(
+        kept.iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "d"]
+    );
+}
+
+/// A host override receives the predicate and materializes only what it keeps, which is the point of
+/// the method: the whole history is never copied.
+#[test]
+fn a_host_override_materializes_only_the_kept_entries() {
+    let session = FilteringSession {
+        entries: vec![
+            typed_entry(
+                "a",
+                serde_json::json!({"type": "message", "message": {"role": "user"}}),
+            ),
+            typed_entry(
+                "b",
+                serde_json::json!({"type": "custom", "customType": "x"}),
+            ),
+            typed_entry(
+                "c",
+                serde_json::json!({"type": "custom", "customType": "y"}),
+            ),
+        ],
+        materialized: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let keep = |data: &JsonValue| data["type"] == "custom";
+    let mut kept = Vec::new();
+    session.for_each_entry_where(&keep, &mut |entry| kept.push(entry));
+    assert_eq!(
+        kept.iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["b", "c"]
+    );
+    assert_eq!(
+        session
+            .materialized
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the rejected user message is never materialized"
+    );
+}
+
+#[test]
+fn context_entry_ids_realign_the_same_before_and_after_the_first_read() {
+    let user = |text: &str| {
+        AgentMessage::Llm(Message::User(UserMessage {
+            content: UserContent::Text(text.into()),
+            timestamp: 1,
+            client_message_id: None,
+        }))
+    };
+    let original = vec![user("a"), user("b"), user("c")];
+    let first = vec![user("a"), user("x"), user("c"), user("d")];
+    let second = vec![user("a"), user("x")];
+    let stamps = vec![Some("e1".to_owned()), Some("e2".to_owned())];
+
+    let mut deferred = ContextEntryIds::new(stamps.clone());
+    deferred.replace(original.clone(), &first);
+    deferred.replace(first.clone(), &second);
+
+    let mut early = ContextEntryIds::new(stamps);
+    assert_eq!(
+        early.get(&original),
+        [Some("e1".to_owned()), Some("e2".to_owned()), None]
+    );
+    early.replace(original, &first);
+    early.replace(first, &second);
+
+    assert_eq!(deferred.get(&second), [Some("e1".to_owned()), None]);
+    assert_eq!(early.get(&second), deferred.get(&second));
+    assert!(
+        ContextEntryIds::default()
+            .get(&second)
+            .iter()
+            .all(Option::is_none)
+    );
+}

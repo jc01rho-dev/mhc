@@ -84,6 +84,7 @@ pub mod session_grants;
 pub mod session_manager;
 pub mod session_resident_store;
 pub mod session_title_generator;
+pub mod settings_json_syntax_error;
 pub mod settings_manager;
 pub mod skill_discovery;
 pub mod skill_invocation;

@@ -1798,7 +1798,7 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::GetEntries{since,before,limit,tail,max_bytes}=>{
             // senpi `answerGetEntries`: one answer for every surface, forward (`limit`) or backward (`tail`) pages.
             let args=crate::get_entries_command::GetEntriesArgs{since:since.clone(),before:before.clone(),page:crate::get_entries_page::EntryPageRequest{limit:limit.clone(),tail:tail.clone(),max_bytes:max_bytes.clone()}};
-            match session.with_session_manager(|manager|crate::get_entries_command::answer_get_entries(&manager.entries(),manager.leaf_id(),&args)){
+            match session.with_session_manager(|manager|crate::get_entries_command::answer_session_get_entries(manager,&args)){
                 Ok(data)=>("get_entries",Ok(Some(data))),
                 Err(refusal)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"get_entries".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:refusal.message,error_code:Some(refusal.code.into()),error_data:default_error_data(session,"get_entries")}}),
             }
@@ -2021,10 +2021,22 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::GetMedia{tool_call_id,content_index}=>{
             let index=if content_index.is_finite()&&content_index.fract()==0.0&&*content_index>=0.0{*content_index as usize}else{usize::MAX};
             // Durable session entries first (they survive compaction of the live window), then live messages.
-            let durable=session.with_session_manager(|manager|manager.entries()).into_iter().find_map(|entry|{
-                let message=(entry["type"]=="message").then_some(&entry["message"])?;
-                (message["role"]=="toolResult"&&message["toolCallId"].as_str()==Some(tool_call_id.as_str())).then_some(())?;
-                message["content"].get(index).filter(|block|block["type"]=="image").cloned()
+            // PERF-DIVERGENCE(connection-handler.ts): upstream searches `getEntries()`; this walks the same entries
+            // forward and materializes only tool results whose resident `toolCallId` matches (or is a resident
+            // token, compared once materialized), keeping the first image hit, as the forward `find` did.
+            let durable=session.with_session_manager(|manager|{
+                let mut found:Option<serde_json::Value>=None;
+                manager.for_each_entry(&|entry|{
+                    let message=&entry["message"];
+                    entry["type"]=="message"&&message["role"]=="toolResult"&&message["toolCallId"].as_str().is_some_and(|id|id==tool_call_id.as_str()||id.starts_with(maho_core::RESIDENT_STRING_PREFIX))
+                },&mut |entry|{
+                    if found.is_some(){return;}
+                    let message=&entry["message"];
+                    if message["toolCallId"].as_str()==Some(tool_call_id.as_str()){
+                        found=message["content"].get(index).filter(|block|block["type"]=="image").cloned();
+                    }
+                });
+                found
             });
             let content=durable.or_else(||session.messages().into_iter().find_map(|message|{
                 let result=message.as_tool_result()?;
@@ -2713,6 +2725,30 @@ impl maho_ext_api::ExtensionUi for RpcExtensionUi {
 }
 
 /**
+ * Re-registers this connection's dialog table after its session was replaced in place (senpi's rebind
+ * subscriber calls `unregisterDialogBinding?.()` and then `registerSessionDialogBinding`).
+ *
+ * A slot `release` already took means this connection is gone: an event still in flight must not put its dead
+ * binding back into the session index.
+ */
+fn reregister_dialog_binding(
+    slot: &mut Option<crate::session_extension_ui_requests::DialogBindingRegistration>,
+    session_id: &str,
+    dialogs: &crate::session_extension_ui_requests::DialogTable,
+) {
+    if slot.is_none() {
+        return;
+    }
+    slot.take();
+    *slot = Some(
+        crate::session_extension_ui_requests::register_session_dialog_binding(
+            session_id,
+            dialogs.clone(),
+        ),
+    );
+}
+
+/**
  * Per-connection RPC handler: one session, one output sink, and the JSONL command loop.
  *
  * It owns exactly one session and speaks the protocol over an injected sink; process signals,
@@ -2753,6 +2789,11 @@ pub struct RpcConnectionHandler {
     session_control: std::sync::Arc<crate::host_session_control::HostSessionControl>,
     /// senpi#7572: whether one of the run's designated answerers is attached (host-reported for workers).
     answerer_presence: std::sync::Arc<crate::answerer_presence::AnswererPresence>,
+    /// senpi `unregisterDialogBinding`: this connection's place in its session's dialog index, re-registered
+    /// when the session is replaced in place. Shared with the rebind subscriber.
+    dialog_binding: std::sync::Arc<
+        std::sync::Mutex<Option<crate::session_extension_ui_requests::DialogBindingRegistration>>,
+    >,
 }
 /// senpi connection-handler.ts `get_protocol_info` capability tail: the classic binding's own tool-runtime answer
 /// (when it has one) goes ahead of the negotiated client capabilities, and a client flag can never advertise a tool
@@ -2857,6 +2898,18 @@ impl RpcConnectionHandler {
         let questions: std::sync::Arc<
             std::sync::Mutex<crate::connection_question_bridge::ConnectionQuestionBridge>,
         > = Default::default();
+        // senpi#6535: a dialog raised by this connection stays visible to every other binding of the same
+        // session, so get_state and answers on those bindings see it too.
+        let dialog_binding: std::sync::Arc<
+            std::sync::Mutex<
+                Option<crate::session_extension_ui_requests::DialogBindingRegistration>,
+            >,
+        > = std::sync::Arc::new(std::sync::Mutex::new(Some(
+            crate::session_extension_ui_requests::register_session_dialog_binding(
+                &session.session_id(),
+                pending.clone(),
+            ),
+        )));
         let extension_events = capabilities
             .iter()
             .any(|capability| capability == crate::custom_capability::EXTENSION_EVENTS_CAPABILITY);
@@ -2903,12 +2956,23 @@ impl RpcConnectionHandler {
         let rebind_out = out.clone();
         let rebind_digest = commands_digest.clone();
         let rebind_local = local_replacements.clone();
+        let rebind_dialog_binding = dialog_binding.clone();
+        let rebind_dialogs = pending.clone();
         let rebind_subscription = session.on_extension_event(
             maho_core::agent_session::SESSION_REBIND_CHANNEL,
             std::sync::Arc::new(move |data: &serde_json::Value| {
                 let Some(session) = rebind_session() else {
                     return;
                 };
+                // The replaced session carries a new id: the dialog index entry moves with it. The previous
+                // registration leaves first (senpi `unregisterDialogBinding?.()`), so a reload that keeps the
+                // same session id never drops the entry it just added.
+                {
+                    let mut slot = rebind_dialog_binding
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    reregister_dialog_binding(&mut slot, &session.session_id(), &rebind_dialogs);
+                }
                 // A replacement driven by this connection's own command is acknowledged by its response.
                 if data["reason"] != "reload"
                     && rebind_local.load(std::sync::atomic::Ordering::SeqCst) == 0
@@ -3033,6 +3097,7 @@ impl RpcConnectionHandler {
             tool_runtime: None,
             session_control,
             answerer_presence: ui.answerer_presence.clone(),
+            dialog_binding,
         }
     }
     /// senpi `options.toolRuntime`: advertise this process's `--tool-runtime` in `get_protocol_info`.
@@ -3170,14 +3235,24 @@ impl RpcConnectionHandler {
                 answer["id"] = id.into();
             }
             let value = &answer;
+            // senpi#6535: an answer settles the request in the table that raised it, which may belong to
+            // another binding of this session; only an unmatched id falls back to this connection's own.
+            let owner = value["id"]
+                .as_str()
+                .and_then(|id| {
+                    crate::session_extension_ui_requests::session_dialog_owner(
+                        &self.session.session_id(),
+                        id,
+                    )
+                })
+                .unwrap_or_else(|| self.pending.clone());
             let capable = connection.is_some()
                 || self
                     .ui
                     .capabilities
                     .iter()
                     .any(|capability| capability == "grant_select");
-            if !self
-                .pending
+            if !owner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .grant_authorized(
@@ -3222,8 +3297,7 @@ impl RpcConnectionHandler {
                     Some("question_already_resolved")
                 }
                 crate::connection_question_bridge::QuestionReply::Unknown => {
-                    let matched = self
-                        .pending
+                    let matched = owner
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .resolve(value.clone());
@@ -3541,8 +3615,13 @@ impl RpcConnectionHandler {
             && record["success"] == true
             && record["data"].is_object()
         {
-            // senpi `pendingDialogs`: the live dialog frames belong to this connection's request store.
-            record["data"]["pendingDialogs"] = self.ui.pending_dialogs().into();
+            // senpi `pendingDialogs`: every binding of this session still holds its dialogs open here, so a
+            // dialog raised before this connection attached (senpi#6535) is listed too.
+            record["data"]["pendingDialogs"] =
+                crate::session_extension_ui_requests::session_pending_dialogs(
+                    &self.session.session_id(),
+                )
+                .into();
             record["data"]["pendingQuestions"] = self
                 .questions
                 .lock()
@@ -3687,6 +3766,10 @@ impl RpcConnectionHandler {
         self.relocation.dispose();
         self.ui.dispose_all_renderers();
         self.cancel_pending_extension_ui_requests();
+        self.dialog_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let unsubscribe = self
             .provider_account_unsubscribe
             .lock()
@@ -4684,6 +4767,59 @@ mod new_session_tests {
         .unwrap();
         assert_eq!(response["success"], true);
         assert_eq!(response["data"]["content"]["data"], "AAAA");
+    }
+    /// The durable lookup keeps the first tool result (in entry order) whose block at the index is an
+    /// image, on a reopened file-backed session (where a long id can load as a resident token).
+    #[tokio::test]
+    async fn get_media_takes_the_first_durable_image_match() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let long_id = "L".repeat(2048);
+        let result = |id: &str, second: serde_json::Value| serde_json::json!({"role":"toolResult","toolCallId":id,"toolName":"read","content":[{"type":"text","text":"x"},second],"isError":false,"timestamp":0});
+        let image =
+            |data: &str| serde_json::json!({"type":"image","data":data,"mimeType":"image/png"});
+        let mut writer = maho_core::session_manager::SessionManager::create(&dir, Some(&dir), None);
+        writer.append_message(serde_json::json!({"role":"user","content":"hi","timestamp":0}));
+        writer.append_message(result(
+            "dup",
+            serde_json::json!({"type":"text","text":"no image"}),
+        ));
+        writer.append_message(result("dup", image("SECOND")));
+        writer.append_message(result("dup", image("THIRD")));
+        writer.append_message(result(long_id.as_str(), image("LONG")));
+        writer.append_message(
+            serde_json::json!({"role":"assistant","content":[],"provider":"p","model":"m"}),
+        );
+        let path = writer.session_file().expect("session file").to_owned();
+        drop(writer);
+        let manager =
+            maho_core::session_manager::SessionManager::open(&path, Some(&dir), None, None)
+                .expect("reopen");
+        let session = session_with(manager);
+        let get_media = |id: String, index: u32| {
+            let session = session.clone();
+            async move {
+                let command = serde_json::from_value(
+                    serde_json::json!({"type":"get_media","toolCallId":id,"contentIndex":index}),
+                )
+                .expect("command");
+                serde_json::to_value(
+                    handle_session_command(&session, &command)
+                        .await
+                        .expect("response"),
+                )
+                .expect("json")
+            }
+        };
+        let first = get_media("dup".into(), 1).await;
+        assert_eq!(first["success"], true);
+        assert_eq!(first["data"]["content"]["data"], "SECOND");
+        let long = get_media(long_id, 1).await;
+        assert_eq!(long["success"], true);
+        assert_eq!(long["data"]["content"]["data"], "LONG");
+        let text = get_media("dup".into(), 0).await;
+        assert_eq!(text["success"], false);
+        assert_eq!(text["error"], "media_not_found");
     }
     #[tokio::test]
     async fn routed_bash_brackets_with_start_and_end_events() {
@@ -6408,6 +6544,158 @@ mod connection_events_tests {
         let state: serde_json::Value = serde_json::from_str(&state).unwrap();
         assert_eq!(state["data"]["pendingQuestions"], serde_json::json!([]));
         capable.release().await;
+    }
+
+    // senpi#6535: a dialog raised through an earlier binding of the same session stays in `get_state`'s
+    // `pendingDialogs` for a later binding, and that binding's answer settles it.
+    #[tokio::test]
+    async fn get_state_lists_a_dialog_raised_by_an_earlier_binding_of_the_same_session() {
+        let session = session();
+        let (first, first_records) = handler(&session, &[]).await;
+        let answer = maho_ext_api::ExtensionUi::confirm(
+            first.ui().as_ref(),
+            "Confirm across attaches",
+            "Continue?",
+            Default::default(),
+        );
+        let frame = of_type(&first_records, "extension_ui_request").remove(0);
+        assert_eq!(frame["method"], "confirm");
+        let id = frame["id"].as_str().unwrap().to_owned();
+        let pending = serde_json::json!([id.clone()]);
+        let ids_of = |state: &serde_json::Value| {
+            serde_json::Value::Array(
+                state["data"]["pendingDialogs"]
+                    .as_array()
+                    .map(|dialogs| dialogs.iter().map(|dialog| dialog["id"].clone()).collect())
+                    .unwrap_or_default(),
+            )
+        };
+        async fn state_of(handler: &RpcConnectionHandler, line: &str) -> serde_json::Value {
+            let state = handler.handle_input_line(line).await.unwrap().unwrap();
+            serde_json::from_str::<serde_json::Value>(&state).unwrap()
+        }
+        let before = state_of(&first, r#"{"id":"before-attach","type":"get_state"}"#).await;
+        assert_eq!(ids_of(&before), pending);
+
+        let (second, _second_records) = handler(&session, &[]).await;
+        let after = state_of(&second, r#"{"id":"after-attach","type":"get_state"}"#).await;
+        assert_eq!(ids_of(&after), pending);
+        let reply = second
+            .handle_input_line_for_connection(
+                &serde_json::json!({"type":"extension_ui_response","id":"answer","uiRequestId":id,"confirmed":true})
+                    .to_string(),
+                Some("client"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            (reply["success"].as_bool(), reply["disposition"].as_str()),
+            (Some(true), Some("applied"))
+        );
+        assert!(answer.await);
+        for (line, owner) in [("settled-first", &first), ("settled-second", &second)] {
+            let line = format!(r#"{{"id":"{line}","type":"get_state"}}"#);
+            let state = state_of(owner, &line).await;
+            assert_eq!(ids_of(&state), serde_json::json!([]));
+        }
+        first.release().await;
+        second.release().await;
+    }
+
+    // senpi#6535: a rebind to the same session re-registers the binding, and the registration it replaces must not
+    // take the fresh entry with it (senpi drops `unregisterDialogBinding` before registering again).
+    #[tokio::test]
+    async fn a_rebind_keeps_the_dialog_of_the_binding_that_stays_open() {
+        let session = session();
+        let (handler, records) = handler(&session, &[]).await;
+        let _answer = maho_ext_api::ExtensionUi::confirm(
+            handler.ui().as_ref(),
+            "Confirm across a rebind",
+            "Continue?",
+            Default::default(),
+        );
+        let frame = of_type(&records, "extension_ui_request").remove(0);
+        let id = frame["id"].as_str().unwrap().to_owned();
+        session.emit_extension_event(
+            maho_core::agent_session::SESSION_REBIND_CHANNEL,
+            &serde_json::json!({"reason":"reload"}),
+        );
+        let state = handler
+            .handle_input_line(r#"{"id":"after-rebind","type":"get_state"}"#)
+            .await
+            .unwrap()
+            .unwrap();
+        let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+        let listed: Vec<&str> = state["data"]["pendingDialogs"]
+            .as_array()
+            .map(|dialogs| {
+                dialogs
+                    .iter()
+                    .filter_map(|dialog| dialog["id"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(listed, vec![id.as_str()]);
+        handler.release().await;
+    }
+
+    // senpi#6535: a rebind event already in flight when the connection goes away must not resurrect its dead
+    // binding in the session index, or `get_state` of a later binding lists a dialog nobody can answer.
+    #[tokio::test]
+    async fn a_rebind_after_release_leaves_the_session_index_alone() {
+        let dialogs: crate::session_extension_ui_requests::DialogTable = Default::default();
+        let (sender, _receiver) = tokio::sync::oneshot::channel();
+        dialogs.lock().unwrap().set_with_frame(
+            "stale".into(),
+            sender,
+            serde_json::json!({"id":"stale"}),
+        );
+        let mut slot = Some(
+            crate::session_extension_ui_requests::register_session_dialog_binding(
+                "session-rebind-after-release",
+                dialogs.clone(),
+            ),
+        );
+        // `release` takes the slot, exactly as it does when the connection closes.
+        slot.take();
+        reregister_dialog_binding(&mut slot, "session-rebind-after-release", &dialogs);
+        assert!(
+            crate::session_extension_ui_requests::session_pending_dialogs(
+                "session-rebind-after-release"
+            )
+            .is_empty()
+        );
+    }
+
+    // senpi#6535: a live binding re-registers on rebind, so its dialogs stay listed under the session id it
+    // moved to.
+    #[tokio::test]
+    async fn a_rebind_of_a_live_binding_keeps_it_registered() {
+        let dialogs: crate::session_extension_ui_requests::DialogTable = Default::default();
+        let (sender, _receiver) = tokio::sync::oneshot::channel();
+        dialogs.lock().unwrap().set_with_frame(
+            "kept".into(),
+            sender,
+            serde_json::json!({"id":"kept"}),
+        );
+        let mut slot = Some(
+            crate::session_extension_ui_requests::register_session_dialog_binding(
+                "session-rebind-live",
+                dialogs.clone(),
+            ),
+        );
+        reregister_dialog_binding(&mut slot, "session-rebind-live", &dialogs);
+        assert_eq!(
+            crate::session_extension_ui_requests::session_pending_dialogs("session-rebind-live"),
+            vec![serde_json::json!({"id":"kept"})]
+        );
+        slot.take();
+        assert!(
+            crate::session_extension_ui_requests::session_pending_dialogs("session-rebind-live")
+                .is_empty()
+        );
     }
 
     #[tokio::test]

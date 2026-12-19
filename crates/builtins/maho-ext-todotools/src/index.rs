@@ -54,16 +54,20 @@ impl crate::tools_todo::TodoAccessors for NativeTodoAccessors {
             ask: self.get_current_ask(),
         }
     }
-    fn branch_entries(&self) -> Vec<Value> {
+    fn list_ask_entries(&self) -> Vec<Value> {
         let session = self
             .session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        // PERF-DIVERGENCE(senpi todotools/todo-ask.ts): `captureListAsk` scans the whole
+        // `getBranch()`; we read only the suffix back to the older of the newest todo state entry
+        // and the newest request, which yields the same ask.
         session
             .map(|session| {
                 session
-                    .get_branch()
+                    .get_branch_tail(0, &mut crate::todo_ask::list_ask_tail_stop())
+                    .1
                     .into_iter()
                     .map(|entry| entry.data)
                     .collect()
@@ -352,11 +356,13 @@ pub fn register_prompt_hook(api: &mut maho_ext_api::ExtensionApi) {
     );
 }
 /// senpi `pendingForce`: armed by the first-turn opener, cleared when that run's first assistant
-/// message lands or the run ends.
+/// message lands or the run ends. `offered_tools` is the latest provider request's tool count, so a
+/// text-only reply is read against the request that actually produced it.
 #[derive(Clone, Copy)]
 struct PendingForce {
     force_named: bool,
     logged: bool,
+    offered_tools: Option<usize>,
 }
 pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
     let pending = std::sync::Arc::new(std::sync::Mutex::new(None::<PendingForce>));
@@ -426,6 +432,7 @@ pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PendingForce {
                         force_named: setting == "force",
                         logged: false,
+                        offered_tools: None,
                     });
                     Ok(maho_ext_api::EventResult::BeforeAgentStart(
                         maho_ext_api::BeforeAgentStartEventResult {
@@ -462,14 +469,15 @@ pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
                     else {
                         return Ok(maho_ext_api::EventResult::None);
                     };
-                    let Some(force) = *pending
+                    let Some((force_named, logged)) = pending
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        .map(|force| (force.force_named, force.logged))
                     else {
                         return Ok(maho_ext_api::EventResult::None);
                     };
-                    let forced = force
-                        .force_named
+                    let forced = force_named
                         .then(|| {
                             crate::first_turn::with_forced_todo_choice(
                                 payload,
@@ -477,14 +485,25 @@ pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
                             )
                         })
                         .flatten();
-                    if !force.logged {
-                        if let Some(slot) = pending
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .as_mut()
-                        {
-                            slot.logged = true;
-                        }
+                    // oh-my-openagent#14017: record how many tools the request offered, so a text-only
+                    // reply can be read against what was actually available. A retry before the first
+                    // assistant message replaces the count; the mode is logged only once.
+                    let offered_tools = crate::first_turn::offered_tool_count(
+                        payload,
+                        model
+                            .as_ref()
+                            .or(ctx.model.as_ref())
+                            .map(|model| model.api.as_str()),
+                    );
+                    if let Some(slot) = pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_mut()
+                    {
+                        slot.logged = true;
+                        slot.offered_tools = offered_tools;
+                    }
+                    if !logged {
                         let data = serde_json::Map::from_iter([(
                             "mode".to_owned(),
                             Value::from(if forced.is_some() {
@@ -518,20 +537,39 @@ pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
         let pending = pending.clone();
         api.on(
             event,
-            std::sync::Arc::new(move |event, _ctx| {
+            std::sync::Arc::new(move |event, ctx| {
                 let pending = pending.clone();
                 Box::pin(async move {
-                    let clears = match event {
+                    // oh-my-openagent#14017: a first reply that is text alone records the offered tool count,
+                    // so the question "did planning read as a gate?" has the number the model was given.
+                    // A non-assistant MessageEnd leaves the opener armed, as before.
+                    let text_only = match &event {
                         maho_ext_api::ExtensionEvent::MessageEnd { message } => {
-                            message.as_assistant().is_some()
+                            let Some(assistant) = message.as_assistant() else {
+                                return Ok(maho_ext_api::EventResult::None);
+                            };
+                            crate::first_turn::is_text_only_reply(assistant)
                         }
-                        _ => true,
+                        _ => false,
                     };
-                    if clears {
-                        pending
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .take();
+                    let armed = pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(force) = armed
+                        && force.logged
+                        && text_only
+                    {
+                        let mut data = serde_json::Map::new();
+                        data.insert("kind".to_owned(), Value::from("offered_tools"));
+                        if let Some(count) = force.offered_tools {
+                            data.insert("count".to_owned(), Value::from(count));
+                        }
+                        maho_core::session_log::SessionLogger::create(
+                            Some(&ctx.agent_dir.to_string_lossy()),
+                            Default::default(),
+                        )
+                        .info("todo_first_turn_text_only", Some(&data));
                     }
                     Ok(maho_ext_api::EventResult::None)
                 })
@@ -745,11 +783,61 @@ mod tests {
             .lock()
             .unwrap()
             .push(user_entry("m2", "Current request"));
-        let ask = crate::todo_storage::capture_list_ask(&accessors.branch_entries(), None).unwrap();
+        let ask =
+            crate::todo_storage::capture_list_ask(&accessors.list_ask_entries(), None).unwrap();
         // Then: the Ask anchors to the current request, not the previous one.
         assert_eq!(
             (ask.entry_id.as_str(), ask.text.as_str()),
             ("m2", "Current request")
+        );
+    }
+    #[test]
+    fn list_ask_entries_reach_back_to_a_request_older_than_the_newest_state() {
+        use crate::tools_todo::TodoAccessors;
+        // Given: a request, then two todo states and a tool reply with no newer request.
+        let state = |id: &str| {
+            session_entry(
+                id,
+                "custom",
+                serde_json::json!({"type":"custom","customType":crate::todo_types::TODO_STATE_ENTRY_TYPE,"data":{"schema":"v2","phases":[]}}),
+            )
+        };
+        let session = std::sync::Arc::new(LiveBranch(std::sync::Mutex::new(vec![
+            user_entry("m0", "Older request"),
+            state("t1"),
+            user_entry("m1", "Current request"),
+            state("t2"),
+            session_entry(
+                "a1",
+                "message",
+                serde_json::json!({"type":"message","id":"a1","message":{"role":"assistant","content":[]}}),
+            ),
+        ])));
+        let accessors = NativeTodoAccessors {
+            session: std::sync::Mutex::new(Some(session.clone())),
+            phases: Default::default(),
+            ask: Default::default(),
+            surface: Default::default(),
+            cue_kind: Default::default(),
+            ui: Default::default(),
+            working: Default::default(),
+            widget_sender: tokio::sync::mpsc::unbounded_channel().0,
+        };
+        // When: the todo tool reads the entries for a new list.
+        let entries = accessors.list_ask_entries();
+        // Then: they start at the newest request and anchor the same ask as the whole branch.
+        assert_eq!(entries[0]["id"], "m1");
+        let whole = maho_ext_api::SessionManager::get_branch(session.as_ref())
+            .into_iter()
+            .map(|entry| entry.data)
+            .collect::<Vec<_>>();
+        let captured = |entries: &[Value]| {
+            crate::todo_ask::capture_list_ask(entries, 1).map(|ask| (ask.entry_id, ask.text))
+        };
+        assert_eq!(captured(&entries), captured(&whole));
+        assert_eq!(
+            captured(&entries),
+            Some(("m1".into(), "Current request".into()))
         );
     }
     #[test]
@@ -760,5 +848,524 @@ mod tests {
             ),
             vec![vec![]]
         );
+    }
+    mod first_turn_hooks {
+        use super::*;
+        struct Ui;
+        impl maho_ext_api::ExtensionUi for Ui {
+            fn select<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [String],
+                _: maho_ext_api::ExtensionUiDialogOptions,
+            ) -> maho_ext_api::UiFuture<'a, Option<String>> {
+                Box::pin(async { None })
+            }
+            fn confirm<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: maho_ext_api::ExtensionUiDialogOptions,
+            ) -> maho_ext_api::UiFuture<'a, bool> {
+                Box::pin(async { false })
+            }
+            fn input<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<&'a str>,
+                _: maho_ext_api::ExtensionUiDialogOptions,
+            ) -> maho_ext_api::UiFuture<'a, Option<String>> {
+                Box::pin(async { None })
+            }
+            fn notify(&self, _: &str, _: maho_ext_api::NotificationType) {}
+            fn set_status(&self, _: &str, _: Option<&str>) {}
+            fn set_widget(
+                &self,
+                _: &str,
+                _: Option<maho_ext_api::WidgetContent>,
+                _: maho_ext_api::ExtensionWidgetOptions,
+            ) {
+            }
+            fn set_header(&self, _: Option<maho_ext_api::ComponentFactory>) {}
+            fn set_footer(&self, _: Option<maho_ext_api::ComponentFactory>) {}
+            fn set_title(&self, _: &str) {}
+            fn paste_to_editor(&self, _: &str) {}
+            fn set_editor_text(&self, _: &str) {}
+            fn get_editor_text(&self) -> String {
+                String::new()
+            }
+            fn custom(
+                &self,
+                _: maho_ext_api::ComponentFactory,
+                _: maho_ext_api::CustomUiOptions,
+            ) -> maho_ext_api::ExtensionFuture<'_, Value> {
+                Box::pin(async { Err(maho_ext_api::ExtensionFailure::new("unused")) })
+            }
+            fn theme(&self) -> maho_ext_api::Theme {
+                maho_ext_api::Theme::default()
+            }
+        }
+        struct Registry;
+        impl maho_ext_api::ModelRegistry for Registry {
+            fn get_all(&self) -> Vec<maho_ext_api::Model> {
+                Vec::new()
+            }
+            fn get_available(&self) -> Vec<maho_ext_api::Model> {
+                Vec::new()
+            }
+            fn find(&self, _: &str, _: &str) -> Option<maho_ext_api::Model> {
+                None
+            }
+            fn has_configured_auth(&self, _: &maho_ext_api::Model) -> bool {
+                false
+            }
+            fn get_api_key_for_provider<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> maho_ext_api::ExtensionFuture<'a, Option<String>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+        struct ActiveTools;
+        impl maho_ext_api::ExtensionSessionActions for ActiveTools {
+            fn set_session_name(&self, _: &str) -> Result<(), maho_ext_api::ExtensionFailure> {
+                Err("unused".into())
+            }
+            fn get_session_name(&self) -> Result<Option<String>, maho_ext_api::ExtensionFailure> {
+                Err("unused".into())
+            }
+            fn set_label(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<(), maho_ext_api::ExtensionFailure> {
+                Err("unused".into())
+            }
+            fn execute_tool<'a>(
+                &'a self,
+                name: &'a str,
+                _: Value,
+                _: maho_ext_api::ExecuteToolOptions,
+            ) -> maho_ext_api::ExecuteToolFuture<'a> {
+                Box::pin(async move {
+                    Err(maho_ext_api::ExecuteToolError {
+                        code: maho_ext_api::ExecuteToolErrorCode::UnknownTool,
+                        tool_name: name.into(),
+                        message: "unused".into(),
+                        active_tools: vec![],
+                    })
+                })
+            }
+            fn get_active_tools(&self) -> Result<Vec<String>, maho_ext_api::ExtensionFailure> {
+                Ok(vec!["read".into(), "todo".into()])
+            }
+            fn set_active_tools(
+                &self,
+                _: Vec<String>,
+            ) -> Result<(), maho_ext_api::ExtensionFailure> {
+                Err("unused".into())
+            }
+            fn refresh_tools(&self) -> Result<(), maho_ext_api::ExtensionFailure> {
+                Err("unused".into())
+            }
+            fn register_removed_tool_hint(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<(), maho_ext_api::ExtensionFailure> {
+                Err("unused".into())
+            }
+            fn register_lazy_tool_activator(
+                &self,
+                _: maho_ext_api::LazyToolActivator,
+            ) -> Result<(), maho_ext_api::ExtensionFailure> {
+                Err("unused".into())
+            }
+            fn get_commands(
+                &self,
+            ) -> Result<Vec<maho_ext_api::SlashCommandInfo>, maho_ext_api::ExtensionFailure>
+            {
+                Err("unused".into())
+            }
+            fn set_model(&self, _: maho_ext_api::Model) -> maho_ext_api::ExtensionFuture<'_, bool> {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn get_thinking_level(
+                &self,
+            ) -> Result<maho_ext_api::ThinkingLevel, maho_ext_api::ExtensionFailure> {
+                Err("unused".into())
+            }
+            fn set_thinking_level(
+                &self,
+                _: maho_ext_api::ThinkingLevel,
+            ) -> Result<(), maho_ext_api::ExtensionFailure> {
+                Err("unused".into())
+            }
+            fn set_session_model(
+                &self,
+                _: maho_ext_api::Model,
+            ) -> maho_ext_api::ExtensionFuture<'_, bool> {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn set_session_thinking_level(
+                &self,
+                _: maho_ext_api::ThinkingLevel,
+            ) -> Result<(), maho_ext_api::ExtensionFailure> {
+                Err("unused".into())
+            }
+            fn set_session_fast_mode(&self, _: bool) -> Result<(), maho_ext_api::ExtensionFailure> {
+                Err("unused".into())
+            }
+            fn exec<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [String],
+                _: &'a std::path::Path,
+                _: maho_ext_api::ExecOptions,
+            ) -> maho_ext_api::ExtensionFuture<'a, maho_ext_api::ExecResult> {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+        fn context(agent_dir: &std::path::Path) -> maho_ext_api::ExtensionContext {
+            maho_ext_api::ExtensionContext {
+                ui: std::sync::Arc::new(Ui),
+                mode: maho_ext_api::ExtensionMode::Tui,
+                has_ui: true,
+                cwd: agent_dir.to_path_buf(),
+                agent_dir: agent_dir.to_path_buf(),
+                session_manager: std::sync::Arc::new(LiveBranch(Default::default())),
+                model_registry: std::sync::Arc::new(Registry),
+                model: None,
+                thinking_level: None,
+                service_tier: None,
+                effective_service_tier: None,
+                scoped_models: Vec::new(),
+                goal_store_file: None,
+                loaded_extension_paths: Vec::new(),
+                signal: None,
+                steering_signal: None,
+                is_idle_fn: std::sync::Arc::new(|| true),
+                wait_for_idle_fn: std::sync::Arc::new(|| Box::pin(async {})),
+                is_project_trusted_fn: std::sync::Arc::new(|| true),
+                is_compacting_fn: std::sync::Arc::new(|| false),
+                get_system_prompt_fn: std::sync::Arc::new(String::new),
+                get_system_prompt_options_fn: std::sync::Arc::new(
+                    maho_ext_api::BuildSystemPromptOptions::default,
+                ),
+                registered_mcp_servers: Vec::new(),
+                update_tool_hook_status: None,
+                idle_coordinator: None,
+                logger: None,
+                defer_macrotask: None,
+                compaction_signal: Default::default(),
+            }
+        }
+        fn api() -> maho_ext_api::ExtensionApi {
+            let mut api = maho_ext_api::ExtensionApi::new(
+                maho_ext_api::LoadedExtension::new(
+                    "todotools",
+                    std::path::PathBuf::new(),
+                    Default::default(),
+                ),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            );
+            api.runtime
+                .bind_session_actions(std::sync::Arc::new(ActiveTools));
+            register_first_turn_hooks(&mut api);
+            api
+        }
+        fn model(api: &str) -> maho_ext_api::Model {
+            serde_json::from_value(serde_json::json!({
+                "id":"m","name":"m","api":api,"provider":"p","baseUrl":"",
+                "reasoning":false,"input":["text"],
+                "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},
+                "contextWindow":1,"maxTokens":1
+            }))
+            .unwrap_or_else(|error| panic!("model fixture: {error}"))
+        }
+        fn assistant(stop_reason: &str, content: Value) -> maho_ext_api::AgentMessage {
+            let message: maho_ai::types::AssistantMessage = serde_json::from_value(
+                serde_json::json!({
+                    "content": content,
+                    "api": "faux",
+                    "provider": "faux",
+                    "model": "faux",
+                    "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},
+                    "stopReason": stop_reason,
+                    "timestamp": 0,
+                }),
+            )
+            .unwrap_or_else(|error| panic!("assistant fixture: {error}"));
+            maho_ext_api::AgentMessage::Llm(maho_ext_api::Message::Assistant(std::sync::Arc::new(
+                message,
+            )))
+        }
+        fn user() -> maho_ext_api::AgentMessage {
+            maho_ext_api::AgentMessage::Llm(maho_ext_api::Message::User(
+                maho_ext_api::UserMessage {
+                    content: maho_ai::types::UserContent::Text("fix the parser".into()),
+                    timestamp: 0,
+                    client_message_id: None,
+                },
+            ))
+        }
+        async fn arm(api: &maho_ext_api::ExtensionApi, ctx: &maho_ext_api::ExtensionContext) {
+            let mut event = maho_ext_api::ExtensionEvent::BeforeAgentStart(
+                maho_ext_api::BeforeAgentStartEvent {
+                    prompt: "fix the parser".into(),
+                    trigger: "prompt".into(),
+                    preview: false,
+                    images: None,
+                    system_prompt: String::new(),
+                    system_prompt_options: Default::default(),
+                },
+            );
+            let result = (api.registered.handlers[&maho_ext_api::EventKind::BeforeAgentStart][0])(
+                &mut event, ctx,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("first-turn arm: {error}"));
+            assert!(matches!(
+                result,
+                maho_ext_api::EventResult::BeforeAgentStart(
+                    maho_ext_api::BeforeAgentStartEventResult {
+                        message: Some(_),
+                        ..
+                    }
+                )
+            ));
+        }
+        async fn provider_request(
+            api: &maho_ext_api::ExtensionApi,
+            ctx: &maho_ext_api::ExtensionContext,
+            payload: Value,
+            model: maho_ext_api::Model,
+        ) {
+            let mut event = maho_ext_api::ExtensionEvent::BeforeProviderRequest {
+                payload,
+                model: Some(model),
+                headers: None,
+            };
+            (api.registered.handlers[&maho_ext_api::EventKind::BeforeProviderRequest][0])(
+                &mut event, ctx,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("provider request: {error}"));
+        }
+        async fn message_end(
+            api: &maho_ext_api::ExtensionApi,
+            ctx: &maho_ext_api::ExtensionContext,
+            message: maho_ext_api::AgentMessage,
+        ) {
+            let mut event = maho_ext_api::ExtensionEvent::MessageEnd { message };
+            (api.registered.handlers[&maho_ext_api::EventKind::MessageEnd][0])(&mut event, ctx)
+                .await
+                .unwrap_or_else(|error| panic!("message end: {error}"));
+        }
+        fn log_events(dir: &std::path::Path, event: &str) -> Vec<Value> {
+            let Ok(text) = std::fs::read_to_string(dir.join("logs").join("session.log")) else {
+                return Vec::new();
+            };
+            text.lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|entry| entry.get("event").and_then(Value::as_str) == Some(event))
+                .collect()
+        }
+        #[tokio::test]
+        async fn a_text_only_first_reply_logs_the_offered_tool_count() {
+            let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+            let (api, ctx) = (api(), context(dir.path()));
+            arm(&api, &ctx).await;
+            provider_request(
+                &api,
+                &ctx,
+                serde_json::json!({"tools":[{"name":"todo"},{"name":"read"}]}),
+                model("anthropic-messages"),
+            )
+            .await;
+            message_end(
+                &api,
+                &ctx,
+                assistant("stop", serde_json::json!([{"type":"text","text":"Done"}])),
+            )
+            .await;
+            assert_eq!(log_events(dir.path(), "todo_first_turn").len(), 1);
+            let text_only = log_events(dir.path(), "todo_first_turn_text_only");
+            assert_eq!(text_only.len(), 1);
+            assert_eq!(text_only[0]["kind"], Value::from("offered_tools"));
+            assert_eq!(text_only[0]["count"], Value::from(2));
+        }
+        #[tokio::test]
+        async fn the_offered_count_follows_a_nested_wire_tool_list() {
+            let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+            let (api, ctx) = (api(), context(dir.path()));
+            arm(&api, &ctx).await;
+            provider_request(
+                &api,
+                &ctx,
+                serde_json::json!({"model":"m","contents":[],"config":{"tools":[{"functionDeclarations":[{"name":"todo"},{"name":"read"},{"name":"bash"}]}]}}),
+                model("google-generative-ai"),
+            )
+            .await;
+            message_end(
+                &api,
+                &ctx,
+                assistant("stop", serde_json::json!([{"type":"text","text":"Done"}])),
+            )
+            .await;
+            let text_only = log_events(dir.path(), "todo_first_turn_text_only");
+            assert_eq!(text_only.len(), 1);
+            assert_eq!(text_only[0]["count"], Value::from(3));
+        }
+        #[tokio::test]
+        async fn a_non_assistant_message_end_leaves_the_opener_armed() {
+            let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+            let (api, ctx) = (api(), context(dir.path()));
+            arm(&api, &ctx).await;
+            provider_request(
+                &api,
+                &ctx,
+                serde_json::json!({"tools":[{"name":"todo"},{"name":"read"}]}),
+                model("anthropic-messages"),
+            )
+            .await;
+            message_end(&api, &ctx, user()).await;
+            assert!(log_events(dir.path(), "todo_first_turn_text_only").is_empty());
+            message_end(
+                &api,
+                &ctx,
+                assistant("stop", serde_json::json!([{"type":"text","text":"Done"}])),
+            )
+            .await;
+            assert_eq!(log_events(dir.path(), "todo_first_turn_text_only").len(), 1);
+        }
+        #[tokio::test]
+        async fn a_tool_call_reply_and_an_unlogged_run_record_nothing() {
+            let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+            let (api, ctx) = (api(), context(dir.path()));
+            arm(&api, &ctx).await;
+            provider_request(
+                &api,
+                &ctx,
+                serde_json::json!({"tools":[{"name":"todo"},{"name":"read"}]}),
+                model("anthropic-messages"),
+            )
+            .await;
+            message_end(
+                &api,
+                &ctx,
+                assistant(
+                    "toolUse",
+                    serde_json::json!([{"type":"toolCall","id":"c","name":"todo","arguments":{}}]),
+                ),
+            )
+            .await;
+            assert!(log_events(dir.path(), "todo_first_turn_text_only").is_empty());
+            // A run that ends before any provider request records no offered count either.
+            arm(&api, &ctx).await;
+            message_end(
+                &api,
+                &ctx,
+                assistant("stop", serde_json::json!([{"type":"text","text":"Done"}])),
+            )
+            .await;
+            assert!(log_events(dir.path(), "todo_first_turn_text_only").is_empty());
+        }
+        #[tokio::test]
+        async fn a_retried_request_updates_the_offered_count_without_a_second_mode_line() {
+            let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+            let (api, ctx) = (api(), context(dir.path()));
+            arm(&api, &ctx).await;
+            provider_request(
+                &api,
+                &ctx,
+                serde_json::json!({"tools":[{"name":"todo"},{"name":"read"}]}),
+                model("anthropic-messages"),
+            )
+            .await;
+            provider_request(
+                &api,
+                &ctx,
+                serde_json::json!({"model":"m","toolConfig":{"tools":[{"toolSpec":{"name":"todo"}},{"toolSpec":{"name":"read"}},{"toolSpec":{"name":"bash"}}]}}),
+                model("bedrock-converse-stream"),
+            )
+            .await;
+            message_end(
+                &api,
+                &ctx,
+                assistant("stop", serde_json::json!([{"type":"text","text":"Done"}])),
+            )
+            .await;
+            let mode_lines = log_events(dir.path(), "todo_first_turn");
+            assert_eq!(mode_lines.len(), 1);
+            assert_eq!(mode_lines[0]["mode"], Value::from("forced"));
+            let text_only = log_events(dir.path(), "todo_first_turn_text_only");
+            assert_eq!(text_only.len(), 1);
+            assert_eq!(text_only[0]["count"], Value::from(3));
+        }
+        #[tokio::test]
+        async fn a_later_turn_after_the_run_ends_logs_nothing_again() {
+            let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+            let (api, ctx) = (api(), context(dir.path()));
+            arm(&api, &ctx).await;
+            provider_request(
+                &api,
+                &ctx,
+                serde_json::json!({"tools":[{"name":"todo"}]}),
+                model("anthropic-messages"),
+            )
+            .await;
+            message_end(
+                &api,
+                &ctx,
+                assistant("stop", serde_json::json!([{"type":"text","text":"Done"}])),
+            )
+            .await;
+            assert_eq!(log_events(dir.path(), "todo_first_turn_text_only").len(), 1);
+            provider_request(
+                &api,
+                &ctx,
+                serde_json::json!({"tools":[{"name":"todo"},{"name":"read"}]}),
+                model("anthropic-messages"),
+            )
+            .await;
+            message_end(
+                &api,
+                &ctx,
+                assistant(
+                    "stop",
+                    serde_json::json!([{"type":"text","text":"Done again"}]),
+                ),
+            )
+            .await;
+            assert_eq!(log_events(dir.path(), "todo_first_turn_text_only").len(), 1);
+            // A second armed opener cleared by AgentEnd before its reply must not log.
+            arm(&api, &ctx).await;
+            provider_request(
+                &api,
+                &ctx,
+                serde_json::json!({"tools":[{"name":"todo"},{"name":"read"}]}),
+                model("anthropic-messages"),
+            )
+            .await;
+            let mut end = maho_ext_api::ExtensionEvent::AgentEnd {
+                messages: Vec::new(),
+                aborted: None,
+                will_retry: None,
+                abort_source: None,
+            };
+            (api.registered.handlers[&maho_ext_api::EventKind::AgentEnd][0])(&mut end, &ctx)
+                .await
+                .unwrap_or_else(|error| panic!("agent end: {error}"));
+            message_end(
+                &api,
+                &ctx,
+                assistant("stop", serde_json::json!([{"type":"text","text":"Late"}])),
+            )
+            .await;
+            assert_eq!(log_events(dir.path(), "todo_first_turn_text_only").len(), 1);
+        }
     }
 }

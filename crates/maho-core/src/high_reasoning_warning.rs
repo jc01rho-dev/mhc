@@ -156,6 +156,8 @@ mod tests {
             "openai/gpt-6-astra",
             "gpt-6.2-astra",
             "openai/gpt-6.2-astra-fast",
+            "gpt-6.3-astra",
+            "openai/gpt-6.3-astra-fast",
         ] {
             assert!(
                 !should_warn_high_reasoning(id, ModelThinkingLevel::Xhigh),

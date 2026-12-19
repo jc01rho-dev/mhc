@@ -761,9 +761,12 @@ pub async fn mount_agent_session_runtime(
     // never register, and every extension (this open and each reload) sees the sticky effective context.
     #[cfg(feature = "omo")]
     let (policy, recorded_bindings, session_profile, exclude_tools) = {
+        // PERF-DIVERGENCE(core/agent-session-runtime.ts): upstream hands the role policy `getEntries()`; every
+        // policy reader goes through `custom_data` (`type == "custom"` only), so this reads only the `custom`
+        // entries, in the same order, instead of materializing the whole history on each open.
         let recorded_entries = session_manager
             .as_ref()
-            .map(SessionManager::entries)
+            .map(|manager| manager.entries_of_types(&["custom"]))
             .unwrap_or_default();
         let policy = super::session_policy::SessionPolicy::resolve(
             &session_profile.session_context,
@@ -839,6 +842,10 @@ pub async fn mount_agent_session_runtime(
     .map_err(|error| error.to_string())?;
     let (widget_sender, widget_requests) = tokio::sync::mpsc::unbounded_channel();
     let reload_widget_sender = widget_sender.clone();
+    let mcp_registry = mcp_registry.map_or_else(
+        super::default_extensions::McpRegistryBinding::session_owned,
+        super::default_extensions::McpRegistryBinding::host_shared,
+    );
     let reload_mcp_registry = mcp_registry.clone();
     let task_parent = Arc::new(std::sync::OnceLock::new());
     let extension_factories = super::default_extensions::assembled_factories_with_mcp_registry(
@@ -1055,7 +1062,7 @@ pub async fn mount_agent_session_runtime(
         // refusal, and the session exists to learn into memory.
         let entries = created
             .session
-            .with_session_manager(|manager| manager.entries());
+            .with_session_manager(|manager| manager.entries_of_types(&["custom"]));
         if policy.memory_write_denied
             && !super::session_policy::bound_memory_write_denied(recorded_bindings, &entries)
         {
@@ -1510,6 +1517,7 @@ pub fn host_runtime_factory_with_mcp_registry(
                     maho_rpc::session_persona::PersonaToolFlags::default(),
                     profile.persona.as_ref(),
                 );
+                let requested_model = creation_model.clone();
                 let initial = resolve_cli_initial_model(
                     creation_model,
                     thinking,
@@ -1581,14 +1589,41 @@ pub fn host_runtime_factory_with_mcp_registry(
                         .and_then(|persona| persona.grants.clone()),
                     ..Default::default()
                 };
+                let missed_request = !is_continuing
+                    && mount_missed_requested_model(
+                        requested_model.as_ref(),
+                        request
+                            .model
+                            .as_ref()
+                            .map(|model| (model.provider.as_str(), model.id.as_str())),
+                    );
                 let mounted = mount_agent_session_runtime(
                     &config,
                     request,
-                    Some(model_runtime),
+                    Some(model_runtime.clone()),
                     Some(settings),
                 )
                 .await?;
                 let mut runtime = mounted.runtime;
+                // senpi `createCliRuntimeFactory` resolves an open's model after `createServices` registered this
+                // session's extension providers into the shared runtime. Here they reach it only while mounting, so a
+                // model only an extension serves (the first open of a host) is resolved again now and selected.
+                if missed_request
+                    && let Some((provider, model_id)) = requested_model
+                    && let Some(model) = maho_core::model_resolver::resolve_cli_model(
+                        Some(provider.as_str()),
+                        Some(format!("{provider}/{model_id}").as_str()),
+                        thinking,
+                        &model_runtime,
+                    )
+                    .parsed
+                    .model
+                    && model.provider == provider
+                    && model.id == model_id
+                {
+                    // The open's model is this session's alone: `set_model` would also save it as the default.
+                    runtime.session().set_session_model(model).await?;
+                }
                 apply_launch_profile(&mut runtime, &profile)?;
                 // senpi `launchProfile.permissionPreset`: replacements keep it, and a later preset change
                 // moves a Full-access-only trust with it (senpi#3414, #3420).
@@ -1605,6 +1640,19 @@ pub fn host_runtime_factory_with_mcp_registry(
                 >
         },
     )
+}
+
+/// Whether a mount missed the model an open named: none was resolved, or the same id under another provider was,
+/// because the extension serving the requested provider registers only while the session mounts.
+fn mount_missed_requested_model(
+    requested: Option<&(String, String)>,
+    mounted: Option<(&str, &str)>,
+) -> bool {
+    requested.is_some_and(|(provider, model_id)| {
+        mounted.is_none_or(|(mounted_provider, mounted_id)| {
+            mounted_provider != provider.as_str() || mounted_id != model_id.as_str()
+        })
+    })
 }
 
 /// senpi `AgentSessionRuntime` constructor + `apply`: the per-open profile values a launch carries.
@@ -1745,5 +1793,25 @@ pub fn open_profile_session_manager(
             config.session_dir.as_deref(),
             identity,
         )),
+    }
+}
+
+#[cfg(test)]
+mod requested_model_tests {
+    use super::mount_missed_requested_model;
+
+    #[test]
+    fn a_mount_that_missed_or_substituted_the_requested_model_is_caught() {
+        let requested = ("ext".to_owned(), "m".to_owned());
+        assert!(mount_missed_requested_model(Some(&requested), None));
+        assert!(mount_missed_requested_model(
+            Some(&requested),
+            Some(("proxy", "m"))
+        ));
+        assert!(!mount_missed_requested_model(
+            Some(&requested),
+            Some(("ext", "m"))
+        ));
+        assert!(!mount_missed_requested_model(None, None));
     }
 }

@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 use fancy_regex::{Captures, Regex, RegexBuilder};
 
 use super::share_entropy::redact_generated_values;
+use super::share_redaction_flags::redact_flag_secrets;
 use super::share_sensitive_key::is_sensitive_key_name;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -124,7 +125,7 @@ fn compile(pattern: &str) -> Result<Regex, Box<fancy_regex::Error>> {
         .map_err(Box::new)
 }
 
-fn group<'a>(caps: &'a Captures, index: usize) -> &'a str {
+pub(crate) fn group<'a>(caps: &'a Captures, index: usize) -> &'a str {
     caps.get(index).map_or("", |found| found.as_str())
 }
 
@@ -222,7 +223,7 @@ fn patterns() -> Option<&'static Patterns> {
 }
 
 /// `String.replace(regex, fn)`. A match error (backtrack limit) fails closed: the rest of the text is dropped.
-fn replace_all(
+pub(crate) fn replace_all(
     pattern: &Regex,
     text: &str,
     mut replace: impl FnMut(&Captures) -> String,
@@ -357,6 +358,9 @@ pub fn redact_share_text(
         return "<redacted>".to_owned();
     };
     let mut result = text.to_owned();
+    // Flags and prose first: a flag's value is not a `key: value`, and the generic passes below
+    // would otherwise only redact half of it.
+    result = redact_flag_secrets(&result, tally);
 
     if let Some(home) = home_pattern(&context.home_directory) {
         result = replace_all(&home, &result, |_| {

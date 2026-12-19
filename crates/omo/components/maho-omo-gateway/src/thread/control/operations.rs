@@ -537,7 +537,7 @@ mod tests {
         *transport_fail.states.lock().expect("states") = VecDeque::from([
             Ok(Some(model_state("openai", "gpt-previous", "off"))),
             Err(ControlError::Transport(
-                "host_unavailable: closed".to_owned(),
+                "device_unavailable: closed".to_owned(),
             )),
         ]);
         *transport_fail.set_models.lock().expect("set_models") = VecDeque::from([Err(refuse(
@@ -550,7 +550,7 @@ mod tests {
             .expect_err("transport error");
         assert_eq!(
             err,
-            ControlError::Transport("host_unavailable: closed".to_owned())
+            ControlError::Transport("device_unavailable: closed".to_owned())
         );
     }
 

@@ -198,8 +198,8 @@ async fn native_session_searches_live_catalog_without_activating_matches() {
 }
 
 use maho_ext_api::{
-    BuildSystemPromptOptions, ComponentFactory, CustomUiOptions, ExtensionContext, ExtensionEvent,
-    ExtensionFuture, ExtensionRuntime, ExtensionUi, ExtensionUiDialogOptions,
+    BuildSystemPromptOptions, ComponentFactory, ContextEntryIds, CustomUiOptions, ExtensionContext,
+    ExtensionEvent, ExtensionFuture, ExtensionRuntime, ExtensionUi, ExtensionUiDialogOptions,
     ExtensionWidgetOptions, JsonValue, Model, ModelRegistry, NotificationType, SessionEntry,
     SessionManager, Theme, ToolSessionManager, UiFuture, WidgetContent,
 };
@@ -773,7 +773,7 @@ fn session_start() -> ExtensionEvent {
 fn context_replay() -> ExtensionEvent {
     ExtensionEvent::Context {
         messages: Vec::new(),
-        entry_ids: Vec::new(),
+        entry_ids: ContextEntryIds::default(),
         source: maho_ext_api::ContextEventSource::Agent,
     }
 }

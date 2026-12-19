@@ -86,6 +86,7 @@ async fn team_targets_match_team_message() {
         observers: Vec::new(),
         hooks: HookChain::default(),
         addons: vec![Arc::new(TeamAddon::default()) as Arc<dyn TaskAddon>],
+        project_trusted: false,
     };
     let scope = TaskScope::detached(
         extension,
@@ -173,6 +174,7 @@ async fn tasklist_tools() {
         observers: Vec::new(),
         hooks: HookChain::default(),
         addons: Vec::new(),
+        project_trusted: false,
     };
     let scope = TaskScope::detached(extension, dir.path().to_path_buf(), "lead", json!({}));
     let team = Team::create(

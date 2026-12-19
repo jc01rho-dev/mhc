@@ -109,9 +109,10 @@ fn factory<E: Extension + 'static>(name: &str, extension: E) -> NativeExtensionF
 /// tool, `/skill`), the builtin MCP servers (`maho-mcp-builtins`) and the session gateway
 /// (`maho-gateway`: `session_list`/`session_send`, inbox delivery) and project context files
 /// (`maho-context-files`: `/init-deep`, session-start suggestion). The `omo` build mounts its
-/// own equivalents through the omo glue (it has no browser/computer tools).
+/// own equivalents through the omo glue (it has no browser/computer tools). `project_trusted` is
+/// the session's project trust this runtime is built under (a trust change rebuilds it).
 #[cfg(not(feature = "omo"))]
-pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
+pub fn mit_config_factories(project_trusted: bool) -> Vec<NativeExtensionFactory> {
     vec![
         factory("config-notices", maho_config::ext::ConfigNotices::default()),
         factory(
@@ -131,12 +132,12 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
                 maho_core::config::get_agent_dir(),
             ))),
         ),
-        factory("task", super::delegation::extension()),
+        factory("task", super::delegation::extension(project_trusted)),
         factory(
             "workpool",
             maho_workpool::WorkerExtension {
                 agent_dir: std::path::PathBuf::from(maho_core::config::get_agent_dir()),
-                tasks: Some(super::delegation::extension()),
+                tasks: Some(super::delegation::extension(project_trusted)),
             },
         ),
         factory("memory", super::long_term_memory::extension()),
@@ -246,7 +247,41 @@ pub fn assembled_factories(
     cwd: &std::path::Path,
     agent_dir: &str,
 ) -> Vec<NativeAsyncExtensionFactory> {
-    assembled_factories_with_mcp_registry(widget_sender, parent, None, settings, cwd, agent_dir)
+    assembled_factories_with_mcp_registry(
+        widget_sender,
+        parent,
+        McpRegistryBinding::session_owned(),
+        settings,
+        cwd,
+        agent_dir,
+    )
+}
+
+/// The MCP connection registry a runtime's MCP extension leases from, and who owns it.
+#[derive(Clone)]
+pub struct McpRegistryBinding {
+    registry: Arc<maho_ext_mcp::host_registry::HostMcpRegistry>,
+    /// The sessions of this process own the registry: a quit or a reload disposes it (upstream
+    /// `shouldDisposeMcpService`). A host-shared registry outlives every session.
+    session_owned: bool,
+}
+impl McpRegistryBinding {
+    /// A registry the sessions own. One binding is passed to the startup factories and to the
+    /// runtime factory every session replacement rebuilds them with, so `/new`, `/resume` and
+    /// `/fork` lease from the same registry (upstream's process-wide MCP service).
+    pub fn session_owned() -> Self {
+        Self {
+            registry: Arc::default(),
+            session_owned: true,
+        }
+    }
+    /// senpi `resource-loader` `mcpRegistry`: the one registry a multi-session host shares.
+    pub fn host_shared(registry: Arc<maho_ext_mcp::host_registry::HostMcpRegistry>) -> Self {
+        Self {
+            registry,
+            session_owned: false,
+        }
+    }
 }
 
 /// senpi `resource-loader` `mcpRegistry`: a multi-session host passes its one shared
@@ -256,7 +291,7 @@ pub fn assembled_factories_with_mcp_registry(
         maho_interactive::interactive_extension_ui::UiRequest,
     >,
     parent: TaskParent,
-    mcp_registry: Option<Arc<maho_ext_mcp::host_registry::HostMcpRegistry>>,
+    mcp_registry: McpRegistryBinding,
     settings: &maho_core::settings_manager::SettingsManager,
     cwd: &std::path::Path,
     agent_dir: &str,
@@ -298,7 +333,9 @@ pub fn assembled_factories_with_mcp_registry(
     #[cfg(not(feature = "omo"))]
     {
         drop(parent);
-        assembled.extend(async_factories(mit_config_factories()));
+        assembled.extend(async_factories(mit_config_factories(
+            settings.is_project_trusted(),
+        )));
     }
     assembled.extend(super::oauth_providers::runtime_oauth_factories(
         settings, cwd, agent_dir,
@@ -443,7 +480,7 @@ pub fn reloading_runtime_factory(
         maho_interactive::interactive_extension_ui::UiRequest,
     >,
     parent: TaskParent,
-    mcp_registry: Option<Arc<maho_ext_mcp::host_registry::HostMcpRegistry>>,
+    mcp_registry: McpRegistryBinding,
     cli_extension_paths: Vec<String>,
     no_extensions: bool,
     profile: maho_ext_api::ExtensionSessionProfile,
@@ -495,7 +532,7 @@ pub fn factories(
     >,
     parent: TaskParent,
 ) -> Vec<NativeAsyncExtensionFactory> {
-    factories_with_mcp_registry(widget_sender, parent, None)
+    factories_with_mcp_registry(widget_sender, parent, McpRegistryBinding::session_owned())
 }
 
 pub fn factories_with_mcp_registry(
@@ -503,7 +540,7 @@ pub fn factories_with_mcp_registry(
         maho_interactive::interactive_extension_ui::UiRequest,
     >,
     parent: TaskParent,
-    mcp_registry: Option<Arc<maho_ext_mcp::host_registry::HostMcpRegistry>>,
+    mcp_registry: McpRegistryBinding,
 ) -> Vec<NativeAsyncExtensionFactory> {
     let fallback_parent = parent.clone();
     let help_widget_sender = widget_sender.clone();
@@ -649,7 +686,7 @@ pub fn factories_with_mcp_registry(
             // RESERVED (assembly, sequential): the builtin-mcps owner's native MCP declaration is
             // added here once its source receipt lands; this is the MCP declaration seam the plan
             // marks integrator-owned. Do not integrate from a summary.
-            factory("mcp", Mcp { gate: mcp_gate.clone(), tool_search: tool_search_service.clone(), shared_registry: mcp_registry }),
+            factory("mcp", Mcp { gate: mcp_gate.clone(), tool_search: tool_search_service.clone(), session_owned: mcp_registry.session_owned, registry: mcp_registry.registry }),
         ].into_iter().map(|factory| {
             let extension: Arc<dyn Extension> = Arc::from(factory.extension);
             NativeAsyncExtensionFactory { path: factory.path, source_info: factory.source_info,
@@ -956,9 +993,12 @@ impl Extension for Task {
                     });
                 });
                 let parent_registry = super::task_runners::live_parent_registry(weak.clone());
+                // pin `engine-runners.ts` `buildProcessChildRunner`: a process child starts with `--no-extensions`, so the
+                // parent's own `-e`/`--extension` entries (a provider extension among them) reach it and its task host.
+                let inherited_extensions = senpi_task::runners::rpc::parent_extensions::parse_extension_entries(&std::env::args().collect::<Vec<_>>());
                 let native = super::task_runners::native_rpc_options(
                     std::env::current_exe().map_err(|error| ExtensionFailure::new(error.to_string()))?,
-                    &maho_core::config::get_agent_dir(), environment.clone(), Vec::new());
+                    &maho_core::config::get_agent_dir(), environment.clone(), inherited_extensions.clone());
                 // Children inherit the parent's effective preset (CLI flag, else project/global `permissionPreset`) only when explicitly non-default; a default parent leaves children on the default (full-access).
                 let explicit_preset = {
                     let cli = match flag_runtime.get_flag("permission-preset") {
@@ -985,7 +1025,7 @@ impl Extension for Task {
                     // omo.json `exclude_models` reaches every in-process and process child from here.
                     exclude_models: config["exclude_models"].as_array().map(|patterns| patterns.iter().filter_map(|pattern| pattern.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
                 });
-                let host_assembly = super::task_host::HostAssembly { session_context: registration.lock().unwrap_or_else(std::sync::PoisonError::into_inner).profile.session_context.clone(), turns: Default::default(), runtime: executor.clone(), agent_dir: ctx.agent_dir.clone(), parent: parent.weak_accessor() };
+                let host_assembly = super::task_host::HostAssembly { session_context: registration.lock().unwrap_or_else(std::sync::PoisonError::into_inner).profile.session_context.clone(), turns: Default::default(), runtime: executor.clone(), agent_dir: ctx.agent_dir.clone(), parent: parent.weak_accessor(), inherited_extensions };
                 runners.process = super::task_host::select_runner(host_assembly.clone(), &config, runners.process);
                 let registry: Arc<dyn senpi_task::host::SenpiModelRegistry> = Arc::new(Registry(ctx.model_registry.clone()));
                 let routing_registry = registry.clone();
@@ -1422,7 +1462,22 @@ impl Extension for ToolSearch {
 struct Mcp {
     gate: Arc<std::sync::Mutex<Option<maho_ext_mcp::service::McpNativeToolSearchGate>>>,
     tool_search: Arc<std::sync::Mutex<Option<super::tool_search::SharedToolSearchService>>>,
-    shared_registry: Option<Arc<maho_ext_mcp::host_registry::HostMcpRegistry>>,
+    /// The host's registry, or one this factory keeps for every runtime it registers (each
+    /// session replacement registers the extension again).
+    registry: Arc<maho_ext_mcp::host_registry::HostMcpRegistry>,
+    /// No host registry was passed, so the sessions of this factory own `registry`.
+    session_owned: bool,
+}
+/// Upstream `shouldDisposeMcpService`: only a quit or a reload ends the factory-owned registry.
+fn registry_ends_with(event: &maho_ext_api::ExtensionEvent) -> bool {
+    matches!(
+        event,
+        maho_ext_api::ExtensionEvent::SessionShutdown(shutdown)
+            if matches!(
+                shutdown.reason,
+                maho_ext_api::SessionReason::Quit | maho_ext_api::SessionReason::Reload
+            )
+    )
 }
 /// Distinct lease owner per session service on a host-shared registry (senpi passes the
 /// `McpService` instance itself as the owner).
@@ -1435,13 +1490,7 @@ impl Extension for Mcp {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let owner = NEXT_MCP_OWNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (registry, session_owned) = match &self.shared_registry {
-            Some(registry) => (registry.clone(), false),
-            None => (
-                Arc::new(maho_ext_mcp::host_registry::HostMcpRegistry::default()),
-                true,
-            ),
-        };
+        let registry = self.registry.clone();
         let extension = maho_ext_mcp::index::McpExtension {
             registry: registry.clone(),
             owner,
@@ -1449,16 +1498,22 @@ impl Extension for Mcp {
         };
         let service = extension.register_with_service(api);
         // A host-shared registry outlives every session: the service's own shutdown detaches this
-        // owner's leases, and only a session-private registry is torn down with the session.
-        if session_owned {
+        // owner's leases. The factory's own registry is torn down when its sessions end (quit) or the
+        // runtime reloads, as upstream `shouldDisposeMcpService` disposes its service. A new, resumed
+        // or forked session re-attaches to the connections the replaced one released, as upstream's
+        // process-wide service keeps them, instead of closing and reconnecting every server.
+        if self.session_owned {
             api.on(
                 maho_ext_api::EventKind::SessionShutdown,
-                Arc::new(move |_, _| {
+                Arc::new(move |event, _| {
                     let registry = registry.clone();
+                    let dispose = registry_ends_with(event);
                     Box::pin(async move {
-                        registry.dispose().await.map_err(|error| {
-                            maho_ext_api::ExtensionFailure::new(error.to_string())
-                        })?;
+                        if dispose {
+                            registry.dispose().await.map_err(|error| {
+                                maho_ext_api::ExtensionFailure::new(error.to_string())
+                            })?;
+                        }
                         Ok(maho_ext_api::EventResult::None)
                     })
                 }),
@@ -1490,6 +1545,189 @@ impl Extension for Todo {
             }),
         }
         .register(api);
+    }
+}
+
+#[cfg(test)]
+mod mcp_registry_tests {
+    use maho_ext_api::{ExtensionEvent, SessionReason, SessionShutdownEvent};
+    use maho_ext_mcp::{
+        config_schema::McpServerConfig, connection::ServerConnection, log::McpLogger,
+    };
+    use std::sync::{Arc, Mutex};
+
+    fn shutdown(reason: SessionReason) -> ExtensionEvent {
+        ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+            reason,
+            target_session_file: None,
+            signal: None,
+            closed: false,
+        })
+    }
+
+    /// Attaches one connection that no runtime owns, so only a registry dispose removes it.
+    fn connect(binding: &super::McpRegistryBinding, dir: &std::path::Path) {
+        binding.registry.attach(
+            "key",
+            u64::MAX,
+            || {
+                ServerConnection::new(
+                    "server",
+                    McpServerConfig::default(),
+                    None,
+                    Arc::new(Mutex::new(
+                        McpLogger::new("server", dir, None).expect("logger"),
+                    )),
+                )
+            },
+            false,
+        );
+    }
+
+    /// The reloading factory over `binding`, with the widget channel's receiver the caller keeps open.
+    fn runtime_factory(
+        binding: &super::McpRegistryBinding,
+    ) -> (
+        maho_ext_host::runner::RuntimeFactory,
+        tokio::sync::mpsc::UnboundedReceiver<maho_interactive::interactive_extension_ui::UiRequest>,
+    ) {
+        let (widget_sender, widget_requests) = tokio::sync::mpsc::unbounded_channel();
+        let factory = super::reloading_runtime_factory(
+            widget_sender,
+            Arc::new(std::sync::OnceLock::new()),
+            binding.clone(),
+            Vec::new(),
+            true,
+            maho_ext_api::ExtensionSessionProfile::default(),
+        );
+        (factory, widget_requests)
+    }
+
+    fn context(root: &std::path::Path) -> maho_ext_api::ExtensionContext {
+        crate::cli::project_trust::project_trust_extension_context_with(
+            &root.to_string_lossy(),
+            &root.join("agent").to_string_lossy(),
+            maho_core::project_trust::AppMode::Interactive,
+            Arc::new(crate::cli::project_trust::ProjectTrustUi {
+                mode: maho_core::project_trust::AppMode::Interactive,
+                has_ui: false,
+                select: Arc::new(|_: &str, _: &[String]| None),
+                input: Arc::new(|_: &str, _: Option<&str>| None),
+            }),
+            false,
+        )
+    }
+
+    /// Upstream keeps its process-wide MCP service across a new, resumed or forked session and
+    /// disposes it only on quit or reload. Every runtime a session replacement rebuilds through the
+    /// reloading factory leases from the one registry the factory was given, and quit disposes it.
+    #[tokio::test]
+    async fn session_replacements_keep_one_registry_that_quit_disposes() {
+        let root = tempfile::tempdir().expect("project dir");
+        let binding = super::McpRegistryBinding::session_owned();
+        connect(&binding, root.path());
+        let (factory, _widget_requests) = runtime_factory(&binding);
+        let mut runner = factory(context(root.path()))
+            .await
+            .expect("startup runtime");
+        runner.set_runtime_factory(factory.clone());
+        for reason in [
+            SessionReason::New,
+            SessionReason::Resume,
+            SessionReason::Fork,
+        ] {
+            runner.emit(shutdown(reason)).await.expect("shutdown");
+            assert_eq!(binding.registry.size(), 1, "{reason:?} keeps the registry");
+            runner = runner
+                .recreate_with_context(context(root.path()))
+                .await
+                .expect("replacement runtime");
+        }
+        runner
+            .emit(shutdown(SessionReason::Quit))
+            .await
+            .expect("quit");
+        assert_eq!(
+            binding.registry.size(),
+            0,
+            "the replacement runtime's quit disposes the same registry"
+        );
+    }
+
+    /// A reload disposes the factory's registry, and the runtime it rebuilds leases from that same
+    /// registry again: a connection attached after the reload is the one the rebuilt runtime's
+    /// quit closes.
+    #[tokio::test]
+    async fn a_reloaded_runtime_keeps_leasing_from_the_registry_its_reload_disposed() {
+        let root = tempfile::tempdir().expect("project dir");
+        let binding = super::McpRegistryBinding::session_owned();
+        connect(&binding, root.path());
+        let (factory, _widget_requests) = runtime_factory(&binding);
+        let mut runner = factory(context(root.path()))
+            .await
+            .expect("startup runtime");
+        runner.set_runtime_factory(factory.clone());
+        runner
+            .emit(shutdown(SessionReason::Reload))
+            .await
+            .expect("reload");
+        assert_eq!(binding.registry.size(), 0, "reload disposes the registry");
+        let mut runner = runner
+            .recreate_with_context(context(root.path()))
+            .await
+            .expect("reloaded runtime");
+        connect(&binding, root.path());
+        assert_eq!(
+            binding.registry.size(),
+            1,
+            "the disposed registry accepts connections again"
+        );
+        runner
+            .emit(shutdown(SessionReason::Quit))
+            .await
+            .expect("quit");
+        assert_eq!(
+            binding.registry.size(),
+            0,
+            "the reloaded runtime's quit disposes the same registry"
+        );
+    }
+
+    /// senpi `resource-loader` `mcpRegistry`: a host-shared registry outlives every session of the
+    /// runtime leasing from it, so neither a quit nor a reload disposes it.
+    #[tokio::test]
+    async fn quit_and_reload_leave_a_host_shared_registry_open() {
+        let root = tempfile::tempdir().expect("project dir");
+        let binding = super::McpRegistryBinding::host_shared(Arc::default());
+        connect(&binding, root.path());
+        let (factory, _widget_requests) = runtime_factory(&binding);
+        for reason in [SessionReason::Reload, SessionReason::Quit] {
+            let mut runner = factory(context(root.path())).await.expect("runtime");
+            runner.emit(shutdown(reason)).await.expect("shutdown");
+            assert_eq!(
+                binding.registry.size(),
+                1,
+                "{reason:?} keeps the host registry"
+            );
+        }
+    }
+
+    #[test]
+    fn only_quit_and_reload_end_the_factory_registry() {
+        for (reason, ends) in [
+            (SessionReason::Startup, false),
+            (SessionReason::New, false),
+            (SessionReason::Resume, false),
+            (SessionReason::Fork, false),
+            (SessionReason::Quit, true),
+            (SessionReason::Reload, true),
+        ] {
+            assert_eq!(
+                super::registry_ends_with(&shutdown(reason)),
+                ends,
+                "{reason:?}"
+            );
+        }
     }
 }
 
@@ -1542,7 +1780,7 @@ mod mit_tests {
 
     #[test]
     fn mit_profile_mounts_the_mit_extensions_in_order() {
-        let paths: Vec<String> = super::mit_config_factories()
+        let paths: Vec<String> = super::mit_config_factories(false)
             .into_iter()
             .map(|factory| factory.path)
             .collect();

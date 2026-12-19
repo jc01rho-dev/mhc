@@ -124,7 +124,7 @@ pub fn tool_refusal(
             },
             _,
         ) => thread_tool_failure(
-            "host_unavailable",
+            "device_unavailable",
             format!(
                 "Nothing matched on the devices that answered; {} did not answer this listing round.",
                 labels(devices, device_names)
@@ -199,7 +199,7 @@ pub fn tool_refusal(
                 details_map.insert("answered".to_owned(), json!(answered));
             }
             thread_tool_failure(
-                "host_unavailable",
+                "device_unavailable",
                 format!(
                     "No device that answered{answered_clause} holds {what}; {}.",
                     outcomes.join(", and ")
@@ -217,7 +217,7 @@ pub fn tool_refusal(
             },
             _,
         ) => thread_tool_failure(
-            "host_unavailable",
+            "device_unavailable",
             format!(
                 "This device has no connection to the account's other devices, so {} could not be asked for {thread}.",
                 device_label(device, device_name)
@@ -240,7 +240,7 @@ pub fn tool_refusal(
                 "this device's service cannot make the single probe that would tell"
             };
             thread_tool_failure(
-                "host_unavailable",
+                "device_unavailable",
                 format!(
                     "{} does not list {thread}, and {why}, so whether it still holds that session is unknown.",
                     device_label(device, device_name)

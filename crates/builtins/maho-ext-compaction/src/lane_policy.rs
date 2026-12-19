@@ -58,54 +58,100 @@ impl CompactionLanePolicy {
         false
     }
 }
-/// Live `lanePolicy.disablesSenpiCompaction(ctx)`: reads the configured `compaction.model`
-/// override and the resolved `claudeSdkOauthProvider.resumeMode` from senpi's settings files.
-/// Settings are only touched when the active model belongs to the lane.
-///
-/// senpi#2848: the lane settings belong to the session cwd; a missing or relative one is an error, never hidden as
-/// an unreadable settings file (which would fail open to senpi's compaction).
-pub fn live_disables_senpi_compaction(
-    policy: &std::sync::Mutex<CompactionLanePolicy>,
-    context: &maho_ext_api::ExtensionContext,
-) -> Result<bool, maho_ext_api::ExtensionFailure> {
-    let provider = context.model.as_ref().map(|model| model.provider.as_str());
-    if provider
-        != Some(
-            maho_ext_anthropic_subscription::account_management::ANTHROPIC_SUBSCRIPTION_PROVIDER_ID,
-        )
+/// The anthropic-subscription settings blocks of one settings scope: the only keys
+/// `maho_ext_anthropic_subscription::settings::load` reads from the scope itself, so loading from
+/// them equals loading from the whole scope without cloning it.
+fn provider_blocks(settings: &maho_core::settings_manager::Settings) -> Value {
+    Value::Object(
+        [
+            "anthropicSubscriptionProvider",
+            "claudeSdkOauthProvider",
+            "contextFiles",
+        ]
+        .into_iter()
+        .filter_map(|key| {
+            settings
+                .get(key)
+                .map(|value| (key.to_owned(), value.clone()))
+        })
+        .collect(),
+    )
+}
+
+/// The variables of `vars` that `maho_ext_anthropic_subscription::settings::load` can read.
+fn provider_environment(
+    vars: impl IntoIterator<Item = (String, String)>,
+) -> std::collections::BTreeMap<String, String> {
+    vars.into_iter()
+        .filter(|(name, _)| {
+            name.starts_with(maho_ext_anthropic_subscription::settings::ENVIRONMENT_PREFIX)
+        })
+        .collect()
+}
+
+type LaneProviderSettings =
+    Result<maho_ext_anthropic_subscription::settings::ProviderSettings, String>;
+
+/// The resolved provider settings, with the environment read live on every call (only the
+/// settings files are cached by the snapshot), or the load error of either settings scope.
+fn provider_settings(
+    snapshot: &maho_core::settings_snapshot::SettingsSnapshot,
+) -> LaneProviderSettings {
+    if let Some(error) = snapshot
+        .global_settings_load_error()
+        .or(snapshot.project_settings_load_error())
     {
-        return Ok(false);
+        return Err(error.to_owned());
     }
-    let cwd = require_session_cwd(context)?;
-    let manager = maho_core::settings_manager::SettingsManager::create(
-        &cwd,
+    Ok(maho_ext_anthropic_subscription::settings::load(
+        &provider_blocks(snapshot.get_global()),
+        &provider_blocks(snapshot.get_project()),
+        &provider_environment(std::env::vars()),
+    ))
+}
+
+/// The settings `SettingsManager::create` would load for the session cwd.
+// PERF-DIVERGENCE(packages/coding-agent/src/core/settings-manager.ts): the lane checks run on
+// every MessageEnd, TurnEnd, AgentEnd, Context and BeforeAgentStart of an anthropic-subscription
+// session; they reuse the stamp-cached load instead of reading and parsing the settings each time.
+fn lane_settings(
+    context: &maho_ext_api::ExtensionContext,
+    cwd: &str,
+) -> std::sync::Arc<maho_core::settings_snapshot::SettingsSnapshot> {
+    maho_core::settings_snapshot::load_settings_snapshot(
+        cwd,
         &context.agent_dir.to_string_lossy(),
         &maho_core::config::home_dir(),
         (context.is_project_trusted_fn)(),
-    );
-    let compaction_model = manager
-        .get_value("compaction")
+    )
+}
+
+fn is_lane_provider(provider: Option<&str>) -> bool {
+    provider
+        == Some(
+            maho_ext_anthropic_subscription::account_management::ANTHROPIC_SUBSCRIPTION_PROVIDER_ID,
+        )
+}
+
+/// `settings` resolves [`provider_settings`] of `snapshot` once, and only when the policy reads it.
+fn disables_with(
+    policy: &std::sync::Mutex<CompactionLanePolicy>,
+    cwd: &str,
+    provider: Option<&str>,
+    snapshot: &maho_core::settings_snapshot::SettingsSnapshot,
+    settings: &std::cell::LazyCell<LaneProviderSettings, impl FnOnce() -> LaneProviderSettings>,
+) -> bool {
+    let compaction_model = snapshot
+        .get()
+        .get("compaction")
         .and_then(|compaction| compaction.get("model"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    Ok(policy
+        .and_then(Value::as_str);
+    policy
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .disables_senpi_compaction(&cwd, provider, compaction_model.as_deref(), |_| {
-            if let Some(error) = manager
-                .global_settings_load_error()
-                .or(manager.project_settings_load_error())
-            {
-                return Err(error.to_owned());
-            }
-            let environment: std::collections::BTreeMap<String, String> =
-                std::env::vars().collect();
-            let settings = maho_ext_anthropic_subscription::settings::load(
-                &Value::Object(manager.get_global().clone()),
-                &Value::Object(manager.get_project().clone()),
-                &environment,
-            );
-            Ok((
+        .disables_senpi_compaction(cwd, provider, compaction_model, |_| {
+            let settings = std::cell::LazyCell::force(settings).as_ref()?;
+            Ok::<_, &String>((
                 settings
                     .values
                     .get("resumeMode")
@@ -117,7 +163,45 @@ pub fn live_disables_senpi_compaction(
                     .and_then(Value::as_str)
                     .map(str::to_owned),
             ))
-        }))
+        })
+}
+
+fn append_only_with(settings: &LaneProviderSettings) -> bool {
+    settings.as_ref().is_ok_and(|settings| {
+        settings.values.get("resumeMode").and_then(Value::as_str) != Some("off")
+    })
+}
+
+/// Live `lanePolicy.disablesSenpiCompaction(ctx)`: reads the configured `compaction.model`
+/// override and the resolved `claudeSdkOauthProvider.resumeMode` from senpi's settings files.
+/// Settings are only touched when the active model belongs to the lane.
+///
+/// senpi#2848: the lane settings belong to the session cwd; a missing or relative one is an error, never hidden as
+/// an unreadable settings file (which would fail open to senpi's compaction).
+pub fn live_disables_senpi_compaction(
+    policy: &std::sync::Mutex<CompactionLanePolicy>,
+    context: &maho_ext_api::ExtensionContext,
+) -> Result<bool, maho_ext_api::ExtensionFailure> {
+    let provider = context.model.as_ref().map(|model| model.provider.as_str());
+    if !is_lane_provider(provider) {
+        return Ok(false);
+    }
+    let cwd = require_session_cwd(context)?;
+    let snapshot = lane_settings(context, &cwd);
+    let settings = std::cell::LazyCell::new(|| provider_settings(&snapshot));
+    Ok(disables_with(policy, &cwd, provider, &snapshot, &settings))
+}
+
+/// The error `live_disables_senpi_compaction` would return, without reading any settings: a
+/// lane session whose cwd is missing or relative. A caller that would discard a successful
+/// result anyway checks only this.
+pub fn live_lane_session_cwd_check(
+    context: &maho_ext_api::ExtensionContext,
+) -> Result<(), maho_ext_api::ExtensionFailure> {
+    if is_lane_provider(context.model.as_ref().map(|model| model.provider.as_str())) {
+        require_session_cwd(context)?;
+    }
+    Ok(())
 }
 
 /// lane-policy.ts `readProviderSettings`: `requireAnthropicSubscriptionCwd(cwd)` before any settings read.
@@ -131,36 +215,24 @@ fn require_session_cwd(
     .map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))
 }
 
-pub fn live_has_append_only_transcript(
+/// `(live_disables_senpi_compaction, has append-only transcript)` from one settings load. The
+/// transcript is append-only on the lane unless `resumeMode` resolves to `off`; an unreadable
+/// settings file counts as not append-only.
+pub fn live_context_lane_flags(
+    policy: &std::sync::Mutex<CompactionLanePolicy>,
     context: &maho_ext_api::ExtensionContext,
-) -> Result<bool, maho_ext_api::ExtensionFailure> {
+) -> Result<(bool, bool), maho_ext_api::ExtensionFailure> {
     let provider = context.model.as_ref().map(|model| model.provider.as_str());
-    if provider
-        != Some(
-            maho_ext_anthropic_subscription::account_management::ANTHROPIC_SUBSCRIPTION_PROVIDER_ID,
-        )
-    {
-        return Ok(false);
+    if !is_lane_provider(provider) {
+        return Ok((false, false));
     }
     let cwd = require_session_cwd(context)?;
-    let manager = maho_core::settings_manager::SettingsManager::create(
-        &cwd,
-        &context.agent_dir.to_string_lossy(),
-        &maho_core::config::home_dir(),
-        (context.is_project_trusted_fn)(),
-    );
-    if manager.global_settings_load_error().is_some()
-        || manager.project_settings_load_error().is_some()
-    {
-        return Ok(false);
-    }
-    let environment: std::collections::BTreeMap<String, String> = std::env::vars().collect();
-    let settings = maho_ext_anthropic_subscription::settings::load(
-        &Value::Object(manager.get_global().clone()),
-        &Value::Object(manager.get_project().clone()),
-        &environment,
-    );
-    Ok(settings.values.get("resumeMode").and_then(Value::as_str) != Some("off"))
+    let snapshot = lane_settings(context, &cwd);
+    let settings = std::cell::LazyCell::new(|| provider_settings(&snapshot));
+    Ok((
+        disables_with(policy, &cwd, provider, &snapshot, &settings),
+        append_only_with(&settings),
+    ))
 }
 pub const COLD_SEED_OVERFLOW_DIAGNOSTIC: &str = "claude_sdk_oauth_cold_seed_overflow";
 
@@ -316,6 +388,50 @@ mod tests {
         assert!(!is_cold_seed_overflow_message(
             &json!({"role":"user","diagnostics":[{"type":COLD_SEED_OVERFLOW_DIAGNOSTIC}]})
         ));
+    }
+
+    #[test]
+    fn provider_blocks_load_like_the_whole_scope() {
+        use serde_json::json;
+        let scopes = [
+            json!({}),
+            json!({"theme":"dark","anthropicSubscriptionProvider":{"resumeMode":"off","compactionOwner":"sdk"}}),
+            json!({"anthropicSubscriptionProvider":null,"claudeSdkOauthProvider":{"resumeMode":"auto","systemPromptMode":"full"}}),
+            json!({"claudeSdkOauthProvider":{"resumeMode":"bad"},"compaction":{"model":"x"}}),
+            json!({"contextFiles":{"agentDirOnly":true},"claudeSdkOauthProvider":{"compactionOwner":"sdk"}}),
+        ];
+        let environments: [std::collections::BTreeMap<String, String>; 3] = [
+            Default::default(),
+            [("SENPI_CLAUDE_SDK_OAUTH_RESUME".into(), "off".into())].into(),
+            [
+                ("SENPI_CLAUDE_SDK_OAUTH_COMPACTION_OWNER", "sdk"),
+                ("SENPI_CLAUDE_SDK_OAUTH_ENABLED", "true"),
+                ("SENPI_CLAUDE_SDK_OAUTH_SETTING_SOURCES", "user,project"),
+                ("CLAUDE_SDK_OAUTH_RESUME", "off"),
+                ("PATH", "/bin"),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .into(),
+        ];
+        for global in &scopes {
+            for project in &scopes {
+                for environment in &environments {
+                    let whole = maho_ext_anthropic_subscription::settings::load(
+                        global,
+                        project,
+                        environment,
+                    );
+                    let blocks = maho_ext_anthropic_subscription::settings::load(
+                        &provider_blocks(global.as_object().expect("object")),
+                        &provider_blocks(project.as_object().expect("object")),
+                        &provider_environment(environment.clone()),
+                    );
+                    assert_eq!(whole.values, blocks.values);
+                    assert_eq!(whole.prompt_mode_from_env, blocks.prompt_mode_from_env);
+                    assert_eq!(whole.resume_mode_source, blocks.resume_mode_source);
+                }
+            }
+        }
     }
 
     #[test]

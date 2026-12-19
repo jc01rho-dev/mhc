@@ -1,4 +1,5 @@
 //! Spec §5: binary lookup, running a formatter command, line counts, and sharing one run per path.
+use crate::detect::FormatterKind;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::future::Future;
@@ -7,6 +8,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::OnceCell;
 
 /// Result of formatting one file.
@@ -70,6 +72,29 @@ fn suffixes() -> Vec<String> {
     list
 }
 
+/// The first `directories` entry holding `program` with one of the executable suffixes.
+fn find_binary<I>(directories: I, program: &str) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    let suffixes = suffixes();
+    directories.into_iter().find_map(|directory| {
+        suffixes
+            .iter()
+            .map(|suffix| directory.join(format!("{program}{suffix}")))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+/// Aborts a task when dropped, so the stdin writer never outlives the run it feeds.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl Host {
     pub fn new(search_path: Option<Vec<PathBuf>>, home: Option<PathBuf>) -> Self {
         Self {
@@ -99,11 +124,21 @@ impl Host {
     }
 
     /// Project-local tool directories from `cwd` upwards (the LSP installer's bases), then `PATH`.
-    pub fn resolve_binary(&self, cwd: &Path, program: &str) -> Option<PathBuf> {
-        let mut directories: Vec<PathBuf> = cwd
-            .ancestors()
-            .flat_map(maho_lsp::config::additional_path_bases)
-            .collect();
+    /// The project-local directories belong to the checkout, so they are searched only when the
+    /// person trusts the project; otherwise only `PATH` (or the fixed search path) is used.
+    pub fn resolve_binary(
+        &self,
+        cwd: &Path,
+        program: &str,
+        project_trusted: bool,
+    ) -> Option<PathBuf> {
+        let mut directories: Vec<PathBuf> = if project_trusted {
+            cwd.ancestors()
+                .flat_map(maho_lsp::config::additional_path_bases)
+                .collect()
+        } else {
+            Vec::new()
+        };
         match &self.search_path {
             Some(paths) => directories.extend(paths.iter().cloned()),
             None => {
@@ -113,13 +148,15 @@ impl Host {
                 directories.extend(std::env::split_paths(&path));
             }
         }
-        let suffixes = suffixes();
-        directories.iter().find_map(|directory| {
-            suffixes
-                .iter()
-                .map(|suffix| directory.join(format!("{program}{suffix}")))
-                .find(|candidate| candidate.is_file())
-        })
+        find_binary(directories, program)
+    }
+
+    /// `program` in the process `PATH` entries alone, never a project-local tool directory.
+    pub fn resolve_on_process_path(program: &str) -> Option<PathBuf> {
+        let path: OsString = std::env::var_os("PATH")
+            .or_else(|| std::env::var_os("Path"))
+            .unwrap_or_default();
+        find_binary(std::env::split_paths(&path), program)
     }
 
     /// Runs `program args` in `cwd` with all stdio discarded; killed after `timeout`.
@@ -152,17 +189,63 @@ impl Host {
         }
     }
 
-    /// Spec §5 steps 2-5: the CLI formatter `program args file` on `file`.
+    /// Runs `program args` in `cwd` with `input` on stdin and stderr discarded; killed after
+    /// `timeout`. The exit code and stdout of a process that ended by itself; `None` when it could
+    /// not be spawned, ended on a signal or timed out.
+    pub async fn run_with_input(
+        &self,
+        program: &Path,
+        args: &[OsString],
+        cwd: &Path,
+        input: Vec<u8>,
+        timeout: Duration,
+    ) -> Option<(i32, Vec<u8>)> {
+        let mut command = command_for(program, args);
+        command
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        self.processes.fetch_add(1, Ordering::SeqCst);
+        let mut child = command.spawn().ok()?;
+        let mut stdin = child.stdin.take()?;
+        let mut stdout = child.stdout.take()?;
+        // Feeding stdin from its own task keeps a child that answers before it has read all of it
+        // from stalling on a full pipe; closing stdin at the end of the task is the end of input.
+        // The guard aborts that task when this run ends, times out or is cancelled.
+        let _writer = AbortOnDrop(tokio::spawn(async move {
+            let _ = stdin.write_all(&input).await;
+        }));
+        let exchange = async {
+            let mut output = Vec::new();
+            stdout.read_to_end(&mut output).await.ok()?;
+            let status = child.wait().await.ok()?;
+            Some((status, output))
+        };
+        match tokio::time::timeout(timeout, exchange).await {
+            Ok(Some((status, output))) => status.code().map(|code| (code, output)),
+            Ok(None) => None,
+            Err(_) => {
+                let _ = child.kill().await;
+                None
+            }
+        }
+    }
+
+    /// Spec §5 steps 2-5: the CLI formatter of `kind` (`program args file`) on `file`;
+    /// `project_trusted` as in [`Host::resolve_binary`].
     pub async fn format_with_cli(
         &self,
-        name: &str,
-        program: &str,
-        args: &[&str],
+        kind: FormatterKind,
         file: &Path,
         cwd: &Path,
         timeout: Duration,
+        project_trusted: bool,
     ) -> RunOutcome {
-        let Some(binary) = self.resolve_binary(cwd, program) else {
+        let (program, args) = kind.command();
+        let name = kind.name();
+        let Some(binary) = self.resolve_binary(cwd, program, project_trusted) else {
             return RunOutcome::Missing;
         };
         let Ok(before) = std::fs::read(file) else {

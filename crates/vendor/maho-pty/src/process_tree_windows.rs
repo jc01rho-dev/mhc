@@ -118,6 +118,11 @@ pub(crate) fn process_table() -> Vec<(u32, u32)> {
 /// whether `root` itself was terminated; descendants are terminated even when `root` had already
 /// exited, since they may still hold the console open.
 ///
+/// A forced stop signals the owned child before any CIM query: the identity lookup and the process
+/// listing can take seconds, and a caller's forced grace may expire with the child never signalled.
+/// Descendant cleanup is anchored on the root's recorded creation time, so it still runs after the
+/// root exits and never adopts a pid that was reused in the meantime.
+///
 /// A process counts as a child only if it was created no earlier than its parent, so a stale
 /// parent pid that now names a reused process never pulls an unrelated process into the tree.
 pub(crate) fn terminate_process_tree(root: u32) -> bool {

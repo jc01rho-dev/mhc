@@ -484,10 +484,12 @@ mod tests {
         file
     }
 
+    // A session path is absolute (`validate_profile_paths`); `/abc` keys as itself under the real `/`.
+    #[cfg(unix)]
     #[test]
     fn entry_file_name_is_the_first_16_hex_chars_of_the_path_sha256() {
-        let file = entry_file(Path::new("/d"), "abc");
-        assert_eq!(file, Path::new("/d/handover-parked/ba7816bf8f01cfea.json"));
+        let file = entry_file(Path::new("/d"), "/abc");
+        assert_eq!(file, Path::new("/d/handover-parked/aaaea3613df9f409.json"));
     }
 
     #[tokio::test]

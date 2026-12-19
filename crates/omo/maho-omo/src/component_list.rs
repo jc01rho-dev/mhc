@@ -61,7 +61,7 @@ pub struct OmoComponentOptions {
     pub env: BTreeMap<String, String>,
     pub facts_read_only_bootstrap: bool,
     /// The engine side of the thread component: the wire to this device's session hosts and the session's
-    /// `pi.session`. The default binds neither, so the session-control tools answer `host_unavailable`.
+    /// `pi.session`. The default binds neither, so the session-control tools answer `device_unavailable`.
     pub thread_host: maho_omo_gateway::thread::native::NativeThreadHost,
 }
 

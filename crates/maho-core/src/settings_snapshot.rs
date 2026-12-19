@@ -1,10 +1,10 @@
-//! Stamp-cached read-only view of the settings that `SettingsManager::create` loads (mhc-only).
+//! Stamp-cached read-only view of what `SettingsManager::create` loads (mhc-only).
 //!
-//! Extension hooks that only read a setting on every prompt used to build a fresh
-//! `SettingsManager`, reading and parsing the global settings, the project settings and
+//! An extension hook that reads one setting on every prompt used to build a fresh
+//! `SettingsManager`, which reads and parses the global settings, the project settings and
 //! `state.json` each time. [`load_settings_snapshot`] keeps the last load per (cwd, agent dir,
-//! home dir, project trust) and reuses it while every file that load could have read keeps its
-//! modification time and length.
+//! home dir, project trust) and hands it out again while every file that load could have read
+//! keeps its modification time and length.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,8 @@ pub struct SettingsSnapshot {
     global: Settings,
     project: Settings,
     merged: Settings,
+    global_load_error: Option<String>,
+    project_load_error: Option<String>,
 }
 
 impl SettingsSnapshot {
@@ -45,6 +47,16 @@ impl SettingsSnapshot {
     pub fn get_todo_first_turn_plan_with_fallback(&self, fallback: &'static str) -> &'static str {
         todo_first_turn_plan_with_fallback(&self.merged, fallback)
     }
+
+    /// Same as `SettingsManager::global_settings_load_error`.
+    pub fn global_settings_load_error(&self) -> Option<&str> {
+        self.global_load_error.as_deref()
+    }
+
+    /// Same as `SettingsManager::project_settings_load_error`.
+    pub fn project_settings_load_error(&self) -> Option<&str> {
+        self.project_load_error.as_deref()
+    }
 }
 
 /// A file's modification time and length, or that it does not exist.
@@ -54,7 +66,7 @@ enum FileStamp {
     Present { modified: SystemTime, len: u64 },
 }
 
-/// `None` when the file cannot be stamped (an error other than not-found), so it is never cached.
+/// `None` when the file cannot be stamped (an error other than not-found), so it is never kept.
 fn file_stamp(path: &Path) -> Option<FileStamp> {
     match std::fs::metadata(path) {
         Ok(metadata) => Some(FileStamp::Present {
@@ -95,6 +107,19 @@ fn source_files(cwd: &str, agent_dir: &str, home_dir: &str, project_trusted: boo
     files
 }
 
+/// The stamps of every [`source_files`] entry, or `None` when one cannot be stamped.
+fn source_stamps(
+    cwd: &str,
+    agent_dir: &str,
+    home_dir: &str,
+    project_trusted: bool,
+) -> Option<Vec<(PathBuf, FileStamp)>> {
+    source_files(cwd, agent_dir, home_dir, project_trusted)
+        .into_iter()
+        .map(|path| file_stamp(&path).map(|stamp| (path, stamp)))
+        .collect()
+}
+
 /// A file modified this close to the load could be rewritten again within the same timestamp
 /// tick with the same length; such a load is not kept.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -114,6 +139,10 @@ type StampedSnapshot = (Vec<(PathBuf, FileStamp)>, Arc<SettingsSnapshot>);
 static SNAPSHOTS: LazyLock<Mutex<HashMap<SnapshotKey, StampedSnapshot>>> =
     LazyLock::new(Default::default);
 
+/// Distinct (cwd, agent dir, home dir, trust) loads kept at once; a long-running process that
+/// visits more working directories starts the cache over instead of growing it.
+const MAX_SNAPSHOTS: usize = 64;
+
 /// The settings `SettingsManager::create(cwd, agent_dir, home_dir, project_trusted)` would load.
 /// The files are read and parsed again only when one of them changed since the last load.
 // PERF-DIVERGENCE(packages/coding-agent/src/core/settings-manager.ts): per-prompt extension hooks
@@ -125,11 +154,21 @@ pub fn load_settings_snapshot(
     home_dir: &str,
     project_trusted: bool,
 ) -> Arc<SettingsSnapshot> {
+    load_settings_snapshot_with(cwd, agent_dir, home_dir, project_trusted, || {
+        SettingsManager::create(cwd, agent_dir, home_dir, project_trusted)
+    })
+}
+
+/// [`load_settings_snapshot`] with the read itself supplied by `create`.
+fn load_settings_snapshot_with(
+    cwd: &str,
+    agent_dir: &str,
+    home_dir: &str,
+    project_trusted: bool,
+    create: impl FnOnce() -> SettingsManager,
+) -> Arc<SettingsSnapshot> {
     let started = SystemTime::now();
-    let stamps = source_files(cwd, agent_dir, home_dir, project_trusted)
-        .into_iter()
-        .map(|path| file_stamp(&path).map(|stamp| (path, stamp)))
-        .collect::<Option<Vec<_>>>();
+    let stamps = source_stamps(cwd, agent_dir, home_dir, project_trusted);
     let key = (
         cwd.to_owned(),
         agent_dir.to_owned(),
@@ -145,15 +184,26 @@ pub fn load_settings_snapshot(
             return Arc::clone(snapshot);
         }
     }
-    let manager = SettingsManager::create(cwd, agent_dir, home_dir, project_trusted);
+    let manager = create();
     let snapshot = Arc::new(SettingsSnapshot {
         global: manager.get_global().clone(),
         project: manager.get_project().clone(),
         merged: manager.get().clone(),
+        global_load_error: manager.global_settings_load_error().map(str::to_owned),
+        project_load_error: manager.project_settings_load_error().map(str::to_owned),
     });
+    // A failed load is never kept: a lock or read error need not recur with unchanged stamps.
+    let loaded = snapshot.global_load_error.is_none() && snapshot.project_load_error.is_none();
+    // A file created, replaced or removed while the load ran leaves stamps that no longer match the
+    // ones taken before it: the read may have seen either state, so it is not kept under either.
+    let unchanged =
+        stamps.is_some() && source_stamps(cwd, agent_dir, home_dir, project_trusted) == stamps;
     let mut cache = SNAPSHOTS.lock().unwrap_or_else(PoisonError::into_inner);
-    match stamps.filter(|stamps| settled(stamps, started)) {
+    match stamps.filter(|stamps| loaded && unchanged && settled(stamps, started)) {
         Some(stamps) => {
+            if cache.len() >= MAX_SNAPSHOTS && !cache.contains_key(&key) {
+                cache.clear();
+            }
             cache.insert(key, (stamps, Arc::clone(&snapshot)));
         }
         None => {
@@ -179,16 +229,16 @@ mod tests {
     #[test]
     fn a_snapshot_is_reused_until_a_settings_file_changes() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let agent = tmp.path().join("agent");
+        let agent_dir = tmp.path().join("agent");
         let project = tmp.path().join("project");
         let project_config = project.join(crate::config::config_dir_name());
-        std::fs::create_dir_all(&agent).expect("mkdir agent");
+        std::fs::create_dir_all(&agent_dir).expect("mkdir agent");
         std::fs::create_dir_all(&project_config).expect("mkdir project");
         let home = tmp.path().to_string_lossy().into_owned();
         let cwd = project.to_string_lossy().into_owned();
-        let agent = agent.to_string_lossy().into_owned();
+        let agent = agent_dir.to_string_lossy().into_owned();
         let global = Path::new(&agent).join("settings.json");
-        write_aged(&global, r#"{"promptPreset":"auto"}"#, 60);
+        write_aged(&global, r#"{"theme":"dark"}"#, 60);
         write_aged(
             &project_config.join("settings.json"),
             r#"{"todo":{"firstTurnPlan":"off"}}"#,
@@ -196,7 +246,8 @@ mod tests {
         );
 
         let first = load_settings_snapshot(&cwd, &agent, &home, true);
-        assert_eq!(first.get_global()["promptPreset"], "auto");
+        assert_eq!(first.get_global()["theme"], "dark");
+        assert_eq!(first.get()["todo"]["firstTurnPlan"], "off");
         assert_eq!(first.get_todo_first_turn_plan(), "off");
         let fresh = SettingsManager::create(&cwd, &agent, &home, true);
         assert_eq!(first.get(), fresh.get());
@@ -206,13 +257,50 @@ mod tests {
             &load_settings_snapshot(&cwd, &agent, &home, true)
         ));
 
-        write_aged(&global, r#"{"promptPreset":"gpt-5.5"}"#, 30);
+        write_aged(&global, r#"{"theme":"light"}"#, 30);
         let edited = load_settings_snapshot(&cwd, &agent, &home, true);
-        assert_eq!(edited.get_global()["promptPreset"], "gpt-5.5");
+        assert_eq!(edited.get_global()["theme"], "light");
 
         let untrusted = load_settings_snapshot(&cwd, &agent, &home, false);
         assert!(untrusted.get_project().is_empty());
+        assert!(untrusted.get().get("todo").is_none());
         assert_eq!(untrusted.get_todo_first_turn_plan(), "force");
+    }
+
+    #[test]
+    fn a_failed_load_reports_its_error_and_is_not_kept() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent = tmp.path().to_string_lossy().into_owned();
+        write_aged(&tmp.path().join("settings.json"), "{ not json }", 60);
+        let first = load_settings_snapshot(&agent, &agent, &agent, false);
+        let fresh = SettingsManager::create(&agent, &agent, &agent, false);
+        assert!(first.global_settings_load_error().is_some());
+        assert_eq!(
+            first.global_settings_load_error(),
+            fresh.global_settings_load_error()
+        );
+        assert_eq!(
+            first.project_settings_load_error(),
+            fresh.project_settings_load_error()
+        );
+        assert_eq!(first.get(), fresh.get());
+        let second = load_settings_snapshot(&agent, &agent, &agent, false);
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn a_file_created_during_the_load_is_not_kept_under_its_absent_stamp() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent = tmp.path().to_string_lossy().into_owned();
+        let settings = tmp.path().join("settings.json");
+        let during = load_settings_snapshot_with(&agent, &agent, &agent, false, || {
+            write_aged(&settings, r#"{"theme":"dark"}"#, 60);
+            SettingsManager::create(&agent, &agent, &agent, false)
+        });
+        assert_eq!(during.get()["theme"], "dark");
+        std::fs::remove_file(&settings).expect("remove settings");
+        let removed = load_settings_snapshot(&agent, &agent, &agent, false);
+        assert!(removed.get().get("theme").is_none());
     }
 
     #[test]

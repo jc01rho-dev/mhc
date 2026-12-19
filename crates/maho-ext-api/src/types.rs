@@ -1530,6 +1530,8 @@ pub struct ForkProvenance {
     pub parent_session: String,
     pub inherited_through_entry_id: Option<String>,
 }
+/// A keep predicate over an entry's resident form (`SessionManager::for_each_entry_where`).
+pub type SessionEntryFilter<'a> = dyn Fn(&JsonValue) -> bool + 'a;
 pub trait SessionManager: ToolSessionManager {
     fn get_session_dir(&self) -> Option<PathBuf> {
         None
@@ -1553,6 +1555,23 @@ pub trait SessionManager: ToolSessionManager {
     /// own visit, so a full scan never holds a copy of the whole history.
     fn for_each_entry(&self, visit: &mut dyn FnMut(SessionEntry)) {
         self.get_entries().into_iter().for_each(visit);
+    }
+    /// Visits the entries of `for_each_entry()` that `keep` accepts, in order. Hosts call `keep` on
+    /// an entry's resident form before materializing it, so rejected entries are never copied. In
+    /// that form a large string may be a resident token (the session resident store replaces a
+    /// string of 32 KiB and more with a content-hash token): `keep` must read only short
+    /// identifying fields (`type`, `customType`, `message.role`), or also accept every entry that
+    /// holds a token when it inspects content.
+    fn for_each_entry_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        visit: &mut dyn FnMut(SessionEntry),
+    ) {
+        self.for_each_entry(&mut |entry| {
+            if keep(&entry.data) {
+                visit(entry);
+            }
+        });
     }
     /// senpi `buildSessionContext().messages`: the LLM-facing messages from the current leaf, or
     /// `None` when the host cannot build them and the caller should project `get_entries()` itself.
@@ -3787,6 +3806,103 @@ pub enum ContextEventSource {
     Agent,
     Projection,
 }
+
+/// Computes the entry stamps of the messages a Context event started with.
+pub type ContextEntryIdSource = Arc<dyn Fn(&[AgentMessage]) -> Vec<Option<String>> + Send + Sync>;
+
+/// senpi's request-local `SESSION_CONTEXT_ENTRY_ID` stamps of a Context event, computed on the
+/// first read instead of at dispatch.
+///
+/// A handler that replaces the messages drops the stamp of every position whose message changed;
+/// until a read, the superseded message lists are kept, and the first read replays those steps
+/// over the stamps of the original messages. A read therefore sees the stamps an eager stamp
+/// would have at that point.
+// PERF-DIVERGENCE(senpi agent-session.ts): upstream stamps each message in O(1) through a WeakMap;
+// the native stamp rebuilds the session context, so it is computed only when a handler reads it.
+#[derive(Clone, Default)]
+pub struct ContextEntryIds {
+    source: Option<ContextEntryIdSource>,
+    superseded: Vec<Vec<AgentMessage>>,
+    resolved: std::sync::OnceLock<Vec<Option<String>>>,
+}
+
+impl ContextEntryIds {
+    /// Stamps computed by `source` from the event's original messages on the first read.
+    pub fn lazy(source: ContextEntryIdSource) -> Self {
+        Self {
+            source: Some(source),
+            ..Self::default()
+        }
+    }
+
+    /// Fixed stamps, index-aligned with the event's original messages; missing positions are
+    /// unstamped.
+    pub fn new(entry_ids: Vec<Option<String>>) -> Self {
+        Self::lazy(Arc::new(move |_: &[AgentMessage]| entry_ids.clone()))
+    }
+
+    /// The stamps aligned with `messages`, which must be the event's current messages.
+    pub fn get(&self, messages: &[AgentMessage]) -> &[Option<String>] {
+        self.resolved.get_or_init(|| {
+            let original = self.superseded.first().map_or(messages, Vec::as_slice);
+            let mut entry_ids = self
+                .source
+                .as_ref()
+                .map_or_else(Vec::new, |source| source(original));
+            entry_ids.resize(original.len(), None);
+            for (index, previous) in self.superseded.iter().enumerate() {
+                let next = self
+                    .superseded
+                    .get(index + 1)
+                    .map_or(messages, Vec::as_slice);
+                entry_ids = realign_context_entry_ids(previous, &entry_ids, next);
+            }
+            entry_ids
+        })
+    }
+
+    /// Records that a handler replaced `previous` with `next`. The replaced lists are kept only
+    /// while a source still has to be replayed over them.
+    pub fn replace(&mut self, previous: Vec<AgentMessage>, next: &[AgentMessage]) {
+        match self.resolved.get_mut() {
+            Some(entry_ids) => {
+                *entry_ids = realign_context_entry_ids(&previous, entry_ids, next);
+                self.superseded = Vec::new();
+            }
+            None if self.source.is_some() => self.superseded.push(previous),
+            None => {}
+        }
+    }
+}
+
+impl fmt::Debug for ContextEntryIds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextEntryIds")
+            .field("has_source", &self.source.is_some())
+            .field("superseded", &self.superseded.len())
+            .field("resolved", &self.resolved.get())
+            .finish()
+    }
+}
+
+/// A stamp survives a replacement only where the message at its position is unchanged.
+fn realign_context_entry_ids(
+    previous: &[AgentMessage],
+    entry_ids: &[Option<String>],
+    next: &[AgentMessage],
+) -> Vec<Option<String>> {
+    next.iter()
+        .enumerate()
+        .map(|(index, message)| {
+            entry_ids
+                .get(index)
+                .cloned()
+                .flatten()
+                .filter(|_| previous.get(index) == Some(message))
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub enum ExtensionEvent {
     ProjectTrust {
@@ -3854,11 +3970,11 @@ pub enum ExtensionEvent {
         from_extension: Option<bool>,
     },
     /// `entry_ids` is senpi's request-local `SESSION_CONTEXT_ENTRY_ID` stamp as a typed side
-    /// channel: index-aligned with `messages`, `Some(id)` for a message projected from that session
-    /// entry. It is never written into message JSON.
+    /// channel: `entry_ids.get(messages)` is index-aligned with `messages`, `Some(id)` for a message
+    /// projected from that session entry. It is never written into message JSON.
     Context {
         messages: Vec<AgentMessage>,
-        entry_ids: Vec<Option<String>>,
+        entry_ids: ContextEntryIds,
         /// senpi `ContextEvent.source`: a prepared projection may not advance live agent state.
         source: ContextEventSource,
     },
@@ -5073,6 +5189,14 @@ pub trait ExtensionSessionActions: Send + Sync {
     fn refresh_tools(&self) -> Result<(), ExtensionFailure>;
     fn install_registered_tool(&self, _tool: RegisteredTool) -> Result<(), ExtensionFailure> {
         self.refresh_tools()
+    }
+    /// Installs several registrations at once; a session overrides it to settle the active set once for the
+    /// batch.
+    fn install_registered_tools(&self, tools: Vec<RegisteredTool>) -> Result<(), ExtensionFailure> {
+        for tool in tools {
+            self.install_registered_tool(tool)?;
+        }
+        Ok(())
     }
     fn register_removed_tool_hint(&self, name: &str, hint: &str) -> Result<(), ExtensionFailure>;
     fn register_lazy_tool_activator(
@@ -7000,6 +7124,73 @@ impl ExtensionApi {
         &mut self,
         definition: ToolDefinition,
     ) -> Result<(), ExtensionFailure> {
+        let tool = self.validate_registered_tool(definition)?;
+        self.install_staged_tools(vec![tool.clone()])?;
+        self.record_registered_tool(tool);
+        self.publish_tools();
+        Ok(())
+    }
+    /// `registerTool` for each definition in order, with one session install and one publication for the whole
+    /// batch: installing tool by tool re-resolved the active set and rebuilt the system prompt once per tool
+    /// (lat-input/mcp-batch-register). A definition that fails validation ends the batch after the ones before it
+    /// are installed and published, as the same sequence of single registrations would; when no definition is
+    /// valid, or the session install fails, nothing of the batch is recorded, installed or published.
+    pub fn try_register_tools_with_renderers<
+        TState: Default + Send + 'static,
+        TArgs: Clone + serde::de::DeserializeOwned + Send + 'static,
+    >(
+        &mut self,
+        tools: Vec<(ToolDefinition, Option<ToolRenderers<TState, TArgs>>)>,
+    ) -> Result<(), ExtensionFailure> {
+        let mut staged = Vec::with_capacity(tools.len());
+        let mut failure = None;
+        for (definition, renderers) in tools {
+            match self.validate_registered_tool(definition) {
+                Ok(tool) => staged.push((tool, renderers)),
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        if staged.is_empty() {
+            return failure.map_or(Ok(()), Err);
+        }
+        self.install_staged_tools(staged.iter().map(|(tool, _)| tool.clone()).collect())?;
+        for (tool, renderers) in staged {
+            let name = tool.definition.name.clone();
+            self.record_registered_tool(tool);
+            if let Some(renderers) = renderers {
+                let renderers = Arc::new(renderers);
+                self.registered.erased_tool_renderers.insert(
+                    name.clone(),
+                    erase_tool_renderers(Arc::clone(&renderers), self.cwd.clone()),
+                );
+                self.registered.tool_renderers.insert(name, renderers);
+            }
+        }
+        self.publish_tools();
+        failure.map_or(Ok(()), Err)
+    }
+    /// Hands staged tools to the bound session, if any.
+    fn install_staged_tools(&self, tools: Vec<RegisteredTool>) -> Result<(), ExtensionFailure> {
+        let actions = self
+            .runtime
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session_actions
+            .clone();
+        match actions {
+            Some(actions) => actions.install_registered_tools(tools),
+            None => Ok(()),
+        }
+    }
+    /// Validates `definition` against this extension and resolves its source; changes nothing.
+    fn validate_registered_tool(
+        &self,
+        definition: ToolDefinition,
+    ) -> Result<RegisteredTool, ExtensionFailure> {
         self.runtime.assert_active()?;
         if definition.name == "tool_search" && self.registered.source_info.source != "builtin" {
             return Err(ExtensionFailure::new(
@@ -7016,7 +7207,15 @@ impl ExtensionApi {
         if source_info.path.is_empty() {
             source_info.path = self.registered.identity.path.clone();
         }
-        let key = (source_info.path.clone(), definition.name.clone());
+        Ok(RegisteredTool {
+            definition,
+            source_info,
+        })
+    }
+    /// Records an installed tool in this extension's tool list, replacing the executor and renderers a previous
+    /// registration of the same name left.
+    fn record_registered_tool(&mut self, tool: RegisteredTool) {
+        let key = (tool.source_info.path.clone(), tool.definition.name.clone());
         let mut pending = self
             .runtime
             .registration_pending
@@ -7033,36 +7232,20 @@ impl ExtensionApi {
                 .remove(&key);
         }
         drop(pending);
-        self.registered.tool_renderers.remove(&definition.name);
+        self.registered.tool_renderers.remove(&tool.definition.name);
         self.registered
             .erased_tool_renderers
-            .remove(&definition.name);
-        let tool = RegisteredTool {
-            definition,
-            source_info,
-        };
+            .remove(&tool.definition.name);
         if let Some(existing) = self
             .registered
             .tools
             .iter_mut()
             .find(|t| t.definition.name == tool.definition.name)
         {
-            *existing = tool.clone();
+            *existing = tool;
         } else {
-            self.registered.tools.push(tool.clone());
+            self.registered.tools.push(tool);
         }
-        let actions = self
-            .runtime
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .session_actions
-            .clone();
-        if let Some(actions) = actions {
-            actions.install_registered_tool(tool)?;
-        }
-        self.publish_tools();
-        Ok(())
     }
     fn publish_tools(&self) {
         let mut pending = self
@@ -7919,6 +8102,15 @@ pub enum AgentSessionEvent {
     RetryFallbackExhausted {
         chain_key: String,
         last_error: String,
+    },
+    /// senpi `retry_fallback_unavailable` (senpi#8758): a usage limit or spent account ended the turn and no
+    /// fallback chain governs the model (none configured, an empty chain, or `modelFallback` off), so every later
+    /// turn fails the same way until the limit resets or the model changes. `reset_at` is the epoch ms the provider
+    /// named, when it named one.
+    RetryFallbackUnavailable {
+        model: String,
+        error: String,
+        reset_at: Option<u64>,
     },
     ServerFallbackAborted {
         from: String,
