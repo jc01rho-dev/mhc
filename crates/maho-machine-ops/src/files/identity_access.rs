@@ -20,6 +20,8 @@ use tokio::task_local;
 
 use crate::errors::{MachineOpError, OpErrorCode};
 use crate::files::bounded_realpath::is_missing_path_error;
+#[cfg(windows)]
+use crate::files::filesystem_answer::{FILESYSTEM_ANSWER_DEADLINE_MS, lookup_answered};
 use crate::files::identity_walk::{mounted_directory_aliases, path_equals};
 use crate::policy::filesystem::canonicalize_filesystem_path;
 
@@ -287,7 +289,6 @@ impl FileIdentity {
             index: info.ino(),
         })
     }
-
     #[cfg(not(unix))]
     pub(crate) fn from_metadata(_info: &std::fs::Metadata) -> Option<Self> {
         None
@@ -342,22 +343,24 @@ fn windows_identity_for_path(path: &Path) -> io::Result<FileIdentity> {
 #[cfg(windows)]
 async fn file_identity_of_path(path: &Path) -> Result<Option<FileIdentity>, MachineOpError> {
     let owned = path.to_path_buf();
-    let result = tokio::task::spawn_blocking(move || windows_identity_for_path(&owned))
-        .await
-        .map_err(|error| {
-            MachineOpError::new(
-                OpErrorCode::IoError,
-                format!("file identity lookup failed: {error}"),
-            )
-        })?;
-    match result {
-        Ok(identity) => Ok(Some(identity)),
-        Err(error)
+    let join = tokio::task::spawn_blocking(move || windows_identity_for_path(&owned));
+    let lookup = async move {
+        match join.await {
+            Ok(result) => result,
+            Err(error) => Err(io::Error::other(format!(
+                "file identity lookup failed: {error}"
+            ))),
+        }
+    };
+    match lookup_answered(lookup, path, None, FILESYSTEM_ANSWER_DEADLINE_MS).await {
+        Ok(Ok(identity)) => Ok(Some(identity)),
+        Ok(Err(error))
             if is_missing_path_error(&error) || error.kind() == io::ErrorKind::PermissionDenied =>
         {
             Ok(None)
         }
-        Err(error) => Err(error.into()),
+        Ok(Err(error)) => Err(error.into()),
+        Err(error) => Err(error),
     }
 }
 
