@@ -38,7 +38,8 @@ pub struct SessionPolicy {
 
 /// The exclusion entries of `effect_tools = "deny"`: exactly the effect set a memory-write-denied
 /// session also loses (maho-omo-memory `MEMORY_WRITE_DENY_EXCLUDED_TOOL_NAMES`, then the
-/// `task_*`/`team_*` families as `prefix*` patterns), without the memory write tools.
+/// `task_*`/`team_*`/`thread_*`/`desktop_*` families as `prefix*` patterns), without the memory
+/// write tools.
 pub fn effect_tools_deny_exclusions() -> Vec<String> {
     use maho_omo_memory::write_policy::{
         MEMORY_WRITE_DENY_EXCLUDED_TOOL_NAMES, MEMORY_WRITE_DENY_EXCLUDED_TOOL_PREFIXES,
@@ -399,6 +400,9 @@ mod tests {
             "workpool",
             "task_*",
             "team_*",
+            "thread_*",
+            "desktop_*",
+            "onboarding_memory_apply",
         ] {
             assert!(policy.excluded_tool_names().contains(entry), "{entry}");
         }
@@ -538,6 +542,9 @@ mod tests {
             "workpool",
             "task_*",
             "team_*",
+            "thread_*",
+            "desktop_*",
+            "computer_actions",
             "edit",
             "write",
         ] {
@@ -703,5 +710,87 @@ mod tests {
             None,
             "only a bound restrictive runtime checks"
         );
+    }
+
+    /// The host open hands the policy only the `custom` entries; resolution, binding counts, the
+    /// binding requirement and the newest identity are the same as over the whole entry list.
+    #[test]
+    fn open_policy_over_custom_entries_matches_the_whole_history() {
+        let message = json!({"type":"message","message":{"role":"user","content":"hi"}});
+        let lookalike = json!({
+            "type": "custom_message",
+            "customType": maho_omo_memory::binding::MEMORY_BINDING_CUSTOM_TYPE,
+            "data": {"identity": "c", "memoryWrite": "deny"},
+        });
+        let policy_lookalike = json!({
+            "type": "custom_message",
+            "customType": SESSION_POLICY_CUSTOM_TYPE,
+            "data": {"effectTools": "deny", "toolsExclude": ["grep"]},
+        });
+        let binding_type = maho_omo_memory::binding::MEMORY_BINDING_CUSTOM_TYPE;
+        let histories = [
+            vec![message.clone(), lookalike.clone()],
+            vec![
+                custom(
+                    SESSION_POLICY_CUSTOM_TYPE,
+                    json!({"memoryWrite": "deny", "toolsExclude": ["bash"]}),
+                ),
+                message.clone(),
+                custom(
+                    binding_type,
+                    json!({"identity": "a", "memoryWrite": "deny"}),
+                ),
+                lookalike.clone(),
+                custom(binding_type, json!({"identity": "b"})),
+                policy_lookalike.clone(),
+            ],
+            vec![
+                custom(binding_type, json!({"identity": "a"})),
+                message.clone(),
+                custom(SESSION_POLICY_CUSTOM_TYPE, json!({"effectTools": "deny"})),
+                lookalike,
+                custom(
+                    binding_type,
+                    json!({"identity": "b", "memoryWrite": "deny"}),
+                ),
+                custom("other", json!({"memoryWrite": "deny"})),
+                policy_lookalike,
+                message,
+            ],
+        ];
+        let contexts = [
+            context(&[]),
+            context(&[(MEMORY_WRITE_CONTEXT_KEY, "deny")]),
+            context(&[(EFFECT_TOOLS_CONTEXT_KEY, "deny")]),
+            context(&[(TOOLS_EXCLUDE_CONTEXT_KEY, "bash,grep")]),
+        ];
+        for history in &histories {
+            let custom_only: Vec<Value> = history
+                .iter()
+                .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("custom"))
+                .cloned()
+                .collect();
+            assert_eq!(
+                memory_binding_count(&custom_only),
+                memory_binding_count(history)
+            );
+            assert_eq!(
+                bound_memory_identity(&custom_only),
+                bound_memory_identity(history)
+            );
+            for context in &contexts {
+                let whole = SessionPolicy::resolve(context, history).expect("resolve whole");
+                assert_eq!(
+                    SessionPolicy::resolve(context, &custom_only).expect("resolve custom"),
+                    whole
+                );
+                for before in 0..=memory_binding_count(history) {
+                    assert_eq!(
+                        bound_memory_write_denied(before, &custom_only),
+                        bound_memory_write_denied(before, history)
+                    );
+                }
+            }
+        }
     }
 }

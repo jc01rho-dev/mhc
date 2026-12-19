@@ -81,9 +81,8 @@ fn gpt_6_2_astra_is_the_astra_tier_and_gpt_6_2_sol_is_not() {
 #[test]
 fn deep_gpt_6_2_lanes_resolve_only_their_exact_model() {
     for (category, model, variant) in [
-        ("ultrabrain", "gpt-6.2-astra", "max"),
-        ("deep-high", "gpt-6.2-astra", "high"),
-        ("deep-low", "gpt-6.2-sol", "medium"),
+        ("ultrabrain", "gpt-6.3-astra", "max"),
+        ("deep", "gpt-6.3-astra", "medium"),
     ] {
         let registry = [
             format!("chatgpt-subscription/{model}"),
@@ -100,6 +99,23 @@ fn deep_gpt_6_2_lanes_resolve_only_their_exact_model() {
 }
 
 #[test]
+fn deep_gpt_lanes_fall_back_to_gpt_6_2_astra_when_gpt_6_3_is_absent() {
+    for (category, variant) in [("ultrabrain", "max"), ("deep", "medium")] {
+        let registry = [
+            "chatgpt-subscription/gpt-6.2-astra".to_string(),
+            "chatgpt-subscription/gpt-6-astra".to_string(),
+            "openai/gpt-6.1-sol".to_string(),
+        ];
+        let refs: Vec<&str> = registry.iter().map(String::as_str).collect();
+        assert_eq!(
+            model_and_variant(resolve_category(category, &refs)),
+            pair("chatgpt-subscription/gpt-6.2-astra", variant),
+            "{category}"
+        );
+    }
+}
+
+#[test]
 fn deep_gpt_6_2_lanes_find_no_rung_on_older_gpt_and_copilot_models() {
     let registry = [
         "openai/gpt-6-astra",
@@ -107,7 +123,7 @@ fn deep_gpt_6_2_lanes_find_no_rung_on_older_gpt_and_copilot_models() {
         "openai/gpt-5.6-sol",
         "github-copilot/gpt-6-astra",
     ];
-    for category in ["ultrabrain", "deep-high", "deep-low"] {
+    for category in ["ultrabrain", "deep"] {
         assert_eq!(
             resolve_category(category, &registry),
             Some(ModelResolutionResult {

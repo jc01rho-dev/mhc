@@ -67,6 +67,8 @@ pub const KNOWN_MODELS: &[(&str, &[&str])] = &[
             "gpt-6-sol-fast",
             "gpt-6.1-sol",
             "gpt-6.1-sol-fast",
+            "gpt-6.3-astra",
+            "gpt-6.3-astra-fast",
         ],
     ),
     (
@@ -160,6 +162,8 @@ pub const KNOWN_MODELS: &[(&str, &[&str])] = &[
             "gpt-6-sol-fast",
             "gpt-6.1-sol",
             "gpt-6.1-sol-fast",
+            "gpt-6.3-astra",
+            "gpt-6.3-astra-fast",
         ],
     ),
     (
@@ -176,6 +180,8 @@ pub const KNOWN_MODELS: &[(&str, &[&str])] = &[
             "gpt-6-sol-fast",
             "gpt-6.1-sol",
             "gpt-6.1-sol-fast",
+            "gpt-6.3-astra",
+            "gpt-6.3-astra-fast",
         ],
     ),
     (
@@ -197,6 +203,7 @@ pub const KNOWN_MODELS: &[(&str, &[&str])] = &[
             "gpt-6-astra",
             "gpt-6-luna",
             "gpt-6-sol",
+            "gpt-6.3-astra",
             "grok-4.6",
             "kimi-k3",
         ],
@@ -242,6 +249,7 @@ pub const KNOWN_MODELS: &[(&str, &[&str])] = &[
             "gpt-6-astra",
             "gpt-6-sol",
             "gpt-6.1-sol",
+            "gpt-6.3-astra",
             "grok-4.6",
             "kimi-k3",
             "kimi-k3.1-pro",

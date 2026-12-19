@@ -76,7 +76,7 @@ pub async fn resolve_typed_device(
         Ok(listed) => listed,
         Err(reason) => {
             return Err(thread_tool_failure(
-                "host_unavailable",
+                "device_unavailable",
                 "This device's device service could not list the account's devices.",
                 "Retry when the device service is reachable.",
                 Some(json!({ "device": typed, "reason": reason })),
@@ -108,7 +108,7 @@ pub async fn target_device(
         .await
         .map_err(|reason| {
             thread_tool_failure(
-                "host_unavailable",
+                "device_unavailable",
                 "This device's device service could not list the account's devices.",
                 "Retry when the device service is reachable.",
                 Some(json!({ "device": text, "reason": reason })),

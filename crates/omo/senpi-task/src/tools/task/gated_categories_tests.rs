@@ -39,14 +39,12 @@ fn given_builtin_only_gated_category_when_listed_then_ultrabrain_carries_require
 }
 
 #[test]
-fn given_builtin_only_gated_category_when_listed_then_each_deep_lane_carries_its_own_annotation() {
-    let low = description_of("deep-low", &json!({}));
-    let high = description_of("deep-high", &json!({}));
-    assert!(low.contains("(requires gpt-6.2-sol)"));
-    assert!(low.contains(&required_annotation("deep-low")));
-    assert!(!low.contains("gpt-6-sol"));
-    assert!(high.contains("(requires gpt-6.2-astra)"));
-    assert!(high.contains(&required_annotation("deep-high")));
+fn given_builtin_only_gated_category_when_listed_then_deep_carries_its_required_annotation() {
+    let deep = description_of("deep", &json!({}));
+    assert!(deep.contains("(requires gpt-6.3-astra or gpt-6.2-astra)"));
+    assert!(deep.contains(&required_annotation("deep")));
+    assert!(entry_for("deep-low", &json!({})).is_none());
+    assert!(entry_for("deep-high", &json!({})).is_none());
 }
 
 #[test]

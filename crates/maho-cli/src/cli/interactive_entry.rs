@@ -40,11 +40,13 @@ impl Component for RenderedMode {
     fn invalidate(&mut self) {}
 }
 
-/// Waker for parked actions: records that a parked future made progress so the main loop keeps
-/// polling it within the frame instead of waiting a full frame per await.
+/// Waker for the turn and parked actions: records that one made progress so the main loop keeps
+/// polling it within the frame instead of waiting a full frame per await, and ends the loop's
+/// input wait so the progress is polled at once.
 #[derive(Default)]
 struct ParkedWake {
     woken: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
 }
 impl std::task::Wake for ParkedWake {
     fn wake(self: Arc<Self>) {
@@ -52,6 +54,40 @@ impl std::task::Wake for ParkedWake {
     }
     fn wake_by_ref(self: &Arc<Self>) {
         self.woken.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+}
+
+/// The frame loop's stdin wait as a runtime await. A blocking `poll(2)` on stdin parks the
+/// current-thread runtime for the whole wait, so a turn's await on a blocking-pool job, a spawned
+/// task or a timer only resumed at the next frame, one frame (or one idle interval) per await.
+/// Awaiting stdin readiness instead lets those complete during the wait, and the caller ends the
+/// wait as soon as the work it polls is woken: senpi's event loop runs a settled promise at once.
+#[cfg(unix)]
+struct InputWait(tokio::io::unix::AsyncFd<std::os::fd::RawFd>);
+#[cfg(unix)]
+impl InputWait {
+    /// `None` when stdin cannot join the runtime's reactor; the loop then blocks in `pump`.
+    fn new() -> Option<Self> {
+        tokio::io::unix::AsyncFd::with_interest(0, tokio::io::Interest::READABLE)
+            .ok()
+            .map(Self)
+    }
+
+    /// Waits up to `wait_ms` for stdin. Readiness is edge-triggered, so bytes a read left behind
+    /// end the wait before it starts.
+    async fn wait(&self, wait_ms: u64) {
+        if wait_ms == 0 || maho_tui::terminal::stdin_has_input() {
+            return;
+        }
+        tokio::select! {
+            ready = self.0.readable() => {
+                if let Ok(mut guard) = ready {
+                    guard.clear_ready();
+                }
+            }
+            () = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
+        }
     }
 }
 
@@ -63,6 +99,23 @@ fn native_snapshots_if_lock_free<T, U>(
 ) -> Option<(T, U)> {
     let native = poll_now(native)?;
     Some((native, poll_now(patch)?))
+}
+
+fn frame_wait_ms(
+    shutdown_requested: bool,
+    had_parked_actions: bool,
+    animating: bool,
+    has_parked_actions: bool,
+    has_pending_autocomplete: bool,
+    frame_ms: u64,
+) -> u64 {
+    if shutdown_requested {
+        0
+    } else if had_parked_actions || animating || has_parked_actions || has_pending_autocomplete {
+        frame_ms
+    } else {
+        frame_ms.max(IDLE_POLL_INTERVAL_MS)
+    }
 }
 
 fn poll_now<T>(fut: impl std::future::Future<Output = T>) -> Option<T> {
@@ -314,6 +367,9 @@ pub async fn run(
     }
     screen.do_render(&mut terminal);
     mode.after_frame_written();
+    // Upstream defers one bounded prune of the bytecode cache this process chose past the first
+    // paint (#11389), so a large cache never delays the prompt.
+    crate::cli::pycache_prune::schedule_deferred_prune();
     // An installed fd is found with a local PATH/bin stat, so `@` mentions work from the first
     // keystroke; the background check below only re-installs the provider when it changes the path.
     let local_fd_path =
@@ -328,6 +384,8 @@ pub async fn run(
     // An input or terminal error here is deferred to the main loop's result, so the terminal is
     // still restored on the way out (a hangup shuts down like the main loop does).
     let mut binding_error: Option<String> = None;
+    #[cfg(unix)]
+    let input_wait = InputWait::new();
     {
         let binding = mode.start_extension_binding();
         tokio::pin!(binding);
@@ -368,7 +426,23 @@ pub async fn run(
             if screen.base_mut().take_due_render(now) {
                 screen.do_render(&mut terminal);
             }
-            match terminal.pump(screen.base().min_render_interval_ms()) {
+            // The binding's session_start handlers progress during the input wait and end it.
+            #[cfg(unix)]
+            let pumped = match &input_wait {
+                Some(input) => {
+                    let wait_ms = terminal.input_wait_ms(screen.base().min_render_interval_ms());
+                    tokio::select! {
+                        biased;
+                        () = &mut binding => break,
+                        () = input.wait(wait_ms) => {}
+                    }
+                    terminal.pump(0)
+                }
+                None => terminal.pump(screen.base().min_render_interval_ms()),
+            };
+            #[cfg(not(unix))]
+            let pumped = terminal.pump(screen.base().min_render_interval_ms());
+            match pumped {
                 Ok(()) => {}
                 Err(error) if error.is_hangup() => {
                     #[cfg(unix)]
@@ -651,7 +725,7 @@ pub async fn run(
             // senpi `createInteractiveTui`'s `wheelScrollLines` option.
             screen.set_fullscreen_wheel_scroll_lines(mode.fullscreen_wheel_scroll_lines());
             mode.poll_terminal_theme(&mut screen, &mut terminal);
-            mode.pump_turn().await;
+            mode.pump_turn_with(&parked_waker).await;
             // senpi#7494: keep OSC 7577 resume record in sync (session file may change on switch/new/resume).
             sync_resume(&mode, &mut resume_reporter, &mut last_resume_session_file, false);
             // senpi `showHardwareCursor` / `clearOnShrink` (re-applied on settings changes), the
@@ -706,6 +780,19 @@ pub async fn run(
             // once per frame cost one frame of stdin wait per await. Keep advancing it while its
             // waker fires (the runtime's timers and IO run at each yield), up to one frame of
             // budget, then paint and read input.
+            let frame_ms = screen.base().min_render_interval_ms();
+            let budget = std::time::Instant::now() + std::time::Duration::from_millis(frame_ms);
+            // Work that was parked when this frame painted may finish inside the loop below; the
+            // frame that shows its result has not been requested yet, so the wait keeps the frame
+            // cadence for it instead of the idle interval.
+            let had_parked_actions = mode.has_parked_actions();
+            while mode.has_parked_actions() && std::time::Instant::now() < budget {
+                tokio::task::yield_now().await;
+                if !parked_wake.woken.swap(false, std::sync::atomic::Ordering::SeqCst) { break; }
+                mode.poll_turn_with(&parked_waker);
+            }
+            // The wait is chosen after that loop, so an exit or a throttled frame its polls left is
+            // honoured.
             // While something on screen animates, keep the frame cadence. When nothing does, the
             // per-frame bookkeeping above (mode event drains, control-surface publishing, footer
             // polls, settings reads) is pure waste: wait for input up to a coarse idle interval
@@ -713,27 +800,50 @@ pub async fn run(
             // editor autocomplete (the `@` debounce or its fd walk) is polled by `drain_events`,
             // so it keeps the frame cadence too or its popup would trail the keystroke by up to
             // two idle intervals.
+            // An exit (`app.exit`, `/quit`) handled this frame ends the loop at its next check;
+            // waiting for input first held the exit for a whole idle interval.
             // A frame the throttle deferred (content changed within one frame interval of the last
             // paint) is due at a set time, like senpi's `scheduleRender` timer: the wait ends then,
             // or that paint would trail by a whole idle interval.
-            let frame_ms = screen.base().min_render_interval_ms();
-            let wait_ms = if mode.frame_is_animating()
-                || mode.has_parked_actions()
-                || mode.has_pending_autocomplete()
-            {
-                frame_ms
-            } else {
-                frame_ms.max(IDLE_POLL_INTERVAL_MS)
-            };
+            let wait_ms = frame_wait_ms(
+                mode.shutdown_requested,
+                had_parked_actions,
+                mode.frame_is_animating(),
+                mode.has_parked_actions(),
+                mode.has_pending_autocomplete(),
+                frame_ms,
+            );
             let wait_now = u64::try_from(clock.elapsed().as_millis()).map_err(|error| error.to_string())?;
             let wait_ms = screen.base().render_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms));
-            let budget = std::time::Instant::now() + std::time::Duration::from_millis(frame_ms);
-            while mode.has_parked_actions() && std::time::Instant::now() < budget {
-                tokio::task::yield_now().await;
-                if !parked_wake.woken.swap(false, std::sync::atomic::Ordering::SeqCst) { break; }
-                mode.poll_turn_with(&parked_waker);
-            }
-            match terminal.pump(wait_ms) {
+            #[cfg(unix)]
+            let pumped = match &input_wait {
+                Some(input) => {
+                    let (terminate, hangup) = &mut signals;
+                    let signalled = tokio::select! {
+                        biased;
+                        signalled = std::future::poll_fn(|context| {
+                            if terminate.poll_recv(context).is_ready() || hangup.poll_recv(context).is_ready() {
+                                std::task::Poll::Ready(true)
+                            } else {
+                                std::task::Poll::Pending
+                            }
+                        }) => signalled,
+                        () = parked_wake.notify.notified() => false,
+                        () = input.wait(terminal.input_wait_ms(wait_ms)) => false,
+                    };
+                    if signalled {
+                        crate::utils::shell::kill_tracked_detached_children();
+                        signal_exit = true;
+                        mode.shutdown_requested = true;
+                        break;
+                    }
+                    terminal.pump(0)
+                }
+                None => terminal.pump(wait_ms),
+            };
+            #[cfg(not(unix))]
+            let pumped = terminal.pump(wait_ms);
+            match pumped {
                 Ok(()) => {}
                 // The terminal closed without a SIGHUP reaching this process (the PTY master went
                 // away): shut down like the hangup signal instead of polling a dead stdin forever.
@@ -893,7 +1003,7 @@ fn update_notice(
 }
 
 fn release_url(tag: &str) -> String {
-    format!("https://github.com/Indosaram/mhc/releases/tag/{tag}")
+    format!("https://github.com/jc01rho-dev/mhc/releases/tag/{tag}")
 }
 
 /// The renderer the interactive loop draws into, with its mounted root and, in fullscreen, the
@@ -1211,6 +1321,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn release_url_points_at_our_repository() {
+        assert_eq!(
+            release_url("v2026.12.17-omomeow2"),
+            "https://github.com/jc01rho-dev/mhc/releases/tag/v2026.12.17-omomeow2"
+        );
+    }
+
+    #[test]
     fn active_session_cwd_names_the_folder_the_session_was_built_for() {
         let dir = tempfile::tempdir().expect("project");
         let session = theme_session(maho_core::settings_manager::Settings::default(), dir.path());
@@ -1471,5 +1589,54 @@ mod tests {
         let mut released = Some(reporter);
         clear_resume_record_on_exit(false, &mut released);
         assert!(!released.as_ref().expect("reporter").is_reporting());
+    }
+
+    #[test]
+    fn frame_wait_ms_chooses_zero_frame_or_idle_interval() {
+        assert_eq!(frame_wait_ms(true, false, false, false, false, 16), 0);
+        assert_eq!(frame_wait_ms(true, true, true, true, true, 16), 0);
+        assert_eq!(frame_wait_ms(false, true, false, false, false, 16), 16);
+        assert_eq!(frame_wait_ms(false, false, true, false, false, 16), 16);
+        assert_eq!(frame_wait_ms(false, false, false, true, false, 16), 16);
+        assert_eq!(frame_wait_ms(false, false, false, false, true, 16), 16);
+        assert_eq!(
+            frame_wait_ms(false, false, false, false, false, 16),
+            IDLE_POLL_INTERVAL_MS
+        );
+        let long_frame = IDLE_POLL_INTERVAL_MS + 50;
+        assert_eq!(
+            frame_wait_ms(false, false, false, false, false, long_frame),
+            long_frame
+        );
+    }
+
+    #[tokio::test]
+    async fn parked_wake_records_woken_and_notifies_waiter() {
+        use std::future::Future;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let wake = Arc::new(ParkedWake::default());
+        let waker = std::task::Waker::from(Arc::clone(&wake));
+        assert!(!wake.woken.load(Ordering::SeqCst));
+
+        waker.wake_by_ref();
+        assert!(wake.woken.load(Ordering::SeqCst));
+        tokio::time::timeout(std::time::Duration::from_secs(5), wake.notify.notified())
+            .await
+            .expect("stored wake permit resolves immediately");
+
+        wake.woken.store(false, Ordering::SeqCst);
+        let mut parked = std::pin::pin!(wake.notify.notified());
+        std::future::poll_fn(|cx| {
+            assert!(parked.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        waker.wake();
+        assert!(wake.woken.load(Ordering::SeqCst));
+        tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+            .await
+            .expect("waker notifies parked waiter");
     }
 }

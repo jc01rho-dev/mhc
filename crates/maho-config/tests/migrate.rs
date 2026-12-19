@@ -3,7 +3,7 @@ mod common;
 use common::Tree;
 use maho_config::migrate::lock::LockRecord;
 use maho_config::migrate::plans::{
-    CATEGORY_DEEP_SPLIT, CODEX_CONFIG_JSONC, HARNESS_NATIVE_RENAME, REASONING_UNIFICATION,
+    CATEGORY_DEEP_MERGE, CODEX_CONFIG_JSONC, HARNESS_NATIVE_RENAME, REASONING_UNIFICATION,
     SUBSCRIPTION_PROVIDER_RENAME, run_startup_migration_with,
 };
 use maho_config::migrate::transforms::provider_rename;
@@ -93,7 +93,7 @@ fn predicates_skip_plans_without_legacy_content() {
     assert_eq!(result.error, None);
     assert_eq!(read(&path)["_migrations"], json!([REASONING_UNIFICATION]));
     for id in [
-        CATEGORY_DEEP_SPLIT,
+        CATEGORY_DEEP_MERGE,
         HARNESS_NATIVE_RENAME,
         SUBSCRIPTION_PROVIDER_RENAME,
     ] {
@@ -112,14 +112,14 @@ fn legacy_names_are_rewritten_on_disk() {
     let t = Tree::new();
     let path = t.write(
         "home/.omo/omo.jsonc",
-        r#"{"categories": {"deep": {"model": "openai-codex/gpt-x"}}, "[senpi]": {"model_profile": "claude-sdk-oauth/m"},
+        r#"{"categories": {"deep-low": {"model": "openai-codex/gpt-x"}}, "[senpi]": {"model_profile": "claude-sdk-oauth/m"},
             "agents": {"a": {"model": "openai/gpt-x"}}}"#,
     );
     let result = run(&t, &t.home, process());
     assert_eq!(result.error, None, "{result:?}");
     let value = read(&path);
     assert_eq!(
-        value["categories"]["deep-low"]["model"],
+        value["categories"]["deep"]["model"],
         json!("chatgpt-subscription/gpt-x")
     );
     assert_eq!(
@@ -131,7 +131,7 @@ fn legacy_names_are_rewritten_on_disk() {
         value["_migrations"],
         json!([
             REASONING_UNIFICATION,
-            CATEGORY_DEEP_SPLIT,
+            CATEGORY_DEEP_MERGE,
             HARNESS_NATIVE_RENAME,
             SUBSCRIPTION_PROVIDER_RENAME
         ])

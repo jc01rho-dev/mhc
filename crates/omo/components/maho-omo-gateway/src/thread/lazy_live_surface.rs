@@ -44,7 +44,7 @@ impl LazyLiveThreadSurface {
                 }
                 Ok(surface)
             }
-            Err(_error) => Err(format!("host_unavailable:{}", self.socket)),
+            Err(_error) => Err(format!("device_unavailable:{}", self.socket)),
         }
     }
 
@@ -76,7 +76,7 @@ impl LazyLiveThreadSurface {
                 Box::pin(async move {
                     let Ok(surface) = handle.surface() else {
                         return ReleaseSessionReply::Failure {
-                            error: "host_unavailable".to_owned(),
+                            error: "device_unavailable".to_owned(),
                             error_data: None,
                         };
                     };
@@ -124,7 +124,7 @@ impl LazyHandle {
         if let Some(surface) = &self.loaded {
             return Ok(surface.clone());
         }
-        (*self.load)().map_err(|_| format!("host_unavailable:{}", self.socket))
+        (*self.load)().map_err(|_| format!("device_unavailable:{}", self.socket))
     }
 }
 
@@ -133,7 +133,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_failed_load_is_not_cached_and_reads_as_host_unavailable() {
+    fn a_failed_load_is_not_cached_and_reads_as_device_unavailable() {
         let attempts = Arc::new(Mutex::new(0));
         let lazy = LazyLiveThreadSurface::new(
             "/run/host.sock",
@@ -147,7 +147,7 @@ mod tests {
         );
         assert_eq!(
             lazy.surface().err().expect("failed"),
-            "host_unavailable:/run/host.sock"
+            "device_unavailable:/run/host.sock"
         );
         assert!(lazy.surface().is_err());
         assert_eq!(*attempts.lock().expect("attempts"), 2);

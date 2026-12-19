@@ -61,8 +61,13 @@ impl Extension for ContextEntryObserver {
         api.on_with_options(
             EventKind::Context,
             Arc::new(move |event, _| {
-                if let ExtensionEvent::Context { entry_ids, .. } = event {
-                    *recorded.lock().expect("lock") = entry_ids.clone();
+                if let ExtensionEvent::Context {
+                    messages,
+                    entry_ids,
+                    ..
+                } = event
+                {
+                    *recorded.lock().expect("lock") = entry_ids.get(messages).to_vec();
                 }
                 Box::pin(async { Ok(EventResult::None) })
             }),

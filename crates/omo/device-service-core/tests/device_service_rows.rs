@@ -28,6 +28,7 @@ impl SessionListClient for RecordingListClient {
                     incomplete: Vec::new(),
                     devices: json!({}),
                     complete: true,
+                    unlisted: None,
                 })
             }
         })

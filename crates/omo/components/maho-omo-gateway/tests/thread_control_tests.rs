@@ -193,7 +193,7 @@ fn component_in(
         caller_reply_senders: Arc::new(Vec::new),
 
         installed_engine_version: Some(Arc::new(|| {
-            Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
+            Some(maho_core::engine_build_identity::engine_version().to_owned())
         })),
         remote_thread_port: None,
         admit_intake: None,
@@ -408,7 +408,7 @@ fn controls_reach_the_thread_through_its_own_endpoint() {
 }
 
 #[test]
-fn without_a_host_every_control_answers_host_unavailable_as_data() {
+fn without_a_host_every_control_answers_device_unavailable_as_data() {
     let dir = tempfile::tempdir().expect("tempdir");
     let component = component(&dir, None, String::new());
     for (tool, args) in [
@@ -418,7 +418,7 @@ fn without_a_host_every_control_answers_host_unavailable_as_data() {
     ] {
         let answer = run(&component, tool, args);
         assert_eq!(
-            answer["error"]["code"], "host_unavailable",
+            answer["error"]["code"], "device_unavailable",
             "{tool}: {answer}"
         );
     }
@@ -449,7 +449,7 @@ impl RpcTransport for OpeningHost {
 }
 
 #[test]
-fn a_control_on_a_thread_still_opening_answers_host_unavailable_naming_the_thread() {
+fn a_control_on_a_thread_still_opening_answers_device_unavailable_naming_the_thread() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cwd = dir.path().to_string_lossy().into_owned();
     let surface: Arc<dyn ThreadHost> = Arc::new(LiveThreadSurface::new(LiveThreadSurfaceOptions {
@@ -476,7 +476,7 @@ fn a_control_on_a_thread_still_opening_answers_host_unavailable_naming_the_threa
     ] {
         let refused = run(&component, tool, args);
         assert_eq!(
-            refused["error"]["code"], "host_unavailable",
+            refused["error"]["code"], "device_unavailable",
             "{tool}: {refused}"
         );
         assert_eq!(
@@ -859,7 +859,7 @@ impl RpcTransport for MultiEndpointListTransport {
                 Err("thread RPC request timed out".to_owned())
             }
             ("/run/maho-test/t-dead.sock", "list_sessions") => {
-                Err("host_unavailable:/run/maho-test/t-dead.sock".to_owned())
+                Err("device_unavailable:/run/maho-test/t-dead.sock".to_owned())
             }
             _ => Ok(json!({
                 "type": "response",
@@ -1019,7 +1019,7 @@ fn thread_list_reports_engine_version_waiting_on_unnamed_archived_incomplete_and
         caller_reply_senders: Arc::new(Vec::new),
 
         installed_engine_version: Some(Arc::new(|| {
-            Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
+            Some(maho_core::engine_build_identity::engine_version().to_owned())
         })),
         remote_thread_port: None,
         admit_intake: None,
@@ -1294,11 +1294,11 @@ fn children_of_lists_only_the_threads_that_thread_opened_naming_its_opener() {
 }
 
 #[test]
-fn an_unreadable_ledger_answers_host_unavailable_for_children_of_and_a_close_limited_to_mine() {
+fn an_unreadable_ledger_answers_device_unavailable_for_children_of_and_a_close_limited_to_mine() {
     let (dir, host, component) = faux_device();
     break_ledger(&dir);
     let listed = run(&component, "thread_list", json!({ "children_of": BUILDER }));
-    assert_eq!(listed["error"]["code"], "host_unavailable", "{listed}");
+    assert_eq!(listed["error"]["code"], "device_unavailable", "{listed}");
     let whole = run(&component, "thread_list", json!({}));
     assert_eq!(whole["kind"], "ok", "{whole}");
     assert!(whole["parentage_error"].is_string(), "{whole}");
@@ -1308,7 +1308,7 @@ fn an_unreadable_ledger_answers_host_unavailable_for_children_of_and_a_close_lim
         "thread_close",
         json!({ "thread": "reviewer", "mine": true, "force": true }),
     );
-    assert_eq!(refused["error"]["code"], "host_unavailable", "{refused}");
+    assert_eq!(refused["error"]["code"], "device_unavailable", "{refused}");
     assert_eq!(refused["error"]["details"], json!({ "thread": REVIEWER }));
     assert!(host.sent("unload_session").is_empty());
 }

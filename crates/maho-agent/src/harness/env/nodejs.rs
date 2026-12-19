@@ -595,9 +595,8 @@ pub fn kill_windows_process_tree(pid: u32, taskkill_paths: &[String]) {
     use super::windows_process_probe as probe;
 
     let Some(rows) = super::windows_process_tree::list_windows_process_rows_sync(5000) else {
-        let args =
-            super::windows_process_tree::windows_tree_kill_args(pid, None, std::process::id());
-        run_taskkill(&args, taskkill_paths);
+        // Upstream #14727: an unreadable process list signals nothing. Recursive `/T` termination is
+        // never a fallback, because a recycled `ParentProcessId` would drag in an unrelated process.
         return;
     };
     let plan = super::windows_process_tree::windows_tree_kill_plan(&rows, pid, std::process::id());

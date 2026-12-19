@@ -202,7 +202,7 @@ fn variant_bearing_builtin_category_fallback_applies_variant() {
 }
 #[test]
 fn curated_agent_fallback_applies_its_reasoning_variant() {
-    let registry = Arc::new(Registry(json!({"provider":"openai","id":"gpt-6.2-astra"})));
+    let registry = Arc::new(Registry(json!({"provider":"openai","id":"gpt-6.3-astra"})));
     let agents = maho_omo_task::engine_runners::resolve_task_agents(&json!({}))
         .into_iter()
         .collect();
@@ -213,7 +213,7 @@ fn curated_agent_fallback_applies_its_reasoning_variant() {
         ..Default::default()
     })
     .expect("fallback");
-    assert_eq!(result.model, "openai/gpt-6.2-astra");
+    assert_eq!(result.model, "openai/gpt-6.3-astra");
     assert_eq!(result.variant.as_deref(), Some("xhigh"));
 }
 #[test]

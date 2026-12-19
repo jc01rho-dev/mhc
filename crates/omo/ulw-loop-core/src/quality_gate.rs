@@ -46,9 +46,10 @@ fn accepted_reviewers(surface: UlwLoopToolkitSurface, section: &str) -> &'static
         }
         (UlwLoopToolkitSurface::LazyCodex, "gateReview") => &[
             "lazycodex-gate-reviewer",
+            "category:deep",
+            // Legacy split names (#16620): gate evidence written before the merge still names them.
             "category:deep-high",
             "category:deep-low",
-            "category:deep",
             "category:unspecified-high",
             "category:unspecified-low",
             "main-session",
@@ -57,9 +58,10 @@ fn accepted_reviewers(surface: UlwLoopToolkitSurface, section: &str) -> &'static
             &["main-session", "omo-native-qa-executor"]
         }
         (UlwLoopToolkitSurface::OmoSenpi, "gateReview") => &[
+            "category:deep",
+            // Legacy split names (#16620): gate evidence written before the merge still names them.
             "category:deep-high",
             "category:deep-low",
-            "category:deep",
             "category:unspecified-high",
             "category:unspecified-low",
         ],

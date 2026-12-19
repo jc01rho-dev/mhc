@@ -60,7 +60,7 @@ fn unspecified_high_never_borrows_copilot_astra() {
 fn deep_lanes_take_no_copilot_gpt_rung() {
     let available_models = ["github-copilot/gpt-6-astra", "github-copilot/gpt-5.6-sol"];
 
-    for category in ["ultrabrain", "deep-high", "deep-low"] {
+    for category in ["ultrabrain", "deep"] {
         let resolved = resolve(
             &CATEGORY_MODEL_REQUIREMENTS[category].fallback_chain,
             &available_models,
@@ -159,21 +159,21 @@ fn copilot_is_never_included_in_a_gpt_5_6_xhigh_rung() {
 }
 
 #[test]
-fn momus_takes_native_gpt_6_2_astra_xhigh_and_passes_over_gpt_6_astra_on_every_lane() {
-    // omo a081fe1547: GPT-6 Astra is passed over on every lane; the native GPT-6.2
+fn momus_takes_native_gpt_6_3_astra_xhigh_and_passes_over_gpt_6_astra_on_every_lane() {
+    // omo a081fe1547: GPT-6 Astra is passed over on every lane; the native GPT-6.3
     // Astra xhigh rung wins.
     let result = resolve(
         &AGENT_MODEL_REQUIREMENTS["momus"].fallback_chain,
         &[
             "chatgpt-subscription/gpt-6-astra",
             "github-copilot/gpt-6-astra",
-            "chatgpt-subscription/gpt-6.2-astra",
+            "chatgpt-subscription/gpt-6.3-astra",
         ],
     );
 
     assert_eq!(
         result,
-        provider_fallback("chatgpt-subscription/gpt-6.2-astra", "xhigh")
+        provider_fallback("chatgpt-subscription/gpt-6.3-astra", "xhigh")
     );
 }
 
@@ -195,8 +195,7 @@ fn requirements_ignore_gpt_5_5_when_their_frontier_gpt_rungs_are_unavailable() {
     let cases = [
         ("hephaestus", &AGENT_MODEL_REQUIREMENTS["hephaestus"]),
         ("momus", &AGENT_MODEL_REQUIREMENTS["momus"]),
-        ("deep-low", &CATEGORY_MODEL_REQUIREMENTS["deep-low"]),
-        ("deep-high", &CATEGORY_MODEL_REQUIREMENTS["deep-high"]),
+        ("deep", &CATEGORY_MODEL_REQUIREMENTS["deep"]),
     ];
     for (name, requirement) in cases {
         let result = resolve(&requirement.fallback_chain, &["github-copilot/gpt-5.5"]);

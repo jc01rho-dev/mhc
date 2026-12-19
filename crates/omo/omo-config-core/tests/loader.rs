@@ -568,7 +568,7 @@ fn load_walks_user_and_project_configs_with_the_nearest_project_winning() {
     write_file(
         &format!("{work}/.omo/omo.jsonc"),
         r#"{
-            "categories": { "quick": { "model": "far-model", "tools": { "bash": true } }, "deep": { "model": "deep-model" } },
+            "categories": { "quick": { "model": "far-model", "tools": { "bash": true } }, "deep-low": { "model": "deep-model" } },
             "agents": { "reviewer": { "temperature": 0.3 } },
             "task": { "default_concurrency": 4, "wait": { "max_ms": 90000 } }
         }"#,
@@ -601,7 +601,7 @@ fn load_walks_user_and_project_configs_with_the_nearest_project_winning() {
     assert_eq!(result.diagnostics[0].kind, "deprecated-keys");
     assert_eq!(
         result.diagnostics[0].issue_paths,
-        vec!["categories.deep".to_string()]
+        vec!["categories.deep-low".to_string()]
     );
     assert_eq!(result.config["task"]["default_concurrency"], json!(7));
     assert_eq!(result.config["task"]["wait"]["default_ms"], json!(11000));
@@ -615,7 +615,7 @@ fn load_walks_user_and_project_configs_with_the_nearest_project_winning() {
         json!({ "read": true, "bash": true })
     );
     assert_eq!(
-        result.config["categories"]["deep-low"]["model"],
+        result.config["categories"]["deep"]["model"],
         json!("deep-model")
     );
     assert_eq!(
@@ -1171,7 +1171,7 @@ EVAL-FIRST: `eval` is your default execution surface. Before acting, ask "how do
                 ],
                 "prompt_append": QUICK_PROMPT_APPEND,
             },
-            "deep": { "model": "quotio-openai/gpt-5.6-terra", "variant": "xhigh" },
+            "deep-low": { "model": "quotio-openai/gpt-5.6-terra", "variant": "xhigh" },
         },
         "agents": {
             "explore": {
@@ -1215,7 +1215,7 @@ EVAL-FIRST: `eval` is your default execution surface. Before acting, ask "how do
                 "prompt_append": QUICK_PROMPT_APPEND,
                 "reasoning": "minimal",
             },
-            "deep-low": { "model": "quotio-openai/gpt-5.6-terra", "reasoning": "xhigh" },
+            "deep": { "model": "quotio-openai/gpt-5.6-terra", "reasoning": "xhigh" },
         },
         "task": {
             "default_concurrency": 5,
@@ -1259,7 +1259,7 @@ EVAL-FIRST: `eval` is your default execution surface. Before acting, ask "how do
     assert_eq!(result.diagnostics[0].kind, "deprecated-keys");
     assert_eq!(
         result.diagnostics[0].issue_paths,
-        vec!["categories.deep".to_string()]
+        vec!["categories.deep-low".to_string()]
     );
     assert_eq!(Value::Object(result.config), expected);
 }

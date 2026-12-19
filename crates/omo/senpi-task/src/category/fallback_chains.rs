@@ -47,10 +47,6 @@ pub static CATEGORY_FALLBACK_CHAINS: LazyLock<Vec<(&'static str, Vec<DelegateFal
             (
                 "visual-engineering",
                 vec![
-                    // Argon at its lowest accepted thinking level leads (#10187): the catalog maps off/minimal to
-                    // null for this model, so `low` is the floor. A pinned engine whose catalog has no Argon row
-                    // leaves the rung unresolvable, so the chain behaves as before until adoption.
-                    rung(ARGON, "gemini-4-argon", Some("low")),
                     rung(CLAUDE, "claude-fable-5-2", Some("max")),
                     rung(CLAUDE, "claude-fable-5-1", Some("max")),
                     rung(CLAUDE, "claude-opus-5-5", Some("max")),
@@ -64,19 +60,21 @@ pub static CATEGORY_FALLBACK_CHAINS: LazyLock<Vec<(&'static str, Vec<DelegateFal
                     rung(CLAUDE, "claude-fable-5-1", Some("xhigh")),
                 ],
             ),
-            // The three GPT deep lanes run one exact model each (#14155): no older GPT, no Fast tier
-            // and no other family behind it.
+            // The two GPT lanes run exact Astra ids with GPT-6.2 Astra kept behind the latest
+            // Astra at the same effort (#14155, #16621): no Fast tier and no other family behind them.
             (
                 "ultrabrain",
-                vec![rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.2-astra", Some("max"))],
+                vec![
+                    rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.3-astra", Some("max")),
+                    rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.2-astra", Some("max")),
+                ],
             ),
             (
-                "deep-low",
-                vec![rung(GPT_SUBSCRIPTION, "gpt-6.2-sol", Some("medium"))],
-            ),
-            (
-                "deep-high",
-                vec![rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.2-astra", Some("high"))],
+                "deep",
+                vec![
+                    rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.3-astra", Some("medium")),
+                    rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.2-astra", Some("medium")),
+                ],
             ),
             (
                 "artistry",

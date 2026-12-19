@@ -1003,6 +1003,22 @@ fn progress_keepalive_repeats_every_second_until_cleared() {
 }
 
 #[test]
+fn the_input_wait_is_cut_short_by_the_next_due_timer() {
+    let writes: Writes = Rc::default();
+    let clock = Arc::new(ManualClock::default());
+    let mut terminal = terminal_with(ScriptedIo::new(&writes), &clock, None);
+    assert_eq!(terminal.input_wait_ms(250), 250);
+    // The progress keepalive is due one second after it starts.
+    terminal.set_progress(true);
+    assert_eq!(terminal.input_wait_ms(250), 250);
+    assert_eq!(terminal.input_wait_ms(5000), 1000);
+    clock.advance(900);
+    assert_eq!(terminal.input_wait_ms(5000), 100);
+    clock.advance(200);
+    assert_eq!(terminal.input_wait_ms(5000), 0);
+}
+
+#[test]
 fn falls_back_to_columns_and_lines_before_default_dimensions() {
     let writes: Writes = Rc::default();
     let clock = Arc::new(ManualClock::default());
@@ -1896,4 +1912,25 @@ fn windows_terminal_on_wsl_marks_direct_sessions() {
         Some(&check)
     ));
     assert_eq!(checks.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn fd_has_input_reports_readable_bytes_and_peer_hangup() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let (mut reader, mut writer) = UnixStream::pair().expect("unix socket pair");
+    assert!(!fd_has_input(&reader));
+
+    writer.write_all(b"k").expect("write byte");
+    assert!(fd_has_input(&reader));
+
+    let mut buf = [0u8; 1];
+    reader.read_exact(&mut buf).expect("read byte");
+    assert_eq!(buf, *b"k");
+    assert!(!fd_has_input(&reader));
+
+    drop(writer);
+    assert!(fd_has_input(&reader));
 }
