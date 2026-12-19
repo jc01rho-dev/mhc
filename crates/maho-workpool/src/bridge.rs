@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::watch;
 
 /// How often the parent looks for calls, and a worker for its answer, when no directory watcher
@@ -58,6 +58,18 @@ fn write_atomic(dir: &Path, name: &str, value: &impl Serialize) -> std::io::Resu
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
         })
+}
+
+/// Runs blocking file work (reads, renames, `sync_all`) off the async threads.
+// PERF-DIVERGENCE(docs/cleanroom/specs/workpool.md §6): the bridge's file reads, directory scans
+// and fsyncs run inline in the async call and serve loops; this port runs the same file
+// operations on tokio's blocking pool so they no longer stall a current-thread runtime.
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
 }
 
 /// Wakes a waiter as soon as a directory changes instead of at its next check.
@@ -201,11 +213,17 @@ pub async fn call(store: &PoolStore, request: &CallRequest) -> CallResponse {
     let dir = calls_dir(store);
     let id = uuid::Uuid::new_v4().simple().to_string();
     // Watching starts before the request exists, so the answer's arrival cannot be missed.
-    let watching = std::fs::create_dir_all(&dir).and_then(|()| {
-        let wake = answer_wake(&dir);
-        let seen = wake.subscribe();
-        write_atomic(&dir, &format!("{id}.req.json"), request).map(|()| (wake, seen))
-    });
+    let watching = {
+        let (dir, name) = (dir.clone(), format!("{id}.req.json"));
+        let request = request.clone();
+        blocking(move || {
+            std::fs::create_dir_all(&dir)?;
+            let wake = answer_wake(&dir);
+            let seen = wake.subscribe();
+            write_atomic(&dir, &name, &request).map(|()| (wake, seen))
+        })
+        .await
+    };
     let (wake, mut seen) = match watching {
         Ok(watching) => watching,
         Err(error) => {
@@ -221,8 +239,14 @@ pub async fn call(store: &PoolStore, request: &CallRequest) -> CallResponse {
     let response_path = dir.join(format!("{id}.res.json"));
     let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
     while tokio::time::Instant::now() < deadline {
-        if let Ok(bytes) = std::fs::read(&response_path) {
-            let _ = std::fs::remove_file(&response_path);
+        let path = response_path.clone();
+        let answer = blocking(move || {
+            let bytes = std::fs::read(&path)?;
+            let _ = std::fs::remove_file(&path);
+            Ok(bytes)
+        })
+        .await;
+        if let Ok(bytes) = answer {
             return serde_json::from_slice(&bytes).unwrap_or_else(|error| CallResponse {
                 text: format!(
                     "{}: unreadable answer from the parent session: {error}",
@@ -233,7 +257,8 @@ pub async fn call(store: &PoolStore, request: &CallRequest) -> CallResponse {
         }
         wake.wait(&mut seen).await;
     }
-    let _ = std::fs::remove_file(dir.join(format!("{id}.req.json")));
+    let request_path = dir.join(format!("{id}.req.json"));
+    let _ = blocking(move || std::fs::remove_file(&request_path)).await;
     CallResponse {
         text: format!(
             "{}: the parent session did not answer",
@@ -284,13 +309,9 @@ pub(crate) async fn wait_for_work(
     }
 }
 
-/// Parent side: answers the pending calls once.
-pub async fn serve_once(store: &PoolStore, execute: &Executor) {
-    let dir = calls_dir(store);
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return;
-    };
-    let pending: Vec<PathBuf> = entries
+/// The pending request files of `dir`.
+fn pending_calls(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    Ok(std::fs::read_dir(dir)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
@@ -298,7 +319,53 @@ pub async fn serve_once(store: &PoolStore, execute: &Executor) {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.ends_with(".req.json") && !n.starts_with('.'))
         })
-        .collect();
+        .collect())
+}
+
+/// Reads and removes the request at `path`: the granted request, or the answer refusing it.
+fn take_call(store: &PoolStore, path: &Path) -> Result<CallRequest, CallResponse> {
+    let request: Option<CallRequest> = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let _ = std::fs::remove_file(path);
+    let Some(request) = request else {
+        return Err(CallResponse {
+            text: format!("{}: malformed tool call", codes::INVALID_INPUT),
+            is_error: true,
+        });
+    };
+    match store.load(&request.pool_id) {
+        Ok(Some(record))
+            if record.status != PoolStatus::Cancelled
+                && record.tools.contains(&request.tool)
+                && record.worker(&request.task_id).is_some() =>
+        {
+            Ok(request)
+        }
+        Ok(_) => Err(CallResponse {
+            text: format!(
+                "{}: this tool is not granted to this worker",
+                codes::POLICY_DENIED
+            ),
+            is_error: true,
+        }),
+        Err(error) => Err(CallResponse {
+            text: error.to_string(),
+            is_error: true,
+        }),
+    }
+}
+
+/// Parent side: answers the pending calls once.
+pub async fn serve_once(store: &PoolStore, execute: &Executor) {
+    let dir = calls_dir(store);
+    let listed = {
+        let dir = dir.clone();
+        blocking(move || pending_calls(&dir)).await
+    };
+    let Ok(pending) = listed else {
+        return;
+    };
     for path in pending {
         let Some(id) = path
             .file_name()
@@ -308,37 +375,23 @@ pub async fn serve_once(store: &PoolStore, execute: &Executor) {
         else {
             continue;
         };
-        let request: Option<CallRequest> = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok());
-        let _ = std::fs::remove_file(&path);
-        let response = match request {
-            None => CallResponse {
-                text: format!("{}: malformed tool call", codes::INVALID_INPUT),
+        let taken = {
+            let store = store.clone();
+            blocking(move || Ok(take_call(&store, &path))).await
+        };
+        let response = match taken {
+            Ok(Ok(request)) => execute(request.tool, request.params).await,
+            Ok(Err(refusal)) => refusal,
+            Err(error) => CallResponse {
+                text: error.to_string(),
                 is_error: true,
             },
-            Some(request) => match store.load(&request.pool_id) {
-                Ok(Some(record))
-                    if record.status != PoolStatus::Cancelled
-                        && record.tools.contains(&request.tool)
-                        && record.worker(&request.task_id).is_some() =>
-                {
-                    execute(request.tool, request.params).await
-                }
-                Ok(_) => CallResponse {
-                    text: format!(
-                        "{}: this tool is not granted to this worker",
-                        codes::POLICY_DENIED
-                    ),
-                    is_error: true,
-                },
-                Err(error) => CallResponse {
-                    text: error.to_string(),
-                    is_error: true,
-                },
-            },
         };
-        if let Err(error) = write_atomic(&dir, &format!("{id}.res.json"), &response) {
+        let written = {
+            let (dir, name) = (dir.clone(), format!("{id}.res.json"));
+            blocking(move || write_atomic(&dir, &name, &response)).await
+        };
+        if let Err(error) = written {
             maho_ext_api::diagnostic(&format!(
                 "workpool: cannot answer a worker tool call: {error}"
             ));
@@ -346,10 +399,55 @@ pub async fn serve_once(store: &PoolStore, execute: &Executor) {
     }
 }
 
-/// Whether any pool in `store` grants extra tools and is not cancelled.
-pub fn has_granting_pools(store: &PoolStore) -> bool {
-    store.load_all().into_iter().any(|(_, loaded)| {
-        loaded
-            .is_ok_and(|record| record.status != PoolStatus::Cancelled && !record.tools.is_empty())
-    })
+/// A record modified this recently is re-read even when its modification time and length match
+/// the cached ones, since a rewrite within the file system's timestamp granularity keeps both.
+const SETTLED: Duration = Duration::from_secs(3);
+
+/// Whether any pool grants extra tools and is not cancelled, re-reading only changed records.
+// PERF-DIVERGENCE(docs/cleanroom/specs/workpool.md §6): every check re-reads and parses every pool
+// record ever kept; this port caches each record's answer under its modification time and length
+// and re-reads only records whose stamp changed or that were written in the last few seconds.
+#[derive(Debug, Default)]
+pub(crate) struct GrantScan {
+    /// Per pool id: the record's modification time, length, and whether it grants tools.
+    seen: HashMap<String, (SystemTime, u64, bool)>,
+}
+
+impl GrantScan {
+    pub(crate) fn has_granting_pools(&mut self, store: &PoolStore) -> bool {
+        let mut seen = HashMap::new();
+        let mut any = false;
+        for id in store.ids() {
+            // The stamp is taken before the read, so a rewrite in between only changes the next
+            // stamp and the record is read again then.
+            let now = SystemTime::now();
+            let stamp = std::fs::metadata(store.record_path(&id))
+                .ok()
+                .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+            let cached = stamp.and_then(|(modified, len)| {
+                let &(m, l, granting) = self.seen.get(&id)?;
+                (m == modified && l == len).then_some(granting)
+            });
+            let loaded = match cached {
+                Some(granting) => Some(granting),
+                None => match store.load(&id) {
+                    Ok(Some(record)) => {
+                        Some(record.status != PoolStatus::Cancelled && !record.tools.is_empty())
+                    }
+                    // A momentary read error or a record removed mid-scan is not an answer:
+                    // cache nothing so the next scan retries instead of keeping `false`.
+                    Ok(None) | Err(_) => None,
+                },
+            };
+            let granting = loaded.unwrap_or(false);
+            if let (Some((modified, len)), Some(granting)) = (stamp, loaded)
+                && now.duration_since(modified).is_ok_and(|age| age >= SETTLED)
+            {
+                seen.insert(id, (modified, len, granting));
+            }
+            any |= granting;
+        }
+        self.seen = seen;
+        any
+    }
 }
