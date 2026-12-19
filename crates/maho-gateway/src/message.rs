@@ -5,7 +5,9 @@ use crate::store::{Delivery, Mode, Store};
 use maho_ext_api::{CustomMessage, DeliverAs, SendMessageOptions, ToolContent};
 use serde_json::json;
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 /// `custom_type` of a delivered message (the senpi engine contract recognised by `maho-core`).
 pub const DELIVERY_TYPE: &str = "session_control_delivery";
@@ -100,5 +102,86 @@ impl Receiver {
             }
         }
         outcome
+    }
+}
+
+/// Wakes a receiver loop as soon as its inbox directory changes, so a delivery is drained at once
+/// instead of at the next poll; the poll interval stays as the fallback for missed events.
+// PERF-DIVERGENCE(docs/cleanroom/specs/gateway.md §5): the receiver loop slept the whole poll
+// interval between passes; this port also wakes on a file-system event in the inbox, so the same
+// pass runs sooner and the interval only bounds how long a missed event waits.
+pub struct InboxWake {
+    events: mpsc::Receiver<()>,
+    waker: InboxWaker,
+    watcher: Option<notify::RecommendedWatcher>,
+}
+
+/// Ends an [`InboxWake::wait`] from outside the waiting thread, as if the inbox had changed.
+#[derive(Clone)]
+pub struct InboxWaker {
+    wake: mpsc::SyncSender<()>,
+}
+
+impl InboxWaker {
+    /// Ends a wait in progress at once; a wait that starts afterwards still waits for the next
+    /// wake or its fallback.
+    pub fn wake(&self) {
+        // One queued wake already ends the current wait, so a full channel needs no second token.
+        let _ = self.wake.try_send(());
+    }
+}
+
+impl std::fmt::Debug for InboxWake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InboxWake")
+            .field("watching", &self.watcher.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl InboxWake {
+    /// Watches `dir` (an existing inbox). Events after this returns wake [`InboxWake::wait`];
+    /// without a watcher a wait lasts the full fallback interval unless [`InboxWaker::wake`] ends
+    /// it.
+    pub fn watch(dir: &Path) -> Self {
+        use notify::Watcher;
+        let (wake, events) = mpsc::sync_channel(1);
+        let waker = InboxWaker { wake: wake.clone() };
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            // The pass's own reads and removals are not new deliveries.
+            if matches!(&event, Ok(event) if event.kind.is_access() || event.kind.is_remove()) {
+                return;
+            }
+            // One queued wake already ends the wait; a closed channel means the loop is gone.
+            let _ = wake.try_send(());
+        })
+        .and_then(|mut watcher| {
+            watcher.watch(dir, notify::RecursiveMode::NonRecursive)?;
+            Ok(watcher)
+        })
+        .ok();
+        Self {
+            events,
+            waker,
+            watcher,
+        }
+    }
+
+    /// A handle that ends a wait in progress from any thread, so a stopping loop returns at once
+    /// instead of waiting out the fallback.
+    pub fn waker(&self) -> InboxWaker {
+        self.waker.clone()
+    }
+
+    /// Blocks until the inbox changes, the waker ends the wait, or `fallback` elapses; wakes
+    /// queued meanwhile are coalesced into the one pass that follows.
+    pub fn wait(&self, fallback: Duration) {
+        match self.events.recv_timeout(fallback) {
+            Ok(()) => while self.events.try_recv().is_ok() {},
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            // The sender lives in `self` for as long as the receiver does, so the channel never
+            // disconnects here; keep the fallback rather than spinning if it ever does.
+            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(fallback),
+        }
     }
 }

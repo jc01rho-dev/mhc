@@ -1798,7 +1798,7 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::GetEntries{since,before,limit,tail,max_bytes}=>{
             // senpi `answerGetEntries`: one answer for every surface, forward (`limit`) or backward (`tail`) pages.
             let args=crate::get_entries_command::GetEntriesArgs{since:since.clone(),before:before.clone(),page:crate::get_entries_page::EntryPageRequest{limit:limit.clone(),tail:tail.clone(),max_bytes:max_bytes.clone()}};
-            match session.with_session_manager(|manager|crate::get_entries_command::answer_get_entries(&manager.entries(),manager.leaf_id(),&args)){
+            match session.with_session_manager(|manager|crate::get_entries_command::answer_session_get_entries(manager,&args)){
                 Ok(data)=>("get_entries",Ok(Some(data))),
                 Err(refusal)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"get_entries".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:refusal.message,error_code:Some(refusal.code.into()),error_data:default_error_data(session,"get_entries")}}),
             }

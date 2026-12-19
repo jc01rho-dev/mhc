@@ -30,7 +30,7 @@ pub use control::{Caller, GatewaySteer, Outcome, SteerChannel};
 pub use credentials::CredentialFailure;
 pub use extension::{
     AddonCommand, AddonHandler, AddonTool, KILL_COMMAND, Notifier, TOOL_NAMES, TaskAddon,
-    TaskExtension, TaskScope,
+    TaskExtension, TaskScope, TrustSource, session_trust,
 };
 pub use isolation::{IsolatedWorkspace, TaskObserver, WorkspaceIsolation};
 pub use manager::{SpawnRequest, TaskManager, TaskManagerOptions};

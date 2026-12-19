@@ -63,7 +63,7 @@ pub fn is_gpt6_model(model: &str) -> bool {
     model_name_of(model).contains("gpt-6")
 }
 
-/// Both deep lanes ship GPT rungs only, so the GPT append covers every model their chains can
+/// The deep lane ships a GPT rung only, so the GPT append covers every model its chain can
 /// select; the generic append is reached through a user model override.
 fn is_gpt_deep_lane_model(model: Option<&str>) -> bool {
     model.is_some_and(|model| is_gpt6_model(model) || is_gpt_5_5_or_5_6_model(model))
@@ -76,19 +76,11 @@ pub fn resolve_ultrabrain_category_prompt_append(model: Option<&str>) -> &'stati
     }
 }
 
-pub fn resolve_deep_low_category_prompt_append(model: Option<&str>) -> &'static str {
+pub fn resolve_deep_category_prompt_append(model: Option<&str>) -> &'static str {
     if is_gpt_deep_lane_model(model) {
-        prompts::DEEP_LOW_PROMPT_APPEND_GPT
+        prompts::DEEP_PROMPT_APPEND_GPT
     } else {
-        prompts::DEEP_LOW_PROMPT_APPEND
-    }
-}
-
-pub fn resolve_deep_high_category_prompt_append(model: Option<&str>) -> &'static str {
-    if is_gpt_deep_lane_model(model) {
-        prompts::DEEP_HIGH_PROMPT_APPEND_GPT
-    } else {
-        prompts::DEEP_HIGH_PROMPT_APPEND
+        prompts::DEEP_PROMPT_APPEND
     }
 }
 
@@ -99,14 +91,13 @@ pub fn resolve_unspecified_high_category_prompt_append(model: Option<&str>) -> &
     }
 }
 
-// ultrabrain and both deep lanes are a single exact-model rung (#14155), so each gates on that one
-// model and disappears without it; the gate also pins resolution to that exact id.
+// ultrabrain and deep are each a single exact-model rung (#14155), so each gates on that one model
+// and disappears without it; the gate also pins resolution to that exact id.
 const GPT_ASTRA_GATE_MODELS: &[&str] = &["gpt-6.2-astra"];
-const DEEP_LOW_GATE_MODELS: &[&str] = &["gpt-6.2-sol"];
 const ARCHITECT_GATE_MODELS: &[&str] = &["claude-fable-5-2", "claude-fable-5-1"];
 
 /// Declared in the TypeScript order: google, openai, anthropic, then kimi categories.
-pub const BUILTIN_CATEGORY_DEFAULTS: [BuiltinCategoryDefinition; 10] = [
+pub const BUILTIN_CATEGORY_DEFAULTS: [BuiltinCategoryDefinition; 9] = [
     BuiltinCategoryDefinition {
         name: "visual-engineering",
         config: config("google/gemini-4-argon", Some("low")),
@@ -138,22 +129,12 @@ pub const BUILTIN_CATEGORY_DEFAULTS: [BuiltinCategoryDefinition; 10] = [
         exact_models: true,
     },
     BuiltinCategoryDefinition {
-        name: "deep-low",
-        config: config("chatgpt-subscription/gpt-6.2-sol", Some("medium")),
-        description: prompts::DEEP_LOW_DESCRIPTION,
-        caller_guidance: Some(prompts::DEEP_LOW_CALLER_GUIDANCE),
-        prompt_append: prompts::DEEP_LOW_PROMPT_APPEND,
-        resolve_prompt_append: Some(resolve_deep_low_category_prompt_append),
-        requires_model: DEEP_LOW_GATE_MODELS,
-        exact_models: true,
-    },
-    BuiltinCategoryDefinition {
-        name: "deep-high",
-        config: config("chatgpt-subscription/gpt-6.2-astra", Some("high")),
-        description: prompts::DEEP_HIGH_DESCRIPTION,
-        caller_guidance: Some(prompts::DEEP_HIGH_CALLER_GUIDANCE),
-        prompt_append: prompts::DEEP_HIGH_PROMPT_APPEND,
-        resolve_prompt_append: Some(resolve_deep_high_category_prompt_append),
+        name: "deep",
+        config: config("chatgpt-subscription/gpt-6.2-astra", Some("medium")),
+        description: prompts::DEEP_DESCRIPTION,
+        caller_guidance: Some(prompts::DEEP_CALLER_GUIDANCE),
+        prompt_append: prompts::DEEP_PROMPT_APPEND,
+        resolve_prompt_append: Some(resolve_deep_category_prompt_append),
         requires_model: GPT_ASTRA_GATE_MODELS,
         exact_models: true,
     },

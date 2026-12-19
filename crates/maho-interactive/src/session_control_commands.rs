@@ -284,11 +284,7 @@ fn get_entries(session: &AgentSession, command: &ControlCommand) -> Value {
         },
     };
     let answer = session.with_session_manager(|manager| {
-        maho_rpc::get_entries_command::answer_get_entries(
-            &manager.entries(),
-            manager.leaf_id(),
-            &args,
-        )
+        maho_rpc::get_entries_command::answer_session_get_entries(manager, &args)
     });
     match answer {
         Ok(data) => success(command.get("id"), "get_entries", Some(data)),

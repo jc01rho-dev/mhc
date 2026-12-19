@@ -60,7 +60,7 @@ fn unspecified_high_never_borrows_copilot_astra() {
 fn deep_lanes_take_no_copilot_gpt_rung() {
     let available_models = ["github-copilot/gpt-6-astra", "github-copilot/gpt-5.6-sol"];
 
-    for category in ["ultrabrain", "deep-high", "deep-low"] {
+    for category in ["ultrabrain", "deep"] {
         let resolved = resolve(
             &CATEGORY_MODEL_REQUIREMENTS[category].fallback_chain,
             &available_models,
@@ -195,8 +195,7 @@ fn requirements_ignore_gpt_5_5_when_their_frontier_gpt_rungs_are_unavailable() {
     let cases = [
         ("hephaestus", &AGENT_MODEL_REQUIREMENTS["hephaestus"]),
         ("momus", &AGENT_MODEL_REQUIREMENTS["momus"]),
-        ("deep-low", &CATEGORY_MODEL_REQUIREMENTS["deep-low"]),
-        ("deep-high", &CATEGORY_MODEL_REQUIREMENTS["deep-high"]),
+        ("deep", &CATEGORY_MODEL_REQUIREMENTS["deep"]),
     ];
     for (name, requirement) in cases {
         let result = resolve(&requirement.fallback_chain, &["github-copilot/gpt-5.5"]);

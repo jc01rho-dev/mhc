@@ -195,7 +195,7 @@ impl Extension for NativeThreadComponent {
                         cwd: ctx.cwd.clone(),
                         env: maho_core::config::current_env().into_iter().collect(),
                         engine_version: Some(
-                            maho_core::engine_build_identity::ENGINE_VERSION.to_owned(),
+                            maho_core::engine_build_identity::engine_version().to_owned(),
                         ),
                         warn: Arc::new(maho_ext_api::diagnostic),
                     });
@@ -293,7 +293,7 @@ impl Extension for NativeThreadComponent {
                             caller_reply_targets: Arc::new(Vec::new),
                             caller_reply_senders: Arc::new(Vec::new),
                             installed_engine_version: Some(Arc::new(|| {
-                                Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
+                                Some(maho_core::engine_build_identity::engine_version().to_owned())
                             })),
                             remote_thread_port: remote_thread_port.clone(),
                             // A row another device's service handed in (a relayed delivery or sub-session

@@ -35,8 +35,13 @@ fn fixture() -> String {
 
 /// A workspace whose user-level `lsp-client.json` (in the formatter's agent dir) declares the fake
 /// server, the fake server already running in the pool, and the formatter that resolves that agent
-/// dir. Formatting only uses a server that is already running: start it first.
-async fn workspace(cwd: &Path, python: &Path) -> (LspTools, LspPoolFormatter) {
+/// dir. Formatting only uses a server that is already running: start it first, in the pool slot of
+/// `project_trusted`.
+async fn workspace(
+    cwd: &Path,
+    python: &Path,
+    project_trusted: bool,
+) -> (LspTools, LspPoolFormatter) {
     let entry = serde_json::json!({"lsp": {"fake": {"command": [python.display().to_string(), fixture()], "extensions": [".zig"], "initTimeoutMs": 20000}}});
     let agent_dir = cwd.join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
@@ -55,7 +60,9 @@ async fn workspace(cwd: &Path, python: &Path) -> (LspTools, LspPoolFormatter) {
     );
     let probe = cwd.join("probe.zig");
     std::fs::write(&probe, "abc\n").expect("probe");
-    let ServerLookup::Found(server) = find_server_for_extension(&tools.config, ".zig", cwd) else {
+    let ServerLookup::Found(server) =
+        find_server_for_extension(&tools.config, ".zig", cwd, project_trusted.then_some(cwd))
+    else {
         panic!("fake server must be configured");
     };
     let root = find_workspace_root(&probe);
@@ -64,7 +71,7 @@ async fn workspace(cwd: &Path, python: &Path) -> (LspTools, LspPoolFormatter) {
         .get_client(&root, &server)
         .await
         .expect("server starts");
-    tools.manager.release_client(&root, &server.id);
+    tools.manager.release_client(&root, &server);
     let formatter = LspPoolFormatter {
         manager: Arc::clone(&tools.manager),
         agent_dir: Some(agent_dir),
@@ -79,14 +86,23 @@ async fn formatter_edits_apply_only_inside_the_document() {
     let dir = tempfile::tempdir().expect("workspace");
     let cwd = dir.path().canonicalize().expect("canonical cwd");
     std::fs::write(cwd.join(".git"), "").expect("marker");
-    // The project trust only decides which config files are read; the user's own entry always
-    // applies, so both values must reach the same server.
+    // The user's own entry applies under either trust; each trust has its own pool slot.
     for project_trusted in [true, false] {
-        let (tools, formatter) = workspace(&cwd, &python).await;
+        let (tools, formatter) = workspace(&cwd, &python, project_trusted).await;
         let good = cwd.join("good.zig");
         let bad = cwd.join("bad.zig");
         std::fs::write(&good, "abc\n").expect("good");
         std::fs::write(&bad, "BADFMT\n").expect("bad");
+
+        // The running server was resolved for the other trust: the request neither uses it nor
+        // cold-starts a server of its own.
+        assert_eq!(
+            formatter.format(&cwd, &good, !project_trusted).await,
+            LspAnswer::Unavailable,
+            "a server started for another trust must not be used (trusted: {project_trusted})"
+        );
+        assert_eq!(std::fs::read_to_string(&good).expect("good"), "abc\n");
+        assert_eq!(tools.manager.client_count(), 1);
 
         assert_eq!(
             formatter.format(&cwd, &bad, project_trusted).await,
@@ -139,12 +155,14 @@ async fn only_a_trusted_projects_lsp_config_routes_a_file_to_a_server() {
         &[".fmtprobe"],
     );
     server.init_timeout = Some(Duration::from_secs(20));
+    // Started in the trusted project's pool slot, the one a trusted request resolves.
+    server.trusted_project = Some(cwd.clone());
     let root = find_workspace_root(&file);
     manager
         .get_client(&root, &server)
         .await
         .expect("server starts");
-    manager.release_client(&root, &server.id);
+    manager.release_client(&root, &server);
     let formatter = LspPoolFormatter {
         manager: Arc::clone(&manager),
         agent_dir: None,
