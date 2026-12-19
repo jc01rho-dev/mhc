@@ -499,6 +499,32 @@ mod identity_tests {
         );
     }
     #[test]
+    fn gpt_6_3_astra_ids_export_on_the_five_lanes_that_serve_them() {
+        for (provider, expected) in [
+            (
+                "chatgpt-subscription",
+                &["gpt-6.3-astra", "gpt-6.3-astra-fast"][..],
+            ),
+            ("openai", &["gpt-6.3-astra", "gpt-6.3-astra-fast"][..]),
+            ("openai-codex", &["gpt-6.3-astra", "gpt-6.3-astra-fast"][..]),
+            ("opencode", &["gpt-6.3-astra"][..]),
+            ("vercel", &["gpt-6.3-astra"][..]),
+        ] {
+            let models = KNOWN_MODELS
+                .iter()
+                .find(|(name, _)| *name == provider)
+                .map(|(_, models)| *models)
+                .expect("provider vocabulary");
+            for id in expected {
+                assert!(models.contains(id), "{provider} is missing {id}");
+                assert_eq!(
+                    mask_provider_and_model(provider, id),
+                    (provider.into(), (*id).into())
+                );
+            }
+        }
+    }
+    #[test]
     fn shipped_models_survive_private_gateways() {
         for &(provider, models) in KNOWN_MODELS {
             assert!(KNOWN_PROVIDERS.contains(&provider));
