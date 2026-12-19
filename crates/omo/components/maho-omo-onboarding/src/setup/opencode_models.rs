@@ -47,8 +47,9 @@ fn agent_alias(name: &str) -> Option<&'static str> {
     }
 }
 
+// omo-config-core schema/legacy_category_names.rs: the loader renames these and reports it.
 fn category_alias(name: &str) -> Option<&'static str> {
-    (name == "deep").then_some("deep-low")
+    matches!(name, "deep-low" | "deep-high").then_some("deep")
 }
 
 fn record(value: Option<&Value>) -> Map<String, Value> {
@@ -822,7 +823,7 @@ mod tests {
             small_model: Some("openai/mini".into()),
             ..RawModelChoices::default()
         };
-        raw.categories = json!({"deep": {"model": "opencode-go/glm-5.2", "temperature": 0.5}, "quick": {"model": "acme/x"}}).as_object().cloned().expect("obj");
+        raw.categories = json!({"deep-high": {"model": "opencode-go/glm-5.2", "temperature": 0.5}, "quick": {"model": "acme/x"}}).as_object().cloned().expect("obj");
         raw.agents = json!({"momus": {"model": "openai/gpt-5", "fallback_models": ["opencode-go/glm-5.2"]}, "sisyphus": {"model": "openai/gpt-5"}}).as_object().cloned().expect("obj");
         raw.opencode_agents = json!({"build": {"model": "openai/gpt-5"}})
             .as_object()
@@ -839,9 +840,9 @@ mod tests {
         assert_eq!(
             converted.categories,
             vec![NamedChoice {
-                name: "deep-low".into(),
+                name: "deep".into(),
                 entry: json!({"model": "opencode-go/glm-5.2", "temperature": 0.5}),
-                from: "deep".into()
+                from: "deep-high".into()
             }]
         );
         assert_eq!(
@@ -876,13 +877,13 @@ mod tests {
     #[test]
     fn the_routing_gap_names_only_settings_the_document_does_not_already_set() {
         let edition = edition(
-            json!({"deep": {"model": "opencode-go/glm-5.2"}}),
+            json!({"deep-low": {"model": "opencode-go/glm-5.2"}}),
             json!({"metis": {"model": "openai/gpt-5"}}),
         );
         let gap = open_code_routing_gap(&json!({}), &edition);
         assert_eq!(gap.len(), 2, "{gap:?}");
         assert!(
-            gap[0].starts_with("category deep: add \"[native]\": { \"categories\": { \"deep-low\": { \"model\": \"opencode-go/glm-5.2\" }"),
+            gap[0].starts_with("category deep-low: add \"[native]\": { \"categories\": { \"deep\": { \"model\": \"opencode-go/glm-5.2\" }"),
             "{}",
             gap[0]
         );

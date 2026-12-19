@@ -316,21 +316,50 @@ fn legacy_category_is_renamed() {
     let t = Tree::new();
     t.write(
         "home/.omo/omo.jsonc",
-        r#"{"categories": {"deep": {"model": "a/b"}}}"#,
+        r#"{"categories": {"deep-low": {"model": "a/b"}}}"#,
     );
     let r = t.load("home");
     assert_eq!(kinds(&r), vec![DiagnosticKind::DeprecatedKeys]);
-    assert_eq!(r.view["categories"]["deep-low"]["model"], json!("a/b"));
-    assert!(r.view["categories"].get("deep").is_none());
+    assert_eq!(r.view["categories"]["deep"]["model"], json!("a/b"));
+    assert!(r.view["categories"].get("deep-low").is_none());
 
     let t = Tree::new();
     t.write(
         "home/.omo/omo.jsonc",
-        r#"{"categories": {"deep": {"model": "a/b"}, "deep-low": {"model": "c/d"}}}"#,
+        r#"{"categories": {"deep-high": {"model": "a/b"}, "deep": {"model": "c/d"}}}"#,
     );
     let r = t.load("home");
-    assert_eq!(r.view["categories"]["deep-low"]["model"], json!("c/d"));
+    assert_eq!(r.view["categories"]["deep"]["model"], json!("c/d"));
     assert!(r.diagnostics[0].message.contains("ignored"));
+}
+
+#[test]
+fn first_legacy_category_in_document_order_wins() {
+    for (document, winner) in [
+        (
+            r#"{"categories": {"deep-low": {"model": "a/b"}, "deep-high": {"model": "c/d"}}}"#,
+            "a/b",
+        ),
+        (
+            r#"{"categories": {"deep-high": {"model": "c/d"}, "deep-low": {"model": "a/b"}}}"#,
+            "c/d",
+        ),
+    ] {
+        let t = Tree::new();
+        t.write("home/.omo/omo.jsonc", document);
+        let r = t.load("home");
+        assert_eq!(
+            r.view["categories"]["deep"]["model"],
+            json!(winner),
+            "{document}"
+        );
+        assert!(r.view["categories"].get("deep-low").is_none(), "{document}");
+        assert!(
+            r.view["categories"].get("deep-high").is_none(),
+            "{document}"
+        );
+        assert!(r.diagnostics[0].message.contains("ignored"), "{document}");
+    }
 }
 
 #[test]

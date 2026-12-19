@@ -3832,7 +3832,7 @@ impl maho_ext_api::ExtensionActions for SessionExtensionActions {
         })
     }
     fn host_version(&self) -> Option<String> {
-        Some(crate::engine_build_identity::ENGINE_VERSION.to_owned())
+        Some(crate::engine_build_identity::engine_version().to_owned())
     }
     fn get_subscription_limits(&self) -> Vec<maho_ext_api::AccountLimits> {
         crate::subscription_limits::limit_store::subscription_limits()
@@ -5720,13 +5720,7 @@ impl AgentSession {
                     if !session.activate_lazy_tool(&resolved) {
                         return None;
                     }
-                    session
-                        .agent
-                        .state()
-                        .tools()
-                        .iter()
-                        .find(|tool| tool.name() == resolved)
-                        .cloned()
+                    session.active_agent_tool(&resolved)
                 })
             })));
 
@@ -14309,6 +14303,21 @@ impl AgentSession {
         self.state().pending_model_switch.clone()
     }
 
+    /// The system prompt and tool definitions as a message-free estimator context, read under one
+    /// agent-state lock.
+    // PERF-DIVERGENCE(senpi agent-session.ts _getModelBudget, _getDownswitchLiveContextTokens):
+    // upstream reads `agent.state.tools` in place; the port deep-cloned the whole `AgentState`,
+    // transcript included, for every budget and live-token estimate of a model switch. Only the
+    // prompt and the tool definitions the estimator reads are cloned now.
+    fn prompt_and_tools_context(&self) -> maho_ai::types::Context {
+        self.agent.with_state(|state| maho_ai::types::Context {
+            active_tool_names: None,
+            system_prompt: Some(state.system_prompt.clone()),
+            messages: Vec::new(),
+            tools: Some(state.tools().iter().map(|tool| tool.tool.clone()).collect()),
+        })
+    }
+
     fn model_budget(
         &self,
         model: &Model,
@@ -14346,21 +14355,10 @@ impl AgentSession {
             128_001..=512_000 => 0.7,
             _ => 0.8,
         };
-        let mut context = maho_ai::types::Context {
-            active_tool_names: None,
-            system_prompt: Some(self.system_prompt()),
-            messages: Vec::new(),
-            tools: None,
-        };
+        let mut context = self.prompt_and_tools_context();
+        let tool_definitions = context.tools.take();
         let prompt_tokens = maho_ai::utils::estimate::estimate_context_tokens(&context).tokens;
-        context.tools = Some(
-            self.agent
-                .state()
-                .tools()
-                .iter()
-                .map(|tool| tool.tool.clone())
-                .collect(),
-        );
+        context.tools = tool_definitions;
         let tools = maho_ai::utils::estimate::estimate_context_tokens(&context)
             .tokens
             .saturating_sub(prompt_tokens);
@@ -14502,20 +14500,9 @@ impl AgentSession {
         {
             return Ok(SwitchFitCharge::default());
         }
-        let prefix = maho_ai::utils::estimate::estimate_context_tokens(&maho_ai::types::Context {
-            active_tool_names: None,
-            system_prompt: Some(self.system_prompt()),
-            messages: Vec::new(),
-            tools: Some(
-                self.agent
-                    .state()
-                    .tools()
-                    .iter()
-                    .map(|tool| tool.tool.clone())
-                    .collect(),
-            ),
-        })
-        .tokens;
+        let prefix =
+            maho_ai::utils::estimate::estimate_context_tokens(&self.prompt_and_tools_context())
+                .tokens;
         Ok(SwitchFitCharge {
             downswitch: true,
             token_scale: None,
@@ -19661,6 +19648,15 @@ impl AgentSession {
     /// Resolve an executable tool from the full registry, independent of the active set.
     pub fn get_registered_tool(&self, name: &str) -> Option<AgentTool> {
         self.state().tool_registry.get(name).cloned()
+    }
+
+    /// The agent's live tool named `name`, the first match as `agent.state.tools.find` returns it.
+    // PERF-DIVERGENCE(senpi agent-session.ts): upstream reads the live `agent.state.tools`; the
+    // port's `state()` deep-cloned the whole AgentState (transcript included) on each lazily
+    // activated tool call, so only the matching tool is copied under the agent lock instead.
+    fn active_agent_tool(&self, name: &str) -> Option<AgentTool> {
+        self.agent
+            .with_tools(|tools| tools.iter().find(|tool| tool.name() == name).cloned())
     }
 
     fn is_eval_only_policy_armed(&self) -> bool {

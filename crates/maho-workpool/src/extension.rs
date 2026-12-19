@@ -517,6 +517,21 @@ pub fn worker_entry(agent_dir: &Path) -> Option<WorkerEntry> {
     WorkerIndex::in_agent_dir(agent_dir).read(root.trim(), task_id.trim())
 }
 
+/// The scope a parent session's pools start workers from: the project's own agents apply only
+/// while `project_trust` (the session's live answer) says the project is trusted, so a later
+/// `/trust` change reaches workers dispatched after it.
+fn worker_scope(
+    tasks: maho_task::TaskExtension,
+    cwd: PathBuf,
+    session: &str,
+    view: Value,
+    project_trust: maho_task::TrustSource,
+) -> TaskScope {
+    let scope = TaskScope::detached(tasks, cwd, session, view);
+    scope.bind_project_trust(project_trust);
+    scope
+}
+
 /// Session-level wiring (see the module docs).
 #[derive(Clone)]
 pub struct WorkerExtension {
@@ -567,6 +582,7 @@ impl Extension for WorkerExtension {
             Arc::new(move |_event, ctx| {
                 let session = ctx.session_manager.session_id().to_owned();
                 let cwd = ctx.cwd.clone();
+                let project_trust = maho_task::session_trust(ctx);
                 let start = start.clone();
                 Box::pin(async move {
                     let mut started = false;
@@ -577,7 +593,7 @@ impl Extension for WorkerExtension {
                             settings.max_depth,
                             maho_task::settings::current_depth(),
                         ) {
-                            let scope = TaskScope::detached(tasks, cwd, &session, view);
+                            let scope = worker_scope(tasks, cwd, &session, view, project_trust);
                             let addon = start.addon();
                             // `engine` reattaches a newly created engine itself.
                             let known = lock(&ENGINES)
@@ -705,5 +721,68 @@ fn register_worker_tools(api: &mut ExtensionApi, entry: WorkerEntry) {
         ) {
             maho_ext_api::diagnostic(&format!("workpool: {error}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct IdleRunner;
+
+    impl maho_task::TaskRunner for IdleRunner {
+        fn run<'a>(
+            &'a self,
+            _spec: &'a maho_task::RunSpec,
+            _cancel: maho_task::CancelToken,
+            _on_start: Box<dyn FnOnce(Option<u32>) + Send + 'a>,
+        ) -> maho_task::runner::BoxFuture<'a, maho_task::RunOutcome> {
+            Box::pin(async { maho_task::RunOutcome::default() })
+        }
+    }
+
+    /// A worker scope follows the session's trust as it changes: withdrawn, a project's own agent
+    /// is no longer started; granted, it is.
+    #[test]
+    fn a_worker_scope_follows_the_sessions_current_trust() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let agents = dir.path().join(".omo/agents");
+        std::fs::create_dir_all(&agents).expect("agents dir");
+        std::fs::write(
+            agents.join("reviewer.md"),
+            "---\nname: reviewer\ndescription: project reviewer\n---\nP",
+        )
+        .expect("agent");
+        let trusted = Arc::new(AtomicBool::new(true));
+        let source = Arc::clone(&trusted);
+        let scope = worker_scope(
+            maho_task::TaskExtension {
+                agent_dir: None,
+                runner: Arc::new(IdleRunner),
+                available_models: Arc::new(Vec::<String>::new),
+                isolation: None,
+                observers: Vec::new(),
+                hooks: Default::default(),
+                addons: Vec::new(),
+                project_trusted: false,
+            },
+            dir.path().to_path_buf(),
+            "S",
+            json!({}),
+            Arc::new(move || source.load(Ordering::SeqCst)),
+        );
+        let starts_project_agent = || {
+            scope
+                .request(&json!({"task": "t", "agent": "reviewer"}), None)
+                .is_ok_and(|request| request.agent.source == maho_task::AgentSource::Project)
+        };
+        assert!(starts_project_agent());
+        // `/trust` withdrawn: the next worker no longer starts the project's agent.
+        trusted.store(false, Ordering::SeqCst);
+        assert!(!starts_project_agent());
+        // Granted again.
+        trusted.store(true, Ordering::SeqCst);
+        assert!(starts_project_agent());
     }
 }

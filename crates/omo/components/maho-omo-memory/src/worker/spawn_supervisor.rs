@@ -243,6 +243,53 @@ pub async fn run_facts_child(
     broker_task.close().await?;
     result
 }
+#[cfg(unix)]
+pub(crate) fn start_reflection_lock_broker(
+    env: &mut std::collections::BTreeMap<String, String>,
+    cwd: &Path,
+) -> Result<crate::worker::facts_lock_broker::FactsLockBrokerTask, String> {
+    let env_map: std::collections::HashMap<_, _> =
+        env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let cwd = cwd.to_string_lossy();
+    let home = env
+        .get("HOME")
+        .cloned()
+        .unwrap_or_else(maho_core::config::home_dir);
+    let agent_dir = maho_core::config::get_agent_dir_with(&cwd, &home, &env_map);
+    let auth = Path::new(&agent_dir).join("auth.json");
+    let settings = maho_core::settings_manager::resolve_settings_source(
+        &cwd,
+        &agent_dir,
+        maho_core::settings_manager::SettingsScope::Global,
+        &home,
+    )
+    .map(|source| source.path)
+    .unwrap_or_else(|| {
+        maho_core::settings_manager::get_settings_path(
+            &cwd,
+            &agent_dir,
+            maho_core::settings_manager::SettingsScope::Global,
+            &home,
+        )
+    });
+    let broker = std::sync::Arc::new(crate::worker::facts_lock_broker::FactsLockBroker::bind(
+        &auth,
+        Path::new(&settings),
+    )?);
+    maho_core::auth_storage::AuthStorage::prepare_facts_auth_file(&auth.to_string_lossy())?;
+    env.extend([
+        (
+            "MAHO_FACTS_LOCK_BROKER".into(),
+            broker.endpoint().to_string_lossy().into_owned(),
+        ),
+        (
+            "MAHO_FACTS_AUTH_LOCK_TARGET".into(),
+            auth.to_string_lossy().into_owned(),
+        ),
+        ("MAHO_FACTS_SETTINGS_LOCK_TARGET".into(), settings),
+    ]);
+    Ok(crate::worker::facts_lock_broker::FactsLockBrokerTask::start(broker))
+}
 pub async fn run_supervised_child(
     input: SupervisedChildInput<'_>,
 ) -> Result<ReflectionChildResult, String> {

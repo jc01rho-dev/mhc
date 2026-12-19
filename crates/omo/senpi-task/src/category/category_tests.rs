@@ -484,16 +484,7 @@ fn builtin_defaults_pin_machine_routing_fields() {
                 "chatgpt-subscription/gpt-6.2-astra",
                 Some("max")
             ),
-            (
-                "deep-low",
-                "chatgpt-subscription/gpt-6.2-sol",
-                Some("medium")
-            ),
-            (
-                "deep-high",
-                "chatgpt-subscription/gpt-6.2-astra",
-                Some("high")
-            ),
+            ("deep", "chatgpt-subscription/gpt-6.2-astra", Some("medium")),
             ("quick", "chatgpt-subscription/gpt-6-luna-fast", Some("low")),
             (
                 "unspecified-low",
@@ -517,8 +508,7 @@ fn builtin_defaults_pin_machine_routing_fields() {
         requires,
         vec![
             ("ultrabrain", vec!["gpt-6.2-astra"]),
-            ("deep-low", vec!["gpt-6.2-sol"]),
-            ("deep-high", vec!["gpt-6.2-astra"]),
+            ("deep", vec!["gpt-6.2-astra"]),
             ("architect", vec!["claude-fable-5-2", "claude-fable-5-1"]),
         ]
     );
@@ -527,10 +517,7 @@ fn builtin_defaults_pin_machine_routing_fields() {
         .filter(|definition| definition.exact_models)
         .map(|definition| definition.name)
         .collect();
-    assert_eq!(
-        exact_categories,
-        vec!["ultrabrain", "deep-low", "deep-high"]
-    );
+    assert_eq!(exact_categories, vec!["ultrabrain", "deep"]);
 }
 
 // ---- category/available-categories.test.ts ----

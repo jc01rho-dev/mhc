@@ -351,6 +351,17 @@ pub fn list_trust_gated_project_content(
         if Path::new(&agents_skills_dir).exists() {
             found.insert(agents_skills_dir);
         }
+        // SAFETY-DIVERGENCE(packages/coding-agent/src/core/trust-requiring-resources.ts): senpi has
+        // no project agent definitions. mhc's task tool reads the nearest `<config dir>/agents` of
+        // cwd or a parent folder, and an agent's tool list and prompt decide what a delegated agent
+        // may do, so such a folder needs a trust decision too. In the home directory it is the
+        // user's own, not a project's.
+        let project_agents_dir = Path::new(&current_dir)
+            .join(config_dir_name())
+            .join("agents");
+        if project_agents_dir.is_dir() {
+            found.insert(project_agents_dir.to_string_lossy().into_owned());
+        }
         // SAFETY-DIVERGENCE(packages/coding-agent/src/core/trust-requiring-resources.ts): upstream
         // asks for trust only for project config resources and `.agents/skills`, so a checkout that
         // holds only a `node_modules/.bin` is trusted by default; mhc asks, because language servers
@@ -625,6 +636,34 @@ mod tests {
         let found = gated_with(".omo/loop.md");
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].ends_with("loop.md"), "{found:?}");
+    }
+
+    #[test]
+    fn project_agents_require_trust_but_the_home_folder_s_do_not() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_path = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        let work = repo.join("src");
+        std::fs::create_dir_all(&home_path).expect("mkdir");
+        std::fs::create_dir_all(&work).expect("mkdir");
+        let home = home_path.to_string_lossy().into_owned();
+        let cwd = work.to_string_lossy().into_owned();
+        let config_dir = config_dir_name();
+        assert!(!has_trust_requiring_project_resources(&cwd, Some(&home)));
+
+        // A parent folder's agent definitions are a project's: they need a trust decision.
+        std::fs::create_dir_all(repo.join(&config_dir).join("agents")).expect("mkdir");
+        assert!(has_trust_requiring_project_resources(&cwd, Some(&home)));
+        std::fs::remove_dir_all(repo.join(&config_dir)).expect("remove");
+
+        // The agent definitions of the home folder itself are the user's own.
+        let below_home = home_path.join("proj");
+        std::fs::create_dir_all(&below_home).expect("mkdir");
+        std::fs::create_dir_all(home_path.join(&config_dir).join("agents")).expect("mkdir");
+        assert!(!has_trust_requiring_project_resources(
+            &below_home.to_string_lossy(),
+            Some(&home)
+        ));
     }
 
     #[test]

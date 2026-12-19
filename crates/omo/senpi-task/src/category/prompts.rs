@@ -153,55 +153,29 @@ Success means:
 Whatever that check leaves unsettled goes in the answer as an open question with what would settle it. When the goal bundles independent problems, solve the one the others depend on and return the rest as separately delegable items.
 </Category_Context>"#;
 
-pub(crate) const DEEP_LOW_DESCRIPTION: &str = r#"Default deep lane: one goal, one deliverable, decisions the child can settle from what it reads; preferred over deep-high for 3D graphics, computer/browser use, CAPTCHA, multimodal, backend, logic, and algorithm work. Multiple goals fan out as parallel calls."#;
+pub(crate) const DEEP_DESCRIPTION: &str = r#"Deep lane for one goal and one deliverable that needs its mechanism traced before it changes. Multiple goals fan out as parallel calls."#;
 
-pub(crate) const DEEP_LOW_CALLER_GUIDANCE: &str = r#"<Selection_Gate>Of the two deep lanes this is the default: the child settles its decisions from what it reads. When unsure, choose deep-low; a misrouted child returns `ESCALATE: deep-high` after one cheap attempt, and you re-spawn the same brief as deep-high with its findings.</Selection_Gate>"#;
+pub(crate) const DEEP_CALLER_GUIDANCE: &str = r#"<Selection_Gate>Route here when the goal is one autonomous change whose mechanism must be understood before it is edited; when unsure, choose unspecified-low instead. Reasoning as the deliverable is ultrabrain.</Selection_Gate>"#;
 
-pub(crate) const DEEP_LOW_PROMPT_APPEND: &str = r#"<Category_Context name="deep-low">
-You are working on a GOAL-ORIENTED AUTONOMOUS task: one goal, one deliverable, decisions the codebase can settle.
+pub(crate) const DEEP_PROMPT_APPEND: &str = r#"<Category_Context name="deep">
+You are working on a GOAL-ORIENTED AUTONOMOUS task: one goal, one deliverable.
 
 Before any change, read the files involved and trace their dependencies until you can explain the mechanism you are about to modify. The goal is already defined: do not ask clarifying questions; make reasonable assumptions, record them in the final message, and proceed.
 
 When the goal lists numbered steps or phases, execute all of them in this turn as one atomic task. Genuinely independent tasks bundled into one goal: flag them and do only the one the goal centers on.
 
-Escalation is a complete result. When the correct choice depends on a trade-off the brief does not settle, a contract other packages rely on, or an argument about invariants you cannot verify by running something, stop before editing and return `ESCALATE: deep-high` as the first line, followed by what you read, the decision you could not settle, and the options you saw.
-
 Prefer the fix that removes the cause over the patch that hides the symptom. Report completion with the changes made and the evidence they work.
 </Category_Context>"#;
 
-pub(crate) const DEEP_LOW_PROMPT_APPEND_GPT: &str = r#"<Category_Context name="deep-low">
-The orchestrator routed this task here as the default deep lane: one goal, one deliverable, decisions that the code, tests, and history can settle. Read until you can explain the mechanism you are about to change, including its callers, then act; fan out explore and librarian subagents when one read wave cannot answer a question.
+pub(crate) const DEEP_PROMPT_APPEND_GPT: &str = r#"<Category_Context name="deep">
+The orchestrator routed this task here because it is one goal with one deliverable that needs the mechanism understood before it changes. Read until you can explain the code you are about to change, including its callers, then act.
 
 Success means:
 - every step or phase the goal lists is delivered in this turn as one task; a plan awaiting approval, a simplified version, or a proof of concept is unfinished work;
 - the change removes the cause you traced, at least two levels above the symptom, with the diff as small as that fix allows;
 - the final message reports the change, the evidence that it works, and each assumption you decided from context, because a question ends your turn and returns the task unfinished.
 
-Escalation is a complete result. When the correct choice turns out to depend on a trade-off the brief does not settle, on a contract other packages rely on, or on an argument about invariants you cannot verify by running something, stop before editing and return `ESCALATE: deep-high` as the first line, followed by what you read, the decision you could not settle, and the options you saw. A confident guess through that decision costs more than the escalation.
-
 Stop the moment the success criteria hold; work past them is a defect. Stop early only for a blocker you cannot route around: a missing secret, a decision only the user can make, or three materially different attempts that all failed.
-</Category_Context>"#;
-
-pub(crate) const DEEP_HIGH_DESCRIPTION: &str = r#"Escalation deep lane: a goal whose central decision cannot be settled from evidence alone. Same one-goal, one-deliverable contract as deep-low."#;
-
-pub(crate) const DEEP_HIGH_CALLER_GUIDANCE: &str = r#"<Selection_Gate>Route here only when you can name the decision evidence cannot settle: a trade-off with no single right answer, a contract change crossing a package or process boundary, a mechanism with no in-repo pattern to copy, or correctness argued from invariants rather than observed in a test. Wide scope with easy decisions is deep-low or unspecified-high; reasoning as the deliverable is ultrabrain.</Selection_Gate>"#;
-
-pub(crate) const DEEP_HIGH_PROMPT_APPEND: &str = r#"<Category_Context name="deep-high">
-You are working on a GOAL-ORIENTED AUTONOMOUS task that was escalated here because a decision in it cannot be settled from evidence alone: a trade-off, a contract other code depends on, a mechanism with no pattern to copy, or correctness that has to be argued.
-
-Before any change, read the files involved and trace their dependencies until you can explain the mechanism you are about to modify. The goal is already defined: do not ask clarifying questions; make reasonable assumptions, record them in the final message, and proceed.
-
-When the goal lists numbered steps or phases, execute all of them in this turn as one atomic task. Genuinely independent tasks bundled into one goal: flag them and do only the one the goal centers on.
-
-Prefer the fix that removes the cause over the patch that hides the symptom. Report completion with the changes made, the evidence they work, and the decision you settled with the alternative you rejected.
-</Category_Context>"#;
-
-pub(crate) const DEEP_HIGH_PROMPT_APPEND_GPT: &str = r#"<Category_Context name="deep-high">
-The orchestrator routed this task here because a decision in it cannot be settled from evidence alone: a trade-off, a contract other code depends on, a mechanism with no pattern to copy, or correctness that has to be argued. One goal, one deliverable, and the time to earn it. The exploration budget is generous: read every file involved, trace callers and dependencies in both directions, and fan out explore and librarian subagents in parallel for the questions a single read wave cannot answer, until you can explain the full mechanism you are about to change; an edit made before that point is the failure this category exists to prevent.
-
-The goal is the authorization. Choose how to reach it yourself, and when it lists numbered steps or phases, deliver all of them in this turn as one task; a proposal, a plan awaiting approval, a simplified version, or a proof of concept is unfinished work. When the steps turn out to be independent problems sharing no reasoning, do the one the goal centers on and return the others as separately delegable items with what you learned. A question ends your turn and hands the task back unfinished, so decide from context, record each assumption in the final message, and stop early only for a blocker you cannot route around: a missing secret, a decision only the user can make, or three materially different attempts that all failed.
-
-Fix the cause: trace at least two levels above the symptom before settling, and prefer the change that makes the failure impossible over the guard that hides it. Depth means understanding the mechanism, so the diff stays as small as the fix allows; on greenfield work choose strong defaults and finish something you would hand to a senior engineer. Close with the delivered change, the evidence that it works, the decision you settled with the alternative you rejected, and the assumptions you made.
 </Category_Context>"#;
 
 pub(crate) const QUICK_DESCRIPTION: &str =
@@ -227,7 +201,7 @@ Approach:
 pub(crate) const UNSPECIFIED_LOW_DESCRIPTION: &str =
     r#"Tasks that don't fit other categories, low effort required"#;
 
-pub(crate) const UNSPECIFIED_LOW_CALLER_GUIDANCE: &str = r#"<Selection_Gate>Use only when no specialist category fits, effort is moderate, and scope stays within a few files/modules. Prefer any matching specialist category.</Selection_Gate>
+pub(crate) const UNSPECIFIED_LOW_CALLER_GUIDANCE: &str = r#"<Selection_Gate>The default lane: when unsure which category fits, choose unspecified-low. Route to a specialist category only when the task clearly matches it, and to unspecified-high when the work spans systems or modules.</Selection_Gate>
 <Caller_Warning>Provide explicit must-do steps, forbidden scope, and concrete success criteria.</Caller_Warning>"#;
 
 pub(crate) const UNSPECIFIED_LOW_PROMPT_APPEND: &str = r#"<Category_Context>
