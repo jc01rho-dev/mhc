@@ -21774,14 +21774,19 @@ impl AgentSession {
                     let mut runner = session.extension_runner.lock().await.clone();
                     let transformed = match runner.as_mut() {
                         Some(runner) => {
-                            // PERF-DIVERGENCE(senpi agent-session.ts): upstream looks up entry ids per message in O(1) via a WeakMap; we skip the O(history) context rebuild when no Context handler consumes the ids (emit_context_owned returns early without handlers).
-                            let entry_ids = if runner.has_handlers(maho_ext_api::EventKind::Context)
-                            {
-                                session.session_context_entry_ids(&messages)
-                            } else {
-                                Vec::new()
-                            };
-                            match runner.emit_context_owned(messages, &entry_ids, None).await {
+                            // PERF-DIVERGENCE(senpi agent-session.ts): upstream looks up entry ids per message in O(1) via a WeakMap; the O(history) context rebuild runs only when a Context handler reads the ids.
+                            // The stamps come from the session context at that first read, not at dispatch. A handler
+                            // that changes the branch before it only loses stamps: `session_context_entry_ids` stamps a
+                            // message only where the context projects an equal message at the same position.
+                            let stamp_session = Arc::downgrade(&session.inner);
+                            let entry_ids = maho_ext_api::ContextEntryIds::lazy(Arc::new(
+                                move |messages: &[maho_ext_api::AgentMessage]| {
+                                    stamp_session.upgrade().map_or_else(Vec::new, |inner| {
+                                        AgentSession { inner }.session_context_entry_ids(messages)
+                                    })
+                                },
+                            ));
+                            match runner.emit_context_owned(messages, entry_ids, None).await {
                                 Ok(messages) => messages,
                                 Err(failure) => {
                                     session.emit(AgentSessionEvent::ContinuationError {
