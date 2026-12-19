@@ -718,6 +718,12 @@ impl Agent {
         lock(&self.inner.state).set_messages(messages);
     }
 
+    /// Extend `state.messages` under one lock: the transcript already held is neither copied nor
+    /// replaced.
+    pub fn append_messages(&self, messages: Vec<AgentMessage>) {
+        lock(&self.inner.state).append_messages(messages);
+    }
+
     /// Assign `state.messages` only when nothing assigned or appended a message since `revision`
     /// (from `with_messages_at_revision`) and `commit` agrees; returns whether it did. `commit` runs
     /// under the state lock just before the assignment, so whatever it publishes changes together
@@ -2450,6 +2456,23 @@ mod queue_ownership_tests {
                 .any(|message| message.role() == "user")
         );
         assert!(!agent.is_streaming());
+    }
+
+    #[test]
+    fn append_messages_extends_the_transcript_in_place_like_set_messages_of_the_extended_copy() {
+        let agent = Agent::new(options());
+        let held = agent.normalize_prompt_input(AgentPromptInput::text("held"));
+        let added = agent.normalize_prompt_input(AgentPromptInput::text("added"));
+
+        agent.set_messages(held.clone());
+        agent.append_messages(added.clone());
+
+        let mut expected = held;
+        expected.extend(added);
+        let reference = Agent::new(options());
+        reference.set_messages(expected.clone());
+        assert_eq!(agent.state().messages(), expected.as_slice());
+        assert_eq!(agent.state().messages(), reference.state().messages());
     }
 
     #[test]
