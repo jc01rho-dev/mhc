@@ -3697,7 +3697,8 @@ impl SessionManager {
     /// the whole branch: walks resident entries by reference from the leaf via `parentId`,
     /// materializing only the suffix. The suffix holds at least `min_entries` entries (or the whole
     /// branch) and extends further back until `satisfied` (called on each materialized entry,
-    /// newest-first) has returned `true` once. Falls back to the materialized branch when the leaf
+    /// newest-first) has returned `true` once; a predicate that never returns `true` covers the
+    /// whole branch. Falls back to the materialized branch when the leaf
     /// is not indexed, so the result always equals the matching suffix of `current_branch()`.
     pub fn current_branch_tail(
         &self,
@@ -4709,6 +4710,7 @@ mod tests {
         manager.append_entry_raw(message("a", json!("b"), "user"));
         let full = manager.current_branch();
         assert_eq!(full.len(), 2);
+        // A predicate that never returns true walks the whole branch.
         assert_eq!(
             manager.current_branch_tail(0, &mut |_: &Value| false),
             (full.len(), full.clone())
