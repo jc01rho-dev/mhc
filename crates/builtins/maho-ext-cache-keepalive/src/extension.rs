@@ -169,11 +169,44 @@ struct State {
     attempts: u64,
     cost: f64,
     last: Option<i64>,
-    messages: Vec<AgentMessage>,
+    /// The last turn's messages (the agent's own array, shared). `None` after a session start: the
+    /// ping builds the context when it fires, so an idle reopened session keeps no copy of its
+    /// transcript here (senpi#8525, senpi#8528).
+    messages: Option<Vec<AgentMessage>>,
     usage: Option<Usage>,
     work: Option<tokio::task::JoinHandle<()>>,
     retired: Vec<tokio::task::JoinHandle<()>>,
     entries: Vec<serde_json::Value>,
+}
+/// senpi `(await sessionManager.buildSessionContext()).messages`, shared by `session_start` and a
+/// ping that fires before any turn ended: the host agent's live messages when it holds them, else
+/// the context the host builds itself, else a projection of every session entry.
+fn build_context_agent_messages(
+    session_manager: &dyn SessionManager,
+) -> Result<Vec<AgentMessage>, ExtensionFailure> {
+    if let Some(messages) = session_manager.get_context_agent_messages() {
+        return Ok(messages);
+    }
+    // PERF-DIVERGENCE(senpi cache-keepalive): same `buildSessionContext().messages`, but built by the host from its own view instead of from a copy of every session entry.
+    let messages = session_manager.build_context_messages().unwrap_or_else(|| {
+        let entries = session_manager
+            .get_entries()
+            .into_iter()
+            .map(|entry| entry.data)
+            .collect::<Vec<_>>();
+        maho_core::session_manager::build_session_context(
+            &entries,
+            session_manager.get_leaf_id().as_deref(),
+        )
+        .messages
+    });
+    messages
+        .into_iter()
+        .map(|value| {
+            serde_json::from_value::<AgentMessage>(value)
+                .map_err(|error| ExtensionFailure::new(error.to_string()))
+        })
+        .collect()
 }
 async fn retire(tasks: Vec<tokio::task::JoinHandle<()>>) {
     for task in tasks {
@@ -347,11 +380,23 @@ fn arm(
                 return;
             }
             state.attempts += 1;
-            (model, state.messages.clone(), ctx, state.attempts)
+            (model, state.messages.clone(), ctx.clone(), state.attempts)
+        };
+        // senpi `lastMessages ?? (await current.sessionManager.buildSessionContext()).messages`: a ping
+        // before any turn this session ran builds the context when it fires instead of holding a copy.
+        let messages = match request.1 {
+            Some(messages) => messages,
+            None => match build_context_agent_messages(ctx.session_manager.as_ref()) {
+                Ok(messages) => messages,
+                Err(error) => {
+                    request.2.ui.notify(&error.message, NotificationType::Error);
+                    return;
+                }
+            },
         };
         let result = warm(
             request.0.clone(),
-            request.1,
+            messages,
             request.2.clone(),
             task_sender.clone(),
         )
@@ -463,7 +508,7 @@ impl Extension for CacheKeepalive {
             attempts: 0,
             cost: 0.0,
             last: None,
-            messages: vec![],
+            messages: None,
             usage: None,
             work: None,
             retired: vec![],
@@ -578,38 +623,7 @@ impl Extension for CacheKeepalive {
                             _ => {}
                         }
                         let restored = if kind == EventKind::SessionStart {
-                            if let Some(messages) = ctx.session_manager.get_context_agent_messages()
-                            {
-                                Some(Ok(messages))
-                            } else {
-                                // PERF-DIVERGENCE(senpi cache-keepalive): same `buildSessionContext().messages`, but built by the host from its own view instead of from a copy of every session entry.
-                                let messages = ctx
-                                    .session_manager
-                                    .build_context_messages()
-                                    .unwrap_or_else(|| {
-                                        let entries = ctx
-                                            .session_manager
-                                            .get_entries()
-                                            .into_iter()
-                                            .map(|entry| entry.data)
-                                            .collect::<Vec<_>>();
-                                        maho_core::session_manager::build_session_context(
-                                            &entries,
-                                            ctx.session_manager.get_leaf_id().as_deref(),
-                                        )
-                                        .messages
-                                    });
-                                Some(
-                                    messages
-                                        .into_iter()
-                                        .map(|value| {
-                                            serde_json::from_value::<AgentMessage>(value).map_err(
-                                                |error| ExtensionFailure::new(error.to_string()),
-                                            )
-                                        })
-                                        .collect::<Result<Vec<_>, _>>(),
-                                )
-                            }
+                            Some(build_context_agent_messages(ctx.session_manager.as_ref()))
                         } else {
                             None
                         };
@@ -633,11 +647,15 @@ impl Extension for CacheKeepalive {
                                         state.ctx = Some(ctx.clone());
                                         state.attempts = 0;
                                         state.cost = 0.0;
-                                        state.messages =
+                                        // senpi#8528: read the last assistant usage and timestamp from
+                                        // the built context but hold nothing from it; `messages` stays
+                                        // empty until a turn ends, and a ping builds its own context.
+                                        let restored =
                                             restored.expect("session-start restoration")?;
-                                        state.usage = last_assistant_usage(&state.messages)
+                                        state.usage = last_assistant_usage(&restored)
                                             .map(|(usage, _)| *usage);
-                                        state.last = last_assistant_timestamp(&state.messages);
+                                        state.last = last_assistant_timestamp(&restored);
+                                        state.messages = None;
                                     }
                                     ExtensionEvent::AgentEnd { messages, .. } => {
                                         state.ctx = Some(ctx.clone());
@@ -652,7 +670,7 @@ impl Extension for CacheKeepalive {
                                         } else {
                                             state.startup.release();
                                             state.arm_on_settle = true;
-                                            state.messages = messages.clone();
+                                            state.messages = Some(messages.clone());
                                             state.usage = last_assistant_usage(messages)
                                                 .map(|(usage, _)| *usage);
                                             state.last =
@@ -784,7 +802,7 @@ mod tests {
             attempts: 2,
             cost: 0.25,
             last: None,
-            messages: vec![],
+            messages: None,
             usage: None,
             work: Some(task),
             retired: vec![],
