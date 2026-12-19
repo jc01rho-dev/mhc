@@ -1516,7 +1516,7 @@ impl ExtensionRunner {
         let messages = context_runner
             .emit_context_owned_from(
                 messages,
-                &[],
+                ContextEntryIds::default(),
                 exclude_path.as_deref(),
                 ContextEventSource::Projection,
             )
@@ -3182,11 +3182,12 @@ impl ExtensionRunner {
         Ok(modified.then_some(current_message))
     }
     /// `entry_ids` stamps each message with its session entry (senpi `emitContext` copying
-    /// `getSessionContextEntryId` onto the cloned messages); missing positions are unstamped.
+    /// `getSessionContextEntryId` onto the cloned messages); a handler reads them through
+    /// `entry_ids.get(messages)`.
     pub async fn emit_context(
         &mut self,
         messages: &[AgentMessage],
-        entry_ids: &[Option<String>],
+        entry_ids: ContextEntryIds,
         exclude_path: Option<&str>,
     ) -> Result<Vec<AgentMessage>, ExtensionFailure> {
         self.emit_context_owned(messages.to_vec(), entry_ids, exclude_path)
@@ -3196,7 +3197,7 @@ impl ExtensionRunner {
     pub async fn emit_context_owned(
         &mut self,
         messages: Vec<AgentMessage>,
-        entry_ids: &[Option<String>],
+        entry_ids: ContextEntryIds,
         exclude_path: Option<&str>,
     ) -> Result<Vec<AgentMessage>, OwnedContextDispatchError> {
         self.emit_context_owned_from(messages, entry_ids, exclude_path, ContextEventSource::Agent)
@@ -3205,7 +3206,7 @@ impl ExtensionRunner {
     pub async fn emit_context_owned_from(
         &mut self,
         messages: Vec<AgentMessage>,
-        entry_ids: &[Option<String>],
+        entry_ids: ContextEntryIds,
         exclude_path: Option<&str>,
         source: ContextEventSource,
     ) -> Result<Vec<AgentMessage>, OwnedContextDispatchError> {
@@ -3266,9 +3267,6 @@ impl ExtensionRunner {
                 == Some(false)
         });
         let mut fallback = (!read_only).then(|| messages.clone());
-        let entry_ids = (0..messages.len())
-            .map(|index| entry_ids.get(index).cloned().flatten())
-            .collect();
         let mut event = ExtensionEvent::Context {
             messages,
             entry_ids,
@@ -3301,18 +3299,8 @@ impl ExtensionRunner {
                         ..
                     } = &mut event
                     {
-                        *entry_ids = next
-                            .iter()
-                            .enumerate()
-                            .map(|(index, message)| {
-                                entry_ids
-                                    .get(index)
-                                    .cloned()
-                                    .flatten()
-                                    .filter(|_| messages.get(index) == Some(message))
-                            })
-                            .collect();
-                        *messages = next;
+                        let previous = std::mem::replace(messages, next);
+                        entry_ids.replace(previous, messages);
                     }
                 }
                 Ok(_) => {}
