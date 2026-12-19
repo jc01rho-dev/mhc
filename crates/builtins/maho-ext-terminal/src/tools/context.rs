@@ -37,8 +37,17 @@ impl TerminalExitView {
 }
 /// A PTY session's exit as the launch barrier watches it: unset while running.
 pub type PtyExitState = Option<Result<PtyExit, String>>;
-/// Registers a session (id, command, start time) when it turns background.
-pub type BackgroundStartFn = dyn Fn(&str, &str, f64) + Send + Sync;
+/// Registers a session (id, description, start time, auto-detached) when it turns background;
+/// `auto_detached` is a foreground command that outlived its window, not an explicit
+/// `run_in_background` launch, so a one-shot run waits only for its completion notice.
+pub type BackgroundStartFn = dyn Fn(&str, &str, f64, bool) + Send + Sync;
+/// Whether the bash result that left a session running says it auto-detached (`false` if absent).
+pub fn auto_detached_of(details: &Map<String, Value>) -> bool {
+    details
+        .get("auto_detached")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
 /// Notified with a background session's id and exit.
 pub type BackgroundExitFn = dyn Fn(&str, TerminalExitView) + Send + Sync;
 

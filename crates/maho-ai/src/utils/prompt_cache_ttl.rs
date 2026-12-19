@@ -62,15 +62,23 @@ static FORCED_TOOL_CHOICE_REJECTING_MODEL_ID: LazyLock<Regex> = LazyLock::new(||
         .unwrap_or_else(|e| panic!("{e}"))
 });
 static TOOL_REFERENCE_VERSION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^claude-(?:opus|sonnet|fable)-(\d+)(?:-(\d+))?(?:-|$)")
+    Regex::new(r"^claude-(?:opus|sonnet|fable|mythos)-(\d+)(?:-(\d+))?(?:-|$)")
         .unwrap_or_else(|e| panic!("{e}"))
 });
 static BEDROCK_SEPARATORS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\s_.:]+").unwrap_or_else(|e| panic!("{e}")));
 
 fn default_supports_tool_references(model: &Model) -> bool {
-    if model.provider != "anthropic" || model.id.contains("haiku") {
+    // senpi#7257: the provider id alone does not identify Anthropic's API; a gateway configured under the
+    // `anthropic` id keeps the id but not the capability, so the base URL decides.
+    if model.provider != "anthropic"
+        || !is_anthropic_api_base_url(&model.base_url)
+        || model.id.contains("haiku")
+    {
         return false;
+    }
+    if model.id == "claude-mythos-preview" {
+        return true;
     }
     let Some(version) = TOOL_REFERENCE_VERSION.captures(&model.id) else {
         return false;
@@ -1175,6 +1183,33 @@ mod tests {
         crate::models_generated::get_builtin_model(provider, id)
             .expect("model")
             .clone()
+    }
+
+    #[test]
+    fn defaults_tool_references_for_mythos_and_only_the_first_party_endpoint() {
+        let opus = model("anthropic", "claude-opus-4-8");
+        let mythos = Model {
+            id: "claude-mythos-5-1".into(),
+            ..opus.clone()
+        };
+        assert!(get_anthropic_compat(&mythos).supports_tool_references);
+        let preview = Model {
+            id: "claude-mythos-preview".into(),
+            ..opus.clone()
+        };
+        assert!(get_anthropic_compat(&preview).supports_tool_references);
+        // A gateway configured under the `anthropic` provider id keeps the id, not the capability.
+        let gateway = Model {
+            base_url: "https://gateway.example.com/v1".into(),
+            ..mythos.clone()
+        };
+        assert!(!get_anthropic_compat(&gateway).supports_tool_references);
+        // An explicit compat override still wins on any host.
+        let overridden = Model {
+            compat: Some(compat_of(json!({ "supportsToolReferences": true }))),
+            ..gateway
+        };
+        assert!(get_anthropic_compat(&overridden).supports_tool_references);
     }
 
     #[test]

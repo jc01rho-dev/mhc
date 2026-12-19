@@ -180,7 +180,7 @@ mod tests {
         let (provider, model_id) = model.split_once('/').expect("selector");
         let mut record = crate::test_support::base_record("st_refusals", "parent-1");
         record.model = model.to_string();
-        record.category = Some("deep-high".to_string());
+        record.category = Some("deep".to_string());
         record.resolved_model = Some(ResolvedModelRecord::new(
             ResolvedModelSource::Category,
             provider,
@@ -241,7 +241,7 @@ mod tests {
         );
         assert_eq!(kind, Some(MODEL_CHAIN_EXHAUSTED));
         assert!(message.contains(
-            "Every designated model for category \"deep-high\" was refused, and a child never runs on any other model:"
+            "Every designated model for category \"deep\" was refused, and a child never runs on any other model:"
         ));
         assert!(message.contains("- anthropic/primary: usage limit (resets 3:20am)"));
     }

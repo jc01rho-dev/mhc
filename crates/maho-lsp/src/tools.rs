@@ -7,10 +7,13 @@ use crate::format::{
     filter_by_severity, format_apply_result, format_diagnostic, format_document_symbol,
     format_location, format_prepare_rename, format_symbol_info,
 };
-use crate::limits::{MAX_DIAGNOSTICS, MAX_DIRECTORY_FILES, MAX_REFERENCES, MAX_SYMBOLS};
+use crate::limits::{
+    DIAGNOSTICS_CONCURRENCY, MAX_DIAGNOSTICS, MAX_DIRECTORY_FILES, MAX_REFERENCES, MAX_SYMBOLS,
+};
 use crate::manager::LspManager;
 use crate::servers::EXT_TO_LANG;
 use crate::types::{AnyLocation, AnySymbol, Diagnostic, SeverityFilter, SymbolInfo};
+use futures::stream::{self, StreamExt};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -51,6 +54,22 @@ pub fn find_workspace_root(path: &Path) -> PathBuf {
         }
     }
     path.parent().map(Path::to_path_buf).unwrap_or(start)
+}
+
+/// Runs `operation` for each index in `0..count` with up to [`DIAGNOSTICS_CONCURRENCY`] items in
+/// flight and returns the outcomes in index order, so callers append their results exactly as a
+/// sequential walk would. Callers index their slice inside `operation`; passing borrowed items as
+/// the closure argument is not general enough over lifetimes for the boxed `Send` hook future.
+pub(crate) async fn in_file_order<O, F, Fut>(count: usize, operation: F) -> Vec<O>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: Future<Output = O>,
+{
+    stream::iter(0..count)
+        .map(operation)
+        .buffered(DIAGNOSTICS_CONCURRENCY)
+        .collect()
+        .await
 }
 
 fn walk(directory: &Path, visit: &mut dyn FnMut(&Path) -> bool) {
@@ -126,6 +145,9 @@ fn collect_files(directory: &Path, extension: &str, max: usize) -> Vec<PathBuf> 
 pub struct LspTools {
     pub manager: Arc<LspManager>,
     pub config: ConfigPaths,
+    /// The trusted project directory (`None` = untrusted): only its own `node_modules/.bin` may
+    /// supply a server program.
+    pub trusted_project: Option<PathBuf>,
 }
 
 const READ_ONLY_RETRY: [&str; 6] = [
@@ -139,7 +161,17 @@ const READ_ONLY_RETRY: [&str; 6] = [
 
 impl LspTools {
     pub fn new(manager: Arc<LspManager>, config: ConfigPaths) -> Self {
-        Self { manager, config }
+        Self {
+            manager,
+            config,
+            trusted_project: None,
+        }
+    }
+
+    /// Binds the session's project trust, read once when the tools are built.
+    pub fn with_trusted_project(mut self, trusted_project: Option<PathBuf>) -> Self {
+        self.trusted_project = trusted_project;
+        self
     }
 
     fn resolve(&self, cwd: &Path, file_path: &str) -> PathBuf {
@@ -151,12 +183,19 @@ impl LspTools {
         }
     }
 
+    /// The server for `extension` in the workspace `root` it is spawned in, bound to this session's
+    /// project trust.
     fn lookup(
         &self,
         extension: &str,
-        cwd: &Path,
+        root: &Path,
     ) -> Result<crate::config::ResolvedServer, LspError> {
-        match find_server_for_extension(&self.config, extension, cwd) {
+        match find_server_for_extension(
+            &self.config,
+            extension,
+            root,
+            self.trusted_project.as_deref(),
+        ) {
             ServerLookup::Found(server) => Ok(server),
             other => Err(LspError::ServerLookup(format_lookup_error(&other))),
         }
@@ -167,7 +206,6 @@ impl LspTools {
     pub async fn with_client<T, F, Fut>(
         &self,
         path: &Path,
-        cwd: &Path,
         operation_name: &str,
         operation: F,
     ) -> Result<T, LspError>
@@ -181,13 +219,13 @@ impl LspTools {
                     .to_owned(),
             ));
         }
-        let server = self.lookup(&dotted_extension(path), cwd)?;
         let root = find_workspace_root(path);
+        let server = self.lookup(&dotted_extension(path), &root)?;
         let mut allow_retry = true;
         loop {
             let client = self.manager.get_client(&root, &server).await?;
             let outcome = operation(Arc::clone(&client)).await;
-            self.manager.release_client(&root, &server.id);
+            self.manager.release_client(&root, &server);
             match outcome {
                 Err(error)
                     if allow_retry
@@ -195,11 +233,11 @@ impl LspTools {
                         && error.is_dead_connection() =>
                 {
                     self.manager
-                        .invalidate_client(&root, &server.id, Some(&client));
+                        .invalidate_client(&root, &server, Some(&client));
                     allow_retry = false;
                 }
                 Err(error @ LspError::RequestTimeout { .. })
-                    if self.manager.is_server_initializing(&root, &server.id) =>
+                    if self.manager.is_server_initializing(&root, &server) =>
                 {
                     return Err(LspError::Initializing(error.to_string()));
                 }
@@ -227,10 +265,10 @@ impl LspTools {
                     details["errorKind"] = json!("no_files");
                     return Ok(ToolOutput { text, details });
                 };
-                let text = self.directory_diagnostics(cwd, &path, &extension, filter, MAX_DIRECTORY_FILES).await?;
+                let text = self.directory_diagnostics(&path, &extension, filter, MAX_DIRECTORY_FILES).await?;
                 return Ok(ToolOutput { text, details: base("directory") });
             }
-            let diagnostics = self.with_client(&path, cwd, "diagnostics", |client| {
+            let diagnostics = self.with_client(&path, "diagnostics", |client| {
                 let path = path.clone();
                 async move { client.diagnostics(&path).await }
             }).await?;
@@ -259,7 +297,6 @@ impl LspTools {
     /// Directory report: diagnostics of up to `max_files` files with `extension`.
     pub async fn directory_diagnostics(
         &self,
-        cwd: &Path,
         directory: &Path,
         extension: &str,
         filter: SeverityFilter,
@@ -276,7 +313,8 @@ impl LspTools {
                 directory.display()
             )));
         }
-        let server = self.lookup(extension, cwd)?;
+        let root = find_workspace_root(directory);
+        let server = self.lookup(extension, &root)?;
         let mut files = collect_files(directory, extension, max_files + 1);
         let capped = files.len() > max_files;
         files.truncate(max_files);
@@ -289,12 +327,15 @@ impl LspTools {
             ]
             .join("\n"));
         }
-        let root = find_workspace_root(directory);
         let client = self.manager.get_client(&root, &server).await?;
         let mut found: Vec<(PathBuf, Diagnostic)> = Vec::new();
         let mut errors: Vec<(PathBuf, String)> = Vec::new();
-        for file in &files {
-            match client.diagnostics(file).await {
+        // PERF-DIVERGENCE(pi-lsp-client src/lsp/directory-diagnostics.ts): asks one file at a
+        // time; this port keeps up to DIAGNOSTICS_CONCURRENCY files in flight and reads the
+        // outcomes back in file order.
+        let outcomes = in_file_order(files.len(), |index| client.diagnostics(&files[index])).await;
+        for (file, outcome) in files.iter().zip(outcomes) {
+            match outcome {
                 Ok(items) => found.extend(
                     filter_by_severity(items, filter)
                         .into_iter()
@@ -303,7 +344,7 @@ impl LspTools {
                 Err(error) => errors.push((file.clone(), error.to_string())),
             }
         }
-        self.manager.release_client(&root, &server.id);
+        self.manager.release_client(&root, &server);
         let mut lines = vec![
             format!("Directory: {}", directory.display()),
             format!("Extension: {extension}"),
@@ -361,7 +402,7 @@ impl LspTools {
         let base = || json!({"filePath": file_path, "line": line, "character": character, "locations": []});
         let outcome = async {
             let result = self
-                .with_client(&path, cwd, "definition", |client| {
+                .with_client(&path, "definition", |client| {
                     let path = path.clone();
                     async move { client.definition(&path, line, character).await }
                 })
@@ -404,7 +445,7 @@ impl LspTools {
         let base = || json!({"filePath": file_path, "line": line, "character": character, "references": [], "totalReferences": 0, "truncated": false});
         let outcome = async {
             let result = self
-                .with_client(&path, cwd, "references", |client| {
+                .with_client(&path, "references", |client| {
                     let path = path.clone();
                     async move {
                         client
@@ -480,7 +521,7 @@ impl LspTools {
                     return Ok(ToolOutput { text, details });
                 };
                 let result = self
-                    .with_client(&path, cwd, "workspaceSymbols", |client| {
+                    .with_client(&path, "workspaceSymbols", |client| {
                         let query = query.to_owned();
                         async move { client.workspace_symbols(&query).await }
                     })
@@ -513,7 +554,7 @@ impl LspTools {
                 return Ok(ToolOutput { text, details });
             }
             let result = self
-                .with_client(&path, cwd, "documentSymbols", |client| {
+                .with_client(&path, "documentSymbols", |client| {
                     let path = path.clone();
                     async move { client.document_symbols(&path).await }
                 })
@@ -576,7 +617,7 @@ impl LspTools {
             || json!({"filePath": file_path, "line": line, "character": character, "result": null});
         let outcome = async {
             let result = self
-                .with_client(&path, cwd, "prepareRename", |client| {
+                .with_client(&path, "prepareRename", |client| {
                     let path = path.clone();
                     async move { client.prepare_rename(&path, line, character).await }
                 })
@@ -603,7 +644,7 @@ impl LspTools {
         let base = || json!({"filePath": file_path, "line": line, "character": character, "newName": new_name, "apply": null, "edit": null});
         let outcome = async {
             let edit = self
-                .with_client(&path, cwd, "rename", |client| {
+                .with_client(&path, "rename", |client| {
                     let path = path.clone();
                     let new_name = new_name.to_owned();
                     async move { client.rename(&path, line, character, &new_name).await }
@@ -696,5 +737,63 @@ mod tests {
             .await
             .expect_err("dir path");
         assert!(matches!(error, LspError::InvalidPath(_)));
+    }
+
+    // A per-file request that waits for its siblings proves the requests are in flight together:
+    // a sequential walk never gets past the first one.
+    #[tokio::test]
+    async fn per_file_requests_run_together() {
+        let items: Vec<usize> = (0..DIAGNOSTICS_CONCURRENCY).collect();
+        let barrier = Arc::new(tokio::sync::Barrier::new(DIAGNOSTICS_CONCURRENCY));
+        let outcomes = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            in_file_order(items.len(), |index| {
+                let barrier = Arc::clone(&barrier);
+                let item = items[index];
+                async move {
+                    barrier.wait().await;
+                    item
+                }
+            }),
+        )
+        .await
+        .expect("every request reaches the barrier");
+        assert_eq!(outcomes, items);
+    }
+
+    // A later file finishing first must not move its outcome ahead of an earlier one.
+    #[tokio::test]
+    async fn per_file_outcomes_keep_file_order() {
+        let items: Vec<usize> = (0..DIAGNOSTICS_CONCURRENCY).collect();
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let gates: Vec<Arc<tokio::sync::Semaphore>> = items
+            .iter()
+            .map(|_| Arc::new(tokio::sync::Semaphore::new(0)))
+            .collect();
+        let run = in_file_order(items.len(), |index| {
+            let gate = Arc::clone(&gates[index]);
+            let started = started.clone();
+            let item = items[index];
+            async move {
+                started.send(item).expect("collector alive");
+                gate.acquire().await.expect("gate open").forget();
+                item
+            }
+        });
+        let release = async {
+            for _ in &items {
+                starts.recv().await.expect("request started");
+            }
+            // Answer in reverse so only file order can explain the result order.
+            for gate in gates.iter().rev() {
+                gate.add_permits(1);
+            }
+        };
+        let (outcomes, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(run, release)
+        })
+        .await
+        .expect("every request is answered");
+        assert_eq!(outcomes, items);
     }
 }

@@ -61,7 +61,13 @@ const ACCOUNT_ANSWERS: &[(&str, Shape)] = &[
     ),
     (
         "devices.revoke",
-        closed(&[field("revoked", TRUE), field("device", DEVICE)]),
+        closed(&[
+            field("revoked", TRUE),
+            field("device", DEVICE),
+            // #16909: a custody record could not be written (security design 8.2), as on `account.signOut` and
+            // `account.forget`; the revoke itself still stands.
+            optional("audit_unavailable", TRUE),
+        ]),
     ),
     ("deviceService.enable", closed(&[field("enabled", BOOL)])),
     ("deviceService.disable", closed(&[field("enabled", BOOL)])),

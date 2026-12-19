@@ -1,6 +1,6 @@
 //! Rust port of the `@oh-my-opencode/config-migration` package (SUL-1.0, internal use only).
 
-mod category_deep_split;
+mod category_deep_merge;
 mod deep_diff;
 mod discovery;
 mod discovery_paths;
@@ -20,7 +20,7 @@ mod transform_opencode;
 mod transform_types;
 mod types;
 
-pub use category_deep_split::{CATEGORY_DEEP_SPLIT_MIGRATION_ID, transform_category_deep_split};
+pub use category_deep_merge::{CATEGORY_DEEP_MERGE_MIGRATION_ID, transform_category_deep_merge};
 pub use discovery::{
     CONFIG_JSONC_MIGRATION_ID, OPENCODE_CONFIG_MIGRATION_ID, discover_legacy_config_groups,
 };

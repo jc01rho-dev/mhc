@@ -13,7 +13,7 @@ fn writing_only_activates_when_one_of_its_own_chain_models_is_available() {
 
 #[test]
 fn deep_gpt_lanes_keep_the_previous_astra_behind_the_latest_and_require_one() {
-    for (category, variant) in [("ultrabrain", "max"), ("deep-high", "high")] {
+    for (category, variant) in [("ultrabrain", "max"), ("deep", "medium")] {
         let requirement = &CATEGORY_MODEL_REQUIREMENTS[category];
         assert_eq!(
             requirement.fallback_chain,
@@ -33,16 +33,6 @@ fn deep_gpt_lanes_keep_the_previous_astra_behind_the_latest_and_require_one() {
         );
         assert_eq!(requirement.requires_any_model, Some(true), "{category}");
     }
-    let deep_low = &CATEGORY_MODEL_REQUIREMENTS["deep-low"];
-    assert_eq!(
-        deep_low.fallback_chain,
-        vec![entry(
-            &["openai", "chatgpt-subscription"],
-            "gpt-6.2-sol",
-            Some("medium")
-        )]
-    );
-    assert_eq!(deep_low.requires_any_model, Some(true));
 }
 
 #[test]
@@ -260,11 +250,7 @@ fn writing_leads_with_argon_low_then_opus_without_fable() {
 }
 
 #[test]
-fn the_deep_lanes_and_artistry_no_longer_hard_require_primary_models() {
-    assert_eq!(CATEGORY_MODEL_REQUIREMENTS["deep-low"].requires_model, None);
-    assert_eq!(
-        CATEGORY_MODEL_REQUIREMENTS["deep-high"].requires_model,
-        None
-    );
+fn deep_and_artistry_no_longer_hard_require_primary_models() {
+    assert_eq!(CATEGORY_MODEL_REQUIREMENTS["deep"].requires_model, None);
     assert_eq!(CATEGORY_MODEL_REQUIREMENTS["artistry"].requires_model, None);
 }

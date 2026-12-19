@@ -837,7 +837,7 @@ fn convert_content_blocks(content: &[ContentBlock]) -> Value {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        return Value::String(sanitize_surrogates(&text));
+        return Value::from(sanitize_surrogates(&text));
     }
 
     let mut blocks: Vec<Value> = content
@@ -2146,6 +2146,8 @@ fn build_params(
         params.insert("fallbacks".into(), mapped);
     }
 
+    // senpi#8628: the Messages API refuses a request with more than four breakpoints.
+    crate::api::anthropic_cache_breakpoints::cap_cache_breakpoints(&mut params);
     Ok(params)
 }
 

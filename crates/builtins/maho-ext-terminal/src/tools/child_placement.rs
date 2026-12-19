@@ -64,6 +64,8 @@ pub enum TerminalBackgroundWake {
         id: String,
         description: String,
         started_at_ms: f64,
+        /// A foreground command that auto-detached (`autoDetached`; absent means explicit).
+        auto_detached: bool,
     },
     BackgroundExit {
         id: String,
@@ -94,7 +96,7 @@ fn parse_exit_result(exit: &Value) -> Option<Option<PtyExit>> {
     }
 }
 
-fn parse_background_wake(value: &Value) -> Option<TerminalBackgroundWake> {
+pub(crate) fn parse_background_wake(value: &Value) -> Option<TerminalBackgroundWake> {
     let object = value.as_object()?;
     let id = object.get("id")?.as_str()?;
     if !is_child_session_id(id) {
@@ -105,6 +107,10 @@ fn parse_background_wake(value: &Value) -> Option<TerminalBackgroundWake> {
             id: id.to_owned(),
             description: object.get("description")?.as_str()?.to_owned(),
             started_at_ms: object.get("startedAtMs")?.as_f64()?,
+            auto_detached: object
+                .get("autoDetached")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }),
         "background_exit" => {
             let output = object.get("output")?.as_str()?;
@@ -238,13 +244,14 @@ fn background_relay(ctx: &TerminalToolContext) -> (Wake, ChildExited) {
                 id,
                 description,
                 started_at_ms,
+                auto_detached,
             } => {
                 wake_running
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(id.clone(), generation);
                 if let Some(on_start) = &wake_ctx.on_background_start {
-                    on_start(&id, &description, started_at_ms);
+                    on_start(&id, &description, started_at_ms, auto_detached);
                 }
             }
             TerminalBackgroundWake::BackgroundExit { id, exit, output } => {
@@ -381,15 +388,15 @@ mod tests {
     fn hands_the_childs_start_and_exit_to_the_server_hooks_and_ends_a_session_lost_with_its_generation()
      {
         type Exit = (String, String, Option<i32>);
-        let started: Arc<Mutex<Vec<String>>> = Arc::default();
+        let started: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
         let exits: Arc<Mutex<Vec<Exit>>> = Arc::default();
         let mut hooks = context();
         let started_sink = started.clone();
-        hooks.on_background_start = Some(Arc::new(move |id, _, _| {
+        hooks.on_background_start = Some(Arc::new(move |id, _, _, auto_detached| {
             started_sink
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(id.to_owned());
+                .push((id.to_owned(), auto_detached));
         }));
         let exit_sink = exits.clone();
         hooks.on_background_exit = Some(Arc::new(move |id, view| {
@@ -413,7 +420,7 @@ mod tests {
             1,
         );
         wake(
-            &json!({ "event": "background_start", "id": "bash_c1_2", "description": "b", "startedAtMs": 2 }),
+            &json!({ "event": "background_start", "id": "bash_c1_2", "description": "b", "startedAtMs": 2, "autoDetached": true }),
             1,
         );
         wake(
@@ -438,7 +445,10 @@ mod tests {
             *started
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-            ["bash_c1_1", "bash_c1_2"]
+            [
+                ("bash_c1_1".to_owned(), false),
+                ("bash_c1_2".to_owned(), true)
+            ]
         );
         assert_eq!(
             snapshot(&exits),

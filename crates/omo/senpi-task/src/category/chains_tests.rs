@@ -47,12 +47,11 @@ fn expect_resolved_agent(result: AgentResolutionResult) -> ResolvedAgent {
 
 // ---- category/fallback-chains.test.ts ----
 
-const CATEGORY_NAMES: [&str; 10] = [
+const CATEGORY_NAMES: [&str; 9] = [
     "visual-engineering",
     "architect",
     "ultrabrain",
-    "deep-low",
-    "deep-high",
+    "deep",
     "artistry",
     "quick",
     "unspecified-low",
@@ -61,7 +60,7 @@ const CATEGORY_NAMES: [&str; 10] = [
 ];
 
 #[test]
-fn exactly_the_ten_category_names_carry_a_chain() {
+fn exactly_the_nine_category_names_carry_a_chain() {
     let mut names: Vec<&str> = CATEGORY_FALLBACK_CHAINS
         .iter()
         .map(|(name, _)| *name)
@@ -166,25 +165,17 @@ fn the_mirrored_fallback_table_matches_the_independent_transcription() {
             ],
         ),
         (
-            "deep-low",
-            vec![entry(
-                &["chatgpt-subscription", "openai"],
-                "gpt-6.2-sol",
-                Some("medium"),
-            )],
-        ),
-        (
-            "deep-high",
+            "deep",
             vec![
                 entry(
                     &["chatgpt-subscription", "openai", "opencode"],
                     "gpt-6.3-astra",
-                    Some("high"),
+                    Some("medium"),
                 ),
                 entry(
                     &["chatgpt-subscription", "openai", "opencode"],
                     "gpt-6.2-astra",
-                    Some("high"),
+                    Some("medium"),
                 ),
             ],
         ),
@@ -1001,10 +992,9 @@ fn without_the_subscription_lane_selection_matches_the_pre_lane_table() {
 
 // ---- category/openai-lane.test.ts ----
 
-const GPT_CATEGORY_CASES: [(&str, &str, &str); 3] = [
+const GPT_CATEGORY_CASES: [(&str, &str, &str); 2] = [
     ("ultrabrain", "gpt-6.3-astra", "max"),
-    ("deep-high", "gpt-6.3-astra", "high"),
-    ("deep-low", "gpt-6.2-sol", "medium"),
+    ("deep", "gpt-6.3-astra", "medium"),
 ];
 
 #[test]
@@ -1035,7 +1025,7 @@ fn the_subscription_lane_wins_even_when_the_api_lane_is_listed_first_and_no_lane
         ("chatgpt-subscription", "gpt-6.2-astra"),
         ("chatgpt-subscription", "gpt-6.3-astra"),
     ]);
-    let results: Vec<_> = ["ultrabrain", "deep-high", "deep-low"]
+    let results: Vec<_> = ["ultrabrain", "deep"]
         .into_iter()
         .map(|category| expect_resolved(resolve(category, json!({}), &models)))
         .collect();
@@ -1048,7 +1038,6 @@ fn the_subscription_lane_wins_even_when_the_api_lane_is_listed_first_and_no_lane
         vec![
             "chatgpt-subscription/gpt-6.3-astra".to_string(),
             "chatgpt-subscription/gpt-6.3-astra".to_string(),
-            "chatgpt-subscription/gpt-6.2-sol".to_string(),
         ]
     );
     // The Astra lanes keep GPT-6.2 Astra behind the served rung, so each lists the remaining rung.
@@ -1087,9 +1076,9 @@ fn the_listed_api_lane_alone_keeps_each_gpt_category_usable() {
 }
 
 #[test]
-fn deep_high_on_the_subscription_lane_requests_gpt_6_3_astra() {
+fn deep_on_the_subscription_lane_requests_gpt_6_3_astra() {
     let resolved = expect_resolved(resolve(
-        "deep-high",
+        "deep",
         json!({}),
         &models_of(&[("chatgpt-subscription", "gpt-6.3-astra")]),
     ));
@@ -1107,7 +1096,7 @@ fn deep_high_on_the_subscription_lane_requests_gpt_6_3_astra() {
 
 #[test]
 fn deep_gpt_lanes_fall_back_to_gpt_6_2_astra_when_gpt_6_3_is_absent() {
-    for (category, variant) in [("ultrabrain", "max"), ("deep-high", "high")] {
+    for (category, variant) in [("ultrabrain", "max"), ("deep", "medium")] {
         let resolved = expect_resolved(resolve(
             category,
             json!({}),
@@ -1127,7 +1116,7 @@ fn deep_gpt_lanes_fall_back_to_gpt_6_2_astra_when_gpt_6_3_is_absent() {
 #[test]
 fn opencode_sol_alone_serves_unspecified_low_while_exact_gpt62_lanes_are_unavailable() {
     let models = models_of(&[("opencode", "gpt-5.6-sol")]);
-    for category in ["ultrabrain", "deep-low", "deep-high"] {
+    for category in ["ultrabrain", "deep"] {
         let result = resolve(category, json!({}), &models);
         assert_eq!(result.kind(), "model_unavailable", "{category}");
         assert!(!contains(result.available_categories(), category));

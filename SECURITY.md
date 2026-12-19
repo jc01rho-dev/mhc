@@ -13,7 +13,7 @@ Only the latest release of mhc is supported with security updates.
 
 If you discover a security vulnerability in mhc, please report it privately through GitHub Security Advisories:
 
-**https://github.com/Indosaram/mhc/security/advisories/new**
+**https://github.com/jc01rho-dev/mhc/security/advisories/new**
 
 Please do **not** report security vulnerabilities through public GitHub issues, discussions, or pull requests.
 

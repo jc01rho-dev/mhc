@@ -150,6 +150,9 @@ pub struct McpTierBRegistration {
 
 #[derive(Default)]
 pub struct McpTierBRegistry {
+    /// Every name MCP has registered on this session. Ownership is proven by this record, never by
+    /// naming convention: another extension may register `mcp_`-prefixed tools of its own (senpi#8546).
+    pub owned_names: BTreeSet<String>,
     pub managed_names: BTreeSet<String>,
     pub promoted_names: Option<Arc<Mutex<BTreeSet<String>>>>,
 }
@@ -167,9 +170,6 @@ fn with_mcp_tool_renderers(
             (definition, Some(renderers))
         })
         .collect()
-}
-fn is_legacy_mcp_registration_name(name: &str) -> bool {
-    name.starts_with("mcp_")
 }
 fn union_stable(current: &[String], added: &[String]) -> Vec<String> {
     let mut seen = BTreeSet::new();
@@ -260,7 +260,6 @@ pub fn register_mcp_tier_b_tools(
         .map(|definition| definition.name.clone())
         .chain(gateway_names.iter().cloned())
         .collect();
-    let previous_managed_names = std::mem::take(&mut registry.managed_names);
     registry.managed_names = managed_names.clone();
     let stub_swap = input.search_mode && input.settings.stub_swap == Some(true);
     let registered_names: Arc<BTreeSet<String>> = Arc::new(
@@ -335,15 +334,15 @@ pub fn register_mcp_tier_b_tools(
         }
     }
     let reference = registrar.get_active_tools()?;
+    // MCP owns only names it registered on this session; one it no longer manages is stale.
+    // The session never keeps an unregistered name active, so this record covers every stale
+    // MCP name, and a tool another extension registered stays a base tool whatever its name.
     let current_base: Vec<String> = reference
         .iter()
-        .filter(|name| {
-            !is_legacy_mcp_registration_name(name)
-                && !previous_managed_names.contains(*name)
-                && !managed_names.contains(*name)
-        })
+        .filter(|name| !registry.owned_names.contains(*name) && !managed_names.contains(*name))
         .cloned()
         .collect();
+    registry.owned_names.extend(managed_names.iter().cloned());
     if !input.search_mode {
         let intended = order_active_set(
             &current_base

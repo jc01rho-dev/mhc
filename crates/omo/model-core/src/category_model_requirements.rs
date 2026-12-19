@@ -73,30 +73,18 @@ pub static CATEGORY_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelReq
                 },
             ),
             (
-                "deep-low",
-                ModelRequirement {
-                    fallback_chain: vec![entry(
-                        &["openai", "chatgpt-subscription"],
-                        "gpt-6.2-sol",
-                        Some("medium"),
-                    )],
-                    requires_any_model: Some(true),
-                    ..ModelRequirement::default()
-                },
-            ),
-            (
-                "deep-high",
+                "deep",
                 ModelRequirement {
                     fallback_chain: vec![
                         entry(
                             &["openai", "chatgpt-subscription", "opencode"],
                             "gpt-6.3-astra",
-                            Some("high"),
+                            Some("medium"),
                         ),
                         entry(
                             &["openai", "chatgpt-subscription", "opencode"],
                             "gpt-6.2-astra",
-                            Some("high"),
+                            Some("medium"),
                         ),
                     ],
                     requires_any_model: Some(true),

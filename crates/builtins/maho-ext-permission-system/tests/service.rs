@@ -15,6 +15,7 @@ fn request(id: &str, session: &str) -> Request {
 fn rule(action: Action) -> Rule {
     Rule {
         preset: false,
+        narrow_only: false,
         permission: "bash".into(),
         pattern: "*".into(),
         action,
@@ -176,6 +177,7 @@ async fn denied_subset() {
     let mut s = PermissionService::new(
         vec![Rule {
             preset: false,
+            narrow_only: false,
             permission: "bash".into(),
             pattern: "rm *".into(),
             action: Action::Deny,
@@ -354,12 +356,14 @@ fn refuse_approvals_walked_allow_still_enforces_case_folded_deny() {
         vec![
             Rule {
                 preset: false,
+                narrow_only: false,
                 permission: "read".into(),
                 pattern: "*".into(),
                 action: Action::Allow,
             },
             Rule {
                 preset: false,
+                narrow_only: false,
                 permission: "read".into(),
                 pattern: "/Vault/Secret.txt".into(),
                 action: Action::Deny,

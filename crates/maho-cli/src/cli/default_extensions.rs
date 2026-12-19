@@ -109,9 +109,10 @@ fn factory<E: Extension + 'static>(name: &str, extension: E) -> NativeExtensionF
 /// tool, `/skill`), the builtin MCP servers (`maho-mcp-builtins`) and the session gateway
 /// (`maho-gateway`: `session_list`/`session_send`, inbox delivery) and project context files
 /// (`maho-context-files`: `/init-deep`, session-start suggestion). The `omo` build mounts its
-/// own equivalents through the omo glue (it has no browser/computer tools).
+/// own equivalents through the omo glue (it has no browser/computer tools). `project_trusted` is
+/// the session's project trust this runtime is built under (a trust change rebuilds it).
 #[cfg(not(feature = "omo"))]
-pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
+pub fn mit_config_factories(project_trusted: bool) -> Vec<NativeExtensionFactory> {
     vec![
         factory("config-notices", maho_config::ext::ConfigNotices::default()),
         factory(
@@ -131,12 +132,12 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
                 maho_core::config::get_agent_dir(),
             ))),
         ),
-        factory("task", super::delegation::extension()),
+        factory("task", super::delegation::extension(project_trusted)),
         factory(
             "workpool",
             maho_workpool::WorkerExtension {
                 agent_dir: std::path::PathBuf::from(maho_core::config::get_agent_dir()),
-                tasks: Some(super::delegation::extension()),
+                tasks: Some(super::delegation::extension(project_trusted)),
             },
         ),
         factory("memory", super::long_term_memory::extension()),
@@ -298,7 +299,9 @@ pub fn assembled_factories_with_mcp_registry(
     #[cfg(not(feature = "omo"))]
     {
         drop(parent);
-        assembled.extend(async_factories(mit_config_factories()));
+        assembled.extend(async_factories(mit_config_factories(
+            settings.is_project_trusted(),
+        )));
     }
     assembled.extend(super::oauth_providers::runtime_oauth_factories(
         settings, cwd, agent_dir,
@@ -956,9 +959,12 @@ impl Extension for Task {
                     });
                 });
                 let parent_registry = super::task_runners::live_parent_registry(weak.clone());
+                // pin `engine-runners.ts` `buildProcessChildRunner`: a process child starts with `--no-extensions`, so the
+                // parent's own `-e`/`--extension` entries (a provider extension among them) reach it and its task host.
+                let inherited_extensions = senpi_task::runners::rpc::parent_extensions::parse_extension_entries(&std::env::args().collect::<Vec<_>>());
                 let native = super::task_runners::native_rpc_options(
                     std::env::current_exe().map_err(|error| ExtensionFailure::new(error.to_string()))?,
-                    &maho_core::config::get_agent_dir(), environment.clone(), Vec::new());
+                    &maho_core::config::get_agent_dir(), environment.clone(), inherited_extensions.clone());
                 // Children inherit the parent's effective preset (CLI flag, else project/global `permissionPreset`) only when explicitly non-default; a default parent leaves children on the default (full-access).
                 let explicit_preset = {
                     let cli = match flag_runtime.get_flag("permission-preset") {
@@ -985,7 +991,7 @@ impl Extension for Task {
                     // omo.json `exclude_models` reaches every in-process and process child from here.
                     exclude_models: config["exclude_models"].as_array().map(|patterns| patterns.iter().filter_map(|pattern| pattern.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
                 });
-                let host_assembly = super::task_host::HostAssembly { session_context: registration.lock().unwrap_or_else(std::sync::PoisonError::into_inner).profile.session_context.clone(), turns: Default::default(), runtime: executor.clone(), agent_dir: ctx.agent_dir.clone(), parent: parent.weak_accessor() };
+                let host_assembly = super::task_host::HostAssembly { session_context: registration.lock().unwrap_or_else(std::sync::PoisonError::into_inner).profile.session_context.clone(), turns: Default::default(), runtime: executor.clone(), agent_dir: ctx.agent_dir.clone(), parent: parent.weak_accessor(), inherited_extensions };
                 runners.process = super::task_host::select_runner(host_assembly.clone(), &config, runners.process);
                 let registry: Arc<dyn senpi_task::host::SenpiModelRegistry> = Arc::new(Registry(ctx.model_registry.clone()));
                 let routing_registry = registry.clone();
@@ -1542,7 +1548,7 @@ mod mit_tests {
 
     #[test]
     fn mit_profile_mounts_the_mit_extensions_in_order() {
-        let paths: Vec<String> = super::mit_config_factories()
+        let paths: Vec<String> = super::mit_config_factories(false)
             .into_iter()
             .map(|factory| factory.path)
             .collect();

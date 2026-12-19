@@ -94,6 +94,20 @@ pub fn rpc_command_payload_error(command: &Value) -> Option<&'static str> {
         return Some(error);
     }
     match command.get("type").and_then(Value::as_str) {
+        // The host mints ids under this prefix and never echoes them back, so a client id must not
+        // borrow it (senpi#8533).
+        Some("prompt" | "steer" | "follow_up")
+            if command
+                .get("clientMessageId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| {
+                    id.starts_with(crate::client_admission_record::HOST_MINTED_ID_PREFIX)
+                }) =>
+        {
+            Some(
+                "clientMessageId must not start with \"host:\", which is reserved for host-minted ids.",
+            )
+        }
         Some("edit_user_message")
             if command
                 .get("entryId")
@@ -637,6 +651,25 @@ mod tests {
                 .is_some_and(|error| error.contains("at most 64"))
         );
         assert!(check(json!({"type":"get_pending_inputs","knownClientMessageIds":[""]})).is_some());
+    }
+    // senpi#8533: the host mints ids under `host:` and never echoes them, so a client id must not
+    // borrow the prefix; any other id is admitted.
+    #[test]
+    fn host_prefixed_client_message_id_is_refused() {
+        let check = |command: Value| rpc_command_payload_error(&command);
+        for kind in ["prompt", "steer", "follow_up"] {
+            assert_eq!(
+                check(json!({"type":kind,"message":"hi","clientMessageId":"host:s1:abc"})),
+                Some(
+                    "clientMessageId must not start with \"host:\", which is reserved for host-minted ids."
+                ),
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            check(json!({"type":"prompt","message":"hi","clientMessageId":"hostile:1"})),
+            None
+        );
     }
     #[test]
     fn rejects_nonobject_input() {

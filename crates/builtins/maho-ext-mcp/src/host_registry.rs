@@ -159,6 +159,8 @@ impl HostMcpRegistry {
             .flat_map(|entry| entry.owners.keys().copied())
             .collect()
     }
+    /// host-registry.ts `dispose`: every owned connection and every shared connection closes at
+    /// once (`Promise.all`), so a quit waits for the slowest close, not for one batch after another.
     pub async fn dispose(&self) -> Result<(), McpError> {
         let shared = std::mem::take(
             &mut *self
@@ -166,8 +168,6 @@ impl HostMcpRegistry {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        futures::future::try_join_all(shared.values().map(|connection| connection.dispose()))
-            .await?;
         let entries = std::mem::take(
             &mut *self
                 .entries
@@ -179,9 +179,15 @@ impl HostMcpRegistry {
             .flatten()
             .map(|entry| entry.connection)
             .collect::<Vec<_>>();
-        futures::future::try_join_all(connections.iter().map(|connection| connection.dispose()))
-            .await?;
-        Ok(())
+        let owned_disposals = connections
+            .iter()
+            .map(|connection| connection.dispose())
+            .collect::<Vec<_>>();
+        let shared_disposals = shared
+            .values()
+            .map(|connection| connection.dispose())
+            .collect::<Vec<_>>();
+        settle_all(owned_disposals, shared_disposals).await
     }
     pub fn size(&self) -> usize {
         self.shared
@@ -197,5 +203,49 @@ impl HostMcpRegistry {
                 .values()
                 .map(Vec::len)
                 .sum::<usize>()
+    }
+}
+/// senpi mcp host-registry.ts `dispose`: one `Promise.all` over every connection. Every disposal runs to
+/// completion and the first error (owned connections before shared ones) is reported only after all of them
+/// (lat-regress/mcp-quit-close). It takes collected futures rather than iterators: a mapping closure carried in
+/// this future's state is not higher-ranked, so callers boxing `dispose` as a `Send` future would fail to compile.
+async fn settle_all<O, S, E>(owned: Vec<O>, shared: Vec<S>) -> Result<(), E>
+where
+    O: std::future::Future<Output = Result<(), E>>,
+    S: std::future::Future<Output = Result<(), E>>,
+{
+    let (owned, shared) = futures::future::join(
+        futures::future::join_all(owned),
+        futures::future::join_all(shared),
+    )
+    .await;
+    owned.into_iter().chain(shared).collect()
+}
+#[cfg(test)]
+mod tests {
+    use futures::{FutureExt, future::LocalBoxFuture};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    type Disposal<'a> = LocalBoxFuture<'a, Result<(), &'static str>>;
+    #[tokio::test]
+    async fn settle_all_finishes_every_disposal_before_reporting_the_first_error() {
+        let counter = AtomicUsize::new(0);
+        let finished = &counter;
+        // Each finishing disposal is still pending after its first poll, when the failing ones have already
+        // returned; a short-circuiting join would drop it there.
+        let finishing = move || {
+            async move {
+                tokio::task::yield_now().await;
+                finished.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), &'static str>(())
+            }
+            .boxed_local()
+        };
+        let failing =
+            |error: &'static str| async move { Err::<(), &'static str>(error) }.boxed_local();
+        let owned: Vec<Disposal<'_>> = vec![failing("owned"), finishing()];
+        let shared: Vec<Disposal<'_>> = vec![finishing(), failing("shared")];
+        let result = super::settle_all(owned, shared).await;
+        assert_eq!(result, Err("owned"));
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
     }
 }

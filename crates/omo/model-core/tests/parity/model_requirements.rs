@@ -495,29 +495,18 @@ fn deep_gpt_lanes_keep_gpt_6_2_astra_behind_the_latest_and_require_one() {
             "max",
         ),
         (
-            "deep-high",
+            "deep",
             &["openai", "chatgpt-subscription", "opencode"][..],
             "gpt-6.3-astra",
-            "high",
-        ),
-        (
-            "deep-low",
-            &["openai", "chatgpt-subscription"][..],
-            "gpt-6.2-sol",
             "medium",
         ),
     ] {
         let requirement = &CATEGORY_MODEL_REQUIREMENTS[category];
-        // The Astra lanes run the latest Astra first and the kept GPT-6.2 Astra rung behind it;
-        // deep-low runs only its exact Sol rung.
-        let expected_chain = if category == "deep-low" {
-            vec![entry(providers, model, Some(variant))]
-        } else {
-            vec![
-                entry(providers, model, Some(variant)),
-                entry(providers, "gpt-6.2-astra", Some(variant)),
-            ]
-        };
+        // The Astra lanes run the latest Astra first and the kept GPT-6.2 Astra rung behind it.
+        let expected_chain = vec![
+            entry(providers, model, Some(variant)),
+            entry(providers, "gpt-6.2-astra", Some(variant)),
+        ];
         assert_eq!(requirement.fallback_chain, expected_chain, "{category}");
         assert_eq!(requirement.requires_any_model, Some(true), "{category}");
     }
@@ -738,12 +727,8 @@ fn writing_leads_with_argon_low_then_opus_without_fable() {
 }
 
 #[test]
-fn deep_lanes_and_artistry_no_longer_hard_require_primary_models() {
-    assert_eq!(CATEGORY_MODEL_REQUIREMENTS["deep-low"].requires_model, None);
-    assert_eq!(
-        CATEGORY_MODEL_REQUIREMENTS["deep-high"].requires_model,
-        None
-    );
+fn deep_and_artistry_no_longer_hard_require_primary_models() {
+    assert_eq!(CATEGORY_MODEL_REQUIREMENTS["deep"].requires_model, None);
     assert_eq!(CATEGORY_MODEL_REQUIREMENTS["artistry"].requires_model, None);
 }
 
@@ -765,11 +750,10 @@ const EXPECTED_AGENTS: [&str; 11] = [
     "sisyphus-junior",
 ];
 
-const EXPECTED_CATEGORIES: [&str; 9] = [
+const EXPECTED_CATEGORIES: [&str; 8] = [
     "visual-engineering",
     "ultrabrain",
-    "deep-low",
-    "deep-high",
+    "deep",
     "artistry",
     "quick",
     "unspecified-low",

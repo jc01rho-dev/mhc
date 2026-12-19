@@ -19,7 +19,12 @@ pub fn register_mcp_lifecycle_with_tool_search(
 ) -> Arc<tokio::sync::Mutex<McpService>> {
     // The published registration snapshot the reveal hooks read: never the service mutex, so an input or a
     // `read` never queues behind an in-flight attach (upstream reads `binding.registration` synchronously).
-    let mcp = McpService::new(registry, owner);
+    let mut mcp = McpService::new(registry, owner);
+    // A restricted session role (memory_write/effect_tools denied) loads only the builtin MCP
+    // extension's read-only servers, whatever names other configs declare.
+    if crate::config::role_restricted(&api.profile.session_context) {
+        mcp.restrict_to_builtin_servers();
+    }
     let skill_access = mcp.skill_reveal_access();
     let service = Arc::new(tokio::sync::Mutex::new(mcp));
     let publish_events = api.events.clone();
@@ -458,15 +463,20 @@ pub fn register_mcp_lifecycle_with_tool_search(
                     }
                     publish_skill_warnings(&events, &warnings);
                 }
-                let block =
-                    crate::instructions::refresh_mcp_instructions_for_session(&service).await;
+                // Upstream `injectMcpInstructions(service, event.systemPrompt, ctx.sessionManager?.getSessionId?.())`
+                // (senpi#8251): only this session's servers contribute. The block is rebuilt here every turn, so the
+                // upstream attach-time build has nothing to read it before this one replaces it.
+                let session_id = ctx.session_manager.session_id().to_owned();
+                let injected = crate::instructions::inject_mcp_instructions_for_session(
+                    &mut service,
+                    &event.system_prompt,
+                    Some(&session_id),
+                )
+                .await;
                 Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
                     system_prompt_parts: None,
                     message: None,
-                    system_prompt: crate::instructions::inject_mcp_instructions(
-                        &block,
-                        &event.system_prompt,
-                    ),
+                    system_prompt: injected,
                 }))
             })
         }),

@@ -37,6 +37,8 @@ use maho_omo_memory::kibitzer_sidecar_model::{
     KibitzerSidecarModelResolution, KibitzerSidecarModelUnavailableCause, KibitzerSidecarStartCode,
     KibitzerSidecarStartError,
 };
+use maho_omo_memory::memory_child_model_chain::ChildModelChainSpec;
+use maho_omo_memory::worker::memory_model_attempts::ReflectionModelCandidate;
 use memory_core::recall::RecallNudge;
 
 pub use maho_omo_memory::kibitzer_prompt_blocks::KIBITZER_SIDECAR_TOOL_NAMES;
@@ -265,9 +267,27 @@ impl CliKibitzerChildSpawner {
                 category,
                 model,
                 thinking,
+                fallbacks,
                 chain,
-                ..
             } => {
+                // The child's runtime reads models.json and auth.json only (no extensions), so a
+                // leading candidate on a provider only the parent's registry knows fails every wake
+                // at prompt admission ("Authentication failed for <provider>"). Lead with the first
+                // candidate the child runtime can authenticate; when none can, the resolved lead
+                // stands as it was.
+                let child_registry = &self.runtime_factory()?.model_registry;
+                let (model, thinking) =
+                    pick_kibitzer_lead(&model, thinking.as_deref(), &fallbacks, &|provider| {
+                        child_registry.get_provider_auth_status(provider).configured
+                    });
+                let chain = if chain.selected_model.as_deref() == Some(model.as_str()) {
+                    chain
+                } else {
+                    ChildModelChainSpec {
+                        selected_model: Some(model.clone()),
+                        ..chain
+                    }
+                };
                 let (provider, id) = model
                     .split_once('/')
                     .map(|(provider, id)| (provider.to_owned(), id.to_owned()))
@@ -370,6 +390,30 @@ impl CliKibitzerChildSpawner {
             input.session_id.clone(),
         )))
     }
+}
+
+/// The lead the resident child will run: `model` and `thinking` while `can_auth` accepts its
+/// provider, else the first fallback candidate whose provider `can_auth` accepts. `can_auth` is the
+/// child runtime's own registry, which knows only the providers models.json and auth.json define.
+fn pick_kibitzer_lead(
+    model: &str,
+    thinking: Option<&str>,
+    fallbacks: &[ReflectionModelCandidate],
+    can_auth: &dyn Fn(&str) -> bool,
+) -> (String, Option<String>) {
+    fn provider_of(model: &str) -> Option<&str> {
+        model.split_once('/').map(|(provider, _)| provider)
+    }
+    if provider_of(model).is_some_and(can_auth) {
+        return (model.to_owned(), thinking.map(str::to_owned));
+    }
+    if let Some(fallback) = fallbacks
+        .iter()
+        .find(|fallback| provider_of(&fallback.model).is_some_and(can_auth))
+    {
+        return (fallback.model.clone(), fallback.thinking.clone());
+    }
+    (model.to_owned(), thinking.map(str::to_owned))
 }
 
 impl KibitzerChildSpawner for CliKibitzerChildSpawner {
@@ -979,6 +1023,71 @@ impl KibitzerChild for CliKibitzerChild {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod lead_tests {
+    use super::pick_kibitzer_lead;
+    use maho_omo_memory::worker::memory_model_attempts::ReflectionModelCandidate;
+
+    fn candidate(model: &str, thinking: Option<&str>) -> ReflectionModelCandidate {
+        ReflectionModelCandidate {
+            model: model.to_owned(),
+            thinking: thinking.map(str::to_owned),
+            load_extensions: None,
+        }
+    }
+
+    /// The reported failure: the parent's registry led with `cliproxyapi/...` (an extension
+    /// provider), which the child runtime cannot authenticate; the first candidate whose provider
+    /// the child runtime CAN authenticate leads instead, with its own thinking level.
+    #[test]
+    fn a_lead_the_child_runtime_cannot_authenticate_yields_to_a_candidate_it_can() {
+        let fallbacks = vec![
+            candidate("cliproxyapi/gpt-6-luna", None),
+            candidate("cliproxyapi-memory/ollama-deepseek-v4.1-flash", Some("low")),
+        ];
+        let (model, thinking) = pick_kibitzer_lead(
+            "cliproxyapi/ollama-deepseek-v4.1-flash",
+            Some("low"),
+            &fallbacks,
+            &|provider| provider == "cliproxyapi-memory",
+        );
+        assert_eq!(model, "cliproxyapi-memory/ollama-deepseek-v4.1-flash");
+        assert_eq!(thinking.as_deref(), Some("low"));
+    }
+
+    /// A lead the child runtime can authenticate keeps its place and its thinking level.
+    #[test]
+    fn a_lead_the_child_runtime_can_authenticate_stands() {
+        let fallbacks = vec![candidate(
+            "cliproxyapi-memory/ollama-deepseek-v4.1-flash",
+            None,
+        )];
+        let (model, thinking) = pick_kibitzer_lead(
+            "cliproxyapi/ollama-deepseek-v4.1-flash",
+            Some("high"),
+            &fallbacks,
+            &|provider| provider == "cliproxyapi",
+        );
+        assert_eq!(model, "cliproxyapi/ollama-deepseek-v4.1-flash");
+        assert_eq!(thinking.as_deref(), Some("high"));
+    }
+
+    /// None of the candidates being authenticatable leaves the resolved lead as it was, never a
+    /// made-up model and never a drop.
+    #[test]
+    fn no_authenticatable_candidate_leaves_the_resolved_lead() {
+        let fallbacks = vec![candidate("other/model", None)];
+        let (model, thinking) = pick_kibitzer_lead(
+            "cliproxyapi/ollama-deepseek-v4.1-flash",
+            None,
+            &fallbacks,
+            &|_| false,
+        );
+        assert_eq!(model, "cliproxyapi/ollama-deepseek-v4.1-flash");
+        assert_eq!(thinking, None);
     }
 }
 

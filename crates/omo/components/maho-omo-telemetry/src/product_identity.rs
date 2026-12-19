@@ -606,7 +606,7 @@ mod identity_tests {
         assert_eq!(
             delegation["category"]["values"],
             serde_json::json!(
-                builtin_category_names()
+                crate::event_schemas::telemetry_category_names()
                     .into_iter()
                     .chain(["custom", "none"])
                     .collect::<Vec<_>>()

@@ -366,3 +366,57 @@ async fn aborts_an_active_stream_before_starting_remote_revocation() {
     .await
     .expect("bounded logout test");
 }
+
+#[tokio::test]
+async fn sign_out_signal_covers_the_named_account_and_is_absent_without_revocation() {
+    tokio::time::timeout(DEADLINE, async {
+        let (entered, mut revocations) = mpsc::unbounded_channel();
+        let models = models_with_paused_logout(Arc::new(PausedLogout {
+            entered,
+            stream_signal: Arc::default(),
+        }));
+        // senpi#8391: a caller that resolves auth with getAuth and dispatches itself needs the same
+        // per-account sign-out signal `stream`/`complete` attach.
+        let work = models
+            .sign_out_signal(PROVIDER, Some("work"))
+            .expect("work signal");
+        let home = models
+            .sign_out_signal(PROVIDER, Some("home"))
+            .expect("home signal");
+        let unnamed = models
+            .sign_out_signal(PROVIDER, None)
+            .expect("unnamed signal");
+        assert!(!work.aborted());
+        assert!(!home.aborted());
+        assert!(!unnamed.aborted());
+
+        let logout = {
+            let models = models.clone();
+            tokio::spawn(async move {
+                models
+                    .logout_with_options(
+                        PROVIDER,
+                        Some(LogoutOptions {
+                            slot_id: Some("work".into()),
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+            })
+        };
+        let revocation = revocations.recv().await.expect("remote revocation");
+        // The signal aborts before any token is revoked.
+        assert!(work.aborted(), "the signed-out account is interrupted");
+        assert!(!home.aborted(), "another account keeps running");
+        revocation.finish.send(()).expect("release revocation");
+        logout.await.expect("logout task").expect("logout");
+
+        // A provider that cannot revoke a sign-in exposes no sign-out signal.
+        let plain = create_models(None);
+        plain.set_provider(crate::providers::anthropic::anthropic_provider().expect("provider"));
+        assert!(plain.sign_out_signal("anthropic", None).is_none());
+        assert!(models.sign_out_signal("missing-provider", None).is_none());
+    })
+    .await
+    .expect("bounded sign-out signal test");
+}

@@ -14,11 +14,12 @@ without copying anything. Only the environment-variable prefix stays mhc's own (
 | `~/.omo/agent/auth.json` | Stored API keys and OAuth credentials (`/login`, `/logout`). |
 | `~/.omo/agent/keybindings.json` | Keybinding overrides (`/hotkeys` lists the current bindings). |
 | `~/.omo/agent/trust.json` | Saved project-trust decisions (`/trust`). |
-| `~/.omo/agent/mcp.json` | MCP servers; also read from `<project>/.omo/mcp.json` and `<project>/.mcp.json`. |
+| `~/.omo/agent/mcp.json` | MCP servers; also read from `<project>/.omo/mcp.json`, `<project>/.mcp.json` and `<project>/.claude/.mcp.json` (the project files only when the project is trusted). |
 | `~/.omo/agent/sessions/` | Session transcripts, one directory per project. Override with `--session-dir` or `MAHO_CODING_AGENT_SESSION_DIR`. |
 | `~/.omo/agent/skills/`, `prompts/`, `themes/`, `extensions/` | User skills, prompt templates, themes and extension markers. |
 | `~/.omo/omo.jsonc` (or `omo.json`) | OmO harness config: `agents`, `categories`, `task`, `memory`, `team_mode`, ... The JSON Schema ships as `omo.schema.json` beside the binary. |
 | `<project>/.omo/settings.json` | Project settings overrides (used only when the project is trusted). |
+| `<project>/.omo/` and the legacy `<project>/.pi/` | Project `skills/`, `prompts/`, `themes/`, `extensions/` and `hooks/` (loaded only when the project is trusted). |
 | `<project>/.omo/omo.jsonc` | Project OmO config, merged over the user file; the nearest ancestor directories are searched. |
 | `<project>/AGENTS.md`, `CLAUDE.md` | Project instructions (disable with `--no-context-files`). |
 
@@ -27,6 +28,51 @@ whether every category resolves to an available model.
 
 If you keep a separate agent directory (for example `MAHO_CODING_AGENT_DIR=~/.maho/agent`),
 `mhc import-omo` copies settings, models, keybindings, auth and sessions over from `~/.omo/agent`.
+
+## Keys only the user config may set
+
+A project `omo.jsonc` is written by whoever wrote the repository, so mhc never lets one choose a
+program to run, a network destination that receives your data, or a credential. These keys are read
+only from `~/.omo/omo.jsonc`. In a project file (any `.omo/omo.jsonc` in the working directory or a
+parent, at its top level, in its harness blocks such as `[native]` and in its `profiles`) they are
+dropped when the file loads, whatever the project-trust decision. A startup notice and `mhc doctor`
+name each dropped key, and the setting stays as the user config, or the default, has it.
+
+| Key | What it chooses |
+| --- | --- |
+| `computer.engine_path` | The program mhc launches for computer use |
+| `git_master.git_env_prefix` | Environment variables put in front of the git commands the git-master skill runs; `GIT_PAGER`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR` or `GIT_SSH` name the program git runs |
+| `memory.sync.remote` | The git remote the memory repository is pushed to |
+| `memory.agents.<name>.sync.remote` | The same, for one memory agent |
+
+A second group is a safety control the user relies on, which a project could otherwise switch off:
+
+| Key | What it controls |
+| --- | --- |
+| `memory.reflection.sandbox` | The OS sandbox around the memory reflection and facts children |
+| `memory.reflection.merge` | Whether a reflection run's branch waits for a manual merge (`integration`) or is merged |
+| `memory.write_notice.enabled`, `memory.soul.edit_notice` | The notices that memory was written and that the soul was edited |
+| `task.isolation.enabled` | Whether delegated tasks run in an isolated copy of the workspace |
+| `task.isolation.apply` | Whether an isolated task's changes are applied to the workspace by themselves |
+| `computer.stop_hotkey` | The chord that stops computer use |
+| `computer.allow_host_relay_only_stop` | Whether a session may rely on the host relay alone to stop |
+| `computer.audit_log.enabled` | The audit trail of computer actions |
+
+`memory.agents.<name>` overrides the `memory` keys per agent, so `memory.agents.<name>.reflection.sandbox`
+and the keys beside it are on the list too.
+
+`omo.jsonc` has no credential key; credentials live in `~/.omo/agent/auth.json`. A project can still
+set everything else, including the instruction text of `agents.<name>.prompt`,
+`agents.<name>.prompt_append` and `categories.<name>.prompt_append`: that text steers the model the
+way `AGENTS.md` does and names no program, destination or credential. Model references (`model`,
+`models`) only pick among the providers you have already configured.
+
+## Lists that add up across layers
+
+A value a project `omo.jsonc` sets replaces the same value from your user file, except for a few
+lists that add up: `disabled_skills`, `mcp.disabled_builtins` and `exclude_models` (the
+`provider/model` patterns delegated tasks never pick) hold the entries of every layer. A project
+can add to them and can never remove what your `~/.omo/omo.jsonc` lists.
 
 ## MCP servers declared by a skill
 

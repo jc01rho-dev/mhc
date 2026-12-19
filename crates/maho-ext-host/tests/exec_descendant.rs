@@ -31,10 +31,12 @@ async fn group_termination_reaches_a_descendant_that_holds_the_inherited_pipe() 
     .expect("let the hold pipe's write end survive exec");
     let held = tokio::net::unix::pipe::Receiver::from_owned_fd(OwnedFd::from(hold_reader))
         .expect("read the hold pipe");
-    // The descendant writes one byte through the end it inherited before it starts spinning: that
-    // byte proves it holds the end, so the EOF below cannot come from an end it never had.
+    // The descendant records its own pid and then writes one byte through the end it inherited
+    // before it starts spinning: the byte proves it holds the end, so the EOF below cannot come from
+    // an end it never had, and it arrives only after the marker is written, so the abort it
+    // triggers cannot kill the script before the pid is recorded.
     let script = format!(
-        "sh -c 'printf x > /dev/fd/{fd} || exit 1; while :; do :; done' & echo $! > {marker}; wait",
+        "sh -c 'echo $$ > {marker} && printf x > /dev/fd/{fd} || exit 1; while :; do :; done' & wait",
         fd = hold_writer.as_raw_fd(),
         marker = marker.display()
     );

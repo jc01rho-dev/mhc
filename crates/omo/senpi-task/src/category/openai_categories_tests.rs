@@ -81,71 +81,49 @@ fn ultrabrain_uses_the_astra_append_only_for_gpt6() {
 }
 
 #[test]
-fn each_deep_lane_uses_its_own_gpt_append_for_any_gpt_model() {
+fn deep_uses_the_gpt_append_for_any_gpt_model() {
     for id in ASTRA_IDS.iter().chain(GPT_5_IDS.iter()).copied() {
         assert_eq!(
-            resolve_deep_low_category_prompt_append(Some(id)),
-            prompts::DEEP_LOW_PROMPT_APPEND_GPT,
-            "{id}"
-        );
-        assert_eq!(
-            resolve_deep_high_category_prompt_append(Some(id)),
-            prompts::DEEP_HIGH_PROMPT_APPEND_GPT,
+            resolve_deep_category_prompt_append(Some(id)),
+            prompts::DEEP_PROMPT_APPEND_GPT,
             "{id}"
         );
     }
 }
 
 #[test]
-fn the_deep_lanes_use_the_generic_append_for_other_vendors() {
+fn deep_uses_the_generic_append_for_other_vendors() {
     for id in OTHER_IDS {
         assert_eq!(
-            resolve_deep_low_category_prompt_append(id),
-            prompts::DEEP_LOW_PROMPT_APPEND,
-            "{id:?}"
-        );
-        assert_eq!(
-            resolve_deep_high_category_prompt_append(id),
-            prompts::DEEP_HIGH_PROMPT_APPEND,
+            resolve_deep_category_prompt_append(id),
+            prompts::DEEP_PROMPT_APPEND,
             "{id:?}"
         );
     }
     assert_eq!(
-        definition("deep-low").prompt_append,
-        prompts::DEEP_LOW_PROMPT_APPEND
+        definition("deep").prompt_append,
+        prompts::DEEP_PROMPT_APPEND
     );
-    assert_eq!(
-        definition("deep-high").prompt_append,
-        prompts::DEEP_HIGH_PROMPT_APPEND
-    );
-    for (name, resolver) in [
-        (
-            "deep-low",
-            resolve_deep_low_category_prompt_append as fn(Option<&str>) -> &'static str,
-        ),
-        ("deep-high", resolve_deep_high_category_prompt_append),
-    ] {
-        let wired = definition(name).resolve_prompt_append.expect("resolver");
-        for id in ASTRA_IDS.iter().map(|id| Some(*id)).chain(OTHER_IDS) {
-            assert_eq!(wired(id), resolver(id), "{name} {id:?}");
-        }
+    let wired = definition("deep").resolve_prompt_append.expect("resolver");
+    for id in ASTRA_IDS.iter().map(|id| Some(*id)).chain(OTHER_IDS) {
+        assert_eq!(wired(id), resolve_deep_category_prompt_append(id), "{id:?}");
     }
 }
 
 #[test]
-fn only_the_deep_low_appends_carry_the_escalate_contract() {
-    for append in [
-        prompts::DEEP_LOW_PROMPT_APPEND,
-        prompts::DEEP_LOW_PROMPT_APPEND_GPT,
-    ] {
-        assert!(append.contains("ESCALATE: deep-high"));
-    }
-    for append in [
-        prompts::DEEP_HIGH_PROMPT_APPEND,
-        prompts::DEEP_HIGH_PROMPT_APPEND_GPT,
-    ] {
+fn no_deep_append_carries_an_escalation_contract() {
+    for append in [prompts::DEEP_PROMPT_APPEND, prompts::DEEP_PROMPT_APPEND_GPT] {
         assert!(!append.contains("ESCALATE"));
+        assert!(!append.contains("deep-high"));
     }
+    assert!(
+        builtin_category("deep-high").is_none(),
+        "the split deep-high category is gone"
+    );
+    assert!(
+        builtin_category("deep-low").is_none(),
+        "the split deep-low category is gone"
+    );
 }
 
 #[test]
@@ -178,8 +156,7 @@ fn unspecified_high_uses_the_astra_append_only_for_gpt6() {
 fn each_model_specific_append_is_a_distinct_block_named_after_its_category() {
     let appends = [
         ("ultrabrain", prompts::ULTRABRAIN_PROMPT_APPEND_GPT_6_ASTRA),
-        ("deep-low", prompts::DEEP_LOW_PROMPT_APPEND_GPT),
-        ("deep-high", prompts::DEEP_HIGH_PROMPT_APPEND_GPT),
+        ("deep", prompts::DEEP_PROMPT_APPEND_GPT),
         (
             "unspecified-high",
             prompts::UNSPECIFIED_HIGH_PROMPT_APPEND_GPT_6_ASTRA,
@@ -195,11 +172,11 @@ fn each_model_specific_append_is_a_distinct_block_named_after_its_category() {
     }
     let distinct: std::collections::BTreeSet<&str> =
         appends.iter().map(|(_, append)| *append).collect();
-    assert_eq!(distinct.len(), 4);
+    assert_eq!(distinct.len(), 3);
 }
 
 #[test]
-fn the_gpt_lanes_default_to_astra_and_sol_on_the_subscription_lane() {
+fn the_gpt_lanes_default_to_astra_medium_on_the_subscription_lane() {
     let config = |name: &str| {
         let config = definition(name).config;
         (config.model, config.variant)
@@ -209,12 +186,8 @@ fn the_gpt_lanes_default_to_astra_and_sol_on_the_subscription_lane() {
         ("chatgpt-subscription/gpt-6.3-astra", Some("max"))
     );
     assert_eq!(
-        config("deep-high"),
-        ("chatgpt-subscription/gpt-6.3-astra", Some("high"))
-    );
-    assert_eq!(
-        config("deep-low"),
-        ("chatgpt-subscription/gpt-6.2-sol", Some("medium"))
+        config("deep"),
+        ("chatgpt-subscription/gpt-6.3-astra", Some("medium"))
     );
     assert_eq!(
         config("unspecified-high"),
@@ -229,11 +202,7 @@ fn the_gpt_gates_open_on_their_own_models() {
         vec!["gpt-6.3-astra", "gpt-6.2-astra"]
     );
     assert_eq!(
-        definition("deep-low").requires_model.to_vec(),
-        vec!["gpt-6.2-sol"]
-    );
-    assert_eq!(
-        definition("deep-high").requires_model.to_vec(),
+        definition("deep").requires_model.to_vec(),
         vec!["gpt-6.3-astra", "gpt-6.2-astra"]
     );
     assert!(definition("unspecified-high").requires_model.is_empty());
@@ -250,7 +219,7 @@ fn served_models(spec: &ResolvedChildSpec) -> Vec<String> {
 }
 
 #[test]
-fn astra_resolves_ultrabrain_and_deep_high_with_their_appends_on_either_lane() {
+fn astra_resolves_ultrabrain_and_deep_with_their_appends_on_either_lane() {
     for provider in ["openai", "chatgpt-subscription"] {
         let models = models_of(&[(provider, "gpt-6.2-astra")]);
         for (category, variant, append) in [
@@ -259,7 +228,7 @@ fn astra_resolves_ultrabrain_and_deep_high_with_their_appends_on_either_lane() {
                 "max",
                 prompts::ULTRABRAIN_PROMPT_APPEND_GPT_6_ASTRA,
             ),
-            ("deep-high", "high", prompts::DEEP_HIGH_PROMPT_APPEND_GPT),
+            ("deep", "medium", prompts::DEEP_PROMPT_APPEND_GPT),
         ] {
             let resolved = expect_resolved(resolve(category, json!({}), &models));
             assert_eq!(
@@ -276,32 +245,31 @@ fn astra_resolves_ultrabrain_and_deep_high_with_their_appends_on_either_lane() {
 }
 
 #[test]
-fn deep_low_selects_gpt_6_2_sol_with_no_older_sol_fallback() {
+fn deep_selects_gpt_6_2_astra_with_no_older_astra_fallback() {
     let models = models_of(&[
-        ("chatgpt-subscription", "gpt-5.6-sol"),
-        ("chatgpt-subscription", "gpt-6.1-sol"),
-        ("chatgpt-subscription", "gpt-6.2-sol"),
+        ("chatgpt-subscription", "gpt-6-astra"),
+        ("chatgpt-subscription", "gpt-6.1-astra"),
+        ("chatgpt-subscription", "gpt-6.2-astra"),
     ]);
-    let resolved = expect_resolved(resolve("deep-low", json!({}), &models));
+    let resolved = expect_resolved(resolve("deep", json!({}), &models));
     assert_eq!(
         spec_triple(&resolved),
-        ("chatgpt-subscription", "gpt-6.2-sol", Some("medium"))
+        ("chatgpt-subscription", "gpt-6.2-astra", Some("medium"))
     );
     assert_eq!(
         resolved.spec.prompt_append.as_deref(),
-        Some(prompts::DEEP_LOW_PROMPT_APPEND_GPT)
+        Some(prompts::DEEP_PROMPT_APPEND_GPT)
     );
     assert_eq!(
         served_models(&resolved.spec),
-        vec!["chatgpt-subscription/gpt-6.2-sol".to_string()]
+        vec!["chatgpt-subscription/gpt-6.2-astra".to_string()]
     );
 }
 
 #[test]
 fn fast_on_preferred_provider_never_blocks_exact_model_on_secondary() {
     for (category, fast, exact, secondary) in [
-        ("deep-low", "gpt-6.2-sol-fast", "gpt-6.2-sol", "openai"),
-        ("deep-high", "gpt-6.3-astra-fast", "gpt-6.3-astra", "openai"),
+        ("deep", "gpt-6.3-astra-fast", "gpt-6.3-astra", "openai"),
         (
             "ultrabrain",
             "gpt-6.3-astra-fast",
@@ -334,22 +302,22 @@ fn fast_on_preferred_provider_never_blocks_exact_model_on_secondary() {
 #[test]
 fn subscription_exact_model_wins_over_fast_and_api_lane() {
     let resolved = expect_resolved(resolve(
-        "deep-low",
+        "deep",
         json!({}),
         &models_of(&[
-            ("openai", "gpt-6.2-sol"),
-            ("chatgpt-subscription", "gpt-6.2-sol-fast"),
-            ("chatgpt-subscription", "gpt-6.2-sol"),
+            ("openai", "gpt-6.2-astra"),
+            ("chatgpt-subscription", "gpt-6.2-astra-fast"),
+            ("chatgpt-subscription", "gpt-6.2-astra"),
         ]),
     ));
     assert_eq!(
         served_models(&resolved.spec),
-        vec!["chatgpt-subscription/gpt-6.2-sol".to_string()]
+        vec!["chatgpt-subscription/gpt-6.2-astra".to_string()]
     );
 }
 
 #[test]
-fn older_and_fast_models_leave_all_three_lanes_unavailable() {
+fn older_and_fast_models_leave_both_lanes_unavailable() {
     let mut pairs = Vec::new();
     for provider in [
         "chatgpt-subscription",
@@ -368,7 +336,7 @@ fn older_and_fast_models_leave_all_three_lanes_unavailable() {
         }
     }
     let models = models_of(&pairs);
-    for category in ["ultrabrain", "deep-low", "deep-high"] {
+    for category in ["ultrabrain", "deep"] {
         let result = resolve(category, json!({}), &models);
         assert_eq!(result.kind(), "model_unavailable", "{category}");
         assert!(!contains(result.available_categories(), category));
@@ -378,9 +346,9 @@ fn older_and_fast_models_leave_all_three_lanes_unavailable() {
 #[test]
 fn description_only_entry_with_fast_tier_never_selects_fast() {
     let result = resolve(
-        "deep-low",
-        json!({ "categories": { "deep-low": { "description": "house lane" } } }),
-        &models_of(&[("chatgpt-subscription", "gpt-6.2-sol-fast")]),
+        "deep",
+        json!({ "categories": { "deep": { "description": "house lane" } } }),
+        &models_of(&[("chatgpt-subscription", "gpt-6.2-astra-fast")]),
     );
     assert_eq!(result.kind(), "model_unavailable");
 }
@@ -400,23 +368,19 @@ fn user_model_override_onto_older_astra_is_honored() {
 #[test]
 fn user_fallback_models_naming_fast_tier_is_honored() {
     let resolved = expect_resolved(resolve(
-        "deep-low",
-        json!({ "categories": { "deep-low": { "fallback_models": ["chatgpt-subscription/gpt-6.2-sol-fast"] } } }),
-        &models_of(&[("chatgpt-subscription", "gpt-6.2-sol-fast")]),
+        "deep",
+        json!({ "categories": { "deep": { "fallback_models": ["chatgpt-subscription/gpt-6.2-astra-fast"] } } }),
+        &models_of(&[("chatgpt-subscription", "gpt-6.2-astra-fast")]),
     ));
-    assert_eq!(resolved.spec.model_id, "gpt-6.2-sol-fast");
+    assert_eq!(resolved.spec.model_id, "gpt-6.2-astra-fast");
     assert_eq!(resolved.selection.source, ModelSelectionSource::User);
 }
 
 #[test]
-fn deep_low_has_no_gpt_6_sol_rung() {
-    let result = resolve(
-        "deep-low",
-        json!({}),
-        &models_of(&[("openai", "gpt-6-sol")]),
-    );
+fn deep_has_no_gpt_6_sol_rung() {
+    let result = resolve("deep", json!({}), &models_of(&[("openai", "gpt-6-sol")]));
     assert_eq!(result.kind(), "model_unavailable");
-    assert!(!contains(result.available_categories(), "deep-low"));
+    assert!(!contains(result.available_categories(), "deep"));
 }
 
 #[test]
@@ -445,51 +409,36 @@ fn unspecified_high_carries_no_gpt_rung_and_runs_opus_5_5_at_medium() {
 }
 
 #[test]
-fn a_lane_never_borrows_the_other_lanes_model() {
+fn deep_never_resolves_on_gpt_6_2_sol_alone() {
     assert_eq!(
-        resolve(
-            "deep-high",
-            json!({}),
-            &models_of(&[("openai", "gpt-5.6-sol")])
-        )
-        .kind(),
-        "model_unavailable"
-    );
-    assert_eq!(
-        resolve(
-            "deep-low",
-            json!({}),
-            &models_of(&[("openai", "gpt-6-astra")])
-        )
-        .kind(),
+        resolve("deep", json!({}), &models_of(&[("openai", "gpt-6.2-sol")])).kind(),
         "model_unavailable"
     );
 }
 
 #[test]
-fn the_retired_deep_name_resolves_as_deep_low() {
+fn either_retired_split_name_resolves_as_deep() {
+    let models = models_of(&[("openai", "gpt-6.2-astra")]);
+    for legacy in ["deep-low", "deep-high"] {
+        let resolved = expect_resolved(resolve(legacy, json!({}), &models));
+        assert_eq!(resolved.category, "deep", "{legacy}");
+        assert_eq!(resolved.spec.model_id, "gpt-6.2-astra", "{legacy}");
+        assert_eq!(resolved.spec.variant.as_deref(), Some("medium"), "{legacy}");
+    }
+}
+
+#[test]
+fn a_deep_overlay_follows_the_lane_append() {
     let resolved = expect_resolved(resolve(
         "deep",
-        json!({}),
-        &models_of(&[("openai", "gpt-6.2-sol")]),
-    ));
-    assert_eq!(resolved.category, "deep-low");
-    assert_eq!(resolved.spec.model_id, "gpt-6.2-sol");
-    assert_eq!(resolved.spec.variant.as_deref(), Some("medium"));
-}
-
-#[test]
-fn a_deep_high_overlay_follows_the_lane_append() {
-    let resolved = expect_resolved(resolve(
-        "deep-high",
-        json!({ "categories": { "deep-high": { "prompt_append": "team-overlay" } } }),
+        json!({ "categories": { "deep": { "prompt_append": "team-overlay" } } }),
         &models_of(&[("openai", "gpt-6.2-astra")]),
     ));
     assert_eq!(
         resolved.spec.prompt_append,
         Some(format!(
             "{}\n\nteam-overlay",
-            prompts::DEEP_HIGH_PROMPT_APPEND_GPT
+            prompts::DEEP_PROMPT_APPEND_GPT
         ))
     );
 }
