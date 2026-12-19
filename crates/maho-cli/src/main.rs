@@ -789,7 +789,9 @@ fn run() -> Result<i32, String> {
         .map_err(|error| format!("Error: {error}"))?;
     maho_cli::cli::startup::validate_session_id_flags(&parsed)
         .map_err(|error| format!("Error: {error}"))?;
-    if std::env::var_os("MAHO_FACTS_READ_ONLY_BOOTSTRAP").is_some() {
+    if std::env::var_os("MAHO_FACTS_READ_ONLY_BOOTSTRAP").is_some()
+        || std::env::var_os("MAHO_FACTS_LOCK_BROKER").is_some()
+    {
         #[cfg(unix)]
         {
             let config = maho_core::lockfile_policy::facts_lock_broker_config_from_environment()?

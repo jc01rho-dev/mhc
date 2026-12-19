@@ -5620,6 +5620,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rustix 1.1.6",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "zip",
