@@ -127,13 +127,13 @@ fn empty_scope_error(allowed: &[String]) -> RunnerError {
         allowed_providers: allowed.to_vec(),
     };
     let message = empty.to_string();
-    Err(RunnerError::caused_by(
+    RunnerError::caused_by(
         RunnerFailureKind::ModelUnavailable,
         message.clone(),
         HostError {
             message: format!("ChildModelScopeEmptyError: {message}"),
         },
-    ))
+    )
 }
 
 /// A child's fixed model under `task.allowedProviders` (omo#16403): one routing to an unlisted
