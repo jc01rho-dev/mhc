@@ -468,7 +468,7 @@ async fn concurrent_shutdowns_coalesce_and_wait_for_the_child() {
     assert!(!maho_ext_mcp::process_tree::is_process_alive(pid).await);
 }
 #[tokio::test(start_paused = true)]
-async fn shutdown_preserves_pinned_grace_before_completing() {
+async fn shutdown_without_a_process_to_reap_skips_the_grace() {
     use std::{
         sync::{Arc, Mutex},
         time::Duration,
@@ -491,10 +491,39 @@ async fn shutdown_preserves_pinned_grace_before_completing() {
     connection.materialize().await.unwrap();
     let started = tokio::time::Instant::now();
     shutdown_mcp_transport(&connection).await.unwrap();
-    assert_eq!(started.elapsed(), Duration::from_millis(100));
+    // Upstream waits a fixed 100 ms grace here; with no process to reap it only delays the close
+    // (docs/perf-divergences.md lat-regress/mcp-close-grace).
+    assert_eq!(started.elapsed(), Duration::ZERO);
     let repeated = tokio::time::Instant::now();
     shutdown_mcp_transport(&connection).await.unwrap();
     assert_eq!(repeated.elapsed(), Duration::ZERO);
+}
+#[tokio::test(start_paused = true)]
+async fn shutdown_of_a_never_materialized_transport_completes_without_waiting() {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let config = McpServerConfig {
+        transport: Some(Transport::Http),
+        url: Some("http://127.0.0.1:1/mcp".into()),
+        ..Default::default()
+    };
+    let connection = create_mcp_transport(
+        "unused",
+        &config,
+        None,
+        Arc::new(Mutex::new(
+            maho_ext_mcp::log::McpLogger::new("unused", root.path(), None).unwrap(),
+        )),
+    )
+    .unwrap();
+    let started = tokio::time::Instant::now();
+    shutdown_mcp_transport(&connection).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    // The shutdown still latches: a later spawn is refused.
+    assert!(connection.materialize().await.is_err());
 }
 #[tokio::test]
 async fn http_post_sse_accepts_bom_and_carriage_return_delimiters() {
