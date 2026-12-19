@@ -23,6 +23,11 @@ pub fn input_origin_of(source: Option<InputSource>) -> InputOrigin {
     }
 }
 
+/// senpi input-origin.ts `customTurnOrigin`: `isUserDirectedTurn` covers `manual-continue`,
+/// `continue-from-leaf` and `session-resumed` (senpi#3811), so a Resume directive is the person's
+/// own turn. The production `session-resumed` producer (`run_resume_turn::start_run_resume_turn`)
+/// has no live port binding yet; the parity ledger tracks that gap as
+/// SYN-INPUT-ORIGIN-STOP-RESUME-CLASSIFICATION.
 pub fn custom_turn_origin(custom_type: &str) -> InputOrigin {
     if is_user_directed_turn(custom_type) {
         InputOrigin::Person

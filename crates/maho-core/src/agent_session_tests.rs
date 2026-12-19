@@ -27855,3 +27855,63 @@ fn parked_engine_wakes_due_flushes_pending_session_recoveries_on_idle_without_lo
     );
     assert!(lock(&session.pending_session_recoveries).is_empty());
 }
+
+/// senpi input-origin.ts customTurnOrigin: a session-resumed directive is the person's own Resume,
+/// not an engine wake. Under the unattended hold it must therefore start its turn instead of being kept
+/// in notice custody like an engine wake, and it records no engine-turn-start entry (senpi#3811).
+#[tokio::test]
+async fn session_resumed_wake_starts_its_turn_under_the_unattended_hold_without_engine_turn_bookkeeping()
+ {
+    let (session, _provider) = ledger_session(vec![
+        faux_assistant_message("resumed", Default::default()).into(),
+    ]);
+    session
+        .bind_extensions(ExtensionBindings {
+            mode: Some(ExtensionMode::Rpc),
+            ..Default::default()
+        })
+        .await;
+    session.hold_automatic_turns();
+    assert!(session.paused());
+    session
+        .send_custom_message(
+            maho_ext_api::CustomMessage {
+                custom_type: "session-resumed".into(),
+                content: vec![maho_ext_api::ToolContent::text("resume")],
+                display: false,
+                details: None,
+            },
+            maho_ext_api::SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: Some(maho_ext_api::DeliverAs::FollowUp),
+            },
+        )
+        .await
+        .expect("session-resumed wake accepted");
+    assert_eq!(
+        session.paused_notice_count(),
+        0,
+        "a person-directed Resume is not kept in notice custody"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_for_idle())
+        .await
+        .expect("session-resumed turn settles");
+    let messages = session.messages();
+    assert!(
+        messages.iter().any(|message| matches!(
+            message,
+            AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(custom))
+                if custom.custom_type == "session-resumed"
+        )),
+        "the session-resumed directive reached the transcript"
+    );
+    assert!(
+        session.with_session_manager(|manager| manager
+            .entries_of_types(&["custom"])
+            .iter()
+            .all(|entry| entry["customType"] != "engine-turn-start")),
+        "a session-resumed turn records no engine-turn-start"
+    );
+    assert!(lock(&session.engine_turn_starts).is_empty());
+    session.dispose().await;
+}
