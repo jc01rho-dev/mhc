@@ -28548,7 +28548,7 @@ fn parked_engine_wakes_due_flushes_pending_session_recoveries_on_idle_without_lo
 async fn session_resumed_wake_starts_its_turn_under_the_unattended_hold_without_engine_turn_bookkeeping()
  {
     let (session, _provider) = ledger_session(vec![
-        faux_assistant_message("resumed", Default::default()).into(),
+        maho_ai::providers::faux::faux_assistant_message("resumed", Default::default()).into(),
     ]);
     session
         .bind_extensions(ExtensionBindings {
