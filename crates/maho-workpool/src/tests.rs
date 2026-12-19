@@ -1112,7 +1112,7 @@ async fn acceptance_25_extra_tool_checks() {
 
 mod bridge_calls {
     use super::*;
-    use crate::bridge::{self, CallRequest, CallResponse, DirWake, Executor};
+    use crate::bridge::{self, CallRequest, CallResponse, DirWake, Executor, GrantScan};
     use tokio::sync::Notify;
 
     fn granting_pool(dir: &tempfile::TempDir) -> (PoolEngine, Arc<Fake>, String) {
@@ -1133,6 +1133,140 @@ mod bridge_calls {
         let pool = ok.details["pool_id"].as_str().unwrap().to_owned();
         e.push(S, &pool, items(&["a"])).unwrap();
         (e, fake, pool)
+    }
+
+    #[tokio::test]
+    async fn blocking_runs_file_work_off_the_calling_thread() {
+        let caller = std::thread::current().id();
+        let worker = bridge::blocking(|| {
+            Ok::<_, std::io::Error>((std::thread::current().id(), std::fs::read_dir(".")?.count()))
+        })
+        .await
+        .unwrap();
+        assert_ne!(worker.0, caller);
+        let failed = bridge::blocking(|| Err::<(), _>(std::io::Error::other("disk gone"))).await;
+        assert_eq!(failed.unwrap_err().to_string(), "disk gone");
+        let panicked = bridge::blocking::<()>(|| panic!("boom")).await;
+        assert!(panicked.is_err());
+    }
+
+    #[tokio::test]
+    async fn serve_once_answers_a_request_file_through_the_blocking_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, fake, pool) = granting_pool(&dir);
+        let task = fake.started_ids()[0].clone();
+        let calls = bridge::calls_dir(e.store());
+        std::fs::create_dir_all(&calls).unwrap();
+        let request = CallRequest {
+            pool_id: pool.clone(),
+            task_id: task,
+            tool: "lookup".into(),
+            params: json!({"q": 1}),
+        };
+        let req_path = calls.join("call-1.req.json");
+        std::fs::write(&req_path, serde_json::to_vec(&request).unwrap()).unwrap();
+        std::fs::write(calls.join("call-2.req.json"), b"not json").unwrap();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let record = Arc::clone(&seen);
+        let execute: bridge::Executor = Arc::new(move |name: String, _params: Value| {
+            record.lock().unwrap().push(name);
+            Box::pin(async {
+                CallResponse {
+                    text: "ok".into(),
+                    is_error: false,
+                }
+            })
+        });
+        bridge::serve_once(e.store(), &execute).await;
+        assert_eq!(*seen.lock().unwrap(), vec!["lookup".to_owned()]);
+        assert!(!req_path.exists());
+        let answer: CallResponse =
+            serde_json::from_slice(&std::fs::read(calls.join("call-1.res.json")).unwrap()).unwrap();
+        assert_eq!(answer.text, "ok");
+        let refused: CallResponse =
+            serde_json::from_slice(&std::fs::read(calls.join("call-2.res.json")).unwrap()).unwrap();
+        assert!(refused.is_error);
+        assert!(refused.text.starts_with(codes::INVALID_INPUT));
+    }
+
+    #[tokio::test]
+    async fn grant_scan_rereads_a_rewritten_record_and_reuses_a_settled_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, _fake, pool) = granting_pool(&dir);
+        let path = e.store().record_path(&pool);
+        let mut scan = GrantScan::default();
+        // A stamp in the future (as clock skew produces) is never settled, so this record is
+        // deterministically outside the cache window instead of racing the 3 s one.
+        let unsettled = std::time::SystemTime::now() + Duration::from_secs(3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(unsettled)
+            .unwrap();
+        assert!(scan.has_granting_pools(e.store()));
+        // A record that is not settled is re-read: a rewrite that leaves the stamp and the
+        // length alone is still seen, because nothing was cached for it.
+        let length = std::fs::metadata(&path).unwrap().len() as usize;
+        let original = std::fs::read(&path).unwrap();
+        let mut hidden = e.store().load(&pool).unwrap().unwrap();
+        hidden.tools.clear();
+        let mut hidden_bytes = serde_json::to_vec(&hidden).unwrap();
+        assert!(hidden_bytes.len() <= length);
+        hidden_bytes.resize(length, b' ');
+        std::fs::write(&path, &hidden_bytes).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(unsettled)
+            .unwrap();
+        assert!(
+            !scan.has_granting_pools(e.store()),
+            "an unsettled record is re-read rather than cached"
+        );
+        // Put the granting record back under the same stamp, so the later steps see it again.
+        std::fs::write(&path, &original).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(unsettled)
+            .unwrap();
+        // A record last written long ago is answered from the cache on the next scan.
+        let settled = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(settled)
+            .unwrap();
+        assert!(scan.has_granting_pools(e.store()));
+        // A rewrite that leaves the stamp and the length alone is not seen: the answer comes
+        // from the cache, not from a second parse.
+        let mut rewritten = e.store().load(&pool).unwrap().unwrap();
+        rewritten.tools.clear();
+        let mut bytes = serde_json::to_vec(&rewritten).unwrap();
+        assert!(
+            bytes.len() <= length,
+            "the shorter record is padded to the cached length"
+        );
+        bytes.resize(length, b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(settled)
+            .unwrap();
+        assert!(scan.has_granting_pools(e.store()));
+        assert!(
+            !GrantScan::default().has_granting_pools(e.store()),
+            "a fresh scan reads the record on disk"
+        );
+        // Cancelling the pool writes the record again, so the next scan reads it.
+        e.cancel(S, &pool).unwrap();
+        assert!(!scan.has_granting_pools(e.store()));
     }
 
     /// Runs the parent loop over `calls`/`records` as `start_call_server` does, and signals
