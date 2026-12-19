@@ -761,9 +761,12 @@ pub async fn mount_agent_session_runtime(
     // never register, and every extension (this open and each reload) sees the sticky effective context.
     #[cfg(feature = "omo")]
     let (policy, recorded_bindings, session_profile, exclude_tools) = {
+        // PERF-DIVERGENCE(core/agent-session-runtime.ts): upstream hands the role policy `getEntries()`; every
+        // policy reader goes through `custom_data` (`type == "custom"` only), so this reads only the `custom`
+        // entries, in the same order, instead of materializing the whole history on each open.
         let recorded_entries = session_manager
             .as_ref()
-            .map(SessionManager::entries)
+            .map(|manager| manager.entries_of_types(&["custom"]))
             .unwrap_or_default();
         let policy = super::session_policy::SessionPolicy::resolve(
             &session_profile.session_context,
@@ -839,6 +842,10 @@ pub async fn mount_agent_session_runtime(
     .map_err(|error| error.to_string())?;
     let (widget_sender, widget_requests) = tokio::sync::mpsc::unbounded_channel();
     let reload_widget_sender = widget_sender.clone();
+    let mcp_registry = mcp_registry.map_or_else(
+        super::default_extensions::McpRegistryBinding::session_owned,
+        super::default_extensions::McpRegistryBinding::host_shared,
+    );
     let reload_mcp_registry = mcp_registry.clone();
     let task_parent = Arc::new(std::sync::OnceLock::new());
     let extension_factories = super::default_extensions::assembled_factories_with_mcp_registry(
@@ -1055,7 +1062,7 @@ pub async fn mount_agent_session_runtime(
         // refusal, and the session exists to learn into memory.
         let entries = created
             .session
-            .with_session_manager(|manager| manager.entries());
+            .with_session_manager(|manager| manager.entries_of_types(&["custom"]));
         if policy.memory_write_denied
             && !super::session_policy::bound_memory_write_denied(recorded_bindings, &entries)
         {

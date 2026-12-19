@@ -115,6 +115,8 @@ pub struct PreparedRuntime {
     )>,
     pub settings: crate::config::settings::CodemodeSettings,
     pub artifacts: crate::output::output_meta::SessionArtifactsDir,
+    /// What was wrong with the codemode settings files, for [`report_settings_problems`].
+    pub warnings: Vec<String>,
 }
 
 pub async fn prepare_runtime(
@@ -122,10 +124,11 @@ pub async fn prepare_runtime(
     detector: &mut crate::interpreters::detect::InterpreterDetector,
 ) -> Result<PreparedRuntime, std::io::Error> {
     use crate::config::settings::{load_codemode_settings_for_project, resolve_enabled_languages};
-    let mut settings =
+    let loaded =
         load_codemode_settings_for_project(options.cwd, options.home_dir, options.project_trusted)
-            .await?
-            .settings;
+            .await?;
+    let warnings = loaded.warnings;
+    let mut settings = loaded.settings;
     settings.languages = resolve_enabled_languages(&settings, options.environment);
     // senpi#8110: session start spawns no `--version` probe; it only resolves the kernel command.
     let detection = detector.peek(crate::tool::types::EvalLanguage::Js);
@@ -151,7 +154,26 @@ pub async fn prepare_runtime(
         runtimes,
         settings,
         artifacts,
+        warnings,
     })
+}
+
+/// Tells the user about problems in the codemode settings (senpi `reportSettingsProblems`): a
+/// warning notification when there is a UI, otherwise a diagnostic line, one for each problem.
+pub fn report_settings_problems(
+    has_ui: bool,
+    notify: &dyn Fn(&str),
+    log: &dyn Fn(&str),
+    problems: &[String],
+) {
+    for problem in problems {
+        let line = format!("[senpi-codemode] {problem}");
+        if has_ui {
+            notify(&line);
+        } else {
+            log(&line);
+        }
+    }
 }
 
 pub struct RuntimeHostOptions {
@@ -283,4 +305,36 @@ pub fn runtime_host_from_api_with_env(
         complete,
         session_env,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::report_settings_problems;
+    use std::cell::RefCell;
+
+    /// What `report_settings_problems` sends to the UI and to the diagnostic log.
+    fn routed(has_ui: bool, problems: &[String]) -> (Vec<String>, Vec<String>) {
+        let notified = RefCell::new(Vec::new());
+        let logged = RefCell::new(Vec::new());
+        report_settings_problems(
+            has_ui,
+            &|line| notified.borrow_mut().push(line.to_owned()),
+            &|line| logged.borrow_mut().push(line.to_owned()),
+            problems,
+        );
+        (notified.into_inner(), logged.into_inner())
+    }
+
+    #[test]
+    fn settings_problems_are_notified_with_a_ui_and_logged_without_one() {
+        let problems = ["first".to_owned(), "second".to_owned()];
+        let (notified, logged) = routed(true, &problems);
+        assert_eq!(notified.len(), 2);
+        assert!(notified[0].contains("first") && notified[1].contains("second"));
+        assert!(logged.is_empty());
+        let (notified, logged) = routed(false, &problems);
+        assert!(notified.is_empty());
+        assert_eq!(logged.len(), 2);
+        assert!(logged[0].contains("first") && logged[1].contains("second"));
+    }
 }

@@ -299,9 +299,7 @@ fn current_exec_path() -> String {
 }
 
 fn runtime_version() -> String {
-    crate::config::display_version(
-        option_env!("MHC_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
-    )
+    crate::config::display_version(crate::engine_build_identity::engine_version())
 }
 
 fn build_runtime(agent_dir: &Path, protected_pids: Vec<i64>) -> std::io::Result<KillGuardRuntime> {

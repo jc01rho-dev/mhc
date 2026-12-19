@@ -469,22 +469,55 @@ fn start_call_server(engine: &PoolEngine) {
         }) as BoxFuture<CallResponse>
     });
     handle.spawn(async move {
-        // Whether any pool grants extra tools is re-read every 50 checks (5 s), so a session
-        // without such pools only lists its records occasionally.
+        // PERF-DIVERGENCE(docs/cleanroom/specs/workpool.md §6): the server checks every 100 ms and
+        // re-reads every record every 5 s; this port wakes on a change of `calls/` or the store
+        // directory (1 s fallback) and re-checks granting pools on a record change or every 5 s.
+        // Both directories are watched from the start: `calls/` for worker requests, the store
+        // directory for record changes that may grant or withdraw tools.
+        let (calls, records) = {
+            let (calls_dir, records_dir) = (bridge::calls_dir(&store), store.dir().to_path_buf());
+            if let Err(error) = std::fs::create_dir_all(&calls_dir) {
+                maho_ext_api::diagnostic(&format!(
+                    "workpool: cannot watch for worker tool calls: {error}"
+                ));
+            }
+            (
+                bridge::DirWake::watch(&calls_dir, false),
+                bridge::DirWake::watch(&records_dir, true),
+            )
+        };
+        let (mut calls_seen, mut records_seen) = (calls.subscribe(), records.subscribe());
+        // Whether any pool grants extra tools is re-read on a record change, and otherwise every
+        // few seconds, so a session without such pools only lists its records occasionally.
         let mut granting = false;
-        let mut tick: u32 = 0;
+        let mut scan = bridge::GrantScan::default();
+        let mut records_changed = true;
+        let mut scanned_at = std::time::Instant::now();
         loop {
             if runtime().is_none() {
                 return;
             }
-            if tick.is_multiple_of(50) {
-                granting = bridge::has_granting_pools(&store);
+            if records_changed || scanned_at.elapsed() >= bridge::GRANT_RECHECK {
+                let (store, mut cached) = (store.clone(), std::mem::take(&mut scan));
+                let scanned = bridge::blocking(move || {
+                    let now = cached.has_granting_pools(&store);
+                    Ok((cached, now))
+                })
+                .await;
+                match scanned {
+                    Ok((cached, now)) => (scan, granting) = (cached, now),
+                    Err(error) => maho_ext_api::diagnostic(&format!(
+                        "workpool: cannot list pools granting tools: {error}"
+                    )),
+                }
+                scanned_at = std::time::Instant::now();
             }
-            tick = tick.wrapping_add(1);
             if granting {
+                calls_seen.mark_unchanged();
                 bridge::serve_once(&store, &execute).await;
             }
-            tokio::time::sleep(bridge::CALL_CHECK).await;
+            records_changed =
+                bridge::wait_for_work(&calls, &mut calls_seen, &records, &mut records_seen).await;
         }
     });
 }
@@ -494,6 +527,21 @@ pub fn worker_entry(agent_dir: &Path) -> Option<WorkerEntry> {
     let task_id = std::env::var(maho_task::settings::TASK_ID_ENV).ok()?;
     let root = std::env::var(maho_task::settings::ROOT_SESSION_ENV).ok()?;
     WorkerIndex::in_agent_dir(agent_dir).read(root.trim(), task_id.trim())
+}
+
+/// The scope a parent session's pools start workers from: the project's own agents apply only
+/// while `project_trust` (the session's live answer) says the project is trusted, so a later
+/// `/trust` change reaches workers dispatched after it.
+fn worker_scope(
+    tasks: maho_task::TaskExtension,
+    cwd: PathBuf,
+    session: &str,
+    view: Value,
+    project_trust: maho_task::TrustSource,
+) -> TaskScope {
+    let scope = TaskScope::detached(tasks, cwd, session, view);
+    scope.bind_project_trust(project_trust);
+    scope
 }
 
 /// Session-level wiring (see the module docs).
@@ -546,6 +594,7 @@ impl Extension for WorkerExtension {
             Arc::new(move |_event, ctx| {
                 let session = ctx.session_manager.session_id().to_owned();
                 let cwd = ctx.cwd.clone();
+                let project_trust = maho_task::session_trust(ctx);
                 let start = start.clone();
                 Box::pin(async move {
                     let mut started = false;
@@ -556,7 +605,7 @@ impl Extension for WorkerExtension {
                             settings.max_depth,
                             maho_task::settings::current_depth(),
                         ) {
-                            let scope = TaskScope::detached(tasks, cwd, &session, view);
+                            let scope = worker_scope(tasks, cwd, &session, view, project_trust);
                             let addon = start.addon();
                             // `engine` reattaches a newly created engine itself.
                             let known = lock(&ENGINES)
@@ -684,5 +733,68 @@ fn register_worker_tools(api: &mut ExtensionApi, entry: WorkerEntry) {
         ) {
             maho_ext_api::diagnostic(&format!("workpool: {error}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct IdleRunner;
+
+    impl maho_task::TaskRunner for IdleRunner {
+        fn run<'a>(
+            &'a self,
+            _spec: &'a maho_task::RunSpec,
+            _cancel: maho_task::CancelToken,
+            _on_start: Box<dyn FnOnce(Option<u32>) + Send + 'a>,
+        ) -> maho_task::runner::BoxFuture<'a, maho_task::RunOutcome> {
+            Box::pin(async { maho_task::RunOutcome::default() })
+        }
+    }
+
+    /// A worker scope follows the session's trust as it changes: withdrawn, a project's own agent
+    /// is no longer started; granted, it is.
+    #[test]
+    fn a_worker_scope_follows_the_sessions_current_trust() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let agents = dir.path().join(".omo/agents");
+        std::fs::create_dir_all(&agents).expect("agents dir");
+        std::fs::write(
+            agents.join("reviewer.md"),
+            "---\nname: reviewer\ndescription: project reviewer\n---\nP",
+        )
+        .expect("agent");
+        let trusted = Arc::new(AtomicBool::new(true));
+        let source = Arc::clone(&trusted);
+        let scope = worker_scope(
+            maho_task::TaskExtension {
+                agent_dir: None,
+                runner: Arc::new(IdleRunner),
+                available_models: Arc::new(Vec::<String>::new),
+                isolation: None,
+                observers: Vec::new(),
+                hooks: Default::default(),
+                addons: Vec::new(),
+                project_trusted: false,
+            },
+            dir.path().to_path_buf(),
+            "S",
+            json!({}),
+            Arc::new(move || source.load(Ordering::SeqCst)),
+        );
+        let starts_project_agent = || {
+            scope
+                .request(&json!({"task": "t", "agent": "reviewer"}), None)
+                .is_ok_and(|request| request.agent.source == maho_task::AgentSource::Project)
+        };
+        assert!(starts_project_agent());
+        // `/trust` withdrawn: the next worker no longer starts the project's agent.
+        trusted.store(false, Ordering::SeqCst);
+        assert!(!starts_project_agent());
+        // Granted again.
+        trusted.store(true, Ordering::SeqCst);
+        assert!(starts_project_agent());
     }
 }

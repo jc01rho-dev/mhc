@@ -383,14 +383,9 @@ fn start_action_roundtrips_through_manager() {
         .iter()
         .map(|n| n["id"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        details["snapshot"]["nodes"][0]["route"]["category"],
-        "deep-low"
-    );
-    assert_eq!(
-        details["snapshot"]["nodes"][1]["route"]["category"],
-        "deep-high"
-    );
+    assert_eq!(details["snapshot"]["nodes"][0]["route"]["category"], "deep");
+    // The retired split name canonicalizes to the one deep category.
+    assert_eq!(details["snapshot"]["nodes"][1]["route"]["category"], "deep");
     assert_eq!(node_ids, vec!["plan", "build"]);
     assert_eq!(f.run_file_count(), 1);
     assert_eq!(

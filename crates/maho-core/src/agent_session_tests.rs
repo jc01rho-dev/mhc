@@ -4290,6 +4290,170 @@ fn idle_release_keeps_runtime_strings_when_nothing_was_spilled() {
     assert_eq!(raw_first_user_text(&session), large);
 }
 
+fn session_with_a_spilled_transcript(dir: &str, large: &str) -> AgentSession {
+    let session = test_session_with_manager(SessionManager::create("/workspace", Some(dir), None));
+    session.agent.set_model(test_model());
+    session
+        .agent
+        .set_messages(vec![make_user_message(large, None, None)]);
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    store.externalize_string(large);
+    store.spill_resident();
+    assert!(store.stats().evicted_count > 0);
+    session
+}
+
+#[test]
+fn prompt_and_tools_context_matches_the_cloned_state_on_an_idle_spilled_session() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "p".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    session.release_idle_runtime_messages();
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    // What the budget and live-token estimates built from `agent.state()` before.
+    let cloned = session.agent.state();
+    let expected = maho_ai::types::Context {
+        active_tool_names: None,
+        system_prompt: Some(session.system_prompt()),
+        messages: Vec::new(),
+        tools: Some(
+            cloned
+                .tools()
+                .iter()
+                .map(|tool| tool.tool.clone())
+                .collect(),
+        ),
+    };
+
+    let context = session.prompt_and_tools_context();
+
+    assert_eq!(context, expected);
+    assert_eq!(
+        maho_ai::utils::estimate::estimate_context_tokens(&context).tokens,
+        maho_ai::utils::estimate::estimate_context_tokens(&expected).tokens
+    );
+    assert!(
+        raw_first_user_text(&session)
+            .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+    );
+}
+
+#[tokio::test]
+async fn cycling_the_model_on_an_idle_session_keeps_the_resident_tokens() {
+    use maho_ai::providers::faux::{
+        FauxModelDefinition, RegisterFauxProviderOptions, faux_provider,
+    };
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "q".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        models: Some(
+            ["cycle-1", "cycle-2"]
+                .into_iter()
+                .map(|id| FauxModelDefinition {
+                    id: id.to_owned(),
+                    context_window: Some(128_000),
+                    max_tokens: Some(1_024),
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    let models = provider.models.clone();
+    session.agent.set_model(models[0].clone());
+    session.state().uses_default_stream_function = false;
+    session.set_favorite_models(
+        models
+            .iter()
+            .map(|model| SessionModelEntry {
+                model: model.clone(),
+                thinking_level: None,
+                thinking_selection: None,
+                service_tier: None,
+            })
+            .collect(),
+    );
+    session.release_idle_runtime_messages();
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+
+    let result = session
+        .cycle_model(true)
+        .await
+        .expect("cycle")
+        .expect("result");
+
+    assert_eq!(result.model.id, "cycle-2");
+    assert!(result.skipped_models.is_empty());
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert!(
+        raw_first_user_text(&session)
+            .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX),
+        "a model cycle must not hydrate the idle transcript"
+    );
+}
+
+#[test]
+fn a_downswitch_subtracts_the_prompt_and_tools_prefix_of_the_cloned_state() {
+    let session = test_session();
+    session.agent.set_model(test_model());
+    session
+        .agent
+        .set_system_prompt("downswitch system prompt ".repeat(200));
+    session
+        .agent
+        .set_tools(vec![test_tool("read"), test_tool("write")]);
+    session
+        .agent
+        .set_messages(vec![make_user_message(&"d".repeat(40 * 1024), None, None)]);
+    let mut target = test_model();
+    target.id = "half".to_owned();
+    target.context_window = 64_000;
+    // The prefix the downswitch estimate built from `agent.state()` before.
+    let cloned = session.agent.state();
+    let expected_prefix =
+        maho_ai::utils::estimate::estimate_context_tokens(&maho_ai::types::Context {
+            active_tool_names: None,
+            system_prompt: Some(cloned.system_prompt.clone()),
+            messages: Vec::new(),
+            tools: Some(
+                cloned
+                    .tools()
+                    .iter()
+                    .map(|tool| tool.tool.clone())
+                    .collect(),
+            ),
+        })
+        .tokens;
+    let usage = session
+        .get_context_usage()
+        .and_then(|usage| usage.tokens)
+        .expect("context usage");
+    assert!(
+        usage > expected_prefix,
+        "the transcript outweighs the prefix: {usage} <= {expected_prefix}"
+    );
+
+    let charge = session.get_switch_fit_charge(&target).expect("charge");
+
+    assert!(charge.downswitch, "128k -> 64k is a downswitch");
+    assert_eq!(charge.token_scale, None);
+    assert_eq!(charge.live_context_tokens, usage - expected_prefix);
+    let tool_names = session
+        .prompt_and_tools_context()
+        .tools
+        .map(|tools| tools.into_iter().map(|tool| tool.name).collect::<Vec<_>>());
+    assert_eq!(
+        tool_names,
+        Some(vec!["read".to_owned(), "write".to_owned()])
+    );
+}
+
 #[test]
 fn park_idle_child_memory_spills_resident_store_and_rehydrates_on_read() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -10992,6 +11156,35 @@ fn all_tools_includes_inactive_definitions_and_preserves_labels() {
 }
 
 #[test]
+fn active_agent_tool_is_the_first_live_tool_of_that_name() {
+    let session = test_session();
+    assert!(session.active_agent_tool("read").is_none());
+    let mut first = test_tool("read");
+    first.label = "first".into();
+    let mut second = test_tool("read");
+    second.label = "second".into();
+    session
+        .agent
+        .set_tools(vec![test_tool("write"), first, second]);
+    let state = session.agent.state();
+    for name in ["read", "write", "missing"] {
+        let expected = state.tools().iter().find(|tool| tool.name() == name);
+        let found = session.active_agent_tool(name);
+        assert_eq!(
+            found
+                .as_ref()
+                .map(|tool| (tool.name(), tool.label.as_str())),
+            expected.map(|tool| (tool.name(), tool.label.as_str())),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        session.active_agent_tool("read").map(|tool| tool.label),
+        Some("first".to_owned())
+    );
+}
+
+#[test]
 fn all_tools_adds_agent_only_tools_from_the_borrowed_tool_list() {
     let session = test_session();
     let mut definition = test_definition("read");
@@ -11044,6 +11237,33 @@ fn late_search_tool_registration_does_not_expose_it_as_direct() {
         .unwrap();
     assert!(session.get_active_tool_names().is_empty());
     assert_eq!(session.get_all_tools()[0].exposure, ToolExposure::Search);
+    assert!(session.get_registered_tool("lookup").is_some());
+}
+
+#[test]
+fn batched_extension_tool_install_activates_each_direct_tool_once() {
+    use maho_ext_api::ExtensionSessionActions;
+    let session = test_session();
+    session.state().extension_tool_context = Some((
+        maho_ext_api::ExtensionRuntime::default(),
+        Arc::new(|| Err("unused context".into())),
+    ));
+    let registered = |definition: ToolDefinition| maho_ext_api::RegisteredTool {
+        definition,
+        source_info: empty_source_info(),
+    };
+    let mut searched = test_definition("lookup");
+    searched.exposure = Some(ToolExposure::Search);
+    let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+    actions
+        .install_registered_tools(vec![
+            registered(test_definition("late")),
+            registered(searched),
+            registered(test_definition("late")),
+        ])
+        .unwrap();
+    assert_eq!(session.get_active_tool_names(), vec!["late".to_owned()]);
+    assert!(session.get_registered_tool("late").is_some());
     assert!(session.get_registered_tool("lookup").is_some());
 }
 
@@ -17279,6 +17499,56 @@ async fn emitted_messages_carry_their_recovery_owner_into_the_transcript() {
 }
 
 #[test]
+fn typed_assistant_recovery_key_matches_the_serialized_key() {
+    let mut assistant =
+        maho_ai::providers::faux::faux_assistant_message("reply", Default::default());
+    for timestamp in [0, 1_765_000_000_123, -5, i64::MAX] {
+        assistant.timestamp = timestamp;
+        let message = AgentMessage::Llm(maho_ai::types::Message::Assistant(Arc::new(
+            assistant.clone(),
+        )));
+        let value = session_message_to_value(&message).expect("assistant serializes");
+        assert_eq!(value["role"], "assistant");
+        assert_eq!(
+            assistant_recovery_key(&assistant),
+            recovery_message_key(&message, &value)
+        );
+    }
+}
+
+#[test]
+fn a_typed_assistant_stream_keeps_one_recovery_carrier() {
+    let session = test_session();
+    *lock(&session.recovery_identity) =
+        Some(crate::session_recovery_identity::SessionRecoveryIdentity::new("epoch-1".into()));
+    let message = AgentMessage::Llm(maho_ai::types::Message::Assistant(Arc::new(
+        maho_ai::providers::faux::faux_assistant_message("reply", Default::default()),
+    )));
+    let start = session
+        .observe_recovery(&maho_agent::types::AgentEvent::MessageStart {
+            message: message.clone(),
+            streaming: Some(true),
+        })
+        .expect("start mints");
+    let partial = maho_ai::providers::faux::faux_assistant_message("reply", Default::default());
+    let update = session
+        .observe_recovery(&maho_agent::types::AgentEvent::MessageUpdate {
+            message: message.clone(),
+            assistant_message_event: maho_ai::types::AssistantMessageEvent::Done {
+                reason: maho_ai::types::DoneReason::Stop,
+                message: partial,
+            },
+        })
+        .expect("update carries the start carrier");
+    let end = session
+        .observe_recovery(&maho_agent::types::AgentEvent::MessageEnd { message })
+        .expect("end carries");
+    assert_eq!(start, update);
+    assert_eq!(start, end);
+    assert_eq!(start.epoch, "epoch-1");
+}
+
+#[test]
 fn a_session_without_compact_updates_mints_no_recovery_carrier() {
     let session = test_session();
     *lock(&session.recovery_identity) = None;
@@ -18168,6 +18438,120 @@ async fn dropped_message_end_releases_pending_persistence_owner() {
             .with_session_manager(|manager| manager.entries())
             .iter()
             .all(|entry| entry["message"]["role"] != "assistant")
+    );
+}
+
+/// senpi#8708: an extension that holds a turn past the quit budget keeps a finished message end queued behind it.
+/// The quit persists that end before shutdown, once, and the held processing, when its handler lets it go (with or
+/// without replacing the message), delivers it without a second entry. Returns the persisted assistant entries.
+async fn assistant_entries_after_a_quit_persisted_a_held_end_that_then_resumes(
+    replace: bool,
+) -> usize {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_str().expect("root");
+    let session = retry_session(Vec::new(), 0);
+    session.with_session_manager_mut(|manager| {
+        *manager = SessionManager::create(root, Some(root), None);
+    });
+    let (entered_tx, mut entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let hold = Arc::new(Mutex::new(Some((entered_tx, release_rx))));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:quit-held-message-end>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::MessageEnd,
+        vec![Arc::new(move |event, _| {
+            let held = lock(&hold).take();
+            let replacement = match event {
+                maho_ext_api::ExtensionEvent::MessageEnd { message } if replace => {
+                    let mut message = message.clone();
+                    if let AgentMessage::Llm(maho_ai::types::Message::Assistant(assistant)) =
+                        &mut message
+                    {
+                        std::sync::Arc::make_mut(assistant).error_message =
+                            Some("replaced while held".into());
+                    }
+                    Some(message)
+                }
+                _ => None,
+            };
+            Box::pin(async move {
+                // Holds the end the way an extension holding the turn past the quit budget does.
+                if let Some((entered, release)) = held {
+                    entered.send(()).expect("the test awaits the hold");
+                    release.await.expect("the test releases the hold");
+                }
+                Ok(match replacement {
+                    Some(message) => maho_ext_api::EventResult::MessageEnd {
+                        message: Some(message),
+                    },
+                    None => maho_ext_api::EventResult::None,
+                })
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let assistant =
+        maho_ai::providers::faux::faux_assistant_message("finished payload", Default::default());
+    let ended = AgentMessage::from(maho_ai::types::Message::Assistant(Arc::new(assistant)));
+    let mut event = Box::pin(session.process_agent_event(
+        maho_agent::types::AgentEvent::MessageEnd { message: ended },
+        maho_ai::utils::abort::AbortController::new().signal(),
+    ));
+    // The handler holds the end: it is queued, and nothing is persisted yet.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            entered = &mut entered_rx => entered.expect("handler entered"),
+            () = event.as_mut() => panic!("the held end settled before its handler let it go"),
+        }
+    })
+    .await
+    .expect("handler entered in time");
+    assert_eq!(session.state().messages_awaiting_persistence.len(), 1);
+    let persisted_assistants = || {
+        session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .filter(|entry| entry["message"]["role"] == "assistant")
+            .count()
+    };
+    assert_eq!(persisted_assistants(), 0);
+    // The quit persists it once before shutdown.
+    session.persist_pending_message_ends();
+    assert_eq!(persisted_assistants(), 1);
+    assert!(session.state().messages_awaiting_persistence.is_empty());
+    // The held processing resumes after the quit took its end.
+    release_tx.send(()).expect("the handler awaits its release");
+    tokio::time::timeout(std::time::Duration::from_secs(5), event)
+        .await
+        .expect("the held end settles once released");
+    persisted_assistants()
+}
+
+#[tokio::test]
+async fn quit_persists_a_held_message_end_once_and_its_resume_writes_no_second_entry() {
+    assert_eq!(
+        assistant_entries_after_a_quit_persisted_a_held_end_that_then_resumes(false).await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_held_message_end_replaced_after_the_quit_persisted_it_writes_no_second_entry() {
+    assert_eq!(
+        assistant_entries_after_a_quit_persisted_a_held_end_that_then_resumes(true).await,
+        1
     );
 }
 

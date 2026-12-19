@@ -730,7 +730,7 @@ async fn leaves_legacy_http_catalogs_and_parameter_header_behavior_unchanged() {
 fn assert_application_identity(client_info: &Value) {
     assert_eq!(
         client_info["version"],
-        maho_core::engine_build_identity::ENGINE_VERSION
+        maho_core::engine_build_identity::engine_version()
     );
     assert_eq!(client_info["name"], maho_core::config::app_name());
     assert_eq!(client_info["title"], maho_core::config::app_title());

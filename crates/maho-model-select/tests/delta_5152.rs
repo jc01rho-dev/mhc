@@ -87,7 +87,7 @@ fn flag_on_with_xhigh_starts_with_the_gated_rung() {
 }
 
 #[test]
-fn obsessive_lanes_lead_with_gpt_6_2_and_keep_the_gpt_6_x_rungs_behind() {
+fn obsessive_lanes_lead_with_the_latest_astra_and_keep_the_gpt_6_x_rungs_behind() {
     let profiles = builtin_profiles();
     let models = |id: &str| -> Vec<(String, Option<String>)> {
         profiles
@@ -103,6 +103,7 @@ fn obsessive_lanes_lead_with_gpt_6_2_and_keep_the_gpt_6_x_rungs_behind() {
     assert_eq!(
         models("geeky-normal"),
         [
+            pair("gpt-6.3-astra", "medium"),
             pair("gpt-6.2-astra", "medium"),
             pair("gpt-6.2-sol", "medium"),
             pair("gpt-6.1-sol", "medium"),
@@ -112,18 +113,19 @@ fn obsessive_lanes_lead_with_gpt_6_2_and_keep_the_gpt_6_x_rungs_behind() {
     assert_eq!(
         models("geeky-heavy"),
         [
+            pair("gpt-6.3-astra", "xhigh"),
             pair("gpt-6.2-astra", "xhigh"),
             pair("gpt-6-astra", "xhigh"),
             pair("gpt-6.2-sol", "high"),
             pair("gpt-6.1-sol", "high"),
         ]
     );
-    let astra_6_2 = &profiles
+    let astra = &profiles
         .iter()
         .find(|p| p.id == "geeky-heavy")
         .expect("geeky-heavy")
         .rungs[0];
-    assert!(!astra_6_2.providers.iter().any(|p| p == "github-copilot"));
+    assert!(!astra.providers.iter().any(|p| p == "github-copilot"));
 }
 
 #[test]
