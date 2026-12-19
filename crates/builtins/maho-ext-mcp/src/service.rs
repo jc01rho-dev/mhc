@@ -9,7 +9,7 @@ use crate::{
     service_types::McpServerSnapshot,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -145,6 +145,10 @@ pub struct McpService {
     prompt_servers_access: crate::prompts::PromptServersHandle,
     /// Upstream `#serverStateListeners`: every server connection's state transitions (senpi#8310).
     server_state_listeners: ServerStateListeners,
+    /// Each session's own instructions block, built from the servers it declares (senpi#8251): one service can
+    /// serve several sessions, so a single merged block would leak a peer's server instructions into a prompt.
+    mcp_instructions: String,
+    mcp_instructions_by_session: BTreeMap<String, String>,
 }
 type ServerStateListeners = Arc<
     std::sync::Mutex<
@@ -208,6 +212,20 @@ impl McpSessionBinding {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+    /// The servers `session_id` declares, as this binding's last sync resolved them: the same set
+    /// `getServerSnapshots(sessionId)` reports, so an instructions block never names a peer's server. A session
+    /// this binding does not serve declares nothing here; it never borrows the bound session's servers.
+    pub fn declared_servers_for(&self, session_id: &str) -> BTreeSet<String> {
+        if self.session_id().as_deref() != Some(session_id) {
+            return BTreeSet::new();
+        }
+        self.declared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
     }
     pub fn bind_presentation(&self, ui: &Arc<dyn maho_ext_api::ExtensionUi>) {
         if let Some(presentation) = maho_core::mcp_mrtr_presentations::get_mcp_mrtr_presentation(ui)
@@ -438,6 +456,8 @@ impl McpService {
             skill_reveal_access: Arc::default(),
             prompt_servers_access: Arc::default(),
             server_state_listeners: Arc::default(),
+            mcp_instructions: String::new(),
+            mcp_instructions_by_session: BTreeMap::new(),
         }
     }
     /// Upstream `bindMcpMrtrPresentation`: keeps the binding's presentation current (a missing one keeps
@@ -499,6 +519,11 @@ impl McpService {
     ) -> Result<(), McpServiceError> {
         // A new attach replaces the binding: origins the previous one issued end here.
         self.binding.renew();
+        // Upstream `releaseSession` drops a released session's instructions block (senpi#8251): only the session
+        // this binding now serves keeps one.
+        let bound = self.binding.session_id();
+        self.mcp_instructions_by_session
+            .retain(|session_id, _| bound.as_deref() == Some(session_id.as_str()));
         self.project_trusted = project_trusted;
         let mut config = load_mcp_config(LoadMcpConfigOptions {
             cwd,
@@ -1705,6 +1730,28 @@ impl McpService {
         }
         snapshots
     }
+    /// Upstream `setMcpInstructions(instructions, sessionId?)`: a session id keeps that session's own block; none
+    /// keeps the merged one.
+    pub fn set_mcp_instructions(&mut self, instructions: String, session_id: Option<&str>) {
+        match session_id {
+            Some(session_id) => {
+                self.mcp_instructions_by_session
+                    .insert(session_id.to_owned(), instructions);
+            }
+            None => self.mcp_instructions = instructions,
+        }
+    }
+    /// Upstream `getMcpInstructions(sessionId?)`: a session with no block yet reads `""`, as its own build would.
+    pub fn mcp_instructions(&self, session_id: Option<&str>) -> String {
+        match session_id {
+            Some(session_id) => self
+                .mcp_instructions_by_session
+                .get(session_id)
+                .cloned()
+                .unwrap_or_default(),
+            None => self.mcp_instructions.clone(),
+        }
+    }
     pub async fn status(&self, title: &str) -> String {
         let mut rows = Vec::new();
         for snapshot in self.server_snapshots().await {
@@ -1951,6 +1998,8 @@ impl McpService {
         self.deferred.wait(deadline).await;
         self.output_artifacts.cleanup()?;
         self.config = None;
+        self.mcp_instructions.clear();
+        self.mcp_instructions_by_session.clear();
         self.agent_dir = None;
         self.session_cwd = None;
         self.session_env.clear();

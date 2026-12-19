@@ -627,12 +627,6 @@ impl Agent {
         read(state.messages().last())
     }
 
-    /// Borrow the transcript under the state lock instead of cloning it through `state()`.
-    pub fn with_messages<T>(&self, read: impl FnOnce(&[AgentMessage]) -> T) -> T {
-        let state = lock(&self.inner.state);
-        read(state.messages())
-    }
-
     /// `with_messages` plus the transcript's revision, read under the same lock, for a caller that
     /// later commits a derived transcript through `set_messages_if_unchanged`.
     pub fn with_messages_at_revision<T>(&self, read: impl FnOnce(&[AgentMessage], u64) -> T) -> T {
@@ -643,6 +637,15 @@ impl Agent {
     /// `state.messages.length > 0` without cloning the transcript.
     pub fn has_messages(&self) -> bool {
         !lock(&self.inner.state).messages().is_empty()
+    }
+
+    /// Read the transcript under the lock without cloning the rest of the state.
+    ///
+    /// `state()` deep-clones the whole `AgentState`; a reader that needs one message, or only the
+    /// message list, borrows it here instead.
+    pub fn with_messages<T>(&self, read: impl FnOnce(&[AgentMessage]) -> T) -> T {
+        let state = lock(&self.inner.state);
+        read(state.messages())
     }
 
     /// `state.isStreaming || state.pendingToolCalls.size > 0`, read under one lock.

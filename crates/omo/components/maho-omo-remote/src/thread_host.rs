@@ -293,7 +293,7 @@ mod wire {
                 maho_omo_gateway::thread::endpoint_registry::control_socket_secret_path(socket),
             );
             let secret = maho_rpc::socket_transport::read_socket_secret(&secret_path)
-                .map_err(|error| format!("host_unavailable:{socket}: {error}"))?;
+                .map_err(|error| format!("device_unavailable:{socket}: {error}"))?;
             let mut connection =
                 RpcSocket::connect(socket, std::time::Duration::from_millis(timeout_ms))
                     .await
@@ -303,7 +303,7 @@ mod wire {
                 &secret,
             )
             .await
-            .map_err(|error| format!("host_unavailable:{socket}: {error}"))?;
+            .map_err(|error| format!("device_unavailable:{socket}: {error}"))?;
             return Ok(connection);
         }
         maho_rpc::host_probe::authenticated_host_socket(
@@ -323,7 +323,7 @@ mod wire {
                 || answer.get("error").and_then(Value::as_str) == Some("auth_required"))
     }
 
-    /// A host that is not there is `host_unavailable:<socket>`, the failure the thread tools classify as such; a host
+    /// A host that is not there is `device_unavailable:<socket>`, the failure the thread tools classify as such; a host
     /// whose identity is not proven keeps its typed code.
     fn open_failure(
         socket: &str,
@@ -341,7 +341,7 @@ mod wire {
     fn io_failure(socket: &str, error: &std::io::Error) -> String {
         match error.kind() {
             std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
-                format!("host_unavailable:{socket}")
+                format!("device_unavailable:{socket}")
             }
             std::io::ErrorKind::TimedOut => "thread RPC request timed out".to_owned(),
             _ => error.to_string(),
@@ -367,7 +367,7 @@ mod wire {
         followups: ConversationFollowups,
     ) -> Result<Value, String> {
         let _ = (first, agent_dir, attached, followups);
-        Err(format!("host_unavailable:{socket}"))
+        Err(format!("device_unavailable:{socket}"))
     }
 
     /// maho-rpc reaches a session host over a unix socket only, so on this platform no host answers.
@@ -378,6 +378,6 @@ mod wire {
         attached: &Mutex<HashMap<(String, String), ()>>,
     ) -> Result<Value, String> {
         let _ = (command, agent_dir, attached);
-        Err(format!("host_unavailable:{socket}"))
+        Err(format!("device_unavailable:{socket}"))
     }
 }

@@ -4716,12 +4716,14 @@ dependencies = [
 name = "maho-ext-pi-comment-checker"
 version = "0.0.0"
 dependencies = [
+ "futures",
  "maho-comment-checker",
  "maho-comment-checker-core",
  "maho-ext-api",
  "maho-ext-host",
  "nix 0.28.0",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]
@@ -7022,6 +7024,7 @@ dependencies = [
  "maho-config",
  "maho-ext-api",
  "maho-task",
+ "notify",
  "serde",
  "serde_json",
  "tempfile",

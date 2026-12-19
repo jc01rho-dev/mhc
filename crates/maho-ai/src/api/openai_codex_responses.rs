@@ -242,7 +242,6 @@ pub fn build_request_body(
             .map(|provider| (*provider).to_owned())
             .collect(),
         &ConvertResponsesMessagesOptions {
-            include_system_prompt: Some(false),
             preserve_thinking: Some(reasoning_requested),
             preserve_text_signatures: Some(true),
             grammar_tool_input_properties: grammar_tool_input_properties.clone(),
@@ -261,15 +260,21 @@ pub fn build_request_body(
     body.insert(String::from("model"), json!(model.id));
     body.insert(String::from("store"), json!(false));
     body.insert(String::from("stream"), json!(true));
+    // senpi#8569: the system prompt travels as the leading developer input item. GPT-6.2-generation
+    // models append top-level `instructions` after the input, so a prompt there never forms a
+    // cacheable prefix; the endpoint still expects the field, so it stays empty when the prompt has
+    // moved.
+    let has_system_prompt = context
+        .system_prompt
+        .as_deref()
+        .is_some_and(|prompt| !prompt.is_empty());
     body.insert(
         String::from("instructions"),
-        json!(
-            context
-                .system_prompt
-                .clone()
-                .filter(|prompt| !prompt.is_empty())
-                .unwrap_or_else(|| String::from("You are a helpful assistant."))
-        ),
+        json!(if has_system_prompt {
+            ""
+        } else {
+            "You are a helpful assistant."
+        }),
     );
     body.insert(String::from("input"), Value::Array(messages));
     body.insert(

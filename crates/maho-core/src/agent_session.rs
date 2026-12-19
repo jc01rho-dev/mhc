@@ -152,6 +152,11 @@ use crate::utils::tool_result_images::normalize_tool_result_images;
 /// Sample eval-cell call for an eval-only tool, using the argument name that tool actually takes.
 const EVAL_ONLY_TOOL_NAMES: [&str; 2] = ["workflow", "monitor"];
 
+/// How long `execute_tool` lets a tool run on after its abort signal fires, so the tool's own
+/// cancellation runs (the `task` tool cancels the runs it started there) before its future is
+/// dropped. A tool that never observes the signal is dropped when the grace ends.
+const TOOL_CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Live per-session MCP wire-status channel on the extension bus (native payload, no JSON).
 pub const MCP_WIRE_STATUS_CHANGED_EVENT: &str = "senpi.rpc.mcp_wire_status.changed";
 
@@ -1092,6 +1097,9 @@ struct AgentSessionState {
     /// (senpi#6524). Written right before a request starts, so the answering model reads them.
     model_switch_markers: crate::model_switch_marker::PendingModelSwitchMarkers,
     extension_event_signal: Option<maho_ext_api::AbortSignal>,
+    /// The context signal of each extension command still running, by invocation. A user abort
+    /// fires them; a command runs before any turn exists, so no turn signal reaches it.
+    extension_command_signals: BTreeMap<String, maho_ext_api::AbortSignal>,
     compaction_extension_signal: Option<maho_ext_api::AbortSignal>,
     branch_summary_abort_controller: Option<maho_ai::utils::abort::AbortController>,
     session_title_abort_controller: Option<maho_ai::utils::abort::AbortController>,
@@ -2481,6 +2489,21 @@ impl Drop for SessionWorkRelease {
 struct MessagePersistenceGuard<'a> {
     session: &'a AgentSession,
     id: uuid::Uuid,
+}
+
+/// Unregisters a running extension command's abort signal when the command ends or is dropped.
+struct ExtensionCommandSignalGuard<'a> {
+    session: &'a AgentSession,
+    key: String,
+}
+
+impl Drop for ExtensionCommandSignalGuard<'_> {
+    fn drop(&mut self) {
+        self.session
+            .state()
+            .extension_command_signals
+            .remove(&self.key);
+    }
 }
 
 impl Drop for MessagePersistenceGuard<'_> {
@@ -5527,6 +5550,7 @@ impl AgentSession {
             pending_custom_messages: Vec::new(),
             model_switch_markers: crate::model_switch_marker::PendingModelSwitchMarkers::default(),
             extension_event_signal: None,
+            extension_command_signals: BTreeMap::new(),
             compaction_extension_signal: None,
             branch_summary_abort_controller: None,
             session_title_abort_controller: None,
@@ -5830,13 +5854,7 @@ impl AgentSession {
                     if !session.activate_lazy_tool(&resolved) {
                         return None;
                     }
-                    session
-                        .agent
-                        .state()
-                        .tools()
-                        .iter()
-                        .find(|tool| tool.name() == resolved)
-                        .cloned()
+                    session.active_agent_tool(&resolved)
                 })
             })));
 
@@ -11117,6 +11135,15 @@ impl AgentSession {
         if let Some(signal) = self.state().extension_event_signal.as_ref() {
             signal.abort();
         }
+        let command_signals: Vec<_> = self
+            .state()
+            .extension_command_signals
+            .values()
+            .cloned()
+            .collect();
+        for signal in command_signals {
+            signal.abort();
+        }
         self.abort_compaction();
         self.state().pending_session_title_prompt = None;
         if let Some(controller) = self.state().session_title_abort_controller.take() {
@@ -13078,13 +13105,7 @@ impl AgentSession {
     /// (`_enforceCompactionBeforeProvider`): the latest assistant still overflowed, so compact once
     /// before admitting the prompt. Returns whether the overflow route handled admission.
     async fn check_pre_prompt_overflow(&self) -> Result<bool, String> {
-        let Some(message) = self
-            .messages()
-            .iter()
-            .rev()
-            .find_map(AgentMessage::as_assistant)
-            .cloned()
-        else {
+        let Some(message) = self.last_runtime_assistant() else {
             return Ok(false);
         };
         let model = self.model();
@@ -13317,11 +13338,8 @@ impl AgentSession {
             return;
         }
         let Some(final_error) = self
-            .messages()
-            .iter()
-            .rev()
-            .find_map(AgentMessage::as_assistant)
-            .and_then(|message| message.error_message.clone())
+            .last_runtime_assistant()
+            .and_then(|message| message.error_message)
         else {
             return;
         };
@@ -13341,13 +13359,7 @@ impl AgentSession {
         let mut overflow_compacted = false;
         'turn: loop {
             self.agent.wait_for_idle().await;
-            let Some(message) = self
-                .messages()
-                .iter()
-                .rev()
-                .find_map(AgentMessage::as_assistant)
-                .cloned()
-            else {
+            let Some(message) = self.last_runtime_assistant() else {
                 return Ok(());
             };
             let assistant_pending_persistence = {
@@ -14425,6 +14437,21 @@ impl AgentSession {
         self.state().pending_model_switch.clone()
     }
 
+    /// The system prompt and tool definitions as a message-free estimator context, read under one
+    /// agent-state lock.
+    // PERF-DIVERGENCE(senpi agent-session.ts _getModelBudget, _getDownswitchLiveContextTokens):
+    // upstream reads `agent.state.tools` in place; the port deep-cloned the whole `AgentState`,
+    // transcript included, for every budget and live-token estimate of a model switch. Only the
+    // prompt and the tool definitions the estimator reads are cloned now.
+    fn prompt_and_tools_context(&self) -> maho_ai::types::Context {
+        self.agent.with_state(|state| maho_ai::types::Context {
+            active_tool_names: None,
+            system_prompt: Some(state.system_prompt.clone()),
+            messages: Vec::new(),
+            tools: Some(state.tools().iter().map(|tool| tool.tool.clone()).collect()),
+        })
+    }
+
     fn model_budget(
         &self,
         model: &Model,
@@ -14462,21 +14489,10 @@ impl AgentSession {
             128_001..=512_000 => 0.7,
             _ => 0.8,
         };
-        let mut context = maho_ai::types::Context {
-            active_tool_names: None,
-            system_prompt: Some(self.system_prompt()),
-            messages: Vec::new(),
-            tools: None,
-        };
+        let mut context = self.prompt_and_tools_context();
+        let tool_definitions = context.tools.take();
         let prompt_tokens = maho_ai::utils::estimate::estimate_context_tokens(&context).tokens;
-        context.tools = Some(
-            self.agent
-                .state()
-                .tools()
-                .iter()
-                .map(|tool| tool.tool.clone())
-                .collect(),
-        );
+        context.tools = tool_definitions;
         let tools = maho_ai::utils::estimate::estimate_context_tokens(&context)
             .tokens
             .saturating_sub(prompt_tokens);
@@ -14618,20 +14634,9 @@ impl AgentSession {
         {
             return Ok(SwitchFitCharge::default());
         }
-        let prefix = maho_ai::utils::estimate::estimate_context_tokens(&maho_ai::types::Context {
-            active_tool_names: None,
-            system_prompt: Some(self.system_prompt()),
-            messages: Vec::new(),
-            tools: Some(
-                self.agent
-                    .state()
-                    .tools()
-                    .iter()
-                    .map(|tool| tool.tool.clone())
-                    .collect(),
-            ),
-        })
-        .tokens;
+        let prefix =
+            maho_ai::utils::estimate::estimate_context_tokens(&self.prompt_and_tools_context())
+                .tokens;
         Ok(SwitchFitCharge {
             downswitch: true,
             token_scale: None,
@@ -18090,11 +18095,20 @@ impl AgentSession {
             },"origin":match info.origin { maho_ext_api::SourceOrigin::Package => "package", maho_ext_api::SourceOrigin::TopLevel => "top-level" },
                 "baseDir":info.base_dir}
         }) });
-        let context = runner
+        let mut context = runner
             .create_command_context(Arc::new(SessionExtensionActions(Arc::downgrade(
                 &self.inner,
             ))))
             .map_err(|error| error.to_string())?;
+        // The command gets its own signal that a user abort fires while it runs; the turn signal
+        // `create_command_context` copied is absent or stale here, since no turn is running.
+        let command_signal = maho_ext_api::AbortSignal::default();
+        let key = uuid::Uuid::new_v4().to_string();
+        self.state()
+            .extension_command_signals
+            .insert(key.clone(), command_signal.clone());
+        let _command_signal = ExtensionCommandSignalGuard { session: self, key };
+        context.context.signal = Some(command_signal);
         if let Err(error) = runner.invoke_command(name, args, &context).await {
             runner.emit_error(ExtensionError::from_failure(
                 format!("command:{name}"),
@@ -18788,7 +18802,8 @@ impl AgentSession {
     /// post-Enter freeze, which is why prompt paths await `hydrate_runtime_messages_for_run_offloaded`
     /// instead of calling this inline.
     fn rehydrate_parked_transcript(&self) {
-        let messages = self.materialize_resident_messages(self.agent.state().messages().to_vec());
+        let messages =
+            self.materialize_resident_messages(self.agent.with_messages(<[AgentMessage]>::to_vec));
         self.agent.set_messages(messages);
     }
 
@@ -18806,7 +18821,7 @@ impl AgentSession {
         }
         let session = self.clone();
         let rehydrated = tokio::task::spawn_blocking(move || {
-            let messages = session.agent.state().messages().to_vec();
+            let messages = session.agent.with_messages(<[AgentMessage]>::to_vec);
             session.materialize_resident_messages(messages)
         })
         .await;
@@ -18840,12 +18855,12 @@ impl AgentSession {
             .runtime_messages_tokenized
             .swap(false, Ordering::SeqCst)
         {
-            let messages =
-                self.materialize_resident_messages(self.agent.state().messages().to_vec());
+            let messages = self
+                .materialize_resident_messages(self.agent.with_messages(<[AgentMessage]>::to_vec));
             self.agent.set_messages(messages.clone());
             return messages;
         }
-        self.agent.state().messages().to_vec()
+        self.agent.with_messages(<[AgentMessage]>::to_vec)
     }
 
     /// The newest assistant of `runtime_messages()`, copying only that message.
@@ -19942,6 +19957,15 @@ impl AgentSession {
         self.state().tool_registry.get(name).cloned()
     }
 
+    /// The agent's live tool named `name`, the first match as `agent.state.tools.find` returns it.
+    // PERF-DIVERGENCE(senpi agent-session.ts): upstream reads the live `agent.state.tools`; the
+    // port's `state()` deep-cloned the whole AgentState (transcript included) on each lazily
+    // activated tool call, so only the matching tool is copied under the agent lock instead.
+    fn active_agent_tool(&self, name: &str) -> Option<AgentTool> {
+        self.agent
+            .with_tools(|tools| tools.iter().find(|tool| tool.name() == name).cloned())
+    }
+
     fn is_eval_only_policy_armed(&self) -> bool {
         let state = self.state();
         state.eval_only_tool_names.is_some() && state.tool_registry.contains_key("eval")
@@ -20771,18 +20795,30 @@ impl AgentSession {
         if let Some(stage) = &stage {
             stage(crate::session_record::NestedStage::Execute);
         }
-        let execution = (tool.execute)(
+        let mut execution = (tool.execute)(
             prepared.id.clone(),
             input.clone(),
             options.signal,
             on_update,
         );
+        // Whether the tool's future was ever polled: an abort that lands before its first poll drops
+        // it unstarted, so the grace never starts a cancelled tool.
+        let mut started = false;
         let mut result = if let Some(signal) = execution_signal {
             tokio::select! {
                 biased;
-                () = signal.cancelled() => return Err(ExecuteToolError { code: "blocked".into(), tool_name: tool_name.into(),
-                    message: "Tool execution cancelled".into(), active_tools }),
-                result = execution => result,
+                () = signal.cancelled() => {
+                    if started {
+                        // Only the tool's own cancellation is awaited; its result is discarded.
+                        let _ = tokio::time::timeout(TOOL_CANCEL_GRACE, &mut execution).await;
+                    }
+                    return Err(ExecuteToolError { code: "blocked".into(), tool_name: tool_name.into(),
+                        message: "Tool execution cancelled".into(), active_tools });
+                }
+                result = std::future::poll_fn(|context| {
+                    started = true;
+                    execution.as_mut().poll(context)
+                }) => result,
             }
         } else { execution.await };
         if let Some(stage) = &stage {
@@ -26224,7 +26260,22 @@ impl AgentSession {
 
     /// User messages available for forking, in session order.
     pub fn get_user_messages_for_forking(&self) -> Vec<(String, String)> {
-        let entries = self.with_session_manager(|manager| manager.entries());
+        // PERF-DIVERGENCE(agent-session.ts): upstream scans every entry of `getEntries()`; we
+        // materialize only user message entries (`for_each_entry`), the rest stay resident.
+        let mut entries = Vec::new();
+        self.with_session_manager(|manager| {
+            manager.for_each_entry(
+                &|entry| {
+                    entry.get("type").and_then(Value::as_str) == Some("message")
+                        && entry
+                            .get("message")
+                            .and_then(|message| message.get("role"))
+                            .and_then(Value::as_str)
+                            == Some("user")
+                },
+                &mut |entry| entries.push(entry),
+            );
+        });
         let mut result = Vec::new();
         for entry in entries {
             if entry.get("type").and_then(Value::as_str) != Some("message") {
