@@ -951,7 +951,7 @@ async fn a_stale_credential_connection_is_hidden_then_recreated_by_the_next_sync
     );
     assert_eq!(oa_wire(&service).await.tools.len(), 1);
     assert!(
-        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&service)
+        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&mut service, None)
             .await
             .contains("cached instructions")
     );
@@ -976,7 +976,7 @@ async fn a_stale_credential_connection_is_hidden_then_recreated_by_the_next_sync
         ))
     );
     assert!(
-        !maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&service)
+        !maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&mut service, None)
             .await
             .contains("cached instructions"),
         "stale cached instructions are hidden"

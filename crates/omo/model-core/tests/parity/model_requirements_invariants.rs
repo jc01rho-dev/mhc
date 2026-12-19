@@ -18,11 +18,10 @@ const EXPECTED_AGENTS: [&str; 11] = [
     "sisyphus-junior",
 ];
 
-const EXPECTED_CATEGORIES: [&str; 9] = [
+const EXPECTED_CATEGORIES: [&str; 8] = [
     "visual-engineering",
     "ultrabrain",
-    "deep-low",
-    "deep-high",
+    "deep",
     "artistry",
     "quick",
     "unspecified-low",

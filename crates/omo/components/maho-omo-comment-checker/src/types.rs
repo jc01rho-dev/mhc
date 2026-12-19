@@ -33,6 +33,8 @@ pub struct SenpiCommentCheckerDownloadOptions {
     pub arch: Option<String>,
     pub cache_dir: Option<PathBuf>,
     pub resolve_asset_url: Option<AssetUrlResolver>,
+    /// Digests a downloaded asset must match; `None` uses [`PINNED_ASSETS`](crate::downloader::PINNED_ASSETS).
+    pub pins: Option<Vec<crate::downloader::PinnedAsset>>,
 }
 
 #[derive(Default, Clone)]

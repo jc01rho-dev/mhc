@@ -109,9 +109,10 @@ fn factory<E: Extension + 'static>(name: &str, extension: E) -> NativeExtensionF
 /// tool, `/skill`), the builtin MCP servers (`maho-mcp-builtins`) and the session gateway
 /// (`maho-gateway`: `session_list`/`session_send`, inbox delivery) and project context files
 /// (`maho-context-files`: `/init-deep`, session-start suggestion). The `omo` build mounts its
-/// own equivalents through the omo glue (it has no browser/computer tools).
+/// own equivalents through the omo glue (it has no browser/computer tools). `project_trusted` is
+/// the session's project trust this runtime is built under (a trust change rebuilds it).
 #[cfg(not(feature = "omo"))]
-pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
+pub fn mit_config_factories(project_trusted: bool) -> Vec<NativeExtensionFactory> {
     vec![
         factory("config-notices", maho_config::ext::ConfigNotices::default()),
         factory(
@@ -131,12 +132,12 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
                 maho_core::config::get_agent_dir(),
             ))),
         ),
-        factory("task", super::delegation::extension()),
+        factory("task", super::delegation::extension(project_trusted)),
         factory(
             "workpool",
             maho_workpool::WorkerExtension {
                 agent_dir: std::path::PathBuf::from(maho_core::config::get_agent_dir()),
-                tasks: Some(super::delegation::extension()),
+                tasks: Some(super::delegation::extension(project_trusted)),
             },
         ),
         factory("memory", super::long_term_memory::extension()),
@@ -298,7 +299,9 @@ pub fn assembled_factories_with_mcp_registry(
     #[cfg(not(feature = "omo"))]
     {
         drop(parent);
-        assembled.extend(async_factories(mit_config_factories()));
+        assembled.extend(async_factories(mit_config_factories(
+            settings.is_project_trusted(),
+        )));
     }
     assembled.extend(super::oauth_providers::runtime_oauth_factories(
         settings, cwd, agent_dir,
@@ -1545,7 +1548,7 @@ mod mit_tests {
 
     #[test]
     fn mit_profile_mounts_the_mit_extensions_in_order() {
-        let paths: Vec<String> = super::mit_config_factories()
+        let paths: Vec<String> = super::mit_config_factories(false)
             .into_iter()
             .map(|factory| factory.path)
             .collect();

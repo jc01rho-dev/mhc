@@ -182,6 +182,45 @@ async fn tools_against_fake_server() {
     assert_eq!(tools.manager.client_count(), 0);
 }
 
+// The pool keeps one server per project trust: a trusted session never gets an untrusted one's
+// server (or the reverse), and the same trust reuses its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn servers_are_pooled_per_project_trust() {
+    let Some(python) = python() else { return };
+    let (dir, untrusted) = workspace(&python);
+    let cwd = dir.path();
+    std::fs::write(cwd.join("a.zig"), "fine\n").expect("source");
+    let trusted = untrusted
+        .clone()
+        .with_trusted_project(Some(cwd.to_path_buf()));
+
+    untrusted
+        .diagnostics(cwd, "a.zig", None)
+        .await
+        .expect("untrusted diagnostics");
+    trusted
+        .diagnostics(cwd, "a.zig", None)
+        .await
+        .expect("trusted diagnostics");
+    trusted
+        .diagnostics(cwd, "a.zig", None)
+        .await
+        .expect("trusted diagnostics again");
+
+    let rows = untrusted.manager.snapshot();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().any(|row| row.trusted_project.is_none()));
+    assert!(
+        rows.iter()
+            .any(|row| row.trusted_project.as_deref() == Some(cwd))
+    );
+    assert!(
+        rows.iter()
+            .all(|row| row.server_id == "fake" && row.root == rows[0].root)
+    );
+    untrusted.manager.stop_all().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dead_server_is_retried_once_then_reported() {
     let Some(python) = python() else { return };

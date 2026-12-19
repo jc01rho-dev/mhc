@@ -121,12 +121,70 @@ fn a_cap_resume_point_round_trips_and_a_stalled_one_is_not_pending() {
 }
 
 #[test]
-fn the_stamp_config_key_is_the_one_the_git_config_writer_uses() {
-    assert_eq!(RETENTION_STAMP_CONFIG_KEY, "omo.retentionAt");
+fn the_stamp_keys_are_the_ones_the_git_config_writer_used_to_hold() {
+    assert_eq!(MaintenanceStamp::MaintenanceAt.key(), "maintenanceAt");
+    assert_eq!(MaintenanceStamp::RetentionAt.key(), "retentionAt");
     let id = identity();
     assert_eq!(
         retention_cursor_path(&id.paths.runtime),
         id.paths.runtime.join("retention.json")
     );
+    assert_eq!(
+        maintenance_stamp_path(&id.paths.runtime),
+        id.paths.runtime.join("maintenance.json")
+    );
     assert_eq!(RetentionStore::Runs.as_str(), "runs");
+}
+
+#[test]
+fn a_maintenance_stamp_round_trips_and_leaves_the_other_stamp_in_place() {
+    let id = identity();
+    let runtime = &id.paths.runtime;
+    std::fs::create_dir_all(runtime).expect("runtime dir");
+    assert_eq!(
+        read_maintenance_stamp(runtime, MaintenanceStamp::RetentionAt),
+        None
+    );
+
+    write_maintenance_stamp(runtime, MaintenanceStamp::RetentionAt, NOW).expect("stamp retention");
+    write_maintenance_stamp(runtime, MaintenanceStamp::MaintenanceAt, NOW - 60_000)
+        .expect("stamp maintenance");
+
+    assert_eq!(
+        read_maintenance_stamp(runtime, MaintenanceStamp::RetentionAt),
+        Some(NOW)
+    );
+    assert_eq!(
+        read_maintenance_stamp(runtime, MaintenanceStamp::MaintenanceAt),
+        Some(NOW - 60_000)
+    );
+    let stored = read_json(&maintenance_stamp_path(runtime));
+    assert_eq!(stored["version"], 1);
+    assert_eq!(stored["retentionAt"], NOW);
+    assert_eq!(stored["maintenanceAt"], NOW - 60_000);
+}
+
+#[test]
+fn an_unreadable_or_missing_maintenance_file_reads_as_never_stamped() {
+    let id = identity();
+    let runtime = &id.paths.runtime;
+    assert_eq!(
+        read_maintenance_stamp(runtime, MaintenanceStamp::MaintenanceAt),
+        None
+    );
+    std::fs::create_dir_all(runtime).expect("runtime dir");
+    std::fs::write(maintenance_stamp_path(runtime), "{not json").expect("broken stamp");
+    assert_eq!(
+        read_maintenance_stamp(runtime, MaintenanceStamp::MaintenanceAt),
+        None
+    );
+    std::fs::write(
+        maintenance_stamp_path(runtime),
+        r#"{"maintenanceAt":"soon"}"#,
+    )
+    .expect("non-numeric stamp");
+    assert_eq!(
+        read_maintenance_stamp(runtime, MaintenanceStamp::MaintenanceAt),
+        None
+    );
 }

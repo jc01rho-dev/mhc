@@ -496,7 +496,7 @@ mod tests {
         );
         write(
             &home.join(".omo/omo.jsonc"),
-            "{\n  // mine\n  \"[native]\": { \"categories\": { \"deep-low\": { \"model\": \"x/y\" } } }\n}\n",
+            "{\n  // mine\n  \"[native]\": { \"categories\": { \"deep\": { \"model\": \"x/y\" } } }\n}\n",
         );
         let oauth = HashSet::new();
         let stage = ModelChoiceStage {
@@ -512,7 +512,7 @@ mod tests {
             model_choice_plan_lines(&plan),
             vec![
                 "planned-model-choices: default model, model_profile, category quick",
-                "model-choices-skipped-existing: category deep-low",
+                "model-choices-skipped-existing: category deep",
                 "model-choices-already-carried: none",
                 "model-choices-not-carried: 0",
             ]
@@ -536,7 +536,7 @@ mod tests {
         assert!(omo_text.contains("// mine"));
         assert_eq!(
             parse_jsonc(&omo_text).expect("parse"),
-            json!({"[native]": {"categories": {"deep-low": {"model": "x/y"}, "quick": {"model": "opencode-go/glm-5.2"}}, "model_profile": "openai/gpt-5"}})
+            json!({"[native]": {"categories": {"deep": {"model": "x/y"}, "quick": {"model": "opencode-go/glm-5.2"}}, "model_profile": "openai/gpt-5"}})
         );
         let again = plan_model_choices(&stage);
         assert_eq!(again.pending, 0);
