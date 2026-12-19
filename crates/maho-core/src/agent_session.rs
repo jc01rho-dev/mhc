@@ -17119,7 +17119,8 @@ impl AgentSession {
             Ok(Some(title)) if self.session_id() == session_id && self.session_name().is_none() => {
                 self.set_session_name(&title)
             }
-            Ok(_) => {}
+            // Both remaining Ok arms: a title is discarded when the session changed or already has a name.
+            Ok(None) | Ok(Some(_)) => {}
             Err(error) => {
                 let error = ExtensionError {
                     extension_path: "<runtime>".to_owned(),
