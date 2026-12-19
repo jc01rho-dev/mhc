@@ -4115,19 +4115,34 @@ impl maho_ext_api::ExtensionSessionActions for SessionExtensionActions {
         &self,
         registered: maho_ext_api::RegisteredTool,
     ) -> Result<(), maho_ext_api::ExtensionFailure> {
+        self.install_registered_tools(vec![registered])
+    }
+    /// Registers every tool, then settles the active set (eval-only policy, system prompt) once
+    /// (lat-input/mcp-batch-register).
+    fn install_registered_tools(
+        &self,
+        tools: Vec<maho_ext_api::RegisteredTool>,
+    ) -> Result<(), maho_ext_api::ExtensionFailure> {
+        if tools.is_empty() {
+            return Ok(());
+        }
         let session = self.session()?;
         let binding = session.state().extension_tool_context.clone();
         if let Some((runtime, factory)) = binding {
-            let definition = registered.definition.clone();
-            let source = registered.source_info.clone();
-            let tool = session.wrap_extension_tool(registered, runtime, factory);
             let mut active = session.get_active_tool_names();
-            if normalize_tool_exposure(&definition, source.clone()).exposure != ToolExposure::Search
-                && !active.contains(&definition.name)
-            {
-                active.push(definition.name.clone());
+            for registered in tools {
+                let definition = registered.definition.clone();
+                let source = registered.source_info.clone();
+                let tool =
+                    session.wrap_extension_tool(registered, runtime.clone(), factory.clone());
+                if normalize_tool_exposure(&definition, source.clone()).exposure
+                    != ToolExposure::Search
+                    && !active.contains(&definition.name)
+                {
+                    active.push(definition.name.clone());
+                }
+                session.register_extension_tool(definition, source, tool);
             }
-            session.register_extension_tool(definition, source, tool);
             session.set_active_tools_by_name(active);
         }
         self.refresh_tools()
@@ -21774,14 +21789,19 @@ impl AgentSession {
                     let mut runner = session.extension_runner.lock().await.clone();
                     let transformed = match runner.as_mut() {
                         Some(runner) => {
-                            // PERF-DIVERGENCE(senpi agent-session.ts): upstream looks up entry ids per message in O(1) via a WeakMap; we skip the O(history) context rebuild when no Context handler consumes the ids (emit_context_owned returns early without handlers).
-                            let entry_ids = if runner.has_handlers(maho_ext_api::EventKind::Context)
-                            {
-                                session.session_context_entry_ids(&messages)
-                            } else {
-                                Vec::new()
-                            };
-                            match runner.emit_context_owned(messages, &entry_ids, None).await {
+                            // PERF-DIVERGENCE(senpi agent-session.ts): upstream looks up entry ids per message in O(1) via a WeakMap; the O(history) context rebuild runs only when a Context handler reads the ids.
+                            // The stamps come from the session context at that first read, not at dispatch. A handler
+                            // that changes the branch before it only loses stamps: `session_context_entry_ids` stamps a
+                            // message only where the context projects an equal message at the same position.
+                            let stamp_session = Arc::downgrade(&session.inner);
+                            let entry_ids = maho_ext_api::ContextEntryIds::lazy(Arc::new(
+                                move |messages: &[maho_ext_api::AgentMessage]| {
+                                    stamp_session.upgrade().map_or_else(Vec::new, |inner| {
+                                        AgentSession { inner }.session_context_entry_ids(messages)
+                                    })
+                                },
+                            ));
+                            match runner.emit_context_owned(messages, entry_ids, None).await {
                                 Ok(messages) => messages,
                                 Err(failure) => {
                                     session.emit(AgentSessionEvent::ContinuationError {
