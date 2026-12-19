@@ -71,6 +71,29 @@ fn suffixes() -> Vec<String> {
     list
 }
 
+/// The first `directories` entry holding `program` with one of the executable suffixes.
+fn find_binary<I>(directories: I, program: &str) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    let suffixes = suffixes();
+    directories.into_iter().find_map(|directory| {
+        suffixes
+            .iter()
+            .map(|suffix| directory.join(format!("{program}{suffix}")))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+/// Aborts a task when dropped, so the stdin writer never outlives the run it feeds.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl Host {
     pub fn new(search_path: Option<Vec<PathBuf>>, home: Option<PathBuf>) -> Self {
         Self {
@@ -114,13 +137,15 @@ impl Host {
                 directories.extend(std::env::split_paths(&path));
             }
         }
-        let suffixes = suffixes();
-        directories.iter().find_map(|directory| {
-            suffixes
-                .iter()
-                .map(|suffix| directory.join(format!("{program}{suffix}")))
-                .find(|candidate| candidate.is_file())
-        })
+        find_binary(directories, program)
+    }
+
+    /// `program` in the process `PATH` entries alone, never a project-local tool directory.
+    pub fn resolve_on_process_path(program: &str) -> Option<PathBuf> {
+        let path: OsString = std::env::var_os("PATH")
+            .or_else(|| std::env::var_os("Path"))
+            .unwrap_or_default();
+        find_binary(std::env::split_paths(&path), program)
     }
 
     /// Runs `program args` in `cwd` with all stdio discarded; killed after `timeout`.
@@ -177,9 +202,10 @@ impl Host {
         let mut stdout = child.stdout.take()?;
         // Feeding stdin from its own task keeps a child that answers before it has read all of it
         // from stalling on a full pipe; closing stdin at the end of the task is the end of input.
-        tokio::spawn(async move {
+        // The guard aborts that task when this run ends, times out or is cancelled.
+        let _writer = AbortOnDrop(tokio::spawn(async move {
             let _ = stdin.write_all(&input).await;
-        });
+        }));
         let exchange = async {
             let mut output = Vec::new();
             stdout.read_to_end(&mut output).await.ok()?;

@@ -88,40 +88,48 @@ pub fn missing_warning(formatter: &str) -> String {
     format!("Formatter {formatter} not found; changed files are left unformatted.")
 }
 
-/// `git` on the process `PATH`, not on the host's formatter search path. Found once per process;
-/// a lookup that finds nothing is repeated.
+/// `git` on the process `PATH`, not on the host's formatter search path or a project's local
+/// tool directory. Found once per process; a lookup that finds nothing is repeated.
 // PERF-DIVERGENCE(docs/cleanroom/specs/post-edit-format.md §2): the lookup walked `PATH` for every
 // file checked; the first hit is kept for the life of the process.
-fn git_binary(cwd: &Path) -> Option<&'static Path> {
+fn git_binary() -> Option<&'static Path> {
     static GIT: OnceLock<PathBuf> = OnceLock::new();
     if let Some(git) = GIT.get() {
         return Some(git.as_path());
     }
-    let git = Host::default().resolve_binary(cwd, "git")?;
+    let git = Host::resolve_on_process_path("git")?;
     Some(GIT.get_or_init(|| git).as_path())
 }
 
-/// One `git check-ignore --stdin -z` run over `files`, relative to `cwd`: the files git lists as
-/// ignored. `None` when git gave no answer for the whole batch: it refused it (a file outside the
-/// work tree, behind a symlink or in a submodule, or no repository), failed or timed out.
-async fn check_ignore(
-    host: &Host,
-    git: &Path,
-    cwd: &Path,
-    files: &[PathBuf],
-) -> Option<HashSet<PathBuf>> {
+/// What one batch `git check-ignore` run answered.
+enum IgnoreAnswer {
+    /// Git answered for the batch: the files among it that git ignores.
+    Answered(HashSet<PathBuf>),
+    /// Git refused the batch (a file it cannot place, or a path it was not given): asking about
+    /// each file alone can still get an answer.
+    Refused,
+    /// Git gave no answer at all (it could not be spawned, timed out or ended on a signal):
+    /// asking again per file would only repeat the failure.
+    Unavailable,
+}
+
+/// One `git check-ignore --stdin -z` run over `files`, relative to `cwd`.
+async fn check_ignore(host: &Host, git: &Path, cwd: &Path, files: &[PathBuf]) -> IgnoreAnswer {
     let args: Vec<OsString> = vec!["check-ignore".into(), "--stdin".into(), "-z".into()];
     let mut input = Vec::new();
     for file in files {
         input.extend_from_slice(file.as_os_str().as_encoded_bytes());
         input.push(0);
     }
-    let (code, output) = host
+    let Some((code, output)) = host
         .run_with_input(git, &args, cwd, input, GIT_TIMEOUT)
-        .await?;
+        .await
+    else {
+        return IgnoreAnswer::Unavailable;
+    };
     // Exit 0: some file is ignored, 1: none is; anything else is no answer.
     if !matches!(code, 0 | 1) {
-        return None;
+        return IgnoreAnswer::Refused;
     }
     let listed: HashSet<&[u8]> = output
         .split(|byte| *byte == 0)
@@ -132,13 +140,16 @@ async fn check_ignore(
         .map(|file| file.as_os_str().as_encoded_bytes())
         .collect();
     // git lists the paths exactly as it was given them; anything else is not an answer either.
-    listed.is_subset(&known).then(|| {
+    if !listed.is_subset(&known) {
+        return IgnoreAnswer::Refused;
+    }
+    IgnoreAnswer::Answered(
         files
             .iter()
             .filter(|file| listed.contains(file.as_os_str().as_encoded_bytes()))
             .cloned()
-            .collect()
-    })
+            .collect(),
+    )
 }
 
 /// The files among `files` that git ignores (`git check-ignore` relative to `cwd`); any git
@@ -146,18 +157,29 @@ async fn check_ignore(
 // PERF-DIVERGENCE(docs/cleanroom/specs/post-edit-format.md §2): one `git check-ignore` process per
 // file; this port asks about all files of the call in one process.
 async fn git_ignored(host: &Host, cwd: &Path, files: &[PathBuf]) -> HashSet<PathBuf> {
-    let Some(git) = git_binary(cwd) else {
+    let Some(git) = git_binary() else {
         return HashSet::new();
     };
-    if let Some(ignored) = check_ignore(host, git, cwd, files).await {
-        return ignored;
+    // Two spellings of one path are one file to git.
+    let mut seen = HashSet::new();
+    let files: Vec<PathBuf> = files
+        .iter()
+        .filter(|file| seen.insert(file.to_path_buf()))
+        .cloned()
+        .collect();
+    match check_ignore(host, git, cwd, &files).await {
+        IgnoreAnswer::Answered(ignored) => return ignored,
+        IgnoreAnswer::Unavailable => return HashSet::new(),
+        IgnoreAnswer::Refused => {}
     }
     // Git refuses a whole batch for one file it cannot place, so with several files each is asked
     // about alone, as before the batching, and keeps its own answer.
     let mut ignored = HashSet::new();
     if files.len() > 1 {
-        for file in files {
-            if let Some(found) = check_ignore(host, git, cwd, std::slice::from_ref(file)).await {
+        for file in &files {
+            if let IgnoreAnswer::Answered(found) =
+                check_ignore(host, git, cwd, std::slice::from_ref(file)).await
+            {
                 ignored.extend(found);
             }
         }

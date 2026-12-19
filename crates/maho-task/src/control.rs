@@ -694,6 +694,7 @@ pub type DeliverFn =
 pub struct DelegatedInbox {
     endpoint: DelegatedEndpoint,
     stop: Arc<AtomicBool>,
+    wake: maho_gateway::InboxWaker,
 }
 
 impl std::fmt::Debug for DelegatedInbox {
@@ -722,6 +723,7 @@ impl DelegatedInbox {
         let flag = Arc::clone(&stop);
         let session = session_id.to_owned();
         let wake = maho_gateway::InboxWake::watch(&store.inbox_dir(session_id));
+        let waker = wake.waker();
         let handle = tokio::runtime::Handle::try_current().ok();
         let _poller = std::thread::Builder::new()
             .name("mhc-task-inbox".into())
@@ -735,7 +737,11 @@ impl DelegatedInbox {
                     wake.wait(poll);
                 }
             })?;
-        Ok(Self { endpoint, stop })
+        Ok(Self {
+            endpoint,
+            stop,
+            wake: waker,
+        })
     }
 
     pub fn endpoint(&self) -> &DelegatedEndpoint {
@@ -746,5 +752,6 @@ impl DelegatedInbox {
 impl Drop for DelegatedInbox {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.wake.wake();
     }
 }

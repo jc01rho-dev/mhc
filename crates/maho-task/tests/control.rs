@@ -402,6 +402,18 @@ async fn delegated_inbox_drains_a_delivery_before_a_long_poll_elapses() {
         .expect("delivered in time")
         .expect("channel open");
     assert_eq!(message.custom_type, maho_gateway::DELIVERY_TYPE);
+    // The first pass is behind us: the loop only starts another pass after its wait returns, so a
+    // second delivery proves the wait ended before the one-hour fallback.
+    steer
+        .steer("child-wake", "parent", "hello again")
+        .expect("live channel");
+    let (second, _options) = tokio::time::timeout(LIMIT, rx.recv())
+        .await
+        .expect("second delivered in time")
+        .expect("channel open");
+    assert_eq!(second.custom_type, maho_gateway::DELIVERY_TYPE);
+    let details = second.details.expect("details");
+    assert_eq!(details["display_text"], json!("hello again"));
     drop(inbox);
 }
 

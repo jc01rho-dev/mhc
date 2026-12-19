@@ -242,6 +242,25 @@ fn the_inbox_wake_returns_on_a_delivery_before_the_fallback() {
         .expect("woken by the delivery, not the fallback");
 }
 
+/// A waker ends a wait at once, so a stopping receiver loop does not wait out its fallback.
+#[test]
+fn the_inbox_waker_ends_a_wait_before_the_fallback() {
+    let (_dir, store) = store();
+    store
+        .register(&endpoint("wake0002", None, "1"))
+        .expect("register");
+    let wake = InboxWake::watch(&store.inbox_dir("wake0002"));
+    let waker = wake.waker();
+    let (done, woke) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        wake.wait(Duration::from_secs(3600));
+        done.send(()).expect("wake");
+    });
+    waker.wake();
+    woke.recv_timeout(Duration::from_secs(10))
+        .expect("woken by the waker, not the fallback");
+}
+
 fn caller(hop: u32) -> Caller {
     Caller {
         session_id: "self0001".into(),

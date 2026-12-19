@@ -112,7 +112,23 @@ impl Receiver {
 // pass runs sooner and the interval only bounds how long a missed event waits.
 pub struct InboxWake {
     events: mpsc::Receiver<()>,
+    waker: InboxWaker,
     watcher: Option<notify::RecommendedWatcher>,
+}
+
+/// Ends an [`InboxWake::wait`] from outside the waiting thread, as if the inbox had changed.
+#[derive(Clone)]
+pub struct InboxWaker {
+    wake: mpsc::SyncSender<()>,
+}
+
+impl InboxWaker {
+    /// Ends a wait in progress at once; a wait that starts afterwards still waits for the next
+    /// wake or its fallback.
+    pub fn wake(&self) {
+        // One queued wake already ends the current wait, so a full channel needs no second token.
+        let _ = self.wake.try_send(());
+    }
 }
 
 impl std::fmt::Debug for InboxWake {
@@ -125,39 +141,47 @@ impl std::fmt::Debug for InboxWake {
 
 impl InboxWake {
     /// Watches `dir` (an existing inbox). Events after this returns wake [`InboxWake::wait`];
-    /// without a watcher every wait lasts the full fallback interval.
+    /// without a watcher a wait lasts the full fallback interval unless [`InboxWaker::wake`] ends
+    /// it.
     pub fn watch(dir: &Path) -> Self {
         use notify::Watcher;
-        let (wake, events) = mpsc::channel();
+        let (wake, events) = mpsc::sync_channel(1);
+        let waker = InboxWaker { wake: wake.clone() };
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             // The pass's own reads and removals are not new deliveries.
             if matches!(&event, Ok(event) if event.kind.is_access() || event.kind.is_remove()) {
                 return;
             }
-            // A closed channel only means the waiting loop is gone.
-            let _ = wake.send(());
+            // One queued wake already ends the wait; a closed channel means the loop is gone.
+            let _ = wake.try_send(());
         })
         .and_then(|mut watcher| {
             watcher.watch(dir, notify::RecursiveMode::NonRecursive)?;
             Ok(watcher)
         })
         .ok();
-        Self { events, watcher }
+        Self {
+            events,
+            waker,
+            watcher,
+        }
     }
 
-    /// Blocks until the inbox changes or `fallback` elapses; wakes queued meanwhile are coalesced
-    /// into the one pass that follows.
+    /// A handle that ends a wait in progress from any thread, so a stopping loop returns at once
+    /// instead of waiting out the fallback.
+    pub fn waker(&self) -> InboxWaker {
+        self.waker.clone()
+    }
+
+    /// Blocks until the inbox changes, the waker ends the wait, or `fallback` elapses; wakes
+    /// queued meanwhile are coalesced into the one pass that follows.
     pub fn wait(&self, fallback: Duration) {
-        if self.watcher.is_none() {
-            std::thread::sleep(fallback);
-            return;
-        }
         match self.events.recv_timeout(fallback) {
             Ok(()) => while self.events.try_recv().is_ok() {},
-            // The watcher's thread ended and dropped its sender: keep the fallback instead of
-            // spinning on a disconnected channel.
-            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(fallback),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+            // The sender lives in `self` for as long as the receiver does, so the channel never
+            // disconnects here; keep the fallback rather than spinning if it ever does.
+            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(fallback),
         }
     }
 }

@@ -1,7 +1,7 @@
 //! The `<builtin:gateway>` extension: endpoint registration and inbox polling for long-lived
 //! sessions, and the `session_list` / `session_send` tools.
 
-use crate::message::{InboxWake, Receiver};
+use crate::message::{InboxWake, InboxWaker, Receiver};
 use crate::settings::Settings;
 use crate::store::{Endpoint, Store, VERSION, now};
 use crate::tools::{self, Caller, LIST_TOOL, SEND_TOOL, ToolOutcome};
@@ -30,6 +30,7 @@ pub fn receives_in(mode: ExtensionMode) -> bool {
 struct Poller {
     session_id: String,
     stop: Arc<AtomicBool>,
+    wake: InboxWaker,
 }
 
 struct State {
@@ -60,6 +61,7 @@ impl State {
     fn stop(&self) {
         if let Some(poller) = lock(&self.poller).take() {
             poller.stop.store(true, Ordering::SeqCst);
+            poller.wake.wake();
             if let Some(store) = lock(&self.store).as_ref() {
                 store.unregister(&poller.session_id);
             }
@@ -87,14 +89,15 @@ impl State {
             return;
         }
         let stop = Arc::new(AtomicBool::new(false));
+        let wake = InboxWake::watch(&store.inbox_dir(&session_id));
         *lock(&self.poller) = Some(Poller {
             session_id: session_id.clone(),
             stop: Arc::clone(&stop),
+            wake: wake.waker(),
         });
         let sender = Arc::clone(&self.sender);
         let hop = Arc::clone(&self.hop);
         let interval = self.settings.poll;
-        let wake = InboxWake::watch(&store.inbox_dir(&session_id));
         let handle = tokio::runtime::Handle::try_current().ok();
         let spawned = std::thread::Builder::new()
             .name("mhc-gateway".into())
