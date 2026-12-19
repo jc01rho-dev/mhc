@@ -1195,11 +1195,18 @@ mod bridge_calls {
         let (e, _fake, pool) = granting_pool(&dir);
         let path = e.store().record_path(&pool);
         let mut scan = GrantScan::default();
+        // A stamp in the future (as clock skew produces) is never settled, so this record is
+        // deterministically outside the cache window instead of racing the 3 s one.
+        let unsettled = std::time::SystemTime::now() + Duration::from_secs(3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(unsettled)
+            .unwrap();
         assert!(scan.has_granting_pools(e.store()));
-        // A record written moments ago is not cached yet: same-stamp, same-length rewrites are
-        // re-parsed instead, so a change within the timestamp granularity is never missed. The
-        // stamp is restored after each rewrite so only the cache guard decides the answer.
-        let fresh = std::fs::metadata(&path).unwrap().modified().unwrap();
+        // A record that is not settled is re-read: a rewrite that leaves the stamp and the
+        // length alone is still seen, because nothing was cached for it.
         let length = std::fs::metadata(&path).unwrap().len() as usize;
         let original = std::fs::read(&path).unwrap();
         let mut hidden = e.store().load(&pool).unwrap().unwrap();
@@ -1212,7 +1219,7 @@ mod bridge_calls {
             .write(true)
             .open(&path)
             .unwrap()
-            .set_modified(fresh)
+            .set_modified(unsettled)
             .unwrap();
         assert!(
             !scan.has_granting_pools(e.store()),
@@ -1224,7 +1231,7 @@ mod bridge_calls {
             .write(true)
             .open(&path)
             .unwrap()
-            .set_modified(fresh)
+            .set_modified(unsettled)
             .unwrap();
         // A record last written long ago is answered from the cache on the next scan.
         let settled = std::time::SystemTime::now() - Duration::from_secs(3600);
