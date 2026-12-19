@@ -183,19 +183,19 @@ fn does_not_add_skip_thought_signature_validator_for_unsigned_google_gen_ai_tool
     assert_eq!(turn["parts"].as_array().expect("parts").len(), 2);
     assert_eq!(
         turn["parts"][0]["text"],
-        json!("[Tool Call: bash (id: call_1)]\nArguments: {\n  \"command\": \"echo hi\"\n}")
+        json!("Previously used bash (id: call_1) with input {\"command\":\"echo hi\"}.")
     );
     assert!(
         turn["parts"][1]["text"]
             .as_str()
             .expect("text call")
-            .contains("call_2")
+            .contains("Previously used bash (id: call_2)")
     );
     assert!(
         turn["parts"][1]["text"]
             .as_str()
             .expect("text call")
-            .contains("\"command\": \"ls -la\"")
+            .contains("\"command\":\"ls -la\"")
     );
     assert_eq!(
         contents[2]["parts"][0]["text"],
@@ -210,19 +210,6 @@ fn does_not_add_skip_thought_signature_validator_for_unsigned_google_gen_ai_tool
             .to_string()
             .contains("skip_thought_signature_validator")
     );
-
-    let historical: Vec<Value> = model_turn(&contents)["parts"]
-        .as_array()
-        .expect("parts is an array")
-        .iter()
-        .filter(|part| {
-            part["text"]
-                .as_str()
-                .is_some_and(|text| text.contains("Historical context"))
-        })
-        .cloned()
-        .collect();
-    assert!(historical.is_empty());
 }
 
 #[test]
@@ -239,19 +226,19 @@ fn does_not_add_skip_thought_signature_validator_for_unsigned_vertex_tool_calls(
     assert_eq!(turn["parts"].as_array().expect("parts").len(), 2);
     assert_eq!(
         turn["parts"][0]["text"],
-        json!("[Tool Call: bash (id: call_1)]\nArguments: {\n  \"command\": \"echo hi\"\n}")
+        json!("Previously used bash (id: call_1) with input {\"command\":\"echo hi\"}.")
     );
     assert!(
         turn["parts"][1]["text"]
             .as_str()
             .expect("text call")
-            .contains("call_2")
+            .contains("Previously used bash (id: call_2)")
     );
     assert!(
         turn["parts"][1]["text"]
             .as_str()
             .expect("text call")
-            .contains("\"command\": \"ls -la\"")
+            .contains("\"command\":\"ls -la\"")
     );
     assert_eq!(
         contents[2]["parts"][0]["text"],
@@ -368,7 +355,7 @@ fn replays_unsigned_tool_calls_and_their_results_as_text_for_vertex_gemini_3() {
     assert!(calls.iter().all(|part| part.get("functionCall").is_none()));
     assert_eq!(
         calls[0]["text"],
-        json!("[Tool Call: bash (id: call_1)]\nArguments: {\n  \"command\": \"echo hi\"\n}")
+        json!("Previously used bash (id: call_1) with input {\"command\":\"echo hi\"}.")
     );
     let results = parts(&contents, 2);
     assert!(
@@ -407,7 +394,7 @@ fn replays_same_model_unsigned_tool_calls_as_text_too() {
             .filter(|part| part["text"].as_str().is_some_and(|t| t.starts_with(prefix)))
             .count()
     };
-    assert_eq!(starts("[Tool Call: bash (id: call_"), 2);
+    assert_eq!(starts("Previously used bash (id: call_"), 2);
     assert_eq!(starts("[Tool Result: bash (id: call_"), 2);
 }
 
@@ -453,13 +440,13 @@ fn downgrades_step_to_text_when_the_signature_is_only_on_a_later_call() {
         turn["parts"][0]["text"]
             .as_str()
             .expect("text")
-            .contains("[Tool Call: bash (id: call_1)]")
+            .contains("Previously used bash (id: call_1)")
     );
     assert!(
         turn["parts"][1]["text"]
             .as_str()
             .expect("text")
-            .contains("[Tool Call: bash (id: call_2)]")
+            .contains("Previously used bash (id: call_2)")
     );
     assert_eq!(
         parts(&contents, 2)[0]["text"],
@@ -501,46 +488,92 @@ fn two_turns(model: &Model, boundary: Message) -> Value {
 }
 
 #[test]
-fn preserves_structured_replay_for_earlier_turns_and_only_downgrades_current_turn() {
-    let model = text_model("google-vertex", "google-vertex", "gemini-3-pro-preview");
-    let contents = two_turns(&model, user_text("turn 2 prompt"));
-    assert_eq!(contents[1]["role"], json!("model"));
-    assert_eq!(
-        contents[1]["parts"][0]["functionCall"],
-        json!({ "name": "bash", "args": { "command": "echo old" }, "id": "call_old" })
-    );
-    assert_eq!(
-        contents[2]["parts"][0]["functionResponse"],
-        json!({ "name": "bash", "response": { "output": "old output" }, "id": "call_old" })
-    );
-    assert_eq!(contents[3]["role"], json!("model"));
-    assert!(contents[3]["parts"][0].get("functionCall").is_none());
-    assert_eq!(
-        contents[3]["parts"][0]["text"],
-        json!("[Tool Call: bash (id: call_new)]\nArguments: {\n  \"command\": \"echo new\"\n}")
-    );
-    assert_eq!(contents[4]["role"], json!("user"));
-    assert_eq!(
-        contents[4]["parts"][0]["text"],
-        json!("[Tool Result: bash (id: call_new)]\nnew output")
-    );
+fn replays_historical_and_current_unsigned_tool_calls_as_text() {
+    // senpi#6369: a resumed session must not send unsigned functionCall parts in any turn.
+    for (api, provider, id) in [
+        ("google-generative-ai", "google", "gemini-4-neon"),
+        ("google-vertex", "google-vertex", "gemini-4-neon"),
+        (
+            "google-generative-ai",
+            "custom-google",
+            "google-gemini-4-neon",
+        ),
+    ] {
+        let model = text_model(api, provider, id);
+        let claude = text_model("anthropic-messages", "anthropic", "claude-opus-4-5");
+        let context = context(vec![
+            user_text("turn 1 prompt"),
+            assistant(
+                &claude,
+                vec![tool_call(
+                    "call_old",
+                    "bash",
+                    json!({ "command": "echo old" }),
+                )],
+                StopReason::ToolUse,
+            ),
+            tool_result("call_old", "bash", vec![text("old output")], false),
+            user_text("turn 2 prompt"),
+            assistant(
+                &claude,
+                vec![tool_call(
+                    "call_new",
+                    "bash",
+                    json!({ "command": "echo new" }),
+                )],
+                StopReason::ToolUse,
+            ),
+            tool_result("call_new", "bash", vec![text("new output")], false),
+        ]);
+        let contents = convert(&model, &context, None);
+        let all = all_parts(&contents);
+        assert!(
+            all.iter()
+                .all(|part| part.get("functionCall").is_none()
+                    && part.get("functionResponse").is_none()),
+            "{api} {id}"
+        );
+        assert_eq!(
+            contents[1]["parts"][0]["text"],
+            json!("Previously used bash (id: call_old) with input {\"command\":\"echo old\"}.")
+        );
+        assert_eq!(
+            contents[2]["parts"][0]["text"],
+            json!("[Tool Result: bash (id: call_old)]\nold output")
+        );
+        assert_eq!(
+            contents[3]["parts"][0]["text"],
+            json!("Previously used bash (id: call_new) with input {\"command\":\"echo new\"}.")
+        );
+        assert_eq!(
+            contents[4]["parts"][0]["text"],
+            json!("[Tool Result: bash (id: call_new)]\nnew output")
+        );
+        assert!(
+            !contents
+                .to_string()
+                .contains("skip_thought_signature_validator")
+        );
+    }
 }
 
 #[test]
 fn treats_an_image_only_user_message_as_the_turn_boundary() {
     let model = image_model("google-vertex", "google-vertex", "gemini-3-pro-preview");
     let contents = two_turns(&model, user_blocks(vec![image(FAKE_PNG, "image/png")]));
+    // Both sides of the image boundary are unsigned calls and replay as text.
     assert_eq!(
-        contents[1]["parts"][0]["functionCall"]["id"],
-        json!("call_old")
+        contents[1]["parts"][0]["text"],
+        json!("Previously used bash (id: call_old) with input {\"command\":\"echo old\"}.")
     );
+    assert!(contents[1]["parts"][0].get("functionCall").is_none());
     // The image folds into the tool-result user turn right after the earlier step.
     let current = 3;
     assert_eq!(contents[current]["role"], json!("model"));
     assert!(contents[current]["parts"][0].get("functionCall").is_none());
     assert_eq!(
         contents[current]["parts"][0]["text"],
-        json!("[Tool Call: bash (id: call_new)]\nArguments: {\n  \"command\": \"echo new\"\n}")
+        json!("Previously used bash (id: call_new) with input {\"command\":\"echo new\"}.")
     );
     let result = &contents[current + 1];
     assert_eq!(result["role"], json!("user"));
@@ -571,7 +604,7 @@ fn ignores_an_empty_user_message_when_locating_the_turn_boundary() {
         turn["parts"][0]["text"]
             .as_str()
             .expect("text")
-            .contains("[Tool Call: bash (id: call_1)]")
+            .contains("Previously used bash (id: call_1)")
     );
 }
 

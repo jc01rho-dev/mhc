@@ -36,7 +36,7 @@ fn process(
 
 fn compute(own_pid: u32, snapshot: &ProcessSnapshot, locks: &[BrainLock]) -> SelfSet {
     SelfSet::compute(&SelfSetInputs {
-        own_pid,
+        own_pid: Some(own_pid),
         snapshot,
         brain_locks: locks,
         brain_names: &[],
@@ -76,6 +76,29 @@ fn self_set_includes_sibling_engine_host_chain_and_tty() {
     let set = compute(100, &recycled, &[]);
     assert!(set.contains_pid(100) && !set.contains_pid(77));
     assert!(!set.is_empty(), "the engine-computed set is never empty");
+}
+
+#[test]
+fn no_own_pid_means_no_baseline_chain() {
+    let snapshot = ProcessSnapshot {
+        processes: vec![process(50, 1, 20, "omo-computer-engine", None, None, false)],
+        tty_owners: Vec::new(),
+    };
+    let set = SelfSet::compute(&SelfSetInputs {
+        own_pid: None,
+        snapshot: &snapshot,
+        brain_locks: &[],
+        brain_names: &[],
+        additions: &HostAdditions::default(),
+    });
+    assert!(
+        !set.contains_pid(std::process::id()),
+        "the real pid enters no baseline"
+    );
+    assert!(
+        set.contains_pid(50),
+        "a named sibling engine is still a member"
+    );
 }
 
 #[derive(Deserialize)]

@@ -281,7 +281,7 @@ fn metis_uses_fable_5_2_max_then_fable_5_1_max_then_opus_5_5_max_then_kimi_k3_1_
 }
 
 #[test]
-fn momus_leads_with_native_gpt_6_2_astra_xhigh_then_high_then_opus_with_no_gpt_6_astra_rung() {
+fn momus_leads_with_native_gpt_6_3_astra_xhigh_then_high_then_opus_with_no_gpt_6_astra_rung() {
     let chain = chain("momus");
 
     assert!(chain.len() > 1);
@@ -289,12 +289,28 @@ fn momus_leads_with_native_gpt_6_2_astra_xhigh_then_high_then_opus_with_no_gpt_6
         chain[0],
         entry(
             &["openai", "chatgpt-subscription"],
-            "gpt-6.2-astra",
+            "gpt-6.3-astra",
             Some("xhigh")
         )
     );
     assert_eq!(
         chain[1],
+        entry(
+            &["openai", "chatgpt-subscription"],
+            "gpt-6.2-astra",
+            Some("xhigh")
+        )
+    );
+    assert_eq!(
+        chain[2],
+        entry(
+            &["openai", "chatgpt-subscription", "opencode"],
+            "gpt-6.3-astra",
+            Some("high")
+        )
+    );
+    assert_eq!(
+        chain[3],
         entry(
             &["openai", "chatgpt-subscription", "opencode"],
             "gpt-6.2-astra",
@@ -302,7 +318,7 @@ fn momus_leads_with_native_gpt_6_2_astra_xhigh_then_high_then_opus_with_no_gpt_6
         )
     );
     assert_eq!(
-        chain[2],
+        chain[4],
         entry(
             &["anthropic", "github-copilot", "opencode"],
             "claude-opus-5-5",
@@ -310,7 +326,7 @@ fn momus_leads_with_native_gpt_6_2_astra_xhigh_then_high_then_opus_with_no_gpt_6
         )
     );
     assert_eq!(
-        chain[3],
+        chain[5],
         entry(
             &["google", "google-vertex", "opencode"],
             "gemini-4-argon",
@@ -318,15 +334,15 @@ fn momus_leads_with_native_gpt_6_2_astra_xhigh_then_high_then_opus_with_no_gpt_6
         )
     );
     assert_eq!(
-        chain[4],
+        chain[6],
         entry(
             &["google", "github-copilot", "opencode"],
             "gemini-3.1-pro",
             Some("high")
         )
     );
-    assert_eq!(chain[5], entry(&["opencode-go"], "glm-5.2", None));
-    assert_eq!(chain.len(), 6);
+    assert_eq!(chain[7], entry(&["opencode-go"], "glm-5.2", None));
+    assert_eq!(chain.len(), 8);
     assert!(chain.iter().all(|entry| entry.model != "gpt-6-astra"));
     assert!(
         chain
@@ -470,61 +486,51 @@ fn writing_only_activates_when_one_of_its_own_chain_models_is_available() {
 }
 
 #[test]
-fn deep_gpt_lanes_run_one_exact_rung_each_and_require_it() {
+fn deep_gpt_lanes_keep_gpt_6_2_astra_behind_the_latest_and_require_one() {
     for (category, providers, model, variant) in [
         (
             "ultrabrain",
             &["openai", "chatgpt-subscription", "opencode"][..],
-            "gpt-6.2-astra",
+            "gpt-6.3-astra",
             "max",
         ),
         (
-            "deep-high",
+            "deep",
             &["openai", "chatgpt-subscription", "opencode"][..],
-            "gpt-6.2-astra",
-            "high",
-        ),
-        (
-            "deep-low",
-            &["openai", "chatgpt-subscription"][..],
-            "gpt-6.2-sol",
+            "gpt-6.3-astra",
             "medium",
         ),
     ] {
         let requirement = &CATEGORY_MODEL_REQUIREMENTS[category];
-        assert_eq!(
-            requirement.fallback_chain,
-            vec![entry(providers, model, Some(variant))],
-            "{category}"
-        );
+        // The Astra lanes run the latest Astra first and the kept GPT-6.2 Astra rung behind it.
+        let expected_chain = vec![
+            entry(providers, model, Some(variant)),
+            entry(providers, "gpt-6.2-astra", Some(variant)),
+        ];
+        assert_eq!(requirement.fallback_chain, expected_chain, "{category}");
         assert_eq!(requirement.requires_any_model, Some(true), "{category}");
     }
 }
 
 #[test]
-fn visual_engineering_starts_with_argon_low() {
+fn visual_engineering_starts_with_fable_5_2_max() {
     assert_eq!(
         CATEGORY_MODEL_REQUIREMENTS["visual-engineering"]
             .fallback_chain
             .first(),
         Some(&entry(
-            &["google", "google-vertex", "opencode"],
-            "gemini-4-argon",
-            Some("low")
+            &["anthropic", "anthropic-api", "github-copilot", "opencode"],
+            "claude-fable-5-2",
+            Some("max")
         ))
     );
 }
 
 #[test]
-fn visual_engineering_follows_the_approved_6_rung_chain() {
+fn visual_engineering_follows_the_approved_5_rung_chain() {
     assert_eq!(
         CATEGORY_MODEL_REQUIREMENTS["visual-engineering"].fallback_chain,
         vec![
-            entry(
-                &["google", "google-vertex", "opencode"],
-                "gemini-4-argon",
-                Some("low")
-            ),
             entry(
                 &["anthropic", "anthropic-api", "github-copilot", "opencode"],
                 "claude-fable-5-2",
@@ -721,12 +727,8 @@ fn writing_leads_with_argon_low_then_opus_without_fable() {
 }
 
 #[test]
-fn deep_lanes_and_artistry_no_longer_hard_require_primary_models() {
-    assert_eq!(CATEGORY_MODEL_REQUIREMENTS["deep-low"].requires_model, None);
-    assert_eq!(
-        CATEGORY_MODEL_REQUIREMENTS["deep-high"].requires_model,
-        None
-    );
+fn deep_and_artistry_no_longer_hard_require_primary_models() {
+    assert_eq!(CATEGORY_MODEL_REQUIREMENTS["deep"].requires_model, None);
     assert_eq!(CATEGORY_MODEL_REQUIREMENTS["artistry"].requires_model, None);
 }
 
@@ -748,11 +750,10 @@ const EXPECTED_AGENTS: [&str; 11] = [
     "sisyphus-junior",
 ];
 
-const EXPECTED_CATEGORIES: [&str; 9] = [
+const EXPECTED_CATEGORIES: [&str; 8] = [
     "visual-engineering",
     "ultrabrain",
-    "deep-low",
-    "deep-high",
+    "deep",
     "artistry",
     "quick",
     "unspecified-low",

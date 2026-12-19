@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use indexmap::IndexMap;
 
 use super::gpt_6_2_entries::GPT_6_2_MODEL_CAPABILITIES;
+use super::gpt_6_3_entries::GPT_6_3_MODEL_CAPABILITIES;
 use super::types::ModelCapabilitiesSnapshotEntry;
 use super::types::SnapshotLimit;
 use super::types::SnapshotModalities;
@@ -17,6 +18,7 @@ pub static SUPPLEMENTAL_MODEL_CAPABILITIES: LazyLock<
     IndexMap<String, ModelCapabilitiesSnapshotEntry>,
 > = LazyLock::new(|| {
     let mut entries = GPT_6_2_MODEL_CAPABILITIES.clone();
+    entries.extend(GPT_6_3_MODEL_CAPABILITIES.clone());
     entries.extend([
         (
             "kimi-k3".to_string(),

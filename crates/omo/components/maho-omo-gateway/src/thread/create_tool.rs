@@ -44,7 +44,7 @@ async fn fresh_call(options: &ThreadToolsOptions) -> Result<ThreadCall, String> 
     let host = options
         .host
         .clone()
-        .ok_or_else(|| "host_unavailable:".to_owned())?;
+        .ok_or_else(|| "device_unavailable:".to_owned())?;
     let view = host.list_view().await?;
     let now = rfc3339(options.store.now());
     let book = book_of(&view, &[], &now);
@@ -232,7 +232,7 @@ impl CreateSurface for ToolCreateSurface {
                     .and_then(RemoteControlLocator::remote_surface)
                 else {
                     return Ok(error_json(thread_tool_failure(
-                        "host_unavailable",
+                        "device_unavailable",
                         "Remote thread surface is not available to deliver the prompt.",
                         "Retry when the remote surface is configured.",
                         Some(json!({ "device": device })),

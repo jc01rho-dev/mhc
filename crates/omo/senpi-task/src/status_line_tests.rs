@@ -170,10 +170,10 @@ fn simultaneous_agent_and_category_are_both_rendered() {
     assert_eq!(
         target(StatusTargetInput {
             agent_type: Some("oracle"),
-            category: Some("deep-high"),
+            category: Some("deep"),
             ..StatusTargetInput::default()
         }),
-        Some("agent:oracle→category:deep-high".to_string())
+        Some("agent:oracle→category:deep".to_string())
     );
 }
 

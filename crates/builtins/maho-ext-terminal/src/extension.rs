@@ -2,8 +2,8 @@ pub use crate::extension_state::monitor_state_payload;
 #[cfg(test)]
 use crate::extension_state::remove_ended_monitor_state_dir;
 use crate::extension_state::{
-    Backgrounds, Lifecycle, bind_monitor_events, manifest_now_ms, publish_backgrounds,
-    send_completion_notice,
+    Backgrounds, FirstMonitorSync, Lifecycle, bind_monitor_events, manifest_now_ms,
+    publish_backgrounds, send_completion_notice,
 };
 use crate::manager::TerminalManager;
 use crate::tools::{
@@ -766,6 +766,15 @@ async fn stop_waiting(keeper: &Arc<Mutex<Option<crate::lease_keeper::LeaseKeeper
 
 impl Extension for TerminalExtension {
     fn register(&self, api: &mut ExtensionApi) {
+        self.register_with_first_sync(api);
+    }
+}
+
+impl TerminalExtension {
+    /// [`Extension::register`] that hands back the completion signal of the telemetry handler's
+    /// first manifest sync, so a test waits for that task instead of guessing how many scheduler
+    /// turns it needs.
+    pub fn register_with_first_sync(&self, api: &mut ExtensionApi) -> FirstMonitorSync {
         // The session cwd the child placement reads, set by the first session-start handler.
         let session_cwd: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
         let manager = Arc::new(Mutex::new(TerminalManager::default()));
@@ -1021,6 +1030,8 @@ impl Extension for TerminalExtension {
         let telemetry_sender = sender.clone();
         let start_telemetry = telemetry_task.clone();
         let telemetry_lifecycle = state_lifecycle.clone();
+        let first_sync = FirstMonitorSync::default();
+        let telemetry_first_sync = first_sync.clone();
         let telemetry_delivery = completion_delivery.clone();
         api.on(
             EventKind::SessionStart,
@@ -1029,6 +1040,7 @@ impl Extension for TerminalExtension {
                 let sender = telemetry_sender.clone();
                 let task = start_telemetry.clone();
                 let lifecycle = telemetry_lifecycle.clone();
+                let first_sync = telemetry_first_sync.clone();
                 let delivery = telemetry_delivery.clone();
                 Box::pin(async move {
                     let mut task = task
@@ -1045,6 +1057,7 @@ impl Extension for TerminalExtension {
                         sender,
                         lifecycle,
                         delivery,
+                        Some(first_sync.arm()),
                     ));
                     Ok(EventResult::None)
                 })
@@ -2205,6 +2218,7 @@ impl Extension for TerminalExtension {
             }
             Ok(EventResult::None)
         })}));
+        first_sync
     }
 }
 #[cfg(test)]
@@ -2485,6 +2499,7 @@ mod tests {
             api,
             Arc::new(tokio::sync::Mutex::new(None)),
             Arc::default(),
+            None,
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (_, initial) = events.recv().await.unwrap();
@@ -4168,6 +4183,7 @@ mod persistence_tests {
             api,
             Arc::new(tokio::sync::Mutex::new(None)),
             Arc::default(),
+            None,
         );
         let (id, monitor_id) = registry
             .register_persistent_file(

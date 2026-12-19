@@ -2002,7 +2002,7 @@ async fn context_clones_and_isolates_original_messages() {
     }))];
     assert!(
         runner(vec![extension("a", EventKind::Context, handler)])
-            .emit_context(&messages, &[], None)
+            .emit_context(&messages, ContextEntryIds::default(), None)
             .await
             .unwrap()
             .is_empty()
@@ -2046,7 +2046,7 @@ async fn owned_context_readonly_declaration_reuses_allocation() {
     let messages = vec![user("original")];
     let allocation = (messages.as_ptr(), messages.capacity());
     let result = runner(vec![context_with_mutation_option(handler, Some(false))])
-        .emit_context_owned(messages, &[], None)
+        .emit_context_owned(messages, ContextEntryIds::default(), None)
         .await
         .unwrap();
     assert_eq!((result.as_ptr(), result.capacity()), allocation);
@@ -2071,7 +2071,7 @@ async fn owned_context_mutating_declaration_preserves_fallback() {
         context(),
     );
     let result = runner
-        .emit_context_owned(input, &[], None)
+        .emit_context_owned(input, ContextEntryIds::default(), None)
         .await
         .unwrap_err();
     assert_eq!(result.messages, expected);
@@ -2096,7 +2096,7 @@ async fn owned_context_missing_declaration_preserves_fallback() {
         context(),
     );
     let result = runner
-        .emit_context_owned(input, &[], None)
+        .emit_context_owned(input, ContextEntryIds::default(), None)
         .await
         .unwrap_err();
     assert_eq!(result.messages, expected);
@@ -2115,7 +2115,7 @@ async fn borrowed_context_entrypoint_keeps_readonly_input_isolated() {
     let input = vec![user("original")];
     assert!(
         runner(vec![context_with_mutation_option(handler, Some(false))])
-            .emit_context(&input, &[], None)
+            .emit_context(&input, ContextEntryIds::default(), None)
             .await
             .unwrap()
             .is_empty()
@@ -2152,10 +2152,15 @@ async fn context_entry_ids_drop_for_replaced_messages() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let captured = seen.clone();
     let observe: ExtensionHandler = Arc::new(move |event, _| {
-        let ExtensionEvent::Context { entry_ids, .. } = event else {
+        let ExtensionEvent::Context {
+            messages,
+            entry_ids,
+            ..
+        } = event
+        else {
             panic!()
         };
-        *captured.lock().unwrap() = entry_ids.clone();
+        *captured.lock().unwrap() = entry_ids.get(messages).to_vec();
         Box::pin(async { Ok(EventResult::None) })
     });
     runner(vec![
@@ -2164,17 +2169,115 @@ async fn context_entry_ids_drop_for_replaced_messages() {
     ])
     .emit_context(
         &[user("one"), user("two")],
-        &[Some("e1".into()), Some("e2".into())],
+        ContextEntryIds::new(vec![Some("e1".into()), Some("e2".into())]),
         None,
     )
     .await
     .unwrap();
     assert_eq!(*seen.lock().unwrap(), vec![None, Some("e2".to_owned())]);
 }
+/// The old dispatch stamped every message before the first handler and dropped a stamp at each
+/// replacement whose message changed; a lazy source read after the replacements must agree.
+#[tokio::test]
+async fn lazy_context_entry_ids_match_eager_stamps_and_run_only_when_read() {
+    let user = |text: &str, timestamp: i64| {
+        AgentMessage::Llm(Message::User(UserMessage {
+            content: UserContent::Text(text.into()),
+            timestamp,
+            client_message_id: None,
+        }))
+    };
+    let original = vec![user("one", 1), user("two", 2), user("three", 3)];
+    let stamps = vec![Some("e1".to_owned()), None, Some("e3".to_owned())];
+    let steps = [
+        vec![
+            user("one", 1),
+            user("two", 2),
+            user("changed", 3),
+            user("four", 4),
+        ],
+        vec![user("one", 1), user("two", 2), user("three", 3)],
+    ];
+    let mut eager = stamps.clone();
+    let mut previous = original.clone();
+    for next in &steps {
+        eager = next
+            .iter()
+            .enumerate()
+            .map(|(index, message)| {
+                eager
+                    .get(index)
+                    .cloned()
+                    .flatten()
+                    .filter(|_| previous.get(index) == Some(message))
+            })
+            .collect();
+        previous = next.clone();
+    }
+    assert_eq!(eager, [Some("e1".to_owned()), None, None]);
+    let replacer = |next: Vec<AgentMessage>| -> ExtensionHandler {
+        Arc::new(move |_, _| {
+            let next = next.clone();
+            Box::pin(async move {
+                Ok(EventResult::Context {
+                    messages: Some(next),
+                })
+            })
+        })
+    };
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let source = |calls: Arc<std::sync::atomic::AtomicUsize>| {
+        let (original, stamps) = (original.clone(), stamps.clone());
+        ContextEntryIds::lazy(Arc::new(move |messages: &[AgentMessage]| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(messages, original.as_slice());
+            stamps.clone()
+        }))
+    };
+    runner(vec![
+        extension("a", EventKind::Context, replacer(steps[0].clone())),
+        extension("b", EventKind::Context, replacer(steps[1].clone())),
+    ])
+    .emit_context(&original, source(calls.clone()), None)
+    .await
+    .unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    let observe: ExtensionHandler = Arc::new(move |event, _| {
+        let ExtensionEvent::Context {
+            messages,
+            entry_ids,
+            ..
+        } = event
+        else {
+            panic!()
+        };
+        captured
+            .lock()
+            .unwrap()
+            .push(entry_ids.get(messages).to_vec());
+        Box::pin(async { Ok(EventResult::None) })
+    });
+    runner(vec![
+        extension("a", EventKind::Context, replacer(steps[0].clone())),
+        extension("b", EventKind::Context, replacer(steps[1].clone())),
+        extension("c", EventKind::Context, observe.clone()),
+        extension("d", EventKind::Context, observe),
+    ])
+    .emit_context(&original, source(calls.clone()), None)
+    .await
+    .unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(*seen.lock().unwrap(), vec![eager.clone(), eager]);
+}
 #[tokio::test]
 async fn context_excludes_originating_extension() {
     let mut runner = runner(vec![extension("a", EventKind::Context, failure())]);
-    runner.emit_context(&[], &[], Some("a")).await.unwrap();
+    runner
+        .emit_context(&[], ContextEntryIds::default(), Some("a"))
+        .await
+        .unwrap();
     assert!(runner.errors.is_empty());
 }
 #[tokio::test]
@@ -2576,7 +2679,7 @@ async fn invalidated_empty_dispatch_and_handled_input_reject_stale_results() {
     empty.invalidate("stale");
     assert_eq!(
         empty
-            .emit_context(&[], &[], None)
+            .emit_context(&[], ContextEntryIds::default(), None)
             .await
             .unwrap_err()
             .message,
@@ -7408,5 +7511,193 @@ async fn tool_hook_targets_skip_unrelated_calls_without_context_or_lifecycle_eve
             .filter(|path| *path == "targeted")
             .count(),
         2
+    );
+}
+
+/// A host session that records each overridden read it answers. Its copying reads panic, so a
+/// wrapper that falls back to a trait default (which copies `get_entries()` / `get_branch()`)
+/// fails the test instead of silently answering from the copy.
+#[derive(Default)]
+struct ForwardProbe {
+    calls: Mutex<Vec<&'static str>>,
+}
+impl ForwardProbe {
+    fn hit(&self, name: &'static str) {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(name);
+    }
+}
+impl ToolSessionManager for ForwardProbe {
+    fn session_id(&self) -> &str {
+        self.hit("session_id");
+        "probe"
+    }
+    fn session_file(&self) -> Option<&Path> {
+        self.hit("session_file");
+        None
+    }
+}
+impl SessionManager for ForwardProbe {
+    fn get_session_dir(&self) -> Option<std::path::PathBuf> {
+        self.hit("get_session_dir");
+        None
+    }
+    fn is_spawned_child(&self) -> bool {
+        self.hit("is_spawned_child");
+        false
+    }
+    fn get_entries(&self) -> Vec<SessionEntry> {
+        panic!("get_entries copied the whole history")
+    }
+    fn get_entries_of_kinds(&self, _: &[&str]) -> Vec<SessionEntry> {
+        self.hit("get_entries_of_kinds");
+        Vec::new()
+    }
+    fn for_each_entry(&self, _: &mut dyn FnMut(SessionEntry)) {
+        self.hit("for_each_entry");
+    }
+    fn build_context_messages(&self) -> Option<Vec<JsonValue>> {
+        self.hit("build_context_messages");
+        Some(Vec::new())
+    }
+    fn get_branch(&self) -> Vec<SessionEntry> {
+        panic!("get_branch copied the whole branch")
+    }
+    fn has_entry(&self, _: &str) -> bool {
+        self.hit("has_entry");
+        true
+    }
+    fn reduce_history(
+        &self,
+        initial: JsonValue,
+        _: &mut dyn FnMut(JsonValue, &SessionEntry) -> JsonValue,
+    ) -> JsonValue {
+        self.hit("reduce_history");
+        initial
+    }
+    fn reduce_history_memoized(
+        &self,
+        _: usize,
+        initial: fn() -> JsonValue,
+        _: fn(&mut JsonValue, &JsonValue),
+    ) -> JsonValue {
+        self.hit("reduce_history_memoized");
+        initial()
+    }
+    fn get_usage_totals(&self) -> Option<JsonValue> {
+        self.hit("get_usage_totals");
+        Some(JsonValue::Null)
+    }
+    fn get_branch_tail(
+        &self,
+        _: usize,
+        _: &mut dyn FnMut(&JsonValue) -> bool,
+    ) -> (usize, Vec<SessionEntry>) {
+        self.hit("get_branch_tail");
+        (7, Vec::new())
+    }
+    fn visit_branch_unmaterialized(&self, _: &mut dyn FnMut(&JsonValue)) {
+        self.hit("visit_branch_unmaterialized");
+    }
+    fn get_context_agent_messages(&self) -> Option<Vec<AgentMessage>> {
+        self.hit("get_context_agent_messages");
+        Some(Vec::new())
+    }
+    fn get_leaf_id(&self) -> Option<String> {
+        self.hit("get_leaf_id");
+        None
+    }
+    fn get_session_name(&self) -> Option<String> {
+        self.hit("get_session_name");
+        None
+    }
+    fn is_child_session(&self) -> bool {
+        self.hit("is_child_session");
+        false
+    }
+    fn fork_provenance(&self) -> Option<ForkProvenance> {
+        self.hit("fork_provenance");
+        None
+    }
+}
+
+/// `bind_context_actions` wraps every extension's `ctx.session_manager`; the wrapper must forward
+/// each overridable read to the host instead of answering it with a trait default that copies the
+/// whole history or branch.
+#[test]
+fn context_session_manager_forwards_every_overridable_read() {
+    let probe = Arc::new(ForwardProbe::default());
+    let mut ctx = context();
+    ctx.session_manager = probe.clone();
+    let mut runner = ExtensionRunner::new(
+        vec![],
+        ExtensionRuntime::default(),
+        EventBus::default(),
+        ctx,
+    );
+    runner
+        .bind_context_actions(Arc::new(ContextActions {
+            revision: std::sync::atomic::AtomicU64::new(0),
+            aborted: Mutex::new(None),
+            monitor: Mutex::new(None),
+            activity: Default::default(),
+        }))
+        .unwrap();
+    let session = runner.create_context().unwrap().session_manager;
+    probe.calls.lock().unwrap().clear();
+
+    assert_eq!(session.session_id(), "probe");
+    assert!(session.session_file().is_none());
+    assert!(session.get_session_dir().is_none());
+    assert!(!session.is_spawned_child());
+    assert!(session.get_entries_of_kinds(&["custom"]).is_empty());
+    session.for_each_entry(&mut |_| {});
+    assert_eq!(session.build_context_messages(), Some(Vec::new()));
+    assert!(session.has_entry("id"));
+    assert_eq!(
+        session.reduce_history(JsonValue::Bool(true), &mut |acc, _| acc),
+        JsonValue::Bool(true)
+    );
+    assert_eq!(
+        session.reduce_history_memoized(1, || JsonValue::Bool(true), |_, _| {}),
+        JsonValue::Bool(true)
+    );
+    assert_eq!(session.get_usage_totals(), Some(JsonValue::Null));
+    assert_eq!(session.get_branch_tail(0, &mut |_| true).0, 7);
+    session.visit_branch_unmaterialized(&mut |_| {});
+    assert!(
+        session
+            .get_context_agent_messages()
+            .is_some_and(|messages| messages.is_empty())
+    );
+    assert!(session.get_leaf_id().is_none());
+    assert!(session.get_session_name().is_none());
+    assert!(!session.is_child_session());
+    assert!(session.fork_provenance().is_none());
+
+    assert_eq!(
+        *probe.calls.lock().unwrap(),
+        [
+            "session_id",
+            "session_file",
+            "get_session_dir",
+            "is_spawned_child",
+            "get_entries_of_kinds",
+            "for_each_entry",
+            "build_context_messages",
+            "has_entry",
+            "reduce_history",
+            "reduce_history_memoized",
+            "get_usage_totals",
+            "get_branch_tail",
+            "visit_branch_unmaterialized",
+            "get_context_agent_messages",
+            "get_leaf_id",
+            "get_session_name",
+            "is_child_session",
+            "fork_provenance",
+        ]
     );
 }

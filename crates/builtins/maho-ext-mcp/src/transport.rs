@@ -365,34 +365,44 @@ pub async fn shutdown_mcp_transport(connection: &McpTransportConnection) -> Resu
     {
         task.abort();
     }
+    // senpi mcp transport.ts `shutdownMcpTransport`: upstream waits the fixed grace on every shutdown, including
+    // remote (HTTP) transports and ones never connected, which have no process to reap. Without a root pid the port
+    // waits only for the close itself, bounded by the same 500 ms (grace plus close wait)
+    // (lat-regress/mcp-close-grace).
     if let Some(client) = connection.client.get() {
-        let cleanup = async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if let Some(pid) = client.root_pid {
-                crate::process_tree::reap_process_tree(
-                    pid,
-                    Duration::from_millis(400),
-                    Duration::from_millis(500),
-                )
-                .await;
+        match client.root_pid {
+            None => {
+                tokio::time::timeout(Duration::from_millis(500), client.close())
+                    .await
+                    .unwrap_or(Ok(()))?;
             }
-        };
-        // Mirrors upstream: close runs concurrently, then is bounded to 400 ms after the reap (Promise.race).
-        let mut close = Box::pin(client.close());
-        tokio::pin!(cleanup);
-        let mut closed = None;
-        loop {
-            tokio::select! {result=&mut close,if closed.is_none()=>{closed=Some(result);},()=&mut cleanup=>break}
+            Some(pid) => {
+                let cleanup = async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    crate::process_tree::reap_process_tree(
+                        pid,
+                        Duration::from_millis(400),
+                        Duration::from_millis(500),
+                    )
+                    .await;
+                };
+                // Mirrors upstream: close runs concurrently, then is bounded to 400 ms after the reap
+                // (Promise.race).
+                let mut close = Box::pin(client.close());
+                tokio::pin!(cleanup);
+                let mut closed = None;
+                loop {
+                    tokio::select! {result=&mut close,if closed.is_none()=>{closed=Some(result);},()=&mut cleanup=>break}
+                }
+                let result = match closed {
+                    Some(result) => result,
+                    None => tokio::time::timeout(Duration::from_millis(400), close)
+                        .await
+                        .unwrap_or(Ok(())),
+                };
+                result?;
+            }
         }
-        let result = match closed {
-            Some(result) => result,
-            None => tokio::time::timeout(Duration::from_millis(400), close)
-                .await
-                .unwrap_or(Ok(())),
-        };
-        result?;
-    } else {
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     *shutdown = true;
     Ok(())
@@ -407,5 +417,116 @@ impl Drop for McpTransportConnection {
         {
             task.abort();
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    const CHILD: &str = "sleep";
+    const CHILD_ARG: &str = "600";
+
+    fn config() -> McpServerConfig {
+        McpServerConfig {
+            transport: Some(Transport::Stdio),
+            command: Some(CHILD.into()),
+            args: Some(vec![CHILD_ARG.into()]),
+            ..Default::default()
+        }
+    }
+
+    fn connection_for(server: &str, root: &std::path::Path) -> McpTransportConnection {
+        create_mcp_transport(
+            server,
+            &config(),
+            None,
+            Arc::new(Mutex::new(
+                McpLogger::new(server, root, None).expect("a temporary log directory"),
+            )),
+        )
+        .expect("a valid stdio transport config")
+    }
+
+    async fn materialize_client(server: &str, root: &std::path::Path) -> Arc<McpClient> {
+        let spec = McpTransportSpec::Stdio {
+            command: CHILD.into(),
+            args: vec![CHILD_ARG.into()],
+            cwd: None,
+            env: BTreeMap::new(),
+        };
+        McpClient::materialize(
+            server,
+            &spec,
+            Arc::new(Mutex::new(
+                McpLogger::new(server, root, None).expect("a temporary log directory"),
+            )),
+        )
+        .await
+        .expect("a sleeping stdio child")
+    }
+
+    // A stdio client whose root pid was cleared: shutdown takes the no-process branch, where close()
+    // (still waiting on the child) is capped at the 500 ms grace plus close wait.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_without_a_root_pid_caps_an_unresponsive_close_at_500_ms() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        // The client keeps Weak handles to itself (`this`, the stderr reader), so `Arc::get_mut` never
+        // succeeds; it still has a single strong owner, so take the value out to clear its root pid
+        // (close() does not go through `this`).
+        let mut client = Arc::into_inner(materialize_client("cap", root.path()).await)
+            .expect("the just-materialized client has a single strong owner");
+        let pid = client
+            .root_pid
+            .take()
+            .expect("a stdio client has a root pid");
+        let connection = connection_for("cap", root.path());
+        assert!(connection.client.set(Arc::new(client)).is_ok());
+        let started = tokio::time::Instant::now();
+        shutdown_mcp_transport(&connection)
+            .await
+            .expect("the capped close reports no error");
+        assert_eq!(started.elapsed(), Duration::from_millis(500));
+        tokio::time::resume();
+        crate::process_tree::reap_process_tree(
+            pid,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        )
+        .await;
+        // The capped close was dropped while it waited on the child, so the connection still owns the
+        // unwaited `Child`: the killed process stays a zombie, which answers a signal-0 probe. Closing
+        // again waits on that same child (stdin is already gone) and reaps it.
+        connection
+            .client
+            .get()
+            .expect("the connection keeps its client")
+            .close()
+            .await
+            .expect("the second close reaps the killed child");
+        assert!(!crate::process_tree::is_process_alive(pid).await);
+    }
+
+    // A stdio client keeps the 100 ms grace before the process tree is reaped.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_with_a_root_pid_keeps_the_100_ms_grace() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let client = materialize_client("grace", root.path()).await;
+        let pid = client.root_pid.expect("a stdio client has a root pid");
+        let connection = connection_for("grace", root.path());
+        assert!(connection.client.set(client).is_ok());
+        let started = tokio::time::Instant::now();
+        shutdown_mcp_transport(&connection)
+            .await
+            .expect("shutdown succeeds after the grace");
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        tokio::time::resume();
+        crate::process_tree::reap_process_tree(
+            pid,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(!crate::process_tree::is_process_alive(pid).await);
     }
 }

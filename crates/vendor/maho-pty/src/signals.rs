@@ -41,15 +41,24 @@ pub(crate) fn send_signal(
     _signal: i32,
     fallback: &mut dyn ChildKiller,
 ) -> PtyResult<()> {
+    send_signal_with(process_group, fallback, |pid| {
+        crate::process_tree_windows::terminate_process_tree(pid);
+    })
+}
+
+/// [`send_signal`] with the tree walk passed in, so a test can observe the order of the two steps.
+#[cfg(windows)]
+fn send_signal_with(
+    process_group: Option<i32>,
+    fallback: &mut dyn ChildKiller,
+    walk_tree: impl FnOnce(u32),
+) -> PtyResult<()> {
     // Terminate the whole tree, not just the direct child: descendants still attached to the
     // pseudoconsole keep its output pipe open, so the reader and the exit wait would block until
-    // they exit on their own (see process_tree_windows.rs).
-    if let Some(pid) = process_group.filter(|&pid| pid > 0) {
-        if crate::process_tree_windows::terminate_process_tree(pid as u32) {
-            return Ok(());
-        }
-    }
-    match fallback.kill() {
+    // they exit on their own (see process_tree_windows.rs). A forced stop signals the owned child
+    // first, inside the caller's grace, and only then walks the tree: the walk's queries can take
+    // seconds and must never delay the signal to the handle we own.
+    let forced = match fallback.kill() {
         Ok(()) => Ok(()),
         Err(err)
             if err.raw_os_error() == Some(5)
@@ -64,7 +73,11 @@ pub(crate) fn send_signal(
             Ok(())
         }
         Err(err) => Err(PtyError::from(err)),
+    };
+    if let Some(pid) = process_group.filter(|&pid| pid > 0) {
+        walk_tree(pid as u32);
     }
+    forced
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -130,4 +143,69 @@ pub fn process_alive(pid: u32) -> bool {
     // SAFETY: `handle` came from OpenProcess and is closed exactly once.
     unsafe { CloseHandle(handle) };
     queried != 0 && exit_code == STILL_ACTIVE
+}
+
+#[cfg(all(windows, test))]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    /// The steps of one stop, in the order they ran.
+    #[derive(Clone, Debug, Default)]
+    struct Steps(Arc<Mutex<Vec<&'static str>>>);
+
+    impl Steps {
+        fn push(&self, step: &'static str) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(step);
+        }
+
+        fn taken(&self) -> Vec<&'static str> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    /// A killer that records its kill among the steps.
+    #[derive(Debug)]
+    struct RecordingKiller(Steps);
+
+    impl ChildKiller for RecordingKiller {
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.0.push("child_kill");
+            Ok(())
+        }
+
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(Self(self.0.clone()))
+        }
+    }
+
+    #[test]
+    fn a_forced_stop_signals_the_owned_child_before_the_tree_walk() {
+        let steps = Steps::default();
+        let mut killer = RecordingKiller(steps.clone());
+        let walked = steps.clone();
+        send_signal_with(Some(4242), &mut killer, move |pid| {
+            assert_eq!(pid, 4242);
+            walked.push("tree_walk");
+        })
+        .expect("the owned child was signalled");
+        assert_eq!(steps.taken(), ["child_kill", "tree_walk"]);
+    }
+
+    #[test]
+    fn a_stop_without_a_process_id_only_signals_the_owned_child() {
+        let steps = Steps::default();
+        let mut killer = RecordingKiller(steps.clone());
+        let walked = steps.clone();
+        send_signal_with(Some(-1), &mut killer, move |_| walked.push("tree_walk"))
+            .expect("the owned child was signalled");
+        assert_eq!(steps.taken(), ["child_kill"]);
+    }
 }

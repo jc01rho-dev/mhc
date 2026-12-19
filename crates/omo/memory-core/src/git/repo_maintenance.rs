@@ -19,7 +19,6 @@ pub enum GitMaintenanceResult {
         packs_before: usize,
         packs_after: usize,
     },
-    IntervalSuppressed,
     Packed {
         loose_objects_before: usize,
         loose_objects_after: usize,
@@ -156,38 +155,6 @@ pub fn run_memory_repo_maintenance(
         loose_objects_before: loose_before,
         loose_objects_after: loose_after,
     })
-}
-
-pub fn maintain_repository(
-    repo: &Path,
-    stamp_key: &str,
-    now: u64,
-    interval_ms: u64,
-    options: &GitMaintenanceOptions,
-    cancelled: &AtomicBool,
-) -> Result<GitMaintenanceResult, GitMaintenanceError> {
-    let previous = match run_git(
-        repo,
-        &["config", "--local", "--get", stamp_key],
-        options.timeout_ms,
-        cancelled,
-        options.executable.as_deref(),
-    ) {
-        Ok(value) => value.trim().parse::<u64>().ok(),
-        Err(GitMaintenanceError::Command(_)) => None,
-        Err(error) => return Err(error),
-    };
-    if previous.is_some_and(|last| now.saturating_sub(last) < interval_ms) {
-        return Ok(GitMaintenanceResult::IntervalSuppressed);
-    }
-    run_git(
-        repo,
-        &["config", "--local", stamp_key, &now.to_string()],
-        options.timeout_ms,
-        cancelled,
-        options.executable.as_deref(),
-    )?;
-    run_memory_repo_maintenance(repo, options, cancelled)
 }
 
 fn count_objects(

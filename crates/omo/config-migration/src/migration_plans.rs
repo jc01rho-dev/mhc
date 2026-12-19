@@ -8,7 +8,7 @@ use omo_config_core::{
 };
 use serde_json::{Map, Value};
 
-use crate::category_deep_split::{CATEGORY_DEEP_SPLIT_MIGRATION_ID, transform_category_deep_split};
+use crate::category_deep_merge::{CATEGORY_DEEP_MERGE_MIGRATION_ID, transform_category_deep_merge};
 use crate::discovery::{
     CONFIG_JSONC_MIGRATION_ID, OPENCODE_CONFIG_MIGRATION_ID, discover_legacy_config_groups,
 };
@@ -256,16 +256,16 @@ fn reasoning_plan(target_path: String) -> LegacyConfigMigrationPlan {
 
 // Gated on content, unlike the reasoning plan: a config that never named a retired category is left
 // untouched - no backup, no journal, no `_migrations` marker - instead of being rewritten to itself.
-fn category_deep_split_plan(target_path: String) -> LegacyConfigMigrationPlan {
+fn category_deep_merge_plan(target_path: String) -> LegacyConfigMigrationPlan {
     let transform: LegacyConfigMigrationTransform = Rc::new(|loaded| {
         let value = loaded
             .first()
             .map(|source| source.value.clone())
             .unwrap_or(Value::Null);
-        Ok(transform_category_deep_split(&value))
+        Ok(transform_category_deep_merge(&value))
     });
     LegacyConfigMigrationPlan {
-        id: CATEGORY_DEEP_SPLIT_MIGRATION_ID.to_string(),
+        id: CATEGORY_DEEP_MERGE_MIGRATION_ID.to_string(),
         inspect: Rc::clone(&transform),
         mode: MigrationMode::ReplaceTarget,
         should_run: Some(Rc::new(has_legacy_category_names as fn(&Value) -> bool)),
@@ -426,7 +426,7 @@ pub fn create_legacy_config_migration_plans(
         in_place_targets
             .iter()
             .cloned()
-            .map(category_deep_split_plan),
+            .map(category_deep_merge_plan),
     );
     plans.extend(
         in_place_targets

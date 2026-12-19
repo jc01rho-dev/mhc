@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 use super::recovery_content_lifecycle::{RecoveryContentKind, RecoveryContentSnapshot};
 use super::recovery_stream_terminal::{remove_tool_calls, rewrite_hint};
 use super::stream_wrapper_shared::StreamMessageProjection;
-use super::types::ToolCallFormat;
+use super::types::RecoveryProtocol;
 use crate::types::{AssistantMessage, AssistantMessageEvent, ErrorReason, StopReason};
 use crate::utils::event_stream::AssistantMessageEventStream;
 
@@ -67,7 +67,7 @@ pub struct RecoveryFailureEvent {
 pub struct TerminateRecoveryStreamOptions<'a> {
     pub source: &'a AssistantMessage,
     pub failure: RecoveryStreamFailure,
-    pub protocol: ToolCallFormat,
+    pub protocol: RecoveryProtocol,
     /// Written as the diagnostic's `details.event`; it never carries block content.
     pub event: Option<RecoveryFailureEvent>,
 }
@@ -129,6 +129,7 @@ pub fn terminate_recovery_stream_for_failure(
 mod tests {
     use super::*;
     use crate::tool_call_middleware::stream_wrapper_shared::StreamMessageProjectionOptions;
+    use crate::tool_call_middleware::types::ToolCallFormat;
     use crate::types::{ContentBlock, ToolCall, Usage};
 
     fn message() -> AssistantMessage {
@@ -184,7 +185,7 @@ mod tests {
             TerminateRecoveryStreamOptions {
                 source: &source,
                 failure: RecoveryStreamFailure::Collision,
-                protocol: ToolCallFormat::Antml,
+                protocol: ToolCallFormat::Antml.into(),
                 event: None,
             },
         );

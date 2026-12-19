@@ -76,11 +76,14 @@ fn given_only_category_when_validated_then_resolves_to_a_category_selection() {
 }
 
 #[test]
-fn given_legacy_category_alias_when_validated_then_canonical_name_is_selected() {
-    assert_eq!(
-        target(Some("deep"), None, None),
-        TaskTargetSelection::Category("deep-low".to_string())
-    );
+fn given_legacy_split_category_when_validated_then_canonical_name_is_selected() {
+    for legacy in [" deep-low ", "deep-high"] {
+        assert_eq!(
+            target(Some(legacy), None, None),
+            TaskTargetSelection::Category("deep".to_string()),
+            "{legacy:?}"
+        );
+    }
 }
 
 #[test]

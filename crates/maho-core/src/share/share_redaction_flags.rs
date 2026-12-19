@@ -1,0 +1,439 @@
+//! Port of senpi packages/coding-agent/src/core/share/share-redaction-flags.ts.
+//!
+//! Secrets passed on a command line, redacted from text that leaves the machine: a long flag whose
+//! name is sensitive (`--password x`, `--token=x`, `--api-key "a b"`, also across a line
+//! continuation), a known client's short flag (`mysql -p...`, `sshpass -p x`, `redis-cli -a x`,
+//! `docker login -p x`), `curl -u user:pw` (only the password half), a `PGPASSWORD=`-style
+//! assignment, a sensitive flag's value in an argument list, and a secret stated in prose.
+
+use std::sync::OnceLock;
+
+use fancy_regex::{Captures, Regex};
+use serde_json::Value;
+
+use super::share_redaction::{
+    ShareRedactionCategory, ShareRedactionTally, count, group, replace_all,
+};
+use super::share_sensitive_key::is_sensitive_key_name;
+
+const REDACTED: &str = "<redacted>";
+const SEP: &str = r"[ \t]+";
+/// A value: double-quoted, single-quoted or bare. Always the last three groups of a pattern.
+const VALUE: &str = r#"(?:"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)'|([^\s"']+))"#;
+
+struct Flags {
+    /// `--password x`, `--token=x`, across a continuation: name, separator, then [`VALUE`].
+    long: Regex,
+    /// A known client's short flag: the prefix that stays, then [`VALUE`].
+    client: Regex,
+    /// `PGPASSWORD=x`: the assignment that stays, then [`VALUE`].
+    env: Regex,
+    /// `curl -u user:pw`: the prefix with the user, then [`VALUE`].
+    curl_user: Regex,
+    /// `password is hunter2x`: the words that stay, then [`VALUE`].
+    prose: Regex,
+    /// Boolean switches whose names read as sensitive take no value (`pg_dump --no-password db`).
+    boolean_switch: Regex,
+    /// Suffixes marking a flag whose value comes from elsewhere (`--password-file`), not a secret.
+    from_elsewhere: Regex,
+    /// Clients whose bare `--password` only asks for a prompt: the word after it is the database.
+    prompting_client: Regex,
+    /// Words before a command's program that are not its program: `VAR=value`, `sudo`, `env`.
+    not_program: Regex,
+}
+
+fn flags() -> &'static Flags {
+    static FLAGS: OnceLock<Flags> = OnceLock::new();
+    FLAGS.get_or_init(|| {
+        // Every pattern below is a constant of this module, so a build failure is a bug, not input.
+        fn compile(pattern: &str) -> Regex {
+            match Regex::new(pattern) {
+                Ok(compiled) => compiled,
+                Err(_) => unreachable!("share flag pattern is a constant that compiles"),
+            }
+        }
+        Flags {
+            long: compile(&format!(
+                r#"(?i)--([A-Za-z][A-Za-z0-9_-]{{0,63}})(=|{SEP}(?:\\(?:\r\n|\n)[ \t]*)?){VALUE}"#
+            )),
+            // Only the command's own program counts for the prompt exception, and a flag may not
+            // cross a command separator. `sshpass -p` and `docker login -p` also take the value
+            // glued on (`-ppw`, `-p=pw`); only mysql's glued `-p` can be the start of `-password`.
+            client: compile(&format!(
+                r"(\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[^;&|\n]*?{SEP}-p(?:\\(?:\r\n|\n))?(?!assword)|\bsshpass\b[^;&|\n]*?{SEP}-p[ \t]*|\bredis-cli\b[^;&|\n]*?{SEP}-a{SEP}|\bdocker\b[^;&|\n]*?{SEP}login\b[^;&|\n]*?{SEP}-p(?:[ \t]+|=)?){VALUE}"
+            )),
+            env: compile(&format!(
+                r"\b((?:PGPASSWORD|MYSQL_PWD|REDISCLI_AUTH|SSHPASS)[ \t]*=[ \t]*){VALUE}"
+            )),
+            curl_user: compile(&format!(
+                r#"(\bcurl\b[^|;&\n]*?(?:[ \t]-u[ \t]*|[ \t]--user(?:[ \t]+|=))(?:[^\s:'"]*:)?){VALUE}"#
+            )),
+            prose: compile(&format!(
+                r"(?i)\b((?:password|passphrase|passwd|secret|token)[ \t]+(?:is|was)(?:[ \t]*:[ \t]*|[ \t]+)){VALUE}"
+            )),
+            boolean_switch: compile(r"(?i)^(?:no|ask|skip)-"),
+            from_elsewhere: compile(r"(?i)-(?:stdin|file|path|env|prompt|command|cmd)$"),
+            prompting_client: compile(r"(?i)^(?:psql|mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)$"),
+            not_program: compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*=.*|(?i:sudo)|(?i:env))$"),
+        }
+    })
+}
+
+fn takes_no_value(name: &str) -> bool {
+    let flags = flags();
+    // A match that fails to run counts as a flag that takes a value, so its value is redacted.
+    flags.boolean_switch.is_match(name).unwrap_or(false)
+        || flags.from_elsewhere.is_match(name).unwrap_or(false)
+}
+
+/// Whether the program of the command these words start (its first word past env assignments,
+/// `sudo` and `env`, by its file name) is a client whose `--password` prompts.
+fn program_prompts_for_password(words: &[&str]) -> bool {
+    let flags = flags();
+    words
+        .iter()
+        .find(|word| !flags.not_program.is_match(word).unwrap_or(false))
+        .map(|program| program.rsplit(['/', '\\']).next().unwrap_or(program))
+        .is_some_and(|program| flags.prompting_client.is_match(program).unwrap_or(false))
+}
+
+/// Whether `--password` at `offset` in `text` only asks the client for a prompt.
+fn prompts_for_password(text: &str, offset: usize, flag: &str, separator: &str) -> bool {
+    if separator.starts_with('=') || !flag.eq_ignore_ascii_case("--password") {
+        return false;
+    }
+    let before = &text[..offset];
+    // Past the last byte of the nearest separator: `;`, `&` (also the second byte of `&&`), `|`
+    // (also of `||`) or a newline.
+    let command_start = before.rfind([';', '&', '|', '\n']).map_or(0, |at| at + 1);
+    let words: Vec<&str> = before[command_start..]
+        .split([' ', '\t'])
+        .filter(|word| !word.is_empty())
+        .collect();
+    program_prompts_for_password(&words)
+}
+
+/// The value of [`VALUE`] starting at group `first`, and the quote it was written in.
+fn value_and_quote<'a>(caps: &'a Captures, first: usize) -> (&'a str, &'a str) {
+    if let Some(found) = caps.get(first) {
+        return (found.as_str(), "\"");
+    }
+    if let Some(found) = caps.get(first + 1) {
+        return (found.as_str(), "'");
+    }
+    (caps.get(first + 2).map_or("", |found| found.as_str()), "")
+}
+
+fn already_redacted(value: &str) -> bool {
+    value
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim()
+        .starts_with(REDACTED)
+}
+
+/// Redacts every secret a command line passes as a flag, an assignment or a sentence.
+pub fn redact_flag_secrets(text: &str, tally: &mut ShareRedactionTally) -> String {
+    let flags = flags();
+    let mut result = replace_all(&flags.env, text, |caps| {
+        let (value, quote) = value_and_quote(caps, 2);
+        if already_redacted(value) {
+            return group(caps, 0).to_owned();
+        }
+        count(tally, ShareRedactionCategory::Credential);
+        format!("{}{quote}{REDACTED}{quote}", group(caps, 1))
+    });
+    let scanned = result.clone();
+    result = replace_all(&flags.long, &result, |caps| {
+        let name = group(caps, 1);
+        let separator = group(caps, 2);
+        let (value, quote) = value_and_quote(caps, 3);
+        let offset = caps.get(0).map_or(0, |found| found.start());
+        if !is_sensitive_key_name(name)
+            || takes_no_value(name)
+            || prompts_for_password(&scanned, offset, &format!("--{name}"), separator)
+            || already_redacted(value)
+        {
+            return group(caps, 0).to_owned();
+        }
+        count(tally, ShareRedactionCategory::Credential);
+        format!("--{name}{separator}{quote}{REDACTED}{quote}")
+    });
+    result = replace_all(&flags.client, &result, |caps| {
+        let (value, quote) = value_and_quote(caps, 2);
+        if already_redacted(value) {
+            return group(caps, 0).to_owned();
+        }
+        count(tally, ShareRedactionCategory::Credential);
+        format!("{}{quote}{REDACTED}{quote}", group(caps, 1))
+    });
+    result = replace_all(&flags.curl_user, &result, |caps| {
+        let (value, quote) = value_and_quote(caps, 2);
+        if already_redacted(value) {
+            return group(caps, 0).to_owned();
+        }
+        count(tally, ShareRedactionCategory::Credential);
+        format!("{}{quote}{REDACTED}{quote}", group(caps, 1))
+    });
+    replace_all(&flags.prose, &result, |caps| {
+        let (value, quote) = value_and_quote(caps, 2);
+        // A plain word cannot be told from a sentence (`the secret is that we cache`), so only a
+        // value that looks like a secret (a digit or symbol) or a quoted one goes.
+        if (quote.is_empty() && value.chars().all(|c| c.is_alphabetic())) || already_redacted(value)
+        {
+            return group(caps, 0).to_owned();
+        }
+        count(tally, ShareRedactionCategory::Credential);
+        format!("{}{quote}{REDACTED}{quote}", group(caps, 1))
+    })
+}
+
+/// Redacts the value after a sensitive flag in an argument list (`["psql", "--password", "db"]`),
+/// keeping the database a prompting client would read as its prompt answer.
+pub fn redact_flag_arguments(items: &[Value], tally: &mut ShareRedactionTally) -> Vec<Value> {
+    let mut out = items.to_vec();
+    for (index, item) in items.iter().enumerate() {
+        let Some(text) = item.as_str().filter(|text| !text.starts_with('-')) else {
+            continue;
+        };
+        let Some(previous) = index
+            .checked_sub(1)
+            .and_then(|before| items[before].as_str())
+        else {
+            continue;
+        };
+        let Some(name) = previous.strip_prefix("--").filter(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        }) else {
+            continue;
+        };
+        if !is_sensitive_key_name(name) || takes_no_value(name) || already_redacted(text) {
+            continue;
+        }
+        let words: Vec<&str> = items[..index].iter().filter_map(Value::as_str).collect();
+        if name.eq_ignore_ascii_case("password") && program_prompts_for_password(&words) {
+            continue;
+        }
+        count(tally, ShareRedactionCategory::Credential);
+        out[index] = Value::String(REDACTED.to_owned());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The redacted text, checked to be stable under a second pass (the preview may redact twice).
+    fn redact(text: &str) -> String {
+        let mut tally = ShareRedactionTally::new();
+        let once = redact_flag_secrets(text, &mut tally);
+        let mut second = ShareRedactionTally::new();
+        let twice = redact_flag_secrets(&once, &mut second);
+        assert_eq!(twice, once, "redaction is idempotent: {text}");
+        assert!(second.is_empty(), "a second pass counts nothing: {text}");
+        once
+    }
+
+    const PASSWORD: &str = "hunter2x";
+
+    #[test]
+    fn a_sensitive_flag_loses_its_value_in_every_spelling() {
+        for command in [
+            format!("tool --password {PASSWORD}"),
+            format!("tool --token={PASSWORD}"),
+            format!("tool --api-key \"{PASSWORD}\""),
+            format!("tool --secret '{PASSWORD}'"),
+            format!("tool --Password {PASSWORD}"),
+            // Across a line continuation.
+            format!("tool --password \\\n  {PASSWORD}"),
+        ] {
+            let redacted = redact(&command);
+            assert!(!redacted.contains(PASSWORD), "{command} -> {redacted}");
+        }
+        assert_eq!(
+            redact(&format!("tool --token={PASSWORD}")),
+            "tool --token=<redacted>"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_flag_keeps_its_value() {
+        for command in [
+            "tool --verbose out.log",
+            "tool --path /tmp/x",
+            "mkdir -p /tmp/x",
+            "ssh -p 2222 host",
+        ] {
+            assert_eq!(redact(command), command);
+        }
+    }
+
+    #[test]
+    fn a_boolean_switch_or_a_value_from_elsewhere_takes_no_value() {
+        for command in [
+            "pg_dump --no-password mydb",
+            "ansible-playbook --ask-pass site.yml",
+            "ansible-playbook --ask-vault-pass site.yml",
+            "tool --skip-password run",
+            "tool --password-file /tmp/secret",
+        ] {
+            assert_eq!(redact(command), command);
+        }
+    }
+
+    #[test]
+    fn only_a_prompting_client_keeps_the_word_after_password() {
+        for command in [
+            "psql --password mydb",
+            "mysql -u root --password mydb",
+            "PGHOST=db sudo psql --password mydb",
+            "/usr/bin/psql --password mydb",
+        ] {
+            assert_eq!(redact(command), command);
+        }
+        for command in [
+            format!("./scripts/backup-mysql.sh --password {PASSWORD}"),
+            format!("migrate --db-host mysql.internal --password {PASSWORD}"),
+            format!("deploy --driver psql --password {PASSWORD}"),
+            format!("psql -c x; deploy --password {PASSWORD}"),
+            format!("psql -c x & deploy --password {PASSWORD}"),
+        ] {
+            let redacted = redact(&command);
+            assert!(!redacted.contains(PASSWORD), "{command} -> {redacted}");
+        }
+    }
+
+    /// The command after `&&` or `||` starts past the whole operator, so its program is read.
+    #[test]
+    fn a_prompting_client_after_a_two_byte_operator_keeps_its_database() {
+        for command in [
+            "echo ok && psql --password mydb",
+            "false || psql --password mydb",
+        ] {
+            assert_eq!(redact(command), command);
+        }
+    }
+
+    #[test]
+    fn a_secret_assignment_flag_or_curl_password_is_redacted() {
+        for command in [
+            format!("PGPASSWORD={PASSWORD} psql -h db"),
+            format!("MYSQL_PWD='{PASSWORD}' mysql"),
+            format!("curl -u alice:{PASSWORD} https://x"),
+            format!("curl --user alice:{PASSWORD} https://x"),
+            format!("sshpass -p {PASSWORD} ssh host"),
+            format!("redis-cli -a {PASSWORD} ping"),
+            format!("docker login -p {PASSWORD} -u alice"),
+            format!("mysql -u root -p{PASSWORD} db"),
+        ] {
+            let redacted = redact(&command);
+            assert!(!redacted.contains(PASSWORD), "{command} -> {redacted}");
+        }
+        assert_eq!(
+            redact(&format!("curl -u alice:{PASSWORD} https://x")),
+            "curl -u alice:<redacted> https://x"
+        );
+    }
+
+    /// `--user=`, a value glued to `sshpass -p` or `docker login -p`, and a value that happens to
+    /// start with `assword` are redacted too.
+    #[test]
+    fn a_client_password_in_its_other_spellings_is_redacted() {
+        for (command, expected) in [
+            (
+                format!("curl --user=alice:{PASSWORD} https://x"),
+                "curl --user=alice:<redacted> https://x",
+            ),
+            (
+                format!("sshpass -p{PASSWORD} ssh host"),
+                "sshpass -p<redacted> ssh host",
+            ),
+            (
+                format!("docker login -p={PASSWORD} -u alice"),
+                "docker login -p=<redacted> -u alice",
+            ),
+            (
+                format!("docker login -p{PASSWORD} -u alice"),
+                "docker login -p<redacted> -u alice",
+            ),
+            (
+                format!("sshpass -p assword{PASSWORD} ssh host"),
+                "sshpass -p <redacted> ssh host",
+            ),
+            (
+                format!("redis-cli -a assword{PASSWORD} ping"),
+                "redis-cli -a <redacted> ping",
+            ),
+            (
+                format!("docker login -p assword{PASSWORD}"),
+                "docker login -p <redacted>",
+            ),
+        ] {
+            assert_eq!(redact(&command), expected, "{command}");
+        }
+        // A prompting mysql `-p` and other programs' `-p` keep what follows.
+        for command in [
+            "mysql -u root -p db",
+            "docker run -p 8080:80 img",
+            "docker login --password-stdin",
+        ] {
+            assert_eq!(redact(command), command);
+        }
+    }
+
+    #[test]
+    fn a_secret_in_prose_goes_only_when_it_looks_like_one() {
+        assert_eq!(
+            redact(&format!("my password is {PASSWORD}")),
+            "my password is <redacted>"
+        );
+        assert_eq!(
+            redact(&format!("the token is:{PASSWORD}")),
+            "the token is:<redacted>"
+        );
+        // A plain word cannot be told from a sentence, so it stays (documented, accepted).
+        assert_eq!(
+            redact("my password is swordfish please"),
+            "my password is swordfish please"
+        );
+        assert_eq!(
+            redact("the secret is that we cache"),
+            "the secret is that we cache"
+        );
+    }
+
+    #[test]
+    fn an_argument_list_keeps_only_a_prompting_clients_database() {
+        let redact_args = |args: &[&str]| -> Vec<String> {
+            let items: Vec<Value> = args
+                .iter()
+                .map(|arg| Value::String((*arg).to_owned()))
+                .collect();
+            let mut tally = ShareRedactionTally::new();
+            redact_flag_arguments(&items, &mut tally)
+                .into_iter()
+                .map(|item| item.as_str().unwrap_or_default().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            redact_args(&["psql", "--password", "mydb"]),
+            ["psql", "--password", "mydb"]
+        );
+        assert_eq!(
+            redact_args(&["migrate", "--host", "mysql", "--password", PASSWORD]),
+            ["migrate", "--host", "mysql", "--password", REDACTED]
+        );
+        assert_eq!(
+            redact_args(&["pg_dump", "--no-password", "mydb"]),
+            ["pg_dump", "--no-password", "mydb"]
+        );
+        assert_eq!(
+            redact_args(&["tool", "--token", PASSWORD]),
+            ["tool", "--token", REDACTED]
+        );
+    }
+}

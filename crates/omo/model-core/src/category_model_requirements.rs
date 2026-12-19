@@ -29,11 +29,6 @@ pub static CATEGORY_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelReq
                 ModelRequirement {
                     fallback_chain: vec![
                         entry(
-                            &["google", "google-vertex", "opencode"],
-                            "gemini-4-argon",
-                            Some("low"),
-                        ),
-                        entry(
                             &["anthropic", "anthropic-api", "github-copilot", "opencode"],
                             "claude-fable-5-2",
                             Some("max"),
@@ -61,35 +56,37 @@ pub static CATEGORY_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelReq
             (
                 "ultrabrain",
                 ModelRequirement {
-                    fallback_chain: vec![entry(
-                        &["openai", "chatgpt-subscription", "opencode"],
-                        "gpt-6.2-astra",
-                        Some("max"),
-                    )],
+                    fallback_chain: vec![
+                        entry(
+                            &["openai", "chatgpt-subscription", "opencode"],
+                            "gpt-6.3-astra",
+                            Some("max"),
+                        ),
+                        entry(
+                            &["openai", "chatgpt-subscription", "opencode"],
+                            "gpt-6.2-astra",
+                            Some("max"),
+                        ),
+                    ],
                     requires_any_model: Some(true),
                     ..ModelRequirement::default()
                 },
             ),
             (
-                "deep-low",
+                "deep",
                 ModelRequirement {
-                    fallback_chain: vec![entry(
-                        &["openai", "chatgpt-subscription"],
-                        "gpt-6.2-sol",
-                        Some("medium"),
-                    )],
-                    requires_any_model: Some(true),
-                    ..ModelRequirement::default()
-                },
-            ),
-            (
-                "deep-high",
-                ModelRequirement {
-                    fallback_chain: vec![entry(
-                        &["openai", "chatgpt-subscription", "opencode"],
-                        "gpt-6.2-astra",
-                        Some("high"),
-                    )],
+                    fallback_chain: vec![
+                        entry(
+                            &["openai", "chatgpt-subscription", "opencode"],
+                            "gpt-6.3-astra",
+                            Some("medium"),
+                        ),
+                        entry(
+                            &["openai", "chatgpt-subscription", "opencode"],
+                            "gpt-6.2-astra",
+                            Some("medium"),
+                        ),
+                    ],
                     requires_any_model: Some(true),
                     ..ModelRequirement::default()
                 },
@@ -268,17 +265,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn visual_and_writing_lead_with_argon_low() {
-        for category in ["visual-engineering", "writing"] {
-            assert_eq!(
-                CATEGORY_MODEL_REQUIREMENTS[category].fallback_chain[0],
-                entry(
-                    &["google", "google-vertex", "opencode"],
-                    "gemini-4-argon",
-                    Some("low")
-                )
-            );
-        }
+    fn writing_leads_with_argon_low() {
+        assert_eq!(
+            CATEGORY_MODEL_REQUIREMENTS["writing"].fallback_chain[0],
+            entry(
+                &["google", "google-vertex", "opencode"],
+                "gemini-4-argon",
+                Some("low")
+            )
+        );
         assert_eq!(
             CATEGORY_MODEL_REQUIREMENTS["writing"].requires_any_model,
             Some(true)

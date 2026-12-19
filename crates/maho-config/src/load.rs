@@ -7,11 +7,15 @@ use crate::fs::{ConfigFs, RealFs};
 use crate::merge::{deep_merge, native_overlay, without_control_keys};
 use crate::paths::{Scope, resolve_paths};
 use crate::schema::{Mode, base_defaults};
+use crate::skills::collect_exclude_models;
 use crate::validate::{prune_until_valid, validate_layer};
 use maho_support::parse_jsonc_lenient;
 use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::fs::Permissions;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 /// One candidate file and what happened to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,6 +135,171 @@ pub fn load_native(cwd: &Path, env: &Env) -> LoadResult {
     )
 }
 
+/// Modification time, length, permissions and [identity](file_identity) of a config file, `None`
+/// when it is absent. A file whose time the platform cannot give counts as modified now, which
+/// keeps it out of the cache.
+type FileStamp = Option<(SystemTime, u64, Permissions, FileIdentity)>;
+
+/// On unix the device, inode and status-change time of a config file: a replacement that keeps the
+/// old length and modification time (`cp -p`, `rsync -a`, a restore, a re-pointed symlink) still
+/// changes one of them.
+#[cfg(unix)]
+type FileIdentity = (u64, u64, i64, i64);
+#[cfg(not(unix))]
+type FileIdentity = ();
+
+#[cfg(unix)]
+fn file_identity(meta: &std::fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+}
+#[cfg(not(unix))]
+fn file_identity(_meta: &std::fs::Metadata) -> FileIdentity {}
+
+/// The newest of the modification time and (on unix) the status-change time: a file is settled
+/// only once both are older than [`RACY_WINDOW`], since either can stay put across a change made
+/// within the file system's time granularity.
+#[cfg(unix)]
+fn last_change(modified: SystemTime, identity: &FileIdentity) -> SystemTime {
+    let (_, _, secs, nanos) = *identity;
+    let changed = u64::try_from(secs)
+        .ok()
+        .zip(u32::try_from(nanos).ok())
+        .map_or(SystemTime::now(), |(secs, nanos)| {
+            SystemTime::UNIX_EPOCH + Duration::new(secs, nanos)
+        });
+    modified.max(changed)
+}
+#[cfg(not(unix))]
+fn last_change(modified: SystemTime, _identity: &FileIdentity) -> SystemTime {
+    modified
+}
+
+/// A config file younger than this can change again without its stamp changing (coarse file times).
+const RACY_WINDOW: Duration = Duration::from_secs(2);
+
+/// Everything [`load_native`] reads for one `cwd` besides file contents: the whole environment
+/// (home, profile), the account home (walk boundary) and, in the loader's order, the candidate
+/// files found by the loader's own path walk with their stamps.
+#[derive(PartialEq, Eq)]
+struct LoadStamp {
+    env: Env,
+    account_home: Option<PathBuf>,
+    files: Vec<(PathBuf, FileStamp)>,
+}
+
+impl LoadStamp {
+    fn of(cwd: &Path, env: &Env) -> Self {
+        let account_home = account_home();
+        let files = resolve_paths(cwd, env, &RealFs, account_home.as_deref())
+            .into_iter()
+            .map(|candidate| {
+                let stamp = std::fs::metadata(&candidate.path).ok().map(|meta| {
+                    let modified = meta.modified().unwrap_or_else(|_| SystemTime::now());
+                    (
+                        modified,
+                        meta.len(),
+                        meta.permissions(),
+                        file_identity(&meta),
+                    )
+                });
+                (candidate.path, stamp)
+            })
+            .collect();
+        Self {
+            env: env.clone(),
+            account_home,
+            files,
+        }
+    }
+
+    /// Whether every file is old enough that a later change shows in its stamp.
+    fn settled(&self, now: SystemTime) -> bool {
+        self.files.iter().all(|(_, stamp)| {
+            stamp.as_ref().is_none_or(|(modified, _, _, identity)| {
+                now.duration_since(last_change(*modified, identity))
+                    .is_ok_and(|age| age >= RACY_WINDOW)
+            })
+        })
+    }
+
+    /// Whether `loaded` read exactly the stamped candidates, each present or absent as stamped (no
+    /// file appeared or went away between the stamp and the load's own reads).
+    fn describes(&self, loaded: &LoadResult) -> bool {
+        loaded.sources.len() == self.files.len()
+            && loaded
+                .sources
+                .iter()
+                .zip(&self.files)
+                .all(|(source, (path, stamp))| {
+                    source.path == *path && source.exists == stamp.is_some()
+                })
+    }
+}
+
+/// The last [`load_native`] result of each `cwd`, with the stamp it was loaded under.
+type Loaded = HashMap<PathBuf, (LoadStamp, Arc<LoadResult>)>;
+
+static LOADED: LazyLock<Mutex<Loaded>> = LazyLock::new(Default::default);
+
+/// How many `cwd` loads [`LOADED`] holds. A long-lived host that visits many short-lived
+/// directories (one-off worktrees) starts the cache over past this instead of growing it.
+const LOADED_CAP: usize = 64;
+
+/// Keeps `loaded` for `cwd`, emptying a full cache first when `cwd` is not in it yet.
+fn remember(cache: &mut Loaded, cwd: &Path, stamp: LoadStamp, loaded: Arc<LoadResult>) {
+    if cache.len() >= LOADED_CAP && !cache.contains_key(cwd) {
+        cache.clear();
+    }
+    cache.insert(cwd.to_path_buf(), (stamp, loaded));
+}
+
+/// [`load_native`], reusing the previous result for `cwd` while its stamp is unchanged.
+// PERF-DIVERGENCE(docs/cleanroom/specs/config.md §4): every caller reads and parses each
+// layer; this port re-runs the path walk and stats every candidate (an absent one included), and
+// reuses the previous load of `cwd` while the environment, account home, candidate list and each
+// file's time, length, permissions and (unix) inode and status-change time match (never for a
+// file modified or changed in the last 2 s, nor for a load during which a file changed; at most
+// `LOADED_CAP` cwds are kept).
+pub fn load_native_cached(cwd: &Path, env: &Env) -> Arc<LoadResult> {
+    load_native_cached_at(cwd, env, SystemTime::now())
+}
+
+/// [`load_native_cached`] judging whether the files are settled at `now` (tests pass a later
+/// time so files they just wrote can be cached).
+#[doc(hidden)]
+pub fn load_native_cached_at(cwd: &Path, env: &Env, now: SystemTime) -> Arc<LoadResult> {
+    // Stamped before the read: a file that changes meanwhile only costs one more load.
+    let stamp = LoadStamp::of(cwd, env);
+    let cached = LOADED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(cwd)
+        .filter(|(seen, _)| *seen == stamp)
+        .map(|(_, loaded)| Arc::clone(loaded));
+    if let Some(loaded) = cached {
+        return loaded;
+    }
+    load_and_keep(cwd, env, now, stamp)
+}
+
+/// Loads `cwd` and keeps the result under `stamp` only when every stamped file is settled at
+/// `now`, the load read each of them in its stamped state, and a stamp taken after the load still
+/// equals `stamp`: a file created, edited or removed while the load ran must not leave a result
+/// that a later, matching stamp would return.
+fn load_and_keep(cwd: &Path, env: &Env, now: SystemTime, stamp: LoadStamp) -> Arc<LoadResult> {
+    let loaded = Arc::new(load_native(cwd, env));
+    if stamp.settled(now) && stamp.describes(&loaded) && LoadStamp::of(cwd, env) == stamp {
+        remember(
+            &mut LOADED.lock().unwrap_or_else(PoisonError::into_inner),
+            cwd,
+            stamp,
+            Arc::clone(&loaded),
+        );
+    }
+    loaded
+}
+
 fn read_layer(
     path: &Path,
     scope: Scope,
@@ -242,6 +411,18 @@ pub fn load(options: &LoadOptions) -> LoadResult {
     if let Value::Object(map) = &mut view {
         map.shift_remove("$schema");
     }
+    // `exclude_models` is a union across layers (spec §9, docs/divergences.md CFG-EXCLUDE-UNION):
+    // a project file can add patterns, never remove the user's.
+    // A layer that sets only blank entries leaves `[]`; a key no layer sets stays absent.
+    let excluded = collect_exclude_models(&layers, &options.harness, profile.as_deref());
+    if let Value::Object(map) = &mut view
+        && (!excluded.is_empty() || map.contains_key("exclude_models"))
+    {
+        map.insert(
+            "exclude_models".into(),
+            Value::Array(excluded.into_iter().map(Value::String).collect()),
+        );
+    }
 
     let mut resolved = base_defaults();
     deep_merge(&mut resolved, &view);
@@ -285,5 +466,102 @@ pub fn load(options: &LoadOptions) -> LoadResult {
         sources,
         profile,
         home,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A project directory under a temporary home, with that home as `HOME`.
+    fn project() -> (tempfile::TempDir, PathBuf, PathBuf, Env) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().canonicalize().expect("canonical").join("home");
+        let cwd = home.join("p");
+        std::fs::create_dir_all(&cwd).expect("mkdir");
+        let env = Env::from([("HOME".to_owned(), home.to_string_lossy().into_owned())]);
+        let user = home.join(".omo/omo.jsonc");
+        (dir, cwd, user, env)
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, text).expect("write");
+    }
+
+    /// A minute from now: every file a test just wrote counts as settled.
+    fn later() -> SystemTime {
+        SystemTime::now() + Duration::from_secs(60)
+    }
+
+    fn kept(cwd: &Path) -> bool {
+        LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(cwd)
+    }
+
+    #[test]
+    fn a_user_file_created_while_loading_is_not_kept_under_its_absent_stamp() {
+        let (_dir, cwd, user, env) = project();
+        let stamp = LoadStamp::of(&cwd, &env);
+        assert!(
+            stamp
+                .files
+                .iter()
+                .any(|(path, file)| *path == user && file.is_none())
+        );
+        write(&user, r#"{"disabled_skills": ["u"]}"#);
+        let raced = load_and_keep(&cwd, &env, later(), stamp);
+        assert_eq!(raced.view["disabled_skills"], json!(["u"]));
+        assert!(!kept(&cwd));
+        std::fs::remove_file(&user).expect("remove");
+        let gone = load_native_cached_at(&cwd, &env, later());
+        assert_ne!(gone.view.get("disabled_skills"), Some(&json!(["u"])));
+    }
+
+    #[test]
+    fn a_user_file_removed_while_loading_is_not_kept_under_its_present_stamp() {
+        let (_dir, cwd, user, env) = project();
+        write(&user, r#"{"disabled_skills": ["u"]}"#);
+        let stamp = LoadStamp::of(&cwd, &env);
+        std::fs::remove_file(&user).expect("remove");
+        let raced = load_and_keep(&cwd, &env, later(), stamp);
+        assert_ne!(raced.view.get("disabled_skills"), Some(&json!(["u"])));
+        assert!(!kept(&cwd));
+    }
+
+    #[test]
+    fn the_cache_starts_over_past_its_cap_for_a_new_cwd_only() {
+        let entry = || {
+            let stamp = LoadStamp {
+                env: Env::new(),
+                account_home: None,
+                files: Vec::new(),
+            };
+            let loaded = Arc::new(LoadResult {
+                view: Value::Null,
+                diagnostics: Vec::new(),
+                layers: Vec::new(),
+                sources: Vec::new(),
+                profile: None,
+                home: PathBuf::new(),
+            });
+            (stamp, loaded)
+        };
+        let mut cache = Loaded::new();
+        for index in 0..LOADED_CAP {
+            let (stamp, loaded) = entry();
+            remember(&mut cache, Path::new(&format!("/w/{index}")), stamp, loaded);
+        }
+        assert_eq!(cache.len(), LOADED_CAP);
+        let (stamp, loaded) = entry();
+        remember(&mut cache, Path::new("/w/0"), stamp, loaded);
+        assert_eq!(cache.len(), LOADED_CAP);
+        let (stamp, loaded) = entry();
+        remember(&mut cache, Path::new("/w/new"), stamp, loaded);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(Path::new("/w/new")));
     }
 }

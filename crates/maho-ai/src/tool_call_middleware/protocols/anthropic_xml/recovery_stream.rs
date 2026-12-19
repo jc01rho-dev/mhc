@@ -21,6 +21,11 @@ use crate::types::Tool;
 const MAX_PARTIAL_TAG_VALIDATION_LENGTH: usize = 128;
 
 pub trait RecoveryStreamParser: StreamParser {
+    /// A deferred parser may own argument bytes before it emits `toolcall_start`.
+    fn in_arguments(&self) -> bool {
+        false
+    }
+
     fn interrupt(&mut self) -> Vec<StreamParserEvent>;
 }
 

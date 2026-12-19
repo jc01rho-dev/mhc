@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Largest accepted frame body.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -116,6 +116,15 @@ pub enum RequestError {
 
 type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, RpcFailure>>>>>;
 
+/// Diagnostics a server published for one URI.
+struct Published {
+    /// Position of this publish in the connection's publish sequence (from 1).
+    seq: u64,
+    /// Document version the server tagged them with, when it did.
+    version: Option<i64>,
+    items: Vec<Diagnostic>,
+}
+
 /// A live JSON-RPC peer. Server-initiated requests get the minimal client answers; published
 /// diagnostics are stored per URI.
 pub struct Connection {
@@ -127,7 +136,11 @@ pub struct Connection {
     eof: Arc<tokio::sync::Notify>,
     /// Fires on [`Connection::close`]: stops before the next frame, never inside the current one.
     closing: Arc<tokio::sync::Notify>,
-    diagnostics: Arc<Mutex<HashMap<String, Vec<Diagnostic>>>>,
+    /// Transitions to `true` once the peer is closed, from every path that sets `closed`.
+    closed_signal: Arc<watch::Sender<bool>>,
+    diagnostics: Arc<Mutex<HashMap<String, Published>>>,
+    /// Sequence number of the latest `publishDiagnostics`; bumped after it is stored.
+    published: Arc<watch::Sender<u64>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -160,9 +173,12 @@ impl Connection {
             closed: Arc::new(AtomicBool::new(false)),
             eof: Arc::new(tokio::sync::Notify::new()),
             closing: Arc::new(tokio::sync::Notify::new()),
+            closed_signal: Arc::new(watch::Sender::new(false)),
             diagnostics: Arc::default(),
+            published: Arc::new(watch::Sender::new(0)),
         });
         let closed = Arc::clone(&connection.closed);
+        let closed_signal = Arc::clone(&connection.closed_signal);
         let pending = Arc::clone(&connection.pending);
         let eof = Arc::clone(&connection.eof);
         let closing = Arc::clone(&connection.closing);
@@ -206,23 +222,27 @@ impl Connection {
             }
             drop(writer);
             closed.store(true, Ordering::SeqCst);
+            closed_signal.send_replace(true);
             lock(&pending).clear();
         });
         let closed = Arc::clone(&connection.closed);
+        let closed_signal = Arc::clone(&connection.closed_signal);
         let pending = Arc::clone(&connection.pending);
         let diagnostics = Arc::clone(&connection.diagnostics);
+        let published = Arc::clone(&connection.published);
         let eof = Arc::clone(&connection.eof);
         tokio::spawn(async move {
             while let Ok(Some(body)) = read_frame(&mut reader).await {
                 let Ok(message) = serde_json::from_slice::<Value>(&body) else {
                     continue;
                 };
-                dispatch(message, &pending, &diagnostics, &outgoing);
+                dispatch(message, &pending, &diagnostics, &published, &outgoing);
             }
             // The peer is gone: close the write half and wake every waiting request with `Closed`
             // instead of leaving them parked until their timeouts fire.
             eof.notify_one();
             closed.store(true, Ordering::SeqCst);
+            closed_signal.send_replace(true);
             lock(&pending).clear();
         });
         connection
@@ -235,11 +255,22 @@ impl Connection {
     /// the whole message before EOF. Only reader EOF aborts a blocked write.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.closed_signal.send_replace(true);
         self.closing.notify_one();
     }
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst) || self.outgoing.is_closed()
+    }
+
+    /// Resolves once the peer is closed. Subscribed before checking `is_closed`, so a close
+    /// between the check and parking is never missed.
+    pub async fn wait_closed(&self) {
+        let mut closed = self.closed_signal.subscribe();
+        if self.is_closed() {
+            return;
+        }
+        let _closed = closed.wait_for(|&closed| closed).await;
     }
 
     /// Sends a request and waits up to `timeout` for its response.
@@ -300,8 +331,44 @@ impl Connection {
     pub fn stored_diagnostics(&self, uri: &str) -> Vec<Diagnostic> {
         lock(&self.diagnostics)
             .get(uri)
-            .cloned()
+            .map(|published| published.items.clone())
             .unwrap_or_default()
+    }
+
+    /// Sequence number of the latest `publishDiagnostics` (0 before the first).
+    pub fn diagnostics_generation(&self) -> u64 {
+        *self.published.borrow()
+    }
+
+    /// Waits until the server publishes diagnostics for `uri` after publish number `after`,
+    /// skipping ones tagged with a document version older than `min_version`. Gives up after
+    /// `timeout` or when the connection closes.
+    pub async fn wait_for_diagnostics(
+        &self,
+        uri: &str,
+        after: u64,
+        min_version: i64,
+        timeout: Duration,
+    ) {
+        // Subscribed before the first check, so a publish between check and park is not missed.
+        let mut changes = self.published.subscribe();
+        let arrived = async {
+            loop {
+                let fresh = lock(&self.diagnostics).get(uri).is_some_and(|published| {
+                    published.seq > after
+                        && published
+                            .version
+                            .is_none_or(|version| version >= min_version)
+                });
+                if fresh || changes.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            _ = tokio::time::timeout(timeout, arrived) => {}
+            () = self.wait_closed() => {}
+        }
     }
 
     pub fn clear_diagnostics(&self) {
@@ -312,7 +379,8 @@ impl Connection {
 fn dispatch(
     message: Value,
     pending: &Pending,
-    diagnostics: &Mutex<HashMap<String, Vec<Diagnostic>>>,
+    diagnostics: &Mutex<HashMap<String, Published>>,
+    published: &watch::Sender<u64>,
     outgoing: &mpsc::UnboundedSender<Vec<u8>>,
 ) {
     let method = message.get("method").and_then(Value::as_str);
@@ -356,7 +424,17 @@ fn dispatch(
                 .get("diagnostics")
                 .and_then(|value| serde_json::from_value::<Vec<Diagnostic>>(value.clone()).ok())
                 .unwrap_or_default();
-            lock(diagnostics).insert(uri.to_owned(), items);
+            let version = params.get("version").and_then(Value::as_i64);
+            let seq = *published.borrow() + 1;
+            lock(diagnostics).insert(
+                uri.to_owned(),
+                Published {
+                    seq,
+                    version,
+                    items,
+                },
+            );
+            published.send_replace(seq);
         }
         _ => {}
     }
@@ -452,6 +530,171 @@ mod tests {
         assert_eq!(answer["id"], "s1");
         assert_eq!(answer["result"], json!([{"validate":{"enable":true}}, {}]));
         assert_eq!(connection.stored_diagnostics("file:///a").len(), 1);
+    }
+
+    const URI: &str = "file:///a";
+    /// A wait bound no test reaches: a wait that runs into it fails the outer 30 s timeout.
+    const UNREACHED: Duration = Duration::from_secs(600);
+
+    fn publish_frame(version: Option<i64>, message: &str) -> String {
+        let mut params = json!({"uri": URI, "diagnostics": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "message": message, "severity": 1}]});
+        if let Some(version) = version {
+            params["version"] = json!(version);
+        }
+        json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": params})
+            .to_string()
+    }
+
+    /// Resolves once publish number `seq` is stored.
+    async fn stored(connection: &Connection, seq: u64) {
+        let mut changes = connection.published.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            changes.wait_for(|&latest| latest >= seq),
+        )
+        .await
+        .expect("the publish arrives")
+        .expect("the connection keeps its publish channel");
+    }
+
+    /// `true` when `wait` is still parked after being polled once.
+    async fn still_waiting(
+        wait: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    ) -> bool {
+        tokio::select! {
+            biased;
+            () = wait => false,
+            () = std::future::ready(()) => true,
+        }
+    }
+
+    fn stored_messages(connection: &Connection) -> Vec<String> {
+        connection
+            .stored_diagnostics(URI)
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
+            .collect()
+    }
+
+    // A publish is numbered and remembered with the version the server tagged it with: a wait
+    // returns at once for a stored publish after its mark, and stays parked through publishes at or
+    // before the mark or for an older document version until a qualifying one arrives.
+    #[tokio::test]
+    async fn a_diagnostics_wait_returns_only_for_a_publish_after_its_mark_at_the_synced_version() {
+        let (client_in, mut server_out) = tokio::io::duplex(1 << 16);
+        let (client_out, _server_in) = tokio::io::duplex(1 << 16);
+        let connection = Connection::start(client_in, client_out);
+        assert_eq!(connection.diagnostics_generation(), 0);
+        for version in [1_i64, 2] {
+            write_frame(
+                &mut server_out,
+                publish_frame(Some(version), &format!("v{version}")).as_bytes(),
+            )
+            .await
+            .expect("publish");
+        }
+        stored(&connection, 2).await;
+        assert_eq!(connection.diagnostics_generation(), 2);
+
+        let mut stored_ok = std::pin::pin!(connection.wait_for_diagnostics(URI, 0, 2, UNREACHED));
+        assert!(
+            !still_waiting(stored_ok.as_mut()).await,
+            "a stored publish after the mark at the synced version satisfies the wait"
+        );
+
+        let mut newer = std::pin::pin!(connection.wait_for_diagnostics(URI, 0, 3, UNREACHED));
+        assert!(
+            still_waiting(newer.as_mut()).await,
+            "the stored version 2 is older than 3"
+        );
+        write_frame(&mut server_out, publish_frame(Some(2), "stale").as_bytes())
+            .await
+            .expect("stale publish");
+        stored(&connection, 3).await;
+        assert!(
+            still_waiting(newer.as_mut()).await,
+            "a new publish for an older version does not end the wait"
+        );
+        write_frame(&mut server_out, publish_frame(Some(3), "v3").as_bytes())
+            .await
+            .expect("publish");
+        tokio::time::timeout(Duration::from_secs(30), newer)
+            .await
+            .expect("the version 3 publish ends the wait");
+        assert_eq!(stored_messages(&connection), ["v3"]);
+        assert_eq!(connection.diagnostics_generation(), 4);
+
+        let mut after_mark = std::pin::pin!(connection.wait_for_diagnostics(URI, 4, 1, UNREACHED));
+        assert!(
+            still_waiting(after_mark.as_mut()).await,
+            "publish 4 is not after mark 4"
+        );
+        write_frame(
+            &mut server_out,
+            publish_frame(None, "unversioned").as_bytes(),
+        )
+        .await
+        .expect("publish");
+        tokio::time::timeout(Duration::from_secs(30), after_mark)
+            .await
+            .expect("an unversioned publish after the mark ends the wait");
+        assert_eq!(stored_messages(&connection), ["unversioned"]);
+        assert_eq!(connection.diagnostics_generation(), 5);
+    }
+
+    // A wait never outlives its connection: `close` and the peer's EOF both end it at once.
+    #[tokio::test]
+    async fn closing_or_losing_the_peer_ends_a_diagnostics_wait() {
+        let (client_in, _server_out) = tokio::io::duplex(1 << 16);
+        let (client_out, _server_in) = tokio::io::duplex(1 << 16);
+        let connection = Connection::start(client_in, client_out);
+        let mut wait = std::pin::pin!(connection.wait_for_diagnostics(URI, 0, 1, UNREACHED));
+        assert!(still_waiting(wait.as_mut()).await, "nothing was published");
+        connection.close();
+        tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .expect("close ends the wait");
+        tokio::time::timeout(Duration::from_secs(30), connection.wait_closed())
+            .await
+            .expect("a closed connection is reported closed");
+
+        let (client_in, server_out) = tokio::io::duplex(1 << 16);
+        let (client_out, _server_in) = tokio::io::duplex(1 << 16);
+        let connection = Connection::start(client_in, client_out);
+        let mut wait = std::pin::pin!(connection.wait_for_diagnostics(URI, 0, 1, UNREACHED));
+        assert!(still_waiting(wait.as_mut()).await, "nothing was published");
+        drop(server_out);
+        tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .expect("the peer's EOF ends the wait");
+        assert!(connection.is_closed());
+    }
+
+    #[tokio::test]
+    async fn wait_closed_observes_close_before_first_poll_and_while_parked() {
+        let (client_in, _server_out) = tokio::io::duplex(1 << 16);
+        let (client_out, _server_in) = tokio::io::duplex(1 << 16);
+        let connection = Connection::start(client_in, client_out);
+        let closed = connection.wait_closed();
+        connection.close();
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .expect("close before first poll wakes wait_closed");
+
+        let (client_in, _server_out) = tokio::io::duplex(1 << 16);
+        let (client_out, _server_in) = tokio::io::duplex(1 << 16);
+        let connection = Connection::start(client_in, client_out);
+        let mut first = std::pin::pin!(connection.wait_closed());
+        let mut second = std::pin::pin!(connection.wait_closed());
+        assert!(still_waiting(first.as_mut()).await);
+        assert!(still_waiting(second.as_mut()).await);
+        connection.close();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            first.await;
+            second.await;
+        })
+        .await
+        .expect("close wakes all parked wait_closed waiters");
     }
 
     #[tokio::test]

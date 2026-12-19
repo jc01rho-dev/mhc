@@ -683,7 +683,7 @@ async fn name_created_thread(
                 } else {
                     message
                 };
-                refusal("host_unavailable", Some(reason))
+                refusal("device_unavailable", Some(reason))
             }
         },
     }

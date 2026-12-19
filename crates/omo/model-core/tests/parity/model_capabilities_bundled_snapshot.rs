@@ -75,3 +75,47 @@ fn registers_claude_fable_5_2_with_its_launch_limits_and_modalities() {
         })
     );
 }
+
+#[test]
+fn registers_gpt_6_3_astra_with_its_launch_limits_and_modalities() {
+    let snapshot = get_bundled_model_capabilities_snapshot(&ModelCapabilitiesSnapshot::default());
+
+    for (model_id, temperature, input) in [
+        (
+            "gpt-6.3-astra",
+            false,
+            vec!["text", "image", "pdf", "audio"],
+        ),
+        (
+            "openai/gpt-6.3-astra",
+            false,
+            vec!["text", "image", "pdf", "audio"],
+        ),
+        (
+            "openai/gpt-6.3-astra-fast",
+            true,
+            vec!["text", "image", "pdf"],
+        ),
+    ] {
+        assert_eq!(
+            snapshot.models.get(model_id),
+            Some(&ModelCapabilitiesSnapshotEntry {
+                id: model_id.to_string(),
+                family: Some("gpt-astra".to_string()),
+                reasoning: Some(true),
+                temperature: Some(temperature),
+                tool_call: Some(true),
+                modalities: Some(SnapshotModalities {
+                    input: Some(input.iter().map(|value| (*value).to_string()).collect()),
+                    output: Some(vec!["text".to_string()]),
+                }),
+                limit: Some(SnapshotLimit {
+                    context: Some(1_050_000),
+                    input: Some(922_000),
+                    output: Some(128_000),
+                }),
+            }),
+            "{model_id}"
+        );
+    }
+}

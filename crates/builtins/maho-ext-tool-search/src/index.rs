@@ -223,6 +223,7 @@ impl ToolSearchExtension {
                             api: &model.api,
                             id: &model.id,
                             provider: &model.provider,
+                            base_url: &model.base_url,
                             supports_tool_references: model
                                 .compat
                                 .as_ref()

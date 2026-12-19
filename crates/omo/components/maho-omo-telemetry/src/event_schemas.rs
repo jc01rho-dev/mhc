@@ -73,6 +73,7 @@ pub const EVENT_PROPERTY_ALLOWLISTS: &[(&str, &[&str])] = &[
             "builtin_overridden_count",
             "cat_architect",
             "cat_artistry",
+            "cat_deep",
             "cat_deep_high",
             "cat_deep_low",
             "cat_quick",
@@ -260,16 +261,26 @@ pub const BUILTIN_CATEGORY_NAMES: &[&str] = &[
     "visual-engineering",
     "artistry",
     "ultrabrain",
-    "deep-low",
-    "deep-high",
+    "deep",
     "quick",
     "unspecified-low",
     "unspecified-high",
     "architect",
     "writing",
 ];
+/// Retired split names a stored event may still carry (#16620): accepted from stored snapshots,
+/// never emitted by a new one.
+pub const RETIRED_CATEGORY_NAMES: &[&str] = &["deep-low", "deep-high"];
 pub fn builtin_category_names() -> Vec<&'static str> {
     BUILTIN_CATEGORY_NAMES.to_vec()
+}
+/// Category names a stored event may carry: every builtin, then the retired split names.
+pub fn telemetry_category_names() -> Vec<&'static str> {
+    BUILTIN_CATEGORY_NAMES
+        .iter()
+        .chain(RETIRED_CATEGORY_NAMES.iter())
+        .copied()
+        .collect()
 }
 pub fn curated_agents() -> std::collections::BTreeSet<&'static str> {
     senpi_task::agents::curated_readonly_agent_names()
@@ -343,7 +354,7 @@ pub fn omo_native_event_schemas() -> serde_json::Value {
                 (_, "batch_size_bucket") => Some(vec!["1", "2_4", "5_plus"]),
                 (_, "kind") => Some(vec!["category", "subagent"]),
                 (_, "name") => Some(
-                    builtin_category_names()
+                    telemetry_category_names()
                         .into_iter()
                         .chain(curated_agents())
                         .chain(["custom"])

@@ -19,6 +19,9 @@ const POST_SESSION_BLOCKING_GRACE: std::time::Duration = std::time::Duration::fr
 const ENTRY_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 fn main() {
+    maho_core::engine_build_identity::set_engine_version(
+        maho_cli::native_update::release::current_version(),
+    );
     // senpi#7901: register the launch's engine-only names at binary entry before any child can
     // spawn, sharing the registration helper with `cli::runtime::run`.
     maho_cli::cli::runtime::register_launch_engine_only_env();
@@ -245,6 +248,9 @@ fn run() -> Result<i32, String> {
         &startup_env,
         &maho_cli::cli::setup::startup_process_env(&argv, &startup_env),
     );
+    // The Python bytecode prefix this process chose (when the user set neither variable) is the
+    // process's own cache: it is pruned once, after the first paint (#11389).
+    maho_cli::cli::pycache_prune::record_owned_prefix(&startup_env);
     // Before the root `--help`/`--version` fast path, so `mhc ulw-loop --help` reports the entry is
     // missing instead of printing the root help.
     #[cfg(not(feature = "omo"))]
@@ -786,7 +792,9 @@ fn run() -> Result<i32, String> {
         .map_err(|error| format!("Error: {error}"))?;
     maho_cli::cli::startup::validate_session_id_flags(&parsed)
         .map_err(|error| format!("Error: {error}"))?;
-    if std::env::var_os("MAHO_FACTS_READ_ONLY_BOOTSTRAP").is_some() {
+    if std::env::var_os("MAHO_FACTS_READ_ONLY_BOOTSTRAP").is_some()
+        || std::env::var_os("MAHO_FACTS_LOCK_BROKER").is_some()
+    {
         #[cfg(unix)]
         {
             let config = maho_core::lockfile_policy::facts_lock_broker_config_from_environment()?

@@ -269,6 +269,37 @@ fn claude_agents_reach_task_planning_with_explicit_overrides_preserved() -> std:
     Ok(())
 }
 #[test]
+fn prompt_append_file_reference_reaches_the_engine_agent_persona() -> std::io::Result<()> {
+    // Given
+    let root = tempfile::tempdir()?;
+    let cwd = root.path().join("project");
+    let claude = root.path().join("claude");
+    std::fs::create_dir_all(&cwd)?;
+    std::fs::create_dir_all(&claude)?;
+    std::fs::write(cwd.join("append.md"), "Read the diff first.")?;
+    let config = serde_json::json!({"agents":{
+        "explore":{"prompt_append":"file://./append.md"},
+        "librarian":{"prompt_append":"file://./missing.md"}
+    }});
+    let baseline = maho_omo_task::engine_runners::resolve_task_agents(&serde_json::json!({}));
+    // When
+    let agents =
+        maho_omo_task::engine_runners::resolve_task_agents_with_compat(&config, &cwd, &claude);
+    // Then
+    assert_eq!(
+        agents["explore"].prompt_append.as_deref(),
+        Some("Read the diff first.")
+    );
+    assert_eq!(agents["explore"].prompt, baseline["explore"].prompt);
+    assert_eq!(agents["librarian"].prompt_append, None);
+    assert_eq!(agents["librarian"].prompt, baseline["librarian"].prompt);
+    assert_eq!(
+        maho_omo_task::engine_runners::resolve_task_agents(&config)["explore"].prompt_append,
+        None
+    );
+    Ok(())
+}
+#[test]
 fn model_overlay_preserves_builtin_prompt_and_tools() {
     let baseline = maho_omo_task::engine_runners::resolve_task_agents(&serde_json::json!({}));
     let agents = maho_omo_task::engine_runners::resolve_task_agents(

@@ -56,6 +56,9 @@ fn parse(value: &Value) -> Map<String, Value> {
     }
     result
 }
+/// Prefix of every environment variable [`load`] reads.
+pub const ENVIRONMENT_PREFIX: &str = "SENPI_CLAUDE_SDK_OAUTH_";
+
 pub fn load(
     global: &Value,
     project: &Value,
@@ -112,7 +115,7 @@ pub fn load(
         ("COMPACTION_OWNER", "compactionOwner"),
         ("REPLAY", "coldSeedReplay"),
     ] {
-        if let Some(value) = environment.get(&format!("SENPI_CLAUDE_SDK_OAUTH_{suffix}")) {
+        if let Some(value) = environment.get(&format!("{ENVIRONMENT_PREFIX}{suffix}")) {
             env.insert(key.into(), Value::String(value.clone()));
         }
     }

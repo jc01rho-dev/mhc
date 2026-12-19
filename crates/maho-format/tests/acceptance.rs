@@ -59,6 +59,7 @@ impl Project {
             cwd: self.cwd().to_path_buf(),
             session_id: "s1".to_owned(),
             settings: Some(settings),
+            project_trusted: false,
         }
     }
 }
@@ -206,6 +207,16 @@ async fn at07_wrong_extension_or_no_markers_formats_nothing() {
 }
 
 #[cfg(unix)]
+fn git_init(dir: &Path) {
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir)
+        .status()
+        .expect("git init");
+    assert!(status.success());
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn at08_large_and_git_ignored_files_are_skipped() {
     let project = Project::new();
@@ -214,12 +225,7 @@ async fn at08_large_and_git_ignored_files_are_skipped() {
     project.file("big.go", &"x".repeat(64));
     project.file(".gitignore", "gen.go\n");
     project.file("gen.go", "package m\n");
-    let status = std::process::Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(project.cwd())
-        .status()
-        .expect("git init");
-    assert!(status.success());
+    git_init(project.cwd());
     let host = project.host();
     let mut config = settings(Mode::Required);
     config.max_file_bytes = 16;
@@ -394,6 +400,7 @@ impl LspFormat for FakeLsp {
         &'a self,
         _cwd: &'a Path,
         _path: &'a Path,
+        _project_trusted: bool,
     ) -> maho_lsp::hooks::HookFuture<'a, LspAnswer> {
         let answer = self.0.clone();
         Box::pin(async move { answer })
@@ -548,4 +555,243 @@ fn at21_bun_detection_stops_at_git_and_home() {
     std::fs::create_dir_all(&inside).expect("mkdir");
     assert!(!is_bun_project(&inside, Some(&home)));
     assert!(is_bun_project(&inside, None));
+}
+
+/// One `git check-ignore` process answers for every file of the call.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_several_files_when_formatting_then_one_git_process_checks_them_all() {
+    let project = Project::new();
+    project.tool("gofmt", ADD_TWO);
+    project.file("go.mod", "module m\n");
+    project.file(".gitignore", "gen.go\n");
+    for name in ["a.go", "gen.go", "b.go"] {
+        project.file(name, "package m\n");
+    }
+    git_init(project.cwd());
+    let host = project.host();
+    let paths = json!({"paths": ["a.go", "gen.go", "b.go"]});
+    let report = engine(Arc::clone(&host))
+        .process(&project.request("write", paths, Settings::default()))
+        .await;
+    assert_eq!(report.blocks.len(), 2, "{report:?}");
+    assert!(report.blocks[0].contains("a.go"), "{report:?}");
+    assert!(report.blocks[1].contains("b.go"), "{report:?}");
+    assert_eq!(host.formatter_runs(), 2);
+    assert_eq!(host.processes(), 3, "one git process, two formatter runs");
+}
+
+/// Git refuses a batch holding a file it cannot place; each file is then asked about alone, so
+/// the ignored file next to it is still skipped.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_a_file_outside_the_repository_when_formatting_then_ignored_files_are_still_skipped()
+{
+    let project = Project::new();
+    project.tool("gofmt", ADD_TWO);
+    project.file("go.mod", "module m\n");
+    project.file(".gitignore", "gen.go\n");
+    project.file("a.go", "package m\n");
+    project.file("gen.go", "package m\n");
+    git_init(project.cwd());
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let outside = elsewhere.path().join("o.go");
+    write(&outside, "package m\n");
+    let host = project.host();
+    let paths = json!({"paths": ["a.go", "gen.go", outside.to_string_lossy()]});
+    let report = engine(Arc::clone(&host))
+        .process(&project.request("write", paths, Settings::default()))
+        .await;
+    assert_eq!(report.blocks.len(), 2, "{report:?}");
+    assert!(
+        report.blocks.iter().all(|block| !block.contains("gen.go")),
+        "{report:?}"
+    );
+    assert_eq!(host.formatter_runs(), 2);
+}
+
+/// Makes `path` a named pipe.
+#[cfg(unix)]
+fn fifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("mkfifo");
+    assert!(status.success());
+}
+
+/// A formatter whose run on `a.<ext>` ends only after another run has written the gate (a named
+/// pipe), which the run on `b.<ext>` does: both runs end only when they are alive together.
+#[cfg(unix)]
+fn gate_formatter(gate: &Path, ext: &str) -> String {
+    let gate = gate.display();
+    format!(
+        "for f; do last=$f; done\n\
+         case \"$last\" in */a.{ext}) read -r _ < '{gate}';; esac\n\
+         printf 'one\\ntwo\\n' >> \"$last\"\n\
+         case \"$last\" in */b.{ext}) echo go > '{gate}';; esac"
+    )
+}
+
+/// Files on different lanes are formatted at the same time and reported in file order, although
+/// the formatter of the first one can only end after the second one has run.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_two_files_when_one_formatter_waits_for_the_other_then_both_run_at_once() {
+    let project = Project::new();
+    let gate = project.cwd().join("gate");
+    fifo(&gate);
+    project.tool("gofmt", &gate_formatter(&gate, "go"));
+    project.file("go.mod", "module m\n");
+    project.file("a.go", "package m\n");
+    project.file("b.go", "package m\n");
+    let config = Settings {
+        timeout: Duration::from_secs(10),
+        ..Settings::default()
+    };
+    let paths = json!({"paths": ["a.go", "b.go"]});
+    let request = project.request("write", paths, config);
+    let report = tokio::time::timeout(
+        Duration::from_secs(60),
+        engine(project.host()).process(&request),
+    )
+    .await
+    .expect("finished");
+    assert_eq!(report.blocks.len(), 2, "{report:?}");
+    assert!(report.blocks[0].contains("a.go"), "{report:?}");
+    assert!(report.blocks[1].contains("b.go"), "{report:?}");
+}
+
+/// rustfmt also formats the modules a file declares, so its runs never overlap: formatters that
+/// wait for each other cannot both end, and each is killed at its timeout.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_two_rust_files_when_one_formatter_waits_for_the_other_then_the_runs_do_not_overlap()
+{
+    let project = Project::new();
+    let gate = project.cwd().join("gate");
+    fifo(&gate);
+    project.tool("rustfmt", &gate_formatter(&gate, "rs"));
+    project.file("Cargo.toml", "[package]\n");
+    project.file("a.rs", "fn a() {}\n");
+    project.file("b.rs", "fn b() {}\n");
+    let config = Settings {
+        timeout: Duration::from_millis(300),
+        ..Settings::default()
+    };
+    let host = project.host();
+    let paths = json!({"paths": ["a.rs", "b.rs"]});
+    let report = engine(Arc::clone(&host))
+        .process(&project.request("write", paths, config))
+        .await;
+    assert_eq!(host.formatter_runs(), 2);
+    assert_eq!(report, FormatReport::default());
+}
+
+/// A file reported under two spellings is formatted twice, one run after the other.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_a_file_reported_twice_when_formatting_then_its_runs_follow_one_another() {
+    let project = Project::new();
+    project.tool("gofmt", ADD_TWO);
+    project.file("go.mod", "module m\n");
+    project.file("m.go", "package m\n");
+    let host = project.host();
+    let paths = json!({"paths": ["m.go", "./m.go"]});
+    let report = engine(Arc::clone(&host))
+        .process(&project.request("write", paths, Settings::default()))
+        .await;
+    assert_eq!(host.formatter_runs(), 2);
+    assert_eq!(report.blocks.len(), 2, "{report:?}");
+    assert!(
+        report.blocks.iter().all(|block| block.contains("+2/-0")),
+        "{report:?}"
+    );
+}
+
+/// Records the project trust each LSP formatting request carried.
+#[derive(Default)]
+struct TrustProbe(std::sync::Mutex<Vec<bool>>);
+
+impl LspFormat for TrustProbe {
+    fn format<'a>(
+        &'a self,
+        _cwd: &'a Path,
+        _path: &'a Path,
+        project_trusted: bool,
+    ) -> maho_lsp::hooks::HookFuture<'a, LspAnswer> {
+        self.0.lock().expect("trust").push(project_trusted);
+        Box::pin(async { LspAnswer::Unavailable })
+    }
+}
+
+/// A formatter installed only in the checkout's `node_modules/.bin` runs only for a trusted
+/// project, and the LSP path learns the project's trust.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_a_formatter_only_in_node_modules_bin_when_formatting_then_only_a_trusted_project_runs_it()
+ {
+    use std::os::unix::fs::PermissionsExt;
+    for trusted in [false, true] {
+        let project = Project::new();
+        let gofmt = project.cwd().join("node_modules/.bin/gofmt");
+        write(&gofmt, &format!("#!/bin/sh\n{ADD_TWO}\n"));
+        std::fs::set_permissions(&gofmt, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        project.file("go.mod", "module m\n");
+        project.file("m.go", "package m\n");
+        let host = project.host();
+        let probe = Arc::new(TrustProbe::default());
+        let engine = FormatEngine::new(Arc::clone(&host), probe.clone());
+        let mut request = project.request("write", json!({"path": "m.go"}), Settings::default());
+        request.project_trusted = trusted;
+        let report = engine.process(&request).await;
+        assert_eq!(*probe.0.lock().expect("trust"), vec![trusted]);
+        if trusted {
+            assert_eq!(host.formatter_runs(), 1);
+            assert!(single_block(&report).contains("+2/-0"), "{report:?}");
+        } else {
+            assert_eq!(host.formatter_runs(), 0, "{report:?}");
+            assert!(report.blocks.is_empty(), "{report:?}");
+        }
+    }
+}
+
+/// A `bun` installed only in a Bun project's `node_modules/.bin` is not even probed while choosing
+/// between prettier and `bun format` for an untrusted project; a trusted project probes it and
+/// formats with Bun.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_bun_only_in_node_modules_bin_when_choosing_the_formatter_then_only_a_trusted_project_runs_it()
+ {
+    use std::os::unix::fs::PermissionsExt;
+    for trusted in [false, true] {
+        let project = Project::new();
+        project.file(".prettierrc", "{}");
+        project.file("bun.lock", "");
+        project.file("a.ts", "let a\n");
+        project.tool("prettier", ADD_TWO);
+        let ran = project.cwd().join("bun-ran");
+        let bun = project.cwd().join("node_modules/.bin/bun");
+        write(
+            &bun,
+            &format!(
+                "#!/bin/sh\ntouch '{}'\nif [ \"$2\" = \"--help\" ]; then exit 0; fi\n{ADD_TWO}\n",
+                ran.display()
+            ),
+        );
+        std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut request = project.request("write", json!({"path": "a.ts"}), Settings::default());
+        request.project_trusted = trusted;
+        let report = engine(project.host()).process(&request).await;
+        let block = single_block(&report);
+        assert_eq!(ran.exists(), trusted, "{block}");
+        if trusted {
+            assert!(block.contains("bun format"), "{block}");
+        } else {
+            assert!(
+                block.contains("prettier") && !block.contains("bun format"),
+                "{block}"
+            );
+        }
+    }
 }

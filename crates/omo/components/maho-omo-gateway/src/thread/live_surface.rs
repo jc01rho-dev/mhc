@@ -587,7 +587,7 @@ impl LiveThreadSurface {
                         .await
                     {
                         Ok(_) => EndpointLiveness::Routable,
-                        Err(error) if error.starts_with("host_unavailable:") => {
+                        Err(error) if error.starts_with("device_unavailable:") => {
                             EndpointLiveness::Dead
                         }
                         Err(_) => EndpointLiveness::LiveUnresponsive,
@@ -890,7 +890,7 @@ impl SessionCommandPort for LiveSessionPort {
 
 impl ThreadHost for LiveThreadSurface {
     /// Every known endpoint listed at once. When no endpoint answers, the first failure (the legacy endpoint first) is
-    /// the view's failure, `host_unavailable:<socket>`.
+    /// the view's failure, `device_unavailable:<socket>`.
     fn list_view(&self) -> BoxFuture<Result<ThreadHostView, String>> {
         let endpoints = self.known_endpoints();
         let kinds: Vec<GatewayEndpointKind> = endpoints
@@ -917,7 +917,7 @@ impl ThreadHost for LiveThreadSurface {
             if let Some(first) = listed.first()
                 && listed.iter().all(|endpoint| endpoint.failed)
             {
-                return Err(format!("host_unavailable:{}", first.socket));
+                return Err(format!("device_unavailable:{}", first.socket));
             }
             let mut view = ThreadHostView::default();
             for endpoint in listed {

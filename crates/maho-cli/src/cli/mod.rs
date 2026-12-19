@@ -132,4 +132,5 @@ pub mod command_words;
 pub mod continue_moved;
 pub mod cross_project_session;
 pub mod print_then_exit;
+pub mod pycache_prune;
 pub mod session_opening;

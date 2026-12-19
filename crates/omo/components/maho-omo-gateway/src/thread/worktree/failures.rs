@@ -67,7 +67,7 @@ fn table(reason: &str) -> (&'static str, &'static str) {
             "A folder already exists where the worktree would go; pass another worktree.branch.",
         ),
         "no_space" => (
-            "host_unavailable",
+            "device_unavailable",
             "Free disk space on that device, then retry; nothing was created.",
         ),
         "permission_denied" => (
@@ -79,7 +79,7 @@ fn table(reason: &str) -> (&'static str, &'static str) {
             "Install git on that device, or drop worktree.",
         ),
         "git_timeout" => (
-            "host_unavailable",
+            "device_unavailable",
             "git did not answer in time on that device; retry once it is idle.",
         ),
         "worktree_left_behind" => (
@@ -176,7 +176,7 @@ mod tests {
         let left = folder_failure("worktree_left_behind", "left", None);
         assert_eq!(left.code.as_str(), "partial_commit");
         let full = folder_failure("no_space", "full", None);
-        assert_eq!(full.code.as_str(), "host_unavailable");
+        assert_eq!(full.code.as_str(), "device_unavailable");
     }
 
     #[test]

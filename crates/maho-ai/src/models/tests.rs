@@ -17,7 +17,10 @@ fn builtin(provider: &str, id: &str) -> Model {
 #[test]
 fn catalog_matches_senpi_generated_counts_and_order() {
     assert_eq!(get_builtin_providers().len(), 43);
-    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 1994);
+    // SENPI_CATALOG_PIN baseline (1994, including `meta` from providers/data/meta.json) + 5
+    // temporary hand-added `gpt-6.3-astra*` rows copied verbatim from senpi v2026.12.16
+    // (`f4e72bc406`) `gen-models.mjs` output until the full catalog refresh PR updates the pin.
+    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 1994 + 5);
     assert_eq!(
         get_builtin_providers().first().copied(),
         Some("alibaba-token-plan")

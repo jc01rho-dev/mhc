@@ -83,6 +83,7 @@ pub fn prepare_edit_arguments(mut input: Value) -> Result<Value, ToolError> {
 }
 pub fn create_edit_tool_definition(cwd: PathBuf, options: EditToolOptions) -> ToolDefinition {
     let server_pinned = options.operations.is_some() || options.filesystem_policy.is_some();
+    let local = options.operations.is_none();
     let ops = options
         .operations
         .unwrap_or_else(|| Arc::new(LocalEditOperations));
@@ -128,6 +129,9 @@ pub fn create_edit_tool_definition(cwd: PathBuf, options: EditToolOptions) -> To
                     "Could not edit file: {}. {message}.",
                     input.path
                 )));
+            }
+            if local {
+                crate::path_utils::refuse_special_file(&path, &input.path, "edit").await?;
             }
             call.signal.check()?;
             let buffer = ops.read_file(&path).await?;

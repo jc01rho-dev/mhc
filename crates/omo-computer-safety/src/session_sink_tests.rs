@@ -11,9 +11,22 @@ use omo_computer_session::Session;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
+/// The engine's pid in the fake's world: the scenario's `self_set`.
+const ENGINE: u32 = 9001;
+
 fn session(pid: u32, script: StopPathScript, sink: &RecordingSink) -> Session {
+    session_in_world(pid, ENGINE, script, sink)
+}
+
+/// A session over a fake whose world holds `engine` as the engine's own pid.
+fn session_in_world(
+    pid: u32,
+    engine: u32,
+    script: StopPathScript,
+    sink: &RecordingSink,
+) -> Session {
     let windows = format!(
-        r#"{{"windows":[{{"id":"101","title":"t","app":"Notes","pid":{pid},"x":0,"y":0,"width":800,"height":600,"focused":true,"elevated":null}}]}}"#
+        r#"{{"windows":[{{"id":"101","title":"t","app":"Notes","pid":{pid},"x":0,"y":0,"width":800,"height":600,"focused":true,"elevated":null}}],"self_set":[{engine}]}}"#
     );
     let scenario = FakeScenario::from_json(&windows).expect("scenario");
     let backend = FakeBackend::with_parts(scenario, FakeClock::default(), sink.clone());
@@ -32,7 +45,6 @@ fn wire(refusal: Refusal) -> (&'static str, Option<&'static str>) {
 /// `stopPath.stop` run, and the refusal both exec verbs answer.
 #[test]
 fn every_refused_exec_leaves_the_recording_sink_empty() {
-    let own = std::process::id();
     let cases = [
         (
             StopPathScript::Live,
@@ -51,7 +63,7 @@ fn every_refused_exec_leaves_the_recording_sink_empty() {
         (StopPathScript::Live, 4242, true, true, ("Suspended", "api")),
         (
             StopPathScript::Live,
-            own,
+            ENGINE,
             true,
             false,
             ("ProtectedProcess", "self_target"),
@@ -94,6 +106,46 @@ fn every_refused_exec_leaves_the_recording_sink_empty() {
         "the same sink records an admitted click: {:?}",
         sink.lines()
     );
+}
+
+/// #14802: the fake's windows carry scripted pids, so the self set over a fake is the
+/// scenario's `self_set`, never this process's real pid: a scripted window whose pid happens
+/// to equal the real pid is another app, and the type is delivered.
+#[test]
+fn a_fake_window_on_the_real_pid_is_not_self() {
+    let sink = RecordingSink::default();
+    let real = std::process::id();
+    let mut session = session_in_world(real, real.wrapping_add(1), StopPathScript::Live, &sink);
+    session.open(params(json!({}))).expect("open");
+    session.stop_path_start(params(json!({})));
+    let typed = session.type_text(params(json!({ "target": "101", "text": "hi" })));
+    assert!(
+        typed.is_ok(),
+        "admitted: {:?}",
+        typed.err().map(|r| wire(r.refusal))
+    );
+    assert!(!sink.is_empty(), "the type reached the sink");
+}
+
+#[test]
+fn an_empty_self_set_admits_a_window_on_the_real_pid() {
+    let sink = RecordingSink::default();
+    let real = std::process::id();
+    let windows = format!(
+        r#"{{"windows":[{{"id":"101","title":"t","app":"Notes","pid":{real},"x":0,"y":0,"width":800,"height":600,"focused":true,"elevated":null}}],"self_set":[]}}"#
+    );
+    let scenario = FakeScenario::from_json(&windows).expect("scenario");
+    let backend = FakeBackend::with_parts(scenario, FakeClock::default(), sink.clone());
+    let mut session = Session::new(Box::new(backend.with_stop_path(StopPathScript::Live)));
+    session.open(params(json!({}))).expect("open");
+    session.stop_path_start(params(json!({})));
+    let typed = session.type_text(params(json!({ "target": "101", "text": "hi" })));
+    assert!(
+        typed.is_ok(),
+        "admitted: {:?}",
+        typed.err().map(|r| wire(r.refusal))
+    );
+    assert!(!sink.is_empty(), "the type reached the sink");
 }
 
 fn stop_path(session: &Session) -> Value {

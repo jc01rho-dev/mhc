@@ -725,6 +725,10 @@ fn sections(include_gateway: bool) -> Vec<Field> {
                 f("disabled_builtins", array(s())),
             ]),
         ),
+        // Delegated model choice skips `provider/model` references matching these patterns
+        // (`*` = any run of characters; task-integration.md §16). Accepted wherever a section is;
+        // the view holds the union of every layer's list (spec §9).
+        f("exclude_models", array(s())),
     ];
     if include_gateway {
         out.push(f("gateway", map(Rule::Any)));
