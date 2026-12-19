@@ -91,7 +91,7 @@ pub use size::{
     runtime_size_standing,
 };
 pub use stamp::{
-    RETENTION_STAMP_CONFIG_KEY, RetentionResumePoints, clear_retention_cursor,
-    read_retention_resume_points, retention_cursor_path, retention_resume_pending,
-    write_retention_resume_points,
+    MaintenanceStamp, RetentionResumePoints, clear_retention_cursor, maintenance_stamp_path,
+    read_maintenance_stamp, read_retention_resume_points, retention_cursor_path,
+    retention_resume_pending, write_maintenance_stamp, write_retention_resume_points,
 };

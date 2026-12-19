@@ -370,7 +370,7 @@ impl SeatHarness {
                 caller_reply_senders: Arc::new(Vec::new),
 
                 installed_engine_version: Some(Arc::new(|| {
-                    Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
+                    Some(maho_core::engine_build_identity::engine_version().to_owned())
                 })),
                 remote_thread_port: None,
                 admit_intake: None,

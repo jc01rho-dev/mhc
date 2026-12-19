@@ -14,6 +14,7 @@ struct Host {
     entries: Vec<SessionEntry>,
     activity: Arc<Mutex<Vec<(u64, UserActivityListener)>>>,
     next_listener: std::sync::atomic::AtomicU64,
+    builds: std::sync::atomic::AtomicU64,
 }
 impl Host {
     fn record_user_activity(&self, kind: UserActivityKind) {
@@ -48,6 +49,14 @@ impl SessionManager for Host {
         self.entries.last().map(|entry| entry.id.clone())
     }
     fn get_session_name(&self) -> Option<String> {
+        None
+    }
+    /// Counts every context the extension asks for, so a test can tell a session start that kept
+    /// the built context from one that only read the last usage out of it. Answering `None` keeps
+    /// the host on its plain `build_session_context(&entries)` projection.
+    fn build_context_messages(&self) -> Option<Vec<JsonValue>> {
+        self.builds
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         None
     }
 }
@@ -341,6 +350,7 @@ async fn restored_keepalive_waits_for_first_activity_after_every_session_start_r
             model,
             activity: Arc::default(),
             next_listener: Default::default(),
+            builds: Default::default(),
         });
         let (warmed, mut warms) = tokio::sync::mpsc::unbounded_channel();
         let keepalive = CacheKeepalive {
@@ -403,6 +413,64 @@ async fn restored_keepalive_waits_for_first_activity_after_every_session_start_r
     }
 }
 
+/// senpi#8528: `session_start` reads the last assistant usage and timestamp from the built context
+/// and keeps nothing else, so a reopened session that runs no turn does not hold its transcript
+/// twice; a ping that fires first builds the context when it fires.
+#[tokio::test(start_paused = true)]
+async fn a_ping_before_any_turn_builds_the_context_instead_of_reusing_a_session_start_copy() {
+    let model = model();
+    let host = Arc::new(Host {
+        entries: restored_entries(&model),
+        model,
+        activity: Arc::default(),
+        next_listener: Default::default(),
+        builds: Default::default(),
+    });
+    let (warmed, mut warms) = tokio::sync::mpsc::unbounded_channel();
+    let keepalive = CacheKeepalive {
+        warm: Arc::new(move |_, messages, _, _| {
+            let warmed = warmed.clone();
+            Box::pin(async move {
+                let _receiver_alive = warmed.send(messages.len());
+                Ok::<_, ExtensionFailure>(
+                    maho_ai::api::warm_prompt_cache::WarmPromptCacheResult::Unsupported,
+                )
+            })
+        }),
+        prewarm: Arc::new(|_, _, _| {
+            Box::pin(async { panic!("anthropic sessions are not prewarmed") })
+        }),
+    };
+    let mut runner =
+        maho_ext_host::ExtensionRunner::from_static(vec![Box::new(keepalive)], context(&host));
+    runner.bind_core(host.clone(), context(&host));
+    runner
+        .bind_context_actions(host.clone())
+        .expect("bind context actions");
+    runner
+        .emit(ExtensionEvent::SessionStart(SessionStartEvent {
+            sizes_only: false,
+            reason: SessionReason::Resume,
+            initial_model_provenance: None,
+            previous_session_file: None,
+            attended: None,
+        }))
+        .await
+        .expect("session start");
+    assert!(runner.errors.is_empty(), "{:?}", runner.errors);
+    // The usage and timestamp still come from the built context: without them nothing would arm.
+    assert_eq!(host.builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    host.record_user_activity(UserActivityKind::Draft);
+    let sent = tokio::time::timeout(std::time::Duration::from_secs(5), warms.recv())
+        .await
+        .expect("activity arms the keep-alive")
+        .expect("warm request");
+    // The ping built the context itself instead of a session-start copy being kept for it.
+    assert_eq!(sent, 1);
+    assert_eq!(host.builds.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
 /// index.ts `if (event.sizesOnly) return;`: a sizes-only `session_start` neither starts the
 /// session prewarm nor arms the keep-alive, so nothing subscribes to user activity and activity
 /// cannot trigger a warm. A normal start on the same runner then subscribes, proving the probe.
@@ -414,6 +482,7 @@ async fn sizes_only_session_start_neither_prewarms_nor_arms() {
         model,
         activity: Arc::default(),
         next_listener: Default::default(),
+        builds: Default::default(),
     });
     let (warmed, mut warms) = tokio::sync::mpsc::unbounded_channel();
     let keepalive = CacheKeepalive {

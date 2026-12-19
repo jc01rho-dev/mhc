@@ -3456,6 +3456,29 @@ impl SessionManager {
         self.compact_entries().as_ref().clone()
     }
 
+    /// The last `count` entries of `entries()`, in the same order (senpi#8731 `entries({ tail })`): a recent-entries
+    /// poll materializes only those. The resident tail answers when it holds every one of them; a range that
+    /// crosses a mirror trim reads the history from the file but materializes only its suffix.
+    pub fn entries_tail(&self, count: usize) -> Vec<Value> {
+        if let Some(tail) = self.entries_after(self.full_entry_count.saturating_sub(count)) {
+            return tail;
+        }
+        if self.mirror_trimmed && self.session_file.is_some() {
+            let mut history: Vec<Value> = self
+                .load_full_history_entries()
+                .into_iter()
+                .filter(|entry| entry_type(entry) != "session")
+                .collect();
+            let suffix = history.split_off(history.len().saturating_sub(count));
+            return suffix
+                .iter()
+                .map(|entry| self.resident_store.materialize(entry))
+                .collect();
+        }
+        let entries = self.compact_entries();
+        entries[entries.len().saturating_sub(count)..].to_vec()
+    }
+
     /// Visits the same entries as `entries()`, in the same order, without materializing them:
     /// resident entries keep their spilled-string tokens. For readers that never look at large
     /// string content (types, roles, usage), so a footer refresh does not rehydrate the history.
@@ -6872,6 +6895,75 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    fn entries_view_is_built(manager: &SessionManager) -> bool {
+        manager
+            .entries_cache
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    #[test]
+    fn entries_tail_materializes_only_the_suffix_of_a_resident_history() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        for turn in 0..10 {
+            manager.append_message(
+                json!({ "role": "user", "content": format!("turn {turn}"), "timestamp": turn }),
+            );
+        }
+        manager.invalidate_entries_cache();
+        let tail = manager.entries_tail(3);
+        assert!(!entries_view_is_built(&manager));
+        let whole = manager.entries();
+        assert_eq!(tail, whole[7..].to_vec());
+        assert_eq!(manager.entries_tail(50), whole);
+    }
+
+    #[test]
+    fn entries_tail_matches_entries_across_a_mirror_trim() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        for turn in 0..6 {
+            manager.append_message(
+                json!({ "role": "user", "content": format!("turn {turn}"), "timestamp": turn }),
+            );
+            manager.append_message(
+                json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+            );
+        }
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 99 }));
+        manager.append_compaction(
+            "digest",
+            kept["id"].as_str().expect("kept id"),
+            10,
+            None,
+            None,
+            None,
+        );
+        assert!(manager.mirror_trimmed);
+        for turn in 0..3 {
+            manager.append_message(
+                json!({ "role": "user", "content": format!("after {turn}"), "timestamp": 100 + turn }),
+            );
+        }
+        let count = manager.get_entry_count();
+        assert!(manager.entries_after(count - 2).is_some());
+        assert!(manager.entries_after(count - 5).is_none());
+        manager.invalidate_entries_cache();
+        let resident = manager.entries_tail(2);
+        let across_trim = manager.entries_tail(5);
+        let beyond_history = manager.entries_tail(count + 3);
+        assert!(!entries_view_is_built(&manager));
+        let whole = manager.entries();
+        assert_eq!(whole.len(), count);
+        assert_eq!(resident, whole[whole.len() - 2..].to_vec());
+        assert_eq!(across_trim, whole[whole.len() - 5..].to_vec());
+        assert_eq!(beyond_history, whole);
     }
 
     #[test]

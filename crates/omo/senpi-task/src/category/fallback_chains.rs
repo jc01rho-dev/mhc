@@ -64,19 +64,15 @@ pub static CATEGORY_FALLBACK_CHAINS: LazyLock<Vec<(&'static str, Vec<DelegateFal
                     rung(CLAUDE, "claude-fable-5-1", Some("xhigh")),
                 ],
             ),
-            // The three GPT deep lanes run one exact model each (#14155): no older GPT, no Fast tier
-            // and no other family behind it.
+            // The two GPT lanes run one exact model each (#14155): no older GPT, no Fast tier and no
+            // other family behind it.
             (
                 "ultrabrain",
                 vec![rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.2-astra", Some("max"))],
             ),
             (
-                "deep-low",
-                vec![rung(GPT_SUBSCRIPTION, "gpt-6.2-sol", Some("medium"))],
-            ),
-            (
-                "deep-high",
-                vec![rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.2-astra", Some("high"))],
+                "deep",
+                vec![rung(GPT_SUBSCRIPTION_ZEN, "gpt-6.2-astra", Some("medium"))],
             ),
             (
                 "artistry",
