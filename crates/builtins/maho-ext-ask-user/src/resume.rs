@@ -570,6 +570,7 @@ mod tests {
             call("b", false),
             serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"c","name":"request_user_input","incomplete":true,"arguments":{}}]}}),
             serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"d","name":"ask_user_question","arguments":{}}]}}),
+            serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"e","name":"request_user_input","arguments":{}}]}}),
             result("a", false, true, "pending"),
             result("b", false, true, "pending"),
             result("b", true, true, "pending"),
@@ -593,11 +594,20 @@ mod tests {
                 "{entries:?}"
             );
         }
-        // A token where it could change the answer forces the full scan.
+        // A token where it could change the answer forces the full scan. Every call in these
+        // branches reads as answered once the token is taken at face value, so each case holds
+        // only through its token guard.
         let token = format!("{}{}", maho_ext_api::RESIDENT_STRING_PREFIX, "0".repeat(64));
         for entries in [
-            vec![call(&token, true)],
-            vec![call("a", true), result(&token, false, false, "answered")],
+            vec![
+                call(&token, true),
+                serde_json::json!({"type":"custom","customType":ASK_USER_RESUMED_ENTRY,"data":{"toolCallId":token}}),
+            ],
+            vec![
+                call("a", true),
+                result("a", false, false, "answered"),
+                result(&token, false, false, "answered"),
+            ],
             vec![
                 serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"a","name":"ask_user_question","arguments":{"waitForAnswer":true,"questions":[{"header":"Choice","question":token,"multiSelect":false}]}}]}}),
                 result("a", false, false, "answered"),
@@ -605,6 +615,259 @@ mod tests {
         ] {
             assert!(may_have_dangling_question(&branch(&entries)));
         }
+    }
+    /// A host that keeps a resident form: both walks read the entries in place and only
+    /// `get_branch()` copies them, which `copies` counts.
+    struct CountedBranch {
+        entries: Vec<SessionEntry>,
+        copies: std::sync::atomic::AtomicUsize,
+        actions: Option<AskUserHost>,
+    }
+    impl ToolSessionManager for CountedBranch {
+        fn session_id(&self) -> &str {
+            "s"
+        }
+        fn session_file(&self) -> Option<&Path> {
+            None
+        }
+    }
+    impl SessionManager for CountedBranch {
+        fn get_entries(&self) -> Vec<SessionEntry> {
+            self.entries.clone()
+        }
+        fn get_branch(&self) -> Vec<SessionEntry> {
+            self.copies
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.entries.clone()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+        fn get_branch_tail_where(
+            &self,
+            keep: &SessionEntryFilter<'_>,
+            satisfied: &mut dyn FnMut(&JsonValue) -> bool,
+        ) -> Vec<SessionEntry> {
+            let mut kept = Vec::new();
+            for entry in self.entries.iter().rev() {
+                if keep(&entry.data) {
+                    kept.push(entry.clone());
+                    if satisfied(&entry.data) {
+                        break;
+                    }
+                }
+            }
+            kept.reverse();
+            kept
+        }
+        fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&JsonValue)) {
+            for entry in &self.entries {
+                visit(&entry.data);
+            }
+        }
+        fn extension_context_actions(&self) -> Option<&dyn ExtensionContextActions> {
+            self.actions
+                .as_ref()
+                .map(|actions| actions as &dyn ExtensionContextActions)
+        }
+    }
+    /// Context actions that answer the ask-user settings and are idle; resume reads nothing else.
+    struct AskUserHost;
+    impl ExtensionContextActions for AskUserHost {
+        fn get_model(&self) -> Option<Model> {
+            None
+        }
+        fn get_service_tier(&self) -> Option<ServiceTier> {
+            None
+        }
+        fn get_scoped_models(&self) -> Vec<ScopedModel> {
+            Vec::new()
+        }
+        fn get_agent_dir(&self) -> std::path::PathBuf {
+            "/tmp/agent".into()
+        }
+        fn is_idle(&self) -> bool {
+            true
+        }
+        fn is_project_trusted(&self) -> bool {
+            true
+        }
+        fn get_signal(&self) -> Option<AbortSignal> {
+            None
+        }
+        fn abort(&self, _source: Option<AbortSource>) {}
+        fn has_pending_messages(&self) -> bool {
+            false
+        }
+        fn request_reload(&self) -> ExtensionFuture<'_, ()> {
+            Box::pin(async { Err("unexpected reload".into()) })
+        }
+        fn is_compacting(&self) -> bool {
+            false
+        }
+        fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision> {
+            Box::pin(async { Ok(Default::default()) })
+        }
+        fn shutdown(&self) {}
+        fn get_context_usage(&self) -> Option<ContextUsage> {
+            None
+        }
+        fn get_compaction_settings(&self) -> CompactionSettings {
+            panic!("unexpected compaction settings")
+        }
+        fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
+            None
+        }
+        fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
+            0.0
+        }
+        fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings {
+            PromptCacheKeepAliveSettings {
+                enabled: false,
+                max_requests_per_session: 0,
+                max_cost_usd_per_session: 0.0,
+                margin_seconds: 0.0,
+            }
+        }
+        fn get_look_at_settings(&self) -> LookAtSettings {
+            panic!("unexpected settings")
+        }
+        fn get_ask_user_settings(&self) -> AskUserSettings {
+            AskUserSettings {
+                enabled: true,
+                timeout_minutes: 1.0,
+            }
+        }
+        fn get_image_settings(&self) -> ImageSettings {
+            panic!("unexpected settings")
+        }
+        fn session_settings(&self) -> &dyn ExtensionSessionSettings {
+            panic!("unexpected settings")
+        }
+        fn compact(&self, _options: CompactOptions) {
+            panic!("unexpected compaction")
+        }
+        fn prepare_provider_request(
+            &self,
+            _messages: Vec<maho_agent::types::AgentMessage>,
+        ) -> ExtensionFuture<'_, ProviderRequestPreparation> {
+            Box::pin(async { Err("unexpected provider request".into()) })
+        }
+        fn begin_compaction(&self, _options: BeginCompactionOptions) -> Option<AbortSignal> {
+            panic!("unexpected compaction")
+        }
+        fn update_compaction(&self, _options: UpdateCompactionOptions) {
+            panic!("unexpected compaction")
+        }
+        fn end_compaction(&self, _options: EndCompactionOptions) {
+            panic!("unexpected compaction")
+        }
+        fn get_message_revision(&self) -> u64 {
+            0
+        }
+        fn apply_compaction(
+            &self,
+            _result: CompactionResult,
+            _options: ApplyCompactionOptions,
+        ) -> ExtensionFuture<'_, ApplyCompactionResult> {
+            Box::pin(async { Err("unexpected compaction".into()) })
+        }
+        fn get_system_prompt(&self) -> String {
+            String::new()
+        }
+        fn get_system_prompt_options(&self) -> BuildSystemPromptOptions {
+            Default::default()
+        }
+        fn get_loaded_hook_sources(&self) -> LoadedHookSources {
+            panic!("unexpected hooks")
+        }
+        fn kernel_tools(&self) -> Option<&dyn ExtensionKernelTools> {
+            None
+        }
+    }
+    /// Runs `resume_dangling_questions` over `entries`, with the ask-user settings bound or not,
+    /// and returns its outcome, how often the branch was copied and the entries it appended.
+    async fn resume_over(
+        entries: &[Value],
+        bound: bool,
+    ) -> (
+        Result<(), ExtensionFailure>,
+        usize,
+        Vec<(String, Option<Value>)>,
+    ) {
+        let capture = Arc::new(Capture::default());
+        let runtime = ExtensionRuntime::default();
+        runtime.bind(capture.clone());
+        let api = Arc::new(ExtensionApi::new(
+            LoadedExtension::new("ask-user", "/tmp".into(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            runtime,
+        ));
+        let session = Arc::new(CountedBranch {
+            entries: branch(entries).0,
+            copies: std::sync::atomic::AtomicUsize::new(0),
+            actions: bound.then_some(AskUserHost),
+        });
+        let mut ctx = context();
+        ctx.session_manager = session.clone() as Arc<dyn SessionManager>;
+        let outcome = resume_dangling_questions(api, &ctx).await;
+        let appended = capture.entries.lock().expect("entries").clone();
+        (
+            outcome,
+            session.copies.load(std::sync::atomic::Ordering::SeqCst),
+            appended,
+        )
+    }
+    // PERF-DIVERGENCE(ask-user resume.ts): a branch whose question calls are all answered is decided
+    // from the walks and never copied, a branch with a dangling call is copied once, and a settings
+    // failure surfaces even when the walks would have returned early.
+    #[tokio::test]
+    async fn resume_copies_the_branch_only_when_a_question_may_dangle() {
+        let ask = |id: &str, arguments: Value| {
+            serde_json::json!({"type":"message","message":{"role":"assistant","content":[
+                {"type":"toolCall","id":id,"name":"ask_user_question","arguments":arguments}
+            ]}})
+        };
+        let questions = serde_json::json!({"waitForAnswer":true,"questions":[{"header":"Choice","question":"Pick?","multiSelect":false}]});
+        let answered = [
+            ask("resume-answered", questions),
+            serde_json::json!({"type":"message","message":{"role":"toolResult","toolCallId":"resume-answered","toolName":"ask_user_question","isError":false,"content":[],"details":{"accepted":false,"status":"answered"}}}),
+        ];
+        assert!(find_dangling_questions(&answered).is_empty());
+
+        let (outcome, copies, appended) = resume_over(&answered, true).await;
+        outcome.expect("resumed");
+        assert_eq!(copies, 0);
+        assert!(appended.is_empty(), "{appended:?}");
+
+        let (outcome, copies, appended) = resume_over(&answered, false).await;
+        assert!(outcome.is_err());
+        assert_eq!(copies, 0);
+        assert!(appended.is_empty(), "{appended:?}");
+
+        let dangling = [ask("resume-dangling", serde_json::json!({}))];
+        let (outcome, copies, appended) = resume_over(&dangling, true).await;
+        outcome.expect("resumed");
+        assert_eq!(copies, 1);
+        assert_eq!(
+            appended,
+            vec![
+                (
+                    ASK_USER_RESUMED_ENTRY.to_owned(),
+                    Some(serde_json::json!({"toolCallId":"resume-dangling"}))
+                ),
+                (
+                    crate::notify::ASK_USER_SETTLEMENT_ENTRY.to_owned(),
+                    Some(
+                        serde_json::json!({"requestId":"resume-dangling","status":"orphaned-after-restart"})
+                    )
+                ),
+            ]
+        );
     }
     // omo #9268 / senpi resume.ts settleUnrestorable: a dangling call whose arguments no longer form a
     // question set settles orphaned-after-restart once (settlement entry, closed event, one framed
