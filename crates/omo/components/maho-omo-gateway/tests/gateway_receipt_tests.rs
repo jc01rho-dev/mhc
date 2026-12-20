@@ -1084,28 +1084,29 @@ fn a_remote_send_replay_without_a_delivery_id_is_marked_repeated_with_its_outcom
     );
 }
 
-fn raw_receipt_row(
-    connection: &rusqlite::Connection,
-    key: &str,
-    status: &str,
-    owner: &str,
-    args_hash: &str,
-    result: Option<&str>,
-    error_note: Option<&str>,
+struct RawReceiptRow<'a> {
+    key: &'a str,
+    status: &'a str,
+    owner: &'a str,
+    args_hash: &'a str,
+    result: Option<&'a str>,
+    error_note: Option<&'a str>,
     now: i64,
-) {
+}
+
+fn raw_receipt_row(connection: &rusqlite::Connection, row: RawReceiptRow<'_>) {
     connection
         .execute(
             "INSERT INTO receipts (principal, operation, idempotency_key, args_hash, status, owner_instance, result, error_note, created_at, updated_at, expires_at) VALUES ('session:caller-1', 'thread_send', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
             params![
-                key,
-                args_hash,
-                status,
-                owner,
-                result,
-                error_note,
-                now,
-                now + GATEWAY_RECEIPT_RETENTION_MS
+                row.key,
+                row.args_hash,
+                row.status,
+                row.owner,
+                row.result,
+                row.error_note,
+                row.now,
+                row.now + GATEWAY_RECEIPT_RETENTION_MS
             ],
         )
         .expect("a legacy receipt row");
@@ -1132,43 +1133,51 @@ fn legacy_receipts_written_under_raw_keys_are_found_and_new_keys_store_scoped_di
         rusqlite::Connection::open(gateway_database_path(dir.path())).expect("another connection");
     raw_receipt_row(
         &connection,
-        "legacy-completed",
-        "completed",
-        "instance-a",
-        "original",
-        Some(r#"{"kind":"ok","thread":"original"}"#),
-        None,
-        now,
+        RawReceiptRow {
+            key: "legacy-completed",
+            status: "completed",
+            owner: "instance-a",
+            args_hash: "original",
+            result: Some(r#"{"kind":"ok","thread":"original"}"#),
+            error_note: None,
+            now,
+        },
     );
     raw_receipt_row(
         &connection,
-        "legacy-uncertain",
-        "uncertain",
-        "instance-a",
-        "original",
-        None,
-        Some("unknown outcome"),
-        now,
+        RawReceiptRow {
+            key: "legacy-uncertain",
+            status: "uncertain",
+            owner: "instance-a",
+            args_hash: "original",
+            result: None,
+            error_note: Some("unknown outcome"),
+            now,
+        },
     );
     raw_receipt_row(
         &connection,
-        "legacy-prepared",
-        "prepared",
-        "instance-a",
-        "original",
-        None,
-        None,
-        now,
+        RawReceiptRow {
+            key: "legacy-prepared",
+            status: "prepared",
+            owner: "instance-a",
+            args_hash: "original",
+            result: None,
+            error_note: None,
+            now,
+        },
     );
     raw_receipt_row(
         &connection,
-        "legacy-live",
-        "prepared",
-        "instance-old",
-        "original",
-        None,
-        None,
-        now,
+        RawReceiptRow {
+            key: "legacy-live",
+            status: "prepared",
+            owner: "instance-old",
+            args_hash: "original",
+            result: None,
+            error_note: None,
+            now,
+        },
     );
 
     assert_eq!(

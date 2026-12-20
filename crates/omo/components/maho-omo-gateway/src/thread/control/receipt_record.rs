@@ -55,10 +55,8 @@ pub fn stored_key(principal: &str, operation: &str, key: &str) -> String {
 /// order that does not matter: a reference names a field whose value equals the stored text.
 fn input_leaves(value: &Value, path: &str, into: &mut Vec<(String, String)>) {
     match value {
-        Value::String(text) => {
-            if !text.is_empty() && !path.is_empty() {
-                into.push((path.to_owned(), text.clone()));
-            }
+        Value::String(text) if !text.is_empty() && !path.is_empty() => {
+            into.push((path.to_owned(), text.clone()));
         }
         Value::Array(items) => {
             for (index, item) in items.iter().enumerate() {
@@ -110,15 +108,17 @@ fn parse_thread_link_url(url: &str) -> Option<String> {
     if encoded.is_empty() || encoded.contains(['/', '?', '#']) {
         return None;
     }
-    let mut bytes = Vec::with_capacity(encoded.len());
-    let mut chars = encoded.char_indices();
-    while let Some((index, character)) = chars.next() {
-        if character == '%' {
+    let raw = encoded.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut index = 0;
+    while index < raw.len() {
+        if raw[index] == b'%' {
             let hex = encoded.get(index + 1..index + 3)?;
             bytes.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
         } else {
-            let mut buffer = [0_u8; 4];
-            bytes.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+            bytes.push(raw[index]);
+            index += 1;
         }
     }
     let decoded = String::from_utf8(bytes).ok()?;
@@ -581,5 +581,14 @@ mod tests {
         assert_eq!(again["kind"], "error");
         assert_eq!(again["error"]["code"], "not_found");
         assert_eq!(again["error"]["details"]["thread"], "dur-on-b");
+    }
+
+    #[test]
+    fn a_percent_encoded_thread_link_url_decodes_without_repeating_hex_digits() {
+        assert_eq!(
+            parse_thread_link_url("omo-thread://v1/dur%2F1%20a"),
+            Some("dur/1 a".to_owned())
+        );
+        assert_eq!(parse_thread_link_url("omo-thread://v1/bad%2"), None);
     }
 }

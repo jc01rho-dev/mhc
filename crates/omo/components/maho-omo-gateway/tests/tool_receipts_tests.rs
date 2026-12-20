@@ -558,7 +558,7 @@ fn a_create_left_uncertain_keeps_its_first_cause_and_the_recovery_settles_then_r
 fn receipts_a_build_before_16510_completed_with_the_retired_code_replay_device_unavailable_and_run_nothing()
  {
     let (_dir, real) = store();
-    let receipts = ToolReceipts::new(real as Arc<dyn ToolReceiptStore>);
+    let receipts = ToolReceipts::new(Arc::new(real));
     let runs = Arc::new(AtomicUsize::new(0));
     // The retired spelling, built so a scan for the literal does not match this file.
     let retired = ["host", "unavailable"].join("_");
@@ -575,26 +575,22 @@ fn receipts_a_build_before_16510_completed_with_the_retired_code_replay_device_u
             "details": { "reason": "host_not_answering" },
         },
     });
-    let stored_create = {
-        let mut result = json!({
-            "kind": "ok",
-            "thread": "dur-made",
-            "name": "made",
-            "status": "live",
-            "cwd": "/w",
-            "created_at": "2026-12-01T00:00:00.000Z",
-            "updated_at": null,
-            "link": "[made](omo-thread://v1/dur-made)",
-            "surface": "daemon",
-            "state": "idle",
-            "deduplicated": false,
-            "prompt": { "error": refusal(&retired, "The prompt was not delivered.") },
-            "warnings": [refusal(&retired, "The alias was not claimed.")],
-            "local_name_unavailable": retired,
-        });
-        result["local_name_unavailable"] = json!(retired);
-        result
-    };
+    let stored_create = json!({
+        "kind": "ok",
+        "thread": "dur-made",
+        "name": "made",
+        "status": "live",
+        "cwd": "/w",
+        "created_at": "2026-12-01T00:00:00.000Z",
+        "updated_at": null,
+        "link": "[made](omo-thread://v1/dur-made)",
+        "surface": "daemon",
+        "state": "idle",
+        "deduplicated": false,
+        "prompt": { "error": refusal(&retired, "The prompt was not delivered.") },
+        "warnings": [refusal(&retired, "The alias was not claimed.")],
+        "local_name_unavailable": retired,
+    });
     // The first call of each key stores the result a pre-#16510 build wrote.
     let first_close =
         block_on(
@@ -689,7 +685,7 @@ fn a_keyed_call_answers_its_first_outcome_within_the_horizon_and_is_a_new_call_a
     let start = 1_800_000_000_000_i64;
     let clock = Arc::new(AtomicI64::new(start));
     let (dir, store) = store_at(&clock);
-    let receipts = ToolReceipts::new(store);
+    let receipts = ToolReceipts::new(Arc::new(store));
     let runs = Arc::new(AtomicUsize::new(0));
     let first = run_once(&receipts, &runs, rename_args("rename-horizon"), renamed());
     assert_eq!(first, renamed());
@@ -721,7 +717,7 @@ fn a_keyed_call_answers_its_first_outcome_within_the_horizon_and_is_a_new_call_a
 
     // The store restarted inside the horizon still answers the repeat from its receipt.
     drop(receipts);
-    let restarted = ToolReceipts::new(store_over(&dir, &clock));
+    let restarted = ToolReceipts::new(Arc::new(store_over(&dir, &clock)));
     clock.store(start + RECEIPT_HORIZON_MS + 60_000, Ordering::Relaxed);
     let replay = run_once(
         &restarted,
@@ -738,7 +734,7 @@ fn a_create_answer_with_queued_guidance_replays_byte_equal_and_the_record_stores
     let start = 1_800_000_000_000_i64;
     let clock = Arc::new(AtomicI64::new(start));
     let (dir, store) = store_at(&clock);
-    let receipts = ToolReceipts::new(store);
+    let receipts = ToolReceipts::new(Arc::new(store));
     let delivery = json!({
         "kind": "follow_up",
         "queue_position": 1,
@@ -829,7 +825,7 @@ fn run_read(receipts: &ToolReceipts, runs: &Arc<AtomicUsize>, args: Value, answe
 #[test]
 fn a_repeated_read_replays_a_recorded_refusal_and_runs_an_answered_read_again() {
     let (_dir, real) = store();
-    let receipts = ToolReceipts::new(real);
+    let receipts = ToolReceipts::new(Arc::new(real));
     let runs = Arc::new(AtomicUsize::new(0));
     let answered_args = json!({ "thread": "peer", "idempotency_key": "read-answered" });
     let first = run_read(
@@ -878,7 +874,7 @@ fn a_thrown_transport_failure_settles_its_receipt_under_the_failure_code_never_t
     let dir = tempfile::tempdir().expect("tempdir");
     let options = GatewayStoreOptions::new(dir.path().to_string_lossy().into_owned());
     let store: Arc<dyn GatewayStoreApi> = create_gateway_store(options).expect("store");
-    let receipts = ToolReceipts::new(store);
+    let receipts = ToolReceipts::new(Arc::new(store));
     let runs = Arc::new(AtomicUsize::new(0));
     let args = rename_args("rename-thrown");
     let thrown = transport_failure("device_unavailable:/run/secret socket exploded", None);

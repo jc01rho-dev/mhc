@@ -126,17 +126,17 @@ pub fn template(id: &str) -> Option<TemplateText> {
 pub fn fill(template: &str, slots: &Slots) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
-    while let Some(start) = rest.find(|character: char| character == '{' || character == '}') {
+    while let Some(start) = rest.find(['{', '}']) {
         out.push_str(&rest[..start]);
         let tail = &rest[start..];
-        if tail.starts_with("{{") {
+        if let Some(stripped) = tail.strip_prefix("{{") {
             out.push('{');
-            rest = &tail[2..];
+            rest = stripped;
             continue;
         }
-        if tail.starts_with("}}") {
+        if let Some(stripped) = tail.strip_prefix("}}") {
             out.push('}');
-            rest = &tail[2..];
+            rest = stripped;
             continue;
         }
         if tail.starts_with('{')
