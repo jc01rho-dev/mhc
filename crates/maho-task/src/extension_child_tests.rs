@@ -5,7 +5,8 @@ use super::*;
 use crate::record::TaskRecord;
 use crate::runner::{BoxFuture, ProcessRunner, RunOutcome, RunSpec};
 use maho_ext_api::{
-    ExtensionActions, ExtensionFailure, SendUserMessageOptions, ToolInfo, UserMessageContent,
+    ExtensionActions, ExtensionFailure, ExtensionSessionProfile, LoadedExtension,
+    SendUserMessageOptions, ToolInfo, UserMessageContent,
 };
 use tokio::sync::mpsc;
 
@@ -417,5 +418,210 @@ async fn the_real_child_argv_has_the_mode_and_no_mcp_config() {
     assert!(
         !argv_text.contains("mcp-config") && !argv_text.contains("sentinel-token-file"),
         "{argv_text}"
+    );
+}
+
+struct Sink {
+    sent: Mutex<Vec<(CustomMessage, SendMessageOptions)>>,
+    signal: mpsc::UnboundedSender<()>,
+}
+
+impl Sink {
+    fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<()>) {
+        let (signal, rx) = mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                sent: Mutex::default(),
+                signal,
+            }),
+            rx,
+        )
+    }
+}
+
+impl ExtensionActions for Sink {
+    fn send_message(
+        &self,
+        message: CustomMessage,
+        options: SendMessageOptions,
+    ) -> Result<(), ExtensionFailure> {
+        lock(&self.sent).push((message, options));
+        let _ = self.signal.send(());
+        Ok(())
+    }
+    fn send_user_message(
+        &self,
+        _: UserMessageContent,
+        _: SendUserMessageOptions,
+    ) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn append_entry(&self, _: &str, _: Option<Value>) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn get_all_tools(&self) -> Result<Vec<ToolInfo>, ExtensionFailure> {
+        Ok(Vec::new())
+    }
+}
+
+fn shared_with(dir: &Path, runner: Arc<dyn TaskRunner>, sink: &Arc<Sink>) -> Arc<Shared> {
+    let runtime = ExtensionRuntime::default();
+    runtime.bind(Arc::clone(sink) as Arc<dyn ExtensionActions>);
+    let sender = Arc::new(ExtensionApi::new(
+        LoadedExtension::new("task", dir.to_path_buf(), Default::default()),
+        ExtensionSessionProfile::default(),
+        Default::default(),
+        runtime.clone(),
+    ));
+    let view = json!({});
+    Arc::new(Shared {
+        config: config(dir, runner),
+        cwd: dir.to_path_buf(),
+        settings: TaskSettings::from_view(Some(&view)),
+        discovery: discover(dir, None, None, true),
+        without_project: discover(dir, None, None, false),
+        project_trust: Mutex::new(fixed_trust(false)),
+        view,
+        lineage: Lineage::default(),
+        available: OnceLock::new(),
+        sender: Some(sender),
+        steer: None,
+        runtime: Some(runtime),
+    })
+}
+
+/// F3: a retired instance asking for the manager (as the process-wide workflow scheduler does
+/// after a reload) leaves the live session's settled batcher and permission source in place.
+#[tokio::test]
+async fn a_retired_instance_leaves_the_live_bindings_in_place() {
+    const SESSION: &str = "parent";
+    let dir = tempfile::tempdir().expect("tmp");
+    let (sender, mut started) = mpsc::unbounded_channel();
+    let runner: Arc<dyn TaskRunner> = Arc::new(Fake {
+        specs: Mutex::default(),
+        started: sender,
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let (old_sink, _old_rx) = Sink::new();
+    let old = shared_with(dir.path(), Arc::clone(&runner), &old_sink);
+    old.manager(SESSION);
+    let (live_sink, mut delivered) = Sink::new();
+    let live = shared_with(dir.path(), Arc::clone(&runner), &live_sink);
+    let live_manager = live.manager(SESSION);
+    old.runtime
+        .as_ref()
+        .expect("runtime")
+        .invalidate("session replaced");
+    // The retired instance asks for the manager again; the guard must return before rebinding.
+    old.manager(SESSION);
+    let request = TaskScope {
+        shared: Arc::clone(&live),
+        info: Arc::new(CallInfo {
+            cwd: dir.path().to_path_buf(),
+            session_id: SESSION.to_owned(),
+            parent_model: None,
+        }),
+    }
+    .request(
+        &json!({"task": "quick", "name": "Quick", "model": "p/m"}),
+        None,
+    )
+    .expect("request");
+    live_manager.start(request).expect("started");
+    let _id = tokio::time::timeout(LIMIT, started.recv())
+        .await
+        .expect("a run started")
+        .expect("runner alive");
+    tokio::time::timeout(LIMIT, delivered.recv())
+        .await
+        .expect("the result is delivered to the live sink")
+        .expect("sink open");
+    assert_eq!(lock(&live_sink.sent)[0].0.custom_type, RESULT_MESSAGE_TYPE);
+    assert!(lock(&old_sink.sent).is_empty());
+}
+
+/// NF-1: a reload builds a second, live instance on the same state root and retires the old
+/// runtime; the retired instance asking for the manager must not replace the live instance's
+/// source. The live mode differs from the old one, so a clobber by the old keep-last or by an
+/// empty source is visible.
+#[tokio::test]
+async fn a_retired_instance_cannot_clobber_a_different_live_instance() {
+    let view = json!({});
+    let old = ExtensionRuntime::default();
+    old.set_flag(
+        PERMISSION_PRESET_FLAG,
+        FlagValue::String("read-only".into()),
+    );
+    let harness = Harness::with_runtime(view.clone(), old.clone());
+    let id = harness.start("first");
+    harness.settle(&id).await;
+    let live = ExtensionRuntime::default();
+    live.set_flag(
+        PERMISSION_PRESET_FLAG,
+        FlagValue::String("accept-edits".into()),
+    );
+    let mut scope = TaskScope::detached(
+        harness.scope.shared.config.clone(),
+        harness._dir.path().to_path_buf(),
+        "S",
+        view,
+    );
+    Arc::get_mut(&mut scope.shared).expect("unshared").runtime = Some(live);
+    let manager = scope.manager();
+    old.invalidate("reload");
+    let _stale = harness.scope.manager();
+    manager.resume(&id, Some("more"), true).expect("resumed");
+    tokio::time::timeout(LIMIT, manager.wait(&id, Some(LIMIT)))
+        .await
+        .expect("settled in time");
+    assert_eq!(
+        harness.spec_of(&id).permissions.preset.as_deref(),
+        Some("accept-edits")
+    );
+}
+
+/// Once the runtime is retired, a run that starts later still gets the parent's exclusions and
+/// mode (the last values read while it was active), not an empty exclusion list.
+#[tokio::test]
+async fn a_retired_runtime_keeps_the_last_exclusions_and_mode() {
+    let excluded = vec!["computer".to_owned(), "computer_*".to_owned()];
+    let runtime = ExtensionRuntime::default();
+    runtime.bind(Arc::new(Excluding(excluded.clone())));
+    runtime.set_flag(
+        PERMISSION_PRESET_FLAG,
+        FlagValue::String("read-only".into()),
+    );
+    let harness = Harness::with_runtime(json!({}), runtime.clone());
+    let id = harness.start("first");
+    harness.settle(&id).await;
+    let manager = harness.scope.manager();
+    runtime.invalidate("session replaced");
+    manager.resume(&id, Some("more"), true).expect("resumed");
+    tokio::time::timeout(LIMIT, manager.wait(&id, Some(LIMIT)))
+        .await
+        .expect("settled in time");
+    let spec = harness.spec_of(&id);
+    assert_eq!(spec.permissions.preset.as_deref(), Some("read-only"));
+    assert_eq!(spec.permissions.exclude_tools, excluded);
+}
+
+/// Exclusions of a session bound after the source was registered are read live when a later
+/// run starts.
+#[tokio::test]
+async fn exclusions_bound_after_registration_are_read_live() {
+    let runtime = ExtensionRuntime::default();
+    let harness = Harness::with_runtime(json!({}), runtime.clone());
+    let id = harness.start("first");
+    harness.settle(&id).await;
+    assert!(harness.spec_of(&id).permissions.exclude_tools.is_empty());
+    let manager = harness.scope.manager();
+    runtime.bind(Arc::new(Excluding(vec!["computer".into()])));
+    manager.resume(&id, Some("more"), true).expect("resumed");
+    tokio::time::timeout(LIMIT, manager.wait(&id, Some(LIMIT)))
+        .await
+        .expect("settled in time");
+    assert_eq!(
+        harness.spec_of(&id).permissions.exclude_tools,
+        vec!["computer".to_owned()]
     );
 }

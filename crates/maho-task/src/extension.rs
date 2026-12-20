@@ -377,7 +377,13 @@ impl Shared {
             }))
         };
         manager.set_steer_channel(self.steer.clone());
-        // A stale instance whose runtime a reload retired must not replace the live session's source.
+        // An instance whose runtime a reload retired (the process-wide workflow scheduler still
+        // holds it) leaves the live session's permission source and settled batcher alone: its
+        // sender could only fail as stale.
+        let active = self.runtime.as_ref().map(ExtensionRuntime::assert_active);
+        if matches!(active, Some(Err(_))) {
+            return manager;
+        }
         if let Some(source) = self.runtime.clone().and_then(permission_source) {
             manager.set_permission_source(session_id, source);
         }
