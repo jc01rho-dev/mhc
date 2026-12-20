@@ -159,16 +159,32 @@ async fn read_host_status_in_key_root(
     let silent_or_stopping = host.as_ref().is_none_or(|host| {
         host.lifecycle == Some(crate::host_protocol_info::HostLifecycle::Stopping)
     });
-    let listing = if silent_or_stopping {
-        Vec::new()
+    let (listing, snapshot_restoring) = if silent_or_stopping {
+        (Vec::new(), None)
     } else {
-        parse_session_rows(&read_session_listing(socket, include_workers, timeout_ms).await)
+        let reply = read_session_listing(socket, include_workers, timeout_ms).await;
+        (
+            parse_session_rows(&reply),
+            Some(restoring_from_listing_reply(&reply)),
+        )
     };
     let sessions = count_sessions(&listing);
     let claims = crate::host_status_rows::read_claim_rows(&paths, &generations);
     let env_keys = crate::host_daemon_env::read_daemon_env_keys(&paths)?;
     let mut report = serde_json::json!({"reachable":host.is_some()||refusal.is_some(),"refusal":refusal.as_ref().map(|refusal|serde_json::json!({"code":refusal.code,"detail":refusal.detail})),"socket":socket,"pid":current.map(|row|row.pid),"processStartTime":process_start_time,"instanceId":host.as_ref().and_then(|host|host.instance_id.as_deref()).or_else(||current.map(|row|row.instance_id.as_str())),"generation":host.as_ref().and_then(|host|host.generation).or_else(||current.map(|row|row.generation)),"engineVersion":host.as_ref().and_then(|host|host.engine_version.as_deref()).or_else(||current.and_then(|row|row.engine_version.as_deref())),"capabilities":host.as_ref().map(|host|host.capabilities.as_slice()).unwrap_or(&[]),"launchProfile":host.as_ref().and_then(|host|host.launch_profile.as_ref()),"sessions":sessions,"zombies":metrics.zombies,"rss_mb":metrics.rss_mb,"host_rss_mb":metrics.host_rss_mb,"host_footprint_mb":metrics.host_footprint_mb,"open_fds":metrics.open_fds,"env_keys":env_keys,"generations":generation_status_rows(&generations),"pointer":pointer});
-    report["lifecycle"] = host_lifecycle(host.as_ref()).into();
+    let restoring = host.as_ref().is_some_and(|host| {
+        host.lifecycle == Some(crate::host_protocol_info::HostLifecycle::Ready)
+    }) && snapshot_restoring.unwrap_or_else(|| {
+        host.as_ref()
+            .and_then(|host| host.restoring)
+            .unwrap_or(false)
+    });
+    let lifecycle_str: Option<&'static str> = if restoring {
+        Some("restoring")
+    } else {
+        host_lifecycle(host.as_ref())
+    };
+    report["lifecycle"] = lifecycle_str.into();
     report["runtimeBuildId"] = host
         .as_ref()
         .and_then(|host| host.runtime_build_id.as_deref())
@@ -232,6 +248,25 @@ pub(crate) fn generation_status_rows(
             status
         })
         .collect()
+}
+/// Whether a `list_sessions` reply carries takeover-in-progress progress (senpi#8653).
+fn restoring_from_listing_reply(reply: &Value) -> bool {
+    let progress = reply.get("handover");
+    match progress {
+        Some(progress) if progress.is_object() => {
+            let pending = progress
+                .get("pending")
+                .and_then(Value::as_f64)
+                .map(|value| value > 0.0)
+                .unwrap_or(false);
+            let predecessor_draining = progress
+                .get("predecessor_draining")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            pending || predecessor_draining
+        }
+        _ => false,
+    }
 }
 /// The answering host's lifecycle (`ready` / `stopping` / `unresponsive`); `None` when nothing answers or it predates
 /// the field.
