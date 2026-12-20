@@ -74,7 +74,7 @@ fn shared_identity_uses_pinned_locale_key_order() {
             "/agent",
             "/cwd"
         ),
-        "2bded9c8fa8c7206cec37564906959bef28a7aee09d632bf4bc101e83c826273"
+        "50c6708ba8658da5d8d11527161b9abd8e1b305f8c9349bc6e0caf955c2c78e0"
     );
 }
 #[test]
@@ -128,7 +128,7 @@ fn identity_keys_the_credential_identity() {
     );
     assert_eq!(
         none,
-        "3bfba62976d2700a437d47a38011bbf0e546af3416afbbe2322adc7dce0a16fe"
+        "136c1401fd2914ff5eac63f06ceaa2b800607378a70454439eef94fe5d545a03"
     );
     assert_ne!(
         shared_mcp_key(
@@ -193,7 +193,7 @@ async fn identity_keys_a_project_skill_servers_authority_digests() {
         "agentDir":"/agent","args":plain.args,"auth":plain.auth,"bearer":null,"command":plain.command,"connectTimeoutMs":plain.connect_timeout_ms,
         "credentialIdentity":"none","cwd":plain.cwd.as_deref().unwrap_or("/cwd"),"declarationDigest":authority.identity,"env":plain.env.clone().unwrap_or_default(),
         "headers":plain.headers,"logLevel":plain.log_level,"name":"probe","oauth":plain.oauth,"policyDigest":authority.policy_digest,
-        "protocol":"auto","skillAuthorityDigest":authority.provenance_digest,"type":plain.transport,"url":null,
+        "protocol":"auto","skillAuthorityDigest":authority.provenance_digest,"type":plain.transport,"url":null,"workerCwd":null,
     });
     // Every key here is ASCII lowercase-first, so plain byte order equals localeCompare order.
     let stable = |value: &serde_json::Value| -> String {
@@ -400,4 +400,33 @@ fn shared_identity_keys_the_protocol_setting() {
             "/cwd"
         )
     );
+}
+/// senpi 6e352db8ca: a worker's directory keys its pool; no directory keys the same identity as before.
+#[test]
+fn worker_directory_keys_the_shared_identity() {
+    let config = McpServerConfig {
+        transport: Some(Transport::Stdio),
+        command: Some("fixture".into()),
+        env: Some(BTreeMap::from([("PROJECT_CWD".into(), "/work".into())])),
+        ..Default::default()
+    };
+    let env = BTreeMap::new();
+    let key = |worker_cwd: Option<&str>| {
+        shared_mcp_key_for_worker(
+            "fx",
+            &config,
+            Some(&env),
+            None,
+            "/agent",
+            "/cwd",
+            worker_cwd,
+        )
+    };
+    assert_eq!(
+        key(None),
+        shared_mcp_key("fx", &config, Some(&env), None, "/agent", "/cwd")
+    );
+    assert_eq!(key(Some("/work")), key(Some("/work")));
+    assert_ne!(key(Some("/work")), key(Some("/other")));
+    assert_ne!(key(Some("/work")), key(None));
 }

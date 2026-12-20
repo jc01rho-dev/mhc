@@ -129,6 +129,27 @@ pub fn shared_mcp_key(
     agent_dir: &str,
     process_cwd: &str,
 ) -> String {
+    shared_mcp_key_for_worker(
+        name,
+        config,
+        env,
+        credential_identity,
+        agent_dir,
+        process_cwd,
+        None,
+    )
+}
+/// [`shared_mcp_key`] for a worker session that pools a directory-bound server: `worker_cwd` keeps workers of
+/// different directories apart (sharing-policy.ts `workerCwd`).
+pub fn shared_mcp_key_for_worker(
+    name: &str,
+    config: &McpServerConfig,
+    env: Option<&BTreeMap<String, String>>,
+    credential_identity: Option<&str>,
+    agent_dir: &str,
+    process_cwd: &str,
+    worker_cwd: Option<&str>,
+) -> String {
     let stdio = config.transport == Some(Transport::Stdio);
     let mut merged = env.cloned().unwrap_or_default();
     merged.extend(config.env.clone().unwrap_or_default());
@@ -141,7 +162,7 @@ pub fn shared_mcp_key(
         "command":if stdio {config.command.as_ref()}else{None},"args":if stdio {config.args.as_ref()}else{None},
         "cwd":if stdio {Some(config.cwd.as_deref().unwrap_or(process_cwd))}else{None},"env":if stdio {Some(merged)}else{None},
         "headers":config.headers,"auth":config.auth,"oauth":config.oauth,"bearer":bearer,"connectTimeoutMs":config.connect_timeout_ms,"logLevel":config.log_level,
-        "protocol":config.protocol.unwrap_or_default(),"credentialIdentity":credential_identity});
+        "protocol":config.protocol.unwrap_or_default(),"credentialIdentity":credential_identity,"workerCwd":worker_cwd});
     let mut identity = identity;
     if config.skill_sse {
         identity["type"] = "sse".into();

@@ -25,6 +25,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
     if crate::config::role_restricted(&api.profile.session_context) {
         mcp.restrict_to_builtin_servers();
     }
+    mcp.set_session_kind(api.profile.session_kind);
     let skill_access = mcp.skill_reveal_access();
     let service = Arc::new(tokio::sync::Mutex::new(mcp));
     let publish_events = api.events.clone();

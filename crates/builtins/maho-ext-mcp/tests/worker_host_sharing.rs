@@ -42,6 +42,27 @@ async fn session(
     service
 }
 
+/// A session opened with `kind: "worker"` (senpi `pi.sessionKind`).
+async fn worker(
+    registry: &Arc<HostMcpRegistry>,
+    owner: u64,
+    cwd: &Path,
+    agent_dir: &Path,
+) -> McpService {
+    let mut service = McpService::new(registry.clone(), owner);
+    service.set_session_kind(maho_ext_api::SessionKind::Worker);
+    service
+        .attach_session(cwd, agent_dir, &BTreeMap::new(), true, &[])
+        .await
+        .unwrap();
+    service
+}
+
+async fn pid(service: &McpService, name: &str) -> u32 {
+    service.connect_server(name).await.unwrap();
+    connection(service, name).await.get_root_pid().unwrap()
+}
+
 async fn connection(service: &McpService, name: &str) -> Arc<ServerConnection> {
     service.connections[name]
         .entry
@@ -76,4 +97,128 @@ async fn keeps_structured_session_references_private_even_with_identical_resolve
         b.dispose().await.unwrap();
         registry.dispose().await.unwrap();
     }
+}
+
+// senpi#8654: task workers in one RPC host share one transport per launch identity and directory.
+#[tokio::test]
+async fn starts_one_pool_per_launch_identity_for_concurrent_workers() {
+    let agent = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let cwd_text = cwd.path().to_string_lossy().into_owned();
+    let pid_file = cwd.path().join("server.pid").to_string_lossy().into_owned();
+    let mut local = server(json!({}));
+    local["args"].as_array_mut().unwrap().push(json!(pid_file));
+    set_config(
+        agent.path(),
+        json!({
+            "fx": server(json!({"env": {"OMO_AST_GREP_PROJECT_CWD": cwd_text}})),
+            "local": local,
+        }),
+    );
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut workers = Vec::new();
+    for owner in 1..=3 {
+        workers.push(worker(&registry, owner, cwd.path(), agent.path()).await);
+    }
+    let fx = connection(&workers[0], "fx").await;
+    let local = connection(&workers[0], "local").await;
+    assert!(!Arc::ptr_eq(&fx, &local));
+    for service in &workers[1..] {
+        assert!(Arc::ptr_eq(&fx, &connection(service, "fx").await));
+        assert!(Arc::ptr_eq(&local, &connection(service, "local").await));
+    }
+    // An interactive session keeps a directory-bound server to itself.
+    let mut interactive = session(&registry, 4, cwd.path(), agent.path(), &BTreeMap::new()).await;
+    assert!(!Arc::ptr_eq(&fx, &connection(&interactive, "fx").await));
+    interactive.dispose().await.unwrap();
+    for mut service in workers {
+        service.dispose().await.unwrap();
+    }
+    registry.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn keeps_the_original_process_across_worker_exits_and_a_later_attach() {
+    let agent = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let cwd_text = cwd.path().to_string_lossy().into_owned();
+    set_config(
+        agent.path(),
+        json!({"fx": server(json!({"env": {"PROJECT_CWD": cwd_text}}))}),
+    );
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut first = worker(&registry, 1, cwd.path(), agent.path()).await;
+    let pid = pid(&first, "fx").await;
+    let mut second = worker(&registry, 2, cwd.path(), agent.path()).await;
+    first.dispose().await.unwrap();
+    assert!(maho_ext_mcp::process_tree::is_process_alive(pid).await);
+    assert_eq!(connection(&second, "fx").await.get_root_pid(), Some(pid));
+    second.dispose().await.unwrap();
+    let mut third = worker(&registry, 3, cwd.path(), agent.path()).await;
+    assert_eq!(connection(&third, "fx").await.get_root_pid(), Some(pid));
+    third.dispose().await.unwrap();
+    registry.dispose().await.unwrap();
+}
+
+// senpi "restarts a crashed server once for all surviving workers" is not ported: it needs the senpi stdio
+// fixture's --crash-after/--spawn-counter-file flags and its waitForReconnect helper, which this suite lacks.
+
+#[tokio::test]
+async fn reaps_idle_servers_when_the_host_shuts_down() {
+    let agent = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    set_config(agent.path(), json!({"fx": server(json!({}))}));
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut child = worker(&registry, 1, cwd.path(), agent.path()).await;
+    let pid = pid(&child, "fx").await;
+    child.dispose().await.unwrap();
+    assert!(maho_ext_mcp::process_tree::is_process_alive(pid).await);
+    // senpi drives this through SessionCommandRouter.dispose -> RpcSessionRegistry.disposeMcp; the fork's rpc host
+    // does not own the MCP registry, so the drain is called directly.
+    registry.shutdown().await.unwrap();
+    assert!(!maho_ext_mcp::process_tree::is_process_alive(pid).await);
+    assert!(registry.ensure_open().is_err());
+    assert!(registry.detach("fx", 1).await.is_ok());
+    let mut late = McpService::new(registry.clone(), 2);
+    late.set_session_kind(maho_ext_api::SessionKind::Worker);
+    assert!(
+        late.attach_session(cwd.path(), agent.path(), &BTreeMap::new(), true, &[])
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn separates_worker_directories_and_session_dependent_declarations() {
+    let agent = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let cwd_text = cwd.path().to_string_lossy().into_owned();
+    set_config(
+        agent.path(),
+        json!({
+            "fx": server(json!({"env": {"PROJECT_CWD": cwd_text}})),
+            "private": server(json!({"env": {"PROJECT_CWD": cwd_text, "LABEL": "${SESSION_ID:-private}"}})),
+        }),
+    );
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut first = worker(&registry, 1, cwd.path(), agent.path()).await;
+    let mut second = worker(&registry, 2, cwd.path(), agent.path()).await;
+    let mut elsewhere = worker(&registry, 3, other.path(), agent.path()).await;
+    assert!(Arc::ptr_eq(
+        &connection(&first, "fx").await,
+        &connection(&second, "fx").await
+    ));
+    assert!(!Arc::ptr_eq(
+        &connection(&first, "fx").await,
+        &connection(&elsewhere, "fx").await
+    ));
+    assert!(!Arc::ptr_eq(
+        &connection(&first, "private").await,
+        &connection(&second, "private").await
+    ));
+    for service in [&mut first, &mut second, &mut elsewhere] {
+        service.dispose().await.unwrap();
+    }
+    registry.dispose().await.unwrap();
 }

@@ -3,8 +3,8 @@ use crate::{
     config_schema::{LoadMcpConfigOptions, McpServerState, ResolvedMcpConfig},
     host_registry::HostMcpRegistry,
     service_connection::{
-        McpSessionConnection, SessionConnectionOptions, create_shared_mcp_session_connection,
-        dispose_entry_connection,
+        McpSessionConnection, SessionConnectionOptions,
+        create_worker_shared_mcp_session_connection, dispose_entry_connection,
     },
     service_types::McpServerSnapshot,
 };
@@ -148,6 +148,9 @@ pub struct McpService {
     /// The session runs a restricted role (`memory_write`/`effect_tools` denied): only the builtin
     /// MCP extension's servers load ([`crate::config::retain_role_restricted_servers`]).
     role_restricted: bool,
+    /// service.ts `declarer.pi.sessionKind === "worker"`: a task worker pools directory-bound global and
+    /// extension servers with the other workers of its directory.
+    worker_session: bool,
     /// Each session's own instructions block, built from the servers it declares (senpi#8251): one service can
     /// serve several sessions, so a single merged block would leak a peer's server instructions into a prompt.
     mcp_instructions: String,
@@ -460,6 +463,7 @@ impl McpService {
             prompt_servers_access: Arc::default(),
             server_state_listeners: Arc::default(),
             role_restricted: false,
+            worker_session: false,
             mcp_instructions: String::new(),
             mcp_instructions_by_session: BTreeMap::new(),
         }
@@ -468,6 +472,10 @@ impl McpService {
     /// Takes effect from the next config sync; never lifted.
     pub fn restrict_to_builtin_servers(&mut self) {
         self.role_restricted = true;
+    }
+    /// The declaring session's kind; takes effect from the next config sync.
+    pub fn set_session_kind(&mut self, kind: maho_ext_api::SessionKind) {
+        self.worker_session = kind == maho_ext_api::SessionKind::Worker;
     }
     /// Upstream `bindMcpMrtrPresentation`: keeps the binding's presentation current (a missing one keeps
     /// the last grant, as upstream does).
@@ -632,6 +640,25 @@ impl McpService {
                     )
                 })
         };
+        // service.ts `worker` and service-connection.ts `workerCwd`: a worker pools a global or extension server
+        // whose scope is `directory` with the workers of the same directory, keyed by that directory.
+        let worker_session = self.worker_session;
+        let session_cwd = cwd.to_string_lossy().into_owned();
+        let pools_in_directory = |source: crate::config_schema::McpServerSource| {
+            worker_session
+                && matches!(
+                    source,
+                    crate::config_schema::McpServerSource::Global
+                        | crate::config_schema::McpServerSource::Extension
+                )
+        };
+        let worker_cwd = |source: crate::config_schema::McpServerSource,
+                          config: &crate::config_schema::McpServerConfig| {
+            (pools_in_directory(source)
+                && crate::sharing_policy::mcp_sharing_scope(config, Some(session_cwd.as_str()))
+                    == crate::config_schema::McpSharingScope::Directory)
+                .then(|| session_cwd.clone())
+        };
         let existing = self.connections.keys().cloned().collect::<Vec<_>>();
         for name in existing {
             let entry = self.connections[&name].entry.lock().await;
@@ -645,13 +672,14 @@ impl McpService {
                         == Some(&entry.config_hash)
                     && generations.get(&name).is_some_and(|generation| {
                         entry.key
-                            == crate::sharing_policy::shared_mcp_key(
+                            == crate::sharing_policy::shared_mcp_key_for_worker(
                                 &name,
                                 &generation.config,
                                 Some(env),
                                 credential_identity(&name).as_deref(),
                                 &agent_dir.to_string_lossy(),
                                 &cwd.to_string_lossy(),
+                                worker_cwd(server.source, &generation.config).as_deref(),
                             )
                     })
             }) && self.agent_dir.as_deref() == Some(agent_dir)
@@ -676,15 +704,16 @@ impl McpService {
             };
             let server_config = &generation.config;
             let hash = &generation_hash(name, declared_hash);
-            let key = crate::sharing_policy::shared_mcp_key(
+            let key = crate::sharing_policy::shared_mcp_key_for_worker(
                 name,
                 server_config,
                 Some(env),
                 credential_identity(name).as_deref(),
                 &agent_dir.to_string_lossy(),
                 &cwd.to_string_lossy(),
+                worker_cwd(server.source, server_config).as_deref(),
             );
-            let mut connection = create_shared_mcp_session_connection(
+            let mut connection = create_worker_shared_mcp_session_connection(
                 SessionConnectionOptions {
                     registry: &self.registry,
                     owner: self.owner,
@@ -699,6 +728,7 @@ impl McpService {
                     elicitation_enabled: self.elicitation_enabled,
                 },
                 &cwd.to_string_lossy(),
+                pools_in_directory(server.source),
             )?;
             // service.ts `credentialsCurrent`: the identity this connection is admitted under is still live.
             if let Some(declared) = server.config.clone() {
