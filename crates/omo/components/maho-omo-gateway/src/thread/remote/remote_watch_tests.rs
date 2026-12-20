@@ -749,3 +749,26 @@ async fn one_of_two_watches_stopping_before_a_replacement_attach_leaves_only_the
         assert_eq!(*lock(&device.get_states), 1);
     }
 }
+
+#[tokio::test]
+async fn two_overflows_drain_one_resync_before_next_live_record() {
+    let device = FakeDevice::new(idle_state(), false, 5_000);
+    let seen = Recorder::new();
+    let watch = watching(&device, seen.handlers(), true).await;
+    let backlog: Vec<Value> = (0..300)
+        .map(|_| json!({ "type": "message_update" }))
+        .collect();
+    device.records(1, backlog.clone(), None);
+    device.records(1, backlog, None);
+    device.records(
+        1,
+        vec![json!({ "type": "agent_start", "turnId": "8" })],
+        None,
+    );
+    seen.until(2).await;
+    watch.stop();
+    assert_eq!(
+        seen.entries(),
+        vec!["resync idle -> idle settled=[]", "record agent_start 8"]
+    );
+}

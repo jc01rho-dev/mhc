@@ -65,7 +65,7 @@ impl WatchQueueState {
 
     fn compact(&mut self) {
         let mut newest_status: Option<WatchItem> = None;
-        let mut others: VecDeque<WatchItem> = VecDeque::new();
+        let mut recovery: VecDeque<WatchItem> = VecDeque::new();
         for item in self.items.drain(..) {
             match item {
                 WatchItem::Records {
@@ -84,17 +84,19 @@ impl WatchQueueState {
                         }
                     }
                 }
-                other => others.push_back(other),
+                // A queued resync is replaced, not kept: one forced read covers every discarded batch, and the
+                // caller still reads once a queued snapshot or attach end already asked for it.
+                WatchItem::Resync => {}
+                other => recovery.push_back(other),
             }
         }
-        let reads_anyway = others.iter().any(|item| !matches!(item, WatchItem::Resync));
+        if recovery.is_empty() {
+            recovery.push_back(WatchItem::Resync);
+        }
         self.records = usize::from(newest_status.is_some());
         if let Some(status) = newest_status {
             self.items.push_back(status);
         }
-        self.items.extend(others);
-        if !reads_anyway {
-            self.items.push_back(WatchItem::Resync);
-        }
+        self.items.extend(recovery);
     }
 }
