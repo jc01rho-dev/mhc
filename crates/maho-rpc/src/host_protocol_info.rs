@@ -13,6 +13,11 @@ pub enum SessionRuntimeKind {
 pub struct RpcLaunchProfileCore {
     pub extensions: Vec<String>,
     pub multi_session: bool,
+    /// Present on the wire only when the host runs `--no-extensions`: its sessions load `extensions` and no
+    /// discovered or built-in one (senpi#8586). Declared before `session_runtime` and skipped when false, so the
+    /// canonical JSON of a profile without it, and therefore its `profile_id`, is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_extensions: bool,
     pub session_runtime: SessionRuntimeKind,
 }
 
@@ -52,6 +57,9 @@ pub struct HostProtocolInfo {
 pub enum HostLifecycle {
     Ready,
     Stopping,
+    /// A supervisor whose child stopped answering new connections (oh-my-openagent#14659): it refuses new work until
+    /// a successor takes over.
+    Unresponsive,
 }
 
 pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
@@ -89,6 +97,7 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
             core: RpcLaunchProfileCore {
                 extensions,
                 multi_session,
+                no_extensions: core.get("no_extensions").and_then(Value::as_bool) == Some(true),
                 session_runtime,
             },
         })
@@ -97,6 +106,7 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
         lifecycle: match object.get("lifecycle").and_then(Value::as_str) {
             Some("ready") => Some(HostLifecycle::Ready),
             Some("stopping") => Some(HostLifecycle::Stopping),
+            Some("unresponsive") => Some(HostLifecycle::Unresponsive),
             _ => None,
         },
         protocol_version: object

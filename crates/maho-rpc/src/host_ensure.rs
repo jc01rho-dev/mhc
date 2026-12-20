@@ -112,6 +112,27 @@ pub async fn ensure_prepared_host(
         prepared.protocol = protocol;
         prepared.decision = decision;
     }
+    // senpi `ensureHostLocked`: an unresponsive generation is replaced, never attached to (oh-my-openagent#14659).
+    if let Some(protocol) = prepared.protocol.clone().filter(|protocol| {
+        protocol.lifecycle == Some(crate::host_protocol_info::HostLifecycle::Unresponsive)
+    }) {
+        let registered = prepared.registration.clone().filter(|owner| {
+            owner
+                .socket
+                .as_deref()
+                .is_none_or(|recorded| recorded == socket)
+        });
+        let result = crate::host_ensure_handoff::replace_unresponsive_generation(
+            socket,
+            agent_dir,
+            handoff,
+            &protocol,
+            registered.as_ref(),
+        )
+        .await;
+        prepared.lock.release().map_err(std::io::Error::other)?;
+        return result;
+    }
     let attached_pid = prepared
         .registration
         .as_ref()
@@ -151,6 +172,7 @@ pub async fn ensure_prepared_host(
                 RefuseReason::Protocol => "protocol",
                 RefuseReason::Capability => "capability",
                 RefuseReason::HostStopping => "host_stopping",
+                RefuseReason::HostUnresponsive => "host_unresponsive",
             }));
         }
         HostDecision::Handoff { .. } => {
@@ -895,11 +917,20 @@ async fn ensure_host_in_key_root(
             .as_deref(),
     );
     let generation = 0u64;
-    let build = maho_core::engine_build_identity::engine_build_identity().clone();
+    let build = options
+        .engine
+        .clone()
+        .unwrap_or_else(|| maho_core::engine_build_identity::engine_build_identity().clone());
     let launch_profile = crate::protocol_identity::launch_profile_from_core(
         crate::host_protocol_info::RpcLaunchProfileCore {
             extensions: options.extensions.clone(),
             multi_session: true,
+            // senpi `hostLaunchProfile`: the host this ensure would launch runs without discovery exactly when its
+            // args say so, and an isolated host is handed off only to an isolated candidate (senpi#8586).
+            no_extensions: options
+                .host_args
+                .iter()
+                .any(|arg| arg == "--no-extensions" || arg == "-ne"),
             session_runtime: crate::host_protocol_info::SessionRuntimeKind::InProcess,
         },
     )

@@ -73,6 +73,9 @@ pub enum RefuseReason {
     Protocol,
     Capability,
     HostStopping,
+    /// Its supervisor answers `lifecycle: "unresponsive"` (oh-my-openagent#14659).
+    #[serde(rename = "host_unresponsive")]
+    HostUnresponsive,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,6 +108,9 @@ pub enum HostRefusalReason {
     HostBusy,
     HostStopping,
     HostStalled,
+    HostUnresponsive,
+    /// The unresponsive generation recorded no launch profile, so its isolation is unknown (senpi#8586).
+    LaunchProfileUnknown,
 }
 impl HostRefusalReason {
     pub const fn as_str(self) -> &'static str {
@@ -116,6 +122,8 @@ impl HostRefusalReason {
             Self::HostBusy => "host_busy",
             Self::HostStopping => "host_stopping",
             Self::HostStalled => "host_stalled",
+            Self::HostUnresponsive => "host_unresponsive",
+            Self::LaunchProfileUnknown => "launch_profile_unknown",
         }
     }
 }
@@ -146,6 +154,8 @@ impl HostEnsureRefusedError {
             HostRefusalReason::HostBusy => "its socket accepts connections but did not answer inside the probe budget: a live host under load, which is never ended to make room for a replacement".into(),
             HostRefusalReason::HostStopping => "this generation is stopping; wait for its exit before launching a successor".into(),
             HostRefusalReason::HostStalled => "nothing reaches its socket, but its process is alive and its own loop-lag watchdog measured a recent stall: a stalled host is still serving its sessions, so it is neither stopped nor replaced".into(),
+            HostRefusalReason::HostUnresponsive => "its supervisor answers, but the host behind it stopped answering new connections; new work is refused there, and the turns it holds keep running until a successor takes the socket".into(),
+            HostRefusalReason::LaunchProfileUnknown => "its supervisor answers that the host stopped answering, but it recorded no launch profile, so whether its sessions ran without extension discovery is unknown; it is not replaced - stop it explicitly and ensure again".into(),
         };
         Self {
             socket: socket.into(),
@@ -186,11 +196,23 @@ fn profile_warning(
     if candidate.profile_id == running.profile_id {
         return None;
     }
+    if loosens_isolation(Some(candidate), Some(running)) {
+        return Some(HostDecisionWarning::ProfileMismatchAttached);
+    }
     Some(if covers(Some(candidate), Some(running)) {
         HostDecisionWarning::ProfileMismatchAttached
     } else {
         HostDecisionWarning::ProfileNarrowerAttached
     })
+}
+/// The candidate would discover extensions the running host excludes. A handoff to it would reopen every retained
+/// session of an isolated host with discovery on (senpi#8586), so it is never a handoff candidate.
+fn loosens_isolation(
+    candidate: Option<&RpcLaunchProfile>,
+    running: Option<&RpcLaunchProfile>,
+) -> bool {
+    running.is_some_and(|running| running.core.no_extensions)
+        && !candidate.is_some_and(|candidate| candidate.core.no_extensions)
 }
 fn newer(client: &HostDecisionClient, host: &HostProtocolInfo) -> bool {
     let Some(ordinal) = host.engine_ordinal else {
@@ -235,6 +257,13 @@ pub fn decide_host_action(
     if host.lifecycle == Some(HostLifecycle::Stopping) {
         return HostDecision::Refuse {
             reason: RefuseReason::HostStopping,
+            upgradeable: false,
+        };
+    }
+    // Never attached to: it refuses every request a new client sends (oh-my-openagent#14659).
+    if host.lifecycle == Some(HostLifecycle::Unresponsive) {
+        return HostDecision::Refuse {
+            reason: RefuseReason::HostUnresponsive,
             upgradeable: false,
         };
     }
@@ -294,6 +323,7 @@ pub fn decide_host_action(
         };
     }
     if policy == HostDecisionPolicy::Upgrade
+        && !loosens_isolation(client.launch_profile.as_ref(), host.launch_profile.as_ref())
         && newer(client, host)
         && covers(client.launch_profile.as_ref(), host.launch_profile.as_ref())
     {
@@ -326,6 +356,9 @@ fn replaces_gone_install(client: &HostDecisionClient, host: &HostProtocolInfo) -
     if !crate::host_install::install_gone_replaces(host.install_present) {
         return false;
     }
+    if loosens_isolation(client.launch_profile.as_ref(), host.launch_profile.as_ref()) {
+        return false;
+    }
     let running = maho_core::engine_build_identity::engine_identity_of(
         host.engine_version.as_deref().unwrap_or_default(),
         ordinal,
@@ -346,6 +379,7 @@ mod tests {
             core: RpcLaunchProfileCore {
                 extensions: extensions.iter().map(|v| (*v).into()).collect(),
                 multi_session: true,
+                no_extensions: false,
                 session_runtime: SessionRuntimeKind::InProcess,
             },
         }
