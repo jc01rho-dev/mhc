@@ -36,7 +36,7 @@ pub fn ignore_when_only_discussed(subject: &str) -> String {
 pub fn skill_pointer(
     target: &SkillPointerTarget,
     session_scope: Option<&str>,
-    skills_root: &str,
+    reference: &str,
 ) -> String {
     let extra = match target.extra {
         Some(f) => f(session_scope),
@@ -44,13 +44,11 @@ pub fn skill_pointer(
     };
     let guard = ignore_when_only_discussed(target.skill_name);
     format!(
-        "<omo-{}-pointer>This message mentions {}. If the user of this session is asking to run {}, read the {} skill at {}{}/SKILL.md with the read tool and follow it: {}. {}{}</omo-{}-pointer>",
+        "<omo-{}-pointer>This message mentions {}. If the user of this session is asking to run {}, read {} with the read tool and follow it: {}. {}{}</omo-{}-pointer>",
         target.skill_name,
         target.skill_name,
         target.skill_name,
-        target.skill_name,
-        skills_root,
-        target.skill_name,
+        reference,
         target.instruction,
         guard,
         extra,
@@ -61,7 +59,7 @@ pub fn skill_pointer(
 pub fn companion_pointer(
     parent: &SkillPointerTarget,
     companion: &SkillCompanion,
-    skills_root: &str,
+    reference: &str,
 ) -> String {
     let guard = ignore_when_only_discussed(parent.skill_name);
     format!(
@@ -70,7 +68,7 @@ pub fn companion_pointer(
         parent.skill_name,
         companion.role,
         parent.skill_name,
-        companion_condition(parent, companion, skills_root),
+        companion_condition(parent, companion, reference),
         guard,
         companion.skill_name,
     )
@@ -81,15 +79,10 @@ pub fn companion_pointer(
 pub fn companion_condition(
     parent: &SkillPointerTarget,
     companion: &SkillCompanion,
-    skills_root: &str,
+    reference: &str,
 ) -> String {
     format!(
-        "Do not read the {} skill up front: read the {} skill first and write its triage line. Only when that triage says `External: yes` and `Collection: browser`, read the {} skill at {}{}/SKILL.md with the read tool and {}. For local-only, codebase-only, or search-only research, never read it.",
-        companion.skill_name,
-        parent.skill_name,
-        companion.skill_name,
-        skills_root,
-        companion.skill_name,
-        companion.instruction,
+        "Do not read the {} skill up front: read the {} skill first and write its triage line. Only when that triage says `External: yes` and `Collection: browser`, read {} with the read tool and {}. For local-only, codebase-only, or search-only research, never read it.",
+        companion.skill_name, parent.skill_name, reference, companion.instruction,
     )
 }

@@ -9,6 +9,8 @@ pub mod contributed_skill;
 pub mod override_dir;
 #[path = "resources_discover.rs"]
 pub mod resources_discover;
+#[path = "skill_reference.rs"]
+pub mod skill_reference;
 
 // Helpers several test modules share, declared once so each file compiles once.
 #[path = "support/mod.rs"]
