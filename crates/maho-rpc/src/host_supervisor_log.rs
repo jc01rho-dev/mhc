@@ -7,8 +7,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::protocol_identity::{HOST_DAEMON_DIR_ENV, HOST_INSTANCE_ID_ENV, present_instance_id};
 
-use crate::protocol_identity::{HOST_DAEMON_DIR_ENV, HOST_INSTANCE_ID_ENV, present_instance_id};
-
 /// senpi `LineState`: whether the previous write ended its line, so a mid-line write carries across calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineState {
@@ -133,9 +131,12 @@ pub fn install_supervised_host_log_prefix() {
 
 /// As above, with an explicit environment map (for tests).
 pub fn install_supervised_host_log_prefix_with(env: &std::collections::HashMap<String, String>) {
-    let instance_id = present_instance_id(env.get(HOST_INSTANCE_ID_ENV).map(String::as_str));
-    if instance_id.is_some() && env.get(HOST_DAEMON_DIR_ENV).is_some() {
-        install_host_log_prefix(instance_id.as_deref().unwrap(), std::process::id());
+    let Some(instance_id) = present_instance_id(env.get(HOST_INSTANCE_ID_ENV).map(String::as_str))
+    else {
+        return;
+    };
+    if env.get(HOST_DAEMON_DIR_ENV).is_some() {
+        install_host_log_prefix(&instance_id, std::process::id());
     }
 }
 

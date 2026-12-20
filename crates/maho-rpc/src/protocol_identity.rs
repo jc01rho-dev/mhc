@@ -14,6 +14,15 @@ pub fn resolve_instance_id(value: Option<&str>) -> String {
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
 }
+/// senpi `presentInstanceId`: an instance id counts only when it is non-blank; the trimmed spelling is returned.
+pub fn present_instance_id(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_owned())
+    }
+}
 pub fn host_instance_id() -> &'static str {
     INSTANCE_ID
         .get_or_init(|| resolve_instance_id(std::env::var(HOST_INSTANCE_ID_ENV).ok().as_deref()))
