@@ -1208,6 +1208,8 @@ pub struct InteractiveMode {
     local_mcp_presenter: Option<LocalMcpPresenterFactory>,
     resolve_account_pin: Option<AccountPinResolver>,
     account_dirty: Arc<std::sync::atomic::AtomicBool>,
+    /// Failover notices the provider account event subscription queued for the next frame.
+    account_notices: Arc<std::sync::Mutex<Vec<String>>>,
     unsubscribe_provider_account_events: Option<Box<dyn FnOnce() + Send + Sync>>,
     /// The private form whose selector is mounted but not yet painted; marked presented at the next render.
     pending_mcp_form_presented: Option<maho_ext_api::DialogPresentedKey>,
@@ -1528,6 +1530,15 @@ impl InteractiveMode {
             if let Some(footer) = &mut self.footer {
                 footer.invalidate();
             }
+        }
+        let account_notices: Vec<String> = std::mem::take(
+            &mut *self
+                .account_notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for notice in account_notices {
+            self.show_status(notice);
         }
         if self.poll_footer_sources(now_ms) {
             self.frame_dirty = true;
@@ -3202,8 +3213,31 @@ impl InteractiveMode {
         })));
         let account_dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let account_flag = Arc::clone(&account_dirty);
+        let account_notices = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let account_notice_sink = Arc::clone(&account_notices);
         let unsubscribe_provider_account_events = Some(
-            maho_core::subscribe_provider_account_events(Arc::new(move |_| {
+            maho_core::subscribe_provider_account_events(Arc::new(move |event| {
+                if let maho_core::ProviderAccountEvent::Failover {
+                    provider,
+                    from,
+                    to,
+                    reason,
+                    background,
+                } = &event
+                {
+                    account_notice_sink
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(
+                            crate::account_failover_notice::format_account_failover_notice(
+                                provider,
+                                from,
+                                to,
+                                reason,
+                                *background,
+                            ),
+                        );
+                }
                 account_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             })),
         );
@@ -3216,6 +3250,7 @@ impl InteractiveMode {
             local_mcp_presenter: options.local_mcp_presenter,
             resolve_account_pin: options.resolve_account_pin,
             account_dirty,
+            account_notices,
             unsubscribe_provider_account_events,
             pending_mcp_form_presented: None,
             unsubscribe_security_notices: None,

@@ -725,6 +725,34 @@ for line in sys.stdin: pass
         assert!(blocks[0]["actor"].is_string());
         assert!(!blocks[0].to_string().contains("fixture-first"));
         assert!(!blocks[0].to_string().contains(failure));
+        let failovers: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("log JSON"))
+            .filter(|event: &Value| event["event"] == "account_failover")
+            .collect();
+        assert_eq!(failovers.len(), 1, "{failovers:?}");
+        assert_eq!(failovers[0]["reason"], reason);
+        assert_eq!(
+            failovers[0]["from"],
+            maho_ext_anthropic_subscription::seat_digest::seat_digest(
+                "fixture-first",
+                Some(agent_dir.as_path())
+            )
+        );
+        assert_eq!(
+            failovers[0]["to"],
+            maho_ext_anthropic_subscription::seat_digest::seat_digest(
+                "fixture-second",
+                Some(agent_dir.as_path())
+            )
+        );
+        assert!(
+            failovers[0]["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(failure)),
+            "{failovers:?}"
+        );
+        assert!(!failovers[0].to_string().contains("fixture-first"));
     }
 }
 

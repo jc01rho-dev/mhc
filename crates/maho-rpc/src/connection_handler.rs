@@ -2932,8 +2932,13 @@ impl RpcConnectionHandler {
                         from,
                         to,
                         reason,
+                        background,
                     } => {
-                        serde_json::json!({"type":"account_failover","provider":provider,"from":from,"to":to,"reason":reason})
+                        let mut record = serde_json::json!({"type":"account_failover","provider":provider,"from":from,"to":to,"reason":reason});
+                        if background {
+                            record["background"] = serde_json::json!(true);
+                        }
+                        record
                     }
                 });
             }),
@@ -6102,6 +6107,7 @@ mod connection_events_tests {
             "first",
             "second",
             "rate_limit",
+            false,
         );
         let mine = records
             .lock()

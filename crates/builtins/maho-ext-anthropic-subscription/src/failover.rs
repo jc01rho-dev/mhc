@@ -284,7 +284,7 @@ pub fn retry_after_ms(error: &Value) -> Option<f64> {
     }
     None
 }
-fn kind_name(kind: SdkErrorKind) -> &'static str {
+pub(crate) fn kind_name(kind: SdkErrorKind) -> &'static str {
     match kind {
         SdkErrorKind::RateLimit => "rate_limit",
         SdkErrorKind::Overloaded => "overloaded",

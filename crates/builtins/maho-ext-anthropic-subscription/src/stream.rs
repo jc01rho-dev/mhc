@@ -676,11 +676,24 @@ pub fn stream_anthropic_subscription(
                 Ok(next) => next,
                 Err(error) => break Err(failover.selection_error(error)),
             };
+            crate::account_block_log::log_account_failover(
+                &deps.agent_dir,
+                crate::account_block_log::AccountFailoverRecord {
+                    from: &blocked.name,
+                    to: &next.name,
+                    reason: crate::failover::kind_name(classification.kind),
+                    detail: &error.to_string(),
+                },
+            );
             crate::account_events::emit_provider_account_failover(
                 crate::auth_lane::PROVIDER_ID,
                 &blocked.name,
                 &next.name,
                 classification.kind,
+                options
+                    .as_ref()
+                    .and_then(|options| options.stream.session_id.as_deref())
+                    .is_none(),
             );
             retry_account = Some(next);
         };
