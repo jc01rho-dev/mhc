@@ -1062,3 +1062,28 @@ fn given_a_woken_session_when_the_wake_arms_the_timer_then_one_renewal_tick_is_s
     assert_eq!(s.schedule.run_queued(), 1);
     assert!(s.schedule.delays().is_empty());
 }
+
+#[test]
+fn given_many_distinct_sessions_woken_sequentially_when_they_settle_then_serial_chains_are_evicted()
+{
+    let s = setup(Knobs::default());
+    for index in 0..100 {
+        let id = format!("missing-{index}");
+        assert_eq!(wake(&s.carrier, &id), CarrierWakeOutcome::Gone);
+    }
+    assert_eq!(s.carrier.serial_chain_count(), 0);
+}
+
+#[test]
+fn given_two_threads_waking_the_same_session_concurrently_when_both_finish_then_serial_chain_is_evicted()
+ {
+    let s = setup(Knobs::default());
+    s.h.path("shared");
+    std::thread::scope(|scope| {
+        let t1 = scope.spawn(|| wake(&s.carrier, "shared"));
+        let t2 = scope.spawn(|| wake(&s.carrier, "shared"));
+        assert!(is_open(&t1.join().expect("thread 1")));
+        assert!(is_open(&t2.join().expect("thread 2")));
+    });
+    assert_eq!(s.carrier.serial_chain_count(), 0);
+}
