@@ -10,8 +10,9 @@ use crate::effect_outcome_copy::{
 };
 use crate::effect_record::{
     EffectActor, EffectCommandKind, EffectDeliveries, EffectIdConflict, EffectKind, EffectOutcome,
-    EffectState, EffectStatus, QueuedChangeAnswer, RPC_EFFECT_ENTRY, RpcEffectRecord,
-    effect_fingerprint, is_terminal_effect_state, parse_rpc_effect_record,
+    EffectOutcomeKind, EffectState, EffectStatus, ModelRequest, QueuedChangeAnswer,
+    RPC_EFFECT_ENTRY, RpcEffectRecord, effect_fingerprint, is_terminal_effect_state,
+    parse_rpc_effect_record,
 };
 use crate::effect_session::{EffectSession, EffectSessionEvent, ModelChangeCancelReason};
 use crate::effect_status::{project_admission, project_effect};
@@ -276,17 +277,38 @@ impl EffectLedger {
                 reason,
                 detail,
             } if self.pending_kind(effect_id) == Some(EffectKind::SetModel) => {
-                let outcome = match reason {
-                    ModelChangeCancelReason::ContextBudget => context_budget_outcome(
-                        detail
-                            .as_deref()
-                            .unwrap_or("the target model cannot hold the repaired context"),
-                    ),
-                    ModelChangeCancelReason::Error => model_switch_error_outcome(
-                        detail.as_deref().unwrap_or("the model switch failed"),
-                    ),
-                    ModelChangeCancelReason::Superseded => {
-                        effect_outcomes::SET_MODEL_SUPERSEDED.outcome()
+                let tracked = self
+                    .lock()
+                    .get(effect_id)
+                    .and_then(|r| r.model_request.clone())
+                    .is_some();
+                let outcome = if tracked && !matches!(reason, ModelChangeCancelReason::Superseded) {
+                    EffectOutcome {
+                        kind: match reason {
+                            ModelChangeCancelReason::ContextBudget => {
+                                EffectOutcomeKind::ContextBudget
+                            }
+                            _ => EffectOutcomeKind::Error,
+                        },
+                        reason: None,
+                        detail: None,
+                        action: None,
+                        abort_source: None,
+                        aborted_by: None,
+                    }
+                } else {
+                    match reason {
+                        ModelChangeCancelReason::ContextBudget => context_budget_outcome(
+                            detail
+                                .as_deref()
+                                .unwrap_or("the target model cannot hold the repaired context"),
+                        ),
+                        ModelChangeCancelReason::Error => model_switch_error_outcome(
+                            detail.as_deref().unwrap_or("the model switch failed"),
+                        ),
+                        ModelChangeCancelReason::Superseded => {
+                            effect_outcomes::SET_MODEL_SUPERSEDED.outcome()
+                        }
                     }
                 };
                 self.transition_quiet(effect_id, EffectState::Failed, failed_with(outcome));
@@ -367,6 +389,7 @@ impl EffectLedger {
         effect_id: &str,
         payload: &Value,
         by: EffectActor,
+        model_request: Option<ModelRequest>,
     ) -> Result<EffectBegin, EffectLedgerError> {
         self.session
             .persist_header_now()
@@ -398,6 +421,7 @@ impl EffectLedger {
             effect_id: effect_id.to_owned(),
             kind,
             state: EffectState::Accepted,
+            model_request,
             disposition: None,
             outcome: None,
             answer: None,
@@ -529,7 +553,7 @@ mod tests {
         let ledger = EffectLedger::for_session(&session).await;
         let payload = json!({"provider":"anthropic","modelId":"claude"});
         let begun = ledger
-            .begin(EffectCommandKind::SetModel, "e1", &payload, actor())
+            .begin(EffectCommandKind::SetModel, "e1", &payload, actor(), None)
             .await
             .unwrap();
         assert!(
@@ -537,7 +561,7 @@ mod tests {
         );
         assert_eq!(fake.custom(RPC_EFFECT_ENTRY)[0]["state"], "accepted");
         let replay = ledger
-            .begin(EffectCommandKind::SetModel, "e1", &payload, actor())
+            .begin(EffectCommandKind::SetModel, "e1", &payload, actor(), None)
             .await
             .unwrap();
         assert!(matches!(replay, EffectBegin::Replay(ref status) if status.effect_id == "e1"));
@@ -565,7 +589,7 @@ mod tests {
         ));
         assert!(fake.custom(RPC_EFFECT_ENTRY).is_empty());
         ledger
-            .begin(EffectCommandKind::SetModel, "e1", &payload, actor())
+            .begin(EffectCommandKind::SetModel, "e1", &payload, actor(), None)
             .await
             .unwrap();
         let status = ledger
@@ -601,13 +625,14 @@ mod tests {
                     "e1",
                     &payload,
                     actor(),
+                    None,
                 ))
                 .unwrap()
             }
         });
         entered.recv().unwrap();
         let second = ledger
-            .begin(EffectCommandKind::SetModel, "e1", &payload, actor())
+            .begin(EffectCommandKind::SetModel, "e1", &payload, actor(), None)
             .await
             .unwrap();
         release.send(()).unwrap();
@@ -623,11 +648,17 @@ mod tests {
         let (_fake, session) = session("el-model");
         let ledger = EffectLedger::for_session(&session).await;
         ledger
-            .begin(EffectCommandKind::SetModel, "e1", &json!({}), actor())
+            .begin(EffectCommandKind::SetModel, "e1", &json!({}), actor(), None)
             .await
             .unwrap();
         ledger
-            .begin(EffectCommandKind::SetModel, "e2", &json!({"x":1}), actor())
+            .begin(
+                EffectCommandKind::SetModel,
+                "e2",
+                &json!({"x":1}),
+                actor(),
+                None,
+            )
             .await
             .unwrap();
         ledger.observe(&EffectSessionEvent::ModelChanged {
@@ -686,7 +717,7 @@ mod tests {
         let (_fake, session) = session("el-replace");
         let ledger = EffectLedger::for_session(&session).await;
         ledger
-            .begin(EffectCommandKind::SetModel, "e1", &json!({}), actor())
+            .begin(EffectCommandKind::SetModel, "e1", &json!({}), actor(), None)
             .await
             .unwrap();
         EffectLedger::seal_on_replace("el-replace");

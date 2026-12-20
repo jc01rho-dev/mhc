@@ -148,6 +148,7 @@ pub const QUEUED_MESSAGE_REVISION_CAPABILITY: &str = "queued_message_revision";
 pub const USER_ACTIVITY_CAPABILITY: &str = "user_activity";
 /// Capability: `set_model` honours `scope: "session"` and leaves the default model alone (senpi#5933).
 pub const SESSION_MODEL_SCOPE_CAPABILITY: &str = "session_model_scope";
+pub const SESSION_MODEL_APPLY_CAPABILITY: &str = "session_model_apply_v1";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

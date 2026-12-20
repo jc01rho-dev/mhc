@@ -1236,6 +1236,7 @@ impl HostCore {
             crate::rpc_types::QUEUED_MESSAGE_REVISION_CAPABILITY,
             crate::rpc_types::USER_ACTIVITY_CAPABILITY,
             crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
+            crate::rpc_types::SESSION_MODEL_APPLY_CAPABILITY,
             SESSION_HELD_CAPABILITY,
             // `admit_external_message { deliverAs: "notice" }`: a delivery that never starts or adds a turn (senpi#7964).
             DELIVERY_NOTICE_CAPABILITY,

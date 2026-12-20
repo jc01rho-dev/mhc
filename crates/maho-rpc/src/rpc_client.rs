@@ -1777,6 +1777,54 @@ impl RpcClient {
         )
         .await
     }
+
+    pub async fn supports_session_model_apply(&self) -> bool {
+        let info = match self
+            .request_value(serde_json::json!({"type": "get_protocol_info"}), false)
+            .await
+        {
+            Ok(info) => info,
+            Err(_) => return false,
+        };
+        info.get("capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|caps| {
+                caps.iter()
+                    .any(|v| v == crate::rpc_types::SESSION_MODEL_APPLY_CAPABILITY)
+            })
+    }
+
+    pub async fn apply_session_model(
+        &self,
+        provider: &str,
+        model_id: &str,
+        effect_id: &str,
+        settings_revision: &str,
+        expected_durable_session_id: &str,
+    ) -> RpcClientResult<Value> {
+        if !self.supports_session_model_apply().await {
+            return Err(crate::rpc_client::RpcClientError::Command(
+                RpcCommandError {
+                    message: "Tracked model selection requires an engine update".into(),
+                    error_code: Some("update_required".into()),
+                    error_data: None,
+                },
+            ));
+        }
+        self.request_value(
+            serde_json::json!({
+                "type": "set_model",
+                "scope": "session",
+                "provider": provider,
+                "modelId": model_id,
+                "effectId": effect_id,
+                "settingsRevision": settings_revision,
+                "expectedDurableSessionId": expected_durable_session_id,
+            }),
+            true,
+        )
+        .await
+    }
     pub async fn cycle_model(&self, direction: &str) -> RpcClientResult<Value> {
         self.request_value(
             serde_json::json!({"type": "cycle_model", "direction": direction}),

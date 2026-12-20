@@ -10,8 +10,8 @@ use crate::effect_outcome_copy::{
     provider_unavailable_outcome, unknown_model_outcome, unsupported_thinking_level_outcome,
 };
 use crate::effect_record::{
-    EffectActor, EffectCommandKind, EffectIdConflict, EffectOutcomeKind, EffectState, EffectStatus,
-    QueuedChangeAnswer,
+    EffectActor, EffectCommandKind, EffectIdConflict, EffectOutcome, EffectOutcomeKind,
+    EffectState, EffectStatus, QueuedChangeAnswer,
 };
 use crate::effect_session::{EffectSession, QueuedChangeStatus, SetModelError};
 use crate::effect_transcript_lookup::{
@@ -102,9 +102,13 @@ pub async fn begin_effect(
     kind: EffectCommandKind,
     command: &Value,
     effect_id: &str,
+    model_request: Option<crate::effect_record::ModelRequest>,
 ) -> Result<Result<EffectBegin, Value>, EffectLedgerError> {
     let ledger = EffectLedger::for_session(&ctx.session).await;
-    match ledger.begin(kind, effect_id, command, ctx.by.clone()).await {
+    match ledger
+        .begin(kind, effect_id, command, ctx.by.clone(), model_request)
+        .await
+    {
         Ok(begin) => Ok(Ok(begin)),
         Err(EffectLedgerError::Conflict(conflict)) => {
             Ok(Err(conflict_response(command, &conflict)))
@@ -173,11 +177,12 @@ async fn begin_if_effect(
     ctx: &EffectCommandContext,
     kind: EffectCommandKind,
     command: &Value,
+    model_request: Option<crate::effect_record::ModelRequest>,
 ) -> Result<Option<EffectBegin>, Value> {
     let Some(effect_id) = command["effectId"].as_str() else {
         return Ok(None);
     };
-    match begin_effect(ctx, kind, command, effect_id).await {
+    match begin_effect(ctx, kind, command, effect_id, model_request).await {
         Ok(Ok(begin)) => Ok(Some(begin)),
         Ok(Err(response)) => Err(response),
         Err(error) => Err(refuse(
@@ -227,7 +232,7 @@ pub async fn run_abort_dispatched(
     let await_idle = command["awaitIdle"] == true;
     let clear_queue = command["clearQueue"] == true;
     let quiesced = await_idle || clear_queue;
-    match begin_if_effect(ctx, EffectCommandKind::Abort, command).await {
+    match begin_if_effect(ctx, EffectCommandKind::Abort, command, None).await {
         Err(response) => return response,
         Ok(Some(EffectBegin::Replay(status))) => {
             return respond(
@@ -346,7 +351,7 @@ pub async fn run_queued_input_change(ctx: &EffectCommandContext, command: &Value
     };
     let effect_id = command["effectId"].as_str();
     let queued_id = command["queuedId"].as_str().unwrap_or_default();
-    match begin_if_effect(ctx, kind, command).await {
+    match begin_if_effect(ctx, kind, command, None).await {
         Err(response) => return response,
         Ok(Some(EffectBegin::Replay(replay))) => {
             let mut data = Map::new();
@@ -473,7 +478,45 @@ pub async fn run_set_model(ctx: &EffectCommandContext, command: &Value) -> Value
     let effect_id = command["effectId"].as_str();
     let provider = command["provider"].as_str().unwrap_or_default();
     let model_id = command["modelId"].as_str().unwrap_or_default();
-    match begin_if_effect(ctx, EffectCommandKind::SetModel, command).await {
+    let scope = command["scope"].as_str();
+    let settings_revision = command["settingsRevision"].as_str();
+    let expected_durable = command["expectedDurableSessionId"].as_str();
+    let tracked = settings_revision.is_some() || expected_durable.is_some();
+    let model_request = if tracked {
+        settings_revision.map(|rev| crate::effect_record::ModelRequest {
+            provider: provider.to_owned(),
+            model_id: model_id.to_owned(),
+            settings_revision: rev.to_owned(),
+        })
+    } else {
+        None
+    };
+    // tracked validation
+    if tracked {
+        if scope != Some("session")
+            || !crate::model_apply_identity::valid_model_apply_id(effect_id)
+            || !crate::model_apply_identity::valid_model_apply_id(settings_revision)
+            || expected_durable.is_none()
+        {
+            return refuse(
+                id,
+                "set_model",
+                "Invalid session model request",
+                Some(RPC_ERROR_INVALID_ARGUMENT),
+                None,
+            );
+        }
+        if ctx.session.durable_session_id() != expected_durable.unwrap() {
+            return refuse(
+                id,
+                "set_model",
+                "Session identity changed",
+                Some(RPC_ERROR_SESSION_IDENTITY_MISMATCH),
+                None,
+            );
+        }
+    }
+    match begin_if_effect(ctx, EffectCommandKind::SetModel, command, model_request).await {
         Err(response) => return response,
         Ok(Some(EffectBegin::Replay(status))) => {
             return respond(
@@ -603,8 +646,26 @@ pub async fn run_set_model(ctx: &EffectCommandContext, command: &Value) -> Value
             );
         }
     };
-    // `done` was written by the ledger when `model_changed` carried this id; a switch held for compaction
-    // stays `accepted` until it lands.
+    // A switch held for compaction stays `accepted` until it lands; otherwise it is done.
+    if ctx.session.has_pending_model_switch() {
+        let _ = ledger.transition(
+            effect_id,
+            EffectState::Accepted,
+            EffectPatch {
+                disposition: Some("compaction".into()),
+                ..Default::default()
+            },
+        );
+    } else {
+        let _ = ledger.transition(
+            effect_id,
+            EffectState::Done,
+            EffectPatch {
+                disposition: Some("applied".into()),
+                ..Default::default()
+            },
+        );
+    }
     let mut data = object(model);
     data.insert("systemPromptName".into(), json!(system_prompt_name));
     if let Some(status) = ledger.status(effect_id, None) {
@@ -621,7 +682,7 @@ pub async fn run_set_thinking_level(ctx: &EffectCommandContext, command: &Value)
     let id = &command["id"];
     let effect_id = command["effectId"].as_str();
     let level = command["level"].as_str().unwrap_or_default();
-    match begin_if_effect(ctx, EffectCommandKind::SetThinkingLevel, command).await {
+    match begin_if_effect(ctx, EffectCommandKind::SetThinkingLevel, command, None).await {
         Err(response) => return response,
         Ok(Some(EffectBegin::Replay(status))) => {
             return respond(

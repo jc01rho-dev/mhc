@@ -45,6 +45,7 @@ pub fn project_admission(record: &ClientAdmissionRecord, session_id: Option<&str
         accepted_at: None,
         updated_at: None,
         session_id: session_id.map(str::to_owned),
+        model_request: None,
         durable_session_id: record.durable_session_id.clone(),
     }
 }
@@ -56,6 +57,8 @@ pub fn project_effect(record: &RpcEffectRecord, session_id: Option<&str>) -> Eff
         state: record.state,
         disposition: record.disposition.clone(),
         outcome: record.outcome.clone(),
+        model_request: record.model_request.clone(),
+        model_request: record.model_request.clone(),
         answer: record.answer.clone(),
         dropped: record.dropped.clone(),
         pending: record.pending.clone(),

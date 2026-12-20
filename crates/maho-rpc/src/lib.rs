@@ -201,6 +201,7 @@ pub mod mcp_presenter_wire;
 pub mod media_placeholders;
 pub mod memory_report_command;
 pub mod method_effects;
+pub mod model_apply_identity;
 pub mod multi_session_host;
 pub mod observer_link;
 pub mod open_session_model;

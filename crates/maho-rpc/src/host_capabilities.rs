@@ -177,6 +177,7 @@ pub fn multi_session_host_capabilities(
         "tool_barrier",
         crate::rpc_types::USER_ACTIVITY_CAPABILITY,
         crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
+        crate::rpc_types::SESSION_MODEL_APPLY_CAPABILITY,
         // Both shared runtimes dispatch through the active session-writing holder guard.
         SESSION_HELD_CAPABILITY,
         // `admit_external_message { deliverAs: "notice" }`: a delivery that never starts or adds a turn (senpi#7964).
@@ -378,6 +379,7 @@ mod tests {
             OPEN_SESSION_FORK_CAPABILITY,
             crate::custom_capability::ACCOUNT_RESET_CAPABILITY,
             crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
+            crate::rpc_types::SESSION_MODEL_APPLY_CAPABILITY,
         ] {
             assert!(
                 plain.iter().any(|capability| capability == wanted),
