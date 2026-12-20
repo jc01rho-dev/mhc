@@ -1,12 +1,20 @@
 //! Port of `packages/senpi-task/src/manager/allowed-providers-gates.test.ts` (`omo#10378`, `#16403`).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 
 use crate::child_model_scope::{AllowedProvidersGetter, AvailableModels, ChildModelScopeRegistry};
 use crate::host::HostError;
-use crate::provider_request_gate::{PROVIDER_REQUEST_REFUSED_ERROR, ProviderRequestModel};
+use crate::provider_request_gate::{
+    CompactionCancellation, DELEGATION_REFUSED_ENGINE_CANNOT_ENFORCE_ERROR,
+    PROVIDER_REQUEST_REFUSED_ERROR, ProviderRequestModel,
+};
+use crate::runners::RunnerFailureKind;
+use crate::runners::in_process::child_loader::{
+    ChildResourceLoaderOptions, create_child_resource_loader,
+};
 use crate::runners::in_process::child_options::ChildSessionOptions;
 use crate::runners::in_process::session_manager::ChildSessionManager;
 use crate::runners::in_process::{ChildSpec, InProcessRunner, InProcessRunnerOptions};
@@ -59,7 +67,7 @@ fn request_outcome(
 ) -> String {
     match options.check_before_provider_request(model) {
         Ok(()) => "sent".to_string(),
-        Err(error) => format!("{}: {}", error.name(), error.message),
+        Err(error) => format!("{}: {}", error.name(), error.message()),
     }
 }
 
@@ -174,5 +182,123 @@ fn given_a_resumed_in_process_child_when_the_allowlist_narrows_then_its_gate_ref
     assert!(
         outcome.starts_with(&format!("{PROVIDER_REQUEST_REFUSED_ERROR}: ")),
         "{outcome}"
+    );
+}
+
+#[test]
+fn given_an_engine_that_cannot_refuse_when_in_process_child_starts_or_resumes_under_allowlist_then_it_is_refused_before_session_create()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let session_dir = dir.path().join("sessions");
+    let session = ChildSessionManager::create(
+        &dir.path().to_string_lossy(),
+        &session_dir.to_string_lossy(),
+    )
+    .expect("session");
+    session
+        .append_message(&json!({ "role": "user", "content": "prior" }))
+        .expect("header");
+
+    let create_calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&create_calls);
+    let runner = InProcessRunner::new(InProcessRunnerOptions {
+        shared_parent_tools: Vec::new(),
+        ui_only_tool_names: Vec::new(),
+        max_depth: None,
+        allowed_providers: Some(Arc::new(|| Some(vec!["opencodex".to_string()]))),
+        create_session: Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Err(HostError {
+                message: "must not be called".to_string(),
+            })
+        }),
+    })
+    .with_engine_refuses_provider_requests(Arc::new(|| false));
+    let spec = ChildSpec {
+        task_id: "st_cannot_enforce".to_string(),
+        cwd: dir.path().to_string_lossy().into_owned(),
+        session_dir: Some(session_dir.to_string_lossy().into_owned()),
+        prompt: "work".to_string(),
+        depth: 1,
+        parent_session_id: "parent".to_string(),
+        root_session_id: "parent".to_string(),
+        model_scope_source: Some(scope_registry()),
+        ..ChildSpec::default()
+    };
+
+    let start_err = runner.start(&spec).err().expect("start refused");
+    assert_eq!(start_err.kind(), RunnerFailureKind::ModelUnavailable);
+    assert!(
+        start_err.cause.as_ref().is_some_and(|cause| cause
+            .message
+            .contains(DELEGATION_REFUSED_ENGINE_CANNOT_ENFORCE_ERROR)),
+        "{start_err:?}"
+    );
+
+    let resume_err = runner
+        .resume(&spec, session.session_file())
+        .err()
+        .expect("resume refused");
+    assert_eq!(resume_err.kind(), RunnerFailureKind::ModelUnavailable);
+    assert!(
+        resume_err.cause.as_ref().is_some_and(|cause| cause
+            .message
+            .contains(DELEGATION_REFUSED_ENGINE_CANNOT_ENFORCE_ERROR)),
+        "{resume_err:?}"
+    );
+    assert_eq!(create_calls.load(Ordering::SeqCst), 0);
+
+    let ungated_calls = Arc::new(AtomicUsize::new(0));
+    let ungated_counter = Arc::clone(&ungated_calls);
+    let ungated = InProcessRunner::new(InProcessRunnerOptions {
+        shared_parent_tools: Vec::new(),
+        ui_only_tool_names: Vec::new(),
+        max_depth: None,
+        allowed_providers: Some(Arc::new(|| None)),
+        create_session: Arc::new(move |_| {
+            ungated_counter.fetch_add(1, Ordering::SeqCst);
+            Err(HostError {
+                message: "reached session create".to_string(),
+            })
+        }),
+    })
+    .with_engine_refuses_provider_requests(Arc::new(|| false));
+    let _ = ungated.start(&spec);
+    assert_eq!(ungated_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn given_child_loader_when_refused_then_abort_turn_and_stop_compaction_run_and_compaction_cancels_when_engine_cannot_enforce()
+ {
+    let aborts = Arc::new(AtomicUsize::new(0));
+    let compactions_stopped = Arc::new(AtomicUsize::new(0));
+    let stop_counter = Arc::clone(&compactions_stopped);
+    let gate = create_child_resource_loader(ChildResourceLoaderOptions {
+        allowed_providers: Some(Arc::new(|| Some(vec!["opencodex".to_string()]))),
+        engine_refuses_provider_requests: Some(Arc::new(|| false)),
+        stop_compaction: Some(Arc::new(move || {
+            stop_counter.fetch_add(1, Ordering::SeqCst);
+        })),
+        on_provider_request: None,
+    });
+    let abort_counter = Arc::clone(&aborts);
+    let abort_cb: &dyn Fn() = &move || {
+        abort_counter.fetch_add(1, Ordering::SeqCst);
+    };
+    let err = gate
+        .check_before_provider_request_with_abort(
+            Some(ProviderRequestModel {
+                provider: "opencodex",
+                id: "glm-5.3",
+            }),
+            Some(abort_cb),
+        )
+        .expect_err("engine cannot enforce");
+    assert_eq!(err.name(), DELEGATION_REFUSED_ENGINE_CANNOT_ENFORCE_ERROR);
+    assert_eq!(aborts.load(Ordering::SeqCst), 1);
+    assert_eq!(compactions_stopped.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        gate.check_session_before_compact(),
+        Some(CompactionCancellation { cancel: true })
     );
 }

@@ -4,13 +4,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use maho_ext_api::{
-    EventKind, EventResult, ExtensionApi, ExtensionEvent, ExtensionFailure,
+    AbortSource, EventKind, EventResult, ExtensionApi, ExtensionEvent, ExtensionFailure,
     SessionBeforeEventResult,
 };
 use senpi_task::{
-    EngineRefusalProbe, PROVIDER_REQUEST_REFUSED_ERROR, ProviderRequestModel,
-    allowed_providers_from_config, refuse_compaction_when_engine_cannot_enforce,
-    refuse_unlisted_provider_request, runners::rpc_host::session_role::read_session_role,
+    EngineRefusalProbe, ProviderRequestModel, allowed_providers_from_config,
+    refuse_compaction_when_engine_cannot_enforce, refuse_unlisted_provider_request_with_probe,
+    runners::rpc_host::session_role::read_session_role,
 };
 use serde_json::json;
 
@@ -35,10 +35,12 @@ pub fn register_delegated_provider_gate_with_probe(
 ) {
     let launched_as_child = launched_as_task_child(api);
     let config_for_request = Arc::clone(&get_omo_config);
+    let probe_for_request = engine_refuses.clone();
     api.on(
         EventKind::BeforeProviderRequest,
         Arc::new(move |event, ctx| {
             let get_omo_config = Arc::clone(&config_for_request);
+            let probe_for_request = probe_for_request.clone();
             Box::pin(async move {
                 if !(launched_as_child || ctx.session_manager.is_spawned_child()) {
                     return Ok(EventResult::None);
@@ -53,10 +55,18 @@ pub fn register_delegated_provider_gate_with_probe(
                     }
                     _ => None,
                 };
-                if let Err(refusal) = refuse_unlisted_provider_request(model, allowed.as_deref()) {
+                let abort_turn: &dyn Fn() = &|| {
+                    let _ = ctx.abort(Some(AbortSource::System));
+                };
+                if let Err(refusal) = refuse_unlisted_provider_request_with_probe(
+                    model,
+                    allowed.as_deref(),
+                    Some(abort_turn),
+                    probe_for_request.as_ref(),
+                ) {
                     return Err(ExtensionFailure::classified(
-                        refusal.message,
-                        Some(PROVIDER_REQUEST_REFUSED_ERROR.to_string()),
+                        refusal.message(),
+                        Some(refusal.name().to_string()),
                         None,
                     ));
                 }

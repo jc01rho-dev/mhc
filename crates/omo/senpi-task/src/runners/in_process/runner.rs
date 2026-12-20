@@ -118,6 +118,7 @@ pub struct InProcessRunner {
     max_depth: u32,
     create_session: CreateChildSession,
     allowed_providers: Option<AllowedProvidersGetter>,
+    engine_refuses_provider_requests: Option<crate::provider_request_gate::EngineRefusalProbe>,
 }
 
 impl InProcessRunner {
@@ -128,7 +129,16 @@ impl InProcessRunner {
             max_depth: options.max_depth.unwrap_or(DEFAULT_MAX_CHILD_DEPTH),
             create_session: options.create_session,
             allowed_providers: options.allowed_providers,
+            engine_refuses_provider_requests: None,
         }
+    }
+
+    pub fn with_engine_refuses_provider_requests(
+        mut self,
+        probe: crate::provider_request_gate::EngineRefusalProbe,
+    ) -> Self {
+        self.engine_refuses_provider_requests = Some(probe);
+        self
     }
 
     pub fn start_staged(&self, spec: &ChildSpec) -> Result<StagedChild, RunnerError> {
@@ -169,6 +179,11 @@ impl InProcessRunner {
                 ),
             ));
         }
+        let allowed = self.allowed_providers.as_ref().and_then(|getter| getter());
+        crate::provider_request_gate::refuse_child_when_engine_cannot_enforce(
+            allowed.as_deref(),
+            self.engine_refuses_provider_requests.as_ref(),
+        )?;
         let session_dir = require_child_session_dir(spec)?;
         // Refused before the session file exists, so a refusal leaves nothing on disk.
         let (allowed_spec, scoped_models) = self.allowed_child(spec)?;
@@ -199,6 +214,7 @@ impl InProcessRunner {
             session_manager = session_manager.with_provider_request_gate(
                 create_child_resource_loader(ChildResourceLoaderOptions {
                     allowed_providers: self.allowed_providers.clone(),
+                    engine_refuses_provider_requests: self.engine_refuses_provider_requests.clone(),
                     ..Default::default()
                 }),
             );
@@ -280,6 +296,11 @@ impl InProcessRunner {
         spec: &ChildSpec,
         session_path: &Path,
     ) -> Result<Arc<InProcessChildHandle>, RunnerError> {
+        let allowed = self.allowed_providers.as_ref().and_then(|getter| getter());
+        crate::provider_request_gate::refuse_child_when_engine_cannot_enforce(
+            allowed.as_deref(),
+            self.engine_refuses_provider_requests.as_ref(),
+        )?;
         let member_scoped_tools = resolve_member_scoped_tool_names(
             spec.member_scoped_tool_names.as_deref().unwrap_or_default(),
             &self.shared_parent_tools,
@@ -295,6 +316,7 @@ impl InProcessRunner {
             session_manager = session_manager.with_provider_request_gate(
                 create_child_resource_loader(ChildResourceLoaderOptions {
                     allowed_providers: self.allowed_providers.clone(),
+                    engine_refuses_provider_requests: self.engine_refuses_provider_requests.clone(),
                     ..Default::default()
                 }),
             );

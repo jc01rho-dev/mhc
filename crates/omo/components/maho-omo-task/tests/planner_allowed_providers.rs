@@ -257,6 +257,7 @@ fn given_a_record_whose_chain_lists_an_unlisted_provider_when_the_respawn_runner
     let seen = Arc::clone(&chains);
     let runner = build_rpc_respawn_runner(RpcProcessRunnerOptions {
         allowed_providers: Some(Arc::new(|| Some(vec!["opencodex".to_string()]))),
+        engine_refuses_provider_requests: Some(Arc::new(|| true)),
         model_scope_source: Some(Arc::new(|| {
             vec![
                 json!({ "provider": "opencodex", "id": "glm-5.3" }),
@@ -280,6 +281,7 @@ fn given_a_record_whose_chain_lists_an_unlisted_provider_when_the_respawn_runner
             cwd: "/project".to_string(),
             state_dir: "/state".to_string(),
             prompt: String::new(),
+            parent_session_id: Some("parent".to_string()),
             model: Some("opencodex/glm-5.3".to_string()),
             fallback_models: Some(vec![
                 "opengateway/deepseek/deepseek-v4-pro:high".to_string(),

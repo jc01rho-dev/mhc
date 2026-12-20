@@ -2,7 +2,7 @@
 //! `packages/omo-senpi/src/components/task/index.test.ts` wiring assertions (`omo#10378`, `#16403`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use maho_ext_api::*;
@@ -15,7 +15,7 @@ use maho_omo_task::{
     process_sweep::SessionStartProcessSweepOptions,
 };
 use senpi_task::{
-    PROVIDER_REQUEST_REFUSED_ERROR,
+    DELEGATION_REFUSED_ENGINE_CANNOT_ENFORCE_ERROR, PROVIDER_REQUEST_REFUSED_ERROR,
     manager::types::{ManagedRunner, ManagedRunnerResult, ManagedRunners, ManagedStartSpec},
     store::StateDirConfig,
     team::{liveness_ownership::TeamMemberOwnershipDeps, runtime_config::TeamTaskBounds},
@@ -466,5 +466,253 @@ async fn given_a_child_or_root_when_compacting_then_gate_cancels_only_when_child
                 "{label}: expected compaction left alone"
             );
         }
+    }
+}
+
+struct RecordingAbortChildSession {
+    aborts: Arc<Mutex<Vec<Option<AbortSource>>>>,
+}
+
+impl ToolSessionManager for RecordingAbortChildSession {
+    fn session_id(&self) -> &str {
+        "child-session"
+    }
+
+    fn session_file(&self) -> Option<&Path> {
+        None
+    }
+}
+
+impl SessionManager for RecordingAbortChildSession {
+    fn is_spawned_child(&self) -> bool {
+        true
+    }
+
+    fn get_entries(&self) -> Vec<SessionEntry> {
+        vec![]
+    }
+
+    fn get_branch(&self) -> Vec<SessionEntry> {
+        vec![]
+    }
+
+    fn get_leaf_id(&self) -> Option<String> {
+        None
+    }
+
+    fn get_session_name(&self) -> Option<String> {
+        None
+    }
+
+    fn extension_context_actions(&self) -> Option<&dyn ExtensionContextActions> {
+        Some(self)
+    }
+}
+
+impl ExtensionContextActions for RecordingAbortChildSession {
+    fn get_model(&self) -> Option<Model> {
+        None
+    }
+    fn get_service_tier(&self) -> Option<ServiceTier> {
+        None
+    }
+    fn get_scoped_models(&self) -> Vec<ScopedModel> {
+        Vec::new()
+    }
+    fn get_agent_dir(&self) -> PathBuf {
+        "/fixture/agent".into()
+    }
+    fn is_idle(&self) -> bool {
+        true
+    }
+    fn is_project_trusted(&self) -> bool {
+        true
+    }
+    fn get_signal(&self) -> Option<AbortSignal> {
+        None
+    }
+    fn abort(&self, source: Option<AbortSource>) {
+        self.aborts.lock().expect("aborts").push(source);
+    }
+    fn has_pending_messages(&self) -> bool {
+        false
+    }
+    fn request_reload(&self) -> ExtensionFuture<'_, ()> {
+        Box::pin(async { Err("unexpected reload".into()) })
+    }
+    fn is_compacting(&self) -> bool {
+        false
+    }
+    fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision> {
+        Box::pin(async { Ok(Default::default()) })
+    }
+    fn shutdown(&self) {
+        panic!("unexpected shutdown")
+    }
+    fn get_context_usage(&self) -> Option<ContextUsage> {
+        None
+    }
+    fn get_compaction_settings(&self) -> CompactionSettings {
+        panic!("unexpected settings")
+    }
+    fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
+        None
+    }
+    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
+        0.0
+    }
+    fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings {
+        panic!("unexpected settings")
+    }
+    fn get_look_at_settings(&self) -> LookAtSettings {
+        panic!("unexpected settings")
+    }
+    fn get_ask_user_settings(&self) -> AskUserSettings {
+        panic!("unexpected settings")
+    }
+    fn get_image_settings(&self) -> ImageSettings {
+        panic!("unexpected settings")
+    }
+    fn session_settings(&self) -> &dyn ExtensionSessionSettings {
+        panic!("unexpected settings")
+    }
+    fn compact(&self, _: CompactOptions) {
+        panic!("unexpected compaction")
+    }
+    fn prepare_provider_request(
+        &self,
+        _: Vec<AgentMessage>,
+    ) -> ExtensionFuture<'_, ProviderRequestPreparation> {
+        Box::pin(async { Err("unexpected provider request".into()) })
+    }
+    fn begin_compaction(&self, _: BeginCompactionOptions) -> Option<AbortSignal> {
+        panic!("unexpected compaction")
+    }
+    fn update_compaction(&self, _: UpdateCompactionOptions) {
+        panic!("unexpected compaction")
+    }
+    fn end_compaction(&self, _: EndCompactionOptions) {
+        panic!("unexpected compaction")
+    }
+    fn get_message_revision(&self) -> u64 {
+        0
+    }
+    fn apply_compaction(
+        &self,
+        _: CompactionResult,
+        _: ApplyCompactionOptions,
+    ) -> ExtensionFuture<'_, ApplyCompactionResult> {
+        Box::pin(async { Err("unexpected compaction".into()) })
+    }
+    fn get_system_prompt(&self) -> String {
+        String::new()
+    }
+    fn get_system_prompt_options(&self) -> BuildSystemPromptOptions {
+        Default::default()
+    }
+    fn get_loaded_hook_sources(&self) -> LoadedHookSources {
+        panic!("unexpected hooks")
+    }
+    fn kernel_tools(&self) -> Option<&dyn ExtensionKernelTools> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn given_a_running_child_and_no_allowlist_when_allowed_providers_turns_on_then_its_next_request_is_refused()
+ {
+    let allowed: Arc<Mutex<Option<Vec<String>>>> = Arc::new(Mutex::new(None));
+    let reader = Arc::clone(&allowed);
+    let mut api = support::api();
+    register_delegated_provider_gate_with_probe(
+        &mut api,
+        Arc::new(move || match reader.lock().expect("allowed").clone() {
+            Some(list) => json!({ "task": { "allowedProviders": list } }),
+            None => json!({}),
+        }),
+        Some(Arc::new(|| true)),
+    );
+    let child = child_context();
+    let unlisted = model("opengateway", "glm-5.3");
+    assert_eq!(
+        request_outcome(&api, Some(unlisted.clone()), &child).await,
+        "sent"
+    );
+    *allowed.lock().expect("allowed") = Some(vec!["opencodex".to_string()]);
+    let refused = request_outcome(&api, Some(unlisted), &child).await;
+    assert!(
+        refused.starts_with(&format!("{PROVIDER_REQUEST_REFUSED_ERROR}: ")),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn given_a_spawned_child_on_an_engine_that_cannot_refuse_when_any_request_goes_out_then_its_turn_is_aborted_and_the_engine_refusal_is_thrown()
+ {
+    let aborts = Arc::new(Mutex::new(Vec::new()));
+    let mut child = support::context();
+    child.session_manager = Arc::new(RecordingAbortChildSession {
+        aborts: Arc::clone(&aborts),
+    });
+    let root = support::context();
+    let mut api = support::api();
+    register_delegated_provider_gate_with_probe(
+        &mut api,
+        Arc::new(|| json!({ "task": { "allowedProviders": ["opencodex"] } })),
+        Some(Arc::new(|| false)),
+    );
+
+    let unlisted = request_outcome(&api, Some(model("opengateway", "glm-5.3")), &child).await;
+    let listed = request_outcome(&api, Some(model("opencodex", "glm-5.3")), &child).await;
+
+    assert!(
+        unlisted.starts_with(&format!(
+            "{DELEGATION_REFUSED_ENGINE_CANNOT_ENFORCE_ERROR}: "
+        )),
+        "{unlisted}"
+    );
+    assert!(
+        listed.starts_with(&format!(
+            "{DELEGATION_REFUSED_ENGINE_CANNOT_ENFORCE_ERROR}: "
+        )),
+        "{listed}"
+    );
+    assert_eq!(
+        *aborts.lock().expect("aborts"),
+        vec![Some(AbortSource::System), Some(AbortSource::System)]
+    );
+    assert_eq!(
+        request_outcome(&api, Some(model("opengateway", "glm-5.3")), &root).await,
+        "sent"
+    );
+}
+
+#[tokio::test]
+async fn given_a_child_or_member_session_whose_header_lost_its_ancestry_when_an_unlisted_request_goes_out_then_it_is_still_refused()
+ {
+    let root = support::context();
+    for role in ["child", "member"] {
+        let mut api = support::api();
+        api.profile
+            .session_context
+            .insert("role".to_string(), role.to_string());
+        api.profile
+            .session_context
+            .insert("task_id".to_string(), "st_1".to_string());
+        register_delegated_provider_gate_with_probe(
+            &mut api,
+            Arc::new(|| json!({ "task": { "allowedProviders": ["opencodex"] } })),
+            Some(Arc::new(|| true)),
+        );
+        let refused = request_outcome(&api, Some(model("opengateway", "glm-5.3")), &root).await;
+        assert!(
+            refused.starts_with(&format!("{PROVIDER_REQUEST_REFUSED_ERROR}: ")),
+            "{role}: {refused}"
+        );
+        assert_eq!(
+            request_outcome(&api, Some(model("opencodex", "glm-5.3")), &root).await,
+            "sent",
+            "{role}"
+        );
     }
 }

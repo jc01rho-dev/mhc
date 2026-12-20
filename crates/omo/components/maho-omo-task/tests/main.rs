@@ -49,6 +49,8 @@ pub mod dag_wake_source;
 pub mod delegated_provider_gate;
 #[path = "engine_runners.rs"]
 pub mod engine_runners;
+#[path = "engine_runners_allowlist.rs"]
+pub mod engine_runners_allowlist;
 #[path = "eval_handle_host.rs"]
 pub mod eval_handle_host;
 #[path = "event_registration.rs"]

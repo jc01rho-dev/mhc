@@ -4,16 +4,18 @@ use std::sync::Arc;
 
 use crate::child_model_scope::AllowedProvidersGetter;
 use crate::provider_request_gate::{
-    CompactionCancellation, EngineRefusalProbe, ProviderRequestModel, ProviderRequestRefusedError,
-    refuse_compaction_when_engine_cannot_enforce, refuse_unlisted_provider_request,
+    CompactionCancellation, EngineRefusalProbe, ProviderRequestGateError, ProviderRequestModel,
+    refuse_compaction_when_engine_cannot_enforce, refuse_unlisted_provider_request_with_probe,
 };
 
 pub type OnProviderRequest = Arc<dyn Fn() + Send + Sync>;
+pub type StopCompaction = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct ChildResourceLoaderOptions {
     pub allowed_providers: Option<AllowedProvidersGetter>,
     pub engine_refuses_provider_requests: Option<EngineRefusalProbe>,
+    pub stop_compaction: Option<StopCompaction>,
     pub on_provider_request: Option<OnProviderRequest>,
 }
 
@@ -21,6 +23,7 @@ pub struct ChildResourceLoaderOptions {
 pub struct ChildResourceLoaderConfig {
     allowed_providers: Option<AllowedProvidersGetter>,
     engine_refuses_provider_requests: Option<EngineRefusalProbe>,
+    stop_compaction: Option<StopCompaction>,
     on_provider_request: Option<OnProviderRequest>,
 }
 
@@ -32,9 +35,27 @@ impl ChildResourceLoaderConfig {
     pub fn check_before_provider_request(
         &self,
         model: Option<ProviderRequestModel<'_>>,
-    ) -> Result<(), ProviderRequestRefusedError> {
+    ) -> Result<(), ProviderRequestGateError> {
+        self.check_before_provider_request_with_abort(model, None)
+    }
+
+    pub fn check_before_provider_request_with_abort(
+        &self,
+        model: Option<ProviderRequestModel<'_>>,
+        on_abort_turn: Option<&dyn Fn()>,
+    ) -> Result<(), ProviderRequestGateError> {
         let allowed = self.allowed_providers.as_ref().and_then(|getter| getter());
-        refuse_unlisted_provider_request(model, allowed.as_deref())?;
+        if let Err(refusal) = refuse_unlisted_provider_request_with_probe(
+            model,
+            allowed.as_deref(),
+            on_abort_turn,
+            self.engine_refuses_provider_requests.as_ref(),
+        ) {
+            if let Some(stop_compaction) = &self.stop_compaction {
+                stop_compaction();
+            }
+            return Err(refusal);
+        }
         if let Some(on_request) = &self.on_provider_request {
             on_request();
         }
@@ -56,6 +77,7 @@ pub fn create_child_resource_loader(
     ChildResourceLoaderConfig {
         allowed_providers: options.allowed_providers,
         engine_refuses_provider_requests: options.engine_refuses_provider_requests,
+        stop_compaction: options.stop_compaction,
         on_provider_request: options.on_provider_request,
     }
 }
