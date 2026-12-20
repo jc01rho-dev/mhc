@@ -1213,3 +1213,47 @@ async fn a_session_start_attach_slower_than_the_turn_bound_still_attaches() {
         "the timed-out wait did not abort the attach: {log}"
     );
 }
+
+// upstream d911a7cf92: a turn whose preparation is dropped mid-attach (Esc) stops waiting, not
+// attaching. The fork's session_start attach is a detached task (it has no turn lazy attach), so
+// dropping the turn's wait future leaves the attach running; the next turn gets its outcome.
+#[tokio::test]
+async fn a_turn_dropped_during_its_attach_leaves_the_attach_running() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("mcp.json"), "{}").unwrap();
+    let (api, service, ctx) = session_start_setup(root.path());
+    let before_handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    // The held service lock keeps the session attach pending while the first turn is dropped.
+    let guard = service.lock().await;
+    let mut start = session_start_event();
+    let start_handler = &api.registered.handlers[&EventKind::SessionStart][0];
+    start_handler(&mut start, &ctx)
+        .await
+        .expect("session_start starts the attach");
+    {
+        let mut event = turn_event();
+        let turn = before_handler(&mut event, &ctx);
+        tokio::pin!(turn);
+        assert!(futures::poll!(&mut turn).is_pending());
+    }
+    drop(guard);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        before_handler(&mut turn_event(), &ctx),
+    )
+    .await
+    .expect("the attach settles for the next turn");
+    assert!(
+        matches!(result, Ok(EventResult::BeforeAgentStart(_))),
+        "the later turn composes the MCP block: {result:?}"
+    );
+    assert!(
+        service.lock().await.config.is_some(),
+        "the attach completed after the aborted turn"
+    );
+    let log = service_log(root.path());
+    assert!(
+        !log.contains("without a result"),
+        "dropping the turn did not abort the detached attach: {log}"
+    );
+}
