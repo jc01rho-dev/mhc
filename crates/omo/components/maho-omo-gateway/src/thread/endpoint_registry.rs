@@ -216,6 +216,55 @@ pub fn claimed_session_paths(dir: &str) -> Vec<String> {
     paths
 }
 
+// A terminal gets a fresh socket per instance. Only a missing POSIX socket AND a confirmed dead owner retire
+// it from discovery; nothing on disk is deleted (the engine's locked GC owns that).
+fn dead_terminal(entry: &RegistryEndpoint) -> bool {
+    if cfg!(windows) || entry.endpoint_kind != EndpointKind::Tui {
+        return false;
+    }
+    let Some(socket) = entry.socket.as_deref() else {
+        return false;
+    };
+    match fs::symlink_metadata(socket) {
+        Ok(_) => return false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    let Some(pointer) = read_record(&format!("{}/host.pid", entry.dir)) else {
+        return false;
+    };
+    let Some(instance) = pointer.get("instance_id").and_then(Value::as_str) else {
+        return false;
+    };
+    if instance.is_empty()
+        || !instance
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return false;
+    }
+    let Some(owner) = read_record(&format!("{}/generations/{instance}/host.pid", entry.dir)) else {
+        return false;
+    };
+    if owner.get("instance_id").and_then(Value::as_str) != Some(instance)
+        || owner.get("socket").and_then(Value::as_str) != Some(socket)
+    {
+        return false;
+    }
+    let Some(pid) = owner
+        .get("pid")
+        .and_then(Value::as_i64)
+        .filter(|pid| (1..=2_147_483_647).contains(pid))
+    else {
+        return false;
+    };
+    let Ok(pid) = u32::try_from(pid) else {
+        return false;
+    };
+    !maho_rpc::host_reservations::process_is_live(pid)
+}
+
+/// Probe candidates under `agent_dir`, sorted by directory name; `[]` before layout 2.
 pub fn list_registry_endpoints(agent_dir: &str) -> Vec<RegistryEndpoint> {
     let flat_dir = format!("{agent_dir}/rpc-host-daemon");
     let marker = match read_record(&format!("{flat_dir}/layout.json")) {
@@ -240,7 +289,12 @@ pub fn list_registry_endpoints(agent_dir: &str) -> Vec<RegistryEndpoint> {
         .map(|e| e.path())
         .collect();
     dirs.sort();
-    dirs.iter()
+    let identified: Vec<RegistryEndpoint> = dirs
+        .iter()
         .map(|d| identify(&d.to_string_lossy()))
+        .collect();
+    identified
+        .into_iter()
+        .filter(|entry| !dead_terminal(entry))
         .collect()
 }
