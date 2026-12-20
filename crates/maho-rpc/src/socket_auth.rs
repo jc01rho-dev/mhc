@@ -30,8 +30,6 @@ pub const RPC_HOST_OVERLOADED: &str = "host_overloaded";
 /// A host refuses the challenge because its internal hop was busy before admission (omo 956dd7cd51, senpi#16235),
 /// with the delay it named in `errorData.retry_after_ms`.
 pub const RPC_HOST_BUSY: &str = "host_busy";
-/// `host_unavailable`: a draining or unserved host refuses the challenge before admission.
-pub const RPC_HOST_UNAVAILABLE: &str = "host_unavailable";
 
 /// The refusals a host answers the challenge with before admitting the connection (senpi-task `host-refusal.ts`
 /// `PRE_ADMISSION_REFUSALS`): the auth filter's `auth_required`, a supervisor's `host_overloaded`, a busy internal
@@ -53,6 +51,9 @@ pub fn pre_admission_refusal(reply: &Value) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// Host admission refuses the handshake of a draining or unserved host (senpi#7388, omo#16510).
+pub const RPC_HOST_UNAVAILABLE: &str = "host_unavailable";
 
 /// A pre-admission refusal: the filter's `auth_required`/`auth_failed`, or the supervisor's
 /// `host_overloaded` (senpi `authRefusal`).
@@ -130,6 +131,25 @@ pub fn auth_required_error(endpoint: &str) -> RpcIdentityError {
         "auth_required",
         endpoint,
         "the host requires authentication; set SENPI_RPC_KEY_ROOT to the host's agent dir",
+    )
+}
+
+/// The `host_unavailable` handshake refusal (senpi#7388, omo#16510): the host admission refused the
+/// connection before proving an identity.
+pub fn host_unavailable_error(endpoint: &str, detail: impl Into<String>) -> RpcIdentityError {
+    let detail = detail.into();
+    let trimmed = detail
+        .strip_prefix("host_unavailable:")
+        .map(str::trim)
+        .unwrap_or(detail.as_str());
+    error(
+        RPC_HOST_UNAVAILABLE,
+        endpoint,
+        if trimmed.is_empty() || trimmed == RPC_HOST_UNAVAILABLE {
+            "the host is unavailable"
+        } else {
+            trimmed
+        },
     )
 }
 fn hex32(value: &str) -> bool {

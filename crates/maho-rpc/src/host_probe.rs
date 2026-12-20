@@ -498,21 +498,43 @@ pub async fn authenticated_host_socket(
         Ok(info) => info,
         Err(error) => return Err(error.into()),
     };
+    // senpi#7388, omo#16510: host admission refuses the handshake of a draining or unserved host with
+    // `host_unavailable`; keep the wire code typed so the thread surface translates it to `device_unavailable`.
+    if info["success"] == false
+        && (info["errorCode"] == socket_auth::RPC_HOST_UNAVAILABLE
+            || info["error"] == socket_auth::RPC_HOST_UNAVAILABLE
+            || info["error"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("host_unavailable:")))
+    {
+        return Err(Box::new(socket_auth::host_unavailable_error(
+            endpoint,
+            info["error"]
+                .as_str()
+                .unwrap_or(socket_auth::RPC_HOST_UNAVAILABLE),
+        )));
+    }
     // senpi#7055/#16235: a host that refuses the challenge before admission says so typed (senpi-task
     // `preAdmissionRefusal`): an overloaded supervisor, a busy internal hop (`host_busy`) or an unavailable host
     // keeps the `errorData.retry_after_ms` it named instead of letting this client's handshake deadline expire in
     // silence, and an auth filter's `auth_required` names the key record.
     if let Some(code) = socket_auth::pre_admission_refusal(&info) {
-        if code == "auth_required" {
-            return Err(Box::new(socket_auth::auth_required_error(endpoint)));
-        }
-        let retry_after_ms = socket_auth::retry_after_ms(&info["errorData"]);
         return Err(Box::new(match code {
+            "auth_required" => socket_auth::auth_required_error(endpoint),
             socket_auth::RPC_HOST_OVERLOADED => {
-                socket_auth::host_overloaded_error(endpoint, retry_after_ms)
+                socket_auth::host_overloaded_error(endpoint, socket_auth::retry_after_ms(&info["errorData"]))
             }
-            _ => socket_auth::host_refusal_error(code, endpoint, retry_after_ms),
+            socket_auth::RPC_HOST_UNAVAILABLE => socket_auth::host_unavailable_error(
+                endpoint,
+                info["error"].as_str().unwrap_or(code),
+            ),
+            _ => socket_auth::host_refusal_error(
+                code,
+                endpoint,
+                socket_auth::retry_after_ms(&info["errorData"]),
+            ),
         }));
+    }
     }
     if let Some(auth) = info.get("data").and_then(|data| data.get("auth")) {
         let launch = auth["launch_id"]
@@ -901,5 +923,47 @@ pub(crate) mod tests {
             SocketProbe::Unknown { reason } => assert!(!reason.is_empty()),
             other => panic!("a denied socket is neither accepts nor refused, got {other:?}"),
         }
+    }
+
+    /// omo#16510: a host whose admission refuses `get_protocol_info` with `host_unavailable` answers a typed
+    /// `RpcIdentityError` with code `host_unavailable` so the thread surface translates it to `device_unavailable`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_host_unavailable_handshake_refusal_is_returned_typed() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("h.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let serve = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let mut socket = tokio::io::BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.expect("read");
+            let request: Value = serde_json::from_str(&line).expect("json");
+            let reply = serde_json::json!({
+                "id": request["id"],
+                "type": "response",
+                "command": request["type"],
+                "success": false,
+                "error": "host_unavailable: draining",
+                "errorCode": "host_unavailable",
+            });
+            socket
+                .get_mut()
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .expect("write");
+        });
+        let refused = ask_host_authenticated(
+            path.to_str().expect("utf8 path"),
+            &serde_json::json!({ "type": "list_sessions" }),
+            2_000,
+            None,
+        )
+        .await
+        .expect_err("host_unavailable refusal");
+        assert_eq!(refused.code, crate::socket_auth::RPC_HOST_UNAVAILABLE);
+        assert_eq!(refused.detail, "draining");
+        serve.await.expect("serve");
     }
 }

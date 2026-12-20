@@ -84,6 +84,7 @@ struct ScriptedRemote {
     sent_commands: Mutex<Vec<(String, String, Value, SessionCommandOptions)>>,
     endpoint_replies: Mutex<VecDeque<RemoteCommandOutcome>>,
     sent_endpoint: Mutex<Vec<(String, Value)>>,
+    reopened_rows: Mutex<Option<Vec<RemoteSessionRow>>>,
     device_listing_calls: Mutex<usize>,
     wake_enabled: Mutex<bool>,
     lookup_enabled: Mutex<bool>,
@@ -109,6 +110,7 @@ impl ScriptedRemote {
             sent_commands: Mutex::new(Vec::new()),
             endpoint_replies: Mutex::new(VecDeque::new()),
             sent_endpoint: Mutex::new(Vec::new()),
+            reopened_rows: Mutex::new(None),
             device_listing_calls: Mutex::new(0),
             wake_enabled: Mutex::new(true),
             lookup_enabled: Mutex::new(true),
@@ -243,7 +245,16 @@ impl RemoteSessionsPort for ScriptedRemote {
     }
 
     fn endpoint_command(&self, device: String, rpc: Value) -> BoxFuture<RemoteCommandOutcome> {
+        let is_open = rpc.get("type").and_then(Value::as_str) == Some("open_session");
         lock(&self.sent_endpoint).push((device, rpc));
+        if is_open {
+            let replacement = lock(&self.reopened_rows).take();
+            if let Some(rows) = replacement
+                && let Ok(listed) = lock(&self.listing).as_mut()
+            {
+                listed.rows = rows;
+            }
+        }
         let next = lock(&self.endpoint_replies).pop_front().unwrap_or_else(|| {
             RemoteCommandOutcome::Refused {
                 reason: "unsupported".to_owned(),
@@ -299,6 +310,17 @@ fn make_component(
     cwd: String,
     remote_backend: Arc<ScriptedRemote>,
 ) -> GatewayThreadComponent {
+    make_component_with_relay_host(dir, sessions_dir, view, cwd, remote_backend, false)
+}
+
+fn make_component_with_relay_host(
+    dir: &tempfile::TempDir,
+    sessions_dir: Option<std::path::PathBuf>,
+    view: ThreadHostView,
+    cwd: String,
+    remote_backend: Arc<ScriptedRemote>,
+    relay_host: bool,
+) -> GatewayThreadComponent {
     let store: Arc<dyn GatewayStoreApi> = create_gateway_store(GatewayStoreOptions::new(
         dir.path().to_string_lossy().into_owned(),
     ))
@@ -308,7 +330,11 @@ fn make_component(
         remote_backend.clone(),
         Some(remote_backend),
     ));
-    let locator = Arc::new(RelayControlLocator::new(surface));
+    let locator = if relay_host {
+        Arc::new(RelayControlLocator::new(surface).with_relay_session_host())
+    } else {
+        Arc::new(RelayControlLocator::new(surface))
+    };
     let runtime = SessionRuntimePort {
         phase: Arc::new(|| RuntimePhase::Idle),
         admission_gate: Arc::new(|| SessionAdmissionGate {
@@ -1260,5 +1286,315 @@ fn a_remote_live_read_does_not_consult_the_local_queue_for_the_same_durable_id()
         sent.iter()
             .any(|(_, _, rpc, _)| rpc["type"] == "get_messages"),
         "the live remote transcript was read: {sent:?}"
+    );
+}
+
+// #15901: a restart of another device's thread in use is refused busy naming the work, and that device is never asked
+// to unload it.
+#[test]
+fn a_restart_of_a_thread_in_use_on_another_device_is_refused_busy_and_b_is_never_asked_to_unload_it()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cwd = dir.path().join("app");
+    std::fs::create_dir_all(&cwd).expect("mkdir");
+    let cwd_str = cwd.to_string_lossy().into_owned();
+
+    let remote = ScriptedRemote::new(
+        vec![RemoteDevice {
+            device: "b".to_owned(),
+            label: "Laptop".to_owned(),
+            online: true,
+            platform: Some("darwin".to_owned()),
+            kind: Some("laptop".to_owned()),
+            last_seen_ms: Some(1_700_000_000_000),
+        }],
+        vec![RemoteSessionRow {
+            device: "b".to_owned(),
+            session_id: "rk-b".to_owned(),
+            durable_id: Some(B_ID.to_owned()),
+            title: "Remote".to_owned(),
+            project: "/work/b".to_owned(),
+            path: "/work/b".to_owned(),
+            state: "idle".to_owned(),
+            updated_ms: 1_000,
+            ..RemoteSessionRow::default()
+        }],
+    );
+    *lock(&remote.command_replies) = VecDeque::from([RemoteCommandOutcome::Ok {
+        response: json!({ "success": true, "data": { "isCompacting": true } }),
+        local: false,
+        located: None,
+    }]);
+
+    let local = local_session(LOCAL_ID, &cwd_str);
+    let view = ThreadHostView {
+        hosts: vec![AddressBookHost {
+            socket: local.socket.clone(),
+            list_sessions: Some(HostListSessions::ok(vec![local.host_session()])),
+            endpoint_kind: Some(GatewayEndpointKind::RpcHost),
+            alive: Some(true),
+            reason: None,
+            legacy: false,
+        }],
+        sessions: vec![local],
+        disk: Vec::new(),
+    };
+    let component = make_component(&dir, None, view, cwd_str, remote.clone());
+
+    let refused = run(
+        &component,
+        "thread_restart",
+        json!({ "thread": format!("b/{B_ID}") }),
+    );
+    assert_eq!(refused["kind"], "error", "{refused}");
+    assert_eq!(refused["error"]["code"], "turn_active", "{refused}");
+    assert_eq!(
+        refused["error"]["details"],
+        json!({
+            "thread": B_ID,
+            "device": "b",
+            "reason": "busy",
+            "in_use": "compacting",
+            "retry_with": { "interrupt": true },
+        }),
+        "{refused}"
+    );
+    let sent = lock(&remote.sent_commands);
+    assert!(
+        sent.iter()
+            .any(|(device, _, rpc, _)| device == "b" && rpc["type"] == "get_state"),
+        "{sent:?}"
+    );
+    assert!(
+        sent.iter()
+            .all(|(_, _, rpc, _)| rpc["type"] != "unload_session"),
+        "b was asked to unload a thread in use: {sent:?}"
+    );
+}
+
+// omo#17115: while the device service connects, a read of an exact local id reads its session file, and a miss keeps
+// the relay's refusal.
+#[test]
+fn a_read_while_the_relay_connects_reads_the_local_session_file_and_a_miss_keeps_the_relay_refusal()
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cwd = dir.path().join("app");
+    std::fs::create_dir_all(&cwd).expect("mkdir");
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let sessions_dir = dir.path().join("sessions");
+    let proj_dir = sessions_dir.join(format!("{}-", session_directory_prefix(&cwd_str)));
+    std::fs::create_dir_all(&proj_dir).expect("mkdir proj");
+    let thread = "0195f0c2-1a2b-7c3d-8e4f-000000017115";
+    let header = json!({
+        "type": "session",
+        "version": 3,
+        "id": thread,
+        "timestamp": "2026-12-18T00:00:00Z",
+        "cwd": cwd_str,
+    });
+    let message = |content: &str| json!({ "type": "message", "message": { "role": "user", "content": content } });
+    let lines: Vec<String> = std::iter::once(header)
+        .chain(["old", "a", "b", "c"].map(message))
+        .map(|line| line.to_string())
+        .collect();
+    std::fs::write(
+        proj_dir.join(format!("2026-12-18T00-00-00Z_{thread}.jsonl")),
+        lines.join("\n"),
+    )
+    .expect("write session");
+    let remote = ScriptedRemote::new(Vec::new(), Vec::new());
+    *lock(&remote.status) = Ok(ServiceStatus {
+        state: "connecting".to_owned(),
+        device_id: Some("here".to_owned()),
+    });
+    let view = ThreadHostView {
+        sessions: Vec::new(),
+        hosts: Vec::new(),
+        disk: Vec::new(),
+    };
+    let component = make_component(&dir, Some(sessions_dir), view, cwd_str, remote);
+
+    let read = run(
+        &component,
+        "thread_read",
+        json!({ "thread": thread, "all_scope": true }),
+    );
+    assert_eq!(read["kind"], "ok", "{read}");
+    let contents: Vec<&str> = read["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|item| item["content"].as_str())
+        .collect();
+    assert_eq!(contents, ["\"old\"", "\"a\"", "\"b\"", "\"c\""], "{read}");
+
+    let missing = run(
+        &component,
+        "thread_read",
+        json!({ "thread": "missing", "all_scope": true }),
+    );
+    assert_eq!(missing["kind"], "error", "{missing}");
+    assert_eq!(missing["error"]["code"], "device_unavailable", "{missing}");
+}
+
+#[test]
+fn an_idle_remote_thread_restarts_on_its_own_device_and_reads_back_its_engine_version() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cwd = dir.path().join("app");
+    std::fs::create_dir_all(&cwd).expect("mkdir");
+    let cwd_str = cwd.to_string_lossy().into_owned();
+
+    let other_row = RemoteSessionRow {
+        device: "c".to_owned(),
+        session_id: "rk-c".to_owned(),
+        durable_id: Some(B_ID.to_owned()),
+        title: "Other".to_owned(),
+        project: "/work/c".to_owned(),
+        path: "/work/c".to_owned(),
+        state: "idle".to_owned(),
+        updated_ms: 1_000,
+        engine_version: Some("2026.10.1".to_owned()),
+        ..RemoteSessionRow::default()
+    };
+    let remote = ScriptedRemote::new(
+        vec![
+            RemoteDevice {
+                device: "b".to_owned(),
+                label: "Laptop".to_owned(),
+                online: true,
+                platform: Some("darwin".to_owned()),
+                kind: Some("laptop".to_owned()),
+                last_seen_ms: Some(1_700_000_000_000),
+            },
+            RemoteDevice {
+                device: "c".to_owned(),
+                label: "Studio".to_owned(),
+                online: true,
+                platform: Some("linux".to_owned()),
+                kind: Some("desktop".to_owned()),
+                last_seen_ms: Some(1_700_000_000_000),
+            },
+        ],
+        vec![
+            RemoteSessionRow {
+                device: "b".to_owned(),
+                session_id: "rk-b-old".to_owned(),
+                durable_id: Some(B_ID.to_owned()),
+                title: "Remote".to_owned(),
+                project: "/work/b".to_owned(),
+                path: "/work/b".to_owned(),
+                state: "idle".to_owned(),
+                updated_ms: 1_000,
+                engine_version: Some("2026.11.19-3".to_owned()),
+                ..RemoteSessionRow::default()
+            },
+            other_row.clone(),
+        ],
+    );
+    *lock(&remote.command_replies) = VecDeque::from([
+        RemoteCommandOutcome::Ok {
+            response: json!({ "success": true, "data": { "isStreaming": false } }),
+            local: false,
+            located: None,
+        },
+        RemoteCommandOutcome::Ok {
+            response: json!({
+                "success": true,
+                "data": { "outcome": "unloaded", "sessionPath": "/work/b/b.jsonl" },
+            }),
+            local: false,
+            located: None,
+        },
+    ]);
+    *lock(&remote.endpoint_replies) = VecDeque::from([RemoteCommandOutcome::Ok {
+        response: json!({
+            "success": true,
+            "data": {
+                "sessionId": "rk-b-new",
+                "durableSessionId": B_ID,
+                "cwd": "/work/b",
+                "name": "Remote",
+                "status": "open",
+            },
+        }),
+        local: false,
+        located: None,
+    }]);
+    *lock(&remote.reopened_rows) = Some(vec![
+        RemoteSessionRow {
+            device: "b".to_owned(),
+            session_id: "rk-b-new".to_owned(),
+            durable_id: Some(B_ID.to_owned()),
+            title: "Remote".to_owned(),
+            project: "/work/b".to_owned(),
+            path: "/work/b".to_owned(),
+            state: "idle".to_owned(),
+            updated_ms: 2_000,
+            engine_version: Some("2026.12.9".to_owned()),
+            ..RemoteSessionRow::default()
+        },
+        other_row,
+    ]);
+
+    let local = local_session(LOCAL_ID, &cwd_str);
+    let view = ThreadHostView {
+        hosts: vec![AddressBookHost {
+            socket: local.socket.clone(),
+            list_sessions: Some(HostListSessions::ok(vec![local.host_session()])),
+            endpoint_kind: Some(GatewayEndpointKind::RpcHost),
+            alive: Some(true),
+            reason: None,
+            legacy: false,
+        }],
+        sessions: vec![local],
+        disk: Vec::new(),
+    };
+    let component = make_component_with_relay_host(&dir, None, view, cwd_str, remote.clone(), true);
+
+    let restarted = run(
+        &component,
+        "thread_restart",
+        json!({ "thread": format!("b/{B_ID}") }),
+    );
+    assert_eq!(restarted["kind"], "ok", "{restarted}");
+    assert_eq!(restarted["thread"], B_ID, "{restarted}");
+    assert_eq!(restarted["device"], "b", "{restarted}");
+    assert_eq!(restarted["restarted"], json!(true), "{restarted}");
+    assert_eq!(
+        restarted["previous_engine_version"],
+        json!("2026.11.19-3"),
+        "{restarted}"
+    );
+    assert_eq!(
+        restarted["engine_version"],
+        json!("2026.12.9"),
+        "{restarted}"
+    );
+    assert_eq!(restarted.get("installed_version"), None, "{restarted}");
+
+    let sent_commands = lock(&remote.sent_commands);
+    assert!(
+        sent_commands.iter().any(|(device, _, rpc, _)| {
+            device == "b" && rpc["type"] == "unload_session" && rpc.get("effectId").is_none()
+        }),
+        "{sent_commands:?}"
+    );
+    assert!(
+        sent_commands.iter().all(|(device, _, _, _)| device == "b"),
+        "{sent_commands:?}"
+    );
+    let sent_endpoint = lock(&remote.sent_endpoint);
+    assert!(
+        sent_endpoint.iter().any(|(device, rpc)| {
+            device == "b"
+                && rpc["type"] == "open_session"
+                && rpc["session"] == B_ID
+                && rpc["sessionPath"] == "/work/b/b.jsonl"
+        }),
+        "{sent_endpoint:?}"
+    );
+    assert!(
+        sent_endpoint.iter().all(|(device, _)| device == "b"),
+        "{sent_endpoint:?}"
     );
 }

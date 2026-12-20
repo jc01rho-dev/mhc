@@ -199,6 +199,7 @@ async fn a_session_registers_every_thread_tool_and_reaches_its_device_host_over_
         "thread_list",
         "thread_read",
         "thread_interrupt",
+        "thread_restart",
         "thread_close",
         "thread_rename",
         "thread_set_model",
