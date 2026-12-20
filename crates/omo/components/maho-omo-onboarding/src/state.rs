@@ -22,7 +22,7 @@ fn open_new_private(path: &Path) -> io::Result<fs::File> {
     private_file(&mut options).open(path)
 }
 
-fn write_and_sync(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_and_sync(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes).and_then(|()| file.sync_all())
 }
 
@@ -37,37 +37,40 @@ pub(crate) fn create_exclusive(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn link_exclusive(staged: &Path, path: &Path) -> io::Result<()> {
+    fs::hard_link(staged, path)
+}
+
 /// Creates `path` exclusively with its full content in one step: the bytes go to a private
 /// staged file that is then hard-linked into place (the link fails if `path` exists). A process
 /// that dies mid-write leaves only the staged file, never a partial marker, which would read as
-/// an older-format marker and mean "completed" forever.
+/// an older-format marker and mean "completed" forever. A failed link is reported rather than
+/// falling back to a direct write, because a direct write can leave a partial final marker.
 pub(crate) fn publish_exclusive(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    publish_exclusive_with(path, bytes, write_and_sync)
+    publish_exclusive_with(path, bytes, write_and_sync, link_exclusive)
 }
 
 pub(crate) fn publish_exclusive_with(
     path: &Path,
     bytes: &[u8],
     write: fn(&mut fs::File, &[u8]) -> io::Result<()>,
+    link: fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let staged = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = open_new_private(&staged)?;
-    let written = write(&mut file, bytes);
-    drop(file);
-    let linked = written.and_then(|()| match fs::hard_link(&staged, path) {
-        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
-            // A filesystem without hard links: fall back to the exclusive create.
-            create_exclusive(path, bytes)
-        }
-        other => other,
-    });
+    let published = (|| {
+        let mut file = open_new_private(&staged)?;
+        let written = write(&mut file, bytes);
+        drop(file);
+        written?;
+        link(&staged, path)
+    })();
     // The staged name is private to this call; a leftover after a failed removal is inert.
     let _ = fs::remove_file(&staged);
-    linked
+    published
 }
 
 pub const COOLDOWN_DAYS: u64 = 7;

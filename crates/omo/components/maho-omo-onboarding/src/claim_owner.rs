@@ -348,6 +348,7 @@ mod tests {
                 &path,
                 br#"{"claimedAt":"2026-01-01T00:00:00.000Z","version":2}"#,
                 die,
+                crate::state::link_exclusive,
             )
         });
         assert!(crashed.is_err());
@@ -360,6 +361,53 @@ mod tests {
         assert!(claim_onboarding_owned(dir.path(), &seams));
         let after = read_onboarding_state(dir.path(), &seams);
         assert!(after.completed_at.is_none() && after.in_progress);
+    }
+
+    #[test]
+    fn a_failed_link_leaves_no_marker() {
+        // given a link that fails for a reason other than AlreadyExists
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(ONBOARDING_MARKER);
+        fn no_link(_: &Path, _: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "hard links unsupported",
+            ))
+        }
+        // when the marker is published, then the failure is reported, not papered over
+        let published = crate::state::publish_exclusive_with(
+            &path,
+            br#"{"claimedAt":"2026-01-01T00:00:00.000Z","version":2}"#,
+            crate::state::write_and_sync,
+            no_link,
+        );
+        assert!(published.is_err());
+        // then no marker exists, the staged file is cleaned up, and a later claim succeeds
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(dir.path()).expect("dir").count(), 0);
+        assert!(claim_onboarding_owned(dir.path(), &seams(2, &[2])));
+    }
+
+    #[test]
+    fn a_failed_link_preserves_an_existing_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(ONBOARDING_MARKER);
+        fs::write(&path, b"existing").expect("existing marker");
+        fn no_link(_: &Path, _: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "hard links unsupported",
+            ))
+        }
+        let published = crate::state::publish_exclusive_with(
+            &path,
+            br#"{"claimedAt":"2026-01-01T00:00:00.000Z","version":2}"#,
+            crate::state::write_and_sync,
+            no_link,
+        );
+        assert!(published.is_err());
+        assert_eq!(fs::read(&path).expect("marker"), b"existing");
+        assert_eq!(fs::read_dir(dir.path()).expect("dir").count(), 1);
     }
 
     #[test]
