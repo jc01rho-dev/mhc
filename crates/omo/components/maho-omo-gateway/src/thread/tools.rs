@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::adapter::BoxFuture;
 use super::addressing::{ResolveOptions, resolve_target, to_thread_address_entries};
+use super::contracts_create_params::{THREAD_MESSAGE_MAX_BYTES, oversized_message_failure};
 use super::control::locate::{RemoteControlLocator, send_address_book};
 use super::engine::{GatewayDeliverRequest, GatewayEngine};
 use super::errors::thread_tool_failure;
@@ -180,6 +181,9 @@ pub(crate) async fn deliver_thread_send(
         },
         None => None,
     };
+    if message.len() > THREAD_MESSAGE_MAX_BYTES {
+        return error_result(oversized_message_failure("message", message.len()));
+    }
     let all_scope = args
         .get("all_scope")
         .and_then(Value::as_bool)
