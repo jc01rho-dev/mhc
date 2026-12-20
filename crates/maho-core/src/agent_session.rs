@@ -1524,6 +1524,15 @@ pub struct ToolChildRow {
     pub pid: Option<i64>,
 }
 
+/// Where `AgentSession::commit_runtime_append` lands the appended messages.
+enum RuntimeAppend {
+    /// On the agent transcript as it stands, resident tokens included.
+    InPlace,
+    /// On this copy, a parked child's transcript rebuilt from the session context, which then
+    /// replaces the empty agent transcript.
+    Rebuilt(Vec<AgentMessage>),
+}
+
 #[derive(Clone)]
 pub struct AgentSession {
     inner: Arc<AgentSessionInner>,
@@ -17572,7 +17581,8 @@ impl AgentSession {
         if pending.is_empty() {
             return;
         }
-        let mut messages = self.messages();
+        let append = self.prepare_runtime_append();
+        let mut appended = Vec::with_capacity(pending.len());
         for message in pending {
             match serde_json::to_value(&message) {
                 Ok(value) => {
@@ -17583,11 +17593,11 @@ impl AgentSession {
                     error_message: error.to_string(),
                 }),
             }
-            messages.push(AgentMessage::Custom(
+            appended.push(AgentMessage::Custom(
                 maho_agent::types::CustomAgentMessage::BashExecution(message),
             ));
         }
-        self.agent.set_messages(messages);
+        self.commit_runtime_append(append, appended);
     }
 
     pub fn is_bash_running(&self) -> bool {
@@ -19106,6 +19116,42 @@ impl AgentSession {
             self.secret_scrub.scrub_message(message);
         }
         messages
+    }
+
+    /// The read half of `messages()` + push + `set_messages`, for a caller appending to the runtime
+    /// transcript; `commit_runtime_append` is the write half.
+    ///
+    /// Inside a run, `messages()` hydrates the transcript in place, and that happens here too. A
+    /// parked child's transcript is empty and `messages()` rebuilds it from the session context;
+    /// the rebuilt copy is taken here, at the point the caller used to read `messages()`. Every
+    /// other transcript is appended to as it stands.
+    // PERF-DIVERGENCE(senpi agent-session.ts sendCustomMessage, _flushPendingBashMessages):
+    // upstream pushes onto the live array; the port copied the whole transcript through
+    // `messages()`, which after the idle release hydrates every spilled string from its blob on
+    // the interactive thread, and installed the hydrated copy, undoing the release. An idle
+    // transcript now keeps its resident tokens and gets the messages appended in place; the next
+    // run's off-thread hydrate resolves the tokens, and every reader in between hydrates as before.
+    fn prepare_runtime_append(&self) -> RuntimeAppend {
+        if self.agent_run_active.load(Ordering::SeqCst) {
+            self.hydrate_runtime_messages_for_run();
+            return RuntimeAppend::InPlace;
+        }
+        if self.runtime_messages_tokenized.load(Ordering::SeqCst) && !self.agent.has_messages() {
+            return RuntimeAppend::Rebuilt(self.runtime_messages());
+        }
+        RuntimeAppend::InPlace
+    }
+
+    /// Append `appended` as `set_messages` of the extended transcript did: the tokenized flag left
+    /// as it was.
+    fn commit_runtime_append(&self, append: RuntimeAppend, appended: Vec<AgentMessage>) {
+        match append {
+            RuntimeAppend::InPlace => self.agent.append_messages(appended),
+            RuntimeAppend::Rebuilt(mut messages) => {
+                messages.extend(appended);
+                self.agent.set_messages(messages);
+            }
+        }
     }
 
     fn materialize_resident_messages(&self, messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
@@ -21545,16 +21591,39 @@ impl AgentSession {
     /// until some later turn ended. The replacement is live now: drain it through the ordinary
     /// continuation, which is also what a completed compaction does for its own queued work.
     fn resume_parked_engine_wakes(&self) {
+        if !self.parked_engine_wakes_due() {
+            return;
+        }
+        let session = self.clone();
+        let generation = self.user_abort_generation.load(Ordering::SeqCst);
+        let guard = self.work_barrier.begin();
+        self.spawn_session_task(async move {
+            if let Err(error) = session.continue_session_internal(Some(generation)).await {
+                session.emit(AgentSessionEvent::ContinuationError {
+                    error_message: error.to_string(),
+                });
+            }
+            drop(guard);
+        });
+    }
+
+    /// Whether `resume_parked_engine_wakes` drains: the session is idle and unheld, an engine wake is
+    /// parked, and no pause stands since the latest turn.
+    // PERF-DIVERGENCE(senpi engine-paused.ts engineHasPausedSinceLastTurn): the pause check used to
+    // materialize the whole branch under the session lock before the parked count, on every /new,
+    // /resume and /reload, although nothing is usually parked. It now runs only when a wake is parked
+    // and reads the branch tail back to the entry that decides the scan (`ends_engine_pause_scan`).
+    fn parked_engine_wakes_due(&self) -> bool {
         if self.is_streaming()
             || self.requires_human_continuation()
             || self.agent_run_active.load(Ordering::SeqCst)
             || lock(&self.engine_turn_hold).held()
-            || crate::engine_paused::engine_pause_since_last_turn(
-                &self.with_session_manager(|manager| manager.current_branch()),
-            )
         {
-            return;
+            return false;
         }
+        // The pause read used to run here through `with_session_manager`, which flushes the session
+        // recoveries an append queued; keep that flush here so skipping the read emits the same events.
+        self.emit_pending_session_recoveries();
         // Only engine wakes parked by a refused admission are drained here. A queued person message
         // keeps its own delivery path, and a wake its source still holds belongs in notice custody.
         let parked = self
@@ -21575,19 +21644,11 @@ impl AgentSession {
             })
             .count();
         if parked == 0 {
-            return;
+            return false;
         }
-        let session = self.clone();
-        let generation = self.user_abort_generation.load(Ordering::SeqCst);
-        let guard = self.work_barrier.begin();
-        self.spawn_session_task(async move {
-            if let Err(error) = session.continue_session_internal(Some(generation)).await {
-                session.emit(AgentSessionEvent::ContinuationError {
-                    error_message: error.to_string(),
-                });
-            }
-            drop(guard);
-        });
+        let (_, tail) = lock(&self.session_manager)
+            .current_branch_tail(0, &mut crate::engine_paused::ends_engine_pause_scan);
+        !crate::engine_paused::engine_pause_since_last_turn(&tail)
     }
 
     /// Rebinds how `reload`/session replacement recreate the bound extension runner (the CLI
@@ -26300,9 +26361,8 @@ impl AgentSession {
         }
         self.settle_queued_custom_receipt(&message, Ok(()));
         let message = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(message));
-        let mut messages = self.messages();
-        messages.push(message.clone());
-        self.agent.set_messages(messages);
+        let append = self.prepare_runtime_append();
+        self.commit_runtime_append(append, vec![message.clone()]);
         self.state().message_revision += 1;
         self.emit_carried(AgentSessionEvent::Agent(start), recovery);
         self.emit(AgentSessionEvent::Agent(

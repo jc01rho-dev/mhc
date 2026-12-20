@@ -2,10 +2,7 @@
 
 use maho_ext_api::InputSource;
 
-use crate::manual_continue::MANUAL_CONTINUE_CUSTOM_TYPE;
-
-/// senpi continue-from-leaf.ts `CONTINUE_FROM_LEAF_CUSTOM_TYPE`.
-const CONTINUE_FROM_LEAF_CUSTOM_TYPE: &str = "continue-from-leaf";
+use crate::engine_turn_limit::is_user_directed_turn;
 
 /// Who started an input, classified once at its entry point (senpi#3853).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,12 +15,6 @@ pub enum InputOrigin {
     Engine,
 }
 
-/// A `.` manual continue or a continue-from-leaf is the user's own request, not an automatic turn
-/// (senpi engine-turn-limit.ts `isUserDirectedTurn`).
-fn is_user_directed_turn(custom_type: &str) -> bool {
-    custom_type == MANUAL_CONTINUE_CUSTOM_TYPE || custom_type == CONTINUE_FROM_LEAF_CUSTOM_TYPE
-}
-
 pub fn input_origin_of(source: Option<InputSource>) -> InputOrigin {
     if source == Some(InputSource::Extension) {
         InputOrigin::Extension
@@ -32,6 +23,11 @@ pub fn input_origin_of(source: Option<InputSource>) -> InputOrigin {
     }
 }
 
+/// senpi input-origin.ts `customTurnOrigin`: `isUserDirectedTurn` covers `manual-continue`,
+/// `continue-from-leaf` and `session-resumed` (senpi#3811), so a Resume directive is the person's
+/// own turn. The production `session-resumed` producer (`run_resume_turn::start_run_resume_turn`)
+/// has no live port binding yet; the parity ledger tracks that gap as
+/// SYN-INPUT-ORIGIN-STOP-RESUME-CLASSIFICATION.
 pub fn custom_turn_origin(custom_type: &str) -> InputOrigin {
     if is_user_directed_turn(custom_type) {
         InputOrigin::Person
@@ -209,6 +205,7 @@ mod tests {
             custom_turn_origin("continue-from-leaf"),
             InputOrigin::Person
         );
+        assert_eq!(custom_turn_origin("session-resumed"), InputOrigin::Person);
         assert_eq!(custom_turn_origin("goal"), InputOrigin::Engine);
     }
 }

@@ -28094,3 +28094,509 @@ async fn after_tool_call_interrupted_merge_keeps_scrubbed_details() {
         crate::interrupted_tool_result::INTERRUPTED_TOOL_TEXT
     );
 }
+
+fn bash_execution(command: &str) -> maho_agent::harness::messages::BashExecutionMessage {
+    maho_agent::harness::messages::BashExecutionMessage {
+        role: "bashExecution".to_owned(),
+        command: command.to_owned(),
+        output: format!("{command} output"),
+        exit_code: Some(0),
+        cancelled: false,
+        truncated: false,
+        full_output_path: None,
+        timestamp: 7,
+        exclude_from_context: Some(false),
+    }
+}
+
+fn bash_agent_message(command: &str) -> AgentMessage {
+    AgentMessage::Custom(maho_agent::types::CustomAgentMessage::BashExecution(
+        bash_execution(command),
+    ))
+}
+
+/// The next run's hydrate, as a prompt runs it before the provider request.
+fn hydrate_for_the_next_run(session: &AgentSession) -> Vec<AgentMessage> {
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.hydrate_runtime_messages_for_run();
+    session.agent_run_active.store(false, Ordering::SeqCst);
+    session.agent.state().messages().to_vec()
+}
+
+#[test]
+fn idle_bash_flush_keeps_the_resident_tokens_and_reads_like_the_hydrated_copy() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "b".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    session.release_idle_runtime_messages();
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    let mut expected = session.messages();
+    expected.extend([bash_agent_message("ls"), bash_agent_message("pwd")]);
+    let message_revision = session.state().message_revision;
+
+    session
+        .state()
+        .pending_bash_messages
+        .extend([bash_execution("ls"), bash_execution("pwd")]);
+    session.flush_pending_bash_messages();
+
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert!(
+        raw_first_user_text(&session)
+            .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX),
+        "the append must not hydrate the transcript"
+    );
+    assert_eq!(session.state().message_revision, message_revision + 2);
+    assert_eq!(session.messages(), expected);
+    let stored = session.agent.state();
+    assert_eq!(stored.messages().len(), expected.len());
+    assert_eq!(&stored.messages()[1..], &expected[1..]);
+    assert_eq!(hydrate_for_the_next_run(&session), expected);
+}
+
+#[test]
+fn idle_custom_message_keeps_the_resident_tokens_and_emits_as_before() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "c".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    session.release_idle_runtime_messages();
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    let custom = maho_agent::harness::messages::CustomMessage {
+        role: "custom".into(),
+        custom_type: "skill-pointer".into(),
+        content: maho_agent::harness::messages::CustomMessageContent::Text("pointer".into()),
+        display: false,
+        details: None,
+        timestamp: 0,
+    };
+    let appended = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
+        custom.clone(),
+    ));
+    let mut expected = session.messages();
+    expected.push(appended.clone());
+    let message_revision = session.state().message_revision;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = events.clone();
+    let _subscription =
+        session.subscribe(Arc::new(move |event| lock(&captured).push(event.clone())));
+
+    session
+        .append_extension_custom_message(custom)
+        .expect("appended");
+
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert!(
+        raw_first_user_text(&session)
+            .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX),
+        "the append must not hydrate the transcript"
+    );
+    assert_eq!(session.state().message_revision, message_revision + 1);
+    let ends: Vec<AgentMessage> = lock(&events)
+        .iter()
+        .filter_map(|event| match event {
+            AgentSessionEvent::Agent(maho_agent::types::AgentEvent::MessageEnd { message }) => {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, [appended]);
+    assert_eq!(session.messages(), expected);
+    let stored = session.agent.state();
+    assert_eq!(stored.messages().len(), expected.len());
+    assert_eq!(&stored.messages()[1..], &expected[1..]);
+    assert_eq!(hydrate_for_the_next_run(&session), expected);
+}
+
+#[test]
+fn bash_flush_into_a_parked_child_installs_the_rebuilt_transcript_as_before() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let mut manager = SessionManager::create("/workspace", Some(&dir), None);
+    let large_user = "k".repeat(48 * 1024);
+    manager.append_message(serde_json::json!({
+        "role": "user",
+        "content": [{ "type": "text", "text": large_user }],
+        "timestamp": 1
+    }));
+    manager.append_message(serde_json::json!({
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "j".repeat(24 * 1024) }],
+        "api": "faux",
+        "provider": "faux",
+        "model": "faux-1",
+        "usage": maho_ai::types::Usage::default(),
+        "stopReason": "stop",
+        "timestamp": 2
+    }));
+    let session = test_session_with_manager(manager);
+    session.rebuild_session_context().expect("rebuild context");
+    session.park_idle_child_memory();
+    assert!(session.agent.state().messages().is_empty());
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    let mut expected = session.messages();
+    assert_eq!(expected.len(), 2);
+    expected.push(bash_agent_message("ls"));
+    let message_revision = session.state().message_revision;
+
+    session
+        .state()
+        .pending_bash_messages
+        .push(bash_execution("ls"));
+    session.flush_pending_bash_messages();
+
+    // Matches `messages()` + push + `set_messages`: the tokenized flag stays as it was.
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(session.state().message_revision, message_revision + 1);
+    assert_eq!(session.agent.state().messages(), expected.as_slice());
+    assert_eq!(session.messages(), expected);
+}
+
+/// `resume_parked_engine_wakes` counts the parked engine wakes before reading the pause and reads it
+/// from the branch tail back to the entry that decides it. It drains exactly when the old check over
+/// the whole `current_branch()` did, with and without a parked wake, on a plain and a trimmed mirror.
+#[test]
+fn parked_engine_wakes_due_matches_the_whole_branch_pause_check() {
+    fn apply(manager: &mut SessionManager, markers: &str) {
+        for marker in markers.chars() {
+            match marker {
+                'P' => {
+                    manager.append_custom(
+                        crate::engine_paused::ENGINE_PAUSED_ENTRY_TYPE,
+                        Some(json!({ "at": 1 })),
+                    );
+                }
+                'S' => {
+                    manager.append_custom(
+                        crate::engine_turn_limit::ENGINE_TURN_START_ENTRY_TYPE,
+                        Some(json!({ "customType": "goal-continuation" })),
+                    );
+                }
+                'U' => {
+                    manager
+                        .append_message(json!({ "role": "user", "content": "go", "timestamp": 1 }));
+                }
+                'A' => {
+                    manager.append_message(
+                        json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+                    );
+                }
+                'R' => {
+                    manager.append_custom_message("session-resumed", json!("resume"), false, None);
+                }
+                'W' => {
+                    manager.append_custom_message("goal-continuation", json!("wake"), false, None);
+                }
+                'O' => {
+                    manager.append_custom("todo-state", Some(json!({})));
+                }
+                other => unreachable!("marker {other}"),
+            }
+        }
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().to_string_lossy().into_owned();
+    let cases = [
+        "", "P", "PS", "PU", "PR", "PW", "POA", "SPWO", "UPSA", "PUP", "RP", "PSP", "WOA",
+    ];
+    let mut outcomes = std::collections::BTreeSet::new();
+    for trimmed in [false, true] {
+        for markers in cases {
+            // None: nothing parked; a user-directed wake is not counted as parked; an engine wake is.
+            for (queued, parked) in [
+                (None, 0),
+                (Some("session-resumed"), 0),
+                (Some("goal-continuation"), 1),
+            ] {
+                let mut manager = if trimmed {
+                    let mut manager = SessionManager::create(&dir, Some(&dir), None);
+                    let old = manager.append_message(
+                        json!({ "role": "user", "content": "old", "timestamp": 1 }),
+                    );
+                    manager.append_message(
+                        json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+                    );
+                    let kept = manager.append_message(
+                        json!({ "role": "user", "content": "kept", "timestamp": 2 }),
+                    );
+                    manager.append_compaction(
+                        "digest",
+                        kept["id"].as_str().expect("kept id"),
+                        10,
+                        None,
+                        None,
+                        None,
+                    );
+                    assert!(
+                        !manager.contains_entry(old["id"].as_str().expect("old id")),
+                        "the compaction trims the mirror"
+                    );
+                    manager
+                } else {
+                    let mut manager = SessionManager::in_memory("/tmp", None, None);
+                    manager
+                        .append_message(json!({ "role": "user", "content": "hi", "timestamp": 1 }));
+                    manager
+                };
+                apply(&mut manager, markers);
+                let session = test_session_with_manager(manager);
+                if let Some(custom_type) = queued {
+                    session.agent.follow_up(AgentMessage::Custom(
+                        maho_agent::types::CustomAgentMessage::Custom(
+                            maho_agent::harness::messages::CustomMessage {
+                                role: "custom".into(),
+                                custom_type: custom_type.into(),
+                                content: maho_agent::harness::messages::CustomMessageContent::Text(
+                                    "wake".into(),
+                                ),
+                                display: false,
+                                details: None,
+                                timestamp: 0,
+                            },
+                        ),
+                    ));
+                }
+                // The check as it was: the whole materialized branch, before the parked count.
+                let old = !(session.is_streaming()
+                    || session.requires_human_continuation()
+                    || session.agent_run_active.load(Ordering::SeqCst)
+                    || lock(&session.engine_turn_hold).held()
+                    || crate::engine_paused::engine_pause_since_last_turn(
+                        &session.with_session_manager(|manager| manager.current_branch()),
+                    ))
+                    && parked != 0;
+                assert_eq!(
+                    session.parked_engine_wakes_due(),
+                    old,
+                    "trimmed {trimmed}, markers {markers:?}, queued {queued:?}"
+                );
+                outcomes.insert((parked, old));
+            }
+        }
+    }
+    // Both answers occur with a parked wake, so the comparison is not vacuous.
+    assert!(outcomes.contains(&(1, true)) && outcomes.contains(&(1, false)));
+}
+
+#[test]
+fn run_active_runtime_appends_hydrate_in_place_like_set_messages() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "r".repeat(40 * 1024);
+
+    // Active-run bash flush hydrates the tokenized transcript and appends in place.
+    let bash_session = session_with_a_spilled_transcript(&dir, &large);
+    bash_session.release_idle_runtime_messages();
+    assert!(
+        bash_session
+            .runtime_messages_tokenized
+            .load(Ordering::SeqCst)
+    );
+    let mut bash_expected = bash_session.messages();
+    bash_expected.push(bash_agent_message("ls"));
+    let bash_revision = bash_session.state().message_revision;
+
+    bash_session.agent_run_active.store(true, Ordering::SeqCst);
+    bash_session
+        .state()
+        .pending_bash_messages
+        .push(bash_execution("ls"));
+    bash_session.flush_pending_bash_messages();
+    bash_session.agent_run_active.store(false, Ordering::SeqCst);
+
+    assert!(
+        !bash_session
+            .runtime_messages_tokenized
+            .load(Ordering::SeqCst)
+    );
+    assert_eq!(raw_first_user_text(&bash_session), large);
+    assert_eq!(bash_session.state().message_revision, bash_revision + 1);
+    assert_eq!(
+        bash_session.agent.state().messages(),
+        bash_expected.as_slice()
+    );
+    assert_eq!(bash_session.messages(), bash_expected);
+
+    // Active-run custom message append also hydrates and matches `messages()` + push + `set_messages`.
+    let custom_temp = tempfile::tempdir().expect("tempdir");
+    let custom_dir = custom_temp.path().to_str().expect("utf8 dir").to_owned();
+    let custom_session = session_with_a_spilled_transcript(&custom_dir, &large);
+    custom_session.release_idle_runtime_messages();
+    assert!(
+        custom_session
+            .runtime_messages_tokenized
+            .load(Ordering::SeqCst)
+    );
+    let custom = maho_agent::harness::messages::CustomMessage {
+        role: "custom".into(),
+        custom_type: "skill-pointer".into(),
+        content: maho_agent::harness::messages::CustomMessageContent::Text("active".into()),
+        display: false,
+        details: None,
+        timestamp: 0,
+    };
+    let appended = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
+        custom.clone(),
+    ));
+    let mut custom_expected = custom_session.messages();
+    custom_expected.push(appended);
+    let custom_revision = custom_session.state().message_revision;
+
+    custom_session
+        .agent_run_active
+        .store(true, Ordering::SeqCst);
+    custom_session
+        .append_extension_custom_message(custom)
+        .expect("appended");
+    custom_session
+        .agent_run_active
+        .store(false, Ordering::SeqCst);
+
+    assert!(
+        !custom_session
+            .runtime_messages_tokenized
+            .load(Ordering::SeqCst)
+    );
+    assert_eq!(raw_first_user_text(&custom_session), large);
+    assert_eq!(custom_session.state().message_revision, custom_revision + 1);
+    assert_eq!(
+        custom_session.agent.state().messages(),
+        custom_expected.as_slice()
+    );
+    assert_eq!(custom_session.messages(), custom_expected);
+}
+
+#[test]
+fn parked_engine_wakes_due_flushes_pending_session_recoveries_on_idle_without_lock() {
+    let mut manager = SessionManager::in_memory("/tmp", None, None);
+    manager.append_message(json!({ "role": "user", "content": "hi", "timestamp": 1 }));
+    let session = test_session_with_manager(manager);
+    let expected_entries = session.with_session_manager(|manager| manager.entries().len());
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let weak = Arc::downgrade(&session.inner);
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::SessionRecovered {
+            backup_path,
+            dropped_bytes,
+            ..
+        } = event
+            && let Some(inner) = weak.upgrade()
+        {
+            // Re-entering `with_session_manager` proves no `session_manager` lock is held.
+            let entries =
+                AgentSession { inner }.with_session_manager(|manager| manager.entries().len());
+            lock(&sink).push((backup_path.clone(), *dropped_bytes, entries));
+        }
+    }));
+
+    let make_recovery = |backup: &str| crate::session_write_recovery::SessionRecovery {
+        cause: crate::session_write_recovery::SessionRecoveryCause::WriteFailed,
+        backup_path: backup.to_owned(),
+        dropped_bytes: 12,
+        notice: format!("recovered {backup}"),
+    };
+
+    // An early guard returns before the old `with_session_manager` read and keeps the queue.
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    lock(&session.pending_session_recoveries).push(make_recovery("idle-zero"));
+    assert!(!session.parked_engine_wakes_due());
+    assert!(lock(&seen).is_empty());
+    assert_eq!(lock(&session.pending_session_recoveries).len(), 1);
+
+    // Idle with no parked wakes skips the branch read but still flushes recoveries unlocked.
+    session.agent_run_active.store(false, Ordering::SeqCst);
+    assert!(!session.parked_engine_wakes_due());
+    assert_eq!(
+        *lock(&seen),
+        [("idle-zero".to_owned(), 12_u64, expected_entries)]
+    );
+    assert!(lock(&session.pending_session_recoveries).is_empty());
+
+    // Idle with a parked engine wake flushes recoveries and returns true.
+    session.agent.follow_up(AgentMessage::Custom(
+        maho_agent::types::CustomAgentMessage::Custom(
+            maho_agent::harness::messages::CustomMessage {
+                role: "custom".into(),
+                custom_type: "goal-continuation".into(),
+                content: maho_agent::harness::messages::CustomMessageContent::Text("wake".into()),
+                display: false,
+                details: None,
+                timestamp: 0,
+            },
+        ),
+    ));
+    lock(&session.pending_session_recoveries).push(make_recovery("idle-parked"));
+    assert!(session.parked_engine_wakes_due());
+    assert_eq!(
+        *lock(&seen),
+        [
+            ("idle-zero".to_owned(), 12_u64, expected_entries),
+            ("idle-parked".to_owned(), 12_u64, expected_entries),
+        ]
+    );
+    assert!(lock(&session.pending_session_recoveries).is_empty());
+}
+
+/// senpi input-origin.ts customTurnOrigin: a session-resumed directive is the person's own Resume,
+/// not an engine wake. Under the unattended hold it must therefore start its turn instead of being kept
+/// in notice custody like an engine wake, and it records no engine-turn-start entry (senpi#3811).
+#[tokio::test]
+async fn session_resumed_wake_starts_its_turn_under_the_unattended_hold_without_engine_turn_bookkeeping()
+ {
+    let (session, _provider) = ledger_session(vec![
+        maho_ai::providers::faux::faux_assistant_message("resumed", Default::default()).into(),
+    ]);
+    session
+        .bind_extensions(ExtensionBindings {
+            mode: Some(ExtensionMode::Rpc),
+            ..Default::default()
+        })
+        .await;
+    session.hold_automatic_turns();
+    assert!(session.paused());
+    session
+        .send_custom_message(
+            maho_ext_api::CustomMessage {
+                custom_type: "session-resumed".into(),
+                content: vec![maho_ext_api::ToolContent::text("resume")],
+                display: false,
+                details: None,
+            },
+            maho_ext_api::SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: Some(maho_ext_api::DeliverAs::FollowUp),
+            },
+        )
+        .await
+        .expect("session-resumed wake accepted");
+    assert_eq!(
+        session.paused_notice_count(),
+        0,
+        "a person-directed Resume is not kept in notice custody"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_for_idle())
+        .await
+        .expect("session-resumed turn settles");
+    let messages = session.messages();
+    assert!(
+        messages.iter().any(|message| matches!(
+            message,
+            AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(custom))
+                if custom.custom_type == "session-resumed"
+        )),
+        "the session-resumed directive reached the transcript"
+    );
+    assert!(
+        session.with_session_manager(|manager| manager
+            .entries_of_types(&["custom"])
+            .iter()
+            .all(|entry| entry["customType"] != "engine-turn-start")),
+        "a session-resumed turn records no engine-turn-start"
+    );
+    assert!(lock(&session.engine_turn_starts).is_empty());
+    session.dispose().await;
+}
