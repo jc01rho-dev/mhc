@@ -34,8 +34,17 @@ pub struct StopAllResult {
     pub unproven: Vec<UnprovenGeneration>,
 }
 
-/// Signals every proven live generation of this endpoint. The caller holds the ensure lock and owns the occupancy
-/// gate. `signal` sends SIGTERM to one pid and answers `false` when that process was already gone.
+/// Whether any live generation still claims a session. The public socket reaches only the current generation, so a
+/// superseded one is judged by the session claims it published in `reservations/`, which need no answer from it.
+pub fn any_generation_claims_sessions(paths: &HostDaemonPaths) -> std::io::Result<bool> {
+    Ok(crate::host_generations::read_generation_rows(paths)?
+        .iter()
+        .any(|row| row.sessions > 0))
+}
+
+/// Signals every proven live generation of this endpoint. The caller holds the ensure lock and has already refused an
+/// occupied endpoint (every generation, not only the current one) unless forced. `signal` sends SIGTERM to one pid
+/// and answers `false` when that process was already gone.
 pub fn stop_all_generations(
     paths: &HostDaemonPaths,
     socket: &str,

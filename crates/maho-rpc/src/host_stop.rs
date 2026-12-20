@@ -203,6 +203,12 @@ async fn stop_all_locked(
             return Ok(StopAllHostsOutcome::Refuse { reason });
         }
     }
+    // The probes reach only the current generation: a superseded one that still holds sessions refuses the stop too.
+    if !options.force && crate::host_stop_all::any_generation_claims_sessions(paths)? {
+        return Ok(StopAllHostsOutcome::Refuse {
+            reason: "sessions_live",
+        });
+    }
     #[cfg(unix)]
     let signal =
         |pid| signal_generation(pid, rustix::process::Signal::TERM).map_err(std::io::Error::from);
