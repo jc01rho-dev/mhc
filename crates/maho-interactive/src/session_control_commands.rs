@@ -200,14 +200,14 @@ pub async fn run_control_command(
             let observed: Vec<Value> = rows
                 .into_iter()
                 .map(|mut r| {
-                    if let Some(cwd) = r.get("cwd").and_then(|v| v.as_str()).map(str::to_owned) {
-                        if let Some(f) = locations.get(&cwd) {
-                            if let Some(w) = &f.worktree {
-                                r["worktree"] = w.clone().into();
-                            }
-                            if let Some(b) = &f.branch {
-                                r["branch"] = b.clone().into();
-                            }
+                    if let Some(cwd) = r.get("cwd").and_then(|v| v.as_str()).map(str::to_owned)
+                        && let Some(f) = locations.get(&cwd)
+                    {
+                        if let Some(w) = &f.worktree {
+                            r["worktree"] = w.clone().into();
+                        }
+                        if let Some(b) = &f.branch {
+                            r["branch"] = b.clone().into();
                         }
                     }
                     r
