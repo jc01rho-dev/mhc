@@ -40,6 +40,8 @@ pub fn strip_provider_request_ids(text: &str) -> String {
 pub const ANTHROPIC_THIRD_PARTY_BILLING_MARKER: &str =
     "Third-party apps now draw from your extra usage";
 
+pub const GOOGLE_PLAN_ALLOWANCE_MARKER: &str = "Monthly Google AI Ultra plan allowance reached";
+
 pub fn is_anthropic_third_party_billing_message(error_message: Option<&str>) -> bool {
     error_message.is_some_and(|message| {
         message
@@ -88,7 +90,9 @@ static NON_RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| 
     ]);
     patterns.extend(owned(USAGE_LIMIT_EXHAUSTION.markers));
     patterns.push(regex::escape(ANTHROPIC_THIRD_PARTY_BILLING_MARKER));
+    patterns.push(regex::escape(GOOGLE_PLAN_ALLOWANCE_MARKER));
     patterns.extend(owned(&[
+        r"(?:is not|are not) (?:supported|available) on the Google AI Ultra plan",
         r"invalid request: tools\.",
         r"invalid request: functions\.",
         r"tools\.[^ ]*function\.parameters",
@@ -1850,6 +1854,21 @@ mod tests {
             ErrorMessageClass::Unknown
         );
         assert_eq!(classify_error_message(""), ErrorMessageClass::Unknown);
+    }
+
+    #[test]
+    fn google_plan_allowance_and_refusals_are_not_retryable() {
+        for message in [
+            "429 Monthly Google AI Ultra plan allowance reached",
+            "gemini is not available on the Google AI Ultra plan",
+            "Features are not supported on the Google AI Ultra plan",
+        ] {
+            assert_eq!(
+                classify_error_message(message),
+                ErrorMessageClass::NonRetryable,
+                "{message}"
+            );
+        }
     }
 
     #[test]
