@@ -15176,6 +15176,7 @@ impl AgentSession {
 
     /// `thinking` is the ephemeral (fallback) level; `favorite_thinking` is a favorite entry's own
     /// level and selection, applied through `_getThinkingForModelSwitch` like upstream's cycle.
+    #[allow(clippy::too_many_arguments)]
     async fn switch_model_with_thinking(
         &self,
         model: Model,

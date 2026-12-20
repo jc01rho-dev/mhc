@@ -13307,7 +13307,10 @@ mod tests {
         let settled = reply_to(&mut client_read, "settled").await;
         assert_eq!(settled["data"]["mode"], "multi");
         assert!(settled["data"].get("restoring").is_none(), "{settled}");
-        core.set_inherited_handover(Some(Default::default()));
+        core.set_inherited_handover(Some(crate::host_handover_reopen::InheritedHandover {
+            pending: 1,
+            predecessor_draining: false,
+        }));
         core.handle(
             Some("c"),
             r#"{"id":"restoring","type":"get_protocol_info"}"#,

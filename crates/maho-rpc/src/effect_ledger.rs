@@ -571,6 +571,7 @@ mod tests {
                 "e1",
                 &json!({"provider":"openai","modelId":"gpt"}),
                 actor(),
+                None,
             )
             .await;
         assert!(matches!(conflict, Err(EffectLedgerError::Conflict(_))));
