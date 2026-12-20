@@ -1079,6 +1079,40 @@ mod tests {
                 .is_none()
         );
     }
+    /// senpi d634b9b2fc (#5160): the user grace keeps the grace even with a live wake source and parks on
+    /// that source only when it fires; without a live source the grace delivers on its own path.
+    #[test]
+    fn a_due_user_grace_parks_on_a_live_wake_source_instead_of_prompting() {
+        let goal:crate::types::Goal=serde_json::from_value(serde_json::json!({"id":"g","threadId":"s","objective":"work","status":"active","tokensUsed":0,"timeUsedSeconds":0,"createdAt":0,"updatedAt":0})).unwrap();
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.sync_goal(Some(&goal));
+        monitor.arm_timer(GoalWaitKind::UserGrace, 10_000.0, 10_000.0, false, 0.0);
+        monitor.set_wake_source_count(
+            "terminal-background-sessions",
+            1.0,
+            &[],
+            1_000.0,
+            1_800_000.0,
+        );
+        assert!(
+            monitor
+                .take_due_continuation(10_000.0, true, false)
+                .is_none()
+        );
+        assert_eq!(
+            monitor.scheduled_continuation(),
+            Some(GoalWaitKind::Monitor)
+        );
+        // Without a live source the grace delivers on its own path.
+        let mut idle = MonitorAwareGoalContinuation::default();
+        idle.sync_goal(Some(&goal));
+        idle.arm_timer(GoalWaitKind::UserGrace, 10_000.0, 10_000.0, false, 0.0);
+        let due = idle.take_due_continuation(10_000.0, true, false).unwrap();
+        assert_eq!(
+            due.path,
+            crate::continuation::GoalContinuationPath::UserGrace
+        );
+    }
     #[test]
     fn restored_backstop_preserves_iteration_cache_and_original_due_time() {
         let goal:crate::types::Goal=serde_json::from_value(serde_json::json!({"id":"g","threadId":"s","objective":"work","status":"active","tokensUsed":0,"timeUsedSeconds":0,"createdAt":0,"updatedAt":0})).unwrap();

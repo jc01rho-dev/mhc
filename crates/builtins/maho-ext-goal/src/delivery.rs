@@ -759,13 +759,15 @@ impl GoalDelivery {
                     if user {
                         let mut monitor = self.runtime.monitor.lock().map_err(failure)?;
                         monitor.ended_turn_was_user_initiated = false;
-                        // A user turn ending with a live wake source parks on it instead of arming the grace (senpi#5160).
-                        let kind = if monitor.has_active_wake_sources() {
-                            crate::wait_progress::GoalWaitKind::Monitor
-                        } else {
-                            crate::wait_progress::GoalWaitKind::UserGrace
-                        };
-                        monitor.arm_timer(kind, 10000.0, 10000.0, false, (self.now)());
+                        // A turn the person started keeps the user grace even with a live wake source; the grace
+                        // parks on the source only when it fires (`take_due_continuation`) (senpi#5160, keeps #4050).
+                        monitor.arm_timer(
+                            crate::wait_progress::GoalWaitKind::UserGrace,
+                            10000.0,
+                            10000.0,
+                            false,
+                            (self.now)(),
+                        );
                     } else if sources {
                         self.backstop(ctx, goal, None).await?;
                     } else {
@@ -1979,6 +1981,106 @@ mod tests {
             runtime.monitor.lock().unwrap().awaiting_monitor_wake_reply,
             "the settle path noted the monitor wake as admitted, like the timer path"
         );
+        runtime
+            .event(
+                &ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+                    closed: false,
+                    reason: SessionReason::Quit,
+                    target_session_file: None,
+                    signal: None,
+                }),
+                &context,
+            )
+            .await
+            .unwrap();
+        session.dispose().await;
+    }
+    /// senpi d634b9b2fc (#5160, keeps #4050): a user turn ending with a live wake source arms the user grace,
+    /// not a monitor wait; the grace re-parks on the source only when it fires.
+    #[tokio::test]
+    async fn a_user_turn_keeps_the_grace_despite_a_live_wake_source() {
+        use maho_ext_api::*;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = crate::types::GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let stored = reference.clone();
+        let resolver: crate::accounting_hooks::GoalStoreReference =
+            Arc::new(move |_| stored.clone());
+        let runtime = Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 2000.0)));
+        let goal = crate::store::create_goal(&reference, "work", None, 0)
+            .await
+            .unwrap();
+        let capture = Arc::new(Capture::new());
+        let transport = ExtensionRuntime::default();
+        transport.bind(capture.clone());
+        let api = ExtensionApi::new(
+            LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            transport,
+        );
+        let owner = Arc::new(GoalDelivery::new(
+            runtime.clone(),
+            resolver,
+            Arc::new(|| 2000.0),
+            &api,
+        ));
+        let mut context = crate::test_context::context();
+        let session = crate::test_context::bind_session(&mut context);
+        context.has_ui = false;
+        {
+            let mut monitor = runtime.monitor.lock().unwrap();
+            monitor.sync_goal(Some(&goal));
+            let _ =
+                monitor.set_wake_source_count("terminal-monitors", 1.0, &[], 2000.0, 1_800_000.0);
+            monitor.note_user_prompt();
+        }
+        owner
+            .event(
+                &ExtensionEvent::AgentEnd {
+                    messages: vec![maho_agent::types::AgentMessage::Llm(
+                        maho_ai::types::Message::Assistant(Arc::new(
+                            maho_ai::providers::faux::faux_assistant_message(
+                                "Armed a monitor for the build.",
+                                Default::default(),
+                            ),
+                        )),
+                    )],
+                    aborted: Some(false),
+                    abort_source: None,
+                    will_retry: Some(false),
+                },
+                &context,
+                Some(&goal),
+            )
+            .await
+            .unwrap();
+        {
+            let monitor = runtime.monitor.lock().unwrap();
+            assert_eq!(
+                monitor.scheduled_continuation(),
+                Some(crate::wait_progress::GoalWaitKind::UserGrace),
+                "a person's turn keeps the grace even with a live wake source"
+            );
+            assert!(!monitor.ended_turn_was_user_initiated);
+        }
+        assert!(capture.messages.lock().unwrap().is_empty());
+        // The grace fires with the source still live: it re-parks on the monitor instead of re-prompting.
+        {
+            let mut monitor = runtime.monitor.lock().unwrap();
+            assert!(
+                monitor
+                    .take_due_continuation(12_000.0, true, false)
+                    .is_none()
+            );
+            assert_eq!(
+                monitor.scheduled_continuation(),
+                Some(crate::wait_progress::GoalWaitKind::Monitor)
+            );
+        }
+        assert!(capture.messages.lock().unwrap().is_empty());
         runtime
             .event(
                 &ExtensionEvent::SessionShutdown(SessionShutdownEvent {
