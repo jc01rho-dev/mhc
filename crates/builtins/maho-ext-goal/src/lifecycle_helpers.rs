@@ -28,7 +28,9 @@ pub fn queue_hidden_goal_prompt(
         },
     )
 }
-pub const GOAL_IDLE_STOP_NOTICE: &str = "Goal paused: 8 replies in a row made no progress. Send a message or run /goal resume when ready.";
+/// Both pauses that wait on the person open with the same words, so the stop reads the same wherever it shows (#5160).
+pub const GOAL_IDLE_STOP_NOTICE: &str = "Goal paused: waiting for your input. 8 replies in a row made no progress. Send a message or run /goal resume when ready.";
+pub const GOAL_AWAITING_INPUT_STOP_NOTICE: &str = "Goal paused: waiting for your input. Your question stayed unanswered through 2 wake windows. Answer it, send a message, or run /goal resume.";
 pub const GOAL_STALE_STOP_NOTICE: &str = "Goal auto-continuation stopped because progress is stale. Send a message or run /goal resume to continue.";
 /// Persisted outcome of one admission: the current goal, the verdict and, for a denial, whether this
 /// call durably recorded the stop (`recordGoalContinuationStopped(...).recorded`).
@@ -238,7 +240,8 @@ pub fn blocked_reason_for_continuation_guard(reason: DenyReason) -> Option<&'sta
         DenyReason::NotEligible
         | DenyReason::SingleFlight
         | DenyReason::Stale
-        | DenyReason::Idle => None,
+        | DenyReason::Idle
+        | DenyReason::AwaitingInput => None,
     }
 }
 fn deny_reason_name(reason: DenyReason) -> &'static str {
@@ -250,6 +253,7 @@ fn deny_reason_name(reason: DenyReason) -> &'static str {
         DenyReason::NoProgress => "no-progress",
         DenyReason::Repetition => "repetition",
         DenyReason::Idle => "idle",
+        DenyReason::AwaitingInput => "awaiting-input",
         DenyReason::LengthExhausted => "length-exhausted",
         DenyReason::ContextOverflow => "context-overflow",
     }
@@ -271,15 +275,28 @@ pub fn report_denied_continuation(
         ctx.ui
             .notify(GOAL_STALE_STOP_NOTICE, maho_ext_api::NotificationType::Info);
     }
+    if reason == DenyReason::Idle && ctx.has_ui {
+        ctx.ui
+            .notify(GOAL_IDLE_STOP_NOTICE, maho_ext_api::NotificationType::Info);
+    }
+    if reason == DenyReason::AwaitingInput && ctx.has_ui {
+        ctx.ui.notify(
+            GOAL_AWAITING_INPUT_STOP_NOTICE,
+            maho_ext_api::NotificationType::Info,
+        );
+    }
     let unattended = goal.unattended_continuations.unwrap_or(0);
     let no_progress = goal.no_progress_continuations.unwrap_or(0);
-    if let Some(blocked_reason) = blocked_reason_for_continuation_guard(reason) {
-        if ctx.has_ui {
-            ctx.ui.notify(
-                &continuation_cap_recovery_hint(blocked_reason),
-                maho_ext_api::NotificationType::Warning,
-            );
-        }
+    let blocked = blocked_reason_for_continuation_guard(reason);
+    if let Some(blocked_reason) = blocked
+        && ctx.has_ui
+    {
+        ctx.ui.notify(
+            &continuation_cap_recovery_hint(blocked_reason),
+            maho_ext_api::NotificationType::Warning,
+        );
+    }
+    if blocked.is_some() || matches!(reason, DenyReason::Idle | DenyReason::AwaitingInput) {
         api.events.emit("goal_continuation_guard_tripped",&serde_json::json!({"goalId":goal.id,"reason":name,"count":input.consecutive_continuations,"unattendedContinuations":unattended,"noProgressContinuations":no_progress}));
     }
     let warn = |kind: &str, error: ExtensionFailure| {
@@ -291,13 +308,9 @@ pub fn report_denied_continuation(
         }
     };
     if let Err(error)=api.append_entry("goal-continuation-stopped",Some(serde_json::json!({"goalId":goal.id,"reason":name,"consecutiveContinuations":input.consecutive_continuations,"unattendedContinuations":unattended,"noProgressContinuations":no_progress,"at":at}))) { warn("goal-continuation-stopped",error); }
-    if reason == DenyReason::Idle && ctx.has_ui {
-        ctx.ui
-            .notify(GOAL_IDLE_STOP_NOTICE, maho_ext_api::NotificationType::Info);
-    }
     if matches!(
         reason,
-        DenyReason::Stale | DenyReason::Repetition | DenyReason::Idle
+        DenyReason::Stale | DenyReason::Repetition | DenyReason::Idle | DenyReason::AwaitingInput
     ) {
         let branch: Vec<serde_json::Value> = ctx
             .session_manager
@@ -309,8 +322,13 @@ pub fn report_denied_continuation(
                 value
             })
             .collect();
+        let pause_reason = match reason {
+            DenyReason::Stale => "goal-stale",
+            DenyReason::AwaitingInput => "goal-awaiting-input",
+            _ => "goal-repeat",
+        };
         if !maho_core::engine_paused::engine_pause_since_last_turn(&branch)
-            && let Err(error)=api.append_entry(maho_core::engine_paused::ENGINE_PAUSED_ENTRY_TYPE,Some(serde_json::json!({"reason":if reason==DenyReason::Stale {"goal-stale"} else {"goal-repeat"},"customType":"goal-continuation","count":input.consecutive_continuations,"at":at}))) { warn("engine-paused",error); }
+            && let Err(error)=api.append_entry(maho_core::engine_paused::ENGINE_PAUSED_ENTRY_TYPE,Some(serde_json::json!({"reason":pause_reason,"customType":"goal-continuation","count":input.consecutive_continuations,"at":at}))) { warn("engine-paused",error); }
     }
 }
 #[cfg(test)]
@@ -420,6 +438,15 @@ mod tests {
                 serde_json::json!({"goalId":"g","reason":"cap","count":0,"unattendedContinuations":0,"noProgressContinuations":0})
             ]
         );
+        // senpi a451f43b48 (#5160): an awaiting-input pause trips the guard event with its own machine reason.
+        report_denied_continuation(&api, &ctx, &goal, &input, DenyReason::AwaitingInput, 1);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                serde_json::json!({"goalId":"g","reason":"cap","count":0,"unattendedContinuations":0,"noProgressContinuations":0}),
+                serde_json::json!({"goalId":"g","reason":"awaiting-input","count":0,"unattendedContinuations":0,"noProgressContinuations":0})
+            ]
+        );
     }
     fn admission(goal: &Goal) -> crate::continuation::GoalContinuationInput<'_> {
         crate::continuation::GoalContinuationInput {
@@ -435,6 +462,7 @@ mod tests {
             consecutive_length_recoveries: 0,
             recent_normalized_output_hashes: &[],
             idle_reply_streak: 0,
+            ask_user_wait_wakes: 0,
             toolless_continuation_streak: 0,
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
@@ -653,6 +681,8 @@ mod tests {
             DenyReason::NotEligible,
             DenyReason::SingleFlight,
             DenyReason::Stale,
+            DenyReason::Idle,
+            DenyReason::AwaitingInput,
         ] {
             assert_eq!(blocked_reason_for_continuation_guard(reason), None);
         }
@@ -790,6 +820,7 @@ mod tests {
             consecutive_length_recoveries: 0,
             recent_normalized_output_hashes: &[],
             idle_reply_streak: 0,
+            ask_user_wait_wakes: 0,
             toolless_continuation_streak: 0,
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,

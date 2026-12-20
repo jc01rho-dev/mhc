@@ -407,6 +407,10 @@ impl GoalRuntime {
                         );
                         monitor.record_settled_continuation_turn(&goal.id, messages, used_tools);
                         let tool_effect = monitor.record_tool_effect(messages);
+                        // Work done between wakes means the goal is not only waiting on the question (#5160).
+                        if tool_effect.new_effect || human_input {
+                            monitor.reset_ask_user_wait_wakes();
+                        }
                         monitor.last_turn_progress = (tool_effect.progress, human_input);
                         let answered_monitor_wake = monitor.awaiting_monitor_wake_reply
                             || messages

@@ -185,7 +185,7 @@ impl GoalDelivery {
                 &branch,
             )),
         );
-        let (hashes, streak, lengths, idle_streak) = {
+        let (hashes, streak, lengths, idle_streak, ask_waits) = {
             let monitor = self.runtime.monitor.lock().map_err(failure)?;
             (
                 monitor.recent_normalized_output_hashes.clone(),
@@ -196,6 +196,7 @@ impl GoalDelivery {
                     .copied()
                     .unwrap_or(0),
                 monitor.idle_reply_streak(),
+                monitor.ask_user_wait_wakes(),
             )
         };
         let input = GoalContinuationInput {
@@ -213,6 +214,7 @@ impl GoalDelivery {
             consecutive_length_recoveries: lengths,
             recent_normalized_output_hashes: &hashes,
             idle_reply_streak: idle_streak,
+            ask_user_wait_wakes: ask_waits,
             toolless_continuation_streak: streak,
             continuation_pending: self.pending.load(Ordering::Acquire),
             last_turn_stuck_on_context_overflow:
@@ -742,6 +744,13 @@ impl GoalDelivery {
                         goal.last_continuation_signature.as_deref(),
                         Some(&signature),
                     );
+                    if todo_progress {
+                        self.runtime
+                            .monitor
+                            .lock()
+                            .map_err(failure)?
+                            .reset_ask_user_wait_wakes();
+                    }
                     let made_progress = tool_effect || human_input || todo_progress;
                     let reset = !user && (made_progress || signature_changed);
                     let refreshed = if reset {
@@ -1013,6 +1022,7 @@ mod tests {
     use super::*;
     struct Capture {
         messages: Mutex<Vec<maho_ext_api::CustomMessage>>,
+        entries: Mutex<Vec<(String, Option<serde_json::Value>)>>,
         /// Signalled after every queued continuation, so a paused-clock test waits on the event
         /// instead of polling `messages` (a busy poll keeps the runtime non-idle and freezes the
         /// paused clock forever).
@@ -1022,6 +1032,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 messages: Mutex::new(Vec::new()),
+                entries: Mutex::new(Vec::new()),
                 sent: tokio::sync::Notify::new(),
             }
         }
@@ -1045,9 +1056,13 @@ mod tests {
         }
         fn append_entry(
             &self,
-            _: &str,
-            _: Option<serde_json::Value>,
+            custom_type: &str,
+            data: Option<serde_json::Value>,
         ) -> Result<(), ExtensionFailure> {
+            self.entries
+                .lock()
+                .unwrap()
+                .push((custom_type.into(), data));
             Ok(())
         }
         fn get_all_tools(&self) -> Result<Vec<maho_ext_api::ToolInfo>, ExtensionFailure> {
@@ -3256,6 +3271,429 @@ mod tests {
             assert_eq!(harness.goal().no_progress_continuations, Some(LIMIT as u64));
             harness.turn(narration("still waiting on the build")).await;
             assert_blocked_no_progress(&harness.goal());
+            harness.finish().await;
+        }
+    }
+    /// Port of regressions/5160-goal-idle-reply-loop.test.ts cases added with senpi a451f43b48: a goal parked
+    /// on a still-pending ask-user question pauses after two wake windows instead of waking the model again
+    /// every window, and resumes when the person sends a message.
+    mod ask_user_wait {
+        use super::*;
+        use maho_agent::types::AgentMessage;
+        use maho_ai::types::{Message, StopReason};
+        use maho_ext_api::{
+            ExtensionContextActions, ExtensionRuntime, LoadedExtension, SessionEntry,
+            SessionManager, SessionReason, SessionShutdownEvent, ToolSessionManager,
+        };
+
+        /// Timer wakes a still-pending question may cause before the goal pauses; a literal so a wrong
+        /// constant fails here too, not only in the verdict unit test.
+        const ASK_USER_WAIT_WAKE_LIMIT: usize = 2;
+        /// Reworded "I need your input" replies to wakes on a pending question.
+        const ASK_REPLIES: [&str; 3] = [
+            "I still need your input on which database to use before I can continue.",
+            "Waiting on your answer about the database choice; nothing else I can do meanwhile.",
+            "Your database decision is still open, so I'm holding here.",
+        ];
+        /// A clock the test moves to the armed wait's due time, so the deadline fires without a real sleep.
+        struct Clock(std::sync::atomic::AtomicU64);
+        impl Clock {
+            fn now(&self) -> f64 {
+                self.0.load(std::sync::atomic::Ordering::SeqCst) as f64
+            }
+            fn set(&self, ms: f64) {
+                self.0.store(ms as u64, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        struct Branch {
+            entries: Mutex<Vec<SessionEntry>>,
+            actions: Arc<dyn ExtensionContextActions>,
+        }
+        impl ToolSessionManager for Branch {
+            fn session_id(&self) -> &str {
+                "ask-user-wait"
+            }
+            fn session_file(&self) -> Option<&std::path::Path> {
+                None
+            }
+        }
+        impl SessionManager for Branch {
+            fn get_entries(&self) -> Vec<SessionEntry> {
+                self.entries.lock().unwrap().clone()
+            }
+            fn get_branch(&self) -> Vec<SessionEntry> {
+                self.entries.lock().unwrap().clone()
+            }
+            fn get_leaf_id(&self) -> Option<String> {
+                None
+            }
+            fn get_session_name(&self) -> Option<String> {
+                None
+            }
+            fn extension_context_actions(&self) -> Option<&dyn ExtensionContextActions> {
+                Some(self.actions.as_ref())
+            }
+        }
+        fn narration(text: &str) -> Vec<AgentMessage> {
+            vec![AgentMessage::Llm(Message::Assistant(std::sync::Arc::new(
+                maho_ai::providers::faux::faux_assistant_message(text, Default::default()),
+            )))]
+        }
+        /// A turn with a new tool effect: the no-progress guard's definition of work done between wakes.
+        fn progress_turn(turn: usize) -> Vec<AgentMessage> {
+            let serde_json::Value::Object(arguments) = serde_json::json!({
+                "path": format!("src/step-{turn}.ts"),
+                "newText": format!("export const step = {turn};")
+            }) else {
+                panic!("arguments must be an object")
+            };
+            let call = maho_ai::providers::faux::faux_assistant_message(
+                vec![maho_ai::providers::faux::faux_tool_call(
+                    "edit",
+                    arguments,
+                    Some("call"),
+                )],
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::ToolUse),
+                    ..Default::default()
+                },
+            );
+            let result: maho_ai::types::ToolResultMessage =
+                serde_json::from_value(serde_json::json!({
+                    "role": "toolResult", "toolCallId": "call", "toolName": "edit",
+                    "content": [{"type": "text", "text": format!("Edited src/step-{turn}.ts")}],
+                    "isError": false, "timestamp": 0
+                }))
+                .unwrap();
+            let mut messages = vec![
+                AgentMessage::Llm(Message::Assistant(std::sync::Arc::new(call))),
+                AgentMessage::Llm(Message::ToolResult(result)),
+            ];
+            messages.extend(narration(&format!(
+                "step {turn}: looked at the result again"
+            )));
+            messages
+        }
+        struct Harness {
+            reference: crate::types::GoalStoreRef,
+            runtime: Arc<GoalRuntime>,
+            owner: Arc<GoalDelivery>,
+            capture: Arc<Capture>,
+            branch: Arc<Branch>,
+            context: ExtensionContext,
+            session: maho_core::agent_session::AgentSession,
+            ui: Arc<crate::test_context::Ui>,
+            clock: Arc<Clock>,
+            tripped: Arc<Mutex<Vec<serde_json::Value>>>,
+            _subscription: maho_ext_api::BusSubscription,
+            _dir: tempfile::TempDir,
+        }
+        impl Harness {
+            /// A goal active on a pending question, set up as `waitOnPendingQuestion` does: the ask-user
+            /// question is the only live wake source, and the goal's wait is the question's own idle window.
+            async fn start() -> Self {
+                let dir = tempfile::tempdir().unwrap();
+                let reference = crate::types::GoalStoreRef {
+                    base_dir: dir.path().into(),
+                    thread_id: "s".into(),
+                };
+                let stored = reference.clone();
+                let resolver: crate::accounting_hooks::GoalStoreReference =
+                    Arc::new(move |_| stored.clone());
+                let clock = Arc::new(Clock(std::sync::atomic::AtomicU64::new(2000)));
+                let now: Arc<dyn Fn() -> f64 + Send + Sync> = {
+                    let clock = clock.clone();
+                    Arc::new(move || clock.now())
+                };
+                let runtime = Arc::new(GoalRuntime::new(resolver.clone(), now.clone()));
+                runtime.set_owner();
+                let capture = Arc::new(Capture::new());
+                let transport = ExtensionRuntime::default();
+                transport.bind(capture.clone());
+                let api = ExtensionApi::new(
+                    LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+                    Default::default(),
+                    Default::default(),
+                    transport,
+                );
+                let owner = Arc::new(GoalDelivery::new(
+                    runtime.clone(),
+                    resolver,
+                    now.clone(),
+                    &api,
+                ));
+                let tripped = Arc::new(Mutex::new(Vec::new()));
+                let seen = tripped.clone();
+                let subscription = api.events.on(
+                    "goal_continuation_guard_tripped",
+                    Arc::new(move |data| seen.lock().unwrap().push(data.clone())),
+                );
+                let ui = Arc::new(crate::test_context::Ui::default());
+                let mut context = crate::test_context::context();
+                let session = crate::test_context::bind_session(&mut context);
+                context.ui = ui.clone();
+                let branch = Arc::new(Branch {
+                    entries: Mutex::new(Vec::new()),
+                    actions: session.extension_context_actions(),
+                });
+                context.session_manager = branch.clone();
+                let goal = crate::store::create_goal(&reference, "Keep working", None, 0)
+                    .await
+                    .unwrap();
+                runtime.monitor.lock().unwrap().sync_goal(Some(&goal));
+                runtime.start_channels(&api.events, &context).await.unwrap();
+                api.events.emit(
+                    "wake_source_state",
+                    &serde_json::json!({
+                        "source": "ask-user",
+                        "activeCount": 1,
+                        "items": [{"id": "q-database", "description": "Pick a database"}]
+                    }),
+                );
+                Self {
+                    reference,
+                    runtime,
+                    owner,
+                    capture,
+                    branch,
+                    context,
+                    session,
+                    ui,
+                    clock,
+                    tripped,
+                    _subscription: subscription,
+                    _dir: dir,
+                }
+            }
+            fn monitor(
+                &self,
+            ) -> std::sync::MutexGuard<'_, crate::monitor_continuation::MonitorAwareGoalContinuation>
+            {
+                self.runtime.monitor.lock().unwrap()
+            }
+            fn goal(&self) -> Goal {
+                crate::store::read_goal(&self.reference).unwrap().unwrap()
+            }
+            fn sent(&self) -> usize {
+                self.capture.messages.lock().unwrap().len()
+            }
+            fn entries(&self) -> Vec<(String, Option<serde_json::Value>)> {
+                self.capture.entries.lock().unwrap().clone()
+            }
+            fn notices(&self) -> Vec<String> {
+                self.ui.notices.lock().unwrap().clone()
+            }
+            async fn dispatch(&self, event: ExtensionEvent) {
+                let goal = self.runtime.event(&event, &self.context).await.unwrap();
+                self.owner
+                    .event(&event, &self.context, goal.as_ref())
+                    .await
+                    .unwrap();
+            }
+            async fn turn(&self, messages: Vec<AgentMessage>) {
+                self.dispatch(ExtensionEvent::AgentStart).await;
+                let last = messages
+                    .iter()
+                    .rev()
+                    .find_map(AgentMessage::as_assistant)
+                    .unwrap();
+                self.branch.entries.lock().unwrap().push(SessionEntry {
+                    id: "a".into(),
+                    parent_id: None,
+                    timestamp: String::new(),
+                    kind: "message".into(),
+                    data: serde_json::json!({"message": last}),
+                });
+                self.dispatch(ExtensionEvent::AgentEnd {
+                    messages,
+                    aborted: Some(false),
+                    abort_source: None,
+                    will_retry: Some(false),
+                })
+                .await;
+            }
+            /// Lets the armed monitor wait come due as its deadline timer does, so the delivery owner takes it
+            /// and admits or denies the continuation.
+            async fn fire_armed_wait(&self) {
+                let due_at_ms = self
+                    .monitor()
+                    .armed_timer
+                    .expect("a goal parked on a pending question arms a monitor wait")
+                    .due_at_ms;
+                self.clock.set(due_at_ms);
+                self.owner
+                    .event(&ExtensionEvent::AgentSettled, &self.context, None)
+                    .await
+                    .unwrap();
+            }
+            /// Asks the question, then lets the wake deadline pass `wakes` times; the model answers every wake
+            /// with a reworded "still need your input" reply.
+            async fn wait_on_pending_question(&self, wakes: usize) {
+                self.turn(narration("I need your input: which database should I use?"))
+                    .await;
+                assert_eq!(
+                    self.monitor().scheduled_continuation(),
+                    Some(crate::wait_progress::GoalWaitKind::Monitor),
+                    "a pending question parks the goal on its monitor wait"
+                );
+                for index in 0..wakes {
+                    let reply = ASK_REPLIES[index % ASK_REPLIES.len()];
+                    self.fire_armed_wait().await;
+                    self.turn(narration(reply)).await;
+                }
+            }
+            async fn finish(self) {
+                self.runtime
+                    .event(
+                        &ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+                            closed: false,
+                            reason: SessionReason::Quit,
+                            target_session_file: None,
+                            signal: None,
+                        }),
+                        &self.context,
+                    )
+                    .await
+                    .unwrap();
+                self.session.dispose().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn pauses_a_goal_parked_on_a_still_pending_question_instead_of_waking_it_a_third_time()
+         {
+            let harness = Harness::start().await;
+            harness
+                .wait_on_pending_question(ASK_USER_WAIT_WAKE_LIMIT)
+                .await;
+            assert_eq!(harness.sent(), ASK_USER_WAIT_WAKE_LIMIT);
+
+            harness.fire_armed_wait().await;
+            assert_eq!(
+                harness.monitor().scheduled_continuation(),
+                None,
+                "a pause re-arms no wait"
+            );
+            // Nothing is re-armed: hours later the model has still not been woken again.
+            for _ in 0..8 {
+                harness
+                    .owner
+                    .event(&ExtensionEvent::AgentSettled, &harness.context, None)
+                    .await
+                    .unwrap();
+            }
+
+            assert_eq!(harness.sent(), ASK_USER_WAIT_WAKE_LIMIT);
+            let paused = harness.goal();
+            assert_eq!(paused.status, GoalStatus::Active);
+            assert!(paused.continuation_stopped_at.is_some());
+            assert_eq!(paused.blocked_reason, None);
+            let tripped = harness.tripped.lock().unwrap().clone();
+            assert_eq!(tripped.len(), 1);
+            assert_eq!(tripped[0]["reason"], "awaiting-input");
+            let entries = harness.entries();
+            assert!(entries.iter().any(|(kind, data)| {
+                kind == "goal-continuation-stopped"
+                    && data
+                        .as_ref()
+                        .and_then(|data| data.get("reason"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some("awaiting-input")
+            }));
+            assert!(entries.iter().any(|(kind, data)| {
+                kind == "engine-paused"
+                    && data
+                        .as_ref()
+                        .and_then(|data| data.get("reason"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some("goal-awaiting-input")
+            }));
+            assert!(
+                harness
+                    .notices()
+                    .iter()
+                    .any(|notice| notice
+                        == crate::lifecycle_helpers::GOAL_AWAITING_INPUT_STOP_NOTICE),
+                "{:?}",
+                harness.notices()
+            );
+            harness.finish().await;
+        }
+
+        #[tokio::test]
+        async fn resumes_a_goal_paused_on_a_pending_question_when_the_person_sends_a_message() {
+            let harness = Harness::start().await;
+            harness
+                .wait_on_pending_question(ASK_USER_WAIT_WAKE_LIMIT)
+                .await;
+            harness.fire_armed_wait().await;
+            assert!(harness.goal().continuation_stopped_at.is_some());
+
+            // What an accepted direct message does (`DirectInputLifecycle.onDisposition`), then the user's own
+            // turn. The question is still open, so the goal parks on it again with a fresh wake count.
+            let sent_before_resume = harness.sent();
+            let reset = crate::store::reset_continuation_streak(&harness.reference, true)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reset.continuation_stopped_at, None);
+            {
+                let mut monitor = harness.monitor();
+                monitor.note_user_prompt();
+                monitor.sync_goal(Some(&reset));
+            }
+            harness
+                .turn(narration("Noted, I'll wait for your database pick."))
+                .await;
+            // The person's turn keeps the user grace (d634b9b2fc); with the question still live the grace
+            // re-parks on the monitor wait instead of re-prompting.
+            let monitor_due_ms = {
+                let mut monitor = harness.monitor();
+                assert_eq!(
+                    monitor.scheduled_continuation(),
+                    Some(crate::wait_progress::GoalWaitKind::UserGrace)
+                );
+                let grace_due_ms = monitor.armed_timer.expect("armed grace").due_at_ms;
+                assert!(
+                    monitor
+                        .take_due_continuation(grace_due_ms, true, false)
+                        .is_none()
+                );
+                assert_eq!(
+                    monitor.scheduled_continuation(),
+                    Some(crate::wait_progress::GoalWaitKind::Monitor)
+                );
+                monitor.armed_timer.expect("re-parked wait").due_at_ms
+            };
+            harness.clock.set(monitor_due_ms);
+            harness
+                .owner
+                .event(&ExtensionEvent::AgentSettled, &harness.context, None)
+                .await
+                .unwrap();
+
+            assert_eq!(harness.sent(), sent_before_resume + 1);
+            assert_eq!(harness.goal().continuation_stopped_at, None);
+            harness.finish().await;
+        }
+
+        #[tokio::test]
+        async fn keeps_waking_a_goal_that_does_new_work_between_wakes_on_a_pending_question() {
+            let harness = Harness::start().await;
+            harness
+                .turn(narration("I need your input: which database should I use?"))
+                .await;
+            let wakes = ASK_USER_WAIT_WAKE_LIMIT + 2;
+            for index in 1..=wakes {
+                harness.fire_armed_wait().await;
+                harness.turn(progress_turn(index)).await;
+            }
+
+            assert_eq!(harness.sent(), wakes);
+            let goal = harness.goal();
+            assert_eq!(goal.status, GoalStatus::Active);
+            assert_eq!(goal.continuation_stopped_at, None);
+            assert!(harness.tripped.lock().unwrap().is_empty());
             harness.finish().await;
         }
     }

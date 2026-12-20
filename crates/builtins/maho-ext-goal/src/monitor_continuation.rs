@@ -46,6 +46,8 @@ pub struct MonitorAwareGoalContinuation {
     pub toolless_continuation_streak: u64,
     /// Unattended replies in a row that made no progress (#5160).
     pub idle_reply_streak: u64,
+    /// Timer wakes in a row that fired only because a question to the user was still pending (#5160).
+    pub ask_user_wait_wakes: u64,
     /// The next turn answers an admitted monitor-delayed continuation (a backstop or drain fire).
     pub awaiting_monitor_wake_reply: bool,
     recent_tool_effects: Vec<String>,
@@ -337,6 +339,12 @@ impl MonitorAwareGoalContinuation {
         let waited_ms = schedule.as_ref().map_or(timer.total_ms, |schedule| {
             (now - (schedule.due_at_ms - schedule.delay_ms)).max(0.0)
         });
+        // A wait that only a pending question keeps alive counts toward the ask-user wake limit (#5160). A drain
+        // fire does not count; the fork has no production manual fire-now path (`rpc_wait_surface` is test-only).
+        if timer.kind == GoalWaitKind::Monitor && !timer.drain_fire && self.only_ask_user_is_live()
+        {
+            self.ask_user_wait_wakes += 1;
+        }
         Some(DueGoalContinuation {
             goal: goal.clone(),
             path: match timer.kind {
@@ -356,7 +364,7 @@ impl MonitorAwareGoalContinuation {
             self.reset_continuation_state();
         }
         // Only a resume (`/goal resume`, an accepted message) clears a stop, so the resumed goal starts a fresh
-        // idle count (senpi#5160).
+        // idle count and a fresh question wake count (senpi#5160).
         if self
             .goal
             .as_ref()
@@ -364,6 +372,7 @@ impl MonitorAwareGoalContinuation {
             && goal.is_some_and(|goal| goal.continuation_stopped_at.is_none())
         {
             self.idle_reply_streak = 0;
+            self.ask_user_wait_wakes = 0;
         }
         self.goal = goal.cloned();
         if !goal.is_some_and(|goal| goal.status == crate::types::GoalStatus::Active) {
@@ -668,6 +677,7 @@ impl MonitorAwareGoalContinuation {
         self.last_turn_progress = (false, false);
         self.toolless_continuation_streak = 0;
         self.idle_reply_streak = 0;
+        self.ask_user_wait_wakes = 0;
         self.awaiting_monitor_wake_reply = false;
         self.toolless_streak_goal_id = None;
     }
@@ -723,6 +733,21 @@ impl MonitorAwareGoalContinuation {
     pub fn idle_reply_streak(&self) -> u64 {
         self.idle_reply_streak
     }
+    /// Timer wakes in a row that fired only because a question to the user was still pending, the count the
+    /// awaiting-input guard reads (#5160).
+    pub fn ask_user_wait_wakes(&self) -> u64 {
+        self.ask_user_wait_wakes
+    }
+    /// Work done between wakes, a settled question, an accepted message or a resume means the goal is no
+    /// longer only waiting on the question (#5160).
+    pub fn reset_ask_user_wait_wakes(&mut self) {
+        self.ask_user_wait_wakes = 0;
+    }
+    /// True when the pending ask-user question is the only live wake source.
+    fn only_ask_user_is_live(&self) -> bool {
+        let ask_user = self.wake_sources.get("ask-user").copied().unwrap_or(0.0);
+        ask_user > 0.0 && ask_user == self.wake_sources.values().sum::<f64>()
+    }
     pub fn ask_user_wait_ms(&self, now: f64, idle_timeout_ms: f64) -> Option<f64> {
         if self.wake_sources.get("ask-user").copied().unwrap_or(0.0) <= 0.0 {
             return None;
@@ -747,6 +772,7 @@ impl MonitorAwareGoalContinuation {
     ) {
         if count <= 0.0 {
             self.ask_user_deadline_at_ms = None;
+            self.ask_user_wait_wakes = 0;
             return;
         }
         if let Some(deadline) = deadlines.iter().copied().reduce(f64::min) {
@@ -1233,6 +1259,54 @@ mod tests {
         monitor.note_ask_user_wait(1.0, &[1000.0], 0.0, 30_000.0);
         monitor.wake_sources.insert("ask-user".into(), 1.0);
         assert_eq!(monitor.ask_user_wait_ms(2000.0, 30_000.0), Some(30_000.0));
+    }
+    /// senpi a451f43b48 (#5160): only a timer wake whose sole live wake source is a pending ask-user question
+    /// counts toward the wake limit; a drain fire and a second live source do not count, and a settled
+    /// question, an accepted message and a resume reset the count.
+    #[test]
+    fn only_timer_wakes_on_a_lone_pending_question_count_and_settling_resets() {
+        let goal:crate::types::Goal=serde_json::from_value(serde_json::json!({"id":"g","threadId":"s","objective":"work","status":"active","tokensUsed":0,"timeUsedSeconds":0,"createdAt":0,"updatedAt":0})).unwrap();
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.sync_goal(Some(&goal));
+        monitor.set_wake_source_count("ask-user", 1.0, &[], 0.0, 30_000.0);
+        for expected in 1..=3 {
+            monitor.arm_timer(GoalWaitKind::Monitor, 0.0, 0.0, false, 0.0);
+            assert!(monitor.take_due_continuation(0.0, true, false).is_some());
+            assert_eq!(monitor.ask_user_wait_wakes(), expected);
+        }
+        // A drain fire does not count.
+        monitor.arm_timer(GoalWaitKind::Monitor, 0.0, 0.0, true, 0.0);
+        assert!(monitor.take_due_continuation(0.0, true, false).is_some());
+        assert_eq!(monitor.ask_user_wait_wakes(), 3);
+        // A second live wake source means the wait is not only the question.
+        monitor.set_wake_source_count("task", 1.0, &[], 0.0, 30_000.0);
+        monitor.arm_timer(GoalWaitKind::Monitor, 0.0, 0.0, false, 0.0);
+        assert!(monitor.take_due_continuation(0.0, true, false).is_some());
+        assert_eq!(monitor.ask_user_wait_wakes(), 3);
+        // The question settling resets the count.
+        monitor.set_wake_source_count("ask-user", 0.0, &[], 0.0, 30_000.0);
+        assert_eq!(monitor.ask_user_wait_wakes(), 0);
+        // An accepted message resets the count.
+        monitor.set_wake_source_count("task", 0.0, &[], 0.0, 30_000.0);
+        monitor.set_wake_source_count("ask-user", 1.0, &[], 0.0, 30_000.0);
+        monitor.arm_timer(GoalWaitKind::Monitor, 0.0, 0.0, false, 0.0);
+        assert!(monitor.take_due_continuation(0.0, true, false).is_some());
+        assert_eq!(monitor.ask_user_wait_wakes(), 1);
+        monitor.note_user_prompt();
+        assert_eq!(monitor.ask_user_wait_wakes(), 0);
+        // A resume that clears the stop starts a fresh count.
+        monitor.set_wake_source_count("ask-user", 1.0, &[], 0.0, 30_000.0);
+        monitor.arm_timer(GoalWaitKind::Monitor, 0.0, 0.0, false, 0.0);
+        assert!(monitor.take_due_continuation(0.0, true, false).is_some());
+        assert_eq!(monitor.ask_user_wait_wakes(), 1);
+        let stopped = crate::types::Goal {
+            continuation_stopped_at: Some(1),
+            ..goal.clone()
+        };
+        monitor.sync_goal(Some(&stopped));
+        assert_eq!(monitor.ask_user_wait_wakes(), 1);
+        monitor.sync_goal(Some(&goal));
+        assert_eq!(monitor.ask_user_wait_wakes(), 0);
     }
     #[test]
     fn final_channel_drain_arms_one_second_resume() {
