@@ -1251,11 +1251,9 @@ pub fn create_host_core_refreshing_catalogs(
     let tool_runtime = config
         .tool_runtime
         .unwrap_or(super::tool_runtime::ToolRuntimeKind::InProcess);
-    let create_runtime = host_runtime_factory_with_mcp_registry(
-        config.clone(),
-        model_runtime,
-        Arc::new(maho_ext_mcp::host_registry::HostMcpRegistry::default()),
-    );
+    let mcp_registry = Arc::new(maho_ext_mcp::host_registry::HostMcpRegistry::default());
+    let create_runtime =
+        host_runtime_factory_with_mcp_registry(config.clone(), model_runtime, mcp_registry.clone());
     // A socket host answers each connection through its own writer, so its fallback writer is a
     // sink; the stdio host answers on stdout (senpi `runSocketHost` vs `runStdioHost`).
     let writer = match listen {
@@ -1266,7 +1264,7 @@ pub fn create_host_core_refreshing_catalogs(
             tokio::io::sink(),
         )),
     };
-    Ok(std::sync::Arc::new(
+    let core = std::sync::Arc::new(
         maho_rpc::multi_session_host::HostCore::new(
             maho_rpc::multi_session_host::HostCoreOptions {
                 agent_dir: PathBuf::from(&config.agent_dir),
@@ -1285,7 +1283,17 @@ pub fn create_host_core_refreshing_catalogs(
             writer,
         )
         .with_tool_runtime(tool_runtime),
-    ))
+    );
+    let drain_registry = mcp_registry;
+    core.set_host_mcp_drainer(std::sync::Arc::new(move || {
+        let registry = drain_registry.clone();
+        Box::pin(async move {
+            if let Err(error) = registry.dispose().await {
+                eprintln!("senpi rpc host: could not drain the MCP registry: {error}");
+            }
+        })
+    }));
+    Ok(core)
 }
 
 /// senpi main.ts:1112-1154 with \`resolveSessionRuntime(parsed) === "worker"\`: the host passes its
