@@ -712,6 +712,82 @@ mod tests {
         );
     }
 
+    /// The runtime hands the switch guard only the target's `custom` entries; the refusal (or its
+    /// absence) is the same as over the whole entry list, for every role and identity.
+    #[test]
+    fn switch_refusal_over_custom_entries_matches_the_whole_history() {
+        let message = json!({"type": "message", "message": {"role": "user", "content": "hi"}});
+        let lookalike = json!({
+            "type": "custom_message",
+            "customType": "memory-binding",
+            "data": {"identity": "c", "memoryWrite": "deny"},
+        });
+        let policy_lookalike = json!({
+            "type": "custom_message",
+            "customType": SESSION_POLICY_CUSTOM_TYPE,
+            "data": {"effectTools": "deny"},
+        });
+        let binding_type = maho_omo_memory::binding::MEMORY_BINDING_CUSTOM_TYPE;
+        let targets = [
+            vec![message.clone(), lookalike.clone()],
+            vec![
+                message.clone(),
+                custom(
+                    binding_type,
+                    json!({"identity": "a", "memoryWrite": "deny"}),
+                ),
+                lookalike.clone(),
+            ],
+            vec![
+                custom(
+                    SESSION_POLICY_CUSTOM_TYPE,
+                    json!({"memoryWrite": "deny", "toolsExclude": []}),
+                ),
+                message.clone(),
+                custom(
+                    binding_type,
+                    json!({"identity": "b", "memoryWrite": "deny"}),
+                ),
+                policy_lookalike.clone(),
+                custom(binding_type, json!({"identity": "a"})),
+            ],
+            vec![
+                custom(SESSION_POLICY_CUSTOM_TYPE, json!({"effectTools": "deny"})),
+                lookalike,
+                custom("other", json!({"memoryWrite": "deny"})),
+                message,
+                policy_lookalike,
+            ],
+        ];
+        let refusal =
+            |denied: bool, effect_denied: bool, identity: Option<&str>, entries: &[Value]| {
+                cross_role_switch_error(denied, entries)
+                    .or_else(|| effect_tools_switch_error(effect_denied, entries))
+                    .or_else(|| memory_identity_switch_error(identity, entries))
+            };
+        let mut refusals = 0;
+        for target in &targets {
+            let custom_only: Vec<Value> = target
+                .iter()
+                .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("custom"))
+                .cloned()
+                .collect();
+            for denied in [false, true] {
+                for effect_denied in [false, true] {
+                    for identity in [None, Some("a"), Some("b")] {
+                        let whole = refusal(denied, effect_denied, identity, target);
+                        refusals += usize::from(whole.is_some());
+                        assert_eq!(
+                            refusal(denied, effect_denied, identity, &custom_only),
+                            whole
+                        );
+                    }
+                }
+            }
+        }
+        assert!(refusals > 0, "some combination is refused");
+    }
+
     /// The host open hands the policy only the `custom` entries; resolution, binding counts, the
     /// binding requirement and the newest identity are the same as over the whole entry list.
     #[test]
