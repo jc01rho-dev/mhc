@@ -413,7 +413,10 @@ impl Extension for PermissionSystem {
                 // still narrow; the attached session's own trust decision alone decides whether its preset and rules may widen.
                 let project_trusted=ctx.is_project_trusted();
                 let manager=maho_core::settings_manager::SettingsManager::create(&ctx.cwd.to_string_lossy(),&ctx.agent_dir.to_string_lossy(),&home,true);
-                let cli=match runtime.get_flag("permission"){Some(FlagValue::String(value))=>cli::parse_permission_flag(&value),_=>Vec::new()};
+                let flag=match runtime.get_flag("permission"){Some(FlagValue::String(value))=>cli::parse_permission_flag_entries(&value),_=>cli::PermissionFlag::default()};
+                // SAFETY-DIVERGENCE(permission-system/index.ts): upstream applies the well-formed `--permission` entries and drops the rest unseen; mhc reports each dropped entry with its reason, as a warning notice or a diagnostic line.
+                let dropped:Vec<String>=flag.dropped.iter().map(ToString::to_string).collect();
+                cli::report_problems(ctx.has_ui,&|line|ctx.ui.notify(line,maho_ext_api::NotificationType::Warning),&maho_ext_api::diagnostic,&dropped);
                 let preset=match runtime.get_flag("permission-preset"){
                     Some(FlagValue::String(value))=>match cli::parse_permission_preset_flag(&value){
                         Some(preset)=>Some(preset),
@@ -426,7 +429,7 @@ impl Extension for PermissionSystem {
                 if !load_failures.is_empty(){
                     return Err(fail(load_failures.join("\n")));
                 }
-                let resolved=match settings::resolve_permission_config_for(&manager,&cli,&home,preset,project_trusted){
+                let resolved=match settings::resolve_permission_config_for(&manager,&flag.rules,&home,preset,project_trusted){
                     Ok(resolved)=>resolved,
                     Err(error)=>return Err(fail(error.to_string())),
                 };
