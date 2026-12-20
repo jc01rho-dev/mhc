@@ -58,6 +58,7 @@ impl ModelPreflight {
         now: i64,
         timeout_ms: u64,
         extensions: bool,
+        bypass_cache: bool,
     ) -> Result<BTreeSet<String>, String> {
         let mtimes: Vec<_> = sources
             .iter()
@@ -73,16 +74,50 @@ impl ModelPreflight {
             "{extensions}:{:?}:{:?}:{mtimes:?}",
             launch.command, launch.prefix_args
         );
-        if let Some((_, models)) = self
-            .cache
-            .get(&key)
-            .filter(|(at, _)| now.saturating_sub(*at) < CATALOG_CACHE_TTL_MS)
+        if !bypass_cache
+            && let Some((_, models)) = self
+                .cache
+                .get(&key)
+                .filter(|(at, _)| now.saturating_sub(*at) < CATALOG_CACHE_TTL_MS)
         {
             return Ok(models.clone());
         }
         let visible = probe_child_models_mode(launch, env, timeout_ms, extensions).await?;
         self.cache.insert(key, (now, visible.clone()));
         Ok(visible)
+    }
+    async fn visible_catalogs(
+        &mut self,
+        candidates: &[ReflectionModelCandidate],
+        launch: &Launcher,
+        env: &BTreeMap<String, String>,
+        sources: &[ConfigSource],
+        now: i64,
+        timeout_ms: u64,
+        bypass_cache: bool,
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>, Option<String>), String> {
+        let core = self
+            .visible_models(launch, env, sources, now, timeout_ms, false, bypass_cache)
+            .await?;
+        if candidates
+            .iter()
+            .all(|candidate| core.contains(&candidate.model))
+        {
+            return Ok((core, BTreeSet::new(), None));
+        }
+        let (extended, warning) = match self
+            .visible_models(launch, env, sources, now, timeout_ms, true, bypass_cache)
+            .await
+        {
+            Ok(models) => (models, None),
+            Err(error) => (
+                BTreeSet::new(),
+                Some(format!(
+                    "memory child model preflight with extensions failed; extension-registered models stay unrouted: {error}"
+                )),
+            ),
+        };
+        Ok((core, extended, warning))
     }
     pub async fn preflight(
         &mut self,
@@ -93,11 +128,28 @@ impl ModelPreflight {
         now: i64,
         timeout_ms: u64,
     ) -> (PreflightResult, Option<String>) {
-        let core = match self
-            .visible_models(launch, env, sources, now, timeout_ms, false)
+        self.preflight_with_catalog(candidates, launch, env, sources, now, timeout_ms, None)
+            .await
+    }
+    /// Confirm a candidate both child catalogs omit against one parent catalog refresh before
+    /// leaving it rejected (omo #16732): an extension persists its refreshed catalog where the
+    /// extension-loading child reads it.
+    pub async fn preflight_with_catalog(
+        &mut self,
+        candidates: &[ReflectionModelCandidate],
+        launch: &Launcher,
+        env: &BTreeMap<String, String>,
+        sources: &[ConfigSource],
+        now: i64,
+        timeout_ms: u64,
+        catalog: Option<&std::sync::Arc<dyn senpi_task::senpi::RefreshableModelCatalog>>,
+    ) -> (PreflightResult, Option<String>) {
+        let mut warnings: Vec<String> = Vec::new();
+        let (mut core, mut extended, mut ext_warning) = match self
+            .visible_catalogs(candidates, launch, env, sources, now, timeout_ms, false)
             .await
         {
-            Ok(models) => models,
+            Ok(catalogs) => catalogs,
             Err(error) => {
                 return (
                     PreflightResult::Unavailable {
@@ -109,6 +161,70 @@ impl ModelPreflight {
                 );
             }
         };
+        let missed = candidates.iter().any(|candidate| {
+            !core.contains(&candidate.model) && !extended.contains(&candidate.model)
+        });
+        if missed && let Some(catalog) = catalog {
+            let offline = ["OMO_OFFLINE", "SENPI_OFFLINE", "PI_OFFLINE"]
+                .iter()
+                .any(|name| env.contains_key(*name));
+            let refresh_catalog = std::sync::Arc::clone(catalog);
+            let options = senpi_task::host::CatalogRefreshOptions {
+                allow_network: !offline,
+                force: true,
+            };
+            match tokio::task::spawn_blocking(move || refresh_catalog.refresh_catalog(options))
+                .await
+            {
+                Ok(Ok(report)) if !report.errors.is_empty() => {
+                    let detail = report
+                        .errors
+                        .iter()
+                        .map(|(provider, message)| format!("{provider}: {message}"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    warnings.push(format!(
+                        "model catalog refresh failed for some providers; their stored catalogs decide the re-check: {detail}"
+                    ));
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    warnings.push(format!(
+                        "model catalog refresh failed; the stored catalog decides the re-check: {error}"
+                    ));
+                }
+                Err(error) => {
+                    warnings.push(format!(
+                        "model catalog refresh task failed; the stored catalog decides the re-check: {error}"
+                    ));
+                }
+            }
+            match self
+                .visible_catalogs(candidates, launch, env, sources, now, timeout_ms, true)
+                .await
+            {
+                Ok(refreshed) => {
+                    core = refreshed.0;
+                    extended = refreshed.1;
+                    ext_warning = refreshed.2;
+                }
+                Err(error) => {
+                    warnings.push(format!(
+                        "memory child model preflight failed; falling back to reactive model retries: {error}"
+                    ));
+                    return (
+                        PreflightResult::Unavailable {
+                            candidates: candidates.to_vec(),
+                        },
+                        Some(warnings.join("\n")),
+                    );
+                }
+            }
+        }
+        if let Some(warning) = ext_warning {
+            warnings.push(warning);
+        }
+        let warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
         if candidates
             .iter()
             .all(|candidate| core.contains(&candidate.model))
@@ -118,21 +234,9 @@ impl ModelPreflight {
                     candidates: candidates.to_vec(),
                     rejected: vec![],
                 },
-                None,
+                warning,
             );
         }
-        let (extended, warning) = match self
-            .visible_models(launch, env, sources, now, timeout_ms, true)
-            .await
-        {
-            Ok(models) => (models, None),
-            Err(error) => (
-                BTreeSet::new(),
-                Some(format!(
-                    "memory child model preflight with extensions failed; extension-registered models stay unrouted: {error}"
-                )),
-            ),
-        };
         let filtered: Vec<_> = candidates
             .iter()
             .filter_map(|candidate| {
@@ -163,7 +267,14 @@ impl ModelPreflight {
                     candidate
                 })
                 .collect();
-            return(PreflightResult::Unavailable{candidates},Some([warning,Some("memory child model catalog omits every candidate; falling back to reactive model retries".into())].into_iter().flatten().collect::<Vec<_>>().join("\n")));
+            warnings.push(
+                "memory child model catalog omits every candidate; falling back to reactive model retries"
+                    .into(),
+            );
+            return (
+                PreflightResult::Unavailable { candidates },
+                Some(warnings.join("\n")),
+            );
         }
         (
             PreflightResult::Filtered {
@@ -845,5 +956,162 @@ mod tests {
             .await;
         assert!(matches!(result, PreflightResult::Unavailable { .. }));
         assert!(warn.is_some());
+    }
+
+    struct StaleExtensionCatalog {
+        store: PathBuf,
+        append: String,
+        refreshes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl senpi_task::senpi::RefreshableModelCatalog for StaleExtensionCatalog {
+        fn refresh_catalog(
+            &self,
+            _options: senpi_task::host::CatalogRefreshOptions,
+        ) -> Result<senpi_task::host::CatalogRefreshReport, String> {
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
+            if !self.append.is_empty() {
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&self.store)
+                    .map_err(|error| error.to_string())?;
+                file.write_all(self.append.as_bytes())
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(senpi_task::host::CatalogRefreshReport::default())
+        }
+    }
+
+    fn stale_extension_world(
+        dir: &std::path::Path,
+        refreshed: &str,
+    ) -> (
+        Launcher,
+        BTreeMap<String, String>,
+        Vec<ConfigSource>,
+        std::sync::Arc<StaleExtensionCatalog>,
+        PathBuf,
+    ) {
+        let store = dir.join("extension-store.txt");
+        let probe_log = dir.join("probes.log");
+        let config = dir.join("config.json");
+        std::fs::write(&store, "builtin/fallback\n").unwrap();
+        std::fs::write(&config, "{}").unwrap();
+        let launcher = if cfg!(windows) {
+            Launcher {
+                command: "node".into(),
+                prefix_args: vec![
+                    "-e".into(),
+                    "const fs = require('fs'); const ext = !process.argv.includes('--no-extensions'); fs.appendFileSync(process.env.PROBE_LOG, ext ? 'extensions\\n' : 'core\\n'); process.stdout.write(ext ? fs.readFileSync(process.env.EXTENSION_STORE, 'utf8') : 'builtin/fallback\\n');".into(),
+                    "--".into(),
+                ],
+            }
+        } else {
+            Launcher {
+                command: "/bin/sh".into(),
+                prefix_args: vec![
+                    "-c".into(),
+                    "if [ \"$1\" = --no-extensions ]; then printf 'core\\n' >> \"$PROBE_LOG\"; printf 'builtin/fallback\\n'; else printf 'extensions\\n' >> \"$PROBE_LOG\"; cat \"$EXTENSION_STORE\"; fi".into(),
+                    "--".into(),
+                ],
+            }
+        };
+        let mut env = BTreeMap::new();
+        if let Some(path) = std::env::var_os("PATH") {
+            env.insert("PATH".into(), path.to_string_lossy().into_owned());
+        }
+        env.insert("PROBE_LOG".into(), probe_log.to_string_lossy().into_owned());
+        env.insert(
+            "EXTENSION_STORE".into(),
+            store.to_string_lossy().into_owned(),
+        );
+        let catalog = std::sync::Arc::new(StaleExtensionCatalog {
+            store,
+            append: refreshed.to_owned(),
+            refreshes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        (
+            launcher,
+            env,
+            vec![ConfigSource {
+                path: config,
+                exists: true,
+            }],
+            catalog,
+            probe_log,
+        )
+    }
+
+    // omo #16732 (`model-preflight-extensions.test.ts`): a candidate omitted by the extension's
+    // stored catalog is routed to load extensions after one refresh and a cache-bypassing re-probe.
+    #[tokio::test]
+    async fn candidate_listed_after_one_catalog_refresh_is_routed_to_load_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (launcher, env, sources, catalog, probe_log) =
+            stale_extension_world(dir.path(), "extension-only/primary\n");
+        let dyn_catalog: std::sync::Arc<dyn senpi_task::senpi::RefreshableModelCatalog> =
+            catalog.clone();
+        let (result, warning) = ModelPreflight::default()
+            .preflight_with_catalog(
+                &candidates(),
+                &launcher,
+                &env,
+                &sources,
+                0,
+                10_000,
+                Some(&dyn_catalog),
+            )
+            .await;
+        assert!(warning.is_none(), "unexpected warning: {warning:?}");
+        let PreflightResult::Filtered {
+            candidates,
+            rejected,
+        } = result
+        else {
+            panic!("expected filtered candidates after refresh");
+        };
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].model, "extension-only/primary");
+        assert_eq!(candidates[0].load_extensions, Some(true));
+        assert_eq!(candidates[1].model, "builtin/fallback");
+        assert_eq!(candidates[1].load_extensions, None);
+        assert!(rejected.is_empty());
+        assert_eq!(catalog.refreshes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            std::fs::read_to_string(probe_log).unwrap(),
+            "core\nextensions\ncore\nextensions\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn candidate_absent_after_refresh_stays_rejected_after_exactly_one_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let (launcher, env, sources, catalog, _probe_log) = stale_extension_world(dir.path(), "");
+        let dyn_catalog: std::sync::Arc<dyn senpi_task::senpi::RefreshableModelCatalog> =
+            catalog.clone();
+        let (result, warning) = ModelPreflight::default()
+            .preflight_with_catalog(
+                &candidates(),
+                &launcher,
+                &env,
+                &sources,
+                0,
+                10_000,
+                Some(&dyn_catalog),
+            )
+            .await;
+        assert!(warning.is_none(), "unexpected warning: {warning:?}");
+        let PreflightResult::Filtered {
+            candidates,
+            rejected,
+        } = result
+        else {
+            panic!("expected filtered candidates");
+        };
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].model, "builtin/fallback");
+        assert_eq!(rejected, ["extension-only/primary"]);
+        assert_eq!(catalog.refreshes.load(Ordering::SeqCst), 1);
     }
 }

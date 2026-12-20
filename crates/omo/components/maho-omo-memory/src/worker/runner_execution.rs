@@ -25,6 +25,8 @@ pub struct ReflectionExecutionInput<'a> {
     pub env: &'a BTreeMap<String, String>,
     pub sources: &'a [ConfigSource],
     pub launch: &'a Launcher,
+    /// Optional parent catalog for the one-refresh preflight re-probe (omo #16732).
+    pub catalog: Option<std::sync::Arc<dyn senpi_task::senpi::RefreshableModelCatalog>>,
     pub parent_session_file: Option<&'a Path>,
     pub parent_cwd: Option<&'a Path>,
     pub merge_policy: &'a str,
@@ -110,104 +112,106 @@ pub async fn execute_reflection_run(
         .join("runs")
         .join(&input.run.run_id);
     let hard_deadline = std::cell::Cell::new(input.hard_deadline_at);
-    let result = super::memory_launch_preflight::resolve_and_preflight_memory_launch_typed(
-        cache,
-        super::memory_launch_preflight::MemoryLaunchPreflightInput {
-            first: ReflectionModelCandidate {
-                model: model.clone(),
-                thinking: thinking.clone(),
-                load_extensions: None,
+    let result =
+        super::memory_launch_preflight::resolve_and_preflight_memory_launch_typed_with_catalog(
+            cache,
+            super::memory_launch_preflight::MemoryLaunchPreflightInput {
+                first: ReflectionModelCandidate {
+                    model: model.clone(),
+                    thinking: thinking.clone(),
+                    load_extensions: None,
+                },
+                rest: fallbacks,
+                launch: input.launch,
+                env: input.env,
+                env_flag: "SENPI_MEMORY_REFLECTION",
+                config_sources: input.sources,
+                surface_name: "reflection",
+                now_ms: input.options.launched_at,
             },
-            rest: fallbacks,
-            launch: input.launch,
-            env: input.env,
-            env_flag: "SENPI_MEMORY_REFLECTION",
-            config_sources: input.sources,
-            surface_name: "reflection",
-            now_ms: input.options.launched_at,
-        },
-        warn,
-        |candidate, attempt, next_attempt| {
-            let launched = &launched;
-            let hard_deadline = &hard_deadline;
-            let run_dir = &run_dir;
-            async move {
-                if attempt > 1 {
-                    hard_deadline.set(reread_admitted_deadline(run_dir)?);
-                }
-                let fork = input_ref
-                    .route
-                    .is_some_and(|route| route.route == super::fork_cost::Route::Fork);
-                let args = super::reflection_spawn_input::prepare_reflection_candidate_spawn(
-                    super::reflection_spawn_input::ReflectionCandidateSpawnInput {
-                        parent_session_file: input_ref.parent_session_file.filter(|_| fork),
-                        parent_cwd: input_ref.parent_cwd.filter(|_| fork),
-                        run: input_ref.run,
-                        worktree: worktree_ref,
-                        merge_policy: input_ref.merge_policy,
-                        category,
-                        candidate: &candidate,
-                        attempt: u32::try_from(attempt).map_err(|error| error.to_string())?,
-                        hard_deadline_at: hard_deadline.get(),
-                        memory_root: input_ref.memory_root,
-                        next_attempt,
-                        config: input_ref.config,
-                        identity: input_ref.identity,
-                        env: input_ref.env.clone(),
-                        launch: input_ref.launch.clone(),
-                        now_ms: input_ref.options.launched_at as f64,
-                    },
-                )
-                .map_err(|error| error.to_string())?;
-                if let Some(append) = launched.borrow_mut().take() {
-                    append()?;
-                }
-                #[cfg(unix)]
-                let mut args = args;
-                #[cfg(unix)]
-                let mut broker = input_ref
-                    .sandbox
-                    .is_some()
-                    .then(|| {
-                        super::spawn_supervisor::start_reflection_lock_broker(
-                            &mut args.env,
-                            &args.cwd,
-                        )
-                    })
-                    .transpose()?;
-                let sandboxed = match input_ref.sandbox {
-                    Some(sandbox) => sandbox(args),
-                    None => Ok(args),
-                };
-                let result = match sandboxed {
-                    Ok(args) => {
-                        (input_ref.on_dispatch)();
-                        super::spawn_supervisor::run_reflection_child(
-                            &args,
-                            ReflectionChildOptions {
-                                termination_grace_ms: input_ref.options.termination_grace_ms,
-                                max_output_bytes: input_ref.options.max_output_bytes,
-                                supervisor_command: input_ref.options.supervisor_command,
-                                supervisor_args: input_ref.options.supervisor_args,
-                                launched_at: input_ref.options.launched_at,
-                            },
-                        )
-                        .await
+            input.catalog.as_ref(),
+            warn,
+            |candidate, attempt, next_attempt| {
+                let launched = &launched;
+                let hard_deadline = &hard_deadline;
+                let run_dir = &run_dir;
+                async move {
+                    if attempt > 1 {
+                        hard_deadline.set(reread_admitted_deadline(run_dir)?);
                     }
-                    Err(error) => Err(error),
-                };
-                #[cfg(unix)]
-                if let Some(task) = broker.as_mut() {
-                    let closed = task.close().await;
-                    if result.is_ok() {
-                        closed?;
+                    let fork = input_ref
+                        .route
+                        .is_some_and(|route| route.route == super::fork_cost::Route::Fork);
+                    let args = super::reflection_spawn_input::prepare_reflection_candidate_spawn(
+                        super::reflection_spawn_input::ReflectionCandidateSpawnInput {
+                            parent_session_file: input_ref.parent_session_file.filter(|_| fork),
+                            parent_cwd: input_ref.parent_cwd.filter(|_| fork),
+                            run: input_ref.run,
+                            worktree: worktree_ref,
+                            merge_policy: input_ref.merge_policy,
+                            category,
+                            candidate: &candidate,
+                            attempt: u32::try_from(attempt).map_err(|error| error.to_string())?,
+                            hard_deadline_at: hard_deadline.get(),
+                            memory_root: input_ref.memory_root,
+                            next_attempt,
+                            config: input_ref.config,
+                            identity: input_ref.identity,
+                            env: input_ref.env.clone(),
+                            launch: input_ref.launch.clone(),
+                            now_ms: input_ref.options.launched_at as f64,
+                        },
+                    )
+                    .map_err(|error| error.to_string())?;
+                    if let Some(append) = launched.borrow_mut().take() {
+                        append()?;
                     }
+                    #[cfg(unix)]
+                    let mut args = args;
+                    #[cfg(unix)]
+                    let mut broker = input_ref
+                        .sandbox
+                        .is_some()
+                        .then(|| {
+                            super::spawn_supervisor::start_reflection_lock_broker(
+                                &mut args.env,
+                                &args.cwd,
+                            )
+                        })
+                        .transpose()?;
+                    let sandboxed = match input_ref.sandbox {
+                        Some(sandbox) => sandbox(args),
+                        None => Ok(args),
+                    };
+                    let result = match sandboxed {
+                        Ok(args) => {
+                            (input_ref.on_dispatch)();
+                            super::spawn_supervisor::run_reflection_child(
+                                &args,
+                                ReflectionChildOptions {
+                                    termination_grace_ms: input_ref.options.termination_grace_ms,
+                                    max_output_bytes: input_ref.options.max_output_bytes,
+                                    supervisor_command: input_ref.options.supervisor_command,
+                                    supervisor_args: input_ref.options.supervisor_args,
+                                    launched_at: input_ref.options.launched_at,
+                                },
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    #[cfg(unix)]
+                    if let Some(task) = broker.as_mut() {
+                        let closed = task.close().await;
+                        if result.is_ok() {
+                            closed?;
+                        }
+                    }
+                    result
                 }
-                result
-            }
-        },
-    )
-    .await;
+            },
+        )
+        .await;
     if let Err(error) = result {
         return finalize_execution_failure(&input, Some(&worktree), error, terminal_gate);
     }
@@ -401,6 +405,7 @@ mod tests {
                 env: &env,
                 sources: &[],
                 launch: &launch,
+                catalog: None,
                 parent_session_file: None,
                 parent_cwd: None,
                 route: None,

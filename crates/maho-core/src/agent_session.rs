@@ -2243,6 +2243,9 @@ impl maho_ext_api::ModelRegistry for ExtensionModelRegistryView {
             Ok(())
         })
     }
+    fn catalog_refresh_supported(&self) -> bool {
+        true
+    }
     fn refresh<'a>(
         &'a self,
         options: maho_ai::models::ModelsRefreshOptions,

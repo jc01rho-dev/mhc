@@ -17,6 +17,7 @@ use senpi_task::{
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+#[derive(Clone)]
 pub struct ReflectionSessionModel {
     pub provider: String,
     pub id: String,

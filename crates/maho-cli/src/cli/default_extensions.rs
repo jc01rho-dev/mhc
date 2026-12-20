@@ -852,7 +852,7 @@ impl senpi_task::host::SenpiModelRegistry for Registry {
     // runtime, so drive the async refresh on a short-lived current-thread worker, the same bridge
     // the memory facts/reflection launchers use.
     fn catalog_refresh_supported(&self) -> bool {
-        true
+        self.0.catalog_refresh_supported()
     }
     fn refresh_catalog_blocking(
         &self,
@@ -868,14 +868,19 @@ impl senpi_task::host::SenpiModelRegistry for Registry {
                             .build()
                             .map_err(|error| error.to_string())?;
                         runtime.block_on(async move {
-                            let result = registry
-                                .refresh(maho_ai::models::ModelsRefreshOptions {
+                            let result = tokio::time::timeout(
+                                std::time::Duration::from_millis(15_000),
+                                registry.refresh(maho_ai::models::ModelsRefreshOptions {
                                     allow_network: Some(options.allow_network),
                                     force: Some(options.force),
                                     ..Default::default()
-                                })
-                                .await
-                                .map_err(|failure| failure.message)?;
+                                }),
+                            )
+                            .await
+                            .map_err(|_| {
+                                "model catalog refresh timed out after 15000ms".to_string()
+                            })?
+                            .map_err(|failure| failure.message)?;
                             Ok(result)
                         })
                     },

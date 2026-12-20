@@ -144,6 +144,7 @@ async fn launch(harness: &Harness, run: &ReservedRun) -> (String, usize) {
                 env: &env,
                 sources: &[],
                 launcher: &launcher,
+                catalog: None,
                 parent_session_file: None,
                 parent_cwd: None,
                 route: None,

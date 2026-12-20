@@ -1502,6 +1502,10 @@ pub trait ModelRegistry: Send + Sync {
             ))
         })
     }
+    /// omo #16731/#16732: whether this registry implements live model catalog refresh.
+    fn catalog_refresh_supported(&self) -> bool {
+        false
+    }
     /// Pinned `ModelRegistry.refresh` (`core/model-registry.ts`): reload the provider catalog and
     /// refresh the selected providers' models, returning the pinned `ModelsRefreshResult` (aborted
     /// flag plus per-provider errors) rather than rejecting. The llama.cpp `/llama` flow refreshes
@@ -1517,6 +1521,7 @@ pub trait ModelRegistry: Send + Sync {
         })
     }
 }
+pub use maho_ai::models::{ModelsRefreshOptions, ModelsRefreshResult};
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionEntry {
     pub id: String,

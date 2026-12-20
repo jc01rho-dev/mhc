@@ -45,6 +45,19 @@ where
     F: FnMut(ReflectionModelCandidate, usize, Option<RunAttempt>) -> Fut,
     Fut: Future<Output = Result<ReflectionChildResult, String>>,
 {
+    resolve_and_preflight_memory_launch_typed_with_catalog(cache, input, None, warn, attempt).await
+}
+pub async fn resolve_and_preflight_memory_launch_typed_with_catalog<F, Fut>(
+    cache: &mut ModelPreflight,
+    input: MemoryLaunchPreflightInput<'_>,
+    catalog: Option<&std::sync::Arc<dyn senpi_task::senpi::RefreshableModelCatalog>>,
+    warn: impl FnOnce(&str),
+    attempt: F,
+) -> Result<MemoryModelAttempt, super::memory_model_attempts::MemoryModelAttemptError>
+where
+    F: FnMut(ReflectionModelCandidate, usize, Option<RunAttempt>) -> Fut,
+    Fut: Future<Output = Result<ReflectionChildResult, String>>,
+{
     use super::memory_model_attempts::MemoryModelAttemptError;
     let candidates: Vec<_> = std::iter::once(input.first)
         .chain(input.rest.iter().cloned())
@@ -54,13 +67,14 @@ where
     env.insert(input.env_flag.into(), "1".into());
     env.insert("SENPI_PTY_FORCE_PIPE".into(), "1".into());
     let (preflight, warning) = cache
-        .preflight(
+        .preflight_with_catalog(
             &candidates,
             input.launch,
             &env,
             input.config_sources,
             input.now_ms,
             PREFLIGHT_TIMEOUT_MS,
+            catalog,
         )
         .await;
     if let Some(warning) = warning {

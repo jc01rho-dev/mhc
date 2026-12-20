@@ -57,13 +57,30 @@ pub fn recheck_after_catalog_refresh<T>(
         allow_network: !offline,
         force: true,
     };
-    if let Err(error) = catalog.refresh_catalog(options)
-        && let Some(warn) = warn
-    {
-        warn(
-            "model catalog refresh failed; the stored catalog decides the re-check",
-            &error,
-        );
+    match catalog.refresh_catalog(options) {
+        Ok(report) if !report.errors.is_empty() => {
+            if let Some(warn) = warn {
+                let detail = report
+                    .errors
+                    .iter()
+                    .map(|(provider, message)| format!("{provider}: {message}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                warn(
+                    "model catalog refresh failed for some providers; their stored catalogs decide the re-check",
+                    &detail,
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            if let Some(warn) = warn {
+                warn(
+                    "model catalog refresh failed; the stored catalog decides the re-check",
+                    &error,
+                );
+            }
+        }
     }
     check(true)
 }

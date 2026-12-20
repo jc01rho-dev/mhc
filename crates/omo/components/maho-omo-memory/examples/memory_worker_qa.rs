@@ -738,6 +738,7 @@ async fn qa_facts(executable: &Path) -> Result<(), String> {
                 },
             )
         }),
+        catalog: None,
         env: BTreeMap::from([
             ("HOME".into(), home.to_string_lossy().into_owned()),
             (
@@ -1304,6 +1305,7 @@ async fn qa_reflection(executable: &Path, dream: bool) -> Result<(), String> {
                 env: &env,
                 sources: &[],
                 launcher: &launcher,
+                catalog: None,
                 parent_session_file: None,
                 parent_cwd: None,
                 route: None,

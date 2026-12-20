@@ -642,8 +642,12 @@ impl MemoryRuntime {
         let settings = self.settings()?;
         let people = &settings["people"];
         let this = self.clone();
-        let registry =
-            maho_omo_memory::model_registry_resolver::resolve_native_memory_model_registry(context);
+        let registry: Arc<dyn senpi_task::host::SenpiModelRegistry> = Arc::new(
+            maho_omo_memory::model_registry_resolver::resolve_native_memory_model_registry(context),
+        );
+        let facts_catalog = senpi_task::senpi::refreshable_model_catalog(&registry);
+        let facts_warn = self.host.warn.clone();
+        let facts_env = self.child_env();
         let sandbox_host = self.clone();
         let sandbox_identity = identity.identity.clone();
         let facts_identity = identity.identity.clone();
@@ -658,14 +662,26 @@ impl MemoryRuntime {
                 });
         let attempt = NativeFactsAttemptOptions {
             resolve_model: Arc::new(move || {
-                maho_omo_memory::facts_model::resolve_facts_model(
-                    &(this.host.load_config)()?,
-                    Some(&registry),
-                    facts_session.as_ref(),
-                    &facts_identity,
+                let config = (this.host.load_config)()?;
+                let warn = |message: &str, detail: &str| {
+                    (facts_warn)(&format!("{message}: {detail}"));
+                };
+                worker::model_resolution_recheck::resolve_memory_model_after_refresh(
+                    || {
+                        maho_omo_memory::facts_model::resolve_facts_model(
+                            &config,
+                            Some(registry.as_ref()),
+                            facts_session.as_ref(),
+                            &facts_identity,
+                        )
+                    },
+                    &registry,
+                    Some(&facts_env),
+                    Some(&warn),
                 )
                 .map_err(|error| error.to_string())
             }),
+            catalog: facts_catalog,
             env: self.child_env(),
             config_sources: (self.host.config_sources)(),
             launch: self.host.launcher.clone(),
@@ -1184,10 +1200,12 @@ impl MemoryRuntime {
                     Some(&settings),
                     &worker.identity.identity,
                 )?;
-            let registry =
+            let registry: Arc<dyn senpi_task::host::SenpiModelRegistry> = Arc::new(
                 maho_omo_memory::model_registry_resolver::resolve_native_memory_model_registry(
                     &context,
-                );
+                ),
+            );
+            let catalog = senpi_task::senpi::refreshable_model_catalog(&registry);
             let session_model =
                 context
                     .model
@@ -1200,18 +1218,40 @@ impl MemoryRuntime {
             let category = reflection["category"]
                 .as_str()
                 .ok_or("reflection.category missing")?;
-            let resolution = worker::resolve_model::resolve_reflection_model(
-                category,
-                &config,
-                Some(&registry),
-                session_model.as_ref(),
-            )
-            .map_err(|error| error.to_string())?;
+            let resolution = {
+                let category = category.to_owned();
+                let config = config.clone();
+                let registry = registry.clone();
+                let session_model = session_model.clone();
+                let env = self.child_env();
+                let warn = self.host.warn.clone();
+                tokio::task::spawn_blocking(move || {
+                    let warn_cb = |message: &str, detail: &str| {
+                        (warn)(&format!("{message}: {detail}"));
+                    };
+                    worker::model_resolution_recheck::resolve_memory_model_after_refresh(
+                        || {
+                            worker::resolve_model::resolve_reflection_model(
+                                &category,
+                                &config,
+                                Some(registry.as_ref()),
+                                session_model.as_ref(),
+                            )
+                        },
+                        &registry,
+                        Some(&env),
+                        Some(&warn_cb),
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .await
+                .map_err(|error| format!("reflection model resolution task failed: {error}"))??
+            };
             let route = if matches!(
                 resolution,
                 worker::resolve_model::ReflectionModelResolution::Resolved { .. }
             ) {
-                Some(worker::runner::SenpiSubprocessRunner::choose_launch_route(&run, &resolution, Some(&registry), session_model.as_ref(),
+                Some(worker::runner::SenpiSubprocessRunner::choose_launch_route(&run, &resolution, Some(registry.as_ref()), session_model.as_ref(),
                     maho_omo_memory::session_context_resolver::resolve_native_parent_context_tokens(&context).map_err(|error| error.to_string())?, (self.host.parent_cache_reusable)(&context))?)
             } else {
                 None
@@ -1307,6 +1347,7 @@ impl MemoryRuntime {
                         env: &env,
                         sources: &sources,
                         launcher: &self.host.launcher,
+                        catalog,
                         parent_session_file: context.session_manager.session_file(),
                         parent_cwd: Some(&self.host.cwd),
                         route: route.as_ref(),

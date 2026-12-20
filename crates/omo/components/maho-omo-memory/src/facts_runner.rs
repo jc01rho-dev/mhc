@@ -60,6 +60,7 @@ pub type NativeFactsSandbox = Arc<
 >;
 pub struct NativeFactsAttemptOptions {
     pub resolve_model: Arc<dyn Fn() -> Result<ReflectionModelResolution, String> + Send + Sync>,
+    pub catalog: Option<Arc<dyn senpi_task::senpi::RefreshableModelCatalog>>,
     pub env: std::collections::BTreeMap<String, String>,
     pub config_sources: Vec<crate::worker::model_preflight::ConfigSource>,
     pub launch: crate::worker::model_preflight::Launcher,
@@ -161,12 +162,12 @@ impl FactsExtractorRunner {
                         let do_not_record=memory_core::receipts::owner::SuppressionSet::load(&runner.identity.paths.runtime)?.do_not_record();
                         let mut cache=cache.lock().await;
                         let sandbox=options.sandbox.as_deref().map(|sandbox|sandbox as &(dyn Fn(crate::worker::spawn_types::FactsSpawnArgs)->Result<crate::worker::spawn_types::FactsSpawnArgs,String>+Sync));
-                        runner.execute_child(&mut cache,crate::worker::facts_child_launch::FactsChildLaunchInput{
+                        runner.execute_child_with_catalog(&mut cache,crate::worker::facts_child_launch::FactsChildLaunchInput{
                             sandbox,
                             run_id:&run_id,run_dir:&dir,payload:(&payload).into(),do_not_record:&do_not_record,oversized:false,agreements:payload.agreements.is_some(),record_limits:None,resolution:&resolution,env:&options.env,config_sources:&options.config_sources,launch:&options.launch,hard_deadline_at:chrono::Utc::now().timestamp_millis() as f64+options.deadline_ms as f64,
                             options:crate::worker::spawn_supervisor::FactsChildOptions{termination_grace_ms:options.termination_grace_ms as f64,max_output_bytes:options.max_output_bytes,supervisor_command:&options.supervisor_command,supervisor_args:&options.supervisor_args,batch_id:&batch,queued:&ledger.queued,launched_at:chrono::DateTime::parse_from_rfc3339(&ledger.started_at).map_err(|error|error.to_string())?.timestamp_millis()},
                             signal:child_signal,
-                        },&options.people,&mut |message|(options.warn)(message)).await
+                        },options.catalog.as_ref(),&options.people,&mut |message|(options.warn)(message)).await
                     }
                 },&mut warn).await
                 })
@@ -625,6 +626,17 @@ impl FactsExtractorRunner {
         people: &memory_core::facts::person_routing::FactsPeopleRouting,
         warn: &mut (dyn FnMut(&str) + Send),
     ) -> Result<FactsLaunchResult, String> {
+        self.execute_child_with_catalog(cache, input, None, people, warn)
+            .await
+    }
+    pub async fn execute_child_with_catalog(
+        &self,
+        cache: &mut crate::worker::model_preflight::ModelPreflight,
+        input: crate::worker::facts_child_launch::FactsChildLaunchInput<'_>,
+        catalog: Option<&Arc<dyn senpi_task::senpi::RefreshableModelCatalog>>,
+        people: &memory_core::facts::person_routing::FactsPeopleRouting,
+        warn: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<FactsLaunchResult, String> {
         let dir = input.run_dir;
         let run = input.run_id;
         let batch = input.options.batch_id;
@@ -639,9 +651,10 @@ impl FactsExtractorRunner {
                 .execute_child_in_process(spawner.as_ref(), input, people, &targets, warn)
                 .await;
         }
-        let child = match crate::worker::facts_child_launch::launch_facts_model_chain(
+        let child = match crate::worker::facts_child_launch::launch_facts_model_chain_with_catalog(
             cache,
             input,
+            catalog,
             |message| warn(message),
         )
         .await
@@ -1262,6 +1275,7 @@ mod tests {
                     missing_providers: None,
                 })
             }),
+            catalog: None,
             env: Default::default(),
             config_sources: vec![],
             launch: crate::worker::model_preflight::Launcher {
