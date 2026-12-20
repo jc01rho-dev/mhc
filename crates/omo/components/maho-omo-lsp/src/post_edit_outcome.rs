@@ -25,6 +25,21 @@ pub fn post_edit_outcome_from_daemon_result(
     {
         return PostEditDiagnosticsOutcome::FreshnessTimeout(text);
     }
+    // A push-only server's last publish carries a warning string and the post-filter diagnostic
+    // count; the warning alone never requests a fix.
+    if let Some(details) = result.details.as_ref()
+        && let Some(unconfirmed) = details
+            .get("unconfirmed")
+            .and_then(serde_json::Value::as_str)
+        && let Some(total) = details
+            .get("totalDiagnostics")
+            .and_then(serde_json::Value::as_u64)
+    {
+        return PostEditDiagnosticsOutcome::Unconfirmed {
+            text,
+            total_diagnostics: usize::try_from(total).unwrap_or(usize::MAX),
+        };
+    }
     let Some(availability) = result
         .details
         .as_ref()
@@ -94,6 +109,28 @@ mod tests {
         assert_eq!(
             post_edit_outcome_from_daemon_result(&result),
             PostEditDiagnosticsOutcome::FreshnessTimeout("diagnostics still settling".into())
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_details_report_keeps_the_caveat_and_total() {
+        let result = ToolExecutionResult {
+            content: vec![json!({
+                "type": "text",
+                "text": "The previous report may not reflect this edit.\nNo diagnostics found"
+            })],
+            is_error: false,
+            details: Some(json!({
+                "totalDiagnostics": 0,
+                "unconfirmed": "The previous report may not reflect this edit.",
+            })),
+        };
+        assert_eq!(
+            post_edit_outcome_from_daemon_result(&result),
+            PostEditDiagnosticsOutcome::Unconfirmed {
+                text: "The previous report may not reflect this edit.\nNo diagnostics found".into(),
+                total_diagnostics: 0,
+            }
         );
     }
 
