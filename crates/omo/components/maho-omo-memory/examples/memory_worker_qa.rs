@@ -363,10 +363,6 @@ async fn qa_supervisor_deadline_evidence(executable: &Path, observer: &str) -> R
 async fn qa_supervisor_early_group_term(executable: &Path) -> Result<(), String> {
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::Pid;
-    if cfg!(windows) {
-        // win32 tree-kills the model at the deadline; the group TERM is a POSIX case.
-        return Ok(());
-    }
     let mut harness = memory_run_supervisor_ic8_harness::Ic8Harness::new(executable.into(), vec![]);
     let result = async {
         let run = harness.make_run("graceful").await?;
@@ -425,10 +421,6 @@ async fn qa_supervisor_early_group_term(_executable: &Path) -> Result<(), String
 async fn qa_supervisor_bootstrap_grace_without_supervisor_clock(
     executable: &Path,
 ) -> Result<(), String> {
-    if cfg!(windows) {
-        // The bootstrap's grace kill is the POSIX path; win32 tree-kills instead.
-        return Ok(());
-    }
     let mut harness = memory_run_supervisor_ic8_harness::Ic8Harness::new(executable.into(), vec![]);
     let result = async {
         let mut run = harness.make_run("stubborn").await?;
