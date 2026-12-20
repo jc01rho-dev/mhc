@@ -1314,6 +1314,7 @@ pub struct InteractiveMode {
     /// The text of the in-flight turn and whether it was already confirmed as text, so a refusal
     /// can be classified against the catalog the submission ran with.
     pending_turn_submission: Option<(String, bool)>,
+    pending_user_inputs: std::collections::VecDeque<(String, PromptOptions)>,
     /// senpi `confirmsRefusedUnknownCommand`: the submitted text a refusal armed, so the next submit
     /// of the same text is sent as a message instead of being refused again.
     refused_unknown_command_text: Option<String>,
@@ -1551,6 +1552,7 @@ impl InteractiveMode {
             || self.provisional_working
             || self.working_started_ms.is_some()
             || self.pending_turn.is_some()
+            || !self.pending_user_inputs.is_empty()
             || self.pending_abort.is_some()
             || self.pending_bash.is_some()
             || self.pending_compact.is_some()
@@ -3414,6 +3416,7 @@ impl InteractiveMode {
             provisional_user_echo: None,
             provisional_working: false,
             pending_turn_submission: None,
+            pending_user_inputs: std::collections::VecDeque::new(),
             refused_unknown_command_text: None,
             model_search_term: None,
             pending_settings_writes: Rc::new(RefCell::new(std::collections::VecDeque::new())),
@@ -6872,7 +6875,11 @@ impl InteractiveMode {
     /// in-flight turn (or abort future) wakes, instead of on a fixed cadence.
     pub async fn pump_turn_with(&mut self, waker: &std::task::Waker) {
         let had_turn = self.pending_turn.is_some();
-        if let Err(error) = self.dispatch_submission().await {
+        if !had_turn && let Some((text, options)) = self.pending_user_inputs.pop_front() {
+            self.keyword_turn_glow = crate::components::neon_border::has_glow_keyword(&text);
+            self.frame_dirty = true;
+            self.start_turn(text, options);
+        } else if let Err(error) = self.dispatch_submission().await {
             self.show_error(&error);
         }
         // A turn started in this iteration is not polled here. The frame paints the user echo and
@@ -7555,6 +7562,10 @@ impl InteractiveMode {
         self.submit_prompt(text, options).await
     }
 
+    fn in_settle_window(&self) -> bool {
+        self.pending_turn.is_some() && self.agent_idle
+    }
+
     /// The non-command tail of senpi `onSubmit`: queue during compaction, steer into a live turn,
     /// or start a new turn.
     async fn submit_prompt(
@@ -7573,6 +7584,12 @@ impl InteractiveMode {
             return Ok(PromptDisposition::Handled);
         }
         self.flush_pending_bash_components();
+        if self.in_settle_window() {
+            self.pending_user_inputs
+                .push_back((text.to_owned(), options));
+            self.frame_dirty = true;
+            return Ok(PromptDisposition::Queued);
+        }
         if self.pending_turn.is_some() {
             // A turn is already in flight: park the enqueue so this frame can paint the cleared
             // editor before `prompt` runs. Order is the park order.
@@ -16743,33 +16760,41 @@ impl InteractiveMode {
     fn render_pending_messages(&self, width: usize) -> Vec<String> {
         use maho_tui::components::truncated_text::TruncatedText;
         let (steering, follow_up) = self.get_all_queued_messages();
-        if steering.is_empty() && follow_up.is_empty() {
+        let has_session_queued = !steering.is_empty() || !follow_up.is_empty();
+        if !has_session_queued && self.pending_user_inputs.is_empty() {
             return Vec::new();
         }
         let mut lines = maho_tui::components::spacer::Spacer::new(1).render(width);
         let dim = |text: String| self.theme.fg(crate::theme::ThemeColor::Dim, &text);
-        for message in steering {
+        if has_session_queued {
+            for message in steering {
+                lines.extend(
+                    TruncatedText::with_padding(dim(format!("Steering: {message}")), 1, 0)
+                        .render(width),
+                );
+            }
+            for message in follow_up {
+                lines.extend(
+                    TruncatedText::with_padding(dim(format!("Follow-up: {message}")), 1, 0)
+                        .render(width),
+                );
+            }
+            let dequeue_hint =
+                crate::components::keybinding_hints::key_display_text("app.message.dequeue");
             lines.extend(
-                TruncatedText::with_padding(dim(format!("Steering: {message}")), 1, 0)
-                    .render(width),
+                TruncatedText::with_padding(
+                    dim(format!("↳ {dequeue_hint} to edit all queued messages")),
+                    1,
+                    0,
+                )
+                .render(width),
             );
         }
-        for message in follow_up {
+        for (text, _) in &self.pending_user_inputs {
             lines.extend(
-                TruncatedText::with_padding(dim(format!("Follow-up: {message}")), 1, 0)
-                    .render(width),
+                TruncatedText::with_padding(dim(format!("Follow-up: {text}")), 1, 0).render(width),
             );
         }
-        let dequeue_hint =
-            crate::components::keybinding_hints::key_display_text("app.message.dequeue");
-        lines.extend(
-            TruncatedText::with_padding(
-                dim(format!("↳ {dequeue_hint} to edit all queued messages")),
-                1,
-                0,
-            )
-            .render(width),
-        );
         lines
     }
 

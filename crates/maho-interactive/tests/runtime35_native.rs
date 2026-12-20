@@ -93,9 +93,40 @@ pub(crate) fn native_mode_with_session_and_provider_retaining_session(
     tempfile::TempDir,
     std::sync::Arc<maho_core::agent_session::AgentSession>,
 ) {
+    use maho_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
+    native_mode_with_session_provider_and_responses(
+        cwd_override,
+        session_manager,
+        provider_id,
+        model_id,
+        unknown_initial_model,
+        vec![
+            faux_assistant_message(
+                "hello",
+                FauxAssistantMessageOptions {
+                    timestamp: Some(0),
+                    ..Default::default()
+                },
+            )
+            .into(),
+        ],
+    )
+}
+
+fn native_mode_with_session_provider_and_responses(
+    cwd_override: Option<&str>,
+    session_manager: impl FnOnce(&str) -> maho_core::session_manager::SessionManager,
+    provider_id: &str,
+    model_id: &str,
+    unknown_initial_model: bool,
+    responses: Vec<maho_ai::providers::faux::FauxResponseStep>,
+) -> (
+    maho_interactive::interactive_mode::InteractiveMode,
+    tempfile::TempDir,
+    std::sync::Arc<maho_core::agent_session::AgentSession>,
+) {
     use maho_ai::providers::faux::{
-        FauxAssistantMessageOptions, FauxModelDefinition, RegisterFauxProviderOptions,
-        faux_assistant_message, faux_provider, faux_streams,
+        FauxModelDefinition, RegisterFauxProviderOptions, faux_provider, faux_streams,
     };
     use maho_core::agent_session::{AgentSession, AgentSessionConfig};
     use std::sync::Arc;
@@ -124,16 +155,7 @@ pub(crate) fn native_mode_with_session_and_provider_retaining_session(
     } else {
         provider.get_model(Some(model_id)).expect("model")
     };
-    provider.set_responses(vec![
-        faux_assistant_message(
-            "hello",
-            FauxAssistantMessageOptions {
-                timestamp: Some(0),
-                ..Default::default()
-            },
-        )
-        .into(),
-    ]);
+    provider.set_responses(responses);
     let streams = faux_streams(provider.core.clone());
     let stream_fn: maho_agent::types::StreamFn = Arc::new(move |model, context, options| {
         let mut context = context.clone();
@@ -7768,6 +7790,206 @@ async fn a_queued_unknown_command_is_reported_when_compaction_ends() {
             .all(|message| message.role() != "user"),
         "the refused command never reached the session"
     );
+}
+
+#[tokio::test]
+async fn send_during_settle_is_queued_as_pending_then_runs_as_its_own_turn() {
+    use maho_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
+    use maho_tui::tui::Component;
+    use maho_tui::utils::strip_terminal_sequences;
+    use std::sync::{Arc, Mutex};
+
+    let message_texts = |session: &Arc<maho_core::agent_session::AgentSession>, role: &str| {
+        session
+            .messages()
+            .into_iter()
+            .filter_map(|message| {
+                let value = serde_json::to_value(message).ok()?;
+                if value["role"].as_str() != Some(role) {
+                    return None;
+                }
+                if let Some(text) = value["content"].as_str() {
+                    return Some(text.to_owned());
+                }
+                let joined = value["content"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|block| {
+                        (block["type"].as_str() == Some("text"))
+                            .then(|| block["text"].as_str())
+                            .flatten()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("");
+                Some(joined)
+            })
+            .collect::<Vec<String>>()
+    };
+    let has_line = |lines: &[String], target: &str| {
+        lines
+            .iter()
+            .any(|line| strip_terminal_sequences(line).trim() == target)
+    };
+
+    let responses = ["first reply", "second reply", "third reply"]
+        .into_iter()
+        .map(|text| {
+            faux_assistant_message(
+                text,
+                FauxAssistantMessageOptions {
+                    timestamp: Some(0),
+                    ..Default::default()
+                },
+            )
+            .into()
+        })
+        .collect();
+    let (mut mode, _directory, session) = native_mode_with_session_provider_and_responses(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+        responses,
+    );
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let gate = Arc::new(Mutex::new(Some((entered.clone(), release_rx))));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:held-agent-settled>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::AgentSettled,
+        vec![Arc::new(move |_event, _| {
+            let slot = gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            Box::pin(async move {
+                if let Some((entered, release_rx)) = slot {
+                    entered.notify_one();
+                    release_rx.await.expect("settle release");
+                }
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            session.extension_context(mode.extension_ui.clone()),
+        ))
+        .await;
+
+    let (events, _sub) = capture_session_events(&session);
+    let turn_start_user_counts = |events: &Mutex<Vec<maho_ext_api::AgentSessionEvent>>| {
+        let mut users = 0usize;
+        let mut starts = Vec::new();
+        for event in events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            match event {
+                maho_ext_api::AgentSessionEvent::Agent(
+                    maho_agent::types::AgentEvent::AgentStart,
+                ) => starts.push(users),
+                maho_ext_api::AgentSessionEvent::Agent(
+                    maho_agent::types::AgentEvent::MessageEnd { message },
+                ) if message.role() == "user" => users += 1,
+                _ => {}
+            }
+        }
+        starts
+    };
+    let idle_count = |events: &Mutex<Vec<maho_ext_api::AgentSessionEvent>>| {
+        events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|event| matches!(event, maho_ext_api::AgentSessionEvent::AgentIdle))
+            .count()
+    };
+
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    mode.handle_input("first");
+    mode.handle_input("\r");
+    mode.pump_turn().await;
+
+    let waker = std::task::Waker::noop();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut settled_entered = false;
+        loop {
+            mode.poll_after_paint(waker);
+            mode.drain_events();
+            if !settled_entered && futures::poll!(entered_wait.as_mut()).is_ready() {
+                settled_entered = true;
+            }
+            if settled_entered && mode.agent_idle {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first turn reached agent_settled and agent_idle");
+
+    mode.handle_input("second");
+    mode.handle_input("\r");
+    mode.handle_input("third");
+    mode.handle_input("\r");
+    mode.pump_turn().await;
+    mode.pump_turn().await;
+    mode.poll_after_paint(waker);
+
+    assert_eq!(message_texts(&session, "user"), vec!["first"]);
+    assert_eq!(turn_start_user_counts(&events), vec![0]);
+    let (doc, dock) = mode.render_split(80);
+    assert!(!has_line(&doc, "second"));
+    assert!(!has_line(&doc, "third"));
+    let pending = strip_terminal_sequences(&dock.join("\n"));
+    let second_pos = pending.find("Follow-up: second").expect("second pending");
+    let third_pos = pending.find("Follow-up: third").expect("third pending");
+    assert!(second_pos < third_pos);
+    assert_eq!(mode.restore_queued_messages(false), 0);
+    let (_, dock_after_dequeue) = mode.render_split(80);
+    assert!(strip_terminal_sequences(&dock_after_dequeue.join("\n")).contains("Follow-up: second"));
+
+    release_tx.send(()).expect("release settle");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            mode.pump_turn().await;
+            mode.poll_after_paint(waker);
+            if idle_count(&events) == 3 && !mode.has_pending_turn() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all three turns settled");
+
+    assert_eq!(
+        message_texts(&session, "user"),
+        vec!["first", "second", "third"]
+    );
+    assert_eq!(
+        message_texts(&session, "assistant"),
+        vec!["first reply", "second reply", "third reply"]
+    );
+    assert_eq!(turn_start_user_counts(&events), vec![0, 1, 2]);
+    let (final_doc, final_dock) = mode.render_split(80);
+    let final_pending = strip_terminal_sequences(&final_dock.join("\n"));
+    assert!(!final_pending.contains("Follow-up: second"));
+    assert!(!final_pending.contains("Follow-up: third"));
+    assert!(has_line(&final_doc, "second"));
+    assert!(has_line(&final_doc, "third"));
 }
 
 #[tokio::test]
