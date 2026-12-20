@@ -158,6 +158,8 @@ mod subsession_notice_tests;
 mod thread_control_tests;
 #[path = "thread_create_tests.rs"]
 mod thread_create_tests;
+#[path = "thread_message_size_limit_tests.rs"]
+mod thread_message_size_limit_tests;
 #[path = "thread_operation_errors_tests.rs"]
 mod thread_operation_errors_tests;
 #[path = "tool_receipts_tests.rs"]
