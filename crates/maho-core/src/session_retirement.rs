@@ -3,11 +3,9 @@
 //! transcript header; an absent directory means no retirements. The marker is not a boundary against another process
 //! running as the same user: that process can write or remove it.
 
-use crate::file_lock::HeldFileLock;
 use crate::pending_input_journal::{FsJournalDurability, JournalDurability};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// The store's directory inside the agent directory.
 pub const RETIRED_SESSIONS_DIR: &str = "retired-sessions";
@@ -68,6 +66,10 @@ pub enum RetirementFault {
     MarkerUnavailable { marker: PathBuf },
     /// The store itself is unavailable.
     StoreUnavailable { store: PathBuf },
+    /// Lock contention outlasting the bounded wait, or a lock this admission no longer owns
+    /// (senpi#8969). Same client code as [`Self::StoreUnavailable`], but the action tells the caller
+    /// to check the retirement store and retry rather than repair it.
+    LockUnavailable { store: PathBuf },
     /// The id is not a session id, so it names no marker and no path is ever built from it (senpi#7626).
     SessionHeaderUnavailable,
 }
@@ -79,7 +81,9 @@ impl RetirementFault {
             Self::MarkerUnavailable { .. } | Self::SessionHeaderUnavailable => {
                 "retirement_marker_unavailable"
             }
-            Self::StoreUnavailable { .. } => "retirement_store_unavailable",
+            Self::StoreUnavailable { .. } | Self::LockUnavailable { .. } => {
+                "retirement_store_unavailable"
+            }
         }
     }
     /// The action that repairs this fault, for a `{ action, ... }` detail (senpi `locations`/`readSessionRetirement`).
@@ -89,6 +93,7 @@ impl RetirementFault {
             Self::SessionHeaderUnavailable => "repair_session_header",
             Self::MarkerUnavailable { .. } => "repair_retirement_marker",
             Self::StoreUnavailable { .. } => "repair_retirement_store",
+            Self::LockUnavailable { .. } => "check_retirement_store_and_retry",
         }
     }
     /// The files this fault names, relative to the agent directory (senpi#7626): an RPC client may run on another
@@ -98,7 +103,7 @@ impl RetirementFault {
             Self::MarkerUnavailable { marker } => {
                 Some(serde_json::json!({ "marker": relative_marker_name(marker) }))
             }
-            Self::StoreUnavailable { .. } => {
+            Self::StoreUnavailable { .. } | Self::LockUnavailable { .. } => {
                 Some(serde_json::json!({ "store": RETIRED_SESSIONS_DIR }))
             }
             Self::Retired(_) | Self::SessionHeaderUnavailable => None,
@@ -123,7 +128,7 @@ impl RetirementFault {
         match self {
             Self::Retired(_) | Self::SessionHeaderUnavailable => None,
             Self::MarkerUnavailable { marker } => Some(marker),
-            Self::StoreUnavailable { store } => Some(store),
+            Self::StoreUnavailable { store } | Self::LockUnavailable { store } => Some(store),
         }
     }
 }
@@ -340,8 +345,10 @@ fn store_health(store: &Path) -> Result<(), bool> {
 pub struct RetirementLock {
     agent_dir: PathBuf,
     id: String,
-    held: HeldFileLock,
-    guard: crate::lockfile_policy::LockGuard,
+    /// `<store>/<id>.json.lock`, the single owner-record file (senpi#8969).
+    lock_path: PathBuf,
+    /// The record this acquisition published; release/assert compare it verbatim.
+    owner: String,
     /// senpi#8819 `syncPath(path, kind)`: a marker flushes through a writable handle (Windows refuses a read-only
     /// flush), and a directory flushes only off Windows, which cannot open a directory as a file.
     durability: FsJournalDurability,
@@ -382,23 +389,20 @@ impl RetirementLock {
             return Err(unavailable());
         }
         let marker = marker_file(&agent_dir, &id);
-        let marker_path = marker.to_string_lossy().into_owned();
-        let (guard, held) = crate::file_lock::lock_with_loss_handling(
-            &marker_path,
-            Some(Arc::new(move |_lost| {
-                eprintln!(
-                    "senpi retirement lock lost before release: {}",
-                    marker.display()
-                );
-            })),
-        )
-        .await
-        .map_err(|_| unavailable())?;
+        // senpi#8969: the owner protocol lives at the same `<marker>.lock` path the old directory lock used.
+        let mut lock_os = marker.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+        let owner = take_retirement_lock(&lock_path).await.map_err(|_| {
+            RetirementFault::LockUnavailable {
+                store: store.clone(),
+            }
+        })?;
         Ok(Self {
             agent_dir,
             id,
-            held,
-            guard,
+            lock_path,
+            owner,
             durability,
         })
     }
@@ -407,15 +411,22 @@ impl RetirementLock {
         read_marker(&self.agent_dir, &self.id)
     }
 
+    /// senpi#8969 `assertHeld`: the lock file must still hold this acquisition's exact record. A
+    /// released, replaced or stolen lock refuses the commit with the retry/check action.
+    fn assert_held(&self) -> Result<(), RetirementFault> {
+        let current = std::fs::read_to_string(&self.lock_path).unwrap_or_default();
+        if current != self.owner {
+            return Err(RetirementFault::LockUnavailable {
+                store: store_dir(&self.agent_dir),
+            });
+        }
+        Ok(())
+    }
+
     /// Writes `retirement` as `id`'s marker (atomically, then fsyncs marker and store). A lost lock refuses the
     /// write (senpi `held.assertHeld()`).
     pub fn persist(&self, retirement: &SessionRetirement) -> Result<(), RetirementFault> {
-        self.held
-            .assert_held()
-            .map(|_| ())
-            .map_err(|_| RetirementFault::StoreUnavailable {
-                store: store_dir(&self.agent_dir),
-            })?;
+        self.assert_held()?;
         let store = store_dir(&self.agent_dir);
         let unavailable = || RetirementFault::StoreUnavailable {
             store: store.clone(),
@@ -437,12 +448,7 @@ impl RetirementLock {
 
     /// Removes the marker.
     pub fn clear(&self) -> Result<(), RetirementFault> {
-        self.held
-            .assert_held()
-            .map(|_| ())
-            .map_err(|_| RetirementFault::StoreUnavailable {
-                store: store_dir(&self.agent_dir),
-            })?;
+        // Ownership was rechecked by `RetirementAdmission::consume` before this call (senpi#8969).
         let store = store_dir(&self.agent_dir);
         match std::fs::remove_file(marker_file(&self.agent_dir, &self.id)) {
             Ok(()) => self
@@ -468,8 +474,7 @@ impl RetirementLock {
     }
 
     pub fn release(self) -> Result<(), String> {
-        self.held.release();
-        drop(self.guard);
+        release_retirement_lock(&self.lock_path, &self.owner);
         Ok(())
     }
 }
@@ -500,6 +505,302 @@ fn write_marker(marker: &Path, record: &serde_json::Value) -> io::Result<()> {
         let _removed = std::fs::remove_file(&temporary);
     }
     write
+}
+
+/// senpi `lock-owner.ts` `LockOwner` + `lockOwnerRecord`: the JSON record a retirement lock file
+/// publishes. `token` distinguishes two acquisitions by one process; `pid` + start instant identify
+/// the holder across pid reuse (`processStartedAtMs` is the upstream camelCase field).
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetirementLockOwner {
+    #[serde(default)]
+    #[allow(dead_code)]
+    token: String,
+    pid: u32,
+    process_started_at_ms: u64,
+}
+
+fn lock_owner_record() -> String {
+    let (_, process_started_at_ms) =
+        crate::schedule::runner_lease::native_identity().unwrap_or((0, 0));
+    serde_json::to_string(&RetirementLockOwner {
+        token: uuid::Uuid::new_v4().simple().to_string(),
+        pid: std::process::id(),
+        process_started_at_ms,
+    })
+    .unwrap_or_else(|_| "{}".to_owned())
+}
+
+/// Upstream `parseOwner`: a record without a positive pid and start instant is unreadable.
+fn parse_lock_owner(raw: &str) -> Option<RetirementLockOwner> {
+    let owner: RetirementLockOwner = serde_json::from_str(raw).ok()?;
+    if owner.pid == 0 || owner.process_started_at_ms == 0 {
+        return None;
+    }
+    Some(owner)
+}
+
+/// Upstream `ownerGone`: our own pid is gone only when its start instant differs (pid reuse / an
+/// earlier generation); another pid is gone when dead, or when the live process started at another
+/// instant. A live owner whose start cannot be read keeps the lock (`false`).
+async fn retirement_owner_gone(owner: &RetirementLockOwner) -> bool {
+    let own_pid = std::process::id();
+    if owner.pid == own_pid {
+        return match crate::schedule::runner_lease::native_identity() {
+            Ok((_, start)) => !crate::schedule::runner_lease::same_process_start(
+                owner.process_started_at_ms,
+                start,
+            ),
+            Err(_) => false,
+        };
+    }
+    if !crate::schedule::runner_lease::native_pid_alive(owner.pid) {
+        return true;
+    }
+    let boot = crate::schedule::runner_lease::native_boot_at_ms(false).unwrap_or(0);
+    let pid = owner.pid;
+    let observed = tokio::task::spawn_blocking(move || {
+        crate::schedule::native_probes::read_process_start_ms(pid, boot)
+    })
+    .await
+    .ok()
+    .and_then(|result| result.ok())
+    .flatten();
+    match observed {
+        Some(start) => {
+            !crate::schedule::runner_lease::same_process_start(owner.process_started_at_ms, start)
+        }
+        None => false,
+    }
+}
+
+/// Upstream `predatesBoot`: an ownerless lock is reclaimable only when its mtime is before this boot
+/// (nothing from that boot can still hold it). Unprovable boot/mtime keeps the lock.
+fn lock_predates_boot(path: &Path) -> bool {
+    let Ok(boot) = crate::schedule::runner_lease::native_boot_at_ms(false) else {
+        return false;
+    };
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    let Ok(mtime) = metadata.modified().and_then(|t| {
+        t.duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| io::Error::other("mtime before epoch"))
+    }) else {
+        return false;
+    };
+    // senpi BOOT_INSTANT_TOLERANCE_MS; the fork's same-boot tolerance is 120 s (runner_lease `same_boot`).
+    u64::try_from(mtime.as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_add(120_000)
+        < boot
+}
+
+/// Publishes `owner` at `path`: private temp file, hard-linked into place (atomic, fails EEXIST on any
+/// existing lock file or directory), with an exclusive-create fallback where hard links are missing.
+/// `Ok(false)` means a lock is already there.
+fn publish_retirement_lock(path: &Path, owner: &str) -> io::Result<bool> {
+    let Some(parent) = path.parent() else {
+        return Ok(false);
+    };
+    let temp = parent.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("lock"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let write_temp = || -> io::Result<()> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(owner.as_bytes())?;
+        file.sync_all()
+    };
+    if let Err(error) = write_temp() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    match std::fs::hard_link(&temp, path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&temp);
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&temp);
+            Ok(false)
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let result = options
+                .open(path)
+                .and_then(|mut file| file.write_all(owner.as_bytes()));
+            let _ = std::fs::remove_file(&temp);
+            match result {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(error)
+        }
+    }
+}
+
+/// Directory lock an older build left at the same path. The fork's own legacy directory lock
+/// (`lockfile_policy` + `file_lock::HeldFileLock`) writes only a random `owner-token` *inside* the
+/// directory, so it has no pid record and is treated as ownerless; an upstream-format
+/// `<dir>.owner` sidecar is honored when present (senpi `reclaimDirectory`).
+async fn reclaim_retirement_directory(path: &Path) -> io::Result<bool> {
+    let sidecar = path.with_file_name(format!(
+        "{}.owner",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("lock")
+    ));
+    let raw = match std::fs::read_to_string(&sidecar) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let gone = match &raw {
+        Some(raw) => match parse_lock_owner(raw) {
+            Some(owner) => retirement_owner_gone(&owner).await,
+            None => lock_predates_boot(path),
+        },
+        None => lock_predates_boot(path),
+    };
+    if !gone {
+        return Ok(false);
+    }
+    // Move the record aside first so one contender acts on it; put it back if it changed hands.
+    if let Some(raw) = &raw {
+        let record_aside = sidecar.with_file_name(format!(
+            "{}.{}.{}.reclaim",
+            sidecar
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("owner"),
+            std::process::id(),
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        match std::fs::rename(&sidecar, &record_aside) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Ok(false),
+        }
+        let moved = std::fs::read_to_string(&record_aside).unwrap_or_default();
+        if moved != *raw {
+            let _ = std::fs::rename(&record_aside, &sidecar);
+            return Ok(false);
+        }
+        let _ = std::fs::remove_file(&record_aside);
+    }
+    let dir_aside = path.with_file_name(format!(
+        ".{}.{}.reclaim",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("lock"),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    match std::fs::rename(path, &dir_aside) {
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(&dir_aside);
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Judges whatever sits at `path` and reclaims it when its owner is provably gone. Returns true when
+/// the caller may try to publish again. A missing path is trivially reclaimable.
+async fn reclaim_retirement_path(path: &Path) -> io::Result<bool> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    if metadata.is_dir() {
+        return reclaim_retirement_directory(path).await;
+    }
+    let raw = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    let gone = match parse_lock_owner(&raw) {
+        Some(owner) => retirement_owner_gone(&owner).await,
+        None => lock_predates_boot(path),
+    };
+    if !gone {
+        return Ok(false);
+    }
+    crate::schedule::runner_lease::break_stale_lock(path, &raw)
+        .map(|()| true)
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
+/// One take attempt: publish, or reclaim a dead owner and publish once more. `WouldBlock` ("ELOCKED")
+/// while a live or unprovable owner holds the path.
+async fn take_retirement_lock_once(path: &Path) -> io::Result<String> {
+    let owner = lock_owner_record();
+    if publish_retirement_lock(path, &owner)? {
+        return Ok(owner);
+    }
+    if reclaim_retirement_path(path).await? && publish_retirement_lock(path, &owner)? {
+        return Ok(owner);
+    }
+    Err(io::Error::new(io::ErrorKind::WouldBlock, "ELOCKED"))
+}
+
+/// Upstream `takeRetirementLock`: the ten waits total 10+20+40+80+160+5*250 = 1560 ms; slow identity
+/// probes count against the same deadline. Only lock-busy errors retry; anything else throws at once.
+async fn take_retirement_lock(path: &Path) -> io::Result<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_560);
+    let mut attempt = 0u32;
+    loop {
+        match take_retirement_lock_once(path).await {
+            Ok(owner) => return Ok(owner),
+            Err(error) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if !crate::lockfile_policy::is_lock_error(&error)
+                    || attempt >= 10
+                    || remaining.is_zero()
+                {
+                    return Err(error);
+                }
+                let backoff = std::cmp::min(
+                    std::time::Duration::from_millis(10u64.saturating_mul(1u64 << attempt.min(5))),
+                    std::time::Duration::from_millis(250),
+                );
+                tokio::time::sleep(std::cmp::min(backoff, remaining)).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// Upstream `releaseLock`: unlink only while the file still holds this acquisition's record; a lock
+/// that changed hands is left to its holder.
+fn release_retirement_lock(path: &Path, owner: &str) {
+    if std::fs::read_to_string(path).ok().as_deref() == Some(owner) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Why a retirement could not be recorded: the store refused it (a typed fault) or the session has no transcript.
@@ -641,6 +942,10 @@ impl RetirementAdmission {
 
     /// The opened session is still the identity this admission locked.
     pub fn check(&self, actual_id: Option<&str>) -> Result<(), String> {
+        // senpi#8969: a successor that lost the lock (opener replacement/reclaim) refuses the admission.
+        if let Some(lock) = self.lock.as_ref() {
+            lock.assert_held().map_err(|fault| fault.to_string())?;
+        }
         let expected = self.lock.as_ref().and_then(|lock| valid_id(Some(&lock.id)));
         match (actual_id, expected) {
             (Some(actual), Some(expected)) if actual != expected => Err(format!(
@@ -652,6 +957,11 @@ impl RetirementAdmission {
 
     /// The open succeeded: consume the marker.
     pub fn consume(&mut self) -> Result<(), RetirementFault> {
+        // Recheck before accepting or consuming a marker (senpi#8969). The assert runs even with no
+        // recorded marker; `consuming` flips only after it passes and a marker exists.
+        if let Some(lock) = self.lock.as_ref() {
+            lock.assert_held()?;
+        }
         if self.recorded.is_none() {
             return Ok(());
         }
@@ -1077,5 +1387,274 @@ mod tests {
         assert_eq!(lock.clear().err(), refused);
         assert_eq!(lock.read().unwrap(), None);
         lock.release().unwrap();
+    }
+
+    fn dead_owner() -> String {
+        serde_json::json!({
+            "pid": std::process::id(),
+            "processStartedAtMs": 1,
+            "token": "older",
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_killed_opener_s_lock_is_reclaimed_on_the_next_admission() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = temp.path();
+        let id = "restarted";
+        let store = store_dir(agent);
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join(format!("{id}.json.lock")), dead_owner()).unwrap();
+
+        let mut admission = RetirementAdmission::admit(Some(agent), None, Some(id), false)
+            .await
+            .unwrap()
+            .expect("durable admission");
+        admission.check(Some(id)).unwrap();
+        admission.consume().unwrap();
+        admission.release().unwrap();
+
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_requested_marker_survives_a_dead_explicit_open_and_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = temp.path();
+        let id = "restarted";
+        let path = transcript(agent, id);
+        let store = store_dir(agent);
+        std::fs::create_dir_all(&store).unwrap();
+
+        let marker = match record_retirement(agent, Some(&path), RetirementReason::Requested)
+            .await
+            .unwrap()
+        {
+            RetirementOutcome::Retired(marker) => marker,
+            other => panic!("expected retired marker, got {other:?}"),
+        };
+        std::fs::write(store.join(format!("{id}.json.lock")), dead_owner()).unwrap();
+
+        let refused = RetirementAdmission::admit(Some(agent), None, Some(id), false)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), "session_retired");
+        assert_eq!(refused.detail(), serde_json::to_value(&marker).unwrap());
+
+        let mut reopening = RetirementAdmission::admit(Some(agent), Some(&path), None, true)
+            .await
+            .unwrap()
+            .expect("explicit admission");
+        reopening.consume().unwrap();
+        assert_eq!(read_session_retirement(agent, id).unwrap(), None);
+        reopening.rollback().unwrap();
+
+        assert_eq!(
+            read_session_retirement(agent, id).unwrap(),
+            Some(marker.clone())
+        );
+        let takeover = record_retirement(agent, Some(&path), RetirementReason::Takeover)
+            .await
+            .unwrap();
+        match takeover {
+            RetirementOutcome::Retired(found) => assert_eq!(found, marker),
+            other => panic!("expected retired, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_but_live_lock_is_not_reclaimed_and_recovers_after_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = temp.path();
+        let id = "restarted";
+        let path = transcript(agent, id);
+        let store = store_dir(agent);
+        std::fs::create_dir_all(&store).unwrap();
+
+        let held = RetirementAdmission::admit(Some(agent), Some(&path), None, false)
+            .await
+            .unwrap()
+            .expect("admission");
+        let lock_path = store.join(format!("{id}.json.lock"));
+        let old = filetime::FileTime::from_unix_time(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+                - 60,
+            0,
+        );
+        filetime::set_file_mtime(&lock_path, old).unwrap();
+
+        let err = record_retirement(agent, Some(&path), RetirementReason::Takeover)
+            .await
+            .unwrap_err();
+        match err {
+            RetirementWriteError::Fault(fault) => {
+                assert_eq!(fault.code(), "retirement_store_unavailable");
+                assert_eq!(fault.detail()["action"], "check_retirement_store_and_retry");
+            }
+            other => panic!("expected typed fault, got {other:?}"),
+        }
+        held.check(Some(id)).unwrap();
+        assert_eq!(read_session_retirement(agent, id).unwrap(), None);
+        held.release().unwrap();
+
+        let outcome = record_retirement(agent, Some(&path), RetirementReason::Takeover)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, RetirementOutcome::Retired(m) if m.reason == RetirementReason::Takeover)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_legacy_directory_lock_is_reclaimed_only_when_its_owner_is_gone() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = temp.path();
+        let id = "restarted";
+        let store = store_dir(agent);
+        std::fs::create_dir_all(&store).unwrap();
+        let lock = store.join(format!("{id}.json.lock"));
+        let sidecar = store.join(format!("{id}.json.lock.owner"));
+
+        std::fs::create_dir(&lock).unwrap();
+        let (_, start) = crate::schedule::runner_lease::native_identity().unwrap();
+        std::fs::write(
+            &sidecar,
+            serde_json::json!({"pid": std::process::id(), "processStartedAtMs": start, "token": "live"})
+                .to_string(),
+        )
+        .unwrap();
+        let err = RetirementAdmission::admit(Some(agent), None, Some(id), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "retirement_store_unavailable");
+        assert_eq!(err.detail()["action"], "check_retirement_store_and_retry");
+
+        std::fs::write(&sidecar, dead_owner()).unwrap();
+        let admission = RetirementAdmission::admit(Some(agent), None, Some(id), false)
+            .await
+            .unwrap()
+            .expect("dead owner reclaimed");
+        admission.release().unwrap();
+
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_ownerless_directory_from_this_boot_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = temp.path();
+        let id = "restarted";
+        let store = store_dir(agent);
+        std::fs::create_dir_all(&store).unwrap();
+        let lock = store.join(format!("{id}.json.lock"));
+        std::fs::create_dir(&lock).unwrap();
+
+        let err = RetirementAdmission::admit(Some(agent), None, Some(id), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "retirement_store_unavailable");
+        assert_eq!(err.detail()["action"], "check_retirement_store_and_retry");
+
+        let mut names: Vec<String> = std::fs::read_dir(&store)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec![format!("{id}.json.lock")]);
+    }
+
+    #[tokio::test]
+    async fn two_contenders_for_a_dead_owner_both_keep_the_first_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = temp.path();
+        let id = "restarted";
+        let path = transcript(agent, id);
+        let store = store_dir(agent);
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join(format!("{id}.json.lock")), dead_owner()).unwrap();
+
+        let (first, second) = tokio::join!(
+            record_retirement(agent, Some(&path), RetirementReason::Takeover),
+            record_retirement(agent, Some(&path), RetirementReason::Requested),
+        );
+        let first = match first.unwrap() {
+            RetirementOutcome::Retired(m) => m,
+            other => panic!("{other:?}"),
+        };
+        let second = match second.unwrap() {
+            RetirementOutcome::Retired(m) => m,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(first, second);
+        assert_eq!(
+            read_session_retirement(agent, id).unwrap(),
+            Some(first.clone())
+        );
+
+        let mut names: Vec<String> = std::fs::read_dir(&store)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec![format!("{id}.json")]);
+    }
+
+    #[tokio::test]
+    async fn a_lost_lock_refuses_check_consume_and_does_not_release_the_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = temp.path();
+        let id = "restarted";
+        let path = transcript(agent, id);
+        let store = store_dir(agent);
+        std::fs::create_dir_all(&store).unwrap();
+
+        let marker = match record_retirement(agent, Some(&path), RetirementReason::Requested)
+            .await
+            .unwrap()
+        {
+            RetirementOutcome::Retired(m) => m,
+            other => panic!("{other:?}"),
+        };
+        let mut held = RetirementAdmission::admit(Some(agent), Some(&path), None, true)
+            .await
+            .unwrap()
+            .expect("explicit admission");
+
+        let lock_path = store.join(format!("{id}.json.lock"));
+        std::fs::rename(&lock_path, store.join(format!("{id}.json.lock.previous"))).unwrap();
+        let (_, start) = crate::schedule::runner_lease::native_identity().unwrap();
+        let replacement = serde_json::json!({
+            "pid": std::process::id(),
+            "processStartedAtMs": start,
+            "token": "replacement",
+        })
+        .to_string();
+        std::fs::write(&lock_path, &replacement).unwrap();
+
+        let check_err = held.check(Some(id)).unwrap_err();
+        assert!(
+            check_err.contains("retirement_store_unavailable"),
+            "{check_err}"
+        );
+        assert!(
+            check_err.contains("check_retirement_store_and_retry"),
+            "{check_err}"
+        );
+
+        let consume_err = held.consume().unwrap_err();
+        assert_eq!(consume_err.code(), "retirement_store_unavailable");
+        assert_eq!(
+            consume_err.detail()["action"],
+            "check_retirement_store_and_retry"
+        );
+
+        held.rollback().unwrap();
+
+        assert_eq!(read_session_retirement(agent, id).unwrap(), Some(marker));
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), replacement);
     }
 }
