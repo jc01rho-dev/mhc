@@ -34,12 +34,28 @@ pub struct StopAllResult {
     pub unproven: Vec<UnprovenGeneration>,
 }
 
-/// Whether any live generation still claims a session. The public socket reaches only the current generation, so a
-/// superseded one is judged by the session claims it published in `reservations/`, which need no answer from it.
-pub fn any_generation_claims_sessions(paths: &HostDaemonPaths) -> std::io::Result<bool> {
-    Ok(crate::host_generations::read_generation_rows(paths)?
-        .iter()
-        .any(|row| row.sessions > 0))
+/// The occupancy gate of an unforced `stop --all`: every target generation must be PROVEN empty, or the stop refuses.
+///
+/// A published claim proves a generation occupied (`sessions_live`). Nothing proves one empty except the current
+/// generation answering a count of zero through the public socket: claims are best-effort (an open proceeds when its
+/// publication fails, and an unreadable `reservations/` reads as no claims), and a superseded generation cannot be
+/// asked at all. So a superseded generation, or a current one that does not answer, is `sessions_unknown` - never
+/// empty. Only `force` stops what cannot be proven empty.
+pub fn all_generations_occupancy(
+    rows: &[crate::host_generations::HostGenerationRow],
+    current_answered: bool,
+    current_sessions: Option<usize>,
+) -> Option<&'static str> {
+    if rows.iter().any(|row| row.sessions > 0) || current_sessions.unwrap_or(0) > 0 {
+        return Some("sessions_live");
+    }
+    if rows.iter().any(|row| !row.current) {
+        return Some("sessions_unknown");
+    }
+    if !current_answered || current_sessions.is_none() {
+        return (!rows.is_empty()).then_some("sessions_unknown");
+    }
+    None
 }
 
 /// Signals every proven live generation of this endpoint. The caller holds the ensure lock and has already refused an

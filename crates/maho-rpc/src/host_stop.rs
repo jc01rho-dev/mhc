@@ -193,21 +193,14 @@ async fn stop_all_locked(
         }
     };
     let sessions = crate::host_probe::probe_session_count(&options.socket, timeout_ms).await;
-    // senpi `occupancyRefusal`: a listed session refuses, and a host that answered without a count is unknown.
-    if !options.force {
-        let occupied = match sessions {
-            Some(sessions) => (sessions > 0).then_some("sessions_live"),
-            None => host.is_some().then_some("sessions_unknown"),
-        };
-        if let Some(reason) = occupied {
-            return Ok(StopAllHostsOutcome::Refuse { reason });
-        }
-    }
-    // The probes reach only the current generation: a superseded one that still holds sessions refuses the stop too.
-    if !options.force && crate::host_stop_all::any_generation_claims_sessions(paths)? {
-        return Ok(StopAllHostsOutcome::Refuse {
-            reason: "sessions_live",
-        });
+    if !options.force
+        && let Some(reason) = crate::host_stop_all::all_generations_occupancy(
+            &crate::host_generations::read_generation_rows(paths)?,
+            host.is_some(),
+            sessions,
+        )
+    {
+        return Ok(StopAllHostsOutcome::Refuse { reason });
     }
     #[cfg(unix)]
     let signal =
