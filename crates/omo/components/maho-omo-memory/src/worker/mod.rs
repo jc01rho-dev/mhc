@@ -28,6 +28,7 @@ pub mod memory_run_supervisor_ic8_process_groups;
 pub mod model_cost;
 pub mod model_miss;
 pub mod model_preflight;
+pub mod model_resolution_recheck;
 pub mod reflection_spawn_input;
 pub mod registry_fallback;
 pub mod remediation;

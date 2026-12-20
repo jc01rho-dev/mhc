@@ -253,6 +253,37 @@ impl Drop for AbortWakerGuard<'_> {
     }
 }
 
+/// omo `planWithWarmBarrel` catalog half (omo #16731): a plan refused as `model_unavailable` is
+/// confirmed against exactly one live catalog refresh before the refusal stands. The fork's
+/// planner is native Rust, so there is no lazy senpi barrel to warm; only the catalog recheck is
+/// ported. Without a refreshable catalog the planner answers once, unchanged.
+fn plan_with_catalog_recheck(
+    planner: &crate::manager::types::ChildPlanner,
+    spec: &crate::manager::types::ManagerStartSpec,
+    model_catalog: Option<&crate::manager::types::ModelCatalogResolver>,
+) -> Result<ResolvedChildPlan, Box<PlanResolutionError>> {
+    type PlanResult = Result<ResolvedChildPlan, Box<PlanResolutionError>>;
+    let is_model_miss = |result: &PlanResult| {
+        result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.code == PlanResolutionCode::ModelUnavailable)
+    };
+    let Some(resolver) = model_catalog else {
+        return (planner)(spec);
+    };
+    let Some(catalog) = resolver() else {
+        return (planner)(spec);
+    };
+    crate::senpi::recheck_after_catalog_refresh(
+        &mut |_| (planner)(spec),
+        &is_model_miss,
+        Some(catalog.as_ref()),
+        None,
+        None,
+    )
+}
+
 struct Inner {
     store: TaskRecordStore,
     saver: Arc<dyn TaskRecordSaver + Send + Sync>,
@@ -261,6 +292,7 @@ struct Inner {
     cloud_available: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     cloud_offload: CloudOffloadConfig,
     planner: crate::manager::types::ChildPlanner,
+    model_catalog: Option<crate::manager::types::ModelCatalogResolver>,
     config: crate::manager::types::ManagerConfig,
     /// `task.parent_model_fallback`; `false` is the designated-chain-only policy (omo #12010).
     parent_model_fallback: bool,
@@ -636,6 +668,7 @@ impl TaskManager {
                 cloud_available: options.cloud_available,
                 cloud_offload: options.cloud_offload,
                 planner: options.planner,
+                model_catalog: options.model_catalog,
                 cwd: options.cwd,
                 concurrency: Mutex::new(TaskConcurrency::new(options.config.concurrency.clone())),
                 config: options.config,
@@ -1171,7 +1204,11 @@ impl TaskManager {
         };
         let _scope = AdmissionScope(entered.scope);
         let spec = &entered.spec;
-        let plan = match (self.inner.planner)(spec) {
+        let plan = match plan_with_catalog_recheck(
+            &self.inner.planner,
+            spec,
+            self.inner.model_catalog.as_ref(),
+        ) {
             Ok(plan) => plan,
             Err(error) => return StartResult::PlanUnresolved(*error),
         };
@@ -1220,7 +1257,11 @@ impl TaskManager {
         };
         let _scope = AdmissionScope(entered.scope);
         let spec = &entered.spec;
-        let plan = match (self.inner.planner)(spec) {
+        let plan = match plan_with_catalog_recheck(
+            &self.inner.planner,
+            spec,
+            self.inner.model_catalog.as_ref(),
+        ) {
             Ok(plan) => plan,
             Err(error) => return OwnedStartResult::NotStarted(StartResult::PlanUnresolved(*error)),
         };
