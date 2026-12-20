@@ -507,7 +507,9 @@ pub async fn run_set_model(ctx: &EffectCommandContext, command: &Value) -> Value
                 None,
             );
         }
-        if ctx.session.durable_session_id() != expected_durable.unwrap() {
+        if let Some(expected) = expected_durable
+            && ctx.session.durable_session_id() != expected
+        {
             return refuse(
                 id,
                 "set_model",

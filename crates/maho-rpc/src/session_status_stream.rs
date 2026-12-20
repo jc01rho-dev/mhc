@@ -200,17 +200,15 @@ impl SessionStatusStream {
             let previous = self.worktrees.get(&session_id).cloned();
             let same = previous.as_ref().map(|p| p.cwd == cwd).unwrap_or(false);
             let has_previous = previous.is_some();
-            if !same {
-                if has_previous || remember {
-                    self.worktrees.insert(
-                        session_id.clone(),
-                        WorktreeSlot {
-                            cwd: cwd.clone(),
-                            fields: crate::session_worktree::SessionWorktree::default(),
-                            revision: 0,
-                        },
-                    );
-                }
+            if !same && (has_previous || remember) {
+                self.worktrees.insert(
+                    session_id.clone(),
+                    WorktreeSlot {
+                        cwd: cwd.clone(),
+                        fields: crate::session_worktree::SessionWorktree::default(),
+                        revision: 0,
+                    },
+                );
             }
             let key = if has_previous || remember {
                 Some(session_id)
@@ -236,13 +234,12 @@ impl SessionStatusStream {
             obj.remove("worktree");
             obj.remove("branch");
             let fields = locations.get(&cwd).cloned().unwrap_or_default();
-            if let Some(key) = &slot_keys[index] {
-                if let Some(slot) = self.worktrees.get_mut(key) {
-                    if slot.revision < revision {
-                        slot.revision = revision;
-                        slot.fields = fields.clone();
-                    }
-                }
+            if let Some(key) = &slot_keys[index]
+                && let Some(slot) = self.worktrees.get_mut(key)
+                && slot.revision < revision
+            {
+                slot.revision = revision;
+                slot.fields = fields.clone();
             }
             if let Some(w) = &fields.worktree {
                 obj.insert("worktree".into(), serde_json::Value::String(w.clone()));
@@ -619,14 +616,14 @@ impl SessionStatusStream {
             record.insert("lastEffect".into(), last_effect);
         }
         // senpi#8879: status deltas carry the last observation for that session and cwd.
-        if let Some(observed) = self.worktrees.get(session_id) {
-            if observed.cwd == view.entry.cwd {
-                if let Some(w) = &observed.fields.worktree {
-                    record.insert("worktree".into(), w.clone().into());
-                }
-                if let Some(b) = &observed.fields.branch {
-                    record.insert("branch".into(), b.clone().into());
-                }
+        if let Some(observed) = self.worktrees.get(session_id)
+            && observed.cwd == view.entry.cwd
+        {
+            if let Some(w) = &observed.fields.worktree {
+                record.insert("worktree".into(), w.clone().into());
+            }
+            if let Some(b) = &observed.fields.branch {
+                record.insert("branch".into(), b.clone().into());
             }
         }
         record.insert("lastChange".into(), change);

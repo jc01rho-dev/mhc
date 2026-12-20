@@ -85,7 +85,7 @@ pub fn answer_subscribe_sessions(
             },
         )
     };
-    if full(&stream) {
+    if full(stream) {
         return limit();
     }
     let options = match crate::session_status_subscriptions::parse_subscription(command) {
@@ -101,7 +101,7 @@ pub fn answer_subscribe_sessions(
         }
     };
     stream.prepare_snapshot(source, &options);
-    if full(&stream) {
+    if full(stream) {
         return limit();
     }
     let subscribed = stream.subscribe(source, delivery, connection_id, options);

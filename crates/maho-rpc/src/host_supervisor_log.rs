@@ -266,11 +266,11 @@ mod tests {
             at_line_start: true,
         };
         let prefix = || "P ".to_owned();
-        let out = prefix_lines("a\nb", &prefix, &mut state);
+        let out = prefix_lines("a\nb", prefix, &mut state);
         assert_eq!(out, "P a\nP b");
         assert!(!state.at_line_start);
         // next call carries the mid-line state
-        let out2 = prefix_lines("c\n", &prefix, &mut state);
+        let out2 = prefix_lines("c\n", prefix, &mut state);
         assert_eq!(out2, "c\n");
         assert!(state.at_line_start);
     }
@@ -281,7 +281,7 @@ mod tests {
             at_line_start: true,
         };
         let prefix = || "P ".to_owned();
-        assert_eq!(prefix_lines("", &prefix, &mut state), "");
+        assert_eq!(prefix_lines("", prefix, &mut state), "");
         assert!(state.at_line_start);
     }
 

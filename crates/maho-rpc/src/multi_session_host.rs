@@ -4873,6 +4873,7 @@ impl HostCore {
             .then(|| entry.profile.session_env.clone())
             .flatten()
     }
+    #[allow(clippy::too_many_arguments)]
     async fn open_admitted(
         &self,
         connection: Option<&str>,
@@ -5334,6 +5335,7 @@ impl HostCore {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
     async fn open_worker_session(
         &self,
         workers: &std::sync::Arc<crate::worker_session_registry::WorkerSessionRegistry>,
@@ -10285,7 +10287,7 @@ mod handoff_tests {
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(created, [persisted.clone()]);
+        assert_eq!(created, std::slice::from_ref(&persisted));
     }
     // senpi session-router-routing.ts `find_session` (senpi#6429): the router answers a durable-id lookup from its own
     // agent directory, with no session involved, refuses a request without the id, and advertises the capability.

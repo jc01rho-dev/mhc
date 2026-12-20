@@ -280,7 +280,7 @@ impl RpcRealtime {
     /// before it is delivered (senpi `onEvent`).
     fn deliver(&self, id: u64, event: &RealtimeEvent) -> (bool, Option<ActiveRealtime>) {
         let mut state = lock(&self.state);
-        if !state.active.as_ref().is_some_and(|active| active.id == id) {
+        if state.active.as_ref().is_none_or(|active| active.id != id) {
             return (false, None);
         }
         if matches!(event, RealtimeEvent::Closed { .. }) {
