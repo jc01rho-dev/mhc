@@ -1268,8 +1268,16 @@ async fn sends_max_tokens_for_built_in_and_custom_deep_seek_api_models() {
 
 #[tokio::test]
 async fn sends_max_tokens_for_z_ai_completions_models() {
-    for id in ["glm-5-turbo", "glm-5.2", "glm-5.3"] {
-        let model = catalog_model("zai", id);
+    let cases: Vec<maho_ai::types::Model> =
+        maho_ai::models_generated::get_builtin_provider_models("zai")
+            .expect("zai models")
+            .into_iter()
+            .filter(|model| model.api == "openai-completions")
+            .cloned()
+            .collect();
+    assert!(!cases.is_empty());
+    for model in cases {
+        let id = model.id.clone();
         assert_eq!(
             model
                 .compat

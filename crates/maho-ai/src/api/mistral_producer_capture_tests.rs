@@ -17,10 +17,26 @@ use crate::utils::capture_test_server::{
 
 const STRING_ARGUMENTS: [&str; 2] = [r#"{ "text": "#, r#""a\tb" }"#];
 
+/// senpi `catalogModel("mistral", "mistral-conversations")` pinned to the recording: the recorded
+/// bytes carry the model id and the usage cost, so both stay as recorded while the rest of the row
+/// comes from whichever Mistral model the catalog currently ships.
 fn catalog_model() -> Model {
-    crate::models_generated::get_builtin_model("mistral", "codestral-latest")
-        .expect("codestral-latest")
-        .clone()
+    let mut model = crate::models_generated::get_builtin_provider_models("mistral")
+        .expect("mistral models")
+        .into_iter()
+        .filter(|model| model.api == "mistral-conversations" && model.deprecated != Some(true))
+        .min_by(|a, b| a.id.cmp(&b.id))
+        .expect("a current mistral-conversations model")
+        .clone();
+    model.id = "devstral-medium-latest".to_owned();
+    model.cost.input = 0.4;
+    model.cost.output = 2.0;
+    model.cost.cache_read = 0.04;
+    model.cost.cache_write = 0.0;
+    model.cost.tiers = None;
+    model.cost.effective_rates = None;
+    model.cost.unknown = None;
+    model
 }
 
 fn chunk(model_id: &str, delta: Value, finish_reason: Option<&str>) -> Value {
