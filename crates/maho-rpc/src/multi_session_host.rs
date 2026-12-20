@@ -2337,6 +2337,7 @@ impl HostCore {
                     let other = release.other_attachments(&session_id);
                     Some(crate::session_move_commands::HostedOpenSession {
                         path,
+                        session_id,
                         self_count: attachments.saturating_sub(other),
                         other_count: other,
                     })

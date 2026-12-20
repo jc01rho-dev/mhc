@@ -530,7 +530,9 @@ impl From<&str> for MoveError {
 /// (`self` = the asking client's attachments, `other` = anyone else's).
 #[derive(Clone, Debug)]
 pub struct HostedOpenSession {
+    /// The sessions this host has open: each one's file and registry id (senpi#8900).
     pub path: String,
+    pub session_id: String,
     pub self_count: u64,
     pub other_count: u64,
 }
@@ -1069,6 +1071,7 @@ mod tests {
     async fn session_open_here_carries_holders() {
         let hosted = vec![HostedOpenSession {
             path: "/tmp/s.jsonl".to_owned(),
+            session_id: "sid-1".to_owned(),
             self_count: 1,
             other_count: 0,
         }];
