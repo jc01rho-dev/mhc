@@ -10,8 +10,13 @@
 //! derived only from the messages themselves, at fixed positions, so every request extends the
 //! previous one unchanged and the provider's cache prefix stays valid.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
+use maho_agent::harness::messages::{CustomMessageContent, custom_agent_message_to_llm};
+use maho_agent::types::{AgentMessage, CustomAgentMessage};
+use maho_ai::types::{ContentBlock, Message, ToolResultMessage, UserContent, UserMessage};
+use maho_ai::utils::drop_failed_assistant_turns::drop_failed_assistant_turns_owned;
 use serde_json::Value;
 
 use crate::reply_language_reading::{
@@ -93,8 +98,11 @@ struct ReplyLanguageState {
 }
 
 fn advance(state: ReplyLanguageState, content: &Value) -> ReplyLanguageState {
-    let text = text_of(content);
-    if let Some(noted) = noted_reply_language(&text) {
+    advance_text(state, &text_of(content))
+}
+
+fn advance_text(state: ReplyLanguageState, text: &str) -> ReplyLanguageState {
+    if let Some(noted) = noted_reply_language(text) {
         return if noted.requested {
             ReplyLanguageState {
                 requested: Some(noted.language),
@@ -107,25 +115,29 @@ fn advance(state: ReplyLanguageState, content: &Value) -> ReplyLanguageState {
             }
         };
     }
-    let written = match read_reply_language(&text) {
+    let written = match read_reply_language(text) {
         ReplyLanguageReading::None => state.written,
         ReplyLanguageReading::Latin => None,
         ReplyLanguageReading::Language(language) => Some(language),
     };
     ReplyLanguageState {
-        requested: read_reply_language_request(&text).or(state.requested),
+        requested: read_reply_language_request(text).or(state.requested),
         written,
     }
 }
 
 fn summary_state(message: &Value) -> ReplyLanguageState {
-    let recorded = recorded_reply_language(
+    recorded_state(
         message.get("userLanguage").and_then(Value::as_str),
         message
             .get("userLanguageRequested")
             .and_then(Value::as_bool),
-    );
-    let Some(recorded) = recorded else {
+    )
+}
+
+/// The state a compaction summary's recorded reply language sets, from its JSON or typed fields.
+fn recorded_state(language: Option<&str>, requested: Option<bool>) -> ReplyLanguageState {
+    let Some(recorded) = recorded_reply_language(language, requested) else {
         return ReplyLanguageState::default();
     };
     if recorded.requested {
@@ -285,6 +297,187 @@ pub fn insert_reply_language_notes(messages: Vec<Value>) -> Vec<Value> {
         pending = 0;
     }
     result.unwrap_or(messages)
+}
+
+/// `text_of` over typed content blocks: each block's text (none for a non-text block), joined by
+/// newlines as the JSON `content` array reads.
+fn blocks_text(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text(text) => text.text.as_str(),
+            _ => "",
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `text_of(blocks).chars().count()` without joining the text.
+fn blocks_chars(blocks: &[ContentBlock]) -> usize {
+    let texts: usize = blocks
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text(text) => text.text.chars().count(),
+            _ => 0,
+        })
+        .sum();
+    texts + blocks.len().saturating_sub(1)
+}
+
+fn user_text(content: &UserContent) -> Cow<'_, str> {
+    match content {
+        UserContent::Text(text) => Cow::Borrowed(text.as_str()),
+        UserContent::Blocks(blocks) => Cow::Owned(blocks_text(blocks)),
+    }
+}
+
+/// `!tool_result_user_words(message).is_empty()` over the typed tool result's `details`.
+fn typed_has_user_words(result: &ToolResultMessage) -> bool {
+    result
+        .details
+        .as_ref()
+        .and_then(|details| details.get("userWords"))
+        .and_then(Value::as_array)
+        .is_some_and(|words| {
+            words.iter().any(|word| {
+                word.get("label").is_some_and(Value::is_string)
+                    && word.get("text").is_some_and(Value::is_string)
+            })
+        })
+}
+
+/// `harness_text_length` over a typed agent message.
+fn typed_harness_text_length(message: &AgentMessage) -> usize {
+    match message {
+        AgentMessage::Llm(Message::ToolResult(result)) => blocks_chars(&result.content),
+        AgentMessage::Custom(CustomAgentMessage::Custom(custom)) => match &custom.content {
+            CustomMessageContent::Text(text) => text.chars().count(),
+            CustomMessageContent::Blocks(blocks) => blocks_chars(blocks),
+        },
+        AgentMessage::Custom(CustomAgentMessage::BashExecution(bash)) => {
+            if bash.exclude_from_context == Some(true) {
+                0
+            } else {
+                bash.command.chars().count() + bash.output.chars().count()
+            }
+        }
+        AgentMessage::Custom(CustomAgentMessage::BranchSummary(branch)) => {
+            branch.summary.chars().count()
+        }
+        AgentMessage::Llm(_) | AgentMessage::Custom(CustomAgentMessage::CompactionSummary(_)) => 0,
+    }
+}
+
+/// The positions `insert_reply_language_notes` puts a note after, read from the typed agent
+/// messages, so the typed transport conversion inserts exactly the notes the JSON `convert_to_llm`
+/// does.
+fn typed_note_positions(messages: &[AgentMessage]) -> Vec<(usize, ReplyLanguage)> {
+    let mut state = ReplyLanguageState::default();
+    let mut pending = 0usize;
+    let mut run_has_user_words = false;
+    let mut positions = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if !matches!(message, AgentMessage::Llm(Message::ToolResult(_))) {
+            run_has_user_words = false;
+        }
+        match message {
+            AgentMessage::Llm(Message::User(user)) => {
+                state = advance_text(state, &user_text(&user.content));
+                pending = 0;
+                continue;
+            }
+            AgentMessage::Custom(CustomAgentMessage::CompactionSummary(summary)) => {
+                state = recorded_state(
+                    summary.user_language.as_deref(),
+                    summary.user_language_requested,
+                );
+                pending = 0;
+                continue;
+            }
+            AgentMessage::Llm(Message::ToolResult(result)) if typed_has_user_words(result) => {
+                run_has_user_words = true;
+                pending = 0;
+                continue;
+            }
+            _ => {}
+        }
+        pending += typed_harness_text_length(message);
+        let Some(language) = current(&state) else {
+            continue;
+        };
+        if !matches!(message, AgentMessage::Llm(Message::ToolResult(_))) || run_has_user_words {
+            continue;
+        }
+        let next_is_assistant_or_end = messages
+            .get(index + 1)
+            .is_none_or(|next| matches!(next, AgentMessage::Llm(Message::Assistant(_))));
+        if pending < REPLY_LANGUAGE_NOTE_MIN_CHARS || !next_is_assistant_or_end {
+            continue;
+        }
+        positions.push((index, language));
+        pending = 0;
+    }
+    positions
+}
+
+/// The reply-language notes the typed transport conversion inserts, by message index, read from the
+/// typed messages; `None` when there are none, so the caller runs the harness conversion untouched.
+pub struct ReplyLanguageEdits {
+    notes: Vec<(usize, ReplyLanguage)>,
+}
+
+pub fn reply_language_edits(messages: &[AgentMessage]) -> Option<ReplyLanguageEdits> {
+    let notes = typed_note_positions(messages);
+    (!notes.is_empty()).then_some(ReplyLanguageEdits { notes })
+}
+
+/// The harness `convert_to_llm` with `edits` applied: each message is projected (or moved) once and
+/// each note follows the tool result it was placed after, before the failed-turn filter, as in the
+/// JSON path. A typed tool result carries no request-local provenance, so its note is a plain user
+/// turn stamped with the tool result's timestamp.
+// PERF-DIVERGENCE(senpi coding-agent messages.ts): upstream maps the message objects; the port
+// projects each typed message once instead of copying the transcript to insert the notes first.
+pub fn convert_to_llm_with_reply_language(
+    messages: impl IntoIterator<Item = Cow<'_, AgentMessage>>,
+    edits: ReplyLanguageEdits,
+) -> Vec<Message> {
+    let mut notes = edits.notes.into_iter().peekable();
+    let mut converted = Vec::new();
+    for (index, message) in messages.into_iter().enumerate() {
+        let timestamp = match &*message {
+            AgentMessage::Llm(Message::ToolResult(tool_result)) => tool_result.timestamp,
+            _ => 0,
+        };
+        converted.extend(agent_message_to_llm(message));
+        if let Some((_, language)) = notes.next_if(|(position, _)| *position == index) {
+            converted.push(Message::User(UserMessage {
+                content: UserContent::Blocks(vec![ContentBlock::text(reply_language_note(
+                    &language.language,
+                    language.requested,
+                ))]),
+                timestamp,
+                client_message_id: None,
+            }));
+        }
+    }
+    drop_failed_assistant_turns_owned(converted)
+}
+
+/// One message's projection in the harness `convert_to_llm`: `None` for an excluded bash run.
+fn agent_message_to_llm(message: Cow<'_, AgentMessage>) -> Option<Message> {
+    match message {
+        Cow::Owned(AgentMessage::Llm(message)) => Some(message),
+        Cow::Borrowed(AgentMessage::Llm(message)) => Some(message.clone()),
+        Cow::Owned(AgentMessage::Custom(custom)) => custom_to_llm(&custom),
+        Cow::Borrowed(AgentMessage::Custom(custom)) => custom_to_llm(custom),
+    }
+}
+
+fn custom_to_llm(custom: &CustomAgentMessage) -> Option<Message> {
+    match custom {
+        CustomAgentMessage::BashExecution(bash) if bash.exclude_from_context == Some(true) => None,
+        custom => Some(custom_agent_message_to_llm(custom)),
+    }
 }
 
 #[cfg(test)]
