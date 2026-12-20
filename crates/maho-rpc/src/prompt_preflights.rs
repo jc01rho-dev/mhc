@@ -40,7 +40,7 @@ type Abandon = Box<dyn FnOnce() + Send + Sync>;
 /// clients before it can park the session (senpi#8061, senpi `PromptPreflights`).
 #[derive(Default)]
 pub struct PromptPreflights {
-    open: Mutex<BTreeMap<u64, Abandon>>,
+    open: Mutex<BTreeMap<u64, (Option<f64>, Abandon)>>,
     next: AtomicU64,
 }
 
@@ -76,7 +76,7 @@ impl PromptPreflights {
         self.open
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, entry);
+            .insert(id, (None, entry));
         PreflightTicket {
             preflights: Arc::clone(self),
             id,
@@ -103,7 +103,28 @@ impl PromptPreflights {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         // The closures run with no registry lock held: one answers its client, which may read this registry again.
-        for (_, abandon) in open {
+        for (_, (_, abandon)) in open {
+            abandon();
+        }
+    }
+
+    /// senpi#8514: stamps each unanswered preflight with the first pass that saw it, and abandons
+    /// those `overdue` judges overdue from that stamp. Closures run with no registry lock held.
+    pub fn abandon_overdue(&self, now: f64, overdue: impl Fn(f64) -> bool) {
+        let due = {
+            let mut open = self
+                .open
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ids: Vec<u64> = open
+                .iter_mut()
+                .filter_map(|(id, (seen, _))| overdue(*seen.get_or_insert(now)).then_some(*id))
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| open.remove(&id))
+                .collect::<Vec<_>>()
+        };
+        for (_, abandon) in due {
             abandon();
         }
     }

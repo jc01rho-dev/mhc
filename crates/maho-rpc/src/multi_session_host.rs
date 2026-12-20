@@ -248,6 +248,9 @@ pub struct HostCore {
     /// Sessions a drain has already claimed, so a later sweep never parks one twice.
     handoff_closed: std::sync::Mutex<std::collections::BTreeSet<String>>,
     drain_held_sessions: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Idle sessions whose late turn input was refused past grace; parked on the next drain pass
+    /// even while an open in flight holds other parks back (senpi `refusedParks`, senpi#8514).
+    refused_parks: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// In-flight parks, so the drain exit waits for them (senpi `handoffParks`).
     handoff_parks: std::sync::atomic::AtomicUsize,
     /// Set when the host runs every session in its own worker process (senpi `createHostCore` selects
@@ -494,6 +497,7 @@ impl HostCore {
             drain: std::sync::Mutex::new(crate::session_command_router::HandoffDrain::default()),
             handoff_closed: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             drain_held_sessions: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            refused_parks: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             handoff_parks: std::sync::atomic::AtomicUsize::new(0),
             workers: None,
             warm: None,
@@ -1526,6 +1530,10 @@ impl HostCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(session_id);
+        self.refused_parks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
         self.telemetry_states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1538,20 +1546,32 @@ impl HostCore {
     }
     /// Starts the drain this host parks itself with (senpi `SessionCommandRouter.beginDrain`).
     pub async fn begin_drain(self: &std::sync::Arc<Self>) {
-        self.begin_drain_with_grace(crate::host_lifecycle::resolve_handoff_grace_ms(
-            &std::env::vars().collect(),
-        ))
+        let env = std::env::vars().collect();
+        self.begin_drain_with_policy(
+            crate::host_lifecycle::resolve_handoff_grace_ms(&env),
+            Some(crate::host_lifecycle::resolve_handoff_retire_ms(&env)),
+        )
         .await;
     }
     /// [`HostCore::begin_drain`] with the handoff grace the supervisor hands this child (senpi#8061): the drain's
     /// preflight deadline and the supervisor's overdue alarm read the same budget.
     pub async fn begin_drain_with_grace(self: &std::sync::Arc<Self>, grace_ms: f64) {
+        self.begin_drain_with_policy(grace_ms, None).await;
+    }
+    pub async fn begin_drain_with_policy(
+        self: &std::sync::Arc<Self>,
+        grace_ms: f64,
+        retire_ms: Option<f64>,
+    ) {
         {
             let mut drain = self
                 .drain
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             drain.set_grace_ms(grace_ms);
+            if let Some(retire_ms) = retire_ms {
+                drain.set_retire_ms(retire_ms);
+            }
             drain.begin();
         }
         if let Some(parks) = self.parks.get() {
@@ -1592,14 +1612,14 @@ impl HostCore {
     /// senpi#8061). The prompt is cancelled before its turn starts, answers `handoff_preflight_expired`, and its
     /// session parks on a later pass. A prompt whose turn already started is settled, so it is never cut short.
     fn abandon_overdue_preflights(&self, now: f64) {
-        let overdue = self
+        let Some((retiring, grace)) = self
             .drain
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .preflight_overdue(now);
-        if !overdue {
+            .preflight_overdue_check(now)
+        else {
             return;
-        }
+        };
         let preflights = self
             .preflights
             .lock()
@@ -1608,8 +1628,35 @@ impl HostCore {
             .cloned()
             .collect::<Vec<_>>();
         for preflights in preflights {
-            preflights.abandon_all();
+            preflights.abandon_overdue(now, |since| retiring || now - since >= grace);
         }
+    }
+    async fn session_handoff_busy(&self, handle: &str) -> bool {
+        match &self.workers {
+            Some(workers) => workers
+                .worker(handle)
+                .is_some_and(|worker| worker.handoff_busy()),
+            None => {
+                let registry = self.registry.lock().await;
+                registry
+                    .get(handle)
+                    .and_then(|entry| entry.runtime.as_ref())
+                    .is_some_and(|runtime| {
+                        crate::handoff_activity::is_handoff_busy(
+                            runtime.session().activity_snapshot(),
+                        )
+                    })
+            }
+        }
+    }
+    async fn late_input_parkable(&self, handle: &str) -> bool {
+        self.has_session(handle).await
+            && !self
+                .handoff_closed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(handle)
+            && !self.session_handoff_busy(handle).await
     }
     /// One drain pass (senpi `sweepDrain`): park every open session whose work has settled, then
     /// report whether the host holds nothing and the generation may leave. A busy accepted open
@@ -1640,8 +1687,13 @@ impl HostCore {
             let unattended = crate::session_drain_hold::unattended_turn_targets(&rows, &held);
             (active_open, open, unattended)
         };
-        if !active_open {
-            if !unattended.is_empty() {
+        let refused = self
+            .refused_parks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !active_open || !refused.is_empty() {
+            if !active_open && !unattended.is_empty() {
                 let mut sessions = Vec::new();
                 {
                     let registry = self.registry.lock().await;
@@ -1665,6 +1717,9 @@ impl HostCore {
                 }
             }
             for handle in &open {
+                if active_open && !refused.contains(handle) {
+                    continue;
+                }
                 if self
                     .handoff_closed
                     .lock()
@@ -1679,23 +1734,7 @@ impl HostCore {
                 if self.pending_preflight_count(handle) > 0 {
                     continue;
                 }
-                let busy = match &self.workers {
-                    Some(workers) => workers
-                        .worker(handle)
-                        .is_some_and(|worker| worker.handoff_busy()),
-                    None => {
-                        let registry = self.registry.lock().await;
-                        registry
-                            .get(handle)
-                            .and_then(|entry| entry.runtime.as_ref())
-                            .is_some_and(|runtime| {
-                                crate::handoff_activity::is_handoff_busy(
-                                    runtime.session().activity_snapshot(),
-                                )
-                            })
-                    }
-                };
-                if busy {
+                if self.session_handoff_busy(handle).await {
                     continue;
                 }
                 self.handoff_closed
@@ -1717,6 +1756,15 @@ impl HostCore {
                             .remove(&handle);
                     }
                 });
+            }
+            if !refused.is_empty() {
+                let mut pending = self
+                    .refused_parks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for handle in &refused {
+                    pending.remove(handle);
+                }
             }
         }
         let size = self.session_count().await;
@@ -2506,6 +2554,37 @@ impl HostCore {
                 );
                 return Ok(());
             }
+        }
+        // senpi#8514: a generation past its handoff grace starts no new turn on an idle session;
+        // refuse before recording anything and let the drain pass park it (even during an open).
+        if matches!(
+            command.body,
+            crate::rpc_types::RpcCommandBody::Prompt { .. }
+        ) && let Some(session_id) = command.session_id.as_deref()
+            && self
+                .drain
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .past_grace(crate::connection_handler::now_ms())
+            && self.late_input_parkable(session_id).await
+        {
+            self.refused_parks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(session_id.to_owned());
+            let core = std::sync::Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = core.drain_sweep().await;
+            });
+            self.respond_record(
+                connection,
+                session_id,
+                crate::prompt_preflights::preflight_abandoned_response(
+                    command.id.as_deref(),
+                    Some(session_id),
+                ),
+            );
+            return Ok(());
         }
         // senpi#8345: a handover refuses nothing; its successor takes the new connections, and this host keeps
         // serving the sessions it still runs until they settle.

@@ -27954,6 +27954,87 @@ async fn an_abandoned_preflight_never_starts_its_turn_or_writes_the_transcript()
     session.dispose().await;
 }
 
+/// senpi#8514 (4a883c8089 + 60470a99d9): an abandoned preflight opening a new epoch records no
+/// lifecycle human input, while a pending input into an open epoch still writes at once.
+#[tokio::test]
+async fn abandoned_preflight_records_no_lifecycle_human_input_while_open_epoch_writes_at_once() {
+    let session = retry_session(
+        vec![maho_ai::providers::faux::faux_assistant_message(
+            "should-never-run",
+            Default::default(),
+        )],
+        0,
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![hung_before_agent_start(
+                &session,
+                Arc::clone(&entered),
+                Arc::clone(&gate),
+            )],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let before_rev = lock(&session.lifecycle).current["humanInputRevision"].clone();
+    let before_entries = session.with_session_manager(|manager| manager.entries().len());
+
+    let controller = maho_ai::utils::abort::AbortController::new();
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    let prompt_session = session.clone();
+    let signal = controller.signal();
+    let prompt_task = tokio::spawn(async move {
+        prompt_session
+            .prompt(
+                "stalled",
+                PromptOptions {
+                    preflight_abort: Some(signal),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_wait)
+        .await
+        .expect("before_agent_start entered");
+    controller.abort(None);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), prompt_task)
+        .await
+        .expect("abandoned prompt must settle")
+        .expect("join");
+    gate.notify_one();
+    assert_eq!(result, Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned()));
+    assert_eq!(
+        lock(&session.lifecycle).current["humanInputRevision"],
+        before_rev,
+        "abandoned preflight must not bump humanInputRevision"
+    );
+    assert_eq!(
+        session.with_session_manager(|manager| manager.entries().len()),
+        before_entries,
+        "abandoned preflight must write no lifecycle entry"
+    );
+
+    // Open epoch (run active): human input writes immediately even when backed by a pending outcome.
+    {
+        let mut ledger = lock(&session.lifecycle);
+        ledger.run_active = true;
+        assert!(ledger.writes_human_input_at_once());
+    }
+    let open_outcome = crate::pending_human_input::HumanInputOutcome::default();
+    session.human_input_admitted_pending(HumanInputKind::Prompt, Some(&open_outcome));
+    assert_eq!(
+        lock(&session.lifecycle).current["humanInputRevision"].as_u64(),
+        Some(1),
+        "open epoch input writes immediately without waiting for settle"
+    );
+    session.dispose().await;
+}
+
 /// The same abandonment released *after* the hung step resolves still never starts the turn: the
 /// check after the await the preflight could not leave is what stops the write (#8062).
 #[tokio::test]

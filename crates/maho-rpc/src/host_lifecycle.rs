@@ -4,6 +4,7 @@ pub const HOST_COLD_START_ENV: &str = "SENPI_RPC_HOST_COLD_START";
 pub const HOST_IDLE_EXIT_MS_ENV: &str = "SENPI_RPC_HOST_IDLE_EXIT_MS";
 pub const DEFAULT_HOST_IDLE_EXIT_MS: f64 = 900000.;
 pub const HANDOFF_GRACE_MS_ENV: &str = "SENPI_RPC_HANDOFF_GRACE_MS";
+pub const HANDOFF_RETIRE_MS_ENV: &str = "SENPI_RPC_HANDOFF_RETIRE_MS";
 pub const DEFAULT_HANDOFF_GRACE_MS: f64 = 600000.;
 pub use crate::host_launch_spec::HostLifecyclePolicyInput;
 // The launch surface lives in its own module (senpi host-lifecycle-launch.ts); re-exported at its original home.
@@ -1452,6 +1453,10 @@ pub fn parse_idle_exit_ms(value: Option<&str>) -> Option<f64> {
 pub fn resolve_handoff_grace_ms(env: &HashMap<String, String>) -> f64 {
     parse_idle_exit_ms(env.get(HANDOFF_GRACE_MS_ENV).map(String::as_str))
         .unwrap_or(DEFAULT_HANDOFF_GRACE_MS)
+}
+pub fn resolve_handoff_retire_ms(env: &HashMap<String, String>) -> f64 {
+    parse_idle_exit_ms(env.get(HANDOFF_RETIRE_MS_ENV).map(String::as_str))
+        .unwrap_or(3. * resolve_handoff_grace_ms(env))
 }
 /// Installs the supervisor's process signals (senpi `registerSupervisorSignals`): SIGTERM/SIGHUP
 /// shut the supervisor down (143/129) and SIGUSR1 drains this generation into its successor. The

@@ -8015,9 +8015,43 @@ impl AgentSession {
     }
 
     fn human_input_admitted(&self, kind: HumanInputKind) {
-        self.lifecycle_human_pending.store(true, Ordering::SeqCst);
+        self.human_input_admitted_pending(kind, None);
+    }
+
+    fn human_input_admitted_pending(
+        &self,
+        kind: HumanInputKind,
+        pending: Option<&crate::pending_human_input::HumanInputOutcome>,
+    ) {
         let now = chrono::Utc::now().to_rfc3339();
-        lock(&self.lifecycle).human_input(&now, |record| self.persist_lifecycle_record(record));
+        match pending {
+            None => {
+                self.lifecycle_human_pending.store(true, Ordering::SeqCst);
+                lock(&self.lifecycle)
+                    .human_input(&now, |record| self.persist_lifecycle_record(record));
+            }
+            Some(pending) => {
+                let mut ledger = lock(&self.lifecycle);
+                if ledger.writes_human_input_at_once() {
+                    self.lifecycle_human_pending.store(true, Ordering::SeqCst);
+                    ledger.human_input(&now, |record| self.persist_lifecycle_record(record));
+                } else {
+                    drop(ledger);
+                    let weak = Arc::downgrade(&self.inner);
+                    pending.on_settled(move |kept| {
+                        if let (true, Some(inner)) = (kept, weak.upgrade()) {
+                            let session = AgentSession { inner };
+                            session
+                                .lifecycle_human_pending
+                                .store(true, Ordering::SeqCst);
+                            lock(&session.lifecycle).human_input(&now, |record| {
+                                session.persist_lifecycle_record(record)
+                            });
+                        }
+                    });
+                }
+            }
+        }
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
@@ -8717,8 +8751,18 @@ impl AgentSession {
             text.starts_with('/'),
             options.source == Some(InputSource::Extension),
         ));
-        if is_human_input(options.source) && !options.human_input_reported {
-            self.human_input_admitted(prompt_kind(&options));
+        let reported_human = is_human_input(options.source) && !options.human_input_reported;
+        let outcome = (reported_human && options.preflight_abort.is_some())
+            .then(|| Arc::new(crate::pending_human_input::HumanInputOutcome::default()));
+        if reported_human {
+            self.human_input_admitted_pending(prompt_kind(&options), outcome.as_deref());
+        }
+        if let (Some(outcome), Some(signal)) = (&outcome, options.preflight_abort.as_ref()) {
+            let withdrawn = Arc::clone(outcome);
+            let _ = signal.add_abort_listener(move |_| withdrawn.settle(false));
+            if signal.aborted() {
+                outcome.settle(false);
+            }
         }
         options.human_input_reported = true;
         if options
@@ -8748,6 +8792,9 @@ impl AgentSession {
                 .map(|h| h.key)
                 .collect::<Vec<_>>();
             hold.release(&keys, crate::engine_turn_hold::HoldReleaseCause::Input)?;
+            if let Some(outcome) = &outcome {
+                outcome.settle(true);
+            }
             return Ok(PromptDisposition::Queued);
         }
         // Preparation runs before prompt admission locks; a held command may itself submit input.
@@ -8773,6 +8820,7 @@ impl AgentSession {
         }
         let admission = self.engine_admission_hook(options.prompt_admitted.take());
         let accepted_hold = input_hold.clone();
+        let accepted_outcome = outcome.clone();
         let queued_held_messages = options.held_messages.clone();
         let queued_held_ids = options.held_input_ids.clone();
         let queued_session = self.clone();
@@ -8784,6 +8832,9 @@ impl AgentSession {
                 for message in &queued_held_messages {
                     queued_session.agent.steer(message.clone());
                 }
+            }
+            if let Some(outcome) = &accepted_outcome {
+                outcome.settle(true);
             }
             accepted_hold.accepted();
             admission(disposition);
@@ -8805,6 +8856,9 @@ impl AgentSession {
         self.prompts_in_flight.fetch_sub(1, Ordering::SeqCst);
         // No await unless a release is pending: settling must not delay a prompt's completion.
         self.settle_input_release().await;
+        if let Some(outcome) = &outcome {
+            outcome.settle(true);
+        }
         input_hold.end();
         result
     }
