@@ -25,6 +25,7 @@ pub const EVENT_PROPERTY_ALLOWLISTS: &[(&str, &[&str])] = &[
             "session_role",
             "signed_in_provider_count",
             "timezone",
+            "utc_offset_minutes",
         ],
     ),
     (
@@ -389,6 +390,7 @@ pub fn omo_native_event_schemas() -> serde_json::Value {
                             | "fresh_usd"
                             | "next_reply_usd"
                             | "saving_usd"
+                            | "utc_offset_minutes"
                     )
                 {
                     "number"

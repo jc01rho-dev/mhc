@@ -38,6 +38,7 @@ pub mod otlp;
 pub mod otlp_events;
 pub mod otlp_projection;
 mod otlp_runtime;
+pub mod otlp_value_list;
 pub mod parallelism_schema;
 pub mod pinned_model_ids;
 #[allow(dead_code)]
