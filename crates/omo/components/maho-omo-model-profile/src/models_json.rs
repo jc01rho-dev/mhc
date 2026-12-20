@@ -57,6 +57,27 @@ pub fn release_models_json(agent_dir: &Path) {
         .remove(&agent_dir.join("models.json"));
 }
 
+/// Upstream `try { ... } finally { releaseModelsJson(agentDir) }`: held while a profile query owns
+/// the parse, so the release also runs when the owner is cancelled and its future dropped
+/// mid-await.
+pub struct ModelsJsonRelease {
+    agent_dir: PathBuf,
+}
+
+impl ModelsJsonRelease {
+    pub fn new(agent_dir: &Path) -> Self {
+        Self {
+            agent_dir: agent_dir.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for ModelsJsonRelease {
+    fn drop(&mut self) {
+        release_models_json(&self.agent_dir);
+    }
+}
+
 /// Upstream `fileStamp`: `None` when the file cannot be statted.
 fn file_stamp(path: &Path) -> Option<FileStamp> {
     let metadata = std::fs::metadata(path).ok()?;
