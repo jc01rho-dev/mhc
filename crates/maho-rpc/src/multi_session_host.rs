@@ -10257,9 +10257,22 @@ mod handoff_tests {
         let inboxes = temp.path().join("inboxes");
         let mut registered = Vec::new();
         for handle in [&memory_only, &persisted] {
-            let registration = runtime_of(&core, handle)
-                .await
-                .session()
+            let session = runtime_of(&core, handle).await.session().clone();
+            // A first extension generation (`pi.session`) comes with an extension runner, as the sdk binds one.
+            let ui = std::sync::Arc::new(crate::connection_handler::RpcExtensionUi::new(
+                std::sync::Arc::new(|_| {}),
+                Default::default(),
+                Default::default(),
+                Vec::new(),
+            ));
+            let runner = maho_ext_host::ExtensionRunner::new(
+                Vec::new(),
+                Default::default(),
+                Default::default(),
+                session.extension_context(ui),
+            );
+            session.set_extension_runner(runner).await;
+            let registration = session
                 .session_control()
                 .expect("the session's first extension generation")
                 .register_control_endpoint(RegisterControlEndpointOptions {

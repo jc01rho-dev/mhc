@@ -1003,6 +1003,8 @@ mod tests {
                                 .push(command["message"].as_str().expect("message text").into());
                             vec![ok(json!({"disposition": "queued"}))]
                         } else {
+                            // The turn an idle steer starts consumes the steering queued behind the ended one.
+                            session.steering.clear();
                             vec![ok(json!({"disposition": "started"}))]
                         }
                     } else {

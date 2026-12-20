@@ -98,25 +98,28 @@ pub fn host_daemon_directory_paths(dir: &Path) -> HostDaemonPaths {
 /// the log it starts over, but the handle is always append-only: without `O_APPEND`, a long-lived first writer's
 /// offset-based writes would overwrite lines a successor appended to the same inherited descriptor. The log is
 /// owner-only (0600). Later generations (`fresh == false`) only append and never truncate.
-pub fn stderr_log_open_options(fresh: bool) -> fs::OpenOptions {
-    let mut options = fs::OpenOptions::new();
-    options
-        .create(true)
-        .write(true)
-        .truncate(fresh)
-        .append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(HOST_STATE_FILE_MODE);
-    }
-    options
-}
-
-/// Opens a generation's `stderr.log`: append-only, truncating only a fresh generation 0
-/// (senpi `host-ensure-start.ts` `startHost`, senpi#8515).
+///
+/// `std::fs::OpenOptions` refuses `truncate(true)` together with `append(true)`, so a fresh generation truncates
+/// the old file once and then opens the append-only handle every write goes through: later writes still land at
+/// the end (senpi `host-ensure-start.ts` `startHost`, senpi#8515).
 pub fn open_generation_stderr_log(path: &Path, fresh: bool) -> io::Result<fs::File> {
-    stderr_log_open_options(fresh).open(path)
+    let open = |write: bool, append: bool| {
+        let mut options = fs::OpenOptions::new();
+        options.create(true).write(write).append(append);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(HOST_STATE_FILE_MODE);
+        }
+        options.open(path)
+    };
+    if fresh {
+        open(true, false).and_then(|file| {
+            file.set_len(0)?;
+            Ok(file)
+        })?;
+    }
+    open(true, true)
 }
 
 pub fn generation_paths(paths: &HostDaemonPaths, instance_id: &str) -> HostGenerationPaths {
