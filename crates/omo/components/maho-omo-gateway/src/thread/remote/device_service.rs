@@ -130,14 +130,34 @@ pub fn engine_record(
 
 /// #14358: a command the other device refused `attach_required` ran nothing there: this device's attach is dropped and
 /// made again, and the record is sent once more; a second refusal is the answer.
+///
+/// #16767: a host that rehosted the session can answer the old attach with `not_attached` (an `Err`, not a refused
+/// outcome). A read-only record (`read_only`: the `get_state` probe) ran nothing and is resent once on a fresh attach;
+/// a write may already have run, so its error is returned and never replayed. The upstream cases
+/// `a_pooled_handle_refused_after_rehost_is_replaced_before_reading_the_transcript`,
+/// `a_second_refusal_is_final_and_leaves_no_rejected_handle_for_the_next_read` and
+/// `a_mutation_is_not_replayed_on_attachment_loss` need a fake device-service connection; `LocalApiClient` has no
+/// mock seam in this fork, so they are not unit-expressible here.
 async fn command_reattaching(
     client: &LocalApiClient,
     attach: &mut String,
     device: &str,
     session: &str,
     rpc: Value,
+    read_only: bool,
 ) -> Result<CommandOutcome, LocalApiError> {
-    let outcome = client.command(attach.as_str(), rpc.clone(), None).await?;
+    let first = client.command(attach.as_str(), rpc.clone(), None).await;
+    let outcome = match first {
+        Err(error) if read_only && error.is("not_attached") => {
+            // The device no longer counts this attach: drop it and read once more on a fresh one. One retry only; a
+            // second failure (including another `not_attached`) is returned as is.
+            let _ = client.detach(attach.as_str()).await;
+            *attach = client.attach(device, session).await?;
+            return client.command(attach.as_str(), rpc, None).await;
+        }
+        Err(error) => return Err(error),
+        Ok(outcome) => outcome,
+    };
     if command_not_ready(&outcome) != Some("attach_required") {
         return Ok(outcome);
     }
@@ -238,6 +258,7 @@ async fn send(
                 &device,
                 &address.session,
                 json!({ "type": "get_state" }),
+                true,
             )
             .await;
             match probe {
@@ -285,6 +306,7 @@ async fn send(
             &device,
             &address.session,
             build_record(method, expected_turn),
+            false,
         )
         .await
         {
@@ -306,6 +328,7 @@ async fn send(
                 &device,
                 &address.session,
                 build_record(method, None),
+                false,
             )
             .await
             {
