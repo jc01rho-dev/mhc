@@ -8,7 +8,7 @@ use maho_tui::components::text::Text;
 use maho_tui::process_env::with_overrides;
 use maho_tui::terminal::{InputHandler, ResizeHandler, Terminal, TerminalError};
 use maho_tui::terminal_colors::{RgbColor, TerminalColorScheme};
-use maho_tui::tui::{Component, TuiBase};
+use maho_tui::tui::{Component, TuiBase, frame_line_bytes};
 use maho_tui::tui_alt_screen::TuiAltScreen;
 
 #[derive(Default)]
@@ -239,4 +239,72 @@ fn alt_screen_focus_out_drops_an_active_drag_selection() {
     assert!(alt.has_active_selection());
     assert!(alt.handle_mouse_input("\x1b[O", 2, &mut terminal));
     assert!(!alt.has_active_selection());
+}
+
+struct LinesComponent(Rc<RefCell<Vec<String>>>);
+
+impl Component for LinesComponent {
+    fn render(&mut self, _width: usize) -> Vec<String> {
+        self.0.borrow().clone()
+    }
+}
+
+#[test]
+fn frame_line_bytes_track_cjk_tail_replacements_growth_shrink_and_stop() {
+    let mut base = TuiBase::new();
+    let mut terminal = RecordingTerminal::default();
+    let lines = Rc::new(RefCell::new(vec![
+        "한글 첫 줄".to_owned(),
+        "漢字 둘째 줄".to_owned(),
+    ]));
+    base.add_child(Rc::new(RefCell::new(LinesComponent(Rc::clone(&lines)))));
+    base.prepare_start();
+    base.after_terminal_start(&mut terminal);
+
+    let frames = [
+        vec!["한글 첫 줄", "漢字 둘째 줄"],
+        vec!["한글 첫 줄", "漢字 둘째 줄", "꼬리 가"],
+        vec!["한글 첫 줄", "漢字 둘째 줄", "꼬리 나다라 漢"],
+        vec!["한글 첫 줄", "漢字 둘째 줄", "꼬리 나다라 漢", "새 줄 🙂"],
+        vec!["한글 첫 줄"],
+    ];
+    for frame in frames {
+        *lines.borrow_mut() = frame.into_iter().map(str::to_owned).collect();
+        base.do_render(&mut terminal);
+        let expected: usize = base
+            .state
+            .borrow()
+            .previous_lines
+            .iter()
+            .map(|line| frame_line_bytes(line))
+            .sum();
+        assert!(expected > 0);
+        assert_eq!(base.previous_lines_bytes(), expected);
+    }
+
+    base.reset_for_stop();
+    assert_eq!(base.previous_lines_bytes(), 0);
+}
+
+#[test]
+fn unchanged_prefix_reuses_the_held_total() {
+    let mut base = TuiBase::new();
+    let mut terminal = RecordingTerminal::default();
+    let initial: Vec<String> = (0..10).map(|i| format!("line {i}")).collect();
+    let lines = Rc::new(RefCell::new(initial));
+    base.add_child(Rc::new(RefCell::new(LinesComponent(Rc::clone(&lines)))));
+    base.prepare_start();
+    base.after_terminal_start(&mut terminal);
+    base.do_render(&mut terminal);
+
+    lines.borrow_mut()[9] = "line 9 updated 한글 🙂".to_owned();
+    base.do_render(&mut terminal);
+    let expected: usize = base
+        .state
+        .borrow()
+        .previous_lines
+        .iter()
+        .map(|line| frame_line_bytes(line))
+        .sum();
+    assert_eq!(base.previous_lines_bytes(), expected);
 }
