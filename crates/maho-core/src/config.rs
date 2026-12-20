@@ -50,6 +50,41 @@ pub fn env_session_dir_var() -> String {
     format!("{}_CODING_AGENT_SESSION_DIR", env_prefix())
 }
 
+/// `ENV_HOME`: relocates the brand's home directory, e.g. `OMO_HOME` (oh-my-openagent#17049).
+pub fn env_home_var() -> String {
+    format!("{}_HOME", env_prefix())
+}
+
+/// `getBrandHomeDir`: `<home>/<config dir>`, unless `<ENV_PREFIX>_HOME` names another one.
+pub fn brand_home_dir(home_dir: &str) -> String {
+    brand_home_dir_with(home_dir, &current_env())
+}
+
+pub fn brand_home_dir_with(home_dir: &str, env: &HashMap<String, String>) -> String {
+    match env
+        .get(&env_home_var())
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        Some(configured) => crate::paths::lexical_resolve(
+            &std::path::absolute(configured)
+                .unwrap_or_else(|_| PathBuf::from(configured))
+                .to_string_lossy(),
+        ),
+        None => join(home_dir, &config_dir_name()),
+    }
+}
+
+/// `hasRelocatedBrandHome`: true when `<ENV_PREFIX>_HOME` gives this process a brand home of its own.
+pub fn has_relocated_brand_home() -> bool {
+    has_relocated_brand_home_with(&current_env())
+}
+
+pub fn has_relocated_brand_home_with(env: &HashMap<String, String>) -> bool {
+    env.get(&env_home_var())
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
 pub fn agent_dir_label() -> String {
     if config_flat_layout() {
         format!("~/{}", config_dir_name())
@@ -60,6 +95,15 @@ pub fn agent_dir_label() -> String {
 
 /// `resolveAgentDir(cwd, homeDir, envDir)`.
 pub fn resolve_agent_dir(cwd: &str, home_dir: &str, env_dir: Option<&str>) -> String {
+    resolve_agent_dir_in(cwd, home_dir, env_dir, &brand_home_dir(home_dir))
+}
+
+fn resolve_agent_dir_in(
+    cwd: &str,
+    home_dir: &str,
+    env_dir: Option<&str>,
+    brand_home: &str,
+) -> String {
     if let Some(env_dir) = env_dir.filter(|value| !value.is_empty()) {
         return normalize_path(
             env_dir,
@@ -74,7 +118,7 @@ pub fn resolve_agent_dir(cwd: &str, home_dir: &str, env_dir: Option<&str>) -> St
     // (launcher `canonicalAgentDir`). Projects keep omo state under `.omo/` too, so a project
     // `.omo/agent` (e.g. project skills) must not be taken for a separate, login-less agent home.
     if crate::brand::injected_brand_profile().is_none() {
-        return join(&join(home_dir, &config_dir), "agent");
+        return join(brand_home, "agent");
     }
     if config_flat_layout() {
         let flat = crate::nearest_parent_config::find_nearest_parent_config_dir(
@@ -84,7 +128,7 @@ pub fn resolve_agent_dir(cwd: &str, home_dir: &str, env_dir: Option<&str>) -> St
             None,
             Some(FLAT_LAYOUT_SENTINEL),
         );
-        return flat.unwrap_or_else(|| join(home_dir, &config_dir));
+        return flat.unwrap_or_else(|| brand_home.to_owned());
     }
     match crate::nearest_parent_config::find_nearest_parent_config_dir(
         cwd,
@@ -94,7 +138,7 @@ pub fn resolve_agent_dir(cwd: &str, home_dir: &str, env_dir: Option<&str>) -> St
         None,
     ) {
         Some(project) => join(&project, "agent"),
-        None => join(&join(home_dir, &config_dir), "agent"),
+        None => join(brand_home, "agent"),
     }
 }
 
@@ -245,7 +289,12 @@ pub fn get_bin_dir() -> String {
 
 pub fn get_agent_dir_with(cwd: &str, home_dir: &str, env: &HashMap<String, String>) -> String {
     let env_dir = env_value("CODING_AGENT_DIR", env);
-    resolve_agent_dir(cwd, home_dir, env_dir.as_deref())
+    resolve_agent_dir_in(
+        cwd,
+        home_dir,
+        env_dir.as_deref(),
+        &brand_home_dir_with(home_dir, env),
+    )
 }
 
 /// The parent of the claude CLI account dirs (senpi `accountDirFor`: `<agentDir>/anthropic-subscription-claude`).
@@ -645,6 +694,41 @@ mod tests {
     #[test]
     fn agent_dir_label_follows_the_layout() {
         assert_eq!(agent_dir_label(), "~/.omo/agent");
+    }
+
+    #[test]
+    fn without_a_relocation_the_brand_home_is_the_config_dir_under_home() {
+        let home = "/home/qa-user";
+        let unrelocated = Path::new(home).join(config_dir_name());
+        assert_eq!(
+            brand_home_dir_with(home, &HashMap::new()),
+            unrelocated.to_string_lossy().into_owned()
+        );
+        let blank = HashMap::from([(env_home_var(), "   ".to_owned())]);
+        assert_eq!(
+            brand_home_dir_with(home, &blank),
+            unrelocated.to_string_lossy().into_owned()
+        );
+        assert!(!has_relocated_brand_home_with(&HashMap::new()));
+        assert!(!has_relocated_brand_home_with(&blank));
+    }
+
+    #[test]
+    fn a_relocated_brand_home_moves_the_agent_dir_default_into_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let brand = tmp.path().join("app-home");
+        let env = HashMap::from([(env_home_var(), brand.to_string_lossy().into_owned())]);
+        assert_eq!(
+            brand_home_dir_with(&home.to_string_lossy(), &env),
+            brand.to_string_lossy().into_owned()
+        );
+        assert!(has_relocated_brand_home_with(&env));
+        let cwd = tmp.path().join("cwd-without-project");
+        assert_eq!(
+            get_agent_dir_with(&cwd.to_string_lossy(), &home.to_string_lossy(), &env),
+            brand.join("agent").to_string_lossy().into_owned()
+        );
     }
 
     #[test]

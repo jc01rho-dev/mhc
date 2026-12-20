@@ -62,13 +62,12 @@ pub fn describe_selection(
         .into_iter()
         .find(|name| env.contains_key(name));
     let explicit = selector.filter(|name| env.get(name).is_some_and(|value| !value.is_empty()));
-    let config_dir = maho_core::config::config_dir_name();
+    let brand_home =
+        std::path::PathBuf::from(maho_core::config::brand_home_dir_with(home_dir, env));
     let home_default = if maho_core::config::config_flat_layout() {
-        std::path::Path::new(home_dir).join(&config_dir)
+        brand_home
     } else {
-        std::path::Path::new(home_dir)
-            .join(&config_dir)
-            .join("agent")
+        brand_home.join("agent")
     };
     let rule = if explicit.is_some() {
         "environment"
@@ -162,5 +161,27 @@ mod tests {
         let record = describe_selection("/home/u/p/.x/agent", &HashMap::new(), "/home/u");
         assert_eq!(record["rule"], "project-local");
         assert_eq!(record["source"], "project-local");
+    }
+
+    #[test]
+    fn a_relocated_brand_home_is_the_only_home_default() {
+        let env = HashMap::from([(
+            maho_core::config::env_home_var(),
+            "/srv/app-home".to_owned(),
+        )]);
+        let default = if maho_core::config::config_flat_layout() {
+            "/srv/app-home".to_owned()
+        } else {
+            "/srv/app-home/agent".to_owned()
+        };
+        assert_eq!(
+            describe_selection(&default, &env, "/home/u")["rule"],
+            "home-default"
+        );
+        let user_default = format!("/home/u/{}/agent", maho_core::config::config_dir_name());
+        assert_eq!(
+            describe_selection(&user_default, &env, "/home/u")["rule"],
+            "project-local"
+        );
     }
 }

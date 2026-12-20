@@ -1,7 +1,7 @@
 use super::{
     cache,
     constants::PROJECT_SINGLE_FILES,
-    finder::{FinderOptions, RuleDiscoveryCache, find_rule_candidates},
+    finder::{BrandRules, FinderOptions, RuleDiscoveryCache, find_rule_candidates},
     formatter::{FormatOptions, format_dynamic_block, format_static_block},
     matcher::{MatcherCache, MatcherInput, hash_content},
     ordering::sort_candidates,
@@ -94,7 +94,34 @@ pub trait EngineDeps: Send + Sync {
     }
 }
 struct NativeEngineDeps;
-impl EngineDeps for NativeEngineDeps {}
+impl EngineDeps for NativeEngineDeps {
+    fn find_candidates(
+        &self,
+        options: FinderOptions<'_>,
+        cache: &mut RuleDiscoveryCache,
+    ) -> Vec<RuleCandidate> {
+        // The brand's own user rules live in its home, which `<ENV_PREFIX>_HOME` relocates (oh-my-openagent#17049).
+        let subdir = format!("{}/rules", maho_core::config::config_dir_name());
+        let directory = PathBuf::from(maho_core::config::brand_home_dir(
+            &super::finder::absolute(options.home_dir).to_string_lossy(),
+        ))
+        .join("rules");
+        find_rule_candidates(
+            FinderOptions {
+                project_root: options.project_root,
+                target_file: options.target_file,
+                home_dir: options.home_dir,
+                disabled_sources: options.disabled_sources,
+                skip_user_home: options.skip_user_home,
+                brand_rules: Some(BrandRules {
+                    subdir: &subdir,
+                    directory: &directory,
+                }),
+            },
+            cache,
+        )
+    }
+}
 #[derive(Default)]
 struct LoadCaches {
     contents: BTreeMap<String, Option<(ParsedRule, String)>>,
@@ -204,6 +231,7 @@ impl Engine {
                 home_dir: &self.home_dir,
                 disabled_sources: &disabled,
                 skip_user_home: false,
+                brand_rules: None,
             },
             &mut discovery,
         );
@@ -338,6 +366,7 @@ impl Engine {
                             home_dir: &self.home_dir,
                             disabled_sources: &disabled,
                             skip_user_home: false,
+                            brand_rules: None,
                         },
                         &mut discovery,
                     )
@@ -504,6 +533,7 @@ impl Engine {
                     home_dir: &self.home_dir,
                     disabled_sources: &disabled,
                     skip_user_home: false,
+                    brand_rules: None,
                 },
                 &mut discovery,
             );

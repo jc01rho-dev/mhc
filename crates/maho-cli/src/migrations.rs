@@ -20,7 +20,8 @@ pub fn run_migrations_with_lock(
             deprecation_warnings: Vec::new(),
         });
     }
-    if maho_core::config::config_flat_layout() {
+    // A relocated brand home belongs to the app that set it: nothing of the user's is copied into it.
+    if maho_core::config::config_flat_layout() && !maho_core::config::has_relocated_brand_home() {
         let migration = crate::brand_dir_migration::migrate_engine_state_to_brand_dir(
             &home.join(".senpi/agent"),
             &home.join(maho_core::config::config_dir_name()),

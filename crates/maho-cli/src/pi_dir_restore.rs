@@ -3,7 +3,11 @@ use crate::legacy_dir_copy::{
     paths_point_to_same_location,
 };
 use crate::migrations_state::{MIGRATIONS_STATE_FILENAME, record_legacy_pi_agent_dir_copy};
-use std::{collections::BTreeSet, fs, io, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 const UPSTREAM_PI_AGENT_ENTRIES: [&str; 17] = [
     "auth.json",
@@ -81,9 +85,13 @@ pub fn restore_drained_pi_dirs(
     agent: &Path,
 ) -> io::Result<()> {
     let config = maho_core::config::config_dir_name();
-    let brand = home.join(&config);
+    let brand = PathBuf::from(maho_core::config::brand_home_dir(&home.to_string_lossy()));
     let pi = home.join(".pi");
-    if config == ".pi" || !is_within_or_same_path(agent, &brand)? || !pi.is_dir() {
+    if config == ".pi"
+        || maho_core::config::has_relocated_brand_home()
+        || !is_within_or_same_path(agent, &brand)?
+        || !pi.is_dir()
+    {
         return Ok(());
     }
     if !completed.contains("migrateLegacySenpiDirs") {

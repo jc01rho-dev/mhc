@@ -2,7 +2,10 @@ use crate::legacy_dir_copy::{
     copy_missing_entries, is_regenerable_entry, is_within_or_same_path,
     paths_point_to_same_location,
 };
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 /// senpi `copyLegacyDir`: an official `.pi` dir belongs to a pi install that keeps running, so its
 /// non-regenerable entries are only ever copied; the source stays untouched.
 pub fn migrate_path_preserving_existing(old: &Path, new: &Path, label: &str) -> io::Result<()> {
@@ -77,7 +80,7 @@ pub fn migrate_legacy_senpi_dirs(cwd: &Path, home: &Path, agent: &Path) -> io::R
     if config_dir == ".pi" {
         return Ok(());
     }
-    let config = home.join(&config_dir);
+    let config = PathBuf::from(maho_core::config::brand_home_dir(&home.to_string_lossy()));
     let project = cwd.join(&config_dir);
     // (from, to, label, move): official `.pi` dirs are copied, `.pi` leftovers nested in our config dir are moved.
     let mut dirs = vec![
@@ -94,7 +97,7 @@ pub fn migrate_legacy_senpi_dirs(cwd: &Path, home: &Path, agent: &Path) -> io::R
             true,
         ),
     ];
-    if is_within_or_same_path(agent, &config)? {
+    if !maho_core::config::has_relocated_brand_home() && is_within_or_same_path(agent, &config)? {
         let mut globals = vec![
             (
                 home.join(".pi/agent"),
