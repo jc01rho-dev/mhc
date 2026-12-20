@@ -2655,6 +2655,16 @@ impl HostCore {
                     .into();
                 data["capabilities"] = serde_json::json!(self.advertised_capabilities());
                 data["mode"] = "multi".into();
+                // A successor taking over inherited sessions says so with `true` alone; settled replies leave the
+                // field out (senpi 45b39cb9e5, ef5aed6b07).
+                if self
+                    .inherited_handover
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some()
+                {
+                    data["restoring"] = true.into();
+                }
                 // The asking connection's own id, the value `raisedBy` and effect receipts name it by (senpi#7307);
                 // a caller without a connection (stdio) gets none.
                 if let Some(connection) = connection {
@@ -12988,6 +12998,35 @@ mod tests {
             "no second answer for s: {after:?}"
         );
         assert_eq!(after.last().expect("the sentinel answer")["success"], true);
+    }
+
+    /// senpi ef5aed6b07: `get_protocol_info` carries `restoring: true` only while a successor takes over
+    /// inherited sessions; a settled reply leaves the field absent, never `false`.
+    #[tokio::test]
+    async fn protocol_info_carries_restoring_only_during_a_takeover() {
+        let (core, client_read, _directory) = test_core();
+        let mut client_read = tokio::io::BufReader::new(client_read);
+        core.handle(Some("c"), r#"{"id":"settled","type":"get_protocol_info"}"#)
+            .await
+            .unwrap();
+        let settled = reply_to(&mut client_read, "settled").await;
+        assert_eq!(settled["data"]["mode"], "multi");
+        assert!(settled["data"].get("restoring").is_none(), "{settled}");
+        core.set_inherited_handover(Some(Default::default()));
+        core.handle(
+            Some("c"),
+            r#"{"id":"restoring","type":"get_protocol_info"}"#,
+        )
+        .await
+        .unwrap();
+        let restoring = reply_to(&mut client_read, "restoring").await;
+        assert_eq!(restoring["data"]["restoring"], true);
+        core.set_inherited_handover(None);
+        core.handle(Some("c"), r#"{"id":"done","type":"get_protocol_info"}"#)
+            .await
+            .unwrap();
+        let done = reply_to(&mut client_read, "done").await;
+        assert!(done["data"].get("restoring").is_none(), "{done}");
     }
 
     #[tokio::test]
