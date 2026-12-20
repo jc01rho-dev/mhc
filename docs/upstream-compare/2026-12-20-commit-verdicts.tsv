@@ -3111,7 +3111,7 @@ mhc	f9793503c1	2026-12-19	n/a	-	fix(machine-op): carry the unanswered-filesystem
 mhc	28490cf013	2026-12-19	n/a	-	docs: present deep as the one deep category and record c2b4348d7 provenance	기계 선분류: 문서·CI·변경 조각·락파일 전용
 mhc	edca2c079f	2026-12-19	port	maho-ext-api	feat(core): settle a limit-spent run as fallbackExhausted and mark deadline-stopped agent_end	fallbackExhausted·agent_end deadline/deadlineUnsettled·RetryFallbackUnavailable·ladder park 미이식(goal 4085 부분만 존재)
 mhc	7221a92fa8	2026-12-19	port	maho-machine-ops	fix(tools): fail a file-tool lookup the filesystem leaves unanswered (senpi#6736)	filesystem_answer/open_answered 5초 응답 데드라인과 FilesystemNotAnsweringError 미이식
-mhc	a0b435c087	2026-12-19	ported	maho-interactive	perf(interactive): cache model search fields and skip document rerenders on dialog input	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
+mhc	a0b435c087	2026-12-19	port	maho-interactive	perf(interactive): cache model search fields and skip document rerenders on dialog input	인테이크 large: 포크의 프레임 재구성 방식에서 업스트림 dialog dock 캐시 전제가 성립하지 않음, 기능 재구현 대상
 mhc	0cc111e6e8	2026-12-19	port	maho-ext-compaction	fix(compaction): keep the pinned brief beside the OpenAI remote checkpoint	포크 openai_remote_replay 분리·session_brief_matcher·pinned_brief_items 미이식 / 인테이크 large: 업스트림이 재생 코드를 새 파일로 옮김, 기능 재구현 대상
 mhc	56e892dc78	2026-12-19	port	maho-core	fix(compaction): the switch-target and resume reduction drops an oldest turn larger than the window	포크엔 반감 루프만 있고 가장 이른 맞는 user turn 이진 탐색·core resume_slice 모듈 없음
 mhc	c2b4348d74	2026-12-19	port	senpi-task,maho-cli,omo-config-core	fix: discovery-off reflection child, stricter allowedProviders on reload	리로드 시 시작 목록과 실시간 목록의 더 엄격한 교집합 유지가 없음; 리플렉션 discovery-off는 이미 있음
