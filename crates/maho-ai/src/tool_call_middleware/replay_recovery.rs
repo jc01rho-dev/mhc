@@ -54,7 +54,9 @@ pub fn quoted_replay_calls(history: &[Message]) -> HashSet<String> {
             Message::User(user) => collect_user_content_keys(&mut keys, &user.content),
             Message::Assistant(assistant) => collect_text_block_keys(&mut keys, &assistant.content),
             Message::ToolResult(result) => collect_text_block_keys(&mut keys, &result.content),
-            Message::ConfigurationUpdate(_) => {}
+            Message::ConfigurationUpdate(update) => {
+                collect_text_block_keys(&mut keys, &update.content);
+            }
         }
     }
     keys
