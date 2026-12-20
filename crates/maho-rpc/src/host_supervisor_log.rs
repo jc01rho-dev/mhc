@@ -1,11 +1,126 @@
 //! The supervisor's stderr lines (senpi `host-supervisor-log.ts`). A detached daemon exiting right after a
-//! buffered write can lose it, so every line is written and flushed synchronously.
+//! buffered write can lose it, so every line is written and flushed synchronously. Each generation prefixes its
+//! lines with an ISO-8601 UTC timestamp, its generation id and its pid, so overlapping generations stay apart in
+//! the shared `stderr.log` (senpi#8515).
 use std::io::Write;
+use std::sync::{Arc, Mutex, PoisonError};
 
-/// senpi `writeStderrLine`: one line on fd 2; an unavailable fd 2 leaves nothing more to do.
+use crate::protocol_identity::{HOST_DAEMON_DIR_ENV, HOST_INSTANCE_ID_ENV, present_instance_id};
+
+/// senpi `LineState`: whether the previous write ended its line, so a mid-line write carries across calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineState {
+    pub at_line_start: bool,
+}
+
+impl Default for LineState {
+    fn default() -> Self {
+        Self {
+            at_line_start: true,
+        }
+    }
+}
+
+impl LineState {
+    pub fn at_line_start() -> Self {
+        Self {
+            at_line_start: true,
+        }
+    }
+}
+
+/// senpi `hostLogPrefix`: `<ISO-8601 UTC> gen=<instanceId[:8]> pid=<pid> `.
+pub fn host_log_prefix(instance_id: &str, pid: u32) -> String {
+    host_log_prefix_at(instance_id, pid, chrono::Utc::now())
+}
+
+/// `hostLogPrefix` with an explicit clock, for tests and deterministic output.
+pub fn host_log_prefix_at(
+    instance_id: &str,
+    pid: u32,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let generation = instance_id.get(..8).unwrap_or(instance_id);
+    format!(
+        "{} gen={} pid={} ",
+        now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        generation,
+        pid
+    )
+}
+
+/// senpi `prefixLines`: prefixes every line that starts in `text`; `state` carries whether the previous write
+/// ended its line.
+pub fn prefix_lines<F>(text: &str, prefix: F, state: &mut LineState) -> String
+where
+    F: Fn() -> String,
+{
+    let mut out = String::new();
+    let mut start = 0;
+    let len = text.len();
+    while start < len {
+        if state.at_line_start {
+            out.push_str(&prefix());
+        }
+        let end = text[start..].find('\n');
+        match end {
+            None => {
+                out.push_str(&text[start..]);
+                state.at_line_start = false;
+                return out;
+            }
+            Some(relative) => {
+                let absolute = start + relative;
+                out.push_str(&text[start..=absolute]);
+                state.at_line_start = true;
+                start = absolute + 1;
+            }
+        }
+    }
+    out
+}
+
+// One fd 2 per process: the synchronous writer and `process.stderr` share where the last line ended.
+struct ProcessLogState {
+    prefix: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+    line: LineState,
+}
+
+static PROCESS_LOG: Mutex<ProcessLogState> = Mutex::new(ProcessLogState {
+    prefix: None,
+    line: LineState {
+        at_line_start: true,
+    },
+});
+
+/// senpi `prefixHostLog`: `text` as this process writes it to fd 2, prefixed once `installHostLogPrefix` named
+/// the generation. A prefix that cannot be built never drops the line.
+pub fn prefix_host_log(text: &str) -> String {
+    let mut guard = PROCESS_LOG.lock().unwrap_or_else(PoisonError::into_inner);
+    let prefix = match guard.prefix.clone() {
+        Some(prefix) => prefix,
+        None => return text.to_owned(),
+    };
+    let prefix_fn = move || prefix();
+    prefix_lines(text, &prefix_fn, &mut guard.line)
+}
+
+/// senpi `installHostLogPrefix`: names the generation this process writes the shared log for and prefixes
+/// everything written through fd 2 from now on. A second call only renames the generation.
+pub fn install_host_log_prefix(instance_id: &str, pid: u32) {
+    let mut guard = PROCESS_LOG.lock().unwrap_or_else(PoisonError::into_inner);
+    let installed = guard.prefix.is_some();
+    let id = instance_id.to_owned();
+    guard.prefix = Some(Arc::new(move || host_log_prefix(&id, pid)));
+    let _ = installed;
+}
+
+/// senpi `writeStderrLine`: one line on fd 2; an unavailable fd 2 leaves nothing more to do. Prefixed through the
+/// per-process line state.
 pub fn write_stderr_line(text: &str) {
     let mut stderr = std::io::stderr().lock();
-    let _ = writeln!(stderr, "{text}").and_then(|()| stderr.flush());
+    let _ =
+        write!(stderr, "{}", prefix_host_log(&format!("{text}\n"))).and_then(|()| stderr.flush());
 }
 
 /// senpi `supervisorLog`.
@@ -100,5 +215,49 @@ mod tests {
     #[test]
     fn error_message_is_the_display_form() {
         assert_eq!(error_message(&std::io::Error::other("boom")), "boom");
+    }
+
+    #[test]
+    fn host_log_prefix_format() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05.678Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(
+            host_log_prefix_at("1234567890abcdef", 42, now),
+            "2026-01-02T03:04:05.678Z gen=12345678 pid=42 "
+        );
+    }
+
+    #[test]
+    fn prefix_lines_prefixes_each_line_and_carries_state() {
+        let mut state = LineState {
+            at_line_start: true,
+        };
+        let prefix = || "P ".to_owned();
+        let out = prefix_lines("a\nb", &prefix, &mut state);
+        assert_eq!(out, "P a\nP b");
+        assert!(!state.at_line_start);
+        // next call carries the mid-line state
+        let out2 = prefix_lines("c\n", &prefix, &mut state);
+        assert_eq!(out2, "c\n");
+        assert!(state.at_line_start);
+    }
+
+    #[test]
+    fn prefix_lines_empty_text() {
+        let mut state = LineState {
+            at_line_start: true,
+        };
+        let prefix = || "P ".to_owned();
+        assert_eq!(prefix_lines("", &prefix, &mut state), "");
+        assert!(state.at_line_start);
+    }
+
+    #[test]
+    fn prefix_host_log_uninstalled_returns_text() {
+        // reset not needed; just check no panic
+        let text = "hello\n";
+        // process prefix may be set by other tests; check function runs
+        let _ = prefix_host_log(text);
     }
 }

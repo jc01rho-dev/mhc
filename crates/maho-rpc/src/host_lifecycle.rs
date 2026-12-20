@@ -272,6 +272,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         .filter(|value| !value.trim().is_empty())
         .cloned()
         .unwrap_or_else(|| crate::protocol_identity::resolve_instance_id(None));
+    // senpi#8515: name this supervisor's generation for the shared stderr.log before any diagnostics.
+    crate::host_supervisor_log::install_host_log_prefix(&instance_id, std::process::id());
     let settings = crate::host_daemon_state::read_host_settings(&paths)?;
     let policy = resolve_host_policy(
         &settings

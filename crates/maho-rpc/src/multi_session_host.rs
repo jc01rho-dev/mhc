@@ -11283,6 +11283,19 @@ async fn run_multi_session_host_inner(
     signals: HostShutdownSignals,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> std::io::Result<()> {
+    // senpi#8515: a supervised host child prefixes its shared stderr.log lines.
+    let supervised_as = std::env::var(crate::protocol_identity::HOST_INSTANCE_ID_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_owned());
+    if supervised_as.is_some()
+        && std::env::var(crate::host_daemon_paths::HOST_DAEMON_DIR_ENV).is_ok()
+    {
+        crate::host_supervisor_log::install_host_log_prefix(
+            supervised_as.as_deref().unwrap(),
+            std::process::id(),
+        );
+    }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = signals;

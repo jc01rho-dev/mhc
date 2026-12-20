@@ -371,11 +371,13 @@ pub fn start_host(
         #[cfg(not(unix))]
         let owner_pipe = None::<crate::host_lifecycle_activity::OwnerPipe>;
         let mut stderr_options = std::fs::OpenOptions::new();
+        // senpi#8515: always O_APPEND; a fresh start's offset-based writes would overwrite what a later
+        // generation appended.
         stderr_options
             .create(true)
             .write(true)
             .truncate(settings.generation == 0.)
-            .append(settings.generation != 0.);
+            .append(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
