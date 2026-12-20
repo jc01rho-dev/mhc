@@ -437,8 +437,8 @@ pub fn reply_language_edits(messages: &[AgentMessage]) -> Option<ReplyLanguageEd
 /// turn stamped with the tool result's timestamp.
 // PERF-DIVERGENCE(senpi coding-agent messages.ts): upstream maps the message objects; the port
 // projects each typed message once instead of copying the transcript to insert the notes first.
-pub fn convert_to_llm_with_reply_language(
-    messages: impl IntoIterator<Item = Cow<'_, AgentMessage>>,
+pub fn convert_to_llm_with_reply_language<'a>(
+    messages: impl IntoIterator<Item = Cow<'a, AgentMessage>>,
     edits: ReplyLanguageEdits,
 ) -> Vec<Message> {
     let mut notes = edits.notes.into_iter().peekable();
