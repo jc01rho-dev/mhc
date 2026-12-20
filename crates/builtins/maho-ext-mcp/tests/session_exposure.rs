@@ -342,3 +342,167 @@ async fn cached_server_filtered_to_zero_still_logs_server_name_warning() {
         line.contains("MCP server fx has 0 exposed tools after includeTools/excludeTools filters.")
     }));
 }
+
+fn cached_tool(tool: &str) -> McpCachedServerCatalog {
+    McpCachedServerCatalog {
+        modern: false,
+        config_hash: "hash".into(),
+        credential_identity: None,
+        fetched_at: 0.0,
+        tools: vec![json!({"name": tool, "inputSchema": {"type": "object"}})],
+        resources: vec![],
+        resource_templates: Vec::new(),
+        prompts: vec![],
+        instructions: None,
+    }
+}
+
+fn two_direct_servers() -> ResolvedMcpConfig {
+    let mut config = config();
+    for name in ["changing", "stable"] {
+        config
+            .servers
+            .insert(name.into(), server(name, Exposure::Direct));
+    }
+    config
+}
+
+fn registered_names(registrar: &CapturingRegistrar) -> Vec<String> {
+    registrar
+        .tools
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect()
+}
+
+/// senpi 74de0e55ae (8611-idle-catalog.test.ts "publishes a changed server without registering the other
+/// server's tools again"): a server change republishes the changed server and keeps the unchanged server's
+/// definitions registered as they were.
+#[tokio::test]
+async fn changed_server_publishes_without_registering_the_unchanged_server_again() {
+    let root = tempfile::tempdir().unwrap();
+    let config = two_direct_servers();
+    let registrar = Arc::new(CapturingRegistrar {
+        tools: Mutex::new(Vec::new()),
+    });
+    let mut registry = maho_ext_mcp::expose::tier_b::McpTierBRegistry::default();
+    let changing = registration_entry("changing", root.path(), Some(cached_tool("fixture")));
+    let stable = registration_entry("stable", root.path(), Some(cached_tool("fixture")));
+    let (changing_connection, stable_connection) =
+        (changing.connection.clone(), stable.connection.clone());
+    let first = register_direct_mcp_tools(
+        registrar.clone(),
+        &config,
+        vec![changing, stable],
+        None,
+        &mut registry,
+        false,
+    )
+    .await
+    .unwrap()
+    .expect("both cached servers register");
+    let names = registered_names(&registrar);
+    assert!(
+        names.contains(&"mcp_changing_fixture".to_owned()),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"mcp_stable_fixture".to_owned()),
+        "{names:?}"
+    );
+    registrar.tools.lock().unwrap().clear();
+
+    let mut changing = registration_entry("changing", root.path(), Some(cached_tool("updated")));
+    changing.connection = changing_connection;
+    let mut stable = registration_entry("stable", root.path(), Some(cached_tool("fixture")));
+    stable.connection = stable_connection;
+    registry.previous = Some(first.reuse());
+    let second = register_direct_mcp_tools(
+        registrar.clone(),
+        &config,
+        vec![changing, stable],
+        None,
+        &mut registry,
+        false,
+    )
+    .await
+    .unwrap()
+    .expect("the changed catalog registers");
+    let names = registered_names(&registrar);
+    assert!(
+        names.contains(&"mcp_changing_updated".to_owned()),
+        "{names:?}"
+    );
+    assert!(
+        !names.contains(&"mcp_stable_fixture".to_owned()),
+        "{names:?}"
+    );
+    assert!(
+        second
+            .registered_tools
+            .contains(&"mcp_stable_fixture".to_owned())
+    );
+    assert_eq!(
+        second.registered_identities.get("stable"),
+        first.registered_identities.get("stable")
+    );
+    // The previous registration is consumed: a later registration builds every definition again.
+    assert!(registry.previous.is_none());
+}
+
+/// session.ts: a definition is reused only for the same connection; a replaced connection registers again.
+#[tokio::test]
+async fn replaced_connection_registers_its_definitions_again() {
+    let root = tempfile::tempdir().unwrap();
+    let config = two_direct_servers();
+    let registrar = Arc::new(CapturingRegistrar {
+        tools: Mutex::new(Vec::new()),
+    });
+    let mut registry = maho_ext_mcp::expose::tier_b::McpTierBRegistry::default();
+    let changing = registration_entry("changing", root.path(), Some(cached_tool("fixture")));
+    let stable = registration_entry("stable", root.path(), Some(cached_tool("fixture")));
+    let changing_connection = changing.connection.clone();
+    let first = register_direct_mcp_tools(
+        registrar.clone(),
+        &config,
+        vec![changing, stable],
+        None,
+        &mut registry,
+        false,
+    )
+    .await
+    .unwrap()
+    .expect("both cached servers register");
+    registrar.tools.lock().unwrap().clear();
+
+    let mut changing = registration_entry("changing", root.path(), Some(cached_tool("updated")));
+    changing.connection = changing_connection;
+    let stable = registration_entry("stable", root.path(), Some(cached_tool("fixture")));
+    registry.previous = Some(first.reuse());
+    register_direct_mcp_tools(
+        registrar.clone(),
+        &config,
+        vec![changing, stable],
+        None,
+        &mut registry,
+        false,
+    )
+    .await
+    .unwrap()
+    .expect("the changed catalog registers");
+    let names = registered_names(&registrar);
+    assert!(
+        names.contains(&"mcp_changing_updated".to_owned()),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"mcp_stable_fixture".to_owned()),
+        "{names:?}"
+    );
+}
+
+// 8611-idle-catalog.test.ts "stays idle for 30 seconds after a zero-TTL tools and prompts update" and
+// "refreshes expired prompts on command lookup, never during registration" are not ported: they exercise list
+// `ttlMs` expiry (senpi 3abc4713e6 list-cache-hints), which this crate does not implement.

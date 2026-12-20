@@ -230,6 +230,7 @@ fn input(
         agent_dir: std::env::temp_dir(),
         artifacts: Arc::new(McpOutputArtifacts::default()),
         output_guard: None,
+        previous: None,
     }
 }
 

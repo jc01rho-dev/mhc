@@ -1248,7 +1248,15 @@ impl McpService {
                     registered_identity,
                     register: Box::new(move || {
                         Box::pin(async move {
-                            self.register_bound_session_tools().await.map_err(|error| {
+                            // senpi 74de0e55ae `mcpRefreshTarget`: a server change reuses this session's
+                            // registration, read at publish time, for the servers that did not change.
+                            self.tier_b_registry.previous = self
+                                .registration
+                                .as_ref()
+                                .map(crate::expose::session::McpSessionRegistration::reuse);
+                            let result = self.register_bound_session_tools().await;
+                            self.tier_b_registry.previous = None;
+                            result.map_err(|error| {
                                 crate::errors::McpError::new(
                                     crate::errors::McpErrorKind::ToolExec,
                                     error.to_string(),
