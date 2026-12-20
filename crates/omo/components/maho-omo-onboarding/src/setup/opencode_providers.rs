@@ -4,7 +4,7 @@
 //! `omo-native/bin/lib/setup-opencode-providers.js`). Read-only: nothing here writes.
 
 use super::SetupRuntime;
-use super::auth_store::literal_config_value;
+use super::auth_store::{is_fixture_credential, literal_config_value};
 use super::opencode_assets::{
     convert_placeholders, opencode_config_sources, read_opencode_section, unconverted_placeholder,
 };
@@ -101,6 +101,27 @@ fn convert_key(
     } else {
         "custom provider"
     };
+    let found = find_key(id, entry, auth, notices, kind);
+    if found
+        .as_ref()
+        .is_none_or(|key| !is_fixture_credential(&key.key))
+    {
+        return found;
+    }
+    // A test fixture's placeholder is never carried, whatever store it was found in (#16885).
+    notices.push(format!(
+        "NOTICE opencode: {kind} {id} key is a test fixture placeholder; its key was not imported"
+    ));
+    None
+}
+
+fn find_key(
+    id: &str,
+    entry: &Map<String, Value>,
+    auth: &Map<String, Value>,
+    notices: &mut Vec<String>,
+    kind: &str,
+) -> Option<ProviderKey> {
     if let Some(inline) = text(entry.get("options").and_then(|o| o.get("apiKey"))) {
         if let Some(key) = config_value(inline) {
             return Some(ProviderKey {
@@ -660,6 +681,58 @@ mod tests {
         assert_eq!(
             plan.providers[0].key.as_ref().map(|k| k.key.as_str()),
             Some("K")
+        );
+    }
+
+    /// Upstream "a custom provider whose apiKey is a fixture marker": the provider carries no key.
+    #[test]
+    fn a_fixture_marker_api_key_is_dropped_with_a_notice() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        write(
+            &home.join(".config/opencode/opencode.json"),
+            r#"{"provider":{"fixture-gateway":{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"https://gateway.invalid/v1","apiKey":"SK-SENTINEL-DO-NOT-LOG-16885"},"models":{"fixture-model":{}}}}}"#,
+        );
+        let plan = plan_opencode_providers(&runtime(home));
+        assert_eq!(
+            plan.providers
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["fixture-gateway"]
+        );
+        assert_eq!(plan.providers[0].key, None);
+        assert!(
+            plan.notices.contains(
+                &"NOTICE opencode: custom provider fixture-gateway key is a test fixture placeholder; its key was not imported".to_owned()
+            ),
+            "{:?}",
+            plan.notices
+        );
+    }
+
+    /// A fixture marker stored in opencode's auth.json is dropped for a catalog provider too.
+    #[test]
+    fn a_fixture_marker_in_the_auth_store_is_dropped_for_a_catalog_provider() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        write(
+            &home.join(".local/share/opencode/auth.json"),
+            r#"{"zen":{"type":"api","key":"sk-test-SYNTHETIC-16885"}}"#,
+        );
+        write(
+            &home.join(".cache/opencode/models.json"),
+            r#"{"zen":{"name":"Zen","api":"https://zen.invalid/v1","models":{"a":{}}}}"#,
+        );
+        let plan = plan_opencode_providers(&runtime(home));
+        assert_eq!(plan.providers.len(), 1);
+        assert_eq!(plan.providers[0].key, None);
+        assert!(
+            plan.notices.contains(
+                &"NOTICE opencode: catalog provider zen key is a test fixture placeholder; its key was not imported".to_owned()
+            ),
+            "{:?}",
+            plan.notices
         );
     }
 
