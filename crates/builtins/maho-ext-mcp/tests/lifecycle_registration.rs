@@ -904,7 +904,7 @@ async fn first_turn_does_not_wait_for_a_slow_server_whose_tools_and_instructions
     .expect("the late connect registers its tools for the next request");
     // The next turn's BeforeAgentStart composes this block into its system prompt.
     let instructions = maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(
-        &mut *service.lock().await,
+        &*service.lock().await,
         None,
     )
     .await;

@@ -274,18 +274,18 @@ async fn session_instructions_prefer_live_values_and_fall_back_only_when_disconn
     let client = connection.client().unwrap();
     *client.instructions.write().await = Some("live".into());
     let live =
-        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&mut service, None).await;
+        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&service, None).await;
     assert!(live.contains("live"));
     assert!(!live.contains("cached"));
     *client.instructions.write().await = None;
     assert!(
-        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&mut service, None)
+        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&service, None)
             .await
             .is_empty()
     );
     connection.bump_generation().await.unwrap();
     assert!(
-        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&mut service, None)
+        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&service, None)
             .await
             .contains("cached")
     );
@@ -1058,11 +1058,11 @@ async fn session_instructions_carry_only_the_servers_that_session_declares() {
         .await
         .unwrap();
     // A block built before the servers connect must not stick: the turn after the connect carries them.
-    refresh_mcp_instructions_for_session(&mut service, Some("alpha")).await;
+    refresh_mcp_instructions_for_session(&service, Some("alpha")).await;
     for name in ["fx", "extra"] {
         service.connect_server(name).await.unwrap();
     }
-    let alpha = inject_mcp_instructions_for_session(&mut service, "base", Some("alpha"))
+    let alpha = inject_mcp_instructions_for_session(&service, "base", Some("alpha"))
         .await
         .expect("alpha's prompt carries its servers' instructions");
     assert!(
@@ -1082,12 +1082,12 @@ async fn session_instructions_carry_only_the_servers_that_session_declares() {
         .clone();
     let client = connection.client().unwrap();
     *client.instructions.write().await = Some("rotated fx guidance".into());
-    let rotated = inject_mcp_instructions_for_session(&mut service, "base", Some("alpha"))
+    let rotated = inject_mcp_instructions_for_session(&service, "base", Some("alpha"))
         .await
         .expect("alpha's prompt carries its servers' instructions");
     assert!(rotated.contains("rotated fx guidance"), "{rotated}");
     // Without a session id, the first read builds the merged view.
-    let merged = inject_mcp_instructions_for_session(&mut service, "base", None)
+    let merged = inject_mcp_instructions_for_session(&service, "base", None)
         .await
         .expect("the merged view carries every server's instructions");
     assert!(
@@ -1106,7 +1106,7 @@ async fn session_instructions_carry_only_the_servers_that_session_declares() {
         )
         .await
         .unwrap();
-    let bravo = inject_mcp_instructions_for_session(&mut service, "base", Some("bravo"))
+    let bravo = inject_mcp_instructions_for_session(&service, "base", Some("bravo"))
         .await
         .expect("bravo's prompt carries the shared server's instructions");
     assert!(
@@ -1117,7 +1117,7 @@ async fn session_instructions_carry_only_the_servers_that_session_declares() {
     // The replaced binding's session keeps no block, and a rebuild for it never borrows bravo's servers.
     assert_eq!(service.mcp_instructions(Some("alpha")), "");
     assert_eq!(
-        inject_mcp_instructions_for_session(&mut service, "base", Some("alpha")).await,
+        inject_mcp_instructions_for_session(&service, "base", Some("alpha")).await,
         None
     );
     service.dispose().await.unwrap();
