@@ -185,10 +185,12 @@ pub fn git_worktree_root(dir: &str) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// One memoized root lookup per resolution, so a long entry list walks each distinct directory once.
+/// One memoized root and canonical-path lookup per resolution, so a long entry list walks each distinct directory
+/// once.
 #[derive(Default)]
 pub struct WorkspaceJudge {
     roots: BTreeMap<String, Option<PathBuf>>,
+    canonicals: BTreeMap<PathBuf, PathBuf>,
 }
 
 impl WorkspaceJudge {
@@ -199,11 +201,26 @@ impl WorkspaceJudge {
             .clone()
     }
 
+    fn canonical_of(&mut self, path: &Path) -> PathBuf {
+        self.canonicals
+            .entry(path.to_path_buf())
+            .or_insert_with(|| canonical(path))
+            .clone()
+    }
+
     /// Whether `entry_cwd` belongs to the caller's workspace.
     pub fn same_workspace(&mut self, entry_cwd: &str, caller_root: &str) -> bool {
         match (self.root_of(entry_cwd), self.root_of(caller_root)) {
-            (Some(entry_root), Some(caller_top)) => entry_root == caller_top,
-            _ => canonical(Path::new(entry_cwd)) == canonical(Path::new(caller_root)),
+            (Some(entry_root), Some(caller_top)) => {
+                let entry = self.canonical_of(&entry_root);
+                let caller = self.canonical_of(&caller_top);
+                entry == caller
+            }
+            _ => {
+                let entry = self.canonical_of(Path::new(entry_cwd));
+                let caller = self.canonical_of(Path::new(caller_root));
+                entry == caller
+            }
         }
     }
 }
@@ -904,5 +921,52 @@ mod tests {
             .expect("d-2 candidate");
         assert_eq!(named["name"], "Named");
         assert!(named.get("unnamed").is_none());
+    }
+
+    #[test]
+    fn same_workspace_memoizes_git_roots_and_canonical_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".git")).expect("git dir");
+        let nested = root.join("packages").join("app");
+        std::fs::create_dir_all(&nested).expect("nested");
+        let removed = root.join("deleted-worktree");
+        let root_text = root.to_string_lossy().into_owned();
+        let nested_text = nested.to_string_lossy().into_owned();
+        let removed_text = removed.to_string_lossy().into_owned();
+        let plain = "/nonexistent/plain";
+        let plain_child = "/nonexistent/plain/child";
+
+        let mut judge = WorkspaceJudge::default();
+        assert!(judge.same_workspace(&nested_text, &root_text));
+        assert!(judge.same_workspace(&removed_text, &root_text));
+        assert!(!judge.same_workspace(&removed_text, plain));
+        assert!(!judge.same_workspace(plain_child, plain));
+        assert!(judge.same_workspace(plain, plain));
+
+        let roots = judge.roots.len();
+        let canonicals = judge.canonicals.len();
+        assert!(canonicals > 0);
+        assert!(judge.same_workspace(&removed_text, &root_text));
+        assert!(!judge.same_workspace(&removed_text, plain));
+        assert_eq!(judge.roots.len(), roots);
+        assert_eq!(judge.canonicals.len(), canonicals);
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("repo-link");
+            std::os::unix::fs::symlink(&root, &link).expect("symlink");
+            let link_text = link.to_string_lossy().into_owned();
+            assert!(judge.same_workspace(&link_text, &root_text));
+            let linked_nested = link.join("packages").to_string_lossy().into_owned();
+            assert!(judge.same_workspace(&linked_nested, &root_text));
+            let plain_dir = dir.path().join("plain");
+            std::fs::create_dir_all(&plain_dir).expect("plain dir");
+            let plain_link = dir.path().join("plain-link");
+            std::os::unix::fs::symlink(&plain_dir, &plain_link).expect("symlink");
+            let plain_dir_text = plain_dir.to_string_lossy().into_owned();
+            let plain_link_text = plain_link.to_string_lossy().into_owned();
+            assert!(judge.same_workspace(&plain_link_text, &plain_dir_text));
+        }
     }
 }
