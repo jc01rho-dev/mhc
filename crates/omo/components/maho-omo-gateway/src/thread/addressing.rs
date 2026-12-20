@@ -21,7 +21,8 @@ use serde_json::json;
 
 use super::address_book::AddressEntry;
 use super::contracts_results::ThreadStatus;
-use super::errors::{ThreadToolFailure, thread_tool_failure};
+use super::errors::ThreadToolFailure;
+use super::operation_errors::thread_operation_failure;
 use super::remote::ports::{RemoteSessionRow, keyed};
 use maho_thread_address_core::{IdPrefixStep, LadderMatch, LadderStep, LadderView, match_thread};
 
@@ -168,7 +169,12 @@ fn address_error(
     matches: Option<&[&ThreadAddressEntry]>,
 ) -> Box<ThreadToolFailure> {
     let details = matches.map(|matches| json!({ "candidates": candidates(matches) }));
-    Box::new(thread_tool_failure(code, message, next_action, details))
+    Box::new(thread_operation_failure(
+        code,
+        message,
+        next_action,
+        details,
+    ))
 }
 
 fn canonical(path: &Path) -> PathBuf {
