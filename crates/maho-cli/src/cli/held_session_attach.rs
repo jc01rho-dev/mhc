@@ -364,6 +364,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refuses_a_session_mcp_config_for_a_held_session() {
+        let args = Args {
+            unknown_flags: std::collections::BTreeMap::from([(
+                "mcp-config".to_owned(),
+                super::super::args::FlagValue::String("/tmp/goat-mcp.json".to_owned()),
+            )]),
+            ..Default::default()
+        };
+        let refused = held_session_attach_plan(&args, Path::new("."), Some(false))
+            .await
+            .expect("refused");
+        assert!(
+            matches!(refused, HeldSessionAttachPlan::Refusal(ref msg) if msg.contains("--mcp-config"))
+        );
+    }
+
+    #[tokio::test]
     async fn an_extension_the_brand_profile_names_is_not_a_user_flag() {
         // given a plugin directory a distribution's launcher names in its brand profile (#14465)
         let home = tempfile::tempdir().expect("tempdir");

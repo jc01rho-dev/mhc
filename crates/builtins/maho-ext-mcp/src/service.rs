@@ -102,6 +102,17 @@ pub struct McpRegistrationInputs {
     pub tool_search:
         Option<Arc<tokio::sync::Mutex<maho_ext_tool_search::service::ToolSearchService>>>,
 }
+/// One session attach's inputs (upstream `McpAttachOptions`): where the session runs, what it declares,
+/// and the session's own `--mcp-config` file.
+pub struct McpAttachOptions<'a> {
+    pub cwd: &'a Path,
+    pub agent_dir: &'a Path,
+    pub env: &'a BTreeMap<String, String>,
+    pub project_trusted: bool,
+    pub declarations: &'a [maho_ext_api::RegisteredMcpServerDeclaration],
+    /// The session's `--mcp-config` file; `None` reads nothing beyond the configured files.
+    pub mcp_config: Option<&'a Path>,
+}
 /// How many credential re-keys a manual reconnect follows before it gives up and names the way back (senpi#7650).
 const MAX_RECONNECT_REKEY_HOPS: usize = 3;
 pub struct McpService {
@@ -355,7 +366,11 @@ impl McpSessionBinding {
                 crate::config_schema::McpServerSource::Skill
                 | crate::config_schema::McpServerSource::Extension,
             ) => crate::form_types::McpFormServerSource::Plugin,
-            _ => crate::form_types::McpFormServerSource::User,
+            Some(
+                crate::config_schema::McpServerSource::Global
+                | crate::config_schema::McpServerSource::Flag,
+            )
+            | None => crate::form_types::McpFormServerSource::User,
         });
         let lifetime = self.lifetime();
         let mut sources = vec![lifetime.clone(), connection.request_lifetime_signal()];
@@ -540,6 +555,28 @@ impl McpService {
         project_trusted: bool,
         declarations: &[maho_ext_api::RegisteredMcpServerDeclaration],
     ) -> Result<(), McpServiceError> {
+        self.attach_session_with_options(McpAttachOptions {
+            cwd,
+            agent_dir,
+            env,
+            project_trusted,
+            declarations,
+            mcp_config: None,
+        })
+        .await
+    }
+    pub async fn attach_session_with_options(
+        &mut self,
+        options: McpAttachOptions<'_>,
+    ) -> Result<(), McpServiceError> {
+        let McpAttachOptions {
+            cwd,
+            agent_dir,
+            env,
+            project_trusted,
+            declarations,
+            mcp_config,
+        } = options;
         // A new attach replaces the binding: origins the previous one issued end here.
         self.binding.renew();
         // Upstream `releaseSession` drops a released session's instructions block (senpi#8251): only the session
@@ -559,6 +596,18 @@ impl McpService {
             claude_config_dir: None,
         })?;
         crate::config::merge_extension_mcp_servers_in(&mut config, declarations, Some(agent_dir))?;
+        // The session's own servers win over every file and extension source; a file that cannot
+        // be used costs only its own servers, and the error reaches the user, not just the log.
+        if let Some(file) = mcp_config
+            && let Err(error) =
+                crate::config::merge_flag_mcp_servers(&mut config, file, env, agent_dir)
+        {
+            maho_ext_api::diagnostic(&error.0);
+            if let Some(ui) = &self.elicitation_ui {
+                ui.notify(&error.0, maho_ext_api::NotificationType::Error);
+            }
+            config.diagnostics.push(error.0);
+        }
         if let Some(previous) = &self.config {
             for (name, server) in &previous.servers {
                 if server.source == crate::config_schema::McpServerSource::Skill

@@ -19,6 +19,15 @@ pub fn register_mcp_lifecycle_with_tool_search(
     owner: u64,
     tool_search: Option<Arc<tokio::sync::Mutex<maho_ext_tool_search::service::ToolSearchService>>>,
 ) -> Arc<tokio::sync::Mutex<McpService>> {
+    api.register_flag(
+        MCP_CONFIG_FLAG,
+        maho_ext_api::FlagType::String { default: None },
+        Some(
+            "Attach MCP servers for this session only from a JSON file ({\"mcpServers\":{...}})"
+                .into(),
+        ),
+    );
+    let flag_runtime = api.runtime.clone();
     // The published registration snapshot the reveal hooks read: never the service mutex, so an input or a
     // `read` never queues behind an in-flight attach (upstream reads `binding.registration` synchronously).
     let mut mcp = McpService::new(registry, owner);
@@ -218,6 +227,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
         },
     );
     let start_latest = latest_attach.clone();
+    let start_runtime = flag_runtime.clone();
     api.on(
         EventKind::SessionStart,
         Arc::new(move |event, ctx| {
@@ -225,6 +235,8 @@ pub fn register_mcp_lifecycle_with_tool_search(
             if matches!(event, ExtensionEvent::SessionStart(start) if start.sizes_only) {
                 return Box::pin(async { Ok(EventResult::None) });
             }
+            // Read on every attach, so /new, a switch, fork or resume keep the session's servers.
+            let mcp_config = session_mcp_config(&start_runtime);
             let start_binding = binding.clone();
             let service_handle = start.clone();
             let registrar = start_registrar.clone();
@@ -273,13 +285,14 @@ pub fn register_mcp_lifecycle_with_tool_search(
                     service.bind_self(Arc::downgrade(&service_handle));
                     service.bind_registration(registrar, tool_search);
                     service
-                        .attach_session(
-                            &ctx.cwd,
-                            &ctx.agent_dir,
-                            &env,
-                            ctx.is_project_trusted(),
-                            &ctx.registered_mcp_servers,
-                        )
+                        .attach_session_with_options(crate::service::McpAttachOptions {
+                            cwd: &ctx.cwd,
+                            agent_dir: &ctx.agent_dir,
+                            env: &env,
+                            project_trusted: ctx.is_project_trusted(),
+                            declarations: &ctx.registered_mcp_servers,
+                            mcp_config: mcp_config.as_deref(),
+                        })
                         .await
                         .map_err(|error| ExtensionFailure::new(error.to_string()))?;
                     // Upstream `bindMcpMrtrPresentation(pi, ctx.ui)` after attach: the binding's MRTR presentation.
@@ -637,6 +650,20 @@ fn report_mcp_lifecycle_error(agent_dir: &std::path::Path, scope: &str, message:
         let _ = logger.log("error", scope, Some(&data), None);
     }
     maho_ext_api::diagnostic(&format!("MCP {scope}: {message}"));
+}
+/// The launch flag naming the session's MCP config file (`--mcp-config <path>`).
+pub const MCP_CONFIG_FLAG: &str = "mcp-config";
+
+/// The session's `--mcp-config` file, read from the live runtime when an attach starts; a relative
+/// path resolves against the process cwd.
+fn session_mcp_config(runtime: &maho_ext_api::ExtensionRuntime) -> Option<std::path::PathBuf> {
+    match runtime.get_flag(MCP_CONFIG_FLAG) {
+        Some(maho_ext_api::FlagValue::String(value)) => {
+            // `absolute` fails only for an empty path, which the read then reports by name.
+            Some(std::path::absolute(&value).unwrap_or_else(|_| value.into()))
+        }
+        Some(maho_ext_api::FlagValue::Boolean(_)) | None => None,
+    }
 }
 fn publish_skill_warnings(events: &maho_ext_api::EventBus, warnings: &[String]) {
     for warning in warnings {

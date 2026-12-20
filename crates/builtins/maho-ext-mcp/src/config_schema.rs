@@ -354,6 +354,8 @@ pub enum McpServerSource {
     Project,
     Skill,
     Extension,
+    /// The session's `--mcp-config` file: held in memory for that session only, never written.
+    Flag,
 }
 impl std::fmt::Display for McpServerSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -363,6 +365,7 @@ impl std::fmt::Display for McpServerSource {
             Self::Project => "project",
             Self::Skill => "skill",
             Self::Extension => "extension",
+            Self::Flag => "flag",
         })
     }
 }

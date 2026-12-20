@@ -1257,3 +1257,62 @@ async fn a_turn_dropped_during_its_attach_leaves_the_attach_running() {
         "dropping the turn did not abort the detached attach: {log}"
     );
 }
+
+#[tokio::test]
+async fn session_start_attaches_the_servers_of_the_mcp_config_flag() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("session-mcp.json");
+    std::fs::write(
+        &file,
+        json!({"mcpServers":{"goat":{"url":"http://127.0.0.1:9/mcp","enabled":false}}}).to_string(),
+    )
+    .unwrap();
+    let registered = LoadedExtension::new("builtin:mcp", root.path().into(), SourceInfo::default());
+    let mut api = ExtensionApi::new(
+        registered,
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    let service = maho_ext_mcp::index::register_mcp_lifecycle(
+        &mut api,
+        Arc::new(HostMcpRegistry::default()),
+        1,
+    );
+    api.runtime.set_flag(
+        maho_ext_mcp::index::MCP_CONFIG_FLAG,
+        maho_ext_api::FlagValue::String(file.to_string_lossy().into_owned()),
+    );
+    let agent_dir = root.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let mut ctx = context();
+    ctx.cwd = root.path().to_path_buf();
+    ctx.agent_dir = agent_dir;
+    let mut event = ExtensionEvent::SessionStart(SessionStartEvent {
+        sizes_only: false,
+        reason: SessionReason::Startup,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    });
+    (api.registered.handlers[&EventKind::SessionStart][0])(&mut event, &ctx)
+        .await
+        .expect("session_start succeeds");
+    // The session_start attach runs in the background; a preview turn waits for its outcome and
+    // starts no attach of its own.
+    let mut preview = turn_event();
+    if let ExtensionEvent::BeforeAgentStart(event) = &mut preview {
+        event.preview = true;
+    }
+    (api.registered.handlers[&EventKind::BeforeAgentStart][0])(&mut preview, &ctx)
+        .await
+        .expect("the preview waits for the session_start attach");
+    let mut guard = service.lock().await;
+    let server = &guard.config.as_ref().expect("attached").servers["goat"];
+    assert_eq!(
+        server.source,
+        maho_ext_mcp::config_schema::McpServerSource::Flag
+    );
+    assert_eq!(server.source_path, file);
+    guard.dispose().await.unwrap();
+}
