@@ -1702,19 +1702,20 @@ async fn handle_session_command_with_sink(
         },
         RpcCommandBody::Steer{message,images,enqueue_order,client_message_id,when_idle}|RpcCommandBody::FollowUp{message,images,enqueue_order,client_message_id,when_idle}=>{
             let kind=if matches!(&command.body,RpcCommandBody::Steer{..}){"steer"}else{"follow_up"};
-            let steer_when_idle = if kind == "steer" { when_idle.clone() } else { None };
+            let start_turn = when_idle.as_deref() == Some("start");
             let images=images.as_ref().map(|images|images.iter().cloned().map(serde_json::from_value).collect::<Result<Vec<maho_ai::types::ImageContent>,_>>()).transpose();
             let result=match images{Err(error)=>Err(error.to_string()),Ok(images)=>{
-                if kind == "steer" && steer_when_idle.as_deref().is_some_and(|value| value != "queue" && value != "start") {
-                    return Some(coded_error(command,"steer",format!("whenIdle must be \"queue\" or \"start\", not {}",steer_when_idle.as_deref().unwrap_or("")),crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT));
+                if when_idle.as_deref().is_some_and(|value| value != "queue" && value != "start") {
+                    return Some(coded_error(command,kind,format!("whenIdle must be \"queue\" or \"start\", not {}",when_idle.as_deref().unwrap_or("")),crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT));
                 }
                 // senpi#7985: input from an `interactive_user` connection, or marked `origin: "person"` by a
                 // `person_inputs` one, is a person's - a Stop with `keepQueued` keeps it.
                 let person_started=crate::multi_session_host::CURRENT_PERSON_INPUT.try_with(|person|*person).unwrap_or(false);
-                if kind == "steer" && steer_when_idle.as_deref() == Some("start") {
+                if start_turn {
+                    let streaming_behavior = if kind == "steer" { maho_ext_api::StreamingBehavior::Steer } else { maho_ext_api::StreamingBehavior::FollowUp };
                     let options=maho_core::agent_session::PromptOptions {
-                        images: images.clone(),
-                        streaming_behavior: Some(maho_ext_api::StreamingBehavior::Steer),
+                        images,
+                        streaming_behavior: Some(streaming_behavior),
                         source: Some(maho_ext_api::InputSource::Rpc),
                         client_message_id: client_message_id.clone(),
                         person_started,
