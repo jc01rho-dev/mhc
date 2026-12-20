@@ -1075,6 +1075,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn radius_default_is_a_concrete_model_in_its_bundled_catalog() {
+        let default = DEFAULT_MODEL_PER_PROVIDER
+            .iter()
+            .find(|(provider, _)| *provider == "radius")
+            .map(|(_, id)| *id)
+            .expect("radius default");
+        assert!(!["balanced", "cheap", "precise"].contains(&default));
+        assert!(
+            maho_ai::providers::radius_models::radius_models()
+                .iter()
+                .any(|model| model.id == default)
+        );
+    }
+
     fn model(provider: &str, id: &str) -> Model {
         let mut model = maho_ai::providers::all::get_builtin_models("openai").remove(0);
         model.provider = provider.into();

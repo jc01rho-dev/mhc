@@ -28,6 +28,33 @@ pub struct LoginFailureNotice {
 
 pub const LOGIN_CANCELLED_NOTICE: &str = "Login cancelled";
 
+pub(crate) fn should_select_login_default(
+    previous: &maho_ai::types::Model,
+    current: &maho_ai::types::Model,
+    previous_session: &str,
+    current_session: &str,
+) -> bool {
+    previous.provider == "unknown"
+        && previous.id == "unknown"
+        && previous == current
+        && previous_session == current_session
+}
+
+pub(crate) fn select_login_default<'a>(
+    models: impl IntoIterator<Item = &'a maho_ai::types::Model>,
+    provider: &str,
+    default_id: Option<&str>,
+) -> Option<&'a maho_ai::types::Model> {
+    let mut first = None;
+    for model in models {
+        first.get_or_insert(model);
+        if Some(model.id.as_str()) == default_id {
+            return Some(model);
+        }
+    }
+    if provider == "radius" { first } else { None }
+}
+
 pub fn is_login_cancellation(error: Option<&LoginFailure>) -> bool {
     match error {
         None | Some(LoginFailure::Cancelled | LoginFailure::Abort { .. }) => true,
@@ -76,6 +103,52 @@ pub fn describe_login_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refreshed_radius_catalog_prefers_the_default_then_falls_back_to_catalog_order() {
+        let mut fast = maho_ai::providers::radius_models::radius_models()
+            .into_iter()
+            .next()
+            .expect("radius model");
+        fast.id = "fast".into();
+        let mut default = fast.clone();
+        default.id = maho_core::model_resolver::DEFAULT_MODEL_PER_PROVIDER
+            .iter()
+            .find(|(provider, _)| *provider == "radius")
+            .map(|(_, id)| (*id).to_owned())
+            .expect("radius default");
+        let catalog = [fast.clone(), default.clone()];
+        assert_eq!(
+            select_login_default(catalog.iter(), "radius", Some(&default.id))
+                .map(|model| &model.id),
+            Some(&default.id)
+        );
+        assert_eq!(
+            select_login_default([&fast], "radius", Some(&default.id)).map(|model| &model.id),
+            Some(&fast.id)
+        );
+    }
+
+    #[test]
+    fn a_model_selected_during_login_is_not_replaced() {
+        let mut previous = maho_ai::providers::radius_models::radius_models()
+            .into_iter()
+            .next()
+            .expect("radius model");
+        previous.provider = "unknown".into();
+        previous.id = "unknown".into();
+        let mut selected = previous.clone();
+        selected.id = "chosen".into();
+        assert!(should_select_login_default(
+            &previous, &previous, "one", "one"
+        ));
+        assert!(!should_select_login_default(
+            &previous, &selected, "one", "one"
+        ));
+        assert!(!should_select_login_default(
+            &previous, &previous, "one", "two"
+        ));
+    }
 
     #[test]
     fn classifies_cancellation_and_provider_failures() {

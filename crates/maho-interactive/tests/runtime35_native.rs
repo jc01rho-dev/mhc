@@ -601,6 +601,49 @@ async fn login_cached_default_is_selected_before_catalog_refresh_completes() {
 }
 
 #[tokio::test]
+async fn radius_login_selects_its_concrete_default_model() {
+    use maho_interactive::interactive_mode::AuthLifecycleEvent;
+    use maho_tui::tui::Component;
+
+    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "radius",
+        "claude-opus-5-5",
+        true,
+    );
+    let mut events = mode.subscribe_auth_lifecycle();
+    mode.enqueue_submission(
+        &maho_interactive::interactive_mode::internal_command("/login-provider radius api_key"),
+        None,
+    );
+    assert_eq!(
+        mode.dispatch_submission().await.expect("login"),
+        Some(maho_core::agent_session::PromptDisposition::Handled)
+    );
+    next_auth_lifecycle_event(&mut mode, &mut events, |event| {
+        matches!(event, AuthLifecycleEvent::PromptReady)
+    })
+    .await;
+    mode.handle_input("test-key");
+    mode.handle_input("\r");
+    assert!(matches!(
+        next_auth_lifecycle_event(&mut mode, &mut events, |event| matches!(
+            event,
+            AuthLifecycleEvent::LoginCatalogCompleted { .. }
+        ))
+        .await,
+        AuthLifecycleEvent::LoginCatalogCompleted {
+            outcome: Ok(()),
+            selection_error: None,
+            ..
+        }
+    ));
+    assert_eq!(session.model().provider, "radius");
+    assert_eq!(session.model().id, "claude-opus-5-5");
+}
+
+#[tokio::test]
 async fn login_catalog_completion_does_not_replace_a_new_session_model() {
     use maho_interactive::interactive_mode::{AuthLifecycleEvent, AuthLifecycleOutcome};
     use maho_tui::tui::Component;
