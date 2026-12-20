@@ -129,11 +129,10 @@ impl Drop for ToolExecutionCacheMemory {
 
 /// Keep the upstream UTF-16 estimate so frame and card figures remain comparable.
 pub fn line_array_bytes(lines: &[String]) -> usize {
-    lines.len() * 8
-        + lines
-            .iter()
-            .map(|line| line.encode_utf16().count() * 2)
-            .sum::<usize>()
+    lines
+        .iter()
+        .map(|line| maho_tui::tui::frame_line_bytes(line))
+        .sum()
 }
 
 pub fn serialized_tool_result_bytes(

@@ -33,6 +33,11 @@ const MAX_RENDER_WRITE_CHARS: usize = 1024 * 1024;
 const VIEWPORT_RENDER_OVERSCAN: usize = 16;
 const MAX_SCROLL_DIFF_ROWS: usize = 4;
 const SEGMENT_RESET: &str = "\x1b[0m\x1b]8;;\x07";
+
+/// Byte estimate for one committed frame line, matching senpi's `8 + line.length * 2` (UTF-16).
+pub fn frame_line_bytes(line: &str) -> usize {
+    8 + line.encode_utf16().count() * 2
+}
 /// Stands in for an image row in `TuiBaseState::previous_raw_lines`: the payload itself is kept
 /// only once, in `previous_lines`, so a multi-megabyte base64 escape sequence is not copied a
 /// second time just to answer "did this row change?".
@@ -957,6 +962,7 @@ pub trait ViewportTui {
 /// [`OverlayHandle`] closures - which in JS just close over `this` - can reach the same state).
 pub struct TuiBaseState {
     pub previous_lines: Vec<String>,
+    previous_lines_bytes: usize,
     previous_raw_lines: Vec<String>,
     normalize_memo: std::collections::HashMap<String, String>,
     pub previous_kitty_image_ids: HashSet<u32>,
@@ -1117,6 +1123,7 @@ impl Default for TuiBaseState {
     fn default() -> Self {
         Self {
             previous_lines: Vec::new(),
+            previous_lines_bytes: 0,
             previous_raw_lines: Vec::new(),
             normalize_memo: std::collections::HashMap::new(),
             previous_kitty_image_ids: HashSet::new(),
@@ -1506,6 +1513,35 @@ impl PendingTerminalColorsQuery {
 }
 
 impl TuiBase {
+    /// Replace the held frame and update its byte total; when `unchanged_prefix` is positive and
+    /// re-summing the changed tails touches fewer lines than a full scan, adjust the held total.
+    pub(crate) fn set_previous_lines(
+        state: &mut TuiBaseState,
+        lines: Vec<String>,
+        unchanged_prefix: usize,
+    ) {
+        let prev_len = state.previous_lines.len();
+        let prefix = unchanged_prefix.min(prev_len).min(lines.len());
+        let bytes = if prefix > 0 && prev_len < 2 * prefix {
+            let mut total = state.previous_lines_bytes;
+            for line in &state.previous_lines[prefix..] {
+                total = total.saturating_sub(frame_line_bytes(line));
+            }
+            for line in &lines[prefix..] {
+                total += frame_line_bytes(line);
+            }
+            total
+        } else {
+            lines.iter().map(|line| frame_line_bytes(line)).sum()
+        };
+        state.previous_lines_bytes = bytes;
+        state.previous_lines = lines;
+    }
+
+    pub fn previous_lines_bytes(&self) -> usize {
+        self.state.borrow().previous_lines_bytes
+    }
+
     pub fn new() -> Self {
         Self {
             container: Container::new(),
@@ -2677,6 +2713,7 @@ impl TuiBase {
         state.scrollback_stale = false;
         state.scrollback_catchup_pending = false;
         state.previous_lines.clear();
+        state.previous_lines_bytes = 0;
         state.previous_raw_lines.clear();
         state.previous_kitty_image_ids.clear();
         state.previous_width = 0;
@@ -2753,6 +2790,7 @@ impl TuiBase {
         state.scrollback_catchup_pending = false;
         state.reset_render_state_pending = true;
         state.previous_lines.clear();
+        state.previous_lines_bytes = 0;
         state.previous_raw_lines.clear();
         state.previous_width = -1;
         state.previous_height = -1;
@@ -3711,6 +3749,11 @@ impl TuiBase {
             return;
         };
 
+        // Lines before this index match the held frame; the viewport branch below may move first_changed.
+        let unchanged_prefix = match normalized.first_raw_changed {
+            Some(raw) if normalized.bounded => first_changed.min(raw),
+            _ => first_changed,
+        };
         let append_start =
             appended_lines && first_changed == previous_lines_len && first_changed > 0;
         let insert_scroll_plan = self.create_viewport_insert_scroll_plan(
@@ -3842,7 +3885,7 @@ impl TuiBase {
                 let mut state = self.state.borrow_mut();
                 state.cursor_row = new_lines.len().saturating_sub(1);
                 state.max_lines_rendered = state.max_lines_rendered.max(new_lines.len());
-                state.previous_lines = new_lines;
+                Self::set_previous_lines(&mut state, new_lines, 0);
                 Self::store_previous_raw_lines(&mut state, raw_lines);
                 state.previous_width = width as i64;
                 state.previous_height = height as i64;
@@ -3972,6 +4015,7 @@ impl TuiBase {
                             &mut viewport_top,
                             &mut hardware_cursor_row,
                             needs_kitty_expansion,
+                            unchanged_prefix,
                         );
                         return;
                     }
@@ -3993,6 +4037,7 @@ impl TuiBase {
             &mut viewport_top,
             &mut hardware_cursor_row,
             needs_kitty_expansion,
+            unchanged_prefix,
         );
     }
 
@@ -4175,7 +4220,7 @@ impl TuiBase {
         state.cursor_row = new_lines.len().saturating_sub(1);
         state.max_lines_rendered = state.max_lines_rendered.max(new_lines.len());
         state.previous_viewport_top = plan.viewport_top;
-        state.previous_lines = new_lines;
+        Self::set_previous_lines(&mut state, new_lines, 0);
         Self::store_previous_raw_lines(&mut state, raw_lines);
         state.previous_kitty_image_ids = kitty_image_ids;
         state.previous_width = width as i64;
@@ -4234,7 +4279,7 @@ impl TuiBase {
         state.cursor_row = new_lines.len().saturating_sub(1);
         state.max_lines_rendered = new_lines.len();
         state.previous_viewport_top = buffer_length.saturating_sub(height);
-        state.previous_lines = new_lines;
+        Self::set_previous_lines(&mut state, new_lines, 0);
         Self::store_previous_raw_lines(&mut state, raw_lines);
         state.previous_kitty_image_ids = kitty_image_ids;
         state.previous_width = width as i64;
@@ -4323,7 +4368,7 @@ impl TuiBase {
         state.cursor_row = new_lines.len().saturating_sub(1);
         state.max_lines_rendered = new_lines.len();
         state.previous_viewport_top = (last_row + 1).saturating_sub(height);
-        state.previous_lines = new_lines.to_vec();
+        Self::set_previous_lines(&mut state, new_lines.to_vec(), 0);
         Self::store_previous_raw_lines(&mut state, raw_lines);
         state.previous_kitty_image_ids = kitty_image_ids;
         state.previous_width = width as i64;
@@ -4390,7 +4435,7 @@ impl TuiBase {
         state.cursor_row = new_lines.len().saturating_sub(1);
         state.max_lines_rendered = new_lines.len();
         state.previous_viewport_top = viewport_top;
-        state.previous_lines = new_lines;
+        Self::set_previous_lines(&mut state, new_lines, 0);
         Self::store_previous_raw_lines(&mut state, raw_lines);
         state.previous_kitty_image_ids = kitty_image_ids;
         state.previous_width = width as i64;
@@ -4446,7 +4491,7 @@ impl TuiBase {
         state.cursor_row = new_lines.len().saturating_sub(1);
         state.max_lines_rendered = state.max_lines_rendered.max(new_lines.len());
         state.previous_viewport_top = viewport_top;
-        state.previous_lines = new_lines;
+        Self::set_previous_lines(&mut state, new_lines, 0);
         Self::store_previous_raw_lines(&mut state, raw_lines);
         state.previous_kitty_image_ids = kitty_image_ids;
         state.previous_width = width as i64;
@@ -4543,7 +4588,7 @@ impl TuiBase {
         }
         let kitty_image_ids = Self::collect_kitty_image_ids(&new_lines);
         let mut state = self.state.borrow_mut();
-        state.previous_lines = new_lines;
+        Self::set_previous_lines(&mut state, new_lines, 0);
         Self::store_previous_raw_lines(&mut state, raw_lines);
         state.previous_kitty_image_ids = kitty_image_ids;
         state.previous_width = width as i64;
@@ -4613,6 +4658,7 @@ impl TuiBase {
         viewport_top: &mut usize,
         hardware_cursor_row: &mut usize,
         needs_kitty_expansion: bool,
+        unchanged_prefix: usize,
     ) {
         let mut buffer = FRAME_BEGIN.to_string();
         buffer += &self.delete_changed_kitty_images(first_changed, last_changed);
@@ -4731,7 +4777,7 @@ impl TuiBase {
         state.max_lines_rendered = state.max_lines_rendered.max(new_lines.len());
         let scroll_top = (final_cursor_row as i64 - height as i64 + 1).max(0) as usize;
         state.previous_viewport_top = (*prev_viewport_top).max(scroll_top);
-        state.previous_lines = new_lines;
+        Self::set_previous_lines(&mut state, new_lines, unchanged_prefix);
         Self::store_previous_raw_lines(&mut state, raw_lines);
         if let Some(kitty_image_ids) = kitty_image_ids {
             state.previous_kitty_image_ids = kitty_image_ids;
@@ -4810,7 +4856,7 @@ impl TuiBase {
         let buffer_length = height.max(new_lines.len());
         state.previous_viewport_top = buffer_length.saturating_sub(height);
         state.previous_kitty_image_ids = Self::collect_kitty_image_ids(&new_lines);
-        state.previous_lines = new_lines;
+        Self::set_previous_lines(&mut state, new_lines, 0);
         Self::store_previous_raw_lines(&mut state, raw_lines);
         state.previous_width = width as i64;
         state.previous_height = height as i64;
