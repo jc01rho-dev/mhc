@@ -361,6 +361,46 @@ pub async fn reconcile_reflection_runs_with_signal(
     defer_on_scheduler_contention: bool,
     signal: Option<&maho_ext_api::AbortSignal>,
 ) -> Result<Vec<(String, String)>, String> {
+    reconcile_reflection_runs_observed(
+        context,
+        recovery,
+        logger,
+        defer_on_scheduler_contention,
+        signal,
+        None,
+    )
+    .await
+}
+
+/// What a completed pass left behind (upstream `onPassComplete` state).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReconcilePassState {
+    /// Run directories the pass could not mark reconciled.
+    pub unsettled_runs: usize,
+}
+
+/// Marks a terminal run directory whose receipt is backfilled and which holds no temporary, so later
+/// passes skip it. A terminal run never changes again; re-reading every one of them on every pass made
+/// a pass grow with every run the identity ever kept (omo #12355). The marker is honoured only while it
+/// is at least as new as the run's ledger and terminal sentinels, so a rewritten generation is reconsidered.
+const RUN_RECONCILED_MARKER: &str = "reconciled.json";
+const RUN_STATE_FILES: [&str; 4] = [
+    "ledger.json",
+    "final.json",
+    "abandoned.json",
+    "quarantined.json",
+];
+
+/// [`reconcile_reflection_runs_with_signal`] that reports a completed pass to `on_pass_complete`. A pass
+/// deferred on scheduler contention, aborted or failed never reports.
+pub async fn reconcile_reflection_runs_observed(
+    context: &RunFinalizationContext<'_>,
+    recovery: &dyn ReflectionRecoveryPort,
+    logger: Option<&(dyn super::run_reconciliation_sweep::ReflectionSweepLogger + Sync)>,
+    defer_on_scheduler_contention: bool,
+    signal: Option<&maho_ext_api::AbortSignal>,
+    on_pass_complete: Option<&dyn Fn(ReconcilePassState)>,
+) -> Result<Vec<(String, String)>, String> {
     use super::run_liveness::throw_if_aborted;
     throw_if_aborted(signal)?;
     let mut results = vec![];
@@ -404,9 +444,13 @@ pub async fn reconcile_reflection_runs_with_signal(
     }
     paths.sort();
     let mut reserved: Option<memory_core::reflection::ReservationState> = None;
+    let mut unsettled_runs = 0;
     for path in paths {
         throw_if_aborted(signal)?;
-        super::run_temporaries::sweep_stranded_run_temporaries(
+        if is_reconciled_run(&path)? {
+            continue;
+        }
+        let kept_temporaries = super::run_temporaries::sweep_stranded_run_temporaries(
             &path,
             (context.now_ms)() as f64,
             &liveness,
@@ -416,14 +460,22 @@ pub async fn reconcile_reflection_runs_with_signal(
             || path.join("abandoned.json").exists()
             || path.join("quarantined.json").exists()
         {
-            super::run_receipt_backfill::backfill_run_receipt_sync(
+            let backfilled = super::run_receipt_backfill::backfill_run_receipt_sync(
                 &context.identity.paths.runtime,
                 &path,
-                None,
-                None,
+                context.receipts,
+                context
+                    .warn
+                    .map(|warn| warn as &dyn Fn(&str, &std::collections::BTreeMap<String, String>)),
             );
+            if backfilled && kept_temporaries == 0 {
+                mark_reconciled(&path)?;
+            } else {
+                unsettled_runs += 1;
+            }
             continue;
         }
+        unsettled_runs += 1;
         let ledger = if path.join("ledger.json").exists() {
             read_ledger_or_none(&path)
         } else {
@@ -483,7 +535,43 @@ pub async fn reconcile_reflection_runs_with_signal(
             signal,
         },
     )?;
+    if let Some(on_pass_complete) = on_pass_complete {
+        on_pass_complete(ReconcilePassState { unsettled_runs });
+    }
     Ok(results)
+}
+fn mark_reconciled(run_dir: &Path) -> Result<(), String> {
+    let run_id = run_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    super::run_artifacts::write_run_json_atomic(
+        &run_dir.join(RUN_RECONCILED_MARKER),
+        &serde_json::json!({ "version": 1, "runId": run_id }),
+        0o600,
+    )
+    .map_err(|error| error.to_string())
+}
+fn is_reconciled_run(run_dir: &Path) -> Result<bool, String> {
+    let Some(marked) = modified_at(&run_dir.join(RUN_RECONCILED_MARKER))? else {
+        return Ok(false);
+    };
+    for file in RUN_STATE_FILES {
+        if modified_at(&run_dir.join(file))?.is_some_and(|changed| changed > marked) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+fn modified_at(path: &Path) -> Result<Option<std::time::SystemTime>, String> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => metadata
+            .modified()
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
 }
 fn read_ledger_or_none(run_dir: &Path) -> Option<ReservationRunLedger> {
     parse_reservation_run_ledger(read_run_json(&run_dir.join("ledger.json")).ok()?).ok()
@@ -1601,3 +1689,6 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+#[path = "run_reconciliation_incremental_tests.rs"]
+mod incremental_tests;

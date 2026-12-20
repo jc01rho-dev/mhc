@@ -128,7 +128,19 @@ pub struct MemoryIdentityRuntime {
     pub sandbox: IdentitySandbox,
     /// The one identity-wide reconcile in flight (upstream `reconciliation`).
     reconciliation: std::sync::Mutex<Option<ReconcileFlight>>,
+    /// The runs directory's stamp when a pass last finished with nothing left to reconcile. Adding or
+    /// removing a run directory changes it, so an equal stamp means a new pass has nothing to do
+    /// (omo #12355).
+    settled_runs_stamp: std::sync::Mutex<Option<RunsStamp>>,
 }
+/// Options of one identity-wide reconcile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdentityReconcileOptions {
+    /// Returns at once when the last pass left every run directory reconciled and no run directory
+    /// was added or removed since.
+    pub skip_unchanged: bool,
+}
+type RunsStamp = Vec<Option<std::time::SystemTime>>;
 type ReconcileOutcome = Result<Vec<(String, String)>, String>;
 /// The shared flight: its first observer owns cancellation; others wait for its outcome.
 struct ReconcileFlight {
@@ -169,6 +181,7 @@ pub fn create_identity_runtime(
         runner,
         sandbox: Default::default(),
         reconciliation: Default::default(),
+        settled_runs_stamp: Default::default(),
     })
 }
 impl MemoryIdentityRuntime {
@@ -183,6 +196,7 @@ impl MemoryIdentityRuntime {
             runner: Default::default(),
             sandbox: Default::default(),
             reconciliation: Default::default(),
+            settled_runs_stamp: Default::default(),
         }
     }
 
@@ -245,7 +259,32 @@ impl MemoryIdentityRuntime {
         launch: &dyn Fn(&memory_core::reflection::ReservedRun),
         signal: Option<&maho_ext_api::AbortSignal>,
     ) -> Result<Vec<(String, String)>, String> {
+        self.reconcile_with_options(now, recovery, launch, signal, Default::default())
+            .await
+    }
+    /// [`Self::reconcile_with_signal`] with options; `skip_unchanged` returns an empty result at once
+    /// while the identity's latch holds.
+    pub async fn reconcile_with_options(
+        &self,
+        now: &dyn Fn() -> i64,
+        recovery: &dyn crate::worker::run_reconciliation::ReflectionRecoveryPort,
+        launch: &dyn Fn(&memory_core::reflection::ReservedRun),
+        signal: Option<&maho_ext_api::AbortSignal>,
+        options: IdentityReconcileOptions,
+    ) -> Result<Vec<(String, String)>, String> {
         use crate::worker::run_liveness::{OBSERVATION_ABORTED, throw_if_aborted};
+        if options.skip_unchanged {
+            let current = self.runs_stamp()?;
+            if self
+                .settled_runs_stamp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                == Some(&current)
+            {
+                return Ok(Vec::new());
+            }
+        }
         enum Joined {
             Drive(u64, tokio::sync::watch::Sender<Option<ReconcileOutcome>>),
             Join(
@@ -353,6 +392,11 @@ impl MemoryIdentityRuntime {
             return outcome;
         }
     }
+    /// The stamp the latch compares: the runs directory's modification time, `None` while it is absent.
+    fn runs_stamp(&self) -> Result<RunsStamp, String> {
+        let runs = self.identity.identity_paths.reflection.join("runs");
+        Ok(vec![modified_at(&runs)?])
+    }
     async fn drive_reconcile(
         &self,
         now: &dyn Fn() -> i64,
@@ -360,8 +404,32 @@ impl MemoryIdentityRuntime {
         launch: &dyn Fn(&memory_core::reflection::ReservedRun),
         signal: Option<&maho_ext_api::AbortSignal>,
     ) -> Result<Vec<(String, String)>, String> {
+        let stamp = self.runs_stamp()?;
+        let unsettled_runs = std::cell::Cell::new(None);
+        let on_pass_complete = |state: crate::worker::run_reconciliation::ReconcilePassState| {
+            unsettled_runs.set(Some(state.unsettled_runs));
+        };
+        let outcome = self
+            .drive_reconcile_pass(now, recovery, launch, signal, &on_pass_complete)
+            .await;
+        if unsettled_runs.get() == Some(0) {
+            *self
+                .settled_runs_stamp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stamp);
+        }
+        outcome
+    }
+    async fn drive_reconcile_pass(
+        &self,
+        now: &dyn Fn() -> i64,
+        recovery: &dyn crate::worker::run_reconciliation::ReflectionRecoveryPort,
+        launch: &dyn Fn(&memory_core::reflection::ReservedRun),
+        signal: Option<&maho_ext_api::AbortSignal>,
+        on_pass_complete: &dyn Fn(crate::worker::run_reconciliation::ReconcilePassState),
+    ) -> Result<Vec<(String, String)>, String> {
         let identity = as_memory_identity(&self.identity);
-        crate::worker::run_reconciliation::reconcile_reflection_runs_with_signal(
+        crate::worker::run_reconciliation::reconcile_reflection_runs_observed(
             &crate::worker::run_finalization_types::RunFinalizationContext {
                 identity: &identity,
                 reservation: self.store.as_ref(),
@@ -374,8 +442,19 @@ impl MemoryIdentityRuntime {
             None,
             true,
             signal,
+            Some(on_pass_complete),
         )
         .await
+    }
+}
+fn modified_at(path: &std::path::Path) -> Result<Option<std::time::SystemTime>, String> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => metadata
+            .modified()
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
     }
 }
 pub fn create_identity_reservation_store(
@@ -632,6 +711,97 @@ mod tests {
         );
         assert!(cleanup.worktree_removed && cleanup.branch_removed);
     }
+    fn latch_runtime(root: &std::path::Path) -> MemoryIdentityRuntime {
+        let context = MemoryIdentityContext::new(
+            "agent-test".into(),
+            memory_core::identity::layout::build_identity_paths(root, "agent-test"),
+            crate::binding::MemorySessionBinding {
+                identity: "agent-test".into(),
+                repo_path_hash: "hash".into(),
+                bound_at: 1.0,
+            },
+        );
+        let settings = crate::reflection_settings::resolve_memory_settings(None).unwrap();
+        create_identity_runtime(context, &settings).unwrap()
+    }
+
+    /// Plants an ownerless completion temporary that every pass removes once it is a day old, so its
+    /// survival tells whether a pass ran. The completions directory is outside the latch's stamp.
+    fn plant_pass_probe(runtime: &MemoryIdentityRuntime, name: &str) -> std::path::PathBuf {
+        let completions = runtime
+            .identity
+            .identity_paths
+            .reflection
+            .join("completions");
+        std::fs::create_dir_all(&completions).unwrap();
+        let probe = completions.join(format!(
+            "{name}.json.tmp-0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b"
+        ));
+        std::fs::write(&probe, b"{}").unwrap();
+        probe
+    }
+
+    const SKIP_UNCHANGED: IdentityReconcileOptions = IdentityReconcileOptions {
+        skip_unchanged: true,
+    };
+
+    #[tokio::test]
+    async fn given_a_pass_that_left_every_run_reconciled_when_later_passes_may_skip_an_unchanged_identity_then_only_a_new_run_directory_starts_another_pass()
+     {
+        // given
+        let root = tempfile::tempdir().unwrap();
+        let runtime = latch_runtime(root.path());
+        let runs = runtime.identity.identity_paths.reflection.join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        let now = || 4_000_000_000_000_i64;
+        let launch = |_run: &memory_core::reflection::ReservedRun| {};
+        let first = plant_pass_probe(&runtime, "first");
+        assert_eq!(
+            runtime
+                .reconcile_with_options(&now, &SweepRecovery, &launch, None, SKIP_UNCHANGED)
+                .await,
+            Ok(Vec::new())
+        );
+        assert!(!first.exists(), "the first call runs a pass");
+
+        // when
+        let skipped = plant_pass_probe(&runtime, "skipped");
+        assert_eq!(
+            runtime
+                .reconcile_with_options(&now, &SweepRecovery, &launch, None, SKIP_UNCHANGED)
+                .await,
+            Ok(Vec::new())
+        );
+
+        // then
+        assert!(skipped.exists(), "an unchanged identity is skipped");
+
+        // when: a caller that needs a real pass, and then a new run directory
+        assert_eq!(
+            runtime
+                .reconcile_with_options(&now, &SweepRecovery, &launch, None, Default::default())
+                .await,
+            Ok(Vec::new())
+        );
+        assert!(
+            !skipped.exists(),
+            "a caller without skip_unchanged runs a pass"
+        );
+        let after_new_run = plant_pass_probe(&runtime, "after-new-run");
+        std::fs::create_dir(runs.join("run-new")).unwrap();
+        // The completion sweep precedes the run directories, so the probe answers whatever the empty
+        // run directory leads to.
+        let _ = runtime
+            .reconcile_with_options(&now, &SweepRecovery, &launch, None, SKIP_UNCHANGED)
+            .await;
+
+        // then
+        assert!(
+            !after_new_run.exists(),
+            "a new run directory starts another pass"
+        );
+    }
+
     #[test]
     fn native_store_reserves_manual_run_and_adapts_state() {
         let root = tempfile::tempdir().unwrap();
