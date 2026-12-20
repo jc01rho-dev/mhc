@@ -273,7 +273,12 @@ async fn a_walk_from_home_never_enters_a_macos_privacy_protected_folder() {
     let signal = maho_machine_ops::CancellationToken::new();
 
     let globbed = maho_machine_ops::files::glob::local_glob_guarded(
-        "*.ts", &f.root, None, &signal, &protected,
+        "*.ts",
+        &f.root,
+        None,
+        &signal,
+        &protected,
+        maho_machine_ops::GlobOrder::Walk,
     )
     .await
     .unwrap();
@@ -316,6 +321,7 @@ async fn a_walk_started_inside_a_protected_folder_still_reads_it() {
         None,
         &maho_machine_ops::CancellationToken::new(),
         &protected,
+        maho_machine_ops::GlobOrder::Walk,
     )
     .await
     .unwrap();

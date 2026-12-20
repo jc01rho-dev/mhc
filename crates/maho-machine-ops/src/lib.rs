@@ -82,8 +82,8 @@ pub use policy::gate::{check_path, gated, resolve_op_path};
 pub use real_path::spawn_path_in;
 pub use types::{
     AccessMode, AuditEntry, AuditSink, AuditVerdict, BoxFuture, EditRequest, EditResult, EntryType,
-    GlobEntry, GlobRequest, GlobResult, GrepMatch, GrepRequest, GrepResult, ListEntry, ListRequest,
-    ListResult, OpArgs, OpContext, OpHooks, OpName, OpOutcome, PathLock, PolicyDecision,
-    PolicyHooks, Principal, PrincipalKind, ReadRequest, ReadResult, Scope, StatRequest, StatResult,
-    WriteRequest, WriteResult,
+    GlobEntry, GlobOrder, GlobRequest, GlobResult, GrepMatch, GrepRequest, GrepResult, ListEntry,
+    ListRequest, ListResult, OpArgs, OpContext, OpHooks, OpName, OpOutcome, PathLock,
+    PolicyDecision, PolicyHooks, Principal, PrincipalKind, ReadRequest, ReadResult, Scope,
+    StatRequest, StatResult, WriteRequest, WriteResult,
 };

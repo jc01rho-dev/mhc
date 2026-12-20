@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::errors::{MachineOpError, OpErrorCode};
-use crate::files::glob::local_glob;
+use crate::files::glob::local_glob_guarded;
 use crate::files::grep::local_grep;
 use crate::files::identity_access::{
     FileIdentity, IdentitySnapshot, ToolFileOpen, check_identity_access,
@@ -20,6 +20,7 @@ use crate::files::identity_access::{
 };
 use crate::files::identity_walk::identity_walk;
 use crate::files::path_lock::acquire_file_mutation_lock;
+use crate::files::privacy_protected::current_privacy_protected_dirs;
 use crate::node_path::{is_absolute_pattern, resolve};
 use crate::policy::filesystem::{FilesystemOperation, canonicalize_filesystem_path};
 use crate::policy::gate::{check_path, gated, resolve_op_path};
@@ -297,21 +298,35 @@ impl LocalFileOps {
         let mut pattern = req.pattern.clone();
         let leaves_the_root = is_absolute_pattern(&pattern)
             || pattern.split(['/', '\\']).any(|segment| segment == "..");
-        if ctx.scope.root.is_some() && leaves_the_root {
-            // An absolute or ".." pattern is judged by where its fixed part resolves, like every other path:
-            // the check below allows it inside the scope root and refuses it outside.
-            let Some((base, rest)) = split_glob_base(&pattern, &cwd) else {
-                return Err(MachineOpError::policy_denied(
-                    "a glob pattern may not use '..' after a wildcard",
-                ));
-            };
-            cwd = base;
-            pattern = rest;
+        if leaves_the_root {
+            // An absolute or ".." pattern walks from where its fixed part resolves, scoped or not: from cwd, a
+            // base outside it is never found and a base under it costs a walk of all of cwd. Under a scope root
+            // the check below allows that base inside the root and refuses it outside.
+            match split_glob_base(&pattern, &cwd) {
+                Some((base, rest)) => {
+                    cwd = base;
+                    pattern = rest;
+                }
+                None if ctx.scope.root.is_some() => {
+                    return Err(MachineOpError::policy_denied(
+                        "a glob pattern may not use '..' after a wildcard",
+                    ));
+                }
+                None => {}
+            }
         }
         check_path(&cwd, FilesystemOperation::Enumerate, OpName::FilesGlob, ctx).await?;
         gated(OpName::FilesGlob, OpArgs::Glob(req), ctx, async {
             check_identity_access(&cwd).await?;
-            local_glob(&pattern, &cwd, req.limit, &ctx.signal).await
+            local_glob_guarded(
+                &pattern,
+                &cwd,
+                req.limit,
+                &ctx.signal,
+                &current_privacy_protected_dirs(),
+                req.order,
+            )
+            .await
         })
         .await
     }
@@ -428,6 +443,9 @@ impl LocalFileOps {
     }
 }
 
+/// Byte length of the prefix and root that anchor an absolute pattern (`/`, `C:\`, `\\?\C:\`,
+/// `\\server\share\`). They name a location, so none of their characters is glob syntax: the `?` of `\\?\` is
+/// no wildcard.
 fn pattern_anchor_len(pattern: &str) -> usize {
     let mut len = 0;
     for component in Path::new(pattern).components() {
@@ -451,7 +469,8 @@ fn glob_base_dir(anchor: &str, fixed: &[&str], cwd: &Path) -> PathBuf {
 /// Split a glob pattern into the directory its fixed leading segments name (resolved against `cwd`) and
 /// the rest, which starts at the first segment with glob syntax. A pattern with no glob syntax splits
 /// before its last segment; one ending in a separator lists that directory like `*`. `None` when `..`
-/// follows a wildcard: where that lands is known only after matching.
+/// follows a wildcard: where that lands is known only after matching. The prefix and root of an absolute
+/// pattern name the base directly; only the segments after them are searched for glob syntax.
 fn split_glob_base(pattern: &str, cwd: &Path) -> Option<(PathBuf, String)> {
     let anchor_len = if is_absolute_pattern(pattern) {
         pattern_anchor_len(pattern)
@@ -555,6 +574,28 @@ mod tests {
         assert_eq!(split_glob_base("dir/*/../a.ts", cwd), None);
         assert_eq!(split_glob_base("/r/**/../a.ts", cwd), None);
         assert_eq!(split_glob_base("*/..", cwd), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_rooted_pattern_splits_after_its_windows_prefix() {
+        let cwd = Path::new(r"C:\cwd");
+        assert_eq!(
+            split_glob_base(r"\\?\C:\dir\*.ts", cwd),
+            Some((PathBuf::from(r"\\?\C:\dir"), "*.ts".to_owned()))
+        );
+        assert_eq!(
+            split_glob_base(r"C:\dir\*.ts", cwd),
+            Some((PathBuf::from(r"C:\dir"), "*.ts".to_owned()))
+        );
+        assert_eq!(
+            split_glob_base(r"\\server\share\dir\*", cwd),
+            Some((PathBuf::from(r"\\server\share\dir"), "*".to_owned()))
+        );
+        assert_eq!(
+            split_glob_base(r"C:\*.ts", cwd),
+            Some((PathBuf::from(r"C:\"), "*.ts".to_owned()))
+        );
     }
 
     #[cfg(unix)]
