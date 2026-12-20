@@ -1817,6 +1817,136 @@ async fn compaction_and_retry_events_mount_status_indicators() {
     );
 }
 
+/// senpi#2897: a retried failure stays quiet even though its text says OAuth. The upstream case's
+/// `message_end` ownership and expanded-details assertions are not ported: the fork has no
+/// `message_end` provider-error classification path (senpi#1874/#6012) and `set_tools_expanded`
+/// does not reach provider notices.
+#[tokio::test]
+async fn retried_oauth_wording_stays_quiet_until_the_episode_succeeds() {
+    use maho_ext_api::AgentSessionEvent;
+    use maho_tui::{tui::Component, utils::strip_terminal_sequences};
+    let (mut mode, _directory) = native_mode();
+    mode.handle_session_event(&AgentSessionEvent::AutoRetryStart {
+        attempt: 1,
+        max_attempts: 3,
+        delay_ms: 2000,
+        error_message: "OAuth refresh failed for fixture".into(),
+    });
+    let retry_frame = strip_terminal_sequences(&mode.render(200).join("\n"));
+    assert!(
+        !retry_frame.contains("OAuth refresh failed"),
+        "the collapsed notice keeps the raw failure out of the transcript: {retry_frame}"
+    );
+    assert!(
+        retry_frame.contains("Retrying (1/3)"),
+        "the retry status indicator is mounted: {retry_frame}"
+    );
+    mode.handle_session_event(&AgentSessionEvent::AutoRetryEnd {
+        success: true,
+        attempt: 1,
+        final_error: None,
+    });
+    let recovered_frame = strip_terminal_sequences(&mode.render(200).join("\n"));
+    assert!(
+        !recovered_frame.contains("Retrying (1/3)"),
+        "a successful retry clears the indicator: {recovered_frame}"
+    );
+    assert!(
+        !recovered_frame.contains("could not complete the request"),
+        "a successful retry appends no final failure: {recovered_frame}"
+    );
+}
+
+/// senpi#2897: a retry episode whose wording no classifier calls transient closes with the one
+/// quiet final notice.
+#[tokio::test]
+async fn retried_failure_closes_with_one_quiet_notice_whatever_its_wording() {
+    use maho_ext_api::AgentSessionEvent;
+    use maho_tui::{tui::Component, utils::strip_terminal_sequences};
+    let (mut mode, _directory) = native_mode();
+    mode.handle_session_event(&AgentSessionEvent::AutoRetryStart {
+        attempt: 1,
+        max_attempts: 2,
+        delay_ms: 2000,
+        error_message: "OAuth refresh failed for fixture".into(),
+    });
+    mode.handle_session_event(&AgentSessionEvent::AutoRetryEnd {
+        success: false,
+        attempt: 2,
+        final_error: Some("OAuth refresh failed for fixture".into()),
+    });
+    let frame = strip_terminal_sequences(&mode.render(200).join("\n"));
+    assert!(
+        frame.contains("The model provider could not complete the request after 2 retries"),
+        "the episode closes with the quiet final notice: {frame}"
+    );
+    assert!(
+        !frame.contains("Retry failed after"),
+        "no verbose retry error is appended: {frame}"
+    );
+}
+
+/// A hard failure that ends a retry no episode recorded keeps the verbose error.
+#[tokio::test]
+async fn hard_retry_failure_without_an_episode_stays_verbose() {
+    use maho_ext_api::AgentSessionEvent;
+    use maho_tui::{tui::Component, utils::strip_terminal_sequences};
+    let (mut mode, _directory) = native_mode();
+    mode.handle_session_event(&AgentSessionEvent::AutoRetryEnd {
+        success: false,
+        attempt: 1,
+        final_error: Some("invalid api key".into()),
+    });
+    let frame = strip_terminal_sequences(&mode.render(200).join("\n"));
+    assert!(
+        frame.contains("Retry failed after 1 attempts: invalid api key"),
+        "a non-retryable failure outside an episode is shown verbatim: {frame}"
+    );
+    assert!(
+        !frame.contains("could not complete the request"),
+        "no quiet provider notice is invented: {frame}"
+    );
+}
+
+/// senpi `providerErrors?.newTurn()` on a user `message_start`: the next turn's retry episode gets
+/// its own notice instead of hiding the previous turn's final summary.
+#[tokio::test]
+async fn a_new_user_turn_starts_a_fresh_provider_notice() {
+    use maho_ext_api::AgentSessionEvent;
+    use maho_tui::{tui::Component, utils::strip_terminal_sequences};
+    let (mut mode, _directory) = native_mode();
+    mode.handle_session_event(&AgentSessionEvent::AutoRetryStart {
+        attempt: 1,
+        max_attempts: 2,
+        delay_ms: 2000,
+        error_message: "OAuth refresh failed for fixture".into(),
+    });
+    mode.handle_session_event(&AgentSessionEvent::AutoRetryEnd {
+        success: false,
+        attempt: 2,
+        final_error: Some("OAuth refresh failed for fixture".into()),
+    });
+    let message = serde_json::from_value(
+        serde_json::json!({"role":"user","content":"next-turn","timestamp":0}),
+    )
+    .expect("user message");
+    mode.handle_event(&maho_agent::types::AgentEvent::MessageStart {
+        message,
+        streaming: None,
+    });
+    mode.handle_session_event(&AgentSessionEvent::AutoRetryStart {
+        attempt: 1,
+        max_attempts: 2,
+        delay_ms: 2000,
+        error_message: "second failure".into(),
+    });
+    let frame = strip_terminal_sequences(&mode.render(200).join("\n"));
+    assert!(
+        frame.contains("The model provider could not complete the request after 2 retries"),
+        "the previous turn's final summary survives the next turn's retry: {frame}"
+    );
+}
+
 /// senpi#4295 (a37de3fcb3): `session_recovered` is shown as `showWarning(sanitizeTerminalLabel(notice))`.
 #[tokio::test]
 async fn session_recovered_shows_the_sanitized_notice_as_a_warning() {

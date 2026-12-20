@@ -12606,8 +12606,17 @@ impl InteractiveMode {
         self.login_dialog = Some(dialog);
     }
 
-    /// senpi `getProviderErrors().finish(raw)`: mounts each newly recorded notice in the chat.
+    /// senpi `getProviderErrors().finish(raw)`.
     fn finish_provider_error(&mut self, raw: &str) {
+        self.with_provider_errors(|errors| errors.finish(Some(raw), None));
+    }
+
+    /// senpi `getProviderErrors()`: applies `update` to the current provider-failure episode and
+    /// mounts each notice it newly recorded in the chat.
+    fn with_provider_errors(
+        &mut self,
+        update: impl FnOnce(&mut crate::provider_error_presentation::ProviderErrorPresentation),
+    ) {
         let presentation = self
             .provider_errors
             .get_or_insert_with(|| {
@@ -12617,7 +12626,7 @@ impl InteractiveMode {
             })
             .clone();
         let before = presentation.borrow().notices.len();
-        presentation.borrow_mut().finish(Some(raw), None);
+        update(&mut *presentation.borrow_mut());
         let after = presentation.borrow().notices.len();
         for index in before..after {
             self.chat
@@ -13303,6 +13312,9 @@ impl InteractiveMode {
             AgentSessionEvent::HighReasoningWarning { model_id, provider, thinking_level } => self.show_high_reasoning_warning(model_id, provider, *thinking_level),
             AgentSessionEvent::ThinkingLevelChanged { level, .. } => self.show_status(format!("Thinking level: {}", serde_json::to_value(level).expect("level").as_str().expect("string"))),
             AgentSessionEvent::AutoRetryStart { attempt, max_attempts, delay_ms, error_message } => {
+                // The session decided to retry, so the failure is transient whatever its wording (senpi#2897).
+                let expanded = self.tools_expanded;
+                self.with_provider_errors(|errors| errors.retrying(error_message, expanded));
                 // senpi `shouldShowRetryIndicator`: a zero-delay retry onto a fallback model shows no countdown.
                 let fallback_applied = std::mem::take(&mut self.fallback_applied_before_retry_start);
                 if *delay_ms != 0 || !fallback_applied { self.show_retry_status_indicator(*attempt, *max_attempts, *delay_ms, error_message); }
@@ -13310,7 +13322,15 @@ impl InteractiveMode {
             AgentSessionEvent::AutoRetryEnd { success, attempt, final_error } => {
                 self.fallback_applied_before_retry_start = false;
                 self.clear_status_indicator(Some(StatusIndicatorKind::Retry));
-                if !*success && final_error.as_deref() != Some("Retry cancelled") {
+                // Show error only on final failure (success shows normal response).
+                if *success || final_error.as_deref() == Some("Retry cancelled") {
+                    if let Some(errors) = &self.provider_errors { errors.borrow_mut().clear(); }
+                } else if self.provider_errors.as_ref().is_some_and(|errors| errors.borrow().has_active_retry())
+                    || crate::provider_error_presentation::is_retryable_provider_error(final_error.as_deref())
+                {
+                    let attempts = Some(*attempt as usize);
+                    self.with_provider_errors(|errors| errors.finish(final_error.as_deref(), attempts));
+                } else {
                     self.show_error(&format!("Retry failed after {attempt} attempts: {}", final_error.as_deref().filter(|error| !error.is_empty()).unwrap_or("Unknown error")));
                 }
             }
@@ -15125,6 +15145,10 @@ impl InteractiveMode {
             AgentEvent::MessageStart { message, .. } => {
                 if message.role() == "user" {
                     self.take_provisional_user_echo();
+                    // senpi `providerErrors?.newTurn()`: a new turn starts a fresh provider-failure notice.
+                    if let Some(errors) = &self.provider_errors {
+                        errors.borrow_mut().new_turn();
+                    }
                     let value = serde_json::to_value(message).expect("serializable agent message");
                     let text = value["content"]
                         .as_str()
