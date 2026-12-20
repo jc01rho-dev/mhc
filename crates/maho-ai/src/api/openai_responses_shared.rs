@@ -2401,6 +2401,7 @@ mod tests {
                 content: UserContent::Text(text.into()),
                 timestamp: 0,
                 client_message_id: None,
+                details: None,
             })
         };
         let marker: ContextProvenance =

@@ -451,6 +451,8 @@ pub struct QueuedInputOptions {
     pub unknown_command_as_text: bool,
     /// Queue ahead of the input already waiting, as an answer the agent asked for is (senpi#3785).
     pub ahead: bool,
+    /// Metadata persisted on the delivered user message (senpi#3888: an ask-user answer's origin).
+    pub details: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -544,6 +546,8 @@ pub struct PromptOptions {
     /// senpi#7985: RPC input attributed to the user (its connection declared `interactive_user`, or marked it
     /// `origin: "person"`), so a Stop with `keepQueued` keeps it when this prompt queues behind the running turn.
     pub person_started: bool,
+    /// Metadata persisted on the delivered user message (senpi#3888: an ask-user answer's origin).
+    pub details: Option<Value>,
 }
 
 /// Who started an input, classified once at its entry point (senpi input-origin.ts).
@@ -3948,6 +3952,7 @@ impl SessionExtensionActions {
                         ahead: options.ahead,
                         expand_prompt_templates: Some(options.expand_prompt_templates),
                         prompt_admitted: admission,
+                        details: options.details.clone(),
                         ..Default::default()
                     },
                     &mut readiness,
@@ -3971,6 +3976,7 @@ impl SessionExtensionActions {
                         None,
                         Some(InputSource::Extension),
                         None,
+                        options.details.clone(),
                         options.ahead,
                     );
                 }
@@ -5067,6 +5073,7 @@ fn with_user_text(message: &AgentMessage, text: &str) -> AgentMessage {
         content: maho_ai::types::UserContent::Blocks(content),
         timestamp: user.timestamp,
         client_message_id: user.client_message_id.clone(),
+        details: user.details.clone(),
     })
     .into()
 }
@@ -9474,6 +9481,7 @@ impl AgentSession {
                 None,
                 options.source,
                 options.client_message_id.clone(),
+                options.details.clone(),
                 options.ahead,
             );
             return Ok(PromptDisposition::Handled);
@@ -9614,6 +9622,7 @@ impl AgentSession {
                         expand_prompt_templates: options.expand_prompt_templates,
                         unknown_command_as_text: options.unknown_command_as_text,
                         ahead: options.ahead,
+                        details: options.details.clone(),
                         ..Default::default()
                     },
                 )
@@ -9820,6 +9829,7 @@ impl AgentSession {
                 None,
                 options.source,
                 options.client_message_id.clone(),
+                options.details.clone(),
                 options.ahead,
                 admitted.is_none(),
             );
@@ -10056,7 +10066,12 @@ impl AgentSession {
             }
         };
         let prepared_images = images.clone();
-        let user_message = make_user_message(&text, images, options.client_message_id.clone());
+        let user_message = make_user_message_with_details(
+            &text,
+            images,
+            options.client_message_id.clone(),
+            options.details.clone(),
+        );
         self.remember_input_source(
             &user_message,
             Some(options.source.unwrap_or(InputSource::Interactive)),
@@ -10484,6 +10499,7 @@ impl AgentSession {
                     source: options.source,
                     human_input_reported: true,
                     person_started: options.person_started,
+                    details: options.details.clone(),
                     ..Default::default()
                 },
             ))
@@ -10553,6 +10569,7 @@ impl AgentSession {
             options.enqueue_order,
             options.source,
             options.client_message_id.clone(),
+            options.details.clone(),
             options.ahead,
         );
         if person_started_input(options.source, options.person_started) {
@@ -10575,6 +10592,7 @@ impl AgentSession {
         enqueue_order: Option<u64>,
         source: Option<InputSource>,
         client_message_id: Option<String>,
+        details: Option<Value>,
         ahead: bool,
     ) -> String {
         self.queue_expanded_input_with_announce(
@@ -10584,6 +10602,7 @@ impl AgentSession {
             enqueue_order,
             source,
             client_message_id,
+            details,
             ahead,
             true,
         )
@@ -10600,13 +10619,14 @@ impl AgentSession {
         enqueue_order: Option<u64>,
         source: Option<InputSource>,
         client_message_id: Option<String>,
+        details: Option<Value>,
         ahead: bool,
         announce: bool,
     ) -> String {
         let enqueue_order = enqueue_order.or_else(|| ahead.then(|| self.order_ahead_of_queued()));
         let queued_id =
             self.record_queued_input(&text, mode, enqueue_order, client_message_id.clone(), None);
-        let message = make_user_message(&text, images, client_message_id);
+        let message = make_user_message_with_details(&text, images, client_message_id, details);
         self.remember_input_source(&message, Some(source.unwrap_or(InputSource::Interactive)));
         self.state()
             .queued_messages
@@ -12805,8 +12825,19 @@ impl AgentSession {
                 .map(|text| queued_input_client_message_id(&state, text))
                 .collect()
         };
-        for (text, client_message_id) in newer_texts.into_iter().zip(ids_by_text) {
-            let msg = make_user_message(&text, None, client_message_id);
+        let details_by_text: Vec<Option<Value>> = {
+            let state = self.state();
+            newer_texts
+                .iter()
+                .map(|text| queued_input_details(&state, text))
+                .collect()
+        };
+        for ((text, client_message_id), details) in newer_texts
+            .into_iter()
+            .zip(ids_by_text)
+            .zip(details_by_text)
+        {
+            let msg = make_user_message_with_details(&text, None, client_message_id, details);
             if !parked.contains(&msg) && self.agent.remove_queued_message(&msg) {
                 to_requeue.push(msg);
             }
@@ -14487,6 +14518,7 @@ impl AgentSession {
                         content: maho_ai::types::UserContent::Text("OK".to_owned()),
                         timestamp: session.fallback_now() as i64,
                         client_message_id: None,
+                        details: None,
                     })],
                     tools: None,
                 };
@@ -28029,10 +28061,40 @@ fn queued_input_client_message_id(state: &AgentSessionState, text: &str) -> Opti
     }
     first.client_message_id.clone()
 }
+fn queued_input_details(state: &AgentSessionState, text: &str) -> Option<Value> {
+    let details_of = |queued_id: &str| -> Option<Value> {
+        state
+            .queued_messages
+            .iter()
+            .find(|(id, _)| id.as_str() == queued_id)
+            .and_then(|(_, message)| match message.try_as_llm() {
+                Some(maho_ai::types::Message::User(user)) => user.details.clone(),
+                _ => None,
+            })
+    };
+    let mut matches = state
+        .queued_input_order
+        .iter()
+        .filter(|input| input.text == text);
+    let first = matches.next()?;
+    let first_details = details_of(first.queued_id.as_str());
+    if matches.any(|input| details_of(input.queued_id.as_str()) != first_details) {
+        return None;
+    }
+    first_details
+}
 fn make_user_message(
     text: &str,
     images: Option<Vec<ImageContent>>,
     client_message_id: Option<String>,
+) -> AgentMessage {
+    make_user_message_with_details(text, images, client_message_id, None)
+}
+fn make_user_message_with_details(
+    text: &str,
+    images: Option<Vec<ImageContent>>,
+    client_message_id: Option<String>,
+    details: Option<Value>,
 ) -> AgentMessage {
     let mut content = vec![maho_ai::types::ContentBlock::Text(
         maho_ai::types::TextContent {
@@ -28050,6 +28112,7 @@ fn make_user_message(
         content: maho_ai::types::UserContent::Blocks(content),
         timestamp: maho_ai::utils::diagnostics::now_ms(),
         client_message_id,
+        details,
     })
     .into()
 }

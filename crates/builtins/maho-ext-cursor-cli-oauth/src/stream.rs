@@ -587,6 +587,7 @@ mod tests {
             content: maho_ai::types::UserContent::Text(text.into()),
             timestamp: 0,
             client_message_id: None,
+            details: None,
         })
     }
     fn assistant(text: &str) -> maho_ai::types::Message {

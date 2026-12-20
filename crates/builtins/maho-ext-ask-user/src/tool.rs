@@ -140,6 +140,11 @@ fn publish(
             }),
             expand_prompt_templates: false,
             ahead: true,
+            // The origin marks the frame as an engine answer, unlike identical text a user typed (senpi#3888).
+            details: Some(json!({
+                "origin": "ask-user-answer",
+                "requestId": request.request_id,
+            })),
         };
         // Release held wakes once, before delivery, so the answer is admitted as attended input.
         if matches!(

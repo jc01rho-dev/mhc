@@ -51,6 +51,7 @@ fn user(text: &str) -> AgentMessage {
         })]),
         timestamp: 1_700_000_000_000,
         client_message_id: None,
+        details: None,
     }))
 }
 

@@ -1673,6 +1673,7 @@ mod tests {
                 content: UserContent::Text("hi".into()),
                 timestamp: 1,
                 client_message_id: None,
+                details: None,
             })),
             AgentMessage::Custom(CustomAgentMessage::Custom(CustomMessage {
                 role: "custom".into(),
@@ -1771,6 +1772,7 @@ mod tests {
             })]),
             timestamp: 1,
             client_message_id: None,
+            details: None,
         }))];
         let context = created
             .session

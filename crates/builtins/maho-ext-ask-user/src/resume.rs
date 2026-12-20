@@ -127,6 +127,11 @@ fn settle_unrestorable(
                 deliver_as: Some(deliver_as),
                 expand_prompt_templates: false,
                 ahead: true,
+                // The origin marks the frame as an engine answer, unlike identical text a user typed (senpi#3888).
+                details: Some(serde_json::json!({
+                    "origin": "ask-user-answer",
+                    "requestId": lost.request_id,
+                })),
             },
         )?;
     }
@@ -359,7 +364,7 @@ mod tests {
     #[derive(Default)]
     struct Capture {
         entries: Mutex<Vec<(String, Option<Value>)>>,
-        messages: Mutex<Vec<(String, Option<StreamingBehavior>)>>,
+        messages: Mutex<Vec<(String, Option<StreamingBehavior>, Option<Value>)>>,
     }
     impl ExtensionActions for Capture {
         fn send_message(
@@ -377,10 +382,11 @@ mod tests {
             let UserMessageContent::Text(text) = content else {
                 return Err("unexpected blocks".into());
             };
-            self.messages
-                .lock()
-                .expect("messages")
-                .push((text, options.deliver_as));
+            self.messages.lock().expect("messages").push((
+                text,
+                options.deliver_as,
+                options.details,
+            ));
             Ok(())
         }
         fn append_entry(&self, kind: &str, data: Option<Value>) -> Result<(), ExtensionFailure> {
@@ -924,7 +930,11 @@ mod tests {
             vec![
                 (
                     "[Answer to question call]\nThe pending question could not be resumed after a restart; continue on best judgment.".to_owned(),
-                    Some(StreamingBehavior::FollowUp)
+                    Some(StreamingBehavior::FollowUp),
+                    Some(serde_json::json!({
+                        "origin": "ask-user-answer",
+                        "requestId": "call",
+                    }))
                 );
                 2
             ]

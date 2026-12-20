@@ -2459,6 +2459,7 @@ async fn session_context_entry_ids_stamp_projected_messages_only() {
     messages.push(AgentMessage::Llm(maho_ai::types::Message::User(
         maho_ai::types::UserMessage {
             client_message_id: None,
+            details: None,
             content: maho_ai::types::UserContent::Text("live".into()),
             timestamp: 1,
         },
@@ -8831,6 +8832,7 @@ fn session_stats_aggregate_over_entries() {
 fn message_fingerprint_formats_correctly() {
     let msg = AgentMessage::Llm(maho_ai::types::Message::User(maho_ai::types::UserMessage {
         client_message_id: None,
+        details: None,
         content: maho_ai::types::UserContent::Text("hello".to_owned()),
         timestamp: 0,
     }));
@@ -18379,6 +18381,7 @@ fn a_session_without_compact_updates_mints_no_recovery_carrier() {
     *lock(&session.recovery_identity) = None;
     let message = AgentMessage::Llm(maho_ai::types::Message::User(maho_ai::types::UserMessage {
         client_message_id: None,
+        details: None,
         content: maho_ai::types::UserContent::Text("hi".into()),
         timestamp: 1,
     }));
@@ -23239,6 +23242,7 @@ async fn a_queued_prompt_keeps_its_client_message_id() {
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.2".to_string()),
+        None,
         false,
     );
     let queued = session.state().queued_messages.clone();
@@ -23272,6 +23276,7 @@ fn an_out_of_order_image_only_input_removes_its_own_queue_record() {
             StreamingBehavior::Steer,
             None,
             Some(InputSource::Interactive),
+            None,
             None,
             false,
         );
@@ -23316,6 +23321,7 @@ fn a_text_input_still_leaves_by_text_without_a_client_id() {
             None,
             Some(InputSource::Interactive),
             None,
+            None,
             false,
         );
     }
@@ -23357,6 +23363,7 @@ async fn an_image_only_input_leaves_by_client_message_id_when_the_message_was_re
         None,
         Some(InputSource::Interactive),
         Some("img-1".to_string()),
+        None,
         false,
     );
     let queued_id = session.get_queued_inputs()[0].queued_id.clone();
@@ -23403,6 +23410,7 @@ fn a_client_message_id_the_session_never_queued_removes_nothing() {
         None,
         Some(InputSource::Interactive),
         None,
+        None,
         false,
     );
     let before = session.get_queued_inputs();
@@ -23429,6 +23437,7 @@ async fn an_image_only_removal_keeps_the_text_mirror_consistent() {
             StreamingBehavior::Steer,
             None,
             Some(InputSource::Interactive),
+            None,
             None,
             false,
         );
@@ -23468,6 +23477,7 @@ fn a_client_message_id_removes_the_matching_record_not_the_first_same_text() {
             None,
             Some(InputSource::Interactive),
             client_message_id.map(str::to_string),
+            None,
             false,
         );
     }
@@ -23517,6 +23527,7 @@ fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
             None,
             Some(InputSource::Extension),
             None,
+            None,
             false,
         );
     }
@@ -23526,6 +23537,7 @@ fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
         StreamingBehavior::FollowUp,
         None,
         Some(InputSource::Extension),
+        None,
         None,
         true,
     );
@@ -23569,6 +23581,7 @@ fn consecutive_ahead_inputs_keep_distinct_sortable_orders() {
             None,
             Some(InputSource::Extension),
             None,
+            None,
             ahead,
         );
     }
@@ -23601,6 +23614,7 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
             None,
             Some(InputSource::Interactive),
             Some(id.to_string()),
+            None,
             false,
         );
     }
@@ -23616,6 +23630,7 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.4".to_string()),
+        None,
         false,
     );
     assert_eq!(
@@ -28058,6 +28073,7 @@ async fn a_filled_secret_in_the_transcript_is_masked_in_the_next_request_context
         content: maho_ai::types::UserContent::Text(format!("code {value}")),
         timestamp: 0,
         client_message_id: None,
+        details: None,
     }));
     session.agent.set_messages(vec![message]);
     // The gate the request path runs: installed with the runner, masked for the provider copy.
@@ -28087,6 +28103,7 @@ fn the_request_scrub_leaves_an_unfilled_session_untouched() {
         content: maho_ai::types::UserContent::Text("plain text".into()),
         timestamp: 0,
         client_message_id: None,
+        details: None,
     }));
     let scrubbed = session.secret_scrub_messages(vec![message]);
     let AgentMessage::Llm(maho_ai::types::Message::User(user)) = &scrubbed[0] else {
