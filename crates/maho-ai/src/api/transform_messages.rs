@@ -5,6 +5,7 @@ use crate::types::{
     is_video_mime_type,
 };
 use crate::utils::diagnostics::now_ms;
+use crate::utils::replay_header::describe_replay_text;
 
 const NON_VISION_USER_IMAGE_PLACEHOLDER: &str = "(image omitted: model does not support images)";
 const NON_VISION_TOOL_IMAGE_PLACEHOLDER: &str =
@@ -261,7 +262,13 @@ pub fn transform_messages_with_sources(
                             // The visible answer and tool calls are kept; only reasoning is dropped.
                         }
                         ContentBlock::Text(text) => {
-                            if is_same_model
+                            let described = describe_replay_text(&text.text);
+                            if described != text.text {
+                                transformed_content.push(ContentBlock::Text(TextContent {
+                                    text: described,
+                                    ..TextContent::default()
+                                }));
+                            } else if is_same_model
                                 && (preserve_provider_state || preserve_text_signatures)
                             {
                                 transformed_content.push(block.clone());

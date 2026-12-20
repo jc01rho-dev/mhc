@@ -2703,7 +2703,15 @@ impl ModelRuntime {
         let models = self.models.clone();
         let context = context.clone();
         let original = model.clone();
-        let tools = context.tools.clone().unwrap_or_default();
+        let transcript = maho_ai::utils::transcript::normalize_context(&context);
+        let declared = maho_ai::utils::transcript::get_current_tools(&transcript.messages);
+        let tools = match &transcript.active_tool_names {
+            Some(active) => declared
+                .into_iter()
+                .filter(|tool| active.contains(&tool.name))
+                .collect(),
+            None => declared,
+        };
         let semaphores = self.provider_semaphores.clone();
         let rotation = self.could_rotate_credentials(model, &options.request);
         let runtime = self.clone();
@@ -2802,7 +2810,15 @@ impl ModelRuntime {
         let models = self.models.clone();
         let context = context.clone();
         let original = model.clone();
-        let tools = context.tools.clone().unwrap_or_default();
+        let transcript = maho_ai::utils::transcript::normalize_context(&context);
+        let declared = maho_ai::utils::transcript::get_current_tools(&transcript.messages);
+        let tools = match &transcript.active_tool_names {
+            Some(active) => declared
+                .into_iter()
+                .filter(|tool| active.contains(&tool.name))
+                .collect(),
+            None => declared,
+        };
         let semaphores = self.provider_semaphores.clone();
         let rotation = self.could_rotate_credentials(model, &options.stream.request);
         let runtime = self.clone();

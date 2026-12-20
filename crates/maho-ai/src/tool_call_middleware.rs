@@ -27,6 +27,7 @@ use regex::Regex;
 
 use crate::model::Model;
 use crate::types::{AssistantMessageEventStream, Tool};
+use protocols::antml::recovery_stream::create_antml_invoke_recovery_stream_parser;
 use protocols::kimi_xtml::recovery_stream::create_xtml_recovery_stream_parser;
 use protocols::kimi_xtml::thinking_recovery_stream::wrap_stream_with_kimi_thinking_recovery;
 use recovery_stream_wrapper::{InvokeRecoveryOptions, wrap_stream_with_invoke_recovery};
@@ -110,28 +111,45 @@ pub fn wrap_stream_with_model_recovery(
     } else {
         inner_stream
     };
-    if !should_recover_text_tool_calls(model) || tools.is_empty() {
+    if tools.is_empty() || get_tool_call_format(model).is_some() {
         return recovered_stream;
     }
-    if uses_unsigned_replay(model) {
+    let enabled = should_recover_text_tool_calls(model);
+    // A copied transcript can follow the session to a different model. Do not enable
+    // general XML recovery or the empty-turn retry policy on that account.
+    if !enabled && (model.recover_text_tool_calls.is_some() || model.api == "cursor-agent") {
+        return recovered_stream;
+    }
+    if !enabled && (model.api == "google-generative-ai" || model.api == "google-vertex") {
+        return recovered_stream;
+    }
+    if !enabled || uses_unsigned_replay(model) {
         return wrap_stream_with_invoke_recovery(
             recovered_stream,
             tools.to_vec(),
             InvokeRecoveryOptions {
-                create_parser: Some(std::sync::Arc::new(create_replay_recovery_parser)),
-                protocol: RecoveryProtocol::GoogleReplay,
+                create_parser: Some(std::sync::Arc::new(|tools| {
+                    create_replay_recovery_parser(tools, None)
+                })),
+                protocol: RecoveryProtocol::Replay,
             },
         );
     }
-    let options = if has_kimi_text_tool_call_recovery(model) {
-        InvokeRecoveryOptions {
-            create_parser: Some(std::sync::Arc::new(|tools| {
-                create_xtml_recovery_stream_parser(tools, None)
-            })),
-            protocol: ToolCallFormat::KimiXtml.into(),
-        }
-    } else {
-        InvokeRecoveryOptions::default()
+    let kimi = has_kimi_text_tool_call_recovery(model);
+    let options = InvokeRecoveryOptions {
+        create_parser: Some(std::sync::Arc::new(move |tools| {
+            let primary = if kimi {
+                create_xtml_recovery_stream_parser(tools.clone(), None)
+            } else {
+                create_antml_invoke_recovery_stream_parser(tools.clone(), None)
+            };
+            create_replay_recovery_parser(tools, Some(primary))
+        })),
+        protocol: if kimi {
+            ToolCallFormat::KimiXtml.into()
+        } else {
+            ToolCallFormat::Antml.into()
+        },
     };
     wrap_stream_with_invoke_recovery(recovered_stream, tools.to_vec(), options)
 }

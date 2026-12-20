@@ -100,6 +100,7 @@ struct Inner<T, R> {
     end_hook: Option<fn(&mut R)>,
     result_tx: watch::Sender<bool>,
     local_work_depth: AtomicUsize,
+    local_work_source: OnceLock<EventStream<T, R>>,
     /// Monotonic count of provider chunks read off the wire, including frames the adapter
     /// deliberately turns into no public event (an SSE keepalive with an empty delta). The agent
     /// loop compares it around a read so a stream that keeps answering is not mistaken for a
@@ -156,6 +157,7 @@ impl<T: Clone + Send + 'static, R: Clone + Send + 'static> EventStream<T, R> {
                 }),
                 result_tx,
                 local_work_depth: AtomicUsize::new(0),
+                local_work_source: OnceLock::new(),
                 provider_chunks: AtomicU64::new(0),
                 cancellation_handler: Mutex::new(None),
                 cancellation: OnceLock::new(),
@@ -251,6 +253,11 @@ impl<T: Clone + Send + 'static, R: Clone + Send + 'static> EventStream<T, R> {
     /// This is for transparent forwarding only; projecting wrappers finalize their own state.
     pub fn forward_cancellation_from(&self, source: Self) {
         self.forward_cancellation_after(async move { Some(source) });
+    }
+
+    /// Report the source's pending local work as this stream's own (TS `hasPendingLocalWork`).
+    pub fn forward_local_work_from(&self, source: Self) {
+        let _ = self.inner.local_work_source.set(source);
     }
 
     pub fn forward_cancellation_after(
@@ -484,6 +491,11 @@ impl<T: Clone + Send + 'static, R: Clone + Send + 'static> EventStream<T, R> {
 
     pub fn has_pending_local_work(&self) -> bool {
         self.inner.local_work_depth.load(Ordering::SeqCst) > 0
+            || self
+                .inner
+                .local_work_source
+                .get()
+                .is_some_and(|source| source.has_pending_local_work())
     }
 
     /// Record one provider chunk consumed from the wire, whether or not it became an event.

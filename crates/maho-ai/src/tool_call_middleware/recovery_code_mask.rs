@@ -19,6 +19,7 @@ enum MaskState {
         delimiter_length: usize,
     },
     Fenced {
+        marker: char,
         delimiter_length: usize,
         closing_line: bool,
     },
@@ -29,6 +30,7 @@ pub struct RecoveryCodeMask {
     at_line_start: bool,
     leading_spaces: usize,
     plain_indent: String,
+    pending_marker: char,
     pending_tick_count: usize,
     pending_deferred_ticks: usize,
     pending_at_line_start: bool,
@@ -89,17 +91,24 @@ impl RecoveryCodeMask {
         }
         let tick_count = self.pending_tick_count;
         let started_at_line_start = self.pending_at_line_start;
+        let marker = self.pending_marker;
         self.pending_tick_count = 0;
         self.pending_at_line_start = false;
 
-        match &self.state {
+        let state = self.state.clone();
+        match state {
             MaskState::Plain => {
                 if started_at_line_start && tick_count >= 3 {
                     self.flush_plain_indent(segments, false, true);
                     self.state = MaskState::Fenced {
+                        marker,
                         delimiter_length: tick_count,
                         closing_line: false,
                     };
+                } else if marker == '~' {
+                    // A short tilde run is ordinary prose, not inline code.
+                    self.flush_plain_indent(segments, true, false);
+                    emit(segments, &"~".repeat(tick_count), true, false);
                 } else {
                     self.flush_plain_indent(segments, true, false);
                     if self.pending_deferred_ticks > 0 {
@@ -116,16 +125,22 @@ impl RecoveryCodeMask {
                 }
             }
             MaskState::Inline { delimiter_length } => {
-                if tick_count == *delimiter_length {
+                if tick_count == delimiter_length {
                     self.state = MaskState::Plain;
                 }
             }
             MaskState::Fenced {
-                delimiter_length, ..
+                marker: current_marker,
+                delimiter_length,
+                ..
             } => {
-                if started_at_line_start && tick_count >= *delimiter_length {
+                if started_at_line_start
+                    && marker == current_marker
+                    && tick_count >= delimiter_length
+                {
                     self.state = MaskState::Fenced {
-                        delimiter_length: *delimiter_length,
+                        marker: current_marker,
+                        delimiter_length,
                         closing_line: true,
                     };
                 }
@@ -139,20 +154,28 @@ impl RecoveryCodeMask {
     fn append_ticks(&mut self, segments: &mut Vec<RecoveryCodeMaskSegment>, ticks: &str) {
         if self.pending_tick_count == 0 {
             self.pending_at_line_start = self.at_line_start;
+            self.pending_marker = ticks.chars().next().unwrap_or('`');
         }
+        let pending_before = self.pending_tick_count;
         self.pending_tick_count += ticks.len();
         let mut offset = 0usize;
+        let defer = !self.plain_indent.is_empty() || self.pending_marker == '~';
         if matches!(self.state, MaskState::Plain)
             && self.pending_at_line_start
-            && !self.plain_indent.is_empty()
-            && self.pending_deferred_ticks < 3
+            && defer
+            && pending_before < 3
         {
             let deferred = (3 - self.pending_deferred_ticks).min(ticks.len());
             self.pending_deferred_ticks += deferred;
             offset = deferred;
             if self.pending_deferred_ticks == 3 {
                 self.flush_plain_indent(segments, false, true);
-                emit(segments, "```", false, false);
+                emit(
+                    segments,
+                    &std::iter::repeat_n(self.pending_marker, 3).collect::<String>(),
+                    false,
+                    true,
+                );
                 self.pending_deferred_ticks = 0;
             }
         }
@@ -204,9 +227,20 @@ impl RecoveryCodeMask {
             self.leading_spaces += 1;
             return;
         }
-        emit(segments, character.encode_utf8(&mut [0u8; 4]), false, false);
-        if closing_line && is_line_break(character) {
+        // The newline after a valid closing fence starts a fresh scannable line.
+        let closes = closing_line && is_line_break(character);
+        emit(
+            segments,
+            character.encode_utf8(&mut [0u8; 4]),
+            closes,
+            false,
+        );
+        if closes {
             self.state = MaskState::Plain;
+        } else if character != ' ' && character != '\t' {
+            if let MaskState::Fenced { closing_line, .. } = &mut self.state {
+                *closing_line = false;
+            }
         }
         self.update_line_position(character);
     }
@@ -215,15 +249,22 @@ impl RecoveryCodeMask {
         // PERF-DIVERGENCE(senpi recovery code mask): upstream iterates the JS string; this port walks char_indices and slices backtick runs (ASCII) instead of collecting a Vec<char> and a String per run. Segments are identical.
         let mut chars = text.char_indices().peekable();
         while let Some((index, character)) = chars.next() {
-            if character == '`' {
+            if self.pending_tick_count > 0 && self.pending_marker != character {
+                self.complete_pending_ticks(segments);
+            }
+            let delimiter = match &self.state {
+                MaskState::Fenced { marker, .. } => self.at_line_start && character == *marker,
+                MaskState::Plain => character == '`' || (character == '~' && self.at_line_start),
+                MaskState::Inline { .. } => character == '`',
+            };
+            if delimiter {
                 let mut end = index + 1;
-                while chars.next_if(|&(_, next)| next == '`').is_some() {
+                while chars.next_if(|&(_, next)| next == character).is_some() {
                     end += 1;
                 }
                 self.append_ticks(segments, &text[index..end]);
                 continue;
             }
-            self.complete_pending_ticks(segments);
             match self.state {
                 MaskState::Plain => self.process_plain_character(segments, character),
                 MaskState::Inline { .. } => self.process_inline_character(segments, character),
@@ -276,6 +317,7 @@ pub fn create_recovery_code_mask() -> RecoveryCodeMask {
         at_line_start: true,
         leading_spaces: 0,
         plain_indent: String::new(),
+        pending_marker: '`',
         pending_tick_count: 0,
         pending_deferred_ticks: 0,
         pending_at_line_start: false,
@@ -562,6 +604,20 @@ mod tests {
     fn accepts_a_longer_matching_fence_closer() {
         let input = format!("```xml\n{}\n````\n{}", code_invoke(), executable_invoke());
         expect_across_every_split(&input, &["echo executable"]);
+    }
+
+    #[test]
+    fn matches_tilde_fences_by_character_and_length_across_every_split() {
+        let code_invoke = code_invoke();
+        let executable_invoke = executable_invoke();
+        let input = format!(
+            "  ~~~~xml\n{code_invoke}\n```\n{code_invoke}\n~~~\n{code_invoke}\n~~~~~\n{executable_invoke}"
+        );
+        expect_across_every_split(&input, &["echo executable"]);
+        expect_across_every_split(
+            &format!("~~struck~~ {executable_invoke}"),
+            &["echo executable"],
+        );
     }
 
     #[test]

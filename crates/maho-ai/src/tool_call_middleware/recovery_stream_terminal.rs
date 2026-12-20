@@ -8,6 +8,7 @@ use crate::utils::server_fallback_receipt::{
     SERVER_FALLBACK_ABORTED_DIAGNOSTIC, parse_server_fallback_receipt,
 };
 
+use super::recovery_native_projection::RecoveryNativeProjection;
 use super::stream_wrapper_shared::StreamMessageProjection;
 use crate::utils::assistant_capture::CaptureHint;
 
@@ -74,6 +75,7 @@ pub enum AbortedOrError {
 
 pub struct RecoveryStreamTerminal {
     emitted: bool,
+    native_call_started: bool,
     stream: AssistantMessageEventStream,
 }
 
@@ -81,8 +83,22 @@ impl RecoveryStreamTerminal {
     pub fn new(stream: AssistantMessageEventStream) -> Self {
         Self {
             emitted: false,
+            native_call_started: false,
             stream,
         }
+    }
+
+    pub fn native_start(&mut self) {
+        self.native_call_started = true;
+    }
+
+    // Some adapters announce a call only on the terminal; others omit it from an error snapshot.
+    fn has_native_call(&self, source: &AssistantMessage) -> bool {
+        self.native_call_started
+            || source
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall(_)))
     }
 
     pub fn done(
@@ -104,11 +120,9 @@ impl RecoveryStreamTerminal {
                 .content
                 .iter()
                 .any(|block| matches!(block, ContentBlock::ToolCall(_)));
-        let final_reason = if recovered
-            && matches!(
-                reason,
-                DoneOrLengthOrToolUse::Stop | DoneOrLengthOrToolUse::Length
-            ) {
+        let truncated_native =
+            reason == DoneOrLengthOrToolUse::Length && self.has_native_call(source);
+        let final_reason = if recovered && !truncated_native {
             DoneReason::ToolUse
         } else {
             match reason {
@@ -132,6 +146,7 @@ impl RecoveryStreamTerminal {
         source: &AssistantMessage,
         saw_tool_call: bool,
         reason: AbortedOrError,
+        native: Option<&RecoveryNativeProjection>,
     ) {
         if self.emitted {
             return;
@@ -166,7 +181,14 @@ impl RecoveryStreamTerminal {
             );
             return;
         }
-        if projection.has_finalized_tool_call_content() {
+        // A replacement turn can close its tool blocks before the transport loses
+        // message_stop. Never infer completion from the abandoned or unfinished calls.
+        let completed_replacement = native.is_some_and(|native| {
+            native.has_completed_replacement(source, superseded_boundary(source))
+        });
+        if (!self.has_native_call(source) || completed_replacement)
+            && projection.has_finalized_tool_call_content()
+        {
             message.stop_reason = StopReason::ToolUse;
             self.emit_done(DoneReason::ToolUse, message, rewritten_from);
             return;
@@ -383,7 +405,13 @@ mod tests {
             StreamMessageProjectionOptions::default(),
         );
         let mut terminal = RecoveryStreamTerminal::new(stream.clone());
-        terminal.source_error(&mut projection, &source, false, AbortedOrError::Aborted);
+        terminal.source_error(
+            &mut projection,
+            &source,
+            false,
+            AbortedOrError::Aborted,
+            None,
+        );
         let event = stream.next().await.expect("event").expect("some");
         let AssistantMessageEvent::Error { error, .. } = event else {
             panic!("expected error event")
