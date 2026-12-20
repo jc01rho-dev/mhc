@@ -9,17 +9,26 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use futures::executor::block_on;
-use maho_omo_gateway::thread::adapter::BoxFuture;
+use maho_omo_gateway::thread::adapter::{
+    AdmitResult, BoxFuture, ExternalAdmissionKind, GatewayEndpointPort, RuntimePhase,
+    SessionAdmissionGate, SessionRuntimePort,
+};
 use maho_omo_gateway::thread::attachment_fence::RpcTransport;
+use maho_omo_gateway::thread::component::{
+    GatewayThreadComponent, GatewayThreadComponentOptions, create_gateway_thread_component,
+};
 use maho_omo_gateway::thread::endpoint_registry::{
     EndpointIdentitySource, EndpointKind, RegistryEndpoint,
 };
+use maho_omo_gateway::thread::engine::GatewayResolution;
+use maho_omo_gateway::thread::errors::thread_tool_failure;
 use maho_omo_gateway::thread::host_view::{ThreadHost, ThreadHostView};
 use maho_omo_gateway::thread::live_surface::{
     HOST_ENDPOINTS_CACHE_TTL_MS, HostEndpointReport, LiveThreadSurface, LiveThreadSurfaceOptions,
     SharedEnumeration,
 };
-use maho_omo_gateway::thread::types::GatewayEndpointKind;
+use maho_omo_gateway::thread::store::{GatewayStoreOptions, create_gateway_store};
+use maho_omo_gateway::thread::types::{AdmissionLedger, GatewayEndpointKind, Provenance};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -545,4 +554,205 @@ fn a_retired_socket_is_pruned_from_kinds_while_the_legacy_socket_keeps_its_kind(
     *clock.lock().unwrap() += HOST_ENDPOINTS_CACHE_TTL_MS + 1;
     let reused = block_on(surface.list_view()).expect("listing after reuse");
     assert_eq!(host_kind(&reused, TUI), Some(GatewayEndpointKind::RpcHost));
+}
+
+struct ReadHost {
+    frames: Mutex<Vec<Value>>,
+    scenario: &'static str,
+    path: String,
+    cwd: String,
+}
+
+impl RpcTransport for ReadHost {
+    fn request(
+        &self,
+        _socket: &str,
+        command: Value,
+        _durable_session_id: Option<String>,
+    ) -> BoxFuture<Result<Value, String>> {
+        let response = match command["type"].as_str() {
+            Some("list_sessions") => json!({ "success": true, "data": { "sessions": [{
+                "sessionId": "rpc-1", "durableSessionId": "dur-large",
+                "name": "large", "sessionPath": self.path, "cwd": self.cwd, "status": "open"
+            }] } }),
+            Some("get_protocol_info") => json!({ "success": true, "data": {} }),
+            Some("get_state") => json!({ "success": true, "data": { "isStreaming": false } }),
+            Some("get_messages") => json!({ "success": false, "error": "private diagnostic" }),
+            Some("get_entries") if self.scenario == "tail" => json!({
+                "success": true, "data": {
+                    "entries": [{ "type": "message", "id": "last", "parentId": "older",
+                        "message": { "role": "user", "content": "latest", "timestamp": 1 } }],
+                    "leafId": "last", "hasMore": true
+                }
+            }),
+            Some("get_entries") if self.scenario == "legacy" => {
+                json!({ "success": false, "error": "unsupported" })
+            }
+            Some("get_entries") => json!({
+                "success": false, "errorCode": self.scenario, "error": "private diagnostic"
+            }),
+            _ => json!({ "success": false, "error": "unsupported" }),
+        };
+        self.frames.lock().unwrap().push(command);
+        Box::pin(async move { Ok(response) })
+    }
+}
+
+fn read_component(
+    dir: &tempfile::TempDir,
+    host: Arc<ReadHost>,
+    diagnostics: Arc<Mutex<Vec<String>>>,
+) -> GatewayThreadComponent {
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let store = create_gateway_store(GatewayStoreOptions::new(cwd.clone())).expect("store");
+    let surface = surface(host, Vec::new(), None);
+    create_gateway_thread_component(Arc::new(GatewayThreadComponentOptions {
+        store,
+        runtime: SessionRuntimePort {
+            phase: Arc::new(|| RuntimePhase::Idle),
+            admission_gate: Arc::new(|| SessionAdmissionGate {
+                can_admit: true,
+                hold_reason: None,
+                editor_revision: 1,
+                turn_epoch: 7,
+            }),
+            admit_external_message: Arc::new(|_| {
+                Ok(AdmitResult {
+                    kind: ExternalAdmissionKind::Steered,
+                    turn_epoch: 7,
+                })
+            }),
+            reserve_turns_through: None,
+            list_admitted_deliveries: Arc::new(AdmissionLedger::default),
+        },
+        durable_id: "caller".into(),
+        session_path: Arc::new(|| None),
+        caller_session_id: Arc::new(|| "caller".into()),
+        caller_name: None,
+        caller_provenance: Arc::new(|| Provenance {
+            workspace: "unclassified".into(),
+            project: "test".into(),
+            lane: None,
+            session: None,
+        }),
+        resolve: Arc::new(|_, _| {
+            Box::pin(async {
+                GatewayResolution::Error(thread_tool_failure("not_found", "unused", "none", None))
+            })
+        }),
+        endpoints: GatewayEndpointPort::inert(),
+        notify: None,
+        log: Some(Arc::new(move |line| {
+            diagnostics.lock().unwrap().push(line.to_owned())
+        })),
+        host: Some(Arc::new(surface)),
+        caller_workspace_root: Arc::new(move || cwd.clone()),
+        sessions_directory: None,
+        remote: None,
+        caller_reply_targets: Arc::new(Vec::new),
+        caller_reply_senders: Arc::new(Vec::new),
+        installed_engine_version: None,
+        remote_thread_port: None,
+        admit_intake: None,
+    }))
+}
+
+#[test]
+fn bounded_local_thread_reads_never_cross_socket_for_whole_transcript() {
+    for scenario in ["tail", "response_too_large", "host_busy", "internal_error"] {
+        let dir = tempdir().unwrap();
+        let diagnostics = Arc::new(Mutex::new(Vec::new()));
+        let host = Arc::new(ReadHost {
+            frames: Mutex::new(Vec::new()),
+            scenario,
+            path: dir
+                .path()
+                .join("session.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+        });
+        let component = read_component(&dir, host.clone(), diagnostics.clone());
+        let result = block_on(
+            component
+                .execute(
+                    "thread_read",
+                    "read",
+                    json!({ "thread": "dur-large", "limit": 1 }),
+                )
+                .expect("thread_read"),
+        );
+        if scenario == "tail" {
+            assert_eq!(result["kind"], "ok");
+            assert_eq!(result["source"], "live_host");
+            assert_eq!(result["items"][0]["content"], "\"latest\"");
+        } else {
+            let reason = match scenario {
+                "response_too_large" => "transcript_too_large",
+                "host_busy" => "host_busy",
+                "internal_error" => "host_read_failed",
+                _ => unreachable!(),
+            };
+            assert_eq!(result["kind"], "error");
+            assert_eq!(result["error"]["details"]["reason"], reason);
+            let diagnostics = diagnostics.lock().unwrap();
+            assert_eq!(diagnostics.len(), 1);
+            assert!(diagnostics[0].contains("thread=dur-large"));
+            assert!(diagnostics[0].contains(&format!("reason={reason}")));
+            assert!(!result.to_string().contains("private diagnostic"));
+            assert!(
+                !serde_json::to_string(&*diagnostics)
+                    .unwrap()
+                    .contains("private diagnostic")
+            );
+        }
+        let frames = host.frames.lock().unwrap();
+        let entries: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["type"] == "get_entries")
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["sessionId"], "rpc-1");
+        assert_eq!(entries[0]["tail"], 256);
+        assert_eq!(entries[0]["maxBytes"], 524288);
+        assert!(!frames.iter().any(|frame| frame["type"] == "get_messages"));
+    }
+}
+
+#[test]
+fn a_legacy_host_cannot_fall_back_to_get_messages_for_a_large_transcript() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("large.jsonl");
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(5 * 1024 * 1024)
+        .unwrap();
+    let host = Arc::new(ReadHost {
+        frames: Mutex::new(Vec::new()),
+        scenario: "legacy",
+        path: path.to_string_lossy().into_owned(),
+        cwd: dir.path().to_string_lossy().into_owned(),
+    });
+    let component = read_component(&dir, host.clone(), Arc::new(Mutex::new(Vec::new())));
+    for request in [
+        json!({ "thread": "dur-large", "limit": 1 }),
+        json!({ "thread": "dur-large", "from_start": true }),
+    ] {
+        let result = block_on(
+            component
+                .execute("thread_read", "read", request)
+                .expect("thread_read"),
+        );
+        assert_eq!(result["kind"], "error");
+        assert_eq!(result["error"]["code"], "message_too_large");
+        assert_eq!(result["error"]["details"]["reason"], "transcript_too_large");
+    }
+    assert!(
+        !host
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|frame| frame["type"] == "get_messages")
+    );
 }
