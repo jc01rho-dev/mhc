@@ -423,6 +423,17 @@ pub const ROOT_CALLS: &[CallSpec] = &[
         waits: true,
     },
     CallSpec {
+        key: "threads.restart",
+        input: object(&[
+            field("thread", THREAD),
+            optional("interrupt", BOOL),
+            ALL_SCOPE,
+            IDEMPOTENCY_KEY,
+        ]),
+        answer: AnswerShape::Thread,
+        waits: true,
+    },
+    CallSpec {
         key: "threads.close",
         input: object(&[
             optional("thread", NON_EMPTY),

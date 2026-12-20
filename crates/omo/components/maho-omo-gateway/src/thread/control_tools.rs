@@ -1,6 +1,6 @@
 //! The thread tools that read and control sessions on this device: `thread_list`, `thread_read`, `thread_interrupt`,
-//! `thread_close`, `thread_rename`, `thread_set_model`, `thread_set_reasoning`, `thread_retract`, `thread_archive`,
-//! and the FAP `harnesses`/`devices` reads.
+//! `thread_restart`, `thread_close`, `thread_rename`, `thread_set_model`, `thread_set_reasoning`, `thread_retract`,
+//! `thread_archive`, and the FAP `harnesses`/`devices` reads.
 //!
 //! Upstream counterpart: the control half of `thread/tools.ts` (v5.1.79). Each tool takes one host view, resolves its
 //! thread through `control::locate`, and runs the one body in `control::operations`. A control's typed refusal is the
@@ -23,6 +23,7 @@ use super::control::operations::{
 use super::control::port::SessionHost as _;
 use super::control::port::{ControlError, ControlResult};
 use super::control::rename::rename_thread;
+use super::control::restart::{ThreadRestartInput, restart_thread};
 use super::control::retract::retract_queued_turn;
 use super::control::set_model::set_model_on;
 use super::devices_tool::omo_devices;
@@ -297,6 +298,35 @@ fn interrupt_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Va
                 interrupt_thread(control.as_ref(), text(&args, "turn_id").map(str::to_owned)).await,
             ),
         }
+    })
+}
+
+/// `thread_restart` (#15901): moves a thread onto the engine installed on its device, keeping its id, transcript and
+/// held messages.
+fn restart_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value> {
+    Box::pin(async move {
+        let Some(thread) = text(&args, "thread") else {
+            return invalid("thread must be a thread address.");
+        };
+        let call = match thread_call(&options).await {
+            Ok(call) => call,
+            Err(result) => return result,
+        };
+        let input = ThreadRestartInput {
+            thread: thread.to_owned(),
+            interrupt: flag(&args, "interrupt").unwrap_or(false),
+            all_scope: flag(&args, "all_scope").unwrap_or(false),
+            idempotency_key: text(&args, "idempotency_key").map(str::to_owned),
+        };
+        // The reopen runs under its own id derived from the call's (`context.operationId` + `:restart-reopen`): a body
+        // that is not handed the call id keys it by the caller's idempotency key, else by the thread it reopens.
+        let operation_id = input
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map_or_else(|| format!("restart:{thread}"), str::to_owned);
+        finish(restart_thread(&options, &call, &input, &operation_id).await)
     })
 }
 
@@ -648,6 +678,21 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
                 &["thread"],
             ),
             interrupt_body,
+        ),
+        tool(
+            options,
+            "thread_restart",
+            format!("Restarts another session onto the newest omo engine installed on its device, keeping its id, transcript and held messages, for when tool.thread_list() in an eval cell or a send names engine_outdated; a session mid-turn is refused unless interrupt: true, and one in an interactive terminal is refused naming it{ROUTE_TO_TASK}"),
+            object(
+                json!({
+                    "thread": { "type": "string", "description": ADDRESS },
+                    "interrupt": { "type": "boolean", "description": "Stop a running turn first and restart then; without it a thread mid-turn is refused turn_active (reason busy) and nothing changes." },
+                    "all_scope": { "type": "boolean", "description": ALL_SCOPE },
+                    "idempotency_key": { "type": "string", "description": IDEMPOTENCY_KEY },
+                }),
+                &["thread"],
+            ),
+            restart_body,
         ),
         tool(
             options,

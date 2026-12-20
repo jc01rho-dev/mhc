@@ -397,6 +397,33 @@ pub struct ThreadInterruptOk {
     pub device: Option<String>,
 }
 
+/// Why `thread_restart` left the thread as it was: this device's thread already runs the installed engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadRestartReason {
+    AlreadyCurrent,
+}
+
+/// #15901 `thread_restart`. `restarted: false` with `reason: "already_current"`: this device's thread already runs the
+/// installed engine, and nothing changed. `restarted: true`: the session was unloaded and reopened under the same id;
+/// `engine_version` is what its holder lists after the reopen. `installed_version` is named only for this device's
+/// threads (another device's install is not known here).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadRestartOk {
+    pub thread: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    pub restarted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ThreadRestartReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadCloseReason {
@@ -629,6 +656,49 @@ mod tests {
             let written = serde_json::to_value(&read).expect("serialize");
             assert_eq!(written["kind"], serde_json::json!(fap_name));
         }
+    }
+
+    #[test]
+    fn a_restart_names_whether_it_restarted_and_the_engines_before_and_after() {
+        let restarted = ThreadRestartOk {
+            thread: "t-1".into(),
+            device: None,
+            restarted: true,
+            reason: None,
+            engine_version: Some("2026.12.9".into()),
+            previous_engine_version: Some("2026.11.19-3".into()),
+            installed_version: Some("2026.12.9".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&restarted).unwrap_or_default(),
+            serde_json::json!({
+                "thread": "t-1",
+                "restarted": true,
+                "engine_version": "2026.12.9",
+                "previous_engine_version": "2026.11.19-3",
+                "installed_version": "2026.12.9",
+            })
+        );
+        let current = ThreadRestartOk {
+            thread: "t-1".into(),
+            device: Some("b".into()),
+            restarted: false,
+            reason: Some(ThreadRestartReason::AlreadyCurrent),
+            engine_version: Some("2026.12.9".into()),
+            previous_engine_version: None,
+            installed_version: Some("2026.12.9".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&current).unwrap_or_default(),
+            serde_json::json!({
+                "thread": "t-1",
+                "device": "b",
+                "restarted": false,
+                "reason": "already_current",
+                "engine_version": "2026.12.9",
+                "installed_version": "2026.12.9",
+            })
+        );
     }
 
     #[test]

@@ -348,6 +348,7 @@ pub const THREAD_LINES: &[MatrixLine] = &[
         slug: "control",
         rows: &[
             "threads.interrupt",
+            "threads.restart",
             "threads.close",
             "threads.setModel",
             "threads.setReasoning",

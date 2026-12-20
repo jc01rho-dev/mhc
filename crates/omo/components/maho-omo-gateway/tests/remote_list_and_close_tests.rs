@@ -1263,6 +1263,89 @@ fn a_remote_live_read_does_not_consult_the_local_queue_for_the_same_durable_id()
     );
 }
 
+// #15901: a restart of another device's thread in use is refused busy naming the work, and that device is never asked
+// to unload it.
+#[test]
+fn a_restart_of_a_thread_in_use_on_another_device_is_refused_busy_and_b_is_never_asked_to_unload_it()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cwd = dir.path().join("app");
+    std::fs::create_dir_all(&cwd).expect("mkdir");
+    let cwd_str = cwd.to_string_lossy().into_owned();
+
+    let remote = ScriptedRemote::new(
+        vec![RemoteDevice {
+            device: "b".to_owned(),
+            label: "Laptop".to_owned(),
+            online: true,
+            platform: Some("darwin".to_owned()),
+            kind: Some("laptop".to_owned()),
+            last_seen_ms: Some(1_700_000_000_000),
+        }],
+        vec![RemoteSessionRow {
+            device: "b".to_owned(),
+            session_id: "rk-b".to_owned(),
+            durable_id: Some(B_ID.to_owned()),
+            title: "Remote".to_owned(),
+            project: "/work/b".to_owned(),
+            path: "/work/b".to_owned(),
+            state: "idle".to_owned(),
+            updated_ms: 1_000,
+            ..RemoteSessionRow::default()
+        }],
+    );
+    *lock(&remote.command_replies) = VecDeque::from([RemoteCommandOutcome::Ok {
+        response: json!({ "success": true, "data": { "isCompacting": true } }),
+        local: false,
+        located: None,
+    }]);
+
+    let local = local_session(LOCAL_ID, &cwd_str);
+    let view = ThreadHostView {
+        hosts: vec![AddressBookHost {
+            socket: local.socket.clone(),
+            list_sessions: Some(HostListSessions::ok(vec![local.host_session()])),
+            endpoint_kind: Some(GatewayEndpointKind::RpcHost),
+            alive: Some(true),
+            reason: None,
+            legacy: false,
+        }],
+        sessions: vec![local],
+        disk: Vec::new(),
+    };
+    let component = make_component(&dir, None, view, cwd_str, remote.clone());
+
+    let refused = run(
+        &component,
+        "thread_restart",
+        json!({ "thread": format!("b/{B_ID}") }),
+    );
+    assert_eq!(refused["kind"], "error", "{refused}");
+    assert_eq!(refused["error"]["code"], "turn_active", "{refused}");
+    assert_eq!(
+        refused["error"]["details"],
+        json!({
+            "thread": B_ID,
+            "device": "b",
+            "reason": "busy",
+            "in_use": "compacting",
+            "retry_with": { "interrupt": true },
+        }),
+        "{refused}"
+    );
+    let sent = lock(&remote.sent_commands);
+    assert!(
+        sent.iter()
+            .any(|(device, _, rpc, _)| device == "b" && rpc["type"] == "get_state"),
+        "{sent:?}"
+    );
+    assert!(
+        sent.iter()
+            .all(|(_, _, rpc, _)| rpc["type"] != "unload_session"),
+        "b was asked to unload a thread in use: {sent:?}"
+    );
+}
+
 // omo#17115: while the device service connects, a read of an exact local id reads its session file, and a miss keeps
 // the relay's refusal.
 #[test]
