@@ -160,19 +160,13 @@ impl EffectSession for AgentEffectSession {
     }
 
     fn has_availability_snapshot(&self) -> bool {
-        self.session
-            .model_runtime()
-            .as_ref()
-            .map(|runtime| runtime.has_availability_snapshot())
-            .unwrap_or(true)
+        self.session.model_runtime().has_availability_snapshot()
     }
 
     fn refresh_availability(&self) -> BoxFuture<'_, ()> {
         let session = self.session.clone();
         Box::pin(async move {
-            if let Some(runtime) = session.model_runtime() {
-                let _ = runtime.get_available(None).await;
-            }
+            let _ = session.model_runtime().get_available(None).await;
         })
     }
 

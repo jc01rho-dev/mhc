@@ -58,7 +58,6 @@ pub fn project_effect(record: &RpcEffectRecord, session_id: Option<&str>) -> Eff
         disposition: record.disposition.clone(),
         outcome: record.outcome.clone(),
         model_request: record.model_request.clone(),
-        model_request: record.model_request.clone(),
         answer: record.answer.clone(),
         dropped: record.dropped.clone(),
         pending: record.pending.clone(),

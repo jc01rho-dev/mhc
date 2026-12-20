@@ -19,7 +19,8 @@ use crate::effect_transcript_lookup::{
 };
 use crate::rpc_types::{
     RPC_ERROR_CONTEXT_BUDGET, RPC_ERROR_EFFECT_ID_CONFLICT, RPC_ERROR_INVALID_ARGUMENT,
-    RPC_ERROR_MODEL_NOT_FOUND, RPC_ERROR_PROVIDER_UNAVAILABLE, RPC_ERROR_TRANSCRIPT_UNREADABLE,
+    RPC_ERROR_MODEL_NOT_FOUND, RPC_ERROR_PROVIDER_UNAVAILABLE, RPC_ERROR_SESSION_IDENTITY_MISMATCH,
+    RPC_ERROR_TRANSCRIPT_UNREADABLE,
 };
 use crate::session_control_actions_data::unsupported_thinking_level;
 use futures::future::BoxFuture;
