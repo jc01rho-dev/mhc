@@ -172,28 +172,61 @@ pub(crate) async fn deliver_thread_send(
     args: Value,
     notice: Option<String>,
 ) -> Value {
-    let Some(thread) = args.get("thread").and_then(Value::as_str) else {
+    let Some(thread) = args
+        .get("thread")
+        .and_then(Value::as_str)
+        .filter(|thread| !thread.is_empty())
+    else {
         return invalid_arguments("thread must be a non-empty string");
     };
-    let Some(message) = args.get("message").and_then(Value::as_str) else {
+    let Some(message) = args
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+    else {
         return invalid_arguments("message must be a non-empty string");
     };
-    let mode = match args.get("delivery").and_then(Value::as_str) {
-        Some(mode) => match GatewayDeliveryMode::parse(mode) {
+    let mode = match args.get("delivery") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(mode)) => match GatewayDeliveryMode::parse(mode) {
             Some(mode) => Some(mode),
             None => {
                 return invalid_arguments("delivery must be auto, steer or follow_up");
             }
         },
-        None => None,
+        Some(_) => {
+            return invalid_arguments("delivery must be auto, steer or follow_up");
+        }
+    };
+    let expected_turn_id = match args.get("expected_turn_id") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_i64() {
+            Some(turn_id) => Some(turn_id),
+            None => return invalid_arguments("expected_turn_id must be an integer"),
+        },
+    };
+    let all_scope = match args.get("all_scope") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return invalid_arguments("all_scope must be a boolean"),
+    };
+    let explicit_idempotency_key = match args.get("idempotency_key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return invalid_arguments("idempotency_key must be a string"),
+    };
+    let collapse_key = match args.get("collapse_key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if (1..=200).contains(&value.chars().count()) => {
+            Some(value.clone())
+        }
+        Some(_) => {
+            return invalid_arguments("collapse_key must be a string of 1 to 200 characters");
+        }
     };
     if message.len() > THREAD_MESSAGE_MAX_BYTES {
         return error_result(oversized_message_failure("message", message.len()));
     }
-    let all_scope = args
-        .get("all_scope")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     // Decision 0027 section 6 / A4.3.1: a send approved as a reply to a consumed delivery's sender is delivered only
     // when the address resolves to that sender, on that sender's device; otherwise it is refused by name, unsent.
     let (target, all_scope) = match reply_delivery_target(options, thread, all_scope).await {
@@ -219,18 +252,15 @@ pub(crate) async fn deliver_thread_send(
     .with_unexpected_port(options.engine.unexpected_port());
     let mut request = GatewayDeliverRequest::new(sender, target.as_str(), message);
     request.mode = mode;
-    request.expected_turn_id = args.get("expected_turn_id").and_then(Value::as_i64);
+    request.expected_turn_id = expected_turn_id;
     request.all_scope = all_scope;
     request.idempotency_key = Some(
-        args.get("idempotency_key")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| call_id.to_owned()),
+        explicit_idempotency_key
+            .as_deref()
+            .unwrap_or(call_id)
+            .to_owned(),
     );
-    request.collapse_key = args
-        .get("collapse_key")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    request.collapse_key = collapse_key;
     request.notice = notice.filter(|notice| !notice.is_empty());
     // #15901: the target engine version is read from the view this send resolves in, before the delivery, so a
     // session restarted during the send cannot move the claim to the new holder or lose it. Upstream's
@@ -254,9 +284,8 @@ pub(crate) async fn deliver_thread_send(
     };
     // A key the caller named admits through the one send book before any transport (#15021); a call's own id is no
     // key a repeat could name, so a send without one goes straight to the engine.
-    let named = args
-        .get("idempotency_key")
-        .and_then(Value::as_str)
+    let named = explicit_idempotency_key
+        .as_deref()
         .is_some_and(|key| !key.trim().is_empty());
     let result = if named {
         deliver_through_book(&engine, request, SendClass::Local).await
@@ -426,7 +455,7 @@ pub fn create_thread_tools(options: Arc<ThreadToolsOptions>) -> Vec<ThreadTool> 
             "type": "object",
             "properties": {
                 "thread": { "type": "string", "minLength": 1 },
-                "message": { "type": "string", "minLength": 1 },
+                "message": { "type": "string", "minLength": 1, "maxLength": THREAD_MESSAGE_MAX_BYTES },
                 "delivery": { "type": "string", "enum": ["auto", "steer", "follow_up"] },
                 "expected_turn_id": { "type": "integer" },
                 "all_scope": { "type": "boolean" },
@@ -490,17 +519,22 @@ fn receipted(tools: Vec<ThreadTool>, options: &Arc<ThreadToolsOptions>) -> Vec<T
                         let create_options = create_options.clone();
                         let call_id = call_id.to_owned();
                         Box::pin(async move {
+                            let input =
+                                match super::contracts_create_params::ThreadCreateInput::parse(
+                                    &args,
+                                ) {
+                                    Ok(input) => input,
+                                    Err(failure) => return error_result(*failure),
+                                };
                             let caller_id = (caller)();
                             let key = call_id.clone();
-                            let passed = args.clone();
                             receipts
                                 .execute("thread_create", &key, &caller_id, args, move |retrying| {
                                     let options = create_options.clone();
                                     let call_id = call_id.clone();
-                                    let args = passed.clone();
                                     Box::pin(async move {
-                                        super::create_tool::create_body(
-                                            options, call_id, args, retrying,
+                                        super::create_tool::create_body_parsed(
+                                            options, call_id, input, retrying,
                                         )
                                         .await
                                     })
