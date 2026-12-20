@@ -272,6 +272,18 @@ fn read_park_file(file: &Path) -> Option<HandoverParkedEntry> {
     }
 }
 
+/// `readHandoverParkedSession`: one park revalidated against its atomic file without reading every other park
+/// again (senpi#4791 review). A claimed park a host which died mid-reopen left behind is still a park here, as in
+/// [`read_handover_parked_sessions`]. `None` when the file is absent, unreadable, corrupt or not a park this version
+/// knows.
+pub async fn read_handover_parked_session(
+    daemon_dir: &Path,
+    session_path: &str,
+) -> Option<HandoverParkedEntry> {
+    let file = entry_file(daemon_dir, session_path);
+    read_park_file(&file).or_else(|| read_park_file(&claimed_file(&file)))
+}
+
 /// `readHandoverParkedSessions`. A claimed park (`<sha>.claimed`) that a host which died mid-reopen left behind is
 /// a park again: it is read after the plain ones, and a plain park for the same path (written again since) wins.
 pub async fn read_handover_parked_sessions(daemon_dir: &Path) -> Vec<HandoverParkedEntry> {
@@ -433,6 +445,11 @@ impl FileHandoverParkedStore {
 impl HandoverParkedStore for FileHandoverParkedStore {
     fn read(&self) -> BoxFuture<'_, Vec<HandoverParkedEntry>> {
         Box::pin(read_handover_parked_sessions(&self.daemon_dir))
+    }
+    fn current(&self, session_path: &str) -> BoxFuture<'_, Option<HandoverParkedEntry>> {
+        let dir = self.daemon_dir.clone();
+        let session_path = session_path.to_owned();
+        Box::pin(async move { read_handover_parked_session(&dir, &session_path).await })
     }
     fn clear(&self, session_path: &str) -> BoxFuture<'_, ()> {
         let session_path = session_path.to_owned();
@@ -823,6 +840,43 @@ mod tests {
         assert!(claim_handover_parked_session(dir.path(), &parked).await);
         finish_handover_parked_claim(dir.path(), "/c.jsonl").await;
         assert!(read_handover_parked_sessions(dir.path()).await.is_empty());
+    }
+
+    // senpi#4791 review: the reopen rechecks only the park it is restoring, against that park's own file; another
+    // park's corrupt file is not even opened, and a vanished park is None.
+    #[tokio::test]
+    async fn read_one_park_reads_only_that_park_and_holds_a_claimed_one_as_a_park() {
+        let dir = tempfile::tempdir().unwrap();
+        let parked = entry("/one.jsonl");
+        let claimed = entry("/two.jsonl");
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        record_handover_parked_session(dir.path(), &claimed)
+            .await
+            .unwrap();
+        let broken = file_of(dir.path(), "/broken.jsonl");
+        std::fs::write(&broken, "{ not json").unwrap();
+        assert_eq!(
+            read_handover_parked_session(dir.path(), "/one.jsonl").await,
+            Some(parked.clone())
+        );
+        // Reading one park never even opens another park's file, so a corrupt one stays for the full read to drop.
+        assert!(broken.exists());
+        assert!(claim_handover_parked_session(dir.path(), &claimed).await);
+        assert_eq!(
+            read_handover_parked_session(dir.path(), "/two.jsonl").await,
+            Some(claimed)
+        );
+        assert_eq!(
+            read_handover_parked_session(dir.path(), "/missing.jsonl").await,
+            None
+        );
+        clear_handover_parked_session(dir.path(), "/one.jsonl").await;
+        assert_eq!(
+            read_handover_parked_session(dir.path(), "/one.jsonl").await,
+            None
+        );
     }
 
     #[tokio::test]
