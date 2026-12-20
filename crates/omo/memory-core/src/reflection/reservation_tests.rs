@@ -786,3 +786,46 @@ fn given_a_lone_pending_run_when_a_new_request_is_reserved_then_the_old_pending_
         pending_id
     );
 }
+
+// omo 5814c7cbae: `releaseFailedLaunch` releases only the matching failed launch under the
+// scheduler lock. The runner-level cases live in maho-omo-memory `runner_launch_failure_tests.rs`.
+#[test]
+fn a_failed_launch_releases_its_own_reservation_and_leaves_pending_work_and_journals() {
+    let temp = TempDir::new().expect("temp dir");
+    let (store, journal, _) = journal_fixture(&temp, 2);
+    let request = captured(&journal, ReflectionTrigger::StepCount);
+    let active = store.try_reserve(request.clone(), None).expect("active");
+    let pending = store
+        .try_reserve(
+            ReflectionRequest {
+                trigger: ReflectionTrigger::Manual,
+                ..request
+            },
+            None,
+        )
+        .expect("pending");
+    let journal_before = journal.get_state().expect("journal");
+
+    store.release_failed_launch(&active.run).expect("release");
+
+    let state = store.read_state().expect("state");
+    assert!(state.active.is_none());
+    assert_eq!(state.pending.expect("pending").run_id, pending.run.run_id);
+    assert_eq!(journal.get_state().expect("journal"), journal_before);
+}
+
+#[test]
+fn a_failed_launch_of_another_generation_cannot_release_the_active_reservation() {
+    let temp = TempDir::new().expect("temp dir");
+    let store = setup_store(&temp);
+    let active = store
+        .try_reserve(make_request(ReflectionTrigger::Manual, "convo-1"), None)
+        .expect("active");
+    let mut earlier = active.run.clone();
+    earlier.reserved_at = Some("2000-01-01T00:00:00.000Z".to_string());
+
+    store.release_failed_launch(&earlier).expect("release");
+
+    let state = store.read_state().expect("state");
+    assert_eq!(state.active, Some(active.run));
+}

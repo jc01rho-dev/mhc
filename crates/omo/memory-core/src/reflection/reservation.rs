@@ -495,6 +495,25 @@ impl ReflectionReservationStore {
         })
     }
 
+    /// No worker took ownership. Leave the journal and pending request for a healthy launcher
+    /// (omo #16886). Only the exact reservation generation that failed is released.
+    pub fn release_failed_launch(&self, run: &ReservedRun) -> Result<(), ReservationError> {
+        self.locked(Some(&run.run_id), None, || {
+            // A late rejection may refer to a prior generation of the same legacy run ID.
+            if let Some(active) = read_run(&self.active_path)?
+                && active.run_id == run.run_id
+                && active.reserved_at == run.reserved_at
+                && active.launcher_pid == run.launcher_pid
+                && active.launcher_hostname == run.launcher_hostname
+                && active.launcher_machine_id == run.launcher_machine_id
+                && active.launcher_process_start == run.launcher_process_start
+            {
+                write_optional_run(&self.active_path, None)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Promotes a lone `pending.json` (no `active.lock`) under THIS process as launcher. Only a
     /// release without promotion leaves that state (omo #12517, DESIGN.r2 4.1b); session reconcile
     /// calls this first. `wait_timeout_ms` of zero reports contention without blocking.
