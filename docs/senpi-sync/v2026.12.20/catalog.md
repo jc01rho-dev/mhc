@@ -37,12 +37,19 @@ integration tests that named a removed row now use the same fixtures as senpi's 
 | `tests/openai_responses.rs` | `github-copilot` `gpt-5-mini` | `catalogModel` for a reasoning Copilot Responses model |
 | same | `openai` `gpt-5-pro` | `gpt-5.2-pro` without a medium effort, as senpi's test |
 | `tests/google_thinking_wire_audit.rs` | `google-vertex` `gemini-2.5-flash` | a current Vertex row with the 2.5 id and the removed row's empty ladder |
+| `tests/openai_completions/tool_choice.rs` Z.AI `max_tokens` | `zai` `glm-5-turbo`, `glm-5.2` | every current zai completions row (`zaiModels()`) |
+| `src/api/anthropic_messages.rs` cache checkpoints | `anthropic` `claude-sonnet-4-5` | `catalogModel("anthropic", "anthropic-messages")` |
+| `src/api/mistral_producer_capture_tests.rs` | `mistral` `devstral-medium-latest` | a current Mistral row pinned to the recorded id and cost, as senpi's test |
 
 The unit tests that only need a base model of one provider move to a current row with the same api, reasoning flag,
-ladder and compat: `mistral` `devstral-medium-latest` to `codestral-latest`, `anthropic` `claude-sonnet-4-5` to
+ladder and compat: `anthropic` `claude-sonnet-4-5` to
 `claude-opus-4-5`, and `openai` `gpt-4` to `gpt-4.1`. `gpt-5` and `gpt-5-mini` have no same-shape row left, so
 they move to `gpt-5.4`, senpi's default Responses test model. `src/model_catalog.rs` moves from `deepseek-v4-flash`
 to `deepseek-v4-flash-0731`, as upstream mhc `f24753d52a` does.
+
+Count and price assertions follow the new rows: 93 classifier models, 16 Anthropic `claude-*` rows, `gpt-daybreak-blue-latest` at 5/30. The budget-thinking xhigh case and the OpenAI off-unsupported list use senpi's current picks (`claude-haiku-4-5`, `gpt-5.2-pro`/`gpt-5.4-pro`/`gpt-5.5-pro`), and the Responses producer capture keeps the recorded `gpt-5` id and price on a current row.
+
+The new `google` `gemini-helium` row advertises native XHIGH with no generation in its id, so senpi `4c614ed33b` (#9025) is ported with it: `uses_google_thinking_level` (`src/api/google_shared.rs`) takes the discrete path for such a row, and `tests/google_thinking_xhigh_catalog.rs` gains senpi's synthetic case.
 
 `crates/maho-core/src/model_resolver.rs` `DEFAULT_MODEL_PER_PROVIDER`: the `nvidia`, `fireworks`, `together`
 and four `xiaomi*` defaults named ids that neither catalog ships. They now carry senpi `model-resolver.ts`
@@ -54,5 +61,6 @@ and four `xiaomi*` defaults named ids that neither catalog ships. They now carry
 
 - senpi catalog refreshes `48b508ad13`, `163315b09d`, `a76075a980`, `7fc4b90643`, `e274f5c4bc`, `cbbef21ca4`,
   `87bd610af0`, `16baf8d558`, `24550fe8e9`, `a3ba75966f`, `a1a4b58518`, `35b7669889`, `1ca6ff5e1c`
+- senpi `4c614ed33b` (native XHIGH on named Google releases)
 - upstream mhc `c247b3b099` (catalog at senpi `cb62f86`, superseded by `v2026.12.20`) and `f24753d52a` (catalog
   lookups and defaults)

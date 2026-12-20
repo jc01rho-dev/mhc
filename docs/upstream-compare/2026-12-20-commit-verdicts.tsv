@@ -47,7 +47,7 @@ senpi	393e5657db	2026-12-19	n/a	-	docs: record the subscription SDK compatibilit
 senpi	2c9124393b	2026-12-19	n/a	-	fix(deps): keep the subscription SDK catalog verifiable	구독 SDK 카탈로그 검증 수정, 포크 해당 없음
 senpi	c7305f6a0f	2026-12-19	n/a	-	fix(qa): retire the separate tsx transform cache after EQ runs	EQ tsx 변환 캐시 정리 스크립트·테스트만 변경, TS QA 인프라
 senpi	ac2e7e8613	2026-12-19	n/a	-	fix(deps): deduplicate compatible picomatch releases across workspace locks	기계 선분류: 문서·CI·변경 조각·락파일 전용
-senpi	4c614ed33b	2026-12-19	port	maho-ai	fix(ai): send native XHIGH on named Google releases	uses_google_thinking_level이 thinkingLevelMap.xhigh native XHIGH 조건을 누락함
+senpi	4c614ed33b	2026-12-19	ported	maho-ai	fix(ai): send native XHIGH on named Google releases	ported: uses_google_thinking_level가 버전 없는 이름의 native XHIGH 행을 discrete 경로로 보냄(google_shared.rs), 테스트 google_thinking_xhigh_catalog.rs
 senpi	c519b4c34a	2026-12-19	n/a	-	fix(tests): select catalog fixtures by capability	TS AI 테스트 카탈로그 픽스처 선택 수정뿐
 senpi	b9dd7e1678	2026-12-19	n/a	-	docs: record the offline release build fix for #9024	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	91af67702c	2026-12-19	n/a	-	test: compare Bun lint to recorded verdicts without downloading Biome	test/scripts 변경만

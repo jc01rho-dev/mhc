@@ -161,6 +161,31 @@ async fn accepts_every_advertised_level() {
     }
 }
 
+/// senpi#9025: a catalog refresh can add a native level model with no version in its id.
+#[tokio::test]
+async fn sends_discrete_levels_for_an_unversioned_model_advertising_native_xhigh() {
+    for (api, _) in ADAPTERS {
+        let model = synthetic(
+            api,
+            "named-release",
+            &[
+                (ModelThinkingLevel::High, Some("high")),
+                (ModelThinkingLevel::Xhigh, Some("XHIGH")),
+            ],
+        );
+        assert_eq!(
+            thinking_config(&model, ThinkingLevel::Xhigh, None).await,
+            json!({ "includeThoughts": true, "thinkingLevel": "XHIGH" }),
+            "{api}"
+        );
+        assert_eq!(
+            thinking_config(&model, ThinkingLevel::High, None).await,
+            json!({ "includeThoughts": true, "thinkingLevel": "HIGH" }),
+            "{api}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn sends_native_xhigh_for_xhigh() {
     for provider in CATALOGS {

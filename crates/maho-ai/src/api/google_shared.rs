@@ -105,6 +105,14 @@ pub fn uses_google_thinking_level(model: &Model) -> bool {
     GEMINI_3_PRO_OR_FLASH.is_match(&id)
         // Generation 4 and later only accept discrete levels; a budget is rejected with HTTP 400 (senpi#3292).
         || crate::models::google_thinking_generation::is_google_generation_4_or_later_model_id(&id)
+        // Unversioned releases can advertise native XHIGH. Numbered budget models still map it to tokens (senpi#9025).
+        || (model
+            .thinking_level_map
+            .as_ref()
+            .and_then(|map| map.get(&crate::types::ModelThinkingLevel::Xhigh))
+            .and_then(Option::as_deref)
+            .is_some_and(|level| level.eq_ignore_ascii_case("xhigh"))
+            && crate::models::google_thinking_generation::get_gemini_major_version(&id).is_none())
         || id == "gemini-flash-latest"
         || id == "gemini-flash-lite-latest"
         // Match both hosted Gemma 4 naming forms: gemma-4-* and gemma4-*.

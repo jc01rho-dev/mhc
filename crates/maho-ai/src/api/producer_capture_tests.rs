@@ -157,7 +157,7 @@ fn completions(deferred: bool, custom: bool) -> AssistantMessageEventStream {
 
 fn responses_output() -> AssistantMessage {
     serde_json::from_value(json!({
-        "role": "assistant", "api": "openai-responses", "provider": "openai", "model": "gpt-5.4",
+        "role": "assistant", "api": "openai-responses", "provider": "openai", "model": "gpt-5",
         "content": [], "stopReason": "pending", "timestamp": 1,
         "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
             "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 } }
@@ -175,9 +175,18 @@ pub(super) async fn process_frames(
     let response = reqwest::get(&server.origin)
         .await
         .expect("fixture response");
-    let model = crate::models_generated::get_builtin_model("openai", "gpt-5.4")
+    // gpt-5 left the catalog; the recording keeps its id and price on a current Responses row.
+    let mut model = crate::models_generated::get_builtin_model("openai", "gpt-5.4")
         .expect("gpt-5.4")
         .clone();
+    model.id = "gpt-5".to_owned();
+    model.cost.input = 1.25;
+    model.cost.output = 10.0;
+    model.cost.cache_read = 0.125;
+    model.cost.cache_write = 0.0;
+    model.cost.tiers = None;
+    model.cost.effective_rates = None;
+    model.cost.unknown = None;
     tokio::time::timeout(
         DEADLINE,
         process_responses_stream(

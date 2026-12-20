@@ -113,7 +113,7 @@ fn gpt_61_sol_catalog_preserves_route_budgets_efforts_and_aliases() {
 fn daybreak_catalog_preserves_provider_specific_metadata() {
     for provider in ["openai", "azure-openai-responses"] {
         for (id, context_window, input, output) in [
-            ("gpt-daybreak-blue-latest", 1_050_000, 4.0, 20.0),
+            ("gpt-daybreak-blue-latest", 1_050_000, 5.0, 30.0),
             ("gpt-daybreak-red-latest", 400_000, 12.5, 75.0),
         ] {
             let model = builtin(provider, id);
@@ -150,7 +150,7 @@ fn anthropic_claude_models_resolve_with_senpi_context_windows() {
         .into_iter()
         .filter(|m| m.id.starts_with("claude-"))
         .collect();
-    assert_eq!(claude.len(), 18);
+    assert_eq!(claude.len(), 16);
     let expected = [
         ("claude-fable-5", 1_000_000, 128_000),
         ("claude-fable-5-1", 1_000_000, 128_000),
@@ -2622,9 +2622,9 @@ const CATALOG_CASES: &[CatalogCase] = &[
         checks: &[Check::Has(&["off", "xhigh", "max"])],
     },
     CatalogCase {
-        title: "does not include xhigh or max for Claude Sonnet 4.5",
+        title: "does not include xhigh or max for a model on budget-based thinking (Haiku 4.5)",
         provider: "anthropic",
-        ids: &["claude-sonnet-4-5"],
+        ids: &["claude-haiku-4-5"],
         checks: &[Check::Lacks(&["xhigh", "max"])],
     },
     CatalogCase {
