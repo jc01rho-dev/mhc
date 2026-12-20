@@ -3,12 +3,13 @@
 //! refused runs nothing, and a create left uncertain keeps its first cause for the run that recovers it.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::executor::block_on;
 use serde_json::{Value, json};
 
+use maho_omo_gateway::gateway_database_path;
 use maho_omo_gateway::thread::adapter::{
     BoxFuture, GatewayEndpointPort, RuntimePhase, SessionAdmissionGate, SessionRuntimePort,
 };
@@ -17,6 +18,9 @@ use maho_omo_gateway::thread::component::{
     GatewayThreadComponent, GatewayThreadComponentOptions, create_gateway_thread_component,
 };
 use maho_omo_gateway::thread::control::create::Retrying;
+use maho_omo_gateway::thread::control::prompt_guidance::queued_prompt_guidance;
+use maho_omo_gateway::thread::control::receipt_record::stored_key;
+use maho_omo_gateway::thread::control::refusal_texts::{strip_provenance, with_guidance};
 use maho_omo_gateway::thread::engine::GatewayResolution;
 use maho_omo_gateway::thread::errors::thread_tool_failure;
 use maho_omo_gateway::thread::host_view::ThreadHost;
@@ -27,7 +31,7 @@ use maho_omo_gateway::thread::store_ops::StoreError;
 use maho_omo_gateway::thread::store_tool_receipts::{
     ToolReceiptBegin, ToolReceiptBeginRequest, ToolReceiptScope, ToolReceiptSettleRequest,
 };
-use maho_omo_gateway::thread::tool_receipts::{ToolReceiptStore, ToolReceipts};
+use maho_omo_gateway::thread::tool_receipts::{RECEIPT_HORIZON_MS, ToolReceiptStore, ToolReceipts};
 use maho_omo_gateway::thread::types::{AdmissionLedger, Provenance};
 
 const CALLER: &str = "0aa00001-0000-4000-8000-000000000001";
@@ -551,4 +555,154 @@ fn store() -> (tempfile::TempDir, Arc<dyn GatewayStoreApi>) {
     ))
     .expect("store");
     (dir, store)
+}
+
+fn store_at(clock: &Arc<AtomicI64>) -> (tempfile::TempDir, Arc<dyn GatewayStoreApi>) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = store_over(&dir, clock);
+    (dir, store)
+}
+
+fn store_over(dir: &tempfile::TempDir, clock: &Arc<AtomicI64>) -> Arc<dyn GatewayStoreApi> {
+    let tick = clock.clone();
+    let mut options = GatewayStoreOptions::new(dir.path().to_string_lossy().into_owned());
+    options.now = Some(Arc::new(move || tick.load(Ordering::Relaxed)));
+    create_gateway_store(options).expect("store")
+}
+
+fn run_once(receipts: &ToolReceipts, runs: &Arc<AtomicUsize>, args: Value, answer: Value) -> Value {
+    let runs = runs.clone();
+    block_on(
+        receipts.execute("thread_rename", "call-1", CALLER, args, move |_| {
+            body(&runs, answer)
+        }),
+    )
+}
+
+#[test]
+fn a_keyed_call_answers_its_first_outcome_within_the_horizon_and_is_a_new_call_at_it() {
+    let start = 1_800_000_000_000_i64;
+    let clock = Arc::new(AtomicI64::new(start));
+    let (dir, store) = store_at(&clock);
+    let receipts = ToolReceipts::new(store);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let first = run_once(&receipts, &runs, rename_args("rename-horizon"), renamed());
+    assert_eq!(first, renamed());
+    clock.store(start + RECEIPT_HORIZON_MS - 1, Ordering::Relaxed);
+    let again = run_once(&receipts, &runs, rename_args("rename-horizon"), renamed());
+    assert_eq!(again, first);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    let conflicted = run_once(
+        &receipts,
+        &runs,
+        json!({ "thread": "peer", "name": "Other", "idempotency_key": "rename-horizon" }),
+        renamed(),
+    );
+    assert_eq!(
+        conflicted["error"]["code"], "idempotency_conflict",
+        "{conflicted}"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    clock.store(start + RECEIPT_HORIZON_MS, Ordering::Relaxed);
+    let later = json!({ "kind": "ok", "thread": "peer", "name": "Renamed later" });
+    let answered = run_once(
+        &receipts,
+        &runs,
+        rename_args("rename-horizon"),
+        later.clone(),
+    );
+    assert_eq!(answered, later);
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+    // The store restarted inside the horizon still answers the repeat from its receipt.
+    drop(receipts);
+    let restarted = ToolReceipts::new(store_over(&dir, &clock));
+    clock.store(start + RECEIPT_HORIZON_MS + 60_000, Ordering::Relaxed);
+    let replay = run_once(
+        &restarted,
+        &runs,
+        rename_args("rename-horizon"),
+        later.clone(),
+    );
+    assert_eq!(replay, later);
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_create_answer_with_queued_guidance_replays_byte_equal_and_the_record_stores_its_template() {
+    let start = 1_800_000_000_000_i64;
+    let clock = Arc::new(AtomicI64::new(start));
+    let (dir, store) = store_at(&clock);
+    let receipts = ToolReceipts::new(store);
+    let delivery = json!({
+        "kind": "follow_up",
+        "queue_position": 1,
+        "waiting_on": { "kind": "wake" },
+    });
+    let queued = queued_prompt_guidance(Some(&delivery), "dur-on-b", Some("b"))
+        .expect("a prompt waiting on its thread's wake");
+    let prompt = with_guidance(
+        json!({ "delivery": delivery, "deduplicated": false })
+            .as_object()
+            .cloned()
+            .expect("an object"),
+        "next_action",
+        queued.id,
+        &queued.slots,
+    );
+    let first = json!({
+        "kind": "ok",
+        "thread": "dur-on-b",
+        "device": "b",
+        "prompt": Value::Object(prompt),
+    });
+    let args = json!({
+        "name": "child",
+        "prompt": "carry on",
+        "idempotency_key": "create-wake-1",
+    });
+    let runs = Arc::new(AtomicUsize::new(0));
+    let answer = {
+        let runs = runs.clone();
+        let first = first.clone();
+        block_on(
+            receipts.execute("thread_create", "call-1", CALLER, args.clone(), move |_| {
+                body(&runs, first)
+            }),
+        )
+    };
+    let mut expected = first.clone();
+    strip_provenance(&mut expected);
+    assert_eq!(answer, expected);
+    let sentence = answer["prompt"]["next_action"]
+        .as_str()
+        .expect("the guidance sentence");
+    assert!(sentence.contains("runs when dur-on-b wakes"), "{sentence}");
+
+    let replay = {
+        let runs = runs.clone();
+        block_on(
+            receipts.execute("thread_create", "call-1", CALLER, args, move |_| {
+                body(&runs, json!({ "kind": "error" }))
+            }),
+        )
+    };
+    assert_eq!(replay["deduplicated"], true, "{replay}");
+    assert_eq!(replay["prompt"]["next_action"].as_str(), Some(sentence));
+    let mut replayed = expected;
+    replayed["deduplicated"] = json!(true);
+    assert_eq!(replay, replayed);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    let connection =
+        rusqlite::Connection::open(gateway_database_path(dir.path())).expect("store file");
+    let stored: String = connection
+        .query_row(
+            "SELECT result FROM receipts WHERE principal = ?1 AND operation = 'thread_create' AND idempotency_key = ?2",
+            rusqlite::params![format!("session:{CALLER}"), stored_key(&format!("session:{CALLER}"), "thread_create", "create-wake-1")],
+            |row| row.get(0),
+        )
+        .expect("the stored receipt");
+    assert!(!stored.contains("runs when"), "{stored}");
+    assert!(!stored.contains("create-wake-1"), "{stored}");
 }

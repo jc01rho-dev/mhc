@@ -36,7 +36,9 @@ use super::port::{
     ControlError, ControlResult, SessionAdoptRequest, SessionHost, SessionOpenOptions,
     SessionOpenRequest,
 };
+use super::prompt_guidance::queued_prompt_guidance;
 use super::prompt_start::PromptStart;
+use super::refusal_texts::with_guidance;
 use super::session_host::created_thread_id;
 
 const RENAME_REASON_MAX_CHARS: usize = 300;
@@ -798,14 +800,15 @@ async fn prompt_that_ran(
         .device
         .as_deref()
         .map_or_else(String::new, |device| format!(" on device {device}"));
-    if waiting_kind.as_deref() == Some("wake") {
-        prompt.insert(
-            "next_action".to_owned(),
-            json!(format!(
-                "The prompt is stored{where_text} and runs when {} wakes: do not send it again. Check it with thread_read (tool.thread_read({{ thread }}) in an eval cell).",
-                thread.thread
-            )),
-        );
+    // The guidance is a template (control/refusal-texts.ts), so a receipt records its id and slots, never the sentence.
+    if waiting_kind.as_deref() == Some("wake")
+        && let Some(queued) = queued_prompt_guidance(
+            Some(&delivery),
+            thread.thread.as_str(),
+            thread.device.as_deref(),
+        )
+    {
+        prompt = with_guidance(prompt, "next_action", queued.id, &queued.slots);
         return Ok(PromptOutcome::Prompt(Value::Object(prompt)));
     }
     if !local && kind == "follow_up" {
