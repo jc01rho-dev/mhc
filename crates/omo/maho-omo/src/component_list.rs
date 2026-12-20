@@ -287,6 +287,7 @@ pub fn omo_components(
             applier: Some(std::sync::Arc::new(
                 crate::onboarding_memory_applier::PublishedMemoryFactsApplier,
             )),
+            log: Some(maho_omo_onboarding::component::engine_session_log_sink()),
             ..Default::default()
         }),
     ));
@@ -296,7 +297,12 @@ pub fn omo_components(
     ));
     components.push(component(
         "onboarding-scan",
-        maho_omo_onboarding::scan_component::OnboardingScanComponent::default(),
+        maho_omo_onboarding::scan_component::OnboardingScanComponent::new(
+            maho_omo_onboarding::scan_component::OnboardingScanComponentDependencies {
+                log: Some(maho_omo_onboarding::component::engine_session_log_sink()),
+                ..Default::default()
+            },
+        ),
     ));
     components.push(component(
         "side-panel",
