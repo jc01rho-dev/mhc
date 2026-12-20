@@ -35,7 +35,9 @@ use bytes::Bytes;
 use prost::Message as _;
 use serde_json::{Map, Value, json};
 
-use crate::cursor::composer_prompt::{CURSOR_COMPOSER_PROMPT, is_cursor_composer_model};
+use crate::cursor::composer_prompt::{
+    CURSOR_MCP_PROVIDER_IDENTIFIER, CURSOR_NATIVE_TOOL_NAMES, build_cursor_operating_prefix,
+};
 use crate::models::calculate_cost;
 use crate::session_resources::register_session_resource_cleanup;
 use crate::types::{
@@ -2410,10 +2412,6 @@ fn apply_checkpoint_token_details(
     usage.total_tokens = usage.input + usage.output + usage.cache_read + usage.cache_write;
 }
 
-/// Local tools Cursor already drives natively over the exec channel.
-const CURSOR_NATIVE_TOOL_NAMES: &[&str] =
-    &["bash", "read", "write", "delete", "ls", "grep", "todo"];
-
 const CURSOR_UNSUPPORTED_SCHEMA_KEYS: &[&str] = &["oneOf", "anyOf", "allOf"];
 
 pub fn sanitize_cursor_tool_schema(schema: &Value) -> Value {
@@ -2457,7 +2455,7 @@ pub fn build_mcp_tool_definitions(tools: Option<&[Tool]>) -> Vec<McpToolDefiniti
             };
             McpToolDefinition {
                 name: tool.name.clone(),
-                provider_identifier: "pi-agent".to_owned(),
+                provider_identifier: CURSOR_MCP_PROVIDER_IDENTIFIER.to_owned(),
                 tool_name: tool.name.clone(),
                 description: tool.description.clone(),
                 input_schema: value_to_bytes(&schema_value).into(),
@@ -2739,6 +2737,7 @@ fn build_cursor_assistant_content(message: &AssistantMessage) -> Vec<Value> {
 pub fn build_cursor_system_prompt_jsons(
     system_prompt: Option<&str>,
     model_id: Option<&str>,
+    tools: &[Tool],
 ) -> Vec<String> {
     let trimmed = system_prompt
         .map(str::trim)
@@ -2747,14 +2746,14 @@ pub fn build_cursor_system_prompt_jsons(
         Some(prompt) => json!({ "role": "system", "content": prompt }).to_string(),
         None => json!({ "role": "system", "content": "You are a helpful assistant." }).to_string(),
     }];
-    match model_id {
-        Some(model_id) if is_cursor_composer_model(model_id) => {
-            let mut result =
-                vec![json!({ "role": "system", "content": CURSOR_COMPOSER_PROMPT }).to_string()];
+    let tool_names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    match build_cursor_operating_prefix(model_id, &tool_names) {
+        Some(prefix) => {
+            let mut result = vec![json!({ "role": "system", "content": prefix }).to_string()];
             result.extend(host);
             result
         }
-        _ => host,
+        None => host,
     }
 }
 
@@ -2901,7 +2900,7 @@ fn create_cursor_tool_call_step(
             name: tool_call.name.clone(),
             args: encode_cursor_mcp_arguments(tool_call)?,
             tool_call_id: tool_call.id.clone(),
-            provider_identifier: "pi-agent".to_owned(),
+            provider_identifier: CURSOR_MCP_PROVIDER_IDENTIFIER.to_owned(),
             tool_name: tool_call.name.clone(),
             ..McpArgs::default()
         }),
@@ -3133,11 +3132,14 @@ async fn build_grpc_request(
     state: GrpcRequestState,
 ) -> Result<GrpcRequestOutput, String> {
     let blob_store = state.blob_store.clone();
-    let system_prompt_ids: Vec<Vec<u8>> =
-        build_cursor_system_prompt_jsons(context.system_prompt.as_deref(), Some(&model.id))
-            .into_iter()
-            .map(|json| store_cursor_blob(&blob_store, json.into_bytes()))
-            .collect();
+    let system_prompt_ids: Vec<Vec<u8>> = build_cursor_system_prompt_jsons(
+        context.system_prompt.as_deref(),
+        Some(&model.id),
+        context.tools.as_deref().unwrap_or_default(),
+    )
+    .into_iter()
+    .map(|json| store_cursor_blob(&blob_store, json.into_bytes()))
+    .collect();
 
     let active_user_message_index = context.messages.len().checked_sub(1);
     let active_user_message = active_user_message_index
@@ -6962,15 +6964,104 @@ mod tests {
     #[test]
     fn builds_one_default_system_prompt_blob_when_none_is_provided() {
         assert_eq!(
-            build_cursor_system_prompt_jsons(None, None),
+            build_cursor_system_prompt_jsons(None, None, &[]),
             vec![
                 json!({ "role": "system", "content": "You are a helpful assistant." }).to_string()
             ]
         );
         assert_eq!(
-            build_cursor_system_prompt_jsons(Some("Be terse."), None),
+            build_cursor_system_prompt_jsons(Some("Be terse."), None, &[]),
             vec![json!({ "role": "system", "content": "Be terse." }).to_string()]
         );
+    }
+
+    fn host_tool(name: &str) -> Tool {
+        tool(
+            name,
+            &format!("{name} tool"),
+            json!({ "type": "object", "properties": { "value": { "type": "string" } } }),
+        )
+    }
+
+    fn host_tools() -> Vec<Tool> {
+        ["read", "bash", "grep", "todo", "edit", "eval", "task"]
+            .into_iter()
+            .map(host_tool)
+            .collect()
+    }
+
+    fn contents_of(jsons: &[String]) -> Vec<String> {
+        jsons
+            .iter()
+            .map(|json| {
+                serde_json::from_str::<Value>(json).expect("system prompt json")["content"]
+                    .as_str()
+                    .expect("content string")
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn assert_tool_map(prefix: &str) {
+        let mcp_names: Vec<String> = build_mcp_tool_definitions(Some(&host_tools()))
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect();
+        assert_eq!(
+            mcp_names,
+            vec!["edit".to_owned(), "eval".to_owned(), "task".to_owned()]
+        );
+        for name in &mcp_names {
+            assert!(prefix.contains(name.as_str()), "{prefix}");
+        }
+        let lines: Vec<&str> = prefix.split('\n').collect();
+        for (host_name, native_name) in [
+            ("read", "read"),
+            ("bash", "shell"),
+            ("grep", "grep"),
+            ("todo", "todo"),
+        ] {
+            let lead = format!("- {host_name} ");
+            let line = lines
+                .iter()
+                .find(|candidate| candidate.starts_with(&lead))
+                .unwrap_or_else(|| panic!("missing stand-in line for {host_name}"));
+            assert!(line[lead.len()..].contains(native_name), "{line}");
+        }
+        for absent in ["ls", "write", "delete"] {
+            assert!(
+                !lines
+                    .iter()
+                    .any(|candidate| candidate.starts_with(&format!("- {absent} ")))
+            );
+        }
+    }
+
+    #[test]
+    fn gives_a_non_composer_cursor_model_a_tool_map_built_from_the_advertised_tools() {
+        let contents = contents_of(&build_cursor_system_prompt_jsons(
+            Some("Host system prompt."),
+            Some("claude-4.5-sonnet"),
+            &host_tools(),
+        ));
+        assert_eq!(contents.len(), 2);
+        assert_eq!(contents[1], "Host system prompt.");
+        assert_tool_map(&contents[0]);
+    }
+
+    #[test]
+    fn puts_the_same_tool_map_ahead_of_the_composer_operating_rules() {
+        let contents = contents_of(&build_cursor_system_prompt_jsons(
+            Some("Host system prompt."),
+            Some("composer-2.6"),
+            &host_tools(),
+        ));
+        let prefix = &contents[0];
+        assert_tool_map(prefix);
+        let composer_prompt = crate::cursor::composer_prompt::CURSOR_COMPOSER_PROMPT;
+        let composer_rules =
+            &composer_prompt[composer_prompt.find("\n\n").expect("rules separator") + 2..];
+        assert!(prefix.ends_with(composer_rules), "{prefix}");
     }
 
     #[test]

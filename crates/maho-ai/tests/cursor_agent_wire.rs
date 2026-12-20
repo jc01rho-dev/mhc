@@ -23,10 +23,13 @@ use maho_ai::api::cursor_agent::r#gen::agent_pb::{
 use maho_ai::api::cursor_agent::types::{
     CursorAgentOptions, CursorExecHandlerResult, CursorExecHandlers, CursorToolResultHandler,
 };
-use maho_ai::api::cursor_agent::{frame_connect_message, stream_with_options};
+use maho_ai::api::cursor_agent::{
+    build_cursor_system_prompt_jsons, build_mcp_tool_definitions, frame_connect_message,
+    stream_with_options,
+};
 use maho_ai::types::{
     AssistantMessageEvent, ContentBlock, Context, InputModality, Message, Model, ModelCost,
-    StopReason, ToolResultMessage, UserContent, UserMessage,
+    StopReason, Tool, ToolResultMessage, UserContent, UserMessage,
 };
 
 const CONNECT_END_STREAM_FLAG: u8 = 0b0000_0010;
@@ -977,4 +980,137 @@ async fn sends_a_user_message_action_for_the_active_turn() {
             .clone(),
         Some("userMessageAction".to_owned())
     );
+}
+
+fn host_tool(name: &str) -> Tool {
+    Tool {
+        name: name.to_owned(),
+        description: format!("{name} tool"),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": { "value": { "type": "string" } }
+        }),
+        output_schema: None,
+        freeform: None,
+        constrained_sampling: None,
+    }
+}
+
+fn host_tools() -> Vec<Tool> {
+    ["read", "bash", "grep", "todo", "edit", "eval", "task"]
+        .into_iter()
+        .map(host_tool)
+        .collect()
+}
+
+fn assert_tool_map(prefix: &str) {
+    let mcp_names: Vec<String> = build_mcp_tool_definitions(Some(&host_tools()))
+        .into_iter()
+        .map(|definition| definition.name)
+        .collect();
+    assert_eq!(
+        mcp_names,
+        vec!["edit".to_owned(), "eval".to_owned(), "task".to_owned()]
+    );
+    for name in &mcp_names {
+        assert!(prefix.contains(name.as_str()), "{prefix}");
+    }
+    let lines: Vec<&str> = prefix.split('\n').collect();
+    for (host_name, native_name) in [
+        ("read", "read"),
+        ("bash", "shell"),
+        ("grep", "grep"),
+        ("todo", "todo"),
+    ] {
+        let lead = format!("- {host_name} ");
+        let line = lines
+            .iter()
+            .find(|candidate| candidate.starts_with(&lead))
+            .unwrap_or_else(|| panic!("missing stand-in line for {host_name}"));
+        assert!(line[lead.len()..].contains(native_name), "{line}");
+    }
+    for absent in ["ls", "write", "delete"] {
+        assert!(
+            !lines
+                .iter()
+                .any(|candidate| candidate.starts_with(&format!("- {absent} ")))
+        );
+    }
+}
+
+#[tokio::test]
+async fn leads_the_run_request_root_prompt_with_the_tool_map_blob_for_a_non_composer_model() {
+    let captured: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let captured_handler = captured.clone();
+    let base_url = start_server(move |mut stream| {
+        let captured_handler = captured_handler.clone();
+        async move {
+            let reader = stream.reader.clone();
+            let request = reader
+                .wait_for(|message| match message.message.as_ref() {
+                    Some(agent_client_message::Message::RunRequest(_)) => Some(message.clone()),
+                    _ => None,
+                })
+                .await;
+            if let Some(agent_client_message::Message::RunRequest(run_request)) = request.message {
+                let state = run_request.conversation_state.expect("state");
+                *captured_handler
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = state
+                    .root_prompt_messages_json
+                    .first()
+                    .map(|id| id.to_vec());
+            }
+            stream.send(turn_ended_frame()).await;
+            stream.end();
+        }
+    })
+    .await;
+
+    let model = Model {
+        id: "claude-4.5-sonnet".to_owned(),
+        name: "claude-4.5-sonnet".to_owned(),
+        ..build_model(&base_url)
+    };
+    let context = Context {
+        system_prompt: Some("Host system prompt.".to_owned()),
+        tools: Some(host_tools()),
+        ..hello_context()
+    };
+    let stream = stream_with_options(
+        &model,
+        &context,
+        Some(CursorAgentOptions {
+            base: options_with_key("test-token"),
+            ..CursorAgentOptions::default()
+        }),
+    );
+    let _events = stream.collect().await.expect("events");
+    let message = stream.result().await.expect("result");
+    assert_eq!(message.stop_reason, StopReason::Stop);
+
+    let prefix_json = build_cursor_system_prompt_jsons(
+        Some("Host system prompt."),
+        Some("claude-4.5-sonnet"),
+        &host_tools(),
+    )
+    .into_iter()
+    .next()
+    .expect("tool map prefix");
+    let prefix_content =
+        serde_json::from_str::<serde_json::Value>(&prefix_json).expect("json")["content"]
+            .as_str()
+            .expect("content")
+            .to_owned();
+    assert_tool_map(&prefix_content);
+    let expected_id = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(prefix_json.as_bytes())
+    };
+    let head = captured
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .expect("Run request carries no root prompt");
+    assert_eq!(head.as_slice(), expected_id.as_slice());
 }
