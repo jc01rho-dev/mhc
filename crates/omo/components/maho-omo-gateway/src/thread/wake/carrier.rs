@@ -756,7 +756,7 @@ impl CarrierInner {
         Ok(
             match store
                 .woken()
-                .end(&WokenSessionFence::new(durable_id, record.generation))?
+                .end(&WokenSessionFence::queued(durable_id, record.generation))?
             {
                 Ok(()) => CarrierWakeOutcome::NothingQueued,
                 Err(_) => busy_in_progress(),
