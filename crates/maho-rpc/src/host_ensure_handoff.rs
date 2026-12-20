@@ -7,7 +7,7 @@ use crate::host_daemon_registration::RegisteredHost;
 use crate::host_decision::HostRefusalReason;
 use crate::host_ensure::EnsuredHost;
 use crate::host_handoff::HandoffOptions;
-use crate::host_protocol_info::HostProtocolInfo;
+use crate::host_protocol_info::{HostProtocolInfo, RpcLaunchProfile};
 
 /// A generation whose supervisor answers `lifecycle: "unresponsive"` refuses every new request, so attaching to it is
 /// never an answer: a successor takes the socket and the unresponsive generation drains, keeping every turn it holds.
@@ -36,7 +36,7 @@ pub async fn replace_unresponsive_generation(
             HostRefusalReason::LaunchProfileUnknown.as_str(),
         ));
     };
-    let inherited = isolated_like(handoff, recorded.core.no_extensions);
+    let inherited = isolated_like(handoff, recorded);
     match crate::host_handoff::handoff_host_locked(socket, agent_dir, inherited).await? {
         Ok(successor) => Ok(EnsuredHost::HandedOff(successor)),
         Err(_) => Ok(EnsuredHost::Refused(
@@ -45,13 +45,32 @@ pub async fn replace_unresponsive_generation(
     }
 }
 
-/// `handoff` with `--no-extensions` added when the generation being replaced ran without discovery. Its successor's
-/// recorded profile is then derived from the args it really runs (`successor_launch_profile_id`).
-fn isolated_like(mut handoff: HandoffOptions, isolated: bool) -> HandoffOptions {
-    if !isolated || handoff.host_args.iter().any(|arg| arg == "--no-extensions") {
+/// `handoff` for the successor of a generation that ran without extension discovery: `--no-extensions` and exactly the
+/// extensions that generation loaded, never one this client named. Its retained sessions reopen in the successor, so
+/// they must get the isolation they started with; a client that needs other extensions gets a fresh host, not these
+/// sessions. A generation with discovery on is replaced with `handoff` as it is. The successor's recorded profile is
+/// derived from the args it really runs (`successor_launch_profile_id`).
+fn isolated_like(mut handoff: HandoffOptions, recorded: &RpcLaunchProfile) -> HandoffOptions {
+    if !recorded.core.no_extensions {
         return handoff;
     }
-    handoff.host_args.push("--no-extensions".into());
+    let mut kept = Vec::with_capacity(handoff.host_args.len());
+    let mut args = handoff.host_args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == "--extension" || arg == "-e" {
+            args.next();
+            continue;
+        }
+        if arg != "--no-extensions" {
+            kept.push(arg);
+        }
+    }
+    for path in &recorded.core.extensions {
+        kept.push("--extension".into());
+        kept.push(path.clone());
+    }
+    kept.push("--no-extensions".into());
+    handoff.host_args = kept;
     handoff.launch_profile_id = String::new();
     handoff
 }
