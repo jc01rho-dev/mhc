@@ -383,7 +383,7 @@ impl Drop for RunGuard<'_> {
         if !self.finished {
             self.controller.abort(None);
         }
-        self.agent.finish_run();
+        self.agent.finish_run_if_active(&self.controller.signal());
     }
 }
 
@@ -428,8 +428,6 @@ struct AgentInner {
     next_transport_activity_id: AtomicU64,
     steering_queue: Mutex<PendingMessageQueue>,
     follow_up_queue: Mutex<PendingMessageQueue>,
-    /// The last run ended in a provider error with follow-ups queued: the next run takes them at its first turn.
-    follow_ups_parked: AtomicBool,
     active_run: Mutex<Option<ActiveRun>>,
     settings: Mutex<AgentSettings>,
 }
@@ -557,7 +555,6 @@ impl Agent {
                 follow_up_queue: Mutex::new(PendingMessageQueue::new(
                     options.follow_up_mode.unwrap_or(QueueMode::OneAtATime),
                 )),
-                follow_ups_parked: AtomicBool::new(false),
                 active_run: Mutex::new(None),
                 settings: Mutex::new(settings),
             }),
@@ -968,6 +965,80 @@ impl Agent {
         released
     }
 
+    /// Terminalize a run its abort could not end (senpi#8804): something the loop awaits ignores the abort signal,
+    /// so the run would otherwise hold the agent forever. The aborted terminal events go out under a fresh run
+    /// context, then the agent is free; any later event the abandoned loop emits is dropped, and queued input
+    /// stays queued. Returns false when no run is active.
+    pub async fn abandon_run(&self, reason: maho_ai::utils::abort::AbortReason) -> bool {
+        let terminal_controller = AbortController::new();
+        let abandoned_controller = {
+            let mut slot = lock(&self.inner.active_run);
+            let Some(abandoned) = slot.take() else {
+                return false;
+            };
+            let released = std::mem::take(&mut *lock(&abandoned.listener_waits)).len();
+            if released > 0 {
+                abandoned
+                    .listener_release
+                    .send_modify(|generation| *generation = generation.wrapping_add(1));
+            }
+            let ActiveRun {
+                completion,
+                abort_controller: abandoned_controller,
+                ..
+            } = abandoned;
+            *slot = Some(ActiveRun {
+                completion,
+                abort_controller: terminal_controller.clone(),
+                suppress_queued_message_drain: true,
+                listener_waits: Arc::new(Mutex::new(HashSet::new())),
+                retired_listeners: Arc::new(Mutex::new(HashMap::new())),
+                listener_failure: Arc::new(Mutex::new(None)),
+                listener_release: tokio::sync::watch::Sender::new(0),
+            });
+            abandoned_controller
+        };
+        if !abandoned_controller.signal().aborted() {
+            abandoned_controller.abort(Some(reason.clone()));
+        }
+        self.emit_aborted_run_failure(&reason.message).await;
+        self.finish_run_if_active(&terminal_controller.signal());
+        true
+    }
+
+    /// The aborted terminal sequence for [`Agent::abandon_run`]: an aborted stop carrying `message`.
+    async fn emit_aborted_run_failure(&self, message: &str) {
+        let config = self.create_loop_config(PromptRunOptions::default());
+        let failure_message =
+            crate::assistant_terminal_state::create_terminal_failure_assistant_message(
+                &config.model,
+                maho_ai::types::StopReason::Aborted,
+                &crate::assistant_terminal_state::AgentStreamError::Other {
+                    message: message.to_owned(),
+                },
+                None,
+            );
+        let failure = AgentMessage::Llm(Message::Assistant(Arc::new(failure_message)));
+        self.process_events(AgentEvent::MessageStart {
+            message: failure.clone(),
+            streaming: None,
+        })
+        .await;
+        self.process_events(AgentEvent::MessageEnd {
+            message: failure.clone(),
+        })
+        .await;
+        self.process_events(AgentEvent::TurnEnd {
+            message: failure.clone(),
+            tool_results: Vec::new(),
+        })
+        .await;
+        self.process_events(AgentEvent::AgentEnd {
+            messages: vec![failure],
+        })
+        .await;
+    }
+
     /// Whether `subscription` still has a call a run stopped waiting on, or events queued behind it
     /// (senpi#4054).
     pub fn has_detached_listener_work(&self, subscription: &AgentSubscription) -> bool {
@@ -1029,10 +1100,10 @@ impl Agent {
         }
         self.clear_follow_up_queue();
         self.clear_steering_queue();
-        self.inner.follow_ups_parked.store(false, Ordering::SeqCst);
     }
 
-    /// Start a new prompt from text, a single message, or a batch of messages.
+    /// Start a new prompt from text, a single message, or a batch of messages. Input still queued
+    /// when the run starts reaches the model ahead of this prompt (senpi#6308).
     pub async fn prompt(&self, input: AgentPromptInput) {
         if lock(&self.inner.active_run).is_some() {
             panic!(
@@ -1156,7 +1227,7 @@ impl Agent {
                 Vec::new(),
                 self.create_context_snapshot(),
                 self.create_loop_config(PromptRunOptions::default()),
-                agent_event_sink(self.clone()),
+                run_event_sink(self.clone(), signal.clone()),
                 signal,
                 Some(self.stream_function()),
             ))
@@ -1185,19 +1256,32 @@ impl Agent {
         self.run_with_lifecycle(|signal| {
             let messages = messages.clone();
             async move {
+                // Input queued before this prompt (a stopped or error-ended run left it) goes
+                // first, in submit order: steering, then follow-ups (senpi#6308).
+                let queued = match self.take_every_queued_message().await {
+                    Ok(queued) => queued,
+                    Err(error) => {
+                        let config = self.create_loop_config(options);
+                        crate::agent_loop::emit_run_failure(
+                            &config,
+                            error.0,
+                            true,
+                            &run_event_sink(self.clone(), signal.clone()),
+                        )
+                        .await;
+                        return;
+                    }
+                };
                 let context = self.create_context_snapshot();
-                let mut config = self.create_loop_config(options);
-                // A run started from new input takes follow-ups an error-ended run parked; a retry
-                // or other continuation leaves them for that run (omo#14428).
-                if self.inner.follow_ups_parked.swap(false, Ordering::SeqCst) {
-                    config.take_follow_ups_at_start = true;
-                }
+                let config = self.create_loop_config(options);
+                let mut prompts = queued;
+                prompts.extend(messages);
                 crate::heap_future::heap_future(|| {
                     run_agent_loop(
-                        messages,
+                        prompts,
                         context,
                         config,
-                        agent_event_sink(self.clone()),
+                        run_event_sink(self.clone(), signal.clone()),
                         signal,
                         Some(self.stream_function()),
                     )
@@ -1226,8 +1310,6 @@ impl Agent {
         options: PromptRunOptions,
         signal: Option<AbortSignal>,
     ) {
-        // This run starts from the queue itself, so it takes the parked input in the queue's own drain order.
-        self.inner.follow_ups_parked.store(false, Ordering::SeqCst);
         let config = self.create_loop_config(options);
         let messages = match self.take_queued_messages(queue).await {
             Ok(messages) => messages,
@@ -1236,7 +1318,7 @@ impl Agent {
                     &config,
                     error.0,
                     true,
-                    &agent_event_sink(self.clone()),
+                    &run_event_sink(self.clone(), signal.clone()),
                 )
                 .await;
                 return;
@@ -1249,7 +1331,7 @@ impl Agent {
             messages,
             self.create_context_snapshot(),
             config,
-            agent_event_sink(self.clone()),
+            run_event_sink(self.clone(), signal.clone()),
             signal,
             Some(self.stream_function()),
         ))
@@ -1271,7 +1353,7 @@ impl Agent {
                 run_agent_loop_continue(
                     context,
                     config,
-                    agent_event_sink(self.clone()),
+                    run_event_sink(self.clone(), signal.clone()),
                     signal,
                     Some(self.stream_function()),
                 )
@@ -1292,6 +1374,8 @@ impl Agent {
     }
 
     fn create_loop_config(&self, options: PromptRunOptions) -> AgentLoopConfig {
+        // Read before the settings and state locks: events of this run's loop are accepted only while it is active.
+        let run_signal = self.signal();
         let settings = lock(&self.inner.settings);
         let state = lock(&self.inner.state);
 
@@ -1306,9 +1390,11 @@ impl Agent {
             crate::internal_events::internal_loop_sink(self.inner.internal_channel.as_ref());
         if config.internal_progress_sink.is_some() {
             let agent = self.clone();
+            let run_signal = run_signal.clone();
             config.captured_event_sink = Some(Arc::new(move |event| {
                 let agent = agent.clone();
-                Box::pin(async move { agent.process_captured_events(event).await })
+                let run_signal = run_signal.clone();
+                Box::pin(async move { agent.emit_run_event(event, run_signal.as_ref()).await })
             }));
         }
         config.options = SimpleStreamOptions {
@@ -1574,6 +1660,25 @@ impl Agent {
         Ok(messages)
     }
 
+    /// Every message still queued when new input starts a run, steering first: it was submitted
+    /// before that input, so the model reads it first (senpi#6308). Each queue drains whole,
+    /// whatever its mode, so none of it lands behind the prompt.
+    async fn take_every_queued_message(
+        &self,
+    ) -> Result<Vec<AgentMessage>, crate::local_failure::LocalFailure> {
+        let mut taken = Vec::new();
+        for queue in [PendingQueue::Steering, PendingQueue::FollowUp] {
+            while lock(self.pending_queue(queue)).has_items() {
+                let messages = self.take_queued_messages(queue).await?;
+                if messages.is_empty() {
+                    break;
+                }
+                taken.extend(messages);
+            }
+        }
+        Ok(taken)
+    }
+
     pub fn set_finish_turn(&self, callback: Option<crate::types::FinishTurn>) {
         lock(&self.inner.settings).finish_turn = callback;
     }
@@ -1628,13 +1733,20 @@ impl Agent {
             .as_ref()
             .map(|run| Arc::clone(&run.listener_failure));
 
-        crate::heap_future::heap_future(|| executor(Some(abort_controller.signal()))).await;
+        let run_signal = abort_controller.signal();
+        crate::heap_future::heap_future(|| executor(Some(run_signal.clone()))).await;
+
+        // An abandoned run already emitted its terminal events and freed the agent (senpi#8804).
+        if !self.is_active_run(&run_signal) {
+            guard.finished = true;
+            return Ok(());
+        }
         self.emit_listener_failure(listener_failure_slot.as_ref())
             .await;
 
         // A provider-returned terminal error/abort has no safe implicit owner for
         // queued work. Park it until an external retry/compaction owner continues,
-        // or until a later admitted prompt drains it through the normal queue poll.
+        // or until a later admitted prompt takes it ahead of its own input.
         loop {
             let run_continues = {
                 let active_run = lock(&self.inner.active_run);
@@ -1653,26 +1765,13 @@ impl Agent {
             }
             self.run_queued_messages_after_agent_end(Some(abort_controller.signal()))
                 .await;
+            if !self.is_active_run(&run_signal) {
+                guard.finished = true;
+                return Ok(());
+            }
             self.emit_listener_failure(listener_failure_slot.as_ref())
                 .await;
         }
-
-        // Follow-ups an error-ended run parked join the next run's first turn boundary, so their
-        // entries are written even when that run's provider request fails too (omo#14428). A
-        // suppressed drain only hands this run's post-run decision to its owner (a retry, a
-        // compaction, agent_before_settle); the mark affects only the next run, so it holds either way.
-        let follow_ups_parked = !abort_controller.signal().aborted()
-            && lock(&self.inner.follow_up_queue).has_items()
-            && lock(&self.inner.state)
-                .messages()
-                .last()
-                .and_then(|last| last.as_assistant())
-                .is_some_and(|assistant| {
-                    assistant.stop_reason == maho_ai::types::StopReason::Error
-                });
-        self.inner
-            .follow_ups_parked
-            .store(follow_ups_parked, Ordering::SeqCst);
 
         guard.finished = true;
         Ok(())
@@ -1731,18 +1830,28 @@ impl Agent {
         }
     }
 
-    fn finish_run(&self) {
-        {
-            let mut state = lock(&self.inner.state);
-            state.is_streaming = false;
-            state.streaming_message = None;
-            state.pending_tool_calls.clear();
-        }
+    /// `finishRun`, only for the run that is still the active one: an abandoned run's late settlement must not end
+    /// the run that replaced it (senpi#8804).
+    fn finish_run_if_active(&self, run_signal: &AbortSignal) {
+        let mut state = lock(&self.inner.state);
         let mut active_run = lock(&self.inner.active_run);
-        if let Some(run) = active_run.as_ref() {
-            let _ = run.completion.send(true);
+        let Some(run) = active_run.as_ref() else {
+            return;
+        };
+        if !run.abort_controller.signal().same_signal(run_signal) {
+            return;
         }
+        state.is_streaming = false;
+        state.streaming_message = None;
+        state.pending_tool_calls.clear();
+        let _ = run.completion.send(true);
         *active_run = None;
+    }
+
+    fn is_active_run(&self, run_signal: &AbortSignal) -> bool {
+        lock(&self.inner.active_run)
+            .as_ref()
+            .is_some_and(|run| run.abort_controller.signal().same_signal(run_signal))
     }
 
     /// Reduce internal state for a loop event, then await listeners.
@@ -1753,6 +1862,24 @@ impl Agent {
     async fn process_events(&self, event: AgentEvent) {
         self.process_captured_events(maho_ai::utils::assistant_capture::Captured::bare(event))
             .await;
+    }
+
+    /// `emitRunEvent`: a loop event reaches listeners only while its own run is the active one, so an abandoned loop's
+    /// late events are dropped (senpi#8804).
+    async fn emit_run_event(
+        &self,
+        captured: maho_ai::utils::assistant_capture::Captured<AgentEvent>,
+        run_signal: Option<&AbortSignal>,
+    ) {
+        if let Some(run_signal) = run_signal {
+            let accepted = lock(&self.inner.active_run)
+                .as_ref()
+                .is_some_and(|run| run.abort_controller.signal().same_signal(run_signal));
+            if !accepted {
+                return;
+            }
+        }
+        self.process_captured_events(captured).await;
     }
 
     /// `processEvents` for an event that may carry its assistant capture; only the internal
@@ -2254,6 +2381,22 @@ pub fn agent_event_sink(agent: Agent) -> AgentEventSink {
     Arc::new(move |event| {
         let agent = agent.clone();
         Box::pin(async move { agent.process_events(event).await })
+    })
+}
+
+/// The sink a run's loop writes into: its events are dropped once the run is no longer the active one.
+fn run_event_sink(agent: Agent, run_signal: Option<AbortSignal>) -> AgentEventSink {
+    Arc::new(move |event| {
+        let agent = agent.clone();
+        let run_signal = run_signal.clone();
+        Box::pin(async move {
+            agent
+                .emit_run_event(
+                    maho_ai::utils::assistant_capture::Captured::bare(event),
+                    run_signal.as_ref(),
+                )
+                .await;
+        })
     })
 }
 
