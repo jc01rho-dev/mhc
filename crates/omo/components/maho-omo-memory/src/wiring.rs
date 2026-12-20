@@ -28,6 +28,19 @@ pub struct MemoryWiring {
     stale_lock_notices_shown: std::collections::BTreeSet<String>,
     /// Holders this session already asked reconciliation to settle, keyed `<session>:<run>`.
     stale_holder_reconciles: std::collections::BTreeSet<String>,
+    /// Each bound session's identity-wide recovery pass, running beside its turns (#12355): never awaited
+    /// by a bind or a turn end, retired on rebind and shutdown, and awaited only by the shutdown drain.
+    session_reconciles: std::collections::BTreeMap<String, tokio::task::JoinHandle<()>>,
+}
+/// The bind's identity-wide recovery pass with its failure logged (pin `logBindReconcileFailure`): the
+/// pass runs beside the turn, so a failure is reported here and never fails the bind or a turn end.
+pub async fn run_session_reconcile(
+    work: impl std::future::Future<Output = Result<(), String>>,
+    warn: &(dyn Fn(&str) + Send + Sync),
+) {
+    if let Err(error) = work.await {
+        warn(&format!("memory bind-time reconcile failed: {error}"));
+    }
 }
 pub fn create_memory_wiring(options: MemoryWiringOptions) -> MemoryWiring {
     MemoryWiring {
@@ -43,6 +56,7 @@ pub fn create_memory_wiring(options: MemoryWiringOptions) -> MemoryWiring {
         user_activity: Default::default(),
         stale_lock_notices_shown: Default::default(),
         stale_holder_reconciles: Default::default(),
+        session_reconciles: Default::default(),
     }
 }
 /// The host UI the sync notices are written to (`SyncNoticeUi`).
@@ -431,6 +445,7 @@ impl MemoryWiring {
                         );
                         // Built lazily: a memory-write-denied bind never starts the recovery work.
                         let reconcile_identity = identity.clone();
+                        let runtime_dir = identity.identity_paths.runtime.clone();
                         let reaper_warn = warn.clone();
                         wiring
                             .after_bind(
@@ -444,18 +459,22 @@ impl MemoryWiring {
                                 Some(&mut ui),
                                 Some(&mut live),
                                 move || {
-                                    // The reaper moves a torn active.lock aside first: reconciliation cannot read past it.
-                                    if let Err(error) =
-                                        crate::reflection_stale_active_sync::reap_before_session_reconcile(
-                                            &reconcile_identity.identity_paths.runtime,
-                                            None,
-                                        )
-                                    {
-                                        reaper_warn(&format!(
-                                            "stale reflection lock reaper failed: {error}"
-                                        ));
+                                    // The request is made at bind; the pass itself runs beside the turns.
+                                    let work = reconcile(reconcile_identity);
+                                    async move {
+                                        // The reaper moves a torn active.lock aside first: reconciliation cannot read past it.
+                                        if let Err(error) =
+                                            crate::reflection_stale_active_sync::reap_before_session_reconcile(
+                                                &runtime_dir,
+                                                None,
+                                            )
+                                        {
+                                            reaper_warn(&format!(
+                                                "stale reflection lock reaper failed: {error}"
+                                            ));
+                                        }
+                                        run_session_reconcile(work, reaper_warn.as_ref()).await
                                     }
-                                    reconcile(reconcile_identity)
                                 },
                                 facts?,
                                 |session, error| {
@@ -629,7 +648,7 @@ impl MemoryWiring {
         Ok(true)
     }
     #[allow(clippy::too_many_arguments)]
-    pub async fn after_bind<F: std::future::Future<Output = Result<(), String>>>(
+    pub async fn after_bind<F: std::future::Future<Output = ()> + Send + 'static>(
         &mut self,
         api: &mut maho_ext_api::ExtensionApi,
         input: MemoryAfterBindInput<'_>,
@@ -642,6 +661,8 @@ impl MemoryWiring {
         // A memory-write-denied session keeps recall and the read-only surfaces, but feeds no
         // background work: no maintenance, recovery, journal, facts extraction (`crate::write_policy`).
         let denied = input.identity.memory_write_denied;
+        // A rebind retires the previous binding's pass (pin `wiring.ts` afterBind retireSessionReconcile).
+        self.retire_session_reconcile(input.session_id);
         self.runtime
             .contexts
             .insert(input.session_id.into(), input.identity.clone());
@@ -663,10 +684,10 @@ impl MemoryWiring {
         }
         let facts =
             facts.ok_or("memory facts wiring options are missing for a write-enabled bind")?;
-        reconcile().await?;
-        // Session-start reconciliation runs once per session; a holder that dies after it is only
-        // recoverable from a later turn, which is what `recover_stale_holder_after_turn` does.
-        self.user_activity.mark_reconciled(input.session_id);
+        // Session-start reconciliation runs once per session, beside the turns: never awaited here nor
+        // by a turn end (#12355). A holder that dies after it is only recoverable from a later turn,
+        // which is what `recover_stale_holder_after_turn` does.
+        self.start_session_reconcile(input.session_id, reconcile);
         if !input.entries.is_empty() {
             self.runtime
                 .journal_wiring_for(&input.identity)
@@ -684,6 +705,36 @@ impl MemoryWiring {
             ui.map(|ui| ui as &mut dyn MemoryFooterUi),
             live.map(|live| live as &mut dyn crate::wiring_reflection_live::ReflectionBindLive),
         )
+    }
+    /// Starts the session's identity-wide recovery pass beside its turns (pin `wiring.ts`
+    /// startSessionReconcile): once per session; it marks the session reconciled only while it is still
+    /// the session's current pass, so a retired pass marks nothing.
+    fn start_session_reconcile<F: std::future::Future<Output = ()> + Send + 'static>(
+        &mut self,
+        session: &str,
+        reconcile: impl FnOnce() -> F,
+    ) {
+        let Some(task) = self.user_activity.begin_reconcile(session) else {
+            return;
+        };
+        let work = reconcile();
+        let activity = self.user_activity.clone();
+        let owner = session.to_owned();
+        let done = tokio::spawn(async move {
+            if activity.is_reconciling(&owner, task) {
+                work.await;
+            }
+            activity.finish_reconcile(&owner, task);
+        });
+        self.session_reconciles.insert(session.to_owned(), done);
+    }
+    /// Retires the session's recovery pass (pin `wiring.ts` retireSessionReconcile): its completion no
+    /// longer marks the session reconciled. The pass takes no abort signal in this port, so it is
+    /// detached rather than torn mid-transition; the returned handle lets the shutdown drain await it.
+    fn retire_session_reconcile(&mut self, session: &str) -> Option<tokio::task::JoinHandle<()>> {
+        let done = self.session_reconciles.remove(session)?;
+        self.user_activity.abandon_reconcile(session);
+        Some(done)
     }
     pub fn flush_skills_usage(
         &mut self,
@@ -1073,6 +1124,8 @@ impl MemoryWiring {
         {
             facts.set_provenance(session, None);
         }
+        // A rebound or closed session's recovery pass is retired, never joined here.
+        self.retire_session_reconcile(session);
         self.runtime.contexts.remove(session);
         self.live_hosts.remove(session);
         self.reflection_live.footer.stop_session(session);
@@ -1106,6 +1159,18 @@ impl MemoryWiring {
         // Upstream `onSessionShutdown` calls `w.dispose()` synchronously and never awaits `settled()`: an in-flight
         // maintenance run is cancelled and winds down in the background instead of being joined on the shutdown path.
         self.maintenance.dispose();
+        // pin `wiring.ts` raceDetached "reconcile-settle": the retired recovery pass may be finishing a durable
+        // transition it already admitted, so the drain lets it finish; a pass that outlives the deadline is left running.
+        if let Some(reconciling) = self.retire_session_reconcile(session) {
+            let remaining = std::time::Duration::from_secs_f64(
+                ((deadline - now()).max(0.0) / 1000.0).min(u64::MAX as f64),
+            );
+            match tokio::time::timeout(remaining, reconciling).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn("reconcile-settle", Some(&error.to_string())),
+                Err(_) => warn("reconcile-settle", None),
+            }
+        }
         // pin `wiring.ts` raceDetached "recall-store-settle": after "status-settle", before the reflection-live shutdown,
         // so the recall term-store save finishes. A save that outlives the deadline is left running.
         if let Some(settle) = self.seams.recall_store_settle.clone() {
@@ -1431,7 +1496,7 @@ mod tests {
         assert!(calls[0].3.as_ref().unwrap().is_aborted());
     }
     #[tokio::test]
-    async fn bind_reconciles_before_journal_and_facts_without_registering_a_policy() {
+    async fn bind_starts_the_reconcile_before_journal_and_facts_without_registering_a_policy() {
         let root = tempfile::tempdir().unwrap();
         let paths = memory_core::identity::layout::build_identity_paths(root.path(), "agent");
         let identity = crate::context::MemoryIdentityContext::new(
@@ -1461,6 +1526,7 @@ mod tests {
             now: None,
             warn: std::sync::Arc::new(|message| panic!("{message}")),
         };
+        let requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         wiring
             .after_bind(
                 &mut api,
@@ -1472,9 +1538,14 @@ mod tests {
                 },
                 None,
                 None,
-                || async {
-                    assert!(!paths.transcripts.join("session").exists());
-                    Ok(())
+                {
+                    let requested = requested.clone();
+                    let transcripts = paths.transcripts.join("session");
+                    move || {
+                        assert!(!transcripts.exists());
+                        requested.store(true, std::sync::atomic::Ordering::SeqCst);
+                        async {}
+                    }
                 },
                 Some(facts),
                 |_, error| panic!("{error}"),
@@ -1485,6 +1556,14 @@ mod tests {
         assert!(wiring.runtime.resolve_context("session").is_some());
         assert!(paths.transcripts.join("session").exists());
         assert!(!paths.repo.exists());
+        assert!(requested.load(std::sync::atomic::Ordering::SeqCst));
+        // The pass runs beside the session; once it finishes the session counts as reconciled.
+        let done = wiring.session_reconciles.remove("session").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), done)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(wiring.user_activity.has_reconciled("session"));
     }
     #[tokio::test]
     async fn settled_reconciles_journal_before_facts_delta_and_empty_branch_does_not_enqueue() {
@@ -1845,6 +1924,170 @@ mod tests {
         assert!(result.is_err());
         assert!(!transcripts.exists());
         assert_eq!(observer.hook_label(), "onSettled");
+    }
+
+    fn new_test_api() -> maho_ext_api::ExtensionApi {
+        maho_ext_api::ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new("memory", Default::default(), Default::default()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
+    }
+    fn disabled_facts(
+        paths: &memory_core::identity::layout::MemoryIdentityPaths,
+    ) -> crate::facts_wiring::MemoryFactsWiringOptions {
+        crate::facts_wiring::MemoryFactsWiringOptions {
+            identity: "agent".into(),
+            identity_paths: paths.clone(),
+            facts_enabled: Box::new(|| false),
+            debounce_settles: Box::new(|| 4),
+            extractor: None,
+            now: None,
+            warn: std::sync::Arc::new(|message| panic!("{message}")),
+        }
+    }
+    /// A bound session whose turns settle through the registered `agent_settled` handler.
+    struct ParkedReconcile {
+        _root: tempfile::TempDir,
+        wiring: std::sync::Arc<tokio::sync::Mutex<MemoryWiring>>,
+        handler: maho_ext_api::ExtensionHandler,
+        context: maho_ext_api::ExtensionContext,
+    }
+    /// Binds "session" with `reconcile` as its recovery pass and registers the settled handler.
+    async fn bind_with_reconcile<F: std::future::Future<Output = ()> + Send + 'static>(
+        reconcile: impl FnOnce() -> F,
+    ) -> ParkedReconcile {
+        let root = tempfile::tempdir().unwrap();
+        let paths = memory_core::identity::layout::build_identity_paths(root.path(), "agent");
+        let identity = crate::context::MemoryIdentityContext::new(
+            "agent".into(),
+            paths.clone(),
+            crate::binding::create_memory_binding("agent", "repo", 0.0),
+        );
+        let wiring = std::sync::Arc::new(tokio::sync::Mutex::new(create_memory_wiring(
+            MemoryWiringOptions {
+                runtime: Default::default(),
+                skills_usage: Default::default(),
+            },
+        )));
+        let mut bind_api = new_test_api();
+        // The bind returns while the pass it started is still parked.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            wiring.lock().await.after_bind(
+                &mut bind_api,
+                MemoryAfterBindInput {
+                    session_id: "session",
+                    identity,
+                    entries: &[],
+                    now_ms: 0,
+                },
+                None,
+                None,
+                reconcile,
+                Some(disabled_facts(&paths)),
+                |_, error| panic!("{error}"),
+            ),
+        )
+        .await
+        .expect("the bind waited on its recovery pass")
+        .unwrap();
+        let mut api = new_test_api();
+        register_settled_handler(
+            &mut api,
+            wiring.clone(),
+            std::sync::Arc::new(new_test_api()),
+            std::sync::Arc::new(|| 0.0),
+            std::sync::Arc::new(|message: &str| panic!("{message}")),
+        );
+        let handler = api.registered.handlers[&maho_ext_api::EventKind::AgentSettled][0].clone();
+        let mut context = crate::commands::test_support::extension_context(Default::default());
+        context.session_manager = std::sync::Arc::new(BranchSession(vec![]));
+        ParkedReconcile {
+            _root: root,
+            wiring,
+            handler,
+            context,
+        }
+    }
+    impl ParkedReconcile {
+        async fn accept_input(&self, input: &str) {
+            let activity = self.wiring.lock().await.user_activity.clone();
+            activity.record_input(input, "session");
+            activity.disposition(input, "started");
+        }
+        /// One turn end; the watchdog only bounds a failure, it never supplies the completion under test.
+        async fn settle(&self, turn: &str) {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                (self.handler)(
+                    &mut maho_ext_api::ExtensionEvent::AgentSettled,
+                    &self.context,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the {turn} settle waited on the recovery pass"));
+        }
+    }
+    #[tokio::test]
+    async fn given_a_reflection_reconcile_that_never_settles_when_turns_settle_then_each_turn_ends_without_waiting_for_it_and_the_pass_starts_once()
+     {
+        // given: a recovery pass that parks until this test releases it.
+        let passes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let counted = passes.clone();
+        let bound = bind_with_reconcile(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                let _ = entered_tx.send(());
+                let _ = released.await;
+            }
+        })
+        .await;
+        bound.accept_input("accepted").await;
+        // when
+        bound.settle("first").await;
+        tokio::time::timeout(std::time::Duration::from_secs(4), entered)
+            .await
+            .expect("memory reconciliation entered")
+            .unwrap();
+        bound.settle("second").await;
+        // then: both turn ends returned while the pass is still held, and the pass was not restarted.
+        assert_eq!(passes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            !bound
+                .wiring
+                .lock()
+                .await
+                .user_activity
+                .has_reconciled("session")
+        );
+        // when: the pass finishes, later turns find the session reconciled
+        release.send(()).unwrap();
+        let done = bound
+            .wiring
+            .lock()
+            .await
+            .session_reconciles
+            .remove("session")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(4), done)
+            .await
+            .expect("the released pass finished")
+            .unwrap();
+        bound.settle("third").await;
+        // then
+        assert_eq!(passes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            bound
+                .wiring
+                .lock()
+                .await
+                .user_activity
+                .has_reconciled("session")
+        );
     }
 
     #[test]
