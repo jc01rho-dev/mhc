@@ -134,7 +134,7 @@ pub fn apply_omo_home_flag(
         let removed = if inline { 1 } else { 2 };
         argv.drain(index..index + removed);
     }
-    let resolved = directory.map(|dir| resolve_omo_home_path(&dir));
+    let resolved = directory.as_deref().map(resolve_omo_home_path);
     if let Some(dir) = &resolved {
         env.insert(OMO_HOME_ENV.to_owned(), dir.clone());
     }
@@ -657,12 +657,12 @@ mod tests {
 
         // Missing, blank, or flag-like separate values refuse without touching env.
         for bad in [
-            vec!["--omo-home"],
-            vec!["--omo-home="],
-            vec!["--omo-home=   "],
-            vec!["--omo-home", "--help"],
+            &["--omo-home"][..],
+            &["--omo-home="][..],
+            &["--omo-home=   "][..],
+            &["--omo-home", "--help"][..],
         ] {
-            let mut argv: Vec<String> = bad.into_iter().map(str::to_owned).collect();
+            let mut argv: Vec<String> = bad.iter().copied().map(str::to_owned).collect();
             let mut env = HashMap::new();
             assert_eq!(
                 apply_omo_home_flag(&mut argv, &mut env).err(),

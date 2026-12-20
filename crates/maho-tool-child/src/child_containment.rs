@@ -30,13 +30,15 @@ impl ChildContainmentKind {
     }
 }
 
+type AdoptMember = Box<dyn Fn(u32) -> Result<JobAssignment, WindowsJobError> + Send + Sync>;
+
 pub struct ChildContainment {
     pub kind: ChildContainmentKind,
     kill: Box<dyn Fn() + Send + Sync>,
     close: Box<dyn Fn() + Send + Sync>,
     /// Windows: assigns a recorded command to the job, proven with `IsProcessInJob`. `Exited` for a confirmed exit only;
     /// an error when a process that may still run cannot be assigned.
-    adopt: Option<Box<dyn Fn(u32) -> Result<JobAssignment, WindowsJobError> + Send + Sync>>,
+    adopt: Option<AdoptMember>,
 }
 
 impl ChildContainment {
