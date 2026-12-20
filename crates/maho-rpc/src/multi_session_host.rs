@@ -5678,7 +5678,7 @@ impl HostCore {
         connection: Option<&str>,
         session_id: &str,
     ) -> Result<(), maho_core::structured_session_lane::StructuredLaneUnavailableError> {
-        let (runtime, kind, lane, scope) = {
+        let (runtime, kind, lane, scope, memory_only) = {
             let registry = self.registry.lock().await;
             match registry.get(session_id) {
                 Some(entry) => (
@@ -5686,6 +5686,7 @@ impl HostCore {
                     entry.identity.kind,
                     entry.acceptance.clone(),
                     entry.scope.clone(),
+                    entry.profile.memory_only,
                 ),
                 None => return Ok(()),
             }
@@ -5831,8 +5832,13 @@ impl HostCore {
                 sink,
                 capabilities,
                 Some(std::sync::Arc::clone(&self.connection_roles)),
-                crate::host_session_control::profile_host_socket(&runtime)
-                    .or_else(|| self.public_socket.get().cloned()),
+                // A memory-only session never acquires a control inbox, even on a socket host (senpi 655206c938).
+                if memory_only {
+                    None
+                } else {
+                    crate::host_session_control::profile_host_socket(&runtime)
+                        .or_else(|| self.public_socket.get().cloned())
+                },
             )
             .await
             .with_answerers(std::sync::Arc::clone(&self.answerers), {
@@ -9858,6 +9864,67 @@ mod handoff_tests {
             crate::session_persistence::RPC_ERROR_SESSION_NOT_PERSISTED,
             "{answer}"
         );
+    }
+    // senpi 655206c938: a memory-only session declines a control endpoint `unsupported_mode` even on a socket host and
+    // creates no inbox, while a persistent session on the same host registers one.
+    #[tokio::test]
+    async fn a_memory_only_session_declines_a_control_endpoint_on_a_socket_host() {
+        use maho_core::extensions::session_control_types::{
+            ControlEndpointUnsupported, RegisterControlEndpointOptions, SessionControlActions as _,
+            SessionControlRegistration,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let _ = core
+            .public_socket
+            .set(temp.path().join("host.sock").to_string_lossy().into_owned());
+        let mut client = peer(&core, "c");
+        let persisted = open_at(&core, &mut client, temp.path(), "persisted").await;
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"m","type":"open_session","cwd":temp.path().to_string_lossy(),"persistence":"none"})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let memory_only = reply_to(&mut client, "m").await["data"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let inboxes = temp.path().join("inboxes");
+        let mut registered = Vec::new();
+        for handle in [&memory_only, &persisted] {
+            let registration = runtime_of(&core, handle)
+                .await
+                .session()
+                .session_control()
+                .expect("the session's first extension generation")
+                .register_control_endpoint(RegisterControlEndpointOptions {
+                    inbox_dir: inboxes.join(handle).to_string_lossy().into_owned(),
+                    drain: std::sync::Arc::new(|_: serde_json::Value| {
+                        Box::pin(async { Ok(None) })
+                            as futures::future::BoxFuture<
+                                'static,
+                                Result<Option<serde_json::Value>, String>,
+                            >
+                    }),
+                    is_session_referenced: None,
+                })
+                .await;
+            if let SessionControlRegistration::Unsupported { reason } = &registration {
+                assert_eq!(*reason, ControlEndpointUnsupported::UnsupportedMode);
+            }
+            registered.push(matches!(
+                registration,
+                SessionControlRegistration::Registered { .. }
+            ));
+        }
+        assert_eq!(registered, [false, true]);
+        let created: Vec<String> = std::fs::read_dir(&inboxes)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(created, [persisted.clone()]);
     }
     // senpi session-router-routing.ts `find_session` (senpi#6429): the router answers a durable-id lookup from its own
     // agent directory, with no session involved, refuses a request without the id, and advertises the capability.
