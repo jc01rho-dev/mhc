@@ -15,8 +15,9 @@ use crate::thread::adapter::BoxFuture;
 use crate::thread::addressing::ThreadAddressEntry;
 use crate::thread::contracts_results::ThreadResultSummary;
 use crate::thread::contracts_state::ThreadModel;
-use crate::thread::errors::{ThreadToolFailure, thread_tool_failure};
+use crate::thread::errors::ThreadToolFailure;
 use crate::thread::model_match::ModelChoice;
+use crate::thread::operation_errors::thread_operation_failure;
 use crate::thread::thread_state::thread_model;
 use crate::thread::worktree::thread_worktree::{ThreadWorktree, WorktreeRequest};
 
@@ -71,14 +72,15 @@ impl ControlError {
 
 pub type ControlResult<T> = Result<T, ControlError>;
 
-/// A typed refusal for the thread a control addressed.
+/// A typed refusal for the thread a control addressed. A control chooses a code a thread operation may emit, never one
+/// only a peer or a stored receipt can carry ([`crate::thread::operation_errors`]).
 pub fn refuse(
     code: &str,
     message: impl Into<String>,
     next_action: impl Into<String>,
     details: Option<Value>,
 ) -> ControlError {
-    ControlError::Refused(Box::new(thread_tool_failure(
+    ControlError::Refused(Box::new(thread_operation_failure(
         code,
         message,
         next_action,
