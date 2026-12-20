@@ -6,6 +6,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Mutex,
+    time::SystemTime,
 };
 
 use super::types::SessionDigest;
@@ -84,6 +85,10 @@ impl SessionDigestStore for MemorySessionDigestStore {
     }
 }
 
+/// Most scan directories kept under `<stateDir>/onboarding/scans`, the newest included; older ones
+/// are removed when a new scan writes its digests.
+pub const KEPT_SCAN_DIRS: usize = 8;
+
 /// Digests stay on this machine under the engine's own state directory
 /// (`<stateDir>/onboarding/scans/<scanId>/`, owner-only permissions) and are never sent anywhere.
 pub struct FileSessionDigestStore {
@@ -115,7 +120,11 @@ impl SessionDigestStore for FileSessionDigestStore {
         let file = directory.join("digests.jsonl");
         let mut handle = OpenOptions::new().create(true).append(true).open(&file)?;
         handle.write_all(format!("{}\n", digest.to_json_string()).as_bytes())?;
-        set_mode(&file, 0o600)
+        set_mode(&file, 0o600)?;
+        if let Some(scans) = directory.parent() {
+            prune_scans(scans, scan_id);
+        }
+        Ok(())
     }
     fn list(&self, scan_id: &str) -> io::Result<Vec<SessionDigest>> {
         let file = scan_directory(&self.state_dir, scan_id)?.join("digests.jsonl");
@@ -142,6 +151,32 @@ impl SessionDigestStore for FileSessionDigestStore {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         }
+    }
+}
+
+/// Removes the scan directories under `scans` beyond the newest [`KEPT_SCAN_DIRS`], ranked by
+/// the modification time of their digests file; `current` is always kept. Removal is best
+/// effort: a directory that cannot be listed or removed now is retried by the next scan.
+fn prune_scans(scans: &Path, current: &str) {
+    let Ok(entries) = fs::read_dir(scans) else {
+        return;
+    };
+    let mut others: Vec<(SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy() != current)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| {
+            let path = entry.path();
+            let modified = fs::metadata(path.join("digests.jsonl"))
+                .and_then(|meta| meta.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            (modified, path)
+        })
+        .collect();
+    others.sort_by(|a, b| b.cmp(a));
+    for (_, stale) in others.into_iter().skip(KEPT_SCAN_DIRS.saturating_sub(1)) {
+        // Best effort by design (see above): a failure leaves the directory for the next scan.
+        let _ = fs::remove_dir_all(&stale);
     }
 }
 
@@ -215,6 +250,54 @@ mod tests {
         assert_eq!(store.list("s")?.len(), 1);
         store.drop_scan("s")?;
         assert!(store.list("s")?.is_empty());
+        Ok(())
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn digest_files_are_private_and_old_scan_dirs_are_removed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let state = tempfile::tempdir()?;
+        let store = create_session_digest_store(state.path());
+        let base = SystemTime::now() - std::time::Duration::from_secs(3_600);
+        // given more scans than are kept, each older than the next
+        let total = KEPT_SCAN_DIRS + 3;
+        for index in 0..total {
+            let scan_id = format!("scan-{index:02}");
+            store.put(&scan_id, &digest("k"))?;
+            let file = scan_directory(state.path(), &scan_id)?.join("digests.jsonl");
+            std::fs::File::options()
+                .write(true)
+                .open(&file)?
+                .set_modified(base + std::time::Duration::from_secs(index as u64))?;
+        }
+        // then only the newest scan directories remain, the latest included
+        let kept = entries(&state.path().join("onboarding/scans"));
+        let expected: Vec<String> = (total - KEPT_SCAN_DIRS..total)
+            .map(|index| format!("scan-{index:02}"))
+            .collect();
+        assert_eq!(kept, expected);
+        // and the digests file is readable by its owner only
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let latest = scan_directory(state.path(), &format!("scan-{:02}", total - 1))?
+                .join("digests.jsonl");
+            let mode = std::fs::metadata(latest)?.permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         Ok(())
     }
 }
