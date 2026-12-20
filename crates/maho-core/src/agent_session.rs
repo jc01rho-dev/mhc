@@ -1055,6 +1055,9 @@ struct AgentSessionState {
     /// senpi#8758: a usage limit no fallback chain governs is reported once per turn, not once per request
     /// attempt, so a retried turn does not repeat the notice.
     fallback_unavailable_emitted: bool,
+    /// senpi `_runFallbackExhausted`: this run already emitted `retry_fallback_exhausted` (or reported a
+    /// model no chain governs), so the turn-end report does not repeat it as unavailable (senpi#8758).
+    run_fallback_exhausted: bool,
     /// The retry controller's spent accounts, copied wherever it notes or clears one, so the synchronous
     /// compaction-model resolver reads them without contending for the controller's async lock.
     spent_accounts: crate::retry_fallback::unusable::SpentAccounts,
@@ -5713,6 +5716,7 @@ impl AgentSession {
             pending_model_switch: None,
             compaction_model_fallback_notice: None,
             fallback_unavailable_emitted: false,
+            run_fallback_exhausted: false,
             spent_accounts: Default::default(),
             compaction_abort_controller: None,
             auto_compaction_owned: false,
@@ -12765,10 +12769,26 @@ impl AgentSession {
         let model = self.model();
         let selector = format!("{}/{}", model.provider, model.id);
         let now = self.fallback_now() as i64;
-        // `limitResetAt`: the epoch ms the provider named for the reset, when it named one.
-        let reset_at = crate::credential_pool::reset_time::usage_limit_reset_ms(&error, now)
-            .filter(|ms| *ms > 0)
-            .map(|ms| ms.saturating_add(u64::try_from(now.max(0)).unwrap_or(u64::MAX)));
+        // `limitResetAt(message, wallNow)`: the adapter's structured quota/rate-limit reset first, then
+        // the reset prose or fields the failure text carries.
+        let diagnostic_reset = message
+            .provider_diagnostic
+            .as_ref()
+            .filter(|diagnostic| {
+                matches!(
+                    diagnostic.category,
+                    maho_ai::types::ProviderDiagnosticCategory::Quota
+                        | maho_ai::types::ProviderDiagnosticCategory::RateLimit
+                )
+            })
+            .and_then(|diagnostic| diagnostic.resets_at)
+            .filter(|resets_at| *resets_at > now)
+            .and_then(|resets_at| u64::try_from(resets_at).ok());
+        let reset_at = diagnostic_reset.or_else(|| {
+            crate::credential_pool::reset_time::usage_limit_reset_ms(&error, now)
+                .filter(|ms| *ms > 0)
+                .map(|ms| ms.saturating_add(u64::try_from(now.max(0)).unwrap_or(u64::MAX)))
+        });
         self.state().fallback_unavailable_emitted = true;
         {
             let mut controller = self.retry_fallback.lock().await;
@@ -13617,11 +13637,14 @@ impl AgentSession {
             outcome?;
             // senpi#8758: the turn ended in a provider error neither retry nor fallback handled. On a model no
             // chain governs, a usage limit there ends every later turn the same way, so it is reported before
-            // the run settles instead of staying a debug line.
-            if !self.state().user_aborted && !self.has_configured_fallback_chain() {
-                let tail = self
-                    .agent
-                    .with_last_message(|last| last.and_then(AgentMessage::as_assistant).cloned());
+            // the run settles instead of staying a debug line. A run whose fallback walk already reported an
+            // exhausted chain reports that, not this notice.
+            let report_unavailable = {
+                let state = self.state();
+                !state.user_aborted && !state.run_fallback_exhausted
+            };
+            if report_unavailable && !self.has_configured_fallback_chain() {
+                let tail = self.last_runtime_assistant();
                 if let Some(message) = tail {
                     self.emit_fallback_unavailable(&message).await;
                 }
@@ -23065,6 +23088,8 @@ impl AgentSession {
             return;
         }
         self.agent_run_active.store(false, Ordering::SeqCst);
+        // senpi `_takeRunFallbackExhaustion`: the run's fallback-exhausted report belongs to that run only.
+        self.state().run_fallback_exhausted = false;
         let generation = self.user_abort_generation.load(Ordering::SeqCst);
         let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
         let epoch = self.settlement_epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -25304,6 +25329,15 @@ impl AgentSession {
             self.refresh_lifecycle();
         }
         self.log_session_event(&event);
+        // senpi `_emit` (senpi#8758): a spent fallback walk marks the run exhausted, so the turn-end report
+        // does not also name the model unavailable.
+        if matches!(
+            event,
+            AgentSessionEvent::RetryFallbackExhausted { .. }
+                | AgentSessionEvent::RetryFallbackUnavailable { .. }
+        ) {
+            self.state().run_fallback_exhausted = true;
+        }
         // PERF-DIVERGENCE(senpi agent-session.ts): upstream iterates its listener array; the port cloned the whole listener Vec per event, so we snapshot one copy-on-write Arc instead. Snapshot-at-emit semantics are unchanged.
         let listeners = Arc::clone(&lock(&self.event_listeners));
         for (_, listener) in listeners.iter() {

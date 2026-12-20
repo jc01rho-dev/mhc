@@ -26384,6 +26384,56 @@ mod model_switch_marker {
         assert_eq!(*lock(&observed), 0);
     }
 
+    /// senpi 9e0581f7c0 (senpi#8758): a fallback walk that ran out of rungs reports only
+    /// `retry_fallback_exhausted`; the turn-end unavailable notice belongs to a model no chain governs, not to
+    /// the walk's last (fallback) rung.
+    #[tokio::test]
+    async fn an_exhausted_chain_reports_no_unavailable_event_at_turn_end() {
+        let limit = r#"429 {"error":{"type":"rate_limit_error","message":"You have hit your session limit; resets in 5 hours"}}"#.to_owned();
+        let (session, _calls, core) =
+            fallback_session(retry_settings(json!({})), None, BTreeMap::new());
+        core.set_responses(vec![
+            FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some(limit.clone()),
+                    ..Default::default()
+                },
+            )),
+            FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some(limit),
+                    ..Default::default()
+                },
+            )),
+        ]);
+        // (exhausted chain keys, models reported unavailable) observed over the turn.
+        type Observed = (Vec<String>, Vec<String>);
+        let observed: Arc<Mutex<Observed>> = Arc::default();
+        let captured = observed.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| match event {
+            AgentSessionEvent::RetryFallbackExhausted { chain_key, .. } => {
+                lock(&captured).0.push(chain_key.clone());
+            }
+            AgentSessionEvent::RetryFallbackUnavailable { model, .. } => {
+                lock(&captured).1.push(model.clone());
+            }
+            _ => {}
+        }));
+        prompt(&session, "exhaust the chain on a usage limit").await;
+
+        let events = lock(&observed);
+        assert_eq!(events.0, vec![PRIMARY.to_owned()]);
+        assert!(
+            events.1.is_empty(),
+            "an exhausted chain must not also report unavailable: {:?}",
+            events.1
+        );
+    }
+
     #[tokio::test]
     async fn a_fallback_switch_writes_one_marker_before_the_fallback_model_answers() {
         let (session, calls, core) =
