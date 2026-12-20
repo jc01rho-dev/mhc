@@ -57,6 +57,7 @@ pub mod openai_images_lazy;
 pub mod openai_images_params;
 pub mod openai_images_result;
 pub mod openai_prompt_cache;
+pub mod openai_realtime;
 pub mod openai_responses;
 pub use crate::openai_responses_compat::allowed_tools as openai_responses_allowed_tools;
 pub mod openai_responses_lazy;
