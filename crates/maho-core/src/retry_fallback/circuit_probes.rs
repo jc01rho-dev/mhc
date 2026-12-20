@@ -49,6 +49,9 @@ pub fn is_quota_exhaustion_message(error_message: Option<&str>) -> bool {
         return false;
     };
     let stripped = maho_ai::utils::retry::strip_provider_request_ids(error_message);
+    if stripped.contains(maho_ai::utils::retry::GOOGLE_PLAN_RATE_LIMIT_MARKER) {
+        return false;
+    }
     QUOTA_EXHAUSTION_PATTERN
         .as_ref()
         .is_some_and(|pattern| pattern.is_match(&stripped))
@@ -169,6 +172,10 @@ mod tests {
             "The usage limit has been reached"
         )));
         assert!(!is_health_exhaustion_failure(Some("429 rate limit")));
+        assert!(!is_health_exhaustion_failure(Some(&format!(
+            "429 Quota exceeded for quota metric GenerateRequestsPerMinute. {}; retrying shortly.",
+            maho_ai::utils::retry::GOOGLE_PLAN_RATE_LIMIT_MARKER
+        ))));
         assert!(!is_health_exhaustion_failure(Some("401 unauthorized")));
         assert!(!is_health_exhaustion_failure(None));
     }

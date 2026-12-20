@@ -40,6 +40,12 @@ pub fn strip_provider_request_ids(text: &str) -> String {
 pub const ANTHROPIC_THIRD_PARTY_BILLING_MARKER: &str =
     "Third-party apps now draw from your extra usage";
 
+/// Google per-user quota route (senpi#8485): Google answers a per-minute burst limit with
+/// "Quota exceeded for quota metric ...PerMinute", which would read as a spent account. The
+/// route's classifier appends this marker to such a 429, and it outranks every quota and terminal
+/// pattern: the request is retryable and the account is not exhausted.
+pub const GOOGLE_PLAN_RATE_LIMIT_MARKER: &str = "Per-minute limit on the Google AI Ultra plan";
+
 pub fn is_anthropic_third_party_billing_message(error_message: Option<&str>) -> bool {
     error_message.is_some_and(|message| {
         message
@@ -595,6 +601,9 @@ impl ErrorMessageClass {
 
 pub fn classify_error_message(error_message: &str) -> ErrorMessageClass {
     let text = strip_provider_request_ids(error_message);
+    if text.contains(GOOGLE_PLAN_RATE_LIMIT_MARKER) {
+        return ErrorMessageClass::Retryable;
+    }
     if error_message.is_empty() {
         ErrorMessageClass::Unknown
     } else if NON_RETRYABLE_PROVIDER_ERROR_PATTERN.is_match(&text) {
@@ -1851,6 +1860,18 @@ mod tests {
             ErrorMessageClass::Unknown
         );
         assert_eq!(classify_error_message(""), ErrorMessageClass::Unknown);
+    }
+
+    #[test]
+    fn google_plan_rate_limit_marker_stays_retryable_over_quota_wording() {
+        let message = format!(
+            "429 Quota exceeded for quota metric GenerateRequestsPerMinute. {GOOGLE_PLAN_RATE_LIMIT_MARKER}; retrying shortly."
+        );
+        assert_eq!(
+            classify_error_message(&message),
+            ErrorMessageClass::Retryable
+        );
+        assert!(is_retryable_error_message(&message));
     }
 
     #[test]

@@ -15,7 +15,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::api::constrained_sampling::get_json_schema_tool_parameters;
-use crate::api::google_interactions_errors::classify_google_interactions_error;
+use crate::api::google_interactions_errors::{
+    classify_google_interactions_error, classify_google_interactions_stream_error,
+};
 use crate::api::google_shared::ResolvedGoogleThinkingLevel;
 use crate::api::simple_options::build_base_options;
 use crate::api::transform_messages::{TransformMessagesOptions, transform_messages};
@@ -494,12 +496,9 @@ impl StepConverter {
                     .map(str::to_owned);
             }
             "error" => {
-                let message = event
-                    .get("error")
-                    .and_then(|error| error.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Google stream error");
-                return Err(GoogleInteractionsFailure::Message(message.to_owned()));
+                let error =
+                    classify_google_interactions_stream_error(event.get("error"), &model.id);
+                return Err(GoogleInteractionsFailure::Message(error.message));
             }
             _ => {}
         }

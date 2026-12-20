@@ -13,8 +13,10 @@
 //! `event: error` frame.
 
 use regex::{Regex, RegexBuilder};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
+
+use crate::utils::retry::GOOGLE_PLAN_RATE_LIMIT_MARKER;
 
 pub struct GoogleInteractionsError {
     pub message: String,
@@ -87,7 +89,6 @@ struct UnsupportedFeature {
     name: &'static str,
     pattern: LazyLock<Regex>,
 }
-
 fn feature(name: &'static str, pattern: &str) -> UnsupportedFeature {
     let pattern = pattern.to_owned();
     UnsupportedFeature {
@@ -118,6 +119,51 @@ static UNSUPPORTED_FEATURES: LazyLock<[UnsupportedFeature; 4]> = LazyLock::new(|
         ),
     ]
 });
+
+/// gRPC status names Google uses in error envelopes, for streamed errors that carry no HTTP status
+/// code.
+fn rpc_status_code(status: &str) -> Option<u16> {
+    match status {
+        "INVALID_ARGUMENT" | "FAILED_PRECONDITION" => Some(400),
+        "UNAUTHENTICATED" => Some(401),
+        "PERMISSION_DENIED" => Some(403),
+        "NOT_FOUND" => Some(404),
+        "RESOURCE_EXHAUSTED" => Some(429),
+        "UNAVAILABLE" => Some(503),
+        _ => None,
+    }
+}
+
+/// Classify an `error` event of the SSE stream (sent after a 200) exactly like the matching HTTP
+/// failure.
+pub fn classify_google_interactions_stream_error(
+    error: Option<&Value>,
+    model_id: &str,
+) -> GoogleInteractionsError {
+    let status = error
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_f64)
+        .map(|code| code as u16)
+        .or_else(|| {
+            error
+                .and_then(|error| error.get("status"))
+                .and_then(Value::as_str)
+                .and_then(rpc_status_code)
+        })
+        .unwrap_or(500);
+    let mut fields = Map::new();
+    fields.insert(
+        "message".to_owned(),
+        Value::String("Google stream error".to_owned()),
+    );
+    if let Some(Value::Object(error)) = error {
+        for (key, value) in error {
+            fields.insert(key.clone(), value.clone());
+        }
+    }
+    let body = json!({ "error": Value::Object(fields) }).to_string();
+    classify_google_interactions_error(status, &reqwest::header::HeaderMap::new(), &body, model_id)
+}
 
 /// Classify a non-2xx response: Google's message plus a hint, and whether it must not be retried.
 pub fn classify_google_interactions_error(
@@ -193,8 +239,12 @@ pub fn classify_google_interactions_error(
                 is_final: true,
             };
         }
+        // Google words a burst limit as "Quota exceeded ...PerMinute"; the marker keeps it
+        // retryable (utils/retry.rs).
         return GoogleInteractionsError {
-            message: message(None),
+            message: message(Some(format!(
+                "{GOOGLE_PLAN_RATE_LIMIT_MARKER}; retrying shortly."
+            ))),
             is_final: false,
         };
     }
