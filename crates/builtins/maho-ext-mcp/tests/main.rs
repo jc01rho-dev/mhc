@@ -40,6 +40,8 @@ pub mod health;
 pub mod host_registry;
 #[path = "http_retry.rs"]
 pub mod http_retry;
+#[path = "http_unauthenticated_connect.rs"]
+pub mod http_unauthenticated_connect;
 #[path = "idle.rs"]
 pub mod idle;
 #[path = "index.rs"]

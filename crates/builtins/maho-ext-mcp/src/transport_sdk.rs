@@ -1247,15 +1247,12 @@ impl McpClient {
             result.retriable = !terminal;
             result
         })?;
-        let tokens = tokens.ok_or_else(|| {
-            failure(
-                &self.server,
-                McpErrorKind::Auth,
-                format!("MCP server {} requires authorization", self.server),
-                "request",
-            )
-        })?;
-        Ok(request.bearer_auth(tokens.access_token))
+        // Upstream SDK `_commonHeaders`: a stored token is sent when there is one; without one the request goes
+        // out unauthenticated and only a 401/403 challenge starts authorization.
+        match tokens {
+            Some(tokens) => Ok(request.bearer_auth(tokens.access_token)),
+            None => Ok(request),
+        }
     }
     /// Legacy SSE: POST one JSON-RPC message to the announced endpoint; its reply, if any, arrives
     /// on the stream. The wait for the endpoint is bounded by the caller's request timeout.
@@ -1380,16 +1377,12 @@ impl McpClient {
                 result.retriable = !terminal;
                 result
             })?;
-            let tokens = tokens.ok_or_else(|| {
-                failure(
-                    &self.server,
-                    McpErrorKind::Auth,
-                    format!("MCP server {} requires authorization", self.server),
-                    "request",
-                )
-            })?;
-            sent_access_token = Some(tokens.access_token.clone());
-            request = request.bearer_auth(tokens.access_token);
+            // Upstream SDK `_commonHeaders`: a stored token is sent when there is one; without one the request
+            // goes out unauthenticated and only a 401/403 challenge starts authorization.
+            if let Some(tokens) = tokens {
+                sent_access_token = Some(tokens.access_token.clone());
+                request = request.bearer_auth(tokens.access_token);
+            }
         }
         if let Some(id) = session.read().await.as_ref() {
             request = request.header("mcp-session-id", id);
