@@ -1262,3 +1262,68 @@ fn a_remote_live_read_does_not_consult_the_local_queue_for_the_same_durable_id()
         "the live remote transcript was read: {sent:?}"
     );
 }
+
+// omo#17115: while the device service connects, a read of an exact local id reads its session file, and a miss keeps
+// the relay's refusal.
+#[test]
+fn a_read_while_the_relay_connects_reads_the_local_session_file_and_a_miss_keeps_the_relay_refusal()
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cwd = dir.path().join("app");
+    std::fs::create_dir_all(&cwd).expect("mkdir");
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let sessions_dir = dir.path().join("sessions");
+    let proj_dir = sessions_dir.join(format!("{}-", session_directory_prefix(&cwd_str)));
+    std::fs::create_dir_all(&proj_dir).expect("mkdir proj");
+    let thread = "0195f0c2-1a2b-7c3d-8e4f-000000017115";
+    let header = json!({
+        "type": "session",
+        "version": 3,
+        "id": thread,
+        "timestamp": "2026-12-18T00:00:00Z",
+        "cwd": cwd_str,
+    });
+    let message = |content: &str| json!({ "type": "message", "message": { "role": "user", "content": content } });
+    let lines: Vec<String> = std::iter::once(header)
+        .chain(["old", "a", "b", "c"].map(message))
+        .map(|line| line.to_string())
+        .collect();
+    std::fs::write(
+        proj_dir.join(format!("2026-12-18T00-00-00Z_{thread}.jsonl")),
+        lines.join("\n"),
+    )
+    .expect("write session");
+    let remote = ScriptedRemote::new(Vec::new(), Vec::new());
+    *lock(&remote.status) = Ok(ServiceStatus {
+        state: "connecting".to_owned(),
+        device_id: Some("here".to_owned()),
+    });
+    let view = ThreadHostView {
+        sessions: Vec::new(),
+        hosts: Vec::new(),
+        disk: Vec::new(),
+    };
+    let component = make_component(&dir, Some(sessions_dir), view, cwd_str, remote);
+
+    let read = run(
+        &component,
+        "thread_read",
+        json!({ "thread": thread, "all_scope": true }),
+    );
+    assert_eq!(read["kind"], "ok", "{read}");
+    let contents: Vec<&str> = read["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|item| item["content"].as_str())
+        .collect();
+    assert_eq!(contents, ["old", "a", "b", "c"], "{read}");
+
+    let missing = run(
+        &component,
+        "thread_read",
+        json!({ "thread": "missing", "all_scope": true }),
+    );
+    assert_eq!(missing["kind"], "error", "{missing}");
+    assert_eq!(missing["error"]["code"], "device_unavailable", "{missing}");
+}
