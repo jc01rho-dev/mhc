@@ -256,6 +256,24 @@ impl GoalDelivery {
             .sync_continuation_goal(ctx, recorded.as_ref())
             .await
     }
+    /// `held_wakes_released` in goal/index.ts (senpi#4085, 83b8fc2bb9): the wake of a released hold reads
+    /// the branch again, so a goal that was waiting out a limit re-checks it and spends no budget.
+    async fn queue_released_wake(
+        &self,
+        ctx: &ExtensionContext,
+        goal: &Goal,
+    ) -> Result<(), ExtensionFailure> {
+        let trailing = crate::session_start_continuation::read_trailing_goal_continuations(
+            &ctx.session_manager.get_branch(),
+        );
+        self.queue_limit_wait(
+            ctx,
+            goal,
+            GoalContinuationPath::SessionStart,
+            trailing.waiting_out_limit,
+        )
+        .await
+    }
     async fn backstop(
         &self,
         ctx: &ExtensionContext,
@@ -832,8 +850,7 @@ impl GoalDelivery {
                         && crate::stop_pause::paused_by_stop(ctx, &goal.id)
                 }) {
                     crate::stop_pause::mark_stop_resumed(&self.api, &goal.id)?;
-                    self.queue(ctx, goal, GoalContinuationPath::SessionStart)
-                        .await?;
+                    self.queue_released_wake(ctx, goal).await?;
                     return self.reconcile(ctx).await;
                 }
                 if !sources.contains_key("goal") {
@@ -848,18 +865,7 @@ impl GoalDelivery {
                     .lock()
                     .map_err(failure)?
                     .note_continuation_started();
-                // senpi#4085/83b8fc2bb9: releasing re-reads the current branch; a newest wake still
-                // refused for a limit makes this release a limit-wait re-check that spends no budget.
-                let trailing = crate::session_start_continuation::read_trailing_goal_continuations(
-                    &ctx.session_manager.get_branch(),
-                );
-                self.queue_limit_wait(
-                    ctx,
-                    &goal,
-                    GoalContinuationPath::SessionStart,
-                    trailing.waiting_out_limit,
-                )
-                .await?;
+                self.queue_released_wake(ctx, &goal).await?;
             }
             ExtensionEvent::AgentSettled => {
                 // A wait that came due while the session was busy retries here, once the run is idle (senpi#4050).
@@ -2681,6 +2687,72 @@ mod tests {
             let goal = harness.goal();
             assert_eq!(goal.status, GoalStatus::Active);
             assert_eq!(goal.consecutive_continuations, Some(8));
+            harness.finish().await;
+        }
+
+        // senpi#4085 (83b8fc2bb9): a goal whose cap and stall budget are both spent still gets the
+        // limit re-check when the hold that recorded its wake is released, and spends neither budget.
+        #[tokio::test]
+        async fn a_hold_released_in_a_limit_wait_queues_its_wake_without_spending_budget() {
+            let cap = crate::continuation::GOAL_CONTINUATION_CAP;
+            let stall = crate::continuation::GOAL_NO_PROGRESS_CONTINUATION_LIMIT;
+            let harness = Reopen::start(
+                wakes(2, &[Answer::RateLimit]),
+                true,
+                Some((Some(cap), Some(stall))),
+            )
+            .await;
+            harness.reopen(SessionReason::Resume).await;
+            assert!(harness.sent().is_empty());
+            assert_eq!(
+                harness.branch.held_wakes.lock().unwrap().clone(),
+                vec!["goal".to_owned()]
+            );
+            harness.release().await;
+            assert_eq!(harness.sent(), vec!["goal-continuation".to_owned()]);
+            let goal = harness.goal();
+            assert_eq!(goal.status, GoalStatus::Active);
+            assert_eq!(goal.consecutive_continuations, Some(cap));
+            assert_eq!(goal.no_progress_continuations, Some(stall));
+            harness.finish().await;
+        }
+
+        // The wake that follows the release of a Stop is queued the same way: the goal it resumes was
+        // waiting out a limit when the Stop paused it.
+        #[tokio::test]
+        async fn a_stop_released_in_a_limit_wait_queues_its_wake_without_spending_budget() {
+            let cap = crate::continuation::GOAL_CONTINUATION_CAP;
+            let stall = crate::continuation::GOAL_NO_PROGRESS_CONTINUATION_LIMIT;
+            let harness = Reopen::start(
+                wakes(2, &[Answer::RateLimit]),
+                false,
+                Some((Some(cap), Some(stall))),
+            )
+            .await;
+            let goal = harness.goal();
+            harness.branch.entries.lock().unwrap().push(SessionEntry {
+                id: "p".into(),
+                parent_id: None,
+                timestamp: String::new(),
+                kind: "custom".into(),
+                data: serde_json::json!({
+                    "customType": crate::stop_pause::GOAL_STOP_PAUSED_ENTRY,
+                    "data": {"goalId": goal.id},
+                }),
+            });
+            let released = ExtensionEvent::HeldWakesReleased {
+                sources: BTreeMap::new(),
+            };
+            harness
+                .owner
+                .event(&released, &harness.context, Some(&goal))
+                .await
+                .unwrap();
+            assert_eq!(harness.sent(), vec!["goal-continuation".to_owned()]);
+            let recorded = harness.goal();
+            assert_eq!(recorded.status, GoalStatus::Active);
+            assert_eq!(recorded.consecutive_continuations, Some(cap));
+            assert_eq!(recorded.no_progress_continuations, Some(stall));
             harness.finish().await;
         }
 
