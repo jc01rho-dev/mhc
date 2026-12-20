@@ -5,6 +5,39 @@
 use serde_json::{Map, Value, json};
 use std::path::Path;
 
+// The placeholder shapes omo's and senpi's test fixtures store as keys. One of them reached a real
+// auth.json and every request on that provider failed (#16885), so no read stage imports one and
+// the writer refuses one.
+const FIXTURE_CREDENTIAL_PREFIXES: [&str; 2] = ["sk-sentinel-", "sk-test-synthetic-"];
+
+/// `isFixtureCredential`: whether `key` has one of the placeholder shapes test fixtures store.
+pub fn is_fixture_credential(key: &str) -> bool {
+    let trimmed = key.trim();
+    FIXTURE_CREDENTIAL_PREFIXES.iter().any(|&prefix| {
+        trimmed
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
+/// A test fixture's placeholder reached an auth.json write; it is never a credential (#16885).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixtureCredentialError {
+    pub provider: String,
+}
+
+impl std::fmt::Display for FixtureCredentialError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let provider = &self.provider;
+        write!(
+            f,
+            "Refusing to store a test fixture placeholder as the {provider} key"
+        )
+    }
+}
+
+impl std::error::Error for FixtureCredentialError {}
+
 /// opencode keeps a pasted key verbatim and never interprets it, but the engine resolves every
 /// stored key as a config value: a leading `!` runs a shell command and `$NAME` / `${NAME}`
 /// interpolate the environment. `$$` and `$!` are the engine's literal escapes, so the engine reads
@@ -71,12 +104,29 @@ fn backup(path: &Path) -> std::io::Result<()> {
 /// Backs up `path` (when it existed) and writes `current` plus `additions` with mode 0600.
 ///
 /// # Errors
-/// A filesystem step failed.
+/// The path is the real account's agent state in a test run, an addition is a test fixture's
+/// placeholder, or a filesystem step failed.
 pub fn write_auth_store(
     path: &Path,
     current: &AuthStore,
     additions: &[KeyAddition],
 ) -> std::io::Result<()> {
+    let env = maho_core::config::current_env();
+    if let Err(error) = maho_core::config::assert_agent_dir_allowed_in_tests(
+        &path.to_string_lossy(),
+        &maho_core::config::config_dir_name(),
+        &env,
+    ) {
+        return Err(std::io::Error::other(error));
+    }
+    if let Some(fixture) = additions
+        .iter()
+        .find(|item| is_fixture_credential(&item.key))
+    {
+        return Err(std::io::Error::other(FixtureCredentialError {
+            provider: fixture.provider.clone(),
+        }));
+    }
     if let Some(parent) = path.parent() {
         super::create_private_dir(parent)?;
     }
@@ -102,6 +152,55 @@ mod tests {
     #[test]
     fn literal_values_escape_dollar_and_bang() {
         assert_eq!(literal_config_value("!cmd $HOME ok"), "$!cmd $$HOME ok");
+    }
+
+    #[test]
+    fn fixture_markers_are_recognized_in_any_case_and_after_trimming() {
+        assert!(is_fixture_credential("SK-SENTINEL-DO-NOT-LOG-16885"));
+        assert!(is_fixture_credential("  sk-sentinel-lower  "));
+        assert!(is_fixture_credential("sk-test-SYNTHETIC-16885"));
+        assert!(!is_fixture_credential("sk-test-SYNTHETIC"));
+        assert!(!is_fixture_credential("sk-0123456789abcdef"));
+        assert!(!is_fixture_credential(""));
+    }
+
+    /// A fixture marker is refused before the store is touched: the bytes stay and no backup lands.
+    #[test]
+    fn a_fixture_marker_is_refused_before_the_store_is_touched() {
+        const MARKER: &str = "SK-SENTINEL-DO-NOT-LOG-16885";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent/auth.json");
+        let original = r#"{"openai":{"type":"api_key","key":"sk-0123456789abcdef"}}"#;
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, original).expect("write");
+        let error = write_auth_store(
+            &path,
+            &read_auth_store(&path),
+            &[KeyAddition {
+                provider: "google".into(),
+                key: MARKER.into(),
+            }],
+        )
+        .expect_err("refuse");
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<FixtureCredentialError>()),
+            Some(&FixtureCredentialError {
+                provider: "google".into()
+            })
+        );
+        assert_eq!(
+            error.to_string(),
+            "Refusing to store a test fixture placeholder as the google key"
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), original);
+        let names: Vec<String> = std::fs::read_dir(path.parent().expect("parent"))
+            .expect("dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["auth.json".to_owned()]);
     }
 
     #[test]
