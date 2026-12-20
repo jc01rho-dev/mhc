@@ -271,7 +271,7 @@ pub struct HostChildEnv<'a> {
     pub public_socket: &'a str,
     pub internal: &'a crate::host_lifecycle::InternalSocketPath,
     pub internal_secret: bool,
-    pub internal_key: bool,
+    pub internal_key_fd: Option<u32>,
     pub supervisor_start: Option<&'a crate::host_lifecycle_internal_key::SupervisorStart>,
     pub lifetime_fifo: Option<&'a std::path::Path>,
     pub cleanup_paths: &'a [std::path::PathBuf],
@@ -337,10 +337,10 @@ pub fn host_child_env(
             env.insert(HOST_WATCH_PSTART_TICKS_ENV.into(), ticks.clone());
         }
     }
-    if options.internal_key {
+    if let Some(fd) = options.internal_key_fd {
         env.insert(
-            crate::internal_bootstrap::INTERNAL_KEY_STDIN_ENV.into(),
-            "1".into(),
+            crate::internal_bootstrap::INTERNAL_KEY_FD_ENV.into(),
+            fd.to_string(),
         );
     }
     if let Some(fifo) = options.lifetime_fifo {
@@ -552,7 +552,7 @@ mod tests {
             public_socket: "/tmp/pub.sock",
             internal: &internal,
             internal_secret: false,
-            internal_key: true,
+            internal_key_fd: Some(5),
             supervisor_start: Some(&start),
             lifetime_fifo: Some(std::path::Path::new("/tmp/hop/lifetime.fifo")),
             cleanup_paths: &cleanup,
@@ -578,7 +578,7 @@ mod tests {
             env[crate::host_watchdog::HOST_WATCH_LIFETIME_FIFO_ENV],
             "/tmp/hop/lifetime.fifo"
         );
-        assert_eq!(env[crate::internal_bootstrap::INTERNAL_KEY_STDIN_ENV], "1");
+        assert_eq!(env[crate::internal_bootstrap::INTERNAL_KEY_FD_ENV], "5");
         assert_eq!(
             env[crate::host_watchdog::HOST_CLEANUP_PATHS_ENV],
             "/d/pid\n/d/host.pid"
@@ -589,14 +589,14 @@ mod tests {
             &HostChildEnv {
                 platform: "win32",
                 internal_secret: true,
-                internal_key: false,
+                internal_key_fd: None,
                 supervisor_start: None,
                 lifetime_fifo: None,
                 ..options
             },
         );
         assert!(!win32.contains_key(crate::host_watchdog::HOST_PUBLIC_SOCKET_ENV));
-        assert!(!win32.contains_key(crate::internal_bootstrap::INTERNAL_KEY_STDIN_ENV));
+        assert!(!win32.contains_key(crate::internal_bootstrap::INTERNAL_KEY_FD_ENV));
         assert_eq!(
             win32[crate::socket_transport::SOCKET_SECRET_FILE_ENV],
             "/tmp/hop/.secret"
