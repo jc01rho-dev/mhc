@@ -167,7 +167,7 @@ fn taste_skill_bundled_verification_commands_run_from_skill_dir() {
         .as_array()
         .expect("dirty detect findings array")
         .iter()
-        .any(|item| item["rule"].as_str() == Some("hover-layout-shift"));
+        .any(|item| item["ruleId"].as_str() == Some("hover-layout-shift"));
     assert!(
         has_hover_shift,
         "expected hover-layout-shift finding from detect cli, got: {dirty_findings}"
