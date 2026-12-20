@@ -145,6 +145,10 @@ static GLM_53_RE: LazyLock<Regex> = LazyLock::new(|| {
 static PIPELINE_SEPARATORS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^a-zA-Z0-9_-]").expect("id sanitize pattern"));
 
+/// In stream precedence order: a delta's thinking comes from the first non-empty field.
+const OPENAI_COMPLETIONS_REASONING_FIELDS: [&str; 3] =
+    ["reasoning_content", "reasoning", "reasoning_text"];
+
 #[derive(Clone, Default)]
 pub struct OpenAiCompletionsOptions {
     pub stream: StreamOptions,
@@ -3017,7 +3021,7 @@ async fn run_stream_inner(
                 .and_then(Value::as_str)
                 .filter(|content| !content.is_empty())
                 .map(str::to_owned);
-            let reasoning_fields = ["reasoning_content", "reasoning", "reasoning_text"];
+            let reasoning_fields = OPENAI_COMPLETIONS_REASONING_FIELDS;
             let found_reasoning_field = reasoning_fields.iter().find(|field| {
                 delta
                     .get(**field)
