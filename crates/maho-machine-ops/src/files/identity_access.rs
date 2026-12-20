@@ -29,6 +29,9 @@ pub const DEVICE_SERVICE_STATE_DIR_ENV: &str = "OMO_DEVICE_SERVICE_STATE_DIR";
 /// The `$XDG_CONFIG_HOME` override of the vault config directory.
 pub const XDG_CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
 
+/// Prefix carried by policy-denied errors refusing access to a protected identity file or directory.
+pub const IDENTITY_FILE_REFUSED: &str = "IDENTITY_FILE_REFUSED";
+
 task_local! {
     /// The authenticated service's state directory for the current task, when a caller set one.
     static SERVICE_DIRECTORY: PathBuf;
@@ -390,7 +393,7 @@ async fn file_identity_of_open(
 }
 
 pub(crate) fn refused(name: &Path) -> MachineOpError {
-    MachineOpError::policy_denied(format!("IDENTITY_FILE_REFUSED {}", name.display()))
+    MachineOpError::policy_denied(format!("{IDENTITY_FILE_REFUSED} {}", name.display()))
 }
 
 pub(crate) fn is_symlink_loop_error(error: &MachineOpError) -> bool {
