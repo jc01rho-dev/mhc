@@ -291,7 +291,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                             env: &env,
                             project_trusted: ctx.is_project_trusted(),
                             declarations: &ctx.registered_mcp_servers,
-                            mcp_config: mcp_config.as_deref(),
+                            mcp_config: mcp_config.as_ref(),
                         })
                         .await
                         .map_err(|error| ExtensionFailure::new(error.to_string()))?;
@@ -654,16 +654,10 @@ fn report_mcp_lifecycle_error(agent_dir: &std::path::Path, scope: &str, message:
 /// The launch flag naming the session's MCP config file (`--mcp-config <path>`).
 pub const MCP_CONFIG_FLAG: &str = "mcp-config";
 
-/// The session's `--mcp-config` file, read from the live runtime when an attach starts; a relative
-/// path resolves against the process cwd.
-fn session_mcp_config(runtime: &maho_ext_api::ExtensionRuntime) -> Option<std::path::PathBuf> {
-    match runtime.get_flag(MCP_CONFIG_FLAG) {
-        Some(maho_ext_api::FlagValue::String(value)) => {
-            // `absolute` fails only for an empty path, which the read then reports by name.
-            Some(std::path::absolute(&value).unwrap_or_else(|_| value.into()))
-        }
-        Some(maho_ext_api::FlagValue::Boolean(_)) | None => None,
-    }
+/// The session's `--mcp-config` value, read from the live runtime when an attach starts. A bare flag
+/// arrives as a boolean and is kept, so the attach reports it instead of skipping it.
+fn session_mcp_config(runtime: &maho_ext_api::ExtensionRuntime) -> Option<maho_ext_api::FlagValue> {
+    runtime.get_flag(MCP_CONFIG_FLAG)
 }
 fn publish_skill_warnings(events: &maho_ext_api::EventBus, warnings: &[String]) {
     for warning in warnings {

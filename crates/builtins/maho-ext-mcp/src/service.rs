@@ -110,8 +110,8 @@ pub struct McpAttachOptions<'a> {
     pub env: &'a BTreeMap<String, String>,
     pub project_trusted: bool,
     pub declarations: &'a [maho_ext_api::RegisteredMcpServerDeclaration],
-    /// The session's `--mcp-config` file; `None` reads nothing beyond the configured files.
-    pub mcp_config: Option<&'a Path>,
+    /// The session's `--mcp-config` value; `None` reads nothing beyond the configured files.
+    pub mcp_config: Option<&'a maho_ext_api::FlagValue>,
 }
 /// How many credential re-keys a manual reconnect follows before it gives up and names the way back (senpi#7650).
 const MAX_RECONNECT_REKEY_HOPS: usize = 3;
@@ -598,9 +598,10 @@ impl McpService {
         crate::config::merge_extension_mcp_servers_in(&mut config, declarations, Some(agent_dir))?;
         // The session's own servers win over every file and extension source; a file that cannot
         // be used costs only its own servers, and the error reaches the user, not just the log.
-        if let Some(file) = mcp_config
-            && let Err(error) =
-                crate::config::merge_flag_mcp_servers(&mut config, file, env, agent_dir)
+        if let Some(flag) = mcp_config
+            && let Err(error) = crate::config::mcp_config_file(flag).and_then(|file| {
+                crate::config::merge_flag_mcp_servers(&mut config, &file, env, agent_dir)
+            })
         {
             maho_ext_api::diagnostic(&error.0);
             if let Some(ui) = &self.elicitation_ui {
