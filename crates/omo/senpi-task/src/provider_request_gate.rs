@@ -1,9 +1,27 @@
 //! `provider-request-gate.ts`: final-dispatch enforcement of `task.allowedProviders` (`omo#10378`, `#16403`).
 
+use std::sync::Arc;
+
 use omo_config_core::{allowed_providers_refusal, disallowed_provider};
 
-/// Error class name senpi's `before_provider_request` runner rethrows instead of sending the request.
 pub const PROVIDER_REQUEST_REFUSED_ERROR: &str = "ProviderRequestRefusedError";
+
+pub type EngineRefusalProbe = Arc<dyn Fn() -> bool + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionCancellation {
+    pub cancel: bool,
+}
+
+pub fn default_engine_refuses_provider_requests() -> bool {
+    true
+}
+
+pub fn resolve_engine_refuses_provider_requests(
+    engine_refuses: Option<&EngineRefusalProbe>,
+) -> bool {
+    engine_refuses.map_or_else(default_engine_refuses_provider_requests, |probe| probe())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
@@ -51,4 +69,14 @@ pub fn refuse_unlisted_provider_request(
         )));
     }
     Ok(())
+}
+
+pub fn refuse_compaction_when_engine_cannot_enforce(
+    allowed: Option<&[String]>,
+    engine_refuses: Option<&EngineRefusalProbe>,
+) -> Option<CompactionCancellation> {
+    if allowed.is_none() || resolve_engine_refuses_provider_requests(engine_refuses) {
+        return None;
+    }
+    Some(CompactionCancellation { cancel: true })
 }

@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use crate::child_model_scope::AllowedProvidersGetter;
 use crate::provider_request_gate::{
-    ProviderRequestModel, ProviderRequestRefusedError, refuse_unlisted_provider_request,
+    CompactionCancellation, EngineRefusalProbe, ProviderRequestModel, ProviderRequestRefusedError,
+    refuse_compaction_when_engine_cannot_enforce, refuse_unlisted_provider_request,
 };
 
 pub type OnProviderRequest = Arc<dyn Fn() + Send + Sync>;
@@ -12,12 +13,14 @@ pub type OnProviderRequest = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct ChildResourceLoaderOptions {
     pub allowed_providers: Option<AllowedProvidersGetter>,
+    pub engine_refuses_provider_requests: Option<EngineRefusalProbe>,
     pub on_provider_request: Option<OnProviderRequest>,
 }
 
 #[derive(Clone, Default)]
 pub struct ChildResourceLoaderConfig {
     allowed_providers: Option<AllowedProvidersGetter>,
+    engine_refuses_provider_requests: Option<EngineRefusalProbe>,
     on_provider_request: Option<OnProviderRequest>,
 }
 
@@ -37,6 +40,14 @@ impl ChildResourceLoaderConfig {
         }
         Ok(())
     }
+
+    pub fn check_session_before_compact(&self) -> Option<CompactionCancellation> {
+        let allowed = self.allowed_providers.as_ref().and_then(|getter| getter());
+        refuse_compaction_when_engine_cannot_enforce(
+            allowed.as_deref(),
+            self.engine_refuses_provider_requests.as_ref(),
+        )
+    }
 }
 
 pub fn create_child_resource_loader(
@@ -44,6 +55,7 @@ pub fn create_child_resource_loader(
 ) -> ChildResourceLoaderConfig {
     ChildResourceLoaderConfig {
         allowed_providers: options.allowed_providers,
+        engine_refuses_provider_requests: options.engine_refuses_provider_requests,
         on_provider_request: options.on_provider_request,
     }
 }

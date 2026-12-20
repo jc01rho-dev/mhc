@@ -70,6 +70,7 @@ pub use pause::admission_barrier::{
 };
 pub use pause::ports::{RunPauseOwner, RunRef, RunRefKind};
 pub use provider_request_gate::{
-    PROVIDER_REQUEST_REFUSED_ERROR, ProviderRequestModel, ProviderRequestRefusedError,
-    refuse_unlisted_provider_request,
+    CompactionCancellation, EngineRefusalProbe, PROVIDER_REQUEST_REFUSED_ERROR,
+    ProviderRequestModel, ProviderRequestRefusedError, default_engine_refuses_provider_requests,
+    refuse_compaction_when_engine_cannot_enforce, refuse_unlisted_provider_request,
 };

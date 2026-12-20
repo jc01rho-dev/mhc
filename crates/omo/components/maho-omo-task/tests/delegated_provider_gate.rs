@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use maho_ext_api::*;
 use maho_omo_task::{
     component::TaskComponent,
-    delegated_provider_gate::register_delegated_provider_gate,
+    delegated_provider_gate::{
+        register_delegated_provider_gate, register_delegated_provider_gate_with_probe,
+    },
     engine::{ComposeTaskEngineDeps, compose_task_engine},
     process_sweep::SessionStartProcessSweepOptions,
 };
@@ -257,6 +259,17 @@ async fn given_a_dag_child_session_which_skips_the_task_engine_when_its_provider
 
     assert!(component.is_none());
     assert!(api.registered.tools.is_empty());
+    assert_eq!(
+        api.registered
+            .handlers
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            EventKind::BeforeProviderRequest,
+            EventKind::SessionBeforeCompact,
+        ])
+    );
     let child = child_context();
     let refused = request_outcome(&api, Some(model("opengateway", "glm-5.3")), &child).await;
     assert!(
@@ -294,7 +307,10 @@ async fn task_component_wiring_registers_allowlist_gate_for_member_disabled_and_
             .keys()
             .copied()
             .collect::<BTreeSet<_>>(),
-        BTreeSet::from([EventKind::BeforeProviderRequest])
+        BTreeSet::from([
+            EventKind::BeforeProviderRequest,
+            EventKind::SessionBeforeCompact,
+        ])
     );
 
     let mut disabled_api = support::api();
@@ -318,7 +334,11 @@ async fn task_component_wiring_registers_allowlist_gate_for_member_disabled_and_
             .keys()
             .copied()
             .collect::<BTreeSet<_>>(),
-        BTreeSet::from([EventKind::BeforeProviderRequest, EventKind::SessionStart])
+        BTreeSet::from([
+            EventKind::BeforeProviderRequest,
+            EventKind::SessionBeforeCompact,
+            EventKind::SessionStart,
+        ])
     );
 
     let mut full_api = support::api();
@@ -337,5 +357,114 @@ async fn task_component_wiring_registers_allowlist_gate_for_member_disabled_and_
             .handlers
             .contains_key(&EventKind::BeforeProviderRequest)
     );
+    assert_eq!(
+        full_api
+            .registered
+            .handlers
+            .get(&EventKind::SessionBeforeCompact)
+            .map(Vec::len),
+        Some(2)
+    );
     full.dispose();
+}
+
+async fn compact_outcomes(
+    api: &ExtensionApi,
+    ctx: &ExtensionContext,
+) -> Vec<Result<EventResult, ExtensionFailure>> {
+    let mut event = ExtensionEvent::SessionBeforeCompact(SessionBeforeCompactEvent {
+        reason: CompactionReason::Manual,
+        will_retry: false,
+        request_id: "req".into(),
+        preparation: CompactionPreparation {
+            settings: CompactionSettings {
+                enabled: true,
+                reserve_tokens: 100,
+                keep_recent_tokens: 100,
+            },
+            messages_to_summarize: Vec::new(),
+            turn_prefix_messages: Vec::new(),
+            tokens_before: 1000,
+            first_kept_entry_id: "keep".into(),
+            previous_summary: None,
+        },
+        branch_entries: Vec::new(),
+        custom_instructions: None,
+        signal: AbortSignal::default(),
+    });
+    let mut results = Vec::new();
+    if let Some(handlers) = api
+        .registered
+        .handlers
+        .get(&EventKind::SessionBeforeCompact)
+    {
+        for handler in handlers {
+            results.push(handler(&mut event, ctx).await);
+        }
+    }
+    results
+}
+
+#[tokio::test]
+async fn given_a_child_or_root_when_compacting_then_gate_cancels_only_when_child_has_allowlist_and_engine_cannot_refuse()
+ {
+    let child = child_context();
+    let root = support::context();
+    let cases = [
+        (
+            "cannot refuse + allowlist",
+            false,
+            Some(vec!["opencodex"]),
+            true,
+            true,
+        ),
+        (
+            "refuses + allowlist",
+            true,
+            Some(vec!["opencodex"]),
+            true,
+            false,
+        ),
+        ("cannot refuse + unset", false, None, true, false),
+        (
+            "root + cannot refuse + allowlist",
+            false,
+            Some(vec!["opencodex"]),
+            false,
+            false,
+        ),
+    ];
+    for (label, engine_refuses, allowed, is_child, expect_cancel) in cases {
+        let mut api = support::api();
+        let config = match allowed {
+            Some(list) => json!({ "task": { "allowedProviders": list } }),
+            None => json!({}),
+        };
+        register_delegated_provider_gate_with_probe(
+            &mut api,
+            Arc::new(move || config.clone()),
+            Some(Arc::new(move || engine_refuses)),
+        );
+        let ctx = if is_child { &child } else { &root };
+        let outcomes = compact_outcomes(&api, ctx).await;
+        assert_eq!(outcomes.len(), 1, "{label}");
+        let result = outcomes.into_iter().next().expect("outcome").expect("ok");
+        if expect_cancel {
+            assert!(
+                matches!(
+                    result,
+                    EventResult::SessionBefore(SessionBeforeEventResult {
+                        cancel: Some(true),
+                        ..
+                    })
+                ),
+                "{label}: expected compaction cancel"
+            );
+        } else {
+            assert!(
+                matches!(result, EventResult::None),
+                "{label}: expected compaction left alone"
+            );
+        }
+    }
 }

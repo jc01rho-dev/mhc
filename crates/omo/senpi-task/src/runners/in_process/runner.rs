@@ -199,7 +199,7 @@ impl InProcessRunner {
             session_manager = session_manager.with_provider_request_gate(
                 create_child_resource_loader(ChildResourceLoaderOptions {
                     allowed_providers: self.allowed_providers.clone(),
-                    on_provider_request: None,
+                    ..Default::default()
                 }),
             );
         }
@@ -295,7 +295,7 @@ impl InProcessRunner {
             session_manager = session_manager.with_provider_request_gate(
                 create_child_resource_loader(ChildResourceLoaderOptions {
                     allowed_providers: self.allowed_providers.clone(),
-                    on_provider_request: None,
+                    ..Default::default()
                 }),
             );
         }

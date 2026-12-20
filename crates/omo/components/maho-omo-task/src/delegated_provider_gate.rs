@@ -3,9 +3,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use maho_ext_api::{EventKind, EventResult, ExtensionApi, ExtensionEvent, ExtensionFailure};
+use maho_ext_api::{
+    EventKind, EventResult, ExtensionApi, ExtensionEvent, ExtensionFailure,
+    SessionBeforeEventResult,
+};
 use senpi_task::{
-    PROVIDER_REQUEST_REFUSED_ERROR, ProviderRequestModel, allowed_providers_from_config,
+    EngineRefusalProbe, PROVIDER_REQUEST_REFUSED_ERROR, ProviderRequestModel,
+    allowed_providers_from_config, refuse_compaction_when_engine_cannot_enforce,
     refuse_unlisted_provider_request, runners::rpc_host::session_role::read_session_role,
 };
 use serde_json::json;
@@ -21,11 +25,20 @@ fn launched_as_task_child(api: &ExtensionApi) -> bool {
 }
 
 pub fn register_delegated_provider_gate(api: &mut ExtensionApi, get_omo_config: ResolveOmoConfig) {
+    register_delegated_provider_gate_with_probe(api, get_omo_config, None);
+}
+
+pub fn register_delegated_provider_gate_with_probe(
+    api: &mut ExtensionApi,
+    get_omo_config: ResolveOmoConfig,
+    engine_refuses: Option<EngineRefusalProbe>,
+) {
     let launched_as_child = launched_as_task_child(api);
+    let config_for_request = Arc::clone(&get_omo_config);
     api.on(
         EventKind::BeforeProviderRequest,
         Arc::new(move |event, ctx| {
-            let get_omo_config = Arc::clone(&get_omo_config);
+            let get_omo_config = Arc::clone(&config_for_request);
             Box::pin(async move {
                 if !(launched_as_child || ctx.session_manager.is_spawned_child()) {
                     return Ok(EventResult::None);
@@ -46,6 +59,29 @@ pub fn register_delegated_provider_gate(api: &mut ExtensionApi, get_omo_config: 
                         Some(PROVIDER_REQUEST_REFUSED_ERROR.to_string()),
                         None,
                     ));
+                }
+                Ok(EventResult::None)
+            })
+        }),
+    );
+    api.on(
+        EventKind::SessionBeforeCompact,
+        Arc::new(move |_event, ctx| {
+            let get_omo_config = Arc::clone(&get_omo_config);
+            let engine_refuses = engine_refuses.clone();
+            Box::pin(async move {
+                if !(launched_as_child || ctx.session_manager.is_spawned_child()) {
+                    return Ok(EventResult::None);
+                }
+                let allowed = allowed_providers_from_config(&get_omo_config());
+                if let Some(decision) = refuse_compaction_when_engine_cannot_enforce(
+                    allowed.as_deref(),
+                    engine_refuses.as_ref(),
+                ) {
+                    return Ok(EventResult::SessionBefore(SessionBeforeEventResult {
+                        cancel: Some(decision.cancel),
+                        ..Default::default()
+                    }));
                 }
                 Ok(EventResult::None)
             })
