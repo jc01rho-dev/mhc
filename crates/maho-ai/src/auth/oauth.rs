@@ -13,6 +13,7 @@ pub mod devin_callback;
 pub mod devin_token;
 pub mod github_copilot;
 pub mod github_copilot_model_catalog;
+pub mod google_per_user_quota;
 pub mod kimi_coding;
 pub mod kimi_identity;
 pub mod kimi_region;
