@@ -199,6 +199,7 @@ async fn collected_templates_reach_the_session_through_the_cache_round_trip() {
         ],
         prompts: Vec::new(),
         instructions: None,
+        list_cache_hints: None,
     };
     write_mcp_cached_server(root.path(), "fx", collected).unwrap();
     let file = std::fs::read_to_string(root.path().join("cache/mcp-cache.json")).unwrap();
@@ -319,6 +320,7 @@ async fn cached_server_filtered_to_zero_still_logs_server_name_warning() {
         resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
+        list_cache_hints: None,
     };
     let entry = registration_entry("fx", root.path(), Some(cached));
     let logger = entry.logger.clone();
@@ -354,6 +356,7 @@ fn cached_tool(tool: &str) -> McpCachedServerCatalog {
         resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
+        list_cache_hints: None,
     }
 }
 

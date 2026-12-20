@@ -101,6 +101,7 @@ fn catalog_cache_round_trips_the_modern_flag_and_modern_only_fields() {
         resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
+        list_cache_hints: None,
     };
     write_mcp_cached_server(root.path(), "modern", catalog(true)).expect("write modern");
     write_mcp_cached_server(root.path(), "legacy", catalog(false)).expect("write legacy");
@@ -885,6 +886,7 @@ fn seed_cached_catalog(agent_dir: &Path, name: &str) {
             resource_templates: Vec::new(),
             prompts: vec![],
             instructions: Some("cached instructions".into()),
+            list_cache_hints: None,
         },
     )
     .expect("seed catalog");

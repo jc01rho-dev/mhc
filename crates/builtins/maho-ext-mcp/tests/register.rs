@@ -339,6 +339,7 @@ async fn cached_native_tool_connects_only_on_execute_and_uses_entry_artifacts() 
         resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
+        list_cache_hints: None,
     };
     let runtime = Arc::new(maho_ext_mcp::catalog::McpCatalogRuntime {
         connection: connection.clone(),
@@ -425,6 +426,7 @@ async fn terminal_auth_refresh_blocks_cached_connect_and_marks_needs_auth() {
         resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
+        list_cache_hints: None,
     };
     let runtime = Arc::new(maho_ext_mcp::catalog::McpCatalogRuntime {
         connection: connection.clone(),
@@ -499,6 +501,7 @@ async fn transient_auth_refresh_does_not_trigger_failed_send_reconnect() {
         resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
+        list_cache_hints: None,
     };
     let runtime = Arc::new(maho_ext_mcp::catalog::McpCatalogRuntime {
         connection: connection.clone(),

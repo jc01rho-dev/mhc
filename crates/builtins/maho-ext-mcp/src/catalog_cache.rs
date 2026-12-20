@@ -26,6 +26,9 @@ pub struct McpCachedServerCatalog {
     pub prompts: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Each list result's caching hints (D-45), moved out to `list_cache_hints` by senpi 3abc4713e6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_cache_hints: Option<crate::list_cache_hints::McpListHintsByKind>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpCatalogCacheFile {
@@ -138,6 +141,9 @@ fn normalize_cached_server(value: &Value) -> Option<McpCachedServerCatalog> {
             .get("instructions")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        list_cache_hints: crate::list_cache_hints::normalize_list_cache_hints(
+            value.get("listCacheHints"),
+        ),
     })
 }
 pub fn get_valid_cached_server<'a>(
@@ -228,6 +234,8 @@ pub async fn collect_server_catalog_for_cache_in(
     });
     use crate::catalog::collect_client_pages;
     let client = connection.client()?;
+    // Each list's pages fold into its caching hints (list-cache-hints.ts `McpListCacheHintsRecorder`).
+    let hints = crate::list_cache_hints::McpListCacheHintsRecorder::new();
     let tools = if crate::modern::request::is_modern_mcp_client(&client) {
         // Modern servers list through the MRTR engine (tool-client.ts listMcpTools).
         let mut items = Vec::new();
@@ -243,6 +251,10 @@ pub async fn collect_server_catalog_for_cache_in(
                 &crate::request_origin::McpRequestOptions::default(),
             )
             .await?;
+            hints.observe(
+                crate::list_cache_hints::McpListKind::Tools,
+                &Value::Object(page.clone()),
+            );
             items.extend(
                 page.get("tools")
                     .and_then(Value::as_array)
@@ -259,27 +271,51 @@ pub async fn collect_server_catalog_for_cache_in(
         }
         items
     } else {
-        collect_client_pages(&client, "tools/list", "tools", timeout)
-            .await?
-            .items
+        collect_client_pages_observed(
+            &client,
+            "tools/list",
+            "tools",
+            timeout,
+            &hints,
+            crate::list_cache_hints::McpListKind::Tools,
+        )
+        .await?
+        .items
     };
-    let resources = collect_client_pages(&client, "resources/list", "resources", timeout)
-        .await
-        .map(|p| p.items)
-        .unwrap_or_default();
-    let resource_templates = collect_client_pages(
+    let resources = collect_client_pages_observed(
         &client,
-        "resources/templates/list",
-        "resourceTemplates",
+        "resources/list",
+        "resources",
         timeout,
+        &hints,
+        crate::list_cache_hints::McpListKind::Resources,
     )
     .await
     .map(|p| p.items)
     .unwrap_or_default();
-    let prompts = collect_client_pages(&client, "prompts/list", "prompts", timeout)
-        .await
-        .map(|p| p.items)
-        .unwrap_or_default();
+    let resource_templates = collect_client_pages_observed(
+        &client,
+        "resources/templates/list",
+        "resourceTemplates",
+        timeout,
+        &hints,
+        crate::list_cache_hints::McpListKind::ResourceTemplates,
+    )
+    .await
+    .map(|p| p.items)
+    .unwrap_or_default();
+    let prompts = collect_client_pages_observed(
+        &client,
+        "prompts/list",
+        "prompts",
+        timeout,
+        &hints,
+        crate::list_cache_hints::McpListKind::Prompts,
+    )
+    .await
+    .map(|p| p.items)
+    .unwrap_or_default();
+    let list_cache_hints = hints.result();
     Ok(McpCachedServerCatalog {
         modern: crate::modern::request::is_modern_mcp_client(&client),
         credential_identity,
@@ -294,5 +330,34 @@ pub async fn collect_server_catalog_for_cache_in(
         resource_templates,
         prompts,
         instructions: client.instructions.read().await.clone(),
+        list_cache_hints,
     })
+}
+/// `collect_client_pages` that folds each page's `ttlMs`/`cacheScope` into `hints` (catalog-cache.ts
+/// `hints.observe(kind, ...)` around each optional list).
+async fn collect_client_pages_observed(
+    client: &crate::transport_sdk::McpClient,
+    method: &str,
+    key: &str,
+    timeout: std::time::Duration,
+    hints: &crate::list_cache_hints::McpListCacheHintsRecorder,
+    kind: crate::list_cache_hints::McpListKind,
+) -> Result<crate::expose::pagination::McpPaginationResult<Value>, crate::errors::McpError> {
+    use crate::expose::pagination::{McpListPage, collect_all_pages};
+    collect_all_pages(|cursor| async move {
+        let params = cursor.map_or_else(|| json!({}), |cursor| json!({"cursor":cursor}));
+        let response = client.request(method, params, timeout).await?;
+        hints.observe(kind, &response);
+        let next_cursor = response
+            .get("nextCursor")
+            .filter(|cursor| !cursor.is_null())
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Ok(McpListPage {
+            items: response.get(key).and_then(Value::as_array).cloned(),
+            next_cursor,
+            ..Default::default()
+        })
+    })
+    .await
 }

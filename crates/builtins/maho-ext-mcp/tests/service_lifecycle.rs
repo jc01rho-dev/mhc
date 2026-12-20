@@ -124,6 +124,7 @@ fn seed_cache(
             resource_templates: Vec::new(),
             prompts: vec![],
             instructions: None,
+            list_cache_hints: None,
         },
     )
     .expect("write the seeded mcp catalog");
@@ -767,6 +768,7 @@ fn registration_identity_tracks_tool_contracts_resources_and_prompts() {
         resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
+        list_cache_hints: None,
     };
     assert_eq!(
         mcp_registration_identity(std::slice::from_ref(&tool), Some(&catalog)),
@@ -909,5 +911,154 @@ async fn dispose_closes_subscribed_state_receivers() {
         .await
         .expect("dispose settles the receiver");
     assert!(closed.is_none());
+    registry.dispose().await.unwrap();
+}
+
+/// A legacy stdio server for `node -e` whose `tools/list` appends a line to the file `MAHO_SESSION_LISTS` names
+/// and answers one tool named by the contents of `MAHO_SESSION_TOOL`. Its env keys name the session, so the
+/// sharing policy keeps the connection private (a non-shared connection, upstream #2188).
+const PRIVATE_COUNTING_SERVER: &str = r#"const fs=require('node:fs'); const readline=require('node:readline'); const send=x=>process.stdout.write(JSON.stringify(x)+'\n'); readline.createInterface({input:process.stdin}).on('line',line=>{const x=JSON.parse(line); if(x.id===undefined||x.method===undefined) return; const ok=result=>send({jsonrpc:'2.0',id:x.id,result}); if(x.method==='server/discover'){send({jsonrpc:'2.0',id:x.id,error:{code:-32601,message:'Method not found'}});} else if(x.method==='initialize'){ok({protocolVersion:'2025-11-25',capabilities:{tools:{listChanged:true}},serverInfo:{name:'fx',version:'1'}});} else if(x.method==='tools/list'){fs.appendFileSync(process.env.MAHO_SESSION_LISTS,'tools/list\n'); ok({tools:[{name:fs.readFileSync(process.env.MAHO_SESSION_TOOL,'utf8').trim(),inputSchema:{type:'object'}}]});} else if(x.method==='resources/list'){ok({resources:[]});} else if(x.method==='prompts/list'){ok({prompts:[]});} else if(x.method==='resources/templates/list'){ok({resourceTemplates:[]});} else {ok({});}});"#;
+
+fn private_counting_declaration(
+    cwd: &std::path::Path,
+    lists: &std::path::Path,
+    tool: &std::path::Path,
+) -> maho_ext_api::RegisteredMcpServerDeclaration {
+    maho_ext_api::RegisteredMcpServerDeclaration {
+        name: "fx".into(),
+        config: maho_ext_api::McpServerDeclaration {
+            transport: Some(maho_ext_api::McpTransport::Stdio),
+            command: Some(support::node()),
+            args: Some(vec!["-e".into(), PRIVATE_COUNTING_SERVER.into()]),
+            env: Some(std::collections::BTreeMap::from([
+                (
+                    "MAHO_SESSION_LISTS".to_owned(),
+                    lists.to_string_lossy().into_owned(),
+                ),
+                (
+                    "MAHO_SESSION_TOOL".to_owned(),
+                    tool.to_string_lossy().into_owned(),
+                ),
+            ])),
+            exposure: Some(maho_ext_api::McpExposure::Direct),
+            lifecycle: Some(maho_ext_api::McpLifecycle::Eager),
+            ..Default::default()
+        },
+        extension_path: "fixture".into(),
+        registration_cwd: cwd.into(),
+    }
+}
+
+/// How many `tools/list` requests the private counting server answered.
+fn tools_lists(lists: &std::path::Path) -> usize {
+    std::fs::read_to_string(lists)
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// Attach a session to the private counting server serving the tool `first`, and wait until its startup
+/// connect and registration settled.
+async fn attach_private_counting_server(
+    root: &std::path::Path,
+    first: &str,
+) -> (
+    Arc<tokio::sync::Mutex<McpService>>,
+    Arc<HostMcpRegistry>,
+    Arc<RecordingRegistrar>,
+) {
+    let lists = root.join("lists.log");
+    let tool = root.join("tool.txt");
+    std::fs::write(&tool, first).unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let handle = Arc::new(tokio::sync::Mutex::new(McpService::new(
+        registry.clone(),
+        1,
+    )));
+    let recording = Arc::new(RecordingRegistrar::default());
+    let registrar: Arc<dyn McpToolRegistrar> = recording.clone();
+    {
+        let mut service = handle.lock().await;
+        service.bind_self(Arc::downgrade(&handle));
+        service.bind_registration(registrar, None);
+    }
+    handle
+        .lock()
+        .await
+        .attach_session(
+            root,
+            root,
+            &Default::default(),
+            true,
+            &[private_counting_declaration(root, &lists, &tool)],
+        )
+        .await
+        .unwrap();
+    let (deferred, deferred_reg) = {
+        let service = handle.lock().await;
+        (service.deferred_attach(), service.deferred_registration())
+    };
+    let timeout = std::time::Duration::from_secs(15);
+    assert_eq!(deferred.wait(timeout).await, McpStartupRaceResult::Settled);
+    assert_eq!(
+        deferred_reg.wait(timeout).await,
+        McpStartupRaceResult::Settled
+    );
+    assert!(
+        handle.lock().await.connections["fx"].shared.is_none(),
+        "a session-dependent server keeps a private connection"
+    );
+    assert!(
+        recording
+            .registered
+            .lock()
+            .unwrap()
+            .contains(&format!("mcp_fx_{first}"))
+    );
+    (handle, registry, recording)
+}
+
+/// senpi 3abc4713e6 ("reuse the fresh tools response in private catalog refreshes"): a reported change on a
+/// private connection collects the live catalog once and builds the tool catalog from that same `tools/list`
+/// response, so the server is listed exactly once. Upstream checks the count through its TTL test
+/// (modern-list-ttl.test.ts `toolsLists === startupLists + 1`); the fork has no TTL refresh, so the
+/// list_changed entry point is driven directly.
+#[tokio::test]
+async fn a_private_refresh_lists_the_server_once() {
+    let root = tempfile::tempdir().unwrap();
+    let (handle, registry, recording) = attach_private_counting_server(root.path(), "before").await;
+    std::fs::write(root.path().join("tool.txt"), "after").unwrap();
+    {
+        // One guard across both counts: a coalesced refresh takes the same lock, so none runs in between.
+        let mut service = handle.lock().await;
+        let before = tools_lists(&root.path().join("lists.log"));
+        service
+            .handle_server_tools_changed_with("fx", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            tools_lists(&root.path().join("lists.log")),
+            before + 1,
+            "the refresh reuses the tools response it collected"
+        );
+    }
+    let entry = handle.lock().await.connections["fx"].entry.clone();
+    assert_eq!(
+        entry
+            .lock()
+            .await
+            .cached_catalog
+            .as_ref()
+            .map(|catalog| catalog.tools[0]["name"].clone()),
+        Some(serde_json::json!("after"))
+    );
+    assert!(
+        recording
+            .registered
+            .lock()
+            .unwrap()
+            .contains(&"mcp_fx_after".to_owned())
+    );
+    handle.lock().await.dispose().await.unwrap();
     registry.dispose().await.unwrap();
 }
