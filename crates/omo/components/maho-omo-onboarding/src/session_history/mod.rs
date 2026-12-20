@@ -32,8 +32,9 @@ pub use constants::{
     MAX_METADATA_BYTES_PER_SOURCE, MAX_SESSION_DIGEST_BYTES, MAX_TRANSCRIPTS_PER_SOURCE,
 };
 pub use digest_store::{
-    FileSessionDigestStore, MemorySessionDigestStore, SessionDigestStore,
+    FileSessionDigestStore, MemorySessionDigestStore, SessionDigestStore, SessionDigestStoreSeams,
     create_memory_session_digest_store, create_session_digest_store,
+    create_session_digest_store_with_seams,
 };
 pub use recent_sessions::RecentSessionsRun;
 pub use scan_session_history::{
