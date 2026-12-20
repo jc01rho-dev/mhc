@@ -2094,7 +2094,21 @@ impl ExtensionRunner {
         }
         self.errors.push(error);
     }
+    /// senpi `reportHandlerFailure`: reports a failure an event handler raised. Once this runner is retired
+    /// (session replaced, reloaded or disposed), a handler that failed only because it touched its stale context
+    /// leaves a leftover, not an extension failure, so that report is dropped (senpi#3149). Every other failure is
+    /// still reported, including a genuine error from a handler dispatched on the retired runner. Direct reports,
+    /// such as a session move's failures, go through `emit_error`.
     fn report(&mut self, path: &str, kind: EventKind, error: ExtensionFailure) {
+        // The stale guard fails with the runtime's own retire failure, so equality with it stands in for upstream's
+        // `instanceof StaleExtensionContextError`: a genuine error that only names the retire reason still reports.
+        if self
+            .runtime
+            .assert_active()
+            .is_err_and(|stale| stale == error)
+        {
+            return;
+        }
         self.emit_error(ExtensionError::from_failure(path, kind.as_str(), &error));
     }
     pub fn has_handlers(&self, kind: EventKind) -> bool {
@@ -2954,12 +2968,11 @@ impl ExtensionRunner {
                 .run_shutdown(&path, &mut event, &context, &handler, false)
                 .await
             {
-                failures.push(ExtensionError::from_failure(
-                    path.clone(),
-                    kind.as_str(),
-                    &error,
-                ));
-                self.report(&path, kind, error);
+                // senpi `emitSessionMove` reports every failure directly: move handlers carry state that exists
+                // nowhere else, so a retired runner's failure is reported and returned too.
+                let failure = ExtensionError::from_failure(path, kind.as_str(), &error);
+                failures.push(failure.clone());
+                self.emit_error(failure);
             }
         }
         Ok(failures)
