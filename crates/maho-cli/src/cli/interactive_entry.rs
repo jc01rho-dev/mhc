@@ -739,7 +739,8 @@ pub async fn run(
                     screen.after_terminal_stop(&mut terminal, true);
                     screen.base_mut().reset_for_stop();
                     mouse_enabled = next_mouse_enabled;
-                    let mounted = mount_screen(&session, next_mode, mode.active_theme().clone(), screen.base().get_show_hardware_cursor(), &right_click_paste, &document_lines, &dock_lines, &rendered);
+                    let mut mounted = mount_screen(&session, next_mode, mode.active_theme().clone(), screen.base().get_show_hardware_cursor(), &right_click_paste, &document_lines, &dock_lines, &rendered);
+                    mounted.screen.take_program_status_from(&mut screen);
                     (screen, component, transcript) = (mounted.screen, mounted.component, mounted.transcript);
                     fullscreen = next_mode == TuiMode::Fullscreen;
                     screen.base_mut().prepare_start();

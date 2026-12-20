@@ -205,6 +205,22 @@ impl InteractiveTui {
         }
     }
 
+    /// senpi `TuiBase.setProgramStatus` through whichever renderer is active.
+    pub fn set_program_status(
+        &mut self,
+        status: Option<&maho_tui::program_status::ProgramStatus>,
+        app: Option<&str>,
+        terminal: &mut dyn maho_tui::terminal::Terminal,
+    ) {
+        self.base_mut().set_program_status(status, app, terminal);
+    }
+
+    /// senpi `nextUi.takeProgramStatusFrom(previousUi)` when the host swaps renderers.
+    pub fn take_program_status_from(&mut self, previous: &mut InteractiveTui) {
+        self.base_mut()
+            .take_program_status_from(previous.base_mut());
+    }
+
     pub fn base(&self) -> &TuiBase {
         match self {
             Self::Regular(t) => &t.base,
