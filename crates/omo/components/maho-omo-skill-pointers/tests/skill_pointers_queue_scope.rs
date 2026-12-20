@@ -21,7 +21,7 @@ async fn given_a_queued_prompt_when_streaming_behavior_is_set_then_all_pointers_
         panic!("expected Transform");
     };
     assert!(text.starts_with("ulw loop queued work\n"));
-    assert!(text.contains("ulw-loop/SKILL.md"));
+    assert!(text.contains("the built-in `ulw-loop` skill"));
     assert_eq!(harness.actions.messages.lock().expect("messages").len(), 0);
 }
 

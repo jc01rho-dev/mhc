@@ -117,7 +117,8 @@ async fn given_a_ulw_research_invocation_when_the_prompt_is_queued_mid_stream_th
     let browser_idx = text.find("<omo-browser-pointer>").expect("browser pointer");
     assert!(research_idx < browser_idx);
     assert!(browser_idx < browsing_idx);
-    assert!(text.contains("ultimate-browsing/SKILL.md"));
+    assert!(text.contains("the built-in `browser` skill"));
+    assert!(text.contains("the built-in `ultimate-browsing` skill"));
 }
 
 #[tokio::test]

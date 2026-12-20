@@ -90,7 +90,7 @@ async fn given_an_interactive_prompt_naming_the_fleet_when_dispatched_then_one_h
     );
     let content = injected_content(&harness, OMO_RELAY_CUSTOM_TYPE);
     assert!(content.starts_with("<omo-omo-relay-pointer>"));
-    assert!(content.contains("omo-relay/SKILL.md"));
+    assert!(content.contains("the built-in `omo-relay` skill"));
     assert!(content.contains("scripts/node/bunshin-node.mjs"));
 }
 

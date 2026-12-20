@@ -129,6 +129,82 @@ impl ExtensionActions for TestActions {
     }
 }
 
+pub struct TestSessionActions {
+    pub commands: Vec<SlashCommandInfo>,
+}
+
+impl ExtensionSessionActions for TestSessionActions {
+    fn set_session_name(&self, _: &str) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn get_session_name(&self) -> Result<Option<String>, ExtensionFailure> {
+        Ok(None)
+    }
+    fn set_label(&self, _: &str, _: Option<&str>) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn execute_tool<'a>(
+        &'a self,
+        _: &'a str,
+        _: JsonValue,
+        _: ExecuteToolOptions,
+    ) -> ExecuteToolFuture<'a> {
+        Box::pin(async {
+            Err(ExecuteToolError {
+                code: ExecuteToolErrorCode::UnknownTool,
+                tool_name: String::new(),
+                message: "unexpected execute_tool".to_owned(),
+                active_tools: Vec::new(),
+            })
+        })
+    }
+    fn get_active_tools(&self) -> Result<Vec<String>, ExtensionFailure> {
+        Ok(Vec::new())
+    }
+    fn set_active_tools(&self, _: Vec<String>) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn refresh_tools(&self) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn register_removed_tool_hint(&self, _: &str, _: &str) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn register_lazy_tool_activator(&self, _: LazyToolActivator) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn get_commands(&self) -> Result<Vec<SlashCommandInfo>, ExtensionFailure> {
+        Ok(self.commands.clone())
+    }
+    fn set_model(&self, _: Model) -> ExtensionFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+    fn get_thinking_level(&self) -> Result<ThinkingLevel, ExtensionFailure> {
+        Err(ExtensionFailure::new("unexpected get_thinking_level"))
+    }
+    fn set_thinking_level(&self, _: ThinkingLevel) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn set_session_model(&self, _: Model) -> ExtensionFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+    fn set_session_thinking_level(&self, _: ThinkingLevel) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn set_session_fast_mode(&self, _: bool) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn exec<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [String],
+        _: &'a Path,
+        _: ExecOptions,
+    ) -> ExtensionFuture<'a, ExecResult> {
+        Box::pin(async { Err(ExtensionFailure::new("unexpected exec")) })
+    }
+}
+
 pub fn make_context(session_id: &str) -> ExtensionContext {
     ExtensionContext {
         ui: Arc::new(TestUi),
@@ -252,10 +328,10 @@ pub fn expect_pointer_injections(
             text.contains(&tag),
             "content should contain {tag}, got {text}"
         );
-        let skill_file = format!("{}/SKILL.md", entry.skill_name);
+        let reference = format!("the built-in `{}` skill", entry.skill_name);
         assert!(
-            text.contains(&skill_file),
-            "content should contain {skill_file}, got {text}"
+            text.contains(&reference),
+            "content should contain {reference}, got {text}"
         );
     }
 }

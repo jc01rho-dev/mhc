@@ -1,6 +1,8 @@
 use fancy_regex::Regex as FancyRegex;
 use maho_ext_api::*;
+use maho_omo_bundled_skills::{bundled_skill_reference, host_commands_from_runtime};
 use regex::Regex;
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use crate::pointer_text::{
@@ -160,12 +162,11 @@ pub fn binds(target: &SkillPointerTarget, visible: &str) -> bool {
     }
 }
 
-pub fn skill_mode(target: &SkillPointerTarget, scope: Option<&str>, root: &str) -> String {
-    let reads = format!("{root}{}/SKILL.md", target.skill_name);
+pub fn skill_mode(target: &SkillPointerTarget, scope: Option<&str>, reference: &str) -> String {
     let extra = target.extra.map(|f| f(scope)).unwrap_or_default();
     let name = target.skill_name;
     format!(
-        "<omo-{name}-mode>The user of this session invoked {name} in their own words, so this turn runs in {name} mode. This is binding: the block is produced only for the skill's slash command or a prompt that opens with a request to run it. Before any other tool call this turn, read {reads} in full with the read tool, then follow the skill: {}.{extra}</omo-{name}-mode>",
+        "<omo-{name}-mode>The user of this session invoked {name} in their own words, so this turn runs in {name} mode. This is binding: the block is produced only for the skill's slash command or a prompt that opens with a request to run it. Before any other tool call this turn, read {reference} in full with the read tool, then follow the skill: {}.{extra}</omo-{name}-mode>",
         target.instruction
     )
 }
@@ -316,6 +317,7 @@ impl Extension for SkillPointersComponent {
             Arc::new(move |event, ctx| {
                 let skills_root = skills_root.clone();
                 let runtime = runtime.clone();
+                let cwd = ctx.cwd.clone();
                 let raw_session_id = ctx.session_manager.session_id();
                 let session_scope = if raw_session_id.is_empty() {
                     None
@@ -365,6 +367,19 @@ impl Extension for SkillPointersComponent {
                         .filter(|target| skill_is_shipped(&skills_root, target.skill_name))
                         .collect();
 
+                    if invoked.is_empty() {
+                        return Ok(EventResult::Input(InputEventResult::Continue));
+                    }
+                    let commands = host_commands_from_runtime(runtime.clone())().ok().flatten();
+                    let env: std::collections::BTreeMap<String, String> =
+                        std::env::vars().collect();
+                    let skill_reference = bundled_skill_reference(
+                        Path::new(&skills_root),
+                        &cwd,
+                        &env,
+                        commands.as_deref(),
+                    );
+
                     let already_loaded = |skill_name: &str, expanded_block: &Regex| -> bool {
                         command_skill == Some(skill_name) || expanded_block.is_match(&input.text)
                     };
@@ -374,15 +389,18 @@ impl Extension for SkillPointersComponent {
                         .filter(|target| {
                             !already_loaded(target.skill_name, &target.expanded_block_pattern)
                         })
-                        .map(|target| SkillPointerMessage {
-                            custom_type: target.custom_type,
-                            content: if binds(target, &visible) {
-                                skill_mode(target, session_scope.as_deref(), &skills_root)
-                            } else {
-                                target.pointer.map(str::to_owned).unwrap_or_else(|| {
-                                    skill_pointer(target, session_scope.as_deref(), &skills_root)
-                                })
-                            },
+                        .map(|target| {
+                            let reference = skill_reference.reference(target.skill_name);
+                            SkillPointerMessage {
+                                custom_type: target.custom_type,
+                                content: if binds(target, &visible) {
+                                    skill_mode(target, session_scope.as_deref(), &reference)
+                                } else {
+                                    target.pointer.map(str::to_owned).unwrap_or_else(|| {
+                                        skill_pointer(target, session_scope.as_deref(), &reference)
+                                    })
+                                },
+                            }
                         })
                         .collect();
 
@@ -400,6 +418,7 @@ impl Extension for SkillPointersComponent {
                             {
                                 continue;
                             }
+                            let reference = skill_reference.reference(companion.skill_name);
                             pointers.push(SkillPointerMessage {
                                 custom_type: companion.custom_type,
                                 content: if binds(parent, &visible) {
@@ -408,11 +427,11 @@ impl Extension for SkillPointersComponent {
                                         companion.skill_name,
                                         parent.skill_name,
                                         companion.role,
-                                        companion_condition(parent, companion, &skills_root),
+                                        companion_condition(parent, companion, &reference),
                                         companion.skill_name
                                     )
                                 } else {
-                                    companion_pointer(parent, companion, &skills_root)
+                                    companion_pointer(parent, companion, &reference)
                                 },
                             });
                         }
@@ -491,7 +510,11 @@ mod tests {
             let visible = strip_quoted_regions(text);
             assert!(!binds(&TARGET_ULW_RESEARCH, &visible), "{text}");
         }
-        let injected = skill_mode(&TARGET_ULW_RESEARCH, None, "skills/");
+        let injected = skill_mode(
+            &TARGET_ULW_RESEARCH,
+            None,
+            "the built-in `ulw-research` skill",
+        );
         assert!(matched_skill_pointer_names(&injected).is_empty());
         assert!(!matched_skill_pointer_names("run mass ulw on tests").contains(&"mass-ulw"));
     }

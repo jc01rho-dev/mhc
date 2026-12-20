@@ -73,6 +73,21 @@ pub async fn run_advisor_after_preflight(
         now,
     )
 }
+/// Upstream `bundledSkillReference(pi)("init-deep")`: name the built-in skill unless a disabled or
+/// shadowing name cannot resolve it, in which case the bundled file path is the escape hatch.
+fn init_deep_reference(api: &ExtensionApi, skills_root: &Path) -> String {
+    let commands = maho_omo_bundled_skills::host_commands_from_runtime(api.runtime.clone())()
+        .ok()
+        .flatten();
+    let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    maho_omo_bundled_skills::bundled_skill_reference(
+        skills_root,
+        &api.cwd,
+        &env,
+        commands.as_deref(),
+    )
+    .reference("init-deep")
+}
 pub fn prepare_proposal(
     preflight: &AdvisorPreflight,
     now: f64,
@@ -113,7 +128,21 @@ pub fn handle_choice(
     let AdvisorPreflight { root, state_dir } = preflight;
     let write = match choice {
         Some("Run now") => {
-            api.send_message(CustomMessage {custom_type:"omo-init-deep-advisor:run".into(),content:vec![ToolContent::text(format!("Read the init-deep skill at {}/init-deep/SKILL.md with the read tool and follow it.",skills_root.display()))],display:false,details:None},SendMessageOptions {trigger_turn:true,deliver_as:Some(DeliverAs::FollowUp)})?;
+            let reference = init_deep_reference(api, skills_root);
+            api.send_message(
+                CustomMessage {
+                    custom_type: "omo-init-deep-advisor:run".into(),
+                    content: vec![ToolContent::text(format!(
+                        "Read {reference} with the read tool and follow it."
+                    ))],
+                    display: false,
+                    details: None,
+                },
+                SendMessageOptions {
+                    trigger_turn: true,
+                    deliver_as: Some(DeliverAs::FollowUp),
+                },
+            )?;
             let mode = if run(root, &["ls-files", "--error-unmatch", "AGENTS.md"]).is_ok() {
                 SuggestedMode::Committed
             } else {
@@ -391,6 +420,9 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert!(!messages[0].0.display);
         assert_eq!(messages[0].0.custom_type, "omo-init-deep-advisor:run");
+        assert!(
+            matches!(messages[0].0.content.first(), Some(ToolContent::Text { text, .. }) if text.contains("Read the built-in `init-deep` skill"))
+        );
         assert!(messages[0].1.trigger_turn);
         assert_eq!(messages[0].1.deliver_as, Some(DeliverAs::FollowUp));
         let entries = actions.entries.lock().unwrap();
