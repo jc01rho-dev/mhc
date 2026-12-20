@@ -1700,17 +1700,33 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::ExportHtml{output_path,theme_name}=> {
             ("export_html", session.export_to_html(output_path.as_deref(), theme_name.as_deref()).map(|path|Some(serde_json::json!({"path":path}))))
         },
-        RpcCommandBody::Steer{message,images,enqueue_order,client_message_id}|RpcCommandBody::FollowUp{message,images,enqueue_order,client_message_id}=>{
+        RpcCommandBody::Steer{message,images,enqueue_order,client_message_id,when_idle}|RpcCommandBody::FollowUp{message,images,enqueue_order,client_message_id,when_idle}=>{
             let kind=if matches!(&command.body,RpcCommandBody::Steer{..}){"steer"}else{"follow_up"};
+            let steer_when_idle = if kind == "steer" { when_idle.clone() } else { None };
             let images=images.as_ref().map(|images|images.iter().cloned().map(serde_json::from_value).collect::<Result<Vec<maho_ai::types::ImageContent>,_>>()).transpose();
             let result=match images{Err(error)=>Err(error.to_string()),Ok(images)=>{
+                if kind == "steer" && steer_when_idle.as_deref().is_some_and(|value| value != "queue" && value != "start") {
+                    return Some(coded_error(command,"steer",format!("whenIdle must be \"queue\" or \"start\", not {}",steer_when_idle.as_deref().unwrap_or("")),crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT));
+                }
                 // senpi#7985: input from an `interactive_user` connection, or marked `origin: "person"` by a
                 // `person_inputs` one, is a person's - a Stop with `keepQueued` keeps it.
                 let person_started=crate::multi_session_host::CURRENT_PERSON_INPUT.try_with(|person|*person).unwrap_or(false);
-                let options=QueuedInputOptions{enqueue_order:enqueue_order.map(|order|order as u64),source:Some(maho_ext_api::InputSource::Rpc),from_prompt:false,client_message_id:client_message_id.clone(),person_started,..Default::default()};
-                if kind=="steer"{session.steer(message,images,options).await}else{session.follow_up(message,images,options).await}
+                if kind == "steer" && steer_when_idle.as_deref() == Some("start") {
+                    let options=maho_core::agent_session::PromptOptions {
+                        images: images.clone(),
+                        streaming_behavior: Some(maho_ext_api::StreamingBehavior::Steer),
+                        source: Some(maho_ext_api::InputSource::Rpc),
+                        client_message_id: client_message_id.clone(),
+                        person_started,
+                        ..Default::default()
+                    };
+                    session.prompt(message, options).await.map(|disposition| Some(serde_json::json!({"disposition": match disposition { maho_core::agent_session::PromptDisposition::Started => "started", maho_core::agent_session::PromptDisposition::Queued => "queued", maho_core::agent_session::PromptDisposition::Handled => "handled" } })))
+                } else {
+                    let options=QueuedInputOptions{enqueue_order:enqueue_order.map(|order|order as u64),source:Some(maho_ext_api::InputSource::Rpc),from_prompt:false,client_message_id:client_message_id.clone(),person_started,..Default::default()};
+                    if kind=="steer"{session.steer(message,images,options).await.map(|()|None)}else{session.follow_up(message,images,options).await.map(|()|None)}
+                }
             }};
-            (kind,result.map(|()|None))
+            (kind,result)
         },
         RpcCommandBody::GetSteeringMessages=>("get_steering_messages",Ok(Some(serde_json::json!({"messages":session.get_steering_messages()})))),
         RpcCommandBody::GetFollowUpMessages=>("get_follow_up_messages",Ok(Some(serde_json::json!({"messages":session.get_follow_up_messages()})))),

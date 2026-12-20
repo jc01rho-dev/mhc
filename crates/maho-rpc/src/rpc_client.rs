@@ -669,12 +669,14 @@ pub fn prompt_disposition_name(disposition: PromptDisposition) -> &'static str {
 pub enum QueuedInputDisposition {
     Handled,
     Queued,
+    Started,
 }
 impl QueuedInputDisposition {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Handled => "handled",
             Self::Queued => "queued",
+            Self::Started => "started",
         }
     }
 }
@@ -1658,8 +1660,13 @@ impl RpcClient {
         message: &str,
         images: Option<Value>,
         enqueue_order: Option<f64>,
+        when_idle: Option<&str>,
     ) -> RpcClientResult<()> {
-        self.fire_and_forget(serde_json::json!({"type": "steer", "message": message, "images": images, "enqueueOrder": enqueue_order}), true).await
+        let mut payload = serde_json::json!({"type": "steer", "message": message, "images": images, "enqueueOrder": enqueue_order});
+        if let Some(when_idle) = when_idle {
+            payload["whenIdle"] = when_idle.into();
+        }
+        self.fire_and_forget(payload, true).await
     }
     /// senpi `steer`: waits for the host's answer and returns the queued input's disposition (`Handled`
     /// from an older host that omits it). `steer` above stays fire-and-forget for the interactive proxy.
@@ -1668,14 +1675,15 @@ impl RpcClient {
         message: &str,
         images: Option<Value>,
         enqueue_order: Option<f64>,
+        when_idle: Option<&str>,
     ) -> RpcClientResult<QueuedInputDisposition> {
-        let data = self
-            .request_value(
-                serde_json::json!({"type": "steer", "message": message, "images": images, "enqueueOrder": enqueue_order}),
-                true,
-            )
-            .await?;
+        let mut payload = serde_json::json!({"type": "steer", "message": message, "images": images, "enqueueOrder": enqueue_order});
+        if let Some(when_idle) = when_idle {
+            payload["whenIdle"] = when_idle.into();
+        }
+        let data = self.request_value(payload, true).await?;
         Ok(match data.get("disposition").and_then(Value::as_str) {
+            Some("started") => QueuedInputDisposition::Started,
             Some("queued") => QueuedInputDisposition::Queued,
             _ => QueuedInputDisposition::Handled,
         })
@@ -3471,7 +3479,7 @@ mod tests {
         assert_eq!(busy.error_code(), Some("streaming"));
         assert_eq!(
             client
-                .steer_with_disposition("steer", None, None)
+                .steer_with_disposition("steer", None, None, None)
                 .await
                 .unwrap(),
             QueuedInputDisposition::Queued
