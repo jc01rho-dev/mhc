@@ -32,6 +32,8 @@ pub enum TemplateText {
     },
 }
 
+const UNREACHABLE_NEXT: &str = "Start omo on that device (an omo session, or omo daemon run), or create the thread on another device.";
+
 /// The `control.*` templates this build renders.
 pub const CONTROL_TEXTS: &[(&str, TemplateText)] = &[
     (
@@ -90,6 +92,54 @@ pub const CONTROL_TEXTS: &[(&str, TemplateText)] = &[
             code: "device_unavailable",
             message: "{cause} Thread {thread} exists and its first prompt was already delivered{receipt}: {delivery}.",
             next_action: "Do not send the first prompt again. Once the cause above is fixed, set the alias in an eval cell with thread_rename: tool.thread_rename({{ thread: \"{thread}\", alias, all_scope: true }}). Retry when the account service is reachable.",
+        },
+    ),
+    (
+        "control.relay_made_unowned",
+        TemplateText::Refusal {
+            code: "device_unavailable",
+            message: "Device {device} made thread {thread}, but its route does not reach it ({reason}), and its open named no routing id to end it by: it is left with no live owner.",
+            next_action: UNREACHABLE_NEXT,
+        },
+    ),
+    (
+        "control.relay_made_unowned_worktree",
+        TemplateText::Refusal {
+            code: "device_unavailable",
+            message: "Device {device} made thread {thread}, but its route does not reach it ({reason}), and its open named no routing id to end it by: it is left with no live owner. The worktree {worktree} made for it is still on that device.",
+            next_action: UNREACHABLE_NEXT,
+        },
+    ),
+    (
+        "control.relay_made_end_failed",
+        TemplateText::Refusal {
+            code: "device_unavailable",
+            message: "Device {device} made thread {thread}, but its route does not reach it ({reason}), and ending it there failed: it is left with no live owner.",
+            next_action: UNREACHABLE_NEXT,
+        },
+    ),
+    (
+        "control.relay_made_end_failed_worktree",
+        TemplateText::Refusal {
+            code: "device_unavailable",
+            message: "Device {device} made thread {thread}, but its route does not reach it ({reason}), and ending it there failed: it is left with no live owner. The worktree {worktree} made for it is still on that device.",
+            next_action: UNREACHABLE_NEXT,
+        },
+    ),
+    (
+        "control.relay_open_unreachable",
+        TemplateText::Refusal {
+            code: "device_unavailable",
+            message: "Device {device} took the open, but its route does not reach the session it made ({reason}): no thread host there that this account reaches takes new threads. Nothing was left behind.",
+            next_action: UNREACHABLE_NEXT,
+        },
+    ),
+    (
+        "control.relay_open_unreachable_worktree",
+        TemplateText::Refusal {
+            code: "device_unavailable",
+            message: "Device {device} took the open, but its route does not reach the session it made ({reason}): no thread host there that this account reaches takes new threads. The worktree {worktree} made for it is still on that device.",
+            next_action: UNREACHABLE_NEXT,
         },
     ),
 ];
@@ -230,27 +280,39 @@ pub fn refusal(id: &str, slots: &Slots, details: Option<Value>) -> ThreadToolFai
             code,
             message,
             next_action,
-        }) => thread_tool_failure(
-            code,
-            fill(message, slots),
-            fill(next_action, slots),
-            details,
-        ),
+        }) => {
+            let mut failure = thread_tool_failure(
+                code,
+                fill(message, slots),
+                fill(next_action, slots),
+                details,
+            );
+            failure.template = Some((id.to_owned(), slots.clone()));
+            failure
+        }
         _ => panic!("unknown refusal template: {id}"),
     }
 }
 
-/// [`refusal`] as an error answer whose failure carries its template and slots for a receipt to record.
-pub fn refusal_result(id: &str, slots: &Slots, details: Option<Value>) -> Value {
-    let failure = refusal(id, slots, details);
+/// Serializes `failure` as an error answer, carrying its template provenance under [`PROVENANCE_KEY`] when [`refusal`]
+/// built it so `ToolReceipts` can record the template and strip the internal key before returning.
+pub fn error_value(failure: ThreadToolFailure) -> Value {
+    let template = failure.template.clone();
     let mut error = serde_json::to_value(&failure).unwrap_or(Value::Null);
-    if let Some(object) = error.as_object_mut() {
+    if let Some((id, slots)) = template
+        && let Some(object) = error.as_object_mut()
+    {
         object.insert(
             PROVENANCE_KEY.to_owned(),
-            json!({ "id": id, "slots": slots_json(slots) }),
+            json!({ "id": id, "slots": slots_json(&slots) }),
         );
     }
     json!({ "kind": "error", "error": error })
+}
+
+/// [`refusal`] as an error answer whose failure carries its template and slots for a receipt to record.
+pub fn refusal_result(id: &str, slots: &Slots, details: Option<Value>) -> Value {
+    error_value(refusal(id, slots, details))
 }
 
 /// Where the failure `error` came from, when [`refusal_result`] produced it; a failure built any other way has none.
@@ -372,6 +434,64 @@ mod tests {
             slots: ALIAS_SLOTS,
             message: "alias registry failed. Thread dur-9 exists and its first prompt was already delivered (delivery d-1): started.",
             next: "Do not send the first prompt again. Once the cause above is fixed, set the alias in an eval cell with thread_rename: tool.thread_rename({ thread: \"dur-9\", alias, all_scope: true }). Retry when the account service is reachable.",
+        },
+        Golden {
+            id: "control.relay_made_unowned",
+            slots: &[
+                ("device", "b"),
+                ("thread", "dur-1"),
+                ("reason", "route_unlisted"),
+            ],
+            message: "Device b made thread dur-1, but its route does not reach it (route_unlisted), and its open named no routing id to end it by: it is left with no live owner.",
+            next: UNREACHABLE_NEXT,
+        },
+        Golden {
+            id: "control.relay_made_unowned_worktree",
+            slots: &[
+                ("device", "b"),
+                ("thread", "dur-1"),
+                ("reason", "route_unlisted"),
+                ("worktree", "/w/wt"),
+            ],
+            message: "Device b made thread dur-1, but its route does not reach it (route_unlisted), and its open named no routing id to end it by: it is left with no live owner. The worktree /w/wt made for it is still on that device.",
+            next: UNREACHABLE_NEXT,
+        },
+        Golden {
+            id: "control.relay_made_end_failed",
+            slots: &[
+                ("device", "b"),
+                ("thread", "dur-1"),
+                ("reason", "route_unlisted"),
+            ],
+            message: "Device b made thread dur-1, but its route does not reach it (route_unlisted), and ending it there failed: it is left with no live owner.",
+            next: UNREACHABLE_NEXT,
+        },
+        Golden {
+            id: "control.relay_made_end_failed_worktree",
+            slots: &[
+                ("device", "b"),
+                ("thread", "dur-1"),
+                ("reason", "route_unlisted"),
+                ("worktree", "/w/wt"),
+            ],
+            message: "Device b made thread dur-1, but its route does not reach it (route_unlisted), and ending it there failed: it is left with no live owner. The worktree /w/wt made for it is still on that device.",
+            next: UNREACHABLE_NEXT,
+        },
+        Golden {
+            id: "control.relay_open_unreachable",
+            slots: &[("device", "b"), ("reason", "route_unlisted")],
+            message: "Device b took the open, but its route does not reach the session it made (route_unlisted): no thread host there that this account reaches takes new threads. Nothing was left behind.",
+            next: UNREACHABLE_NEXT,
+        },
+        Golden {
+            id: "control.relay_open_unreachable_worktree",
+            slots: &[
+                ("device", "b"),
+                ("reason", "route_unlisted"),
+                ("worktree", "/w/wt"),
+            ],
+            message: "Device b took the open, but its route does not reach the session it made (route_unlisted): no thread host there that this account reaches takes new threads. The worktree /w/wt made for it is still on that device.",
+            next: UNREACHABLE_NEXT,
         },
     ];
 

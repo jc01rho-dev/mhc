@@ -705,7 +705,7 @@ fn a_keyed_call_answers_its_first_outcome_within_the_horizon_and_is_a_new_call_a
     );
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     clock.store(start + RECEIPT_HORIZON_MS, Ordering::Relaxed);
-    let later = json!({ "kind": "ok", "thread": "peer", "name": "Renamed later" });
+    let later = json!({ "kind": "ok", "thread": "peer-2", "name": "Renamed" });
     let answered = run_once(
         &receipts,
         &runs,

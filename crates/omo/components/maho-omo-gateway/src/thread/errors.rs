@@ -84,7 +84,7 @@ pub fn is_thread_error_code(value: &str) -> bool {
 }
 
 /// The data-shaped failure every thread tool returns on the error branch of its result union.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreadToolFailure {
     pub code: ThreadErrorCode,
     pub message: String,
@@ -94,6 +94,20 @@ pub struct ThreadToolFailure {
     /// True when the call left this device and its effect could not be read back (#14939); absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uncertain: Option<bool>,
+    /// Template id and slots when `control::refusal_texts::refusal` rendered this failure (#14951); invisible to serde
+    /// and equality, carried out of band like upstream's WeakMap until `finish_in` hands it to `ToolReceipts`.
+    #[serde(skip)]
+    pub(crate) template: Option<(String, std::collections::BTreeMap<String, String>)>,
+}
+
+impl PartialEq for ThreadToolFailure {
+    fn eq(&self, other: &Self) -> bool {
+        self.code == other.code
+            && self.message == other.message
+            && self.next_action == other.next_action
+            && self.details == other.details
+            && self.uncertain == other.uncertain
+    }
 }
 
 /// Builds a failure for a known code; an unknown code panics exactly as upstream throws.
@@ -111,6 +125,7 @@ pub fn thread_tool_failure(
         next_action: next_action.into(),
         details,
         uncertain: None,
+        template: None,
     }
 }
 

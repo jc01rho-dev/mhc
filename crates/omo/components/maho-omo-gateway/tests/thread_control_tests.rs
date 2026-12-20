@@ -206,10 +206,7 @@ fn component_with_installed(
         installed_engine_version: Some(Arc::new(move || {
             Some(
                 installed
-                    .map_or_else(
-                        || maho_core::engine_build_identity::engine_version(),
-                        |version| version,
-                    )
+                    .unwrap_or_else(maho_core::engine_build_identity::engine_version)
                     .to_owned(),
             )
         })),
