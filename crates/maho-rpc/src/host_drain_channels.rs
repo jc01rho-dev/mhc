@@ -75,7 +75,7 @@ pub fn arm_host_drain_channels(hooks: HostDrainChannelHooks) -> HostDrainChannel
     let relays: Vec<PathBuf> = match &generation {
         None => Vec::new(),
         Some(generation) => [
-            generation.child_drain_request_file.clone(),
+            Some(generation.child_drain_request_file.clone()),
             supervisor_dir
                 .as_deref()
                 .map(crate::host_stop_intent::supervisor_drain_relay_file),

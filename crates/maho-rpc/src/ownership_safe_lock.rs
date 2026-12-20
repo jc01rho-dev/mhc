@@ -97,8 +97,7 @@ pub async fn acquire_ownership_safe_lock(
             deadline.min(tokio::time::Instant::now() + retries.max_timeout);
         let acquired = async {
             let database = rusqlite::Connection::open(path).map_err(LockError::Sqlite)?;
-            begin_exclusive(&database, per_connection_deadline).await?;
-            Ok::<_, LockError>(database)
+            begin_exclusive(database, per_connection_deadline).await
         }
         .await;
         match acquired {
@@ -126,16 +125,16 @@ pub async fn acquire_ownership_safe_lock(
 }
 
 async fn begin_exclusive(
-    database: &rusqlite::Connection,
+    database: rusqlite::Connection,
     deadline: tokio::time::Instant,
-) -> Result<(), LockError> {
+) -> Result<rusqlite::Connection, LockError> {
     database
         .execute_batch("PRAGMA busy_timeout = 0;")
         .map_err(LockError::Sqlite)?;
     let mut wait_ms = 1u64;
     loop {
         match database.execute_batch("BEGIN EXCLUSIVE;") {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(database),
             Err(error) => {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if !is_busy_rusqlite(&error) || remaining <= Duration::ZERO {
