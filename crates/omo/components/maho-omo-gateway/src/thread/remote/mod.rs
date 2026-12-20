@@ -26,7 +26,13 @@ use maho_thread_address_core::{HERE, ParsedAddress, parse_address};
 use serde_json::{Value, json};
 
 use super::adapter::BoxFuture;
-use super::errors::thread_tool_failure;
+use super::errors::{UNEXPECTED_FAILURE_MESSAGE, thread_tool_failure};
+use super::store_api::GatewayStoreApi;
+use super::store_ops::hash_args;
+use super::store_tool_receipts::{
+    REMOTE_SEND_OPERATION, ToolReceiptBegin, ToolReceiptBeginRequest, ToolReceiptScope,
+    ToolReceiptSettleRequest, ToolReceiptSettlement,
+};
 use super::tools::ThreadTool;
 use super::types::GatewayDeliveryMode;
 
@@ -47,6 +53,8 @@ pub struct RemoteSendOptions {
     /// (`notice`) so the receiving device keeps it on its row and passes the notice on. Set only by the notice
     /// walk, never from a tool argument.
     pub notice: Option<String>,
+    /// Caller-chosen idempotency key for a keyed send to another device (#15021, #14951).
+    pub idempotency_key: Option<String>,
 }
 
 pub fn parse_remote_address(address: &str) -> Option<RemoteAddress> {
@@ -154,6 +162,12 @@ pub fn with_remote_thread_tools(
                         .get("collapse_key")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
+                    let idempotency_key = args
+                        .get("idempotency_key")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|key| !key.is_empty())
+                        .map(str::to_owned);
                     port.send_with_options(
                         address,
                         message,
@@ -162,8 +176,193 @@ pub fn with_remote_thread_tools(
                             expected_turn_id,
                             collapse_key,
                             notice: None,
+                            idempotency_key,
                         },
                     )
+                }),
+                ..tool
+            }
+        })
+        .collect()
+}
+
+fn is_uncertain_answer(answer: &Value) -> bool {
+    let Some(error) = answer.get("error") else {
+        return false;
+    };
+    if error.get("uncertain").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    error
+        .get("code")
+        .and_then(Value::as_str)
+        .is_some_and(|code| code.ends_with("_uncertain") || code == "delivered_unconfirmed")
+}
+
+/// Routes `<device>/<session>` (excluding `here/...`) on `thread_send` and `thread_handoff` to `port`, admitting a
+/// caller-named `idempotency_key` through the relay transport's own receipt (`REMOTE_SEND_OPERATION`, one hand-off per
+/// sender) so repeats answer from [`receipt::reconcile_remote_receipt`] (#15021, #14951, omo 033ea2e5fb).
+pub fn with_remote_thread_tools_receipted(
+    tools: Vec<ThreadTool>,
+    port: Arc<dyn RemoteThreadPort>,
+    store: Arc<dyn GatewayStoreApi>,
+    caller_session_id: Arc<dyn Fn() -> String + Send + Sync>,
+) -> Vec<ThreadTool> {
+    tools
+        .into_iter()
+        .map(|tool| {
+            if tool.name != "thread_send" && tool.name != "thread_handoff" {
+                return tool;
+            }
+            let local = Arc::clone(&tool.execute);
+            let port = Arc::clone(&port);
+            let store = Arc::clone(&store);
+            let caller_session_id = Arc::clone(&caller_session_id);
+            ThreadTool {
+                execute: Arc::new(move |call_id: &str, args: Value| {
+                    let address = args
+                        .get("thread")
+                        .and_then(Value::as_str)
+                        .and_then(route_address);
+                    let Some(address) = address else {
+                        return local(call_id, args);
+                    };
+                    let message = args
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let mode = args
+                        .get("delivery")
+                        .and_then(Value::as_str)
+                        .and_then(GatewayDeliveryMode::parse);
+                    let expected_turn_id = args.get("expected_turn_id").and_then(Value::as_i64);
+                    let collapse_key = args
+                        .get("collapse_key")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let idempotency_key = args
+                        .get("idempotency_key")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|key| !key.is_empty())
+                        .map(str::to_owned);
+                    let options = RemoteSendOptions {
+                        mode,
+                        expected_turn_id,
+                        collapse_key: collapse_key.clone(),
+                        notice: None,
+                        idempotency_key: idempotency_key.clone(),
+                    };
+                    let Some(key) = idempotency_key else {
+                        return port.send_with_options(address, message, options);
+                    };
+                    let port = Arc::clone(&port);
+                    let store = Arc::clone(&store);
+                    let caller = caller_session_id();
+                    Box::pin(async move {
+                        let scope = ToolReceiptScope {
+                            principal: format!("session:{caller}"),
+                            operation: REMOTE_SEND_OPERATION.to_owned(),
+                            idempotency_key: key.clone(),
+                        };
+                        let args_hash = hash_args(&json!({
+                            "device": address.device,
+                            "session": address.session,
+                            "message": message,
+                            "delivery": mode.map(GatewayDeliveryMode::as_str),
+                            "expected_turn_id": expected_turn_id,
+                            "collapse_key": collapse_key,
+                        }));
+                        match store.tool_receipt_begin(&ToolReceiptBeginRequest {
+                            scope: scope.clone(),
+                            now: store.now(),
+                            args_hash,
+                            retry_uncertain: false,
+                        }) {
+                            Err(error) => {
+                                if let Some(refusal) =
+                                    super::tool_receipts::schema_refusal(&error)
+                                {
+                                    return json!({ "kind": "error", "error": refusal });
+                                }
+                                return remote_failure(
+                                    "internal_error",
+                                    UNEXPECTED_FAILURE_MESSAGE,
+                                    "Retry the call; if it keeps failing, check the gateway store.",
+                                    None,
+                                );
+                            }
+                            Ok(ToolReceiptBegin::Replay { result }) => {
+                                if result.get("kind").and_then(Value::as_str) == Some("ok") {
+                                    return match receipt::reconcile_remote_receipt(
+                                        store.as_ref(),
+                                        &caller,
+                                        &key,
+                                        &result,
+                                    ) {
+                                        Ok(answer) => answer,
+                                        Err(_) => remote_failure(
+                                            "internal_error",
+                                            UNEXPECTED_FAILURE_MESSAGE,
+                                            "Retry the call; if it keeps failing, check the gateway store.",
+                                            None,
+                                        ),
+                                    };
+                                }
+                                return result;
+                            }
+                            Ok(ToolReceiptBegin::Conflict) => {
+                                return remote_failure(
+                                    "idempotency_conflict",
+                                    "The idempotency key was already used with different arguments.",
+                                    "Retry with a new idempotency_key.",
+                                    None,
+                                );
+                            }
+                            Ok(ToolReceiptBegin::InProgress { .. }) => {
+                                return remote_failure(
+                                    "idempotency_in_progress",
+                                    "The same operation is already in progress.",
+                                    "Wait for the earlier call to settle, then retry.",
+                                    None,
+                                );
+                            }
+                            Ok(
+                                ToolReceiptBegin::Uncertain { .. } | ToolReceiptBegin::Retry { .. },
+                            ) => {
+                                return remote_failure(
+                                    "idempotency_uncertain",
+                                    "The earlier operation may have been delivered.",
+                                    "Read the target transcript before deciding whether to retry.",
+                                    None,
+                                );
+                            }
+                            Ok(ToolReceiptBegin::Accepted) => {}
+                        }
+                        let answer = port.send_with_options(address, message, options).await;
+                        let refused = answer.get("kind").and_then(Value::as_str) == Some("error")
+                            && !is_uncertain_answer(&answer);
+                        let settlement = if refused {
+                            if matches!(store.tool_receipt_release(&scope), Ok(true)) {
+                                return answer;
+                            }
+                            ToolReceiptSettlement::Uncertain {
+                                error_note: "the refused remote send's receipt could not be released"
+                                    .to_owned(),
+                            }
+                        } else {
+                            ToolReceiptSettlement::Completed {
+                                result: answer.clone(),
+                            }
+                        };
+                        let _ = store.tool_receipt_settle(&ToolReceiptSettleRequest {
+                            scope,
+                            now: store.now(),
+                            settlement,
+                        });
+                        answer
+                    })
                 }),
                 ..tool
             }

@@ -209,7 +209,8 @@ pub(crate) async fn deliver_thread_send(
         endpoints: options.engine.options().endpoints.clone(),
         resolve: options.engine.options().resolve.clone(),
         now: options.engine.options().now.clone(),
-    });
+    })
+    .with_unexpected_port(options.engine.unexpected_port());
     let mut request = GatewayDeliverRequest::new(sender, target.as_str(), message);
     request.mode = mode;
     request.expected_turn_id = args.get("expected_turn_id").and_then(Value::as_i64);
@@ -314,7 +315,12 @@ async fn reply_delivery_target(
     let here = here.as_deref();
     let call = match super::control_tools::thread_call(options).await {
         Ok(call) => call,
-        Err(result) => return Err(result),
+        Err(mut result) => {
+            if let Some(object) = result.as_object_mut() {
+                object.remove(super::tool_receipts::THROWN_KEY);
+            }
+            return Err(result);
+        }
     };
     let resolve_in = |scope: bool| {
         let entries = to_thread_address_entries(&send_address_book(&call, thread, scope));

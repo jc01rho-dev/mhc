@@ -120,6 +120,9 @@ impl ThreadSdk {
         );
         let provenance = Arc::new(provenance);
         let options = self.options.clone();
+        let port = self
+            .unexpected_port()
+            .or_else(|| options.engine.unexpected_port());
         let request = GatewayDeliverRequest {
             mode,
             idempotency_key: idempotency_key.map(str::to_owned),
@@ -132,7 +135,8 @@ impl ThreadSdk {
                 endpoints: options.engine.options().endpoints.clone(),
                 resolve: options.engine.options().resolve.clone(),
                 now: options.engine.options().now.clone(),
-            });
+            })
+            .with_unexpected_port(port);
             let result = deliver_through_book(&engine, request, SendClass::Local).await;
             match &options.same_device_wake {
                 Some(wake) => wake.after_send(result),

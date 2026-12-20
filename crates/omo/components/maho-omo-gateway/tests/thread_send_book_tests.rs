@@ -64,6 +64,7 @@ fn world() -> World {
         caller_reply_targets: Arc::new(Vec::new),
         caller_reply_senders: Arc::new(Vec::new),
         installed_engine_version: None,
+        on_unexpected: None,
     }));
     let sdk = ThreadSdk::new(ThreadSdkOptions {
         agent_dir: agent_dir.clone(),
