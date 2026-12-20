@@ -3,7 +3,7 @@
 //!
 //! senpi's `presenterBootstrap` / `mcpPresenterEnforcement` ride the request's presenter scope here
 //! (`mcp_presenter_bootstrap::with_presenter_launch`) instead of the options, because the enrollment channel is
-//! an owned stream that the one spawn it enrolls consumes; `_test` hooks are not ported.
+//! an owned stream that the one spawn it enrolls consumes; of senpi's `_test` hooks only `engine` is ported.
 use std::collections::HashMap;
 
 /// What an ensure may do to a host that is already running.
@@ -42,6 +42,9 @@ pub struct EnsureHostOptions {
     pub owner: bool,
     /// Maximum wait for an already-stopping generation; capped by the normal stop budget.
     pub stopping_timeout_ms: Option<u64>,
+    /// senpi `_test.engine`: this ensure's own build as the host decision sees it, so a test can be the newer client
+    /// of a real host. `None` is this build.
+    pub engine: Option<maho_core::engine_build_identity::EngineBuildIdentity>,
 }
 impl Default for EnsureHostOptions {
     fn default() -> Self {
@@ -57,6 +60,7 @@ impl Default for EnsureHostOptions {
             key_root: None,
             owner: false,
             stopping_timeout_ms: None,
+            engine: None,
         }
     }
 }

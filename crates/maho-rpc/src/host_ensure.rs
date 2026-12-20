@@ -895,11 +895,20 @@ async fn ensure_host_in_key_root(
             .as_deref(),
     );
     let generation = 0u64;
-    let build = maho_core::engine_build_identity::engine_build_identity().clone();
+    let build = options
+        .engine
+        .clone()
+        .unwrap_or_else(|| maho_core::engine_build_identity::engine_build_identity().clone());
     let launch_profile = crate::protocol_identity::launch_profile_from_core(
         crate::host_protocol_info::RpcLaunchProfileCore {
             extensions: options.extensions.clone(),
             multi_session: true,
+            // senpi `hostLaunchProfile`: the host this ensure would launch runs without discovery exactly when its
+            // args say so, and an isolated host is handed off only to an isolated candidate (senpi#8586).
+            no_extensions: options
+                .host_args
+                .iter()
+                .any(|arg| arg == "--no-extensions" || arg == "-ne"),
             session_runtime: crate::host_protocol_info::SessionRuntimeKind::InProcess,
         },
     )

@@ -186,11 +186,23 @@ fn profile_warning(
     if candidate.profile_id == running.profile_id {
         return None;
     }
+    if loosens_isolation(Some(candidate), Some(running)) {
+        return Some(HostDecisionWarning::ProfileMismatchAttached);
+    }
     Some(if covers(Some(candidate), Some(running)) {
         HostDecisionWarning::ProfileMismatchAttached
     } else {
         HostDecisionWarning::ProfileNarrowerAttached
     })
+}
+/// The candidate would discover extensions the running host excludes. A handoff to it would reopen every retained
+/// session of an isolated host with discovery on (senpi#8586), so it is never a handoff candidate.
+fn loosens_isolation(
+    candidate: Option<&RpcLaunchProfile>,
+    running: Option<&RpcLaunchProfile>,
+) -> bool {
+    running.is_some_and(|running| running.core.no_extensions)
+        && !candidate.is_some_and(|candidate| candidate.core.no_extensions)
 }
 fn newer(client: &HostDecisionClient, host: &HostProtocolInfo) -> bool {
     let Some(ordinal) = host.engine_ordinal else {
@@ -294,6 +306,7 @@ pub fn decide_host_action(
         };
     }
     if policy == HostDecisionPolicy::Upgrade
+        && !loosens_isolation(client.launch_profile.as_ref(), host.launch_profile.as_ref())
         && newer(client, host)
         && covers(client.launch_profile.as_ref(), host.launch_profile.as_ref())
     {
@@ -326,6 +339,9 @@ fn replaces_gone_install(client: &HostDecisionClient, host: &HostProtocolInfo) -
     if !crate::host_install::install_gone_replaces(host.install_present) {
         return false;
     }
+    if loosens_isolation(client.launch_profile.as_ref(), host.launch_profile.as_ref()) {
+        return false;
+    }
     let running = maho_core::engine_build_identity::engine_identity_of(
         host.engine_version.as_deref().unwrap_or_default(),
         ordinal,
@@ -346,6 +362,7 @@ mod tests {
             core: RpcLaunchProfileCore {
                 extensions: extensions.iter().map(|v| (*v).into()).collect(),
                 multi_session: true,
+                no_extensions: false,
                 session_runtime: SessionRuntimeKind::InProcess,
             },
         }
