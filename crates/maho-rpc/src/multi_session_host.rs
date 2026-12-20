@@ -14679,4 +14679,35 @@ mod dormant_tests {
             "the wake loaded the session, so the handle is known: {unload}"
         );
     }
+
+    // oh-my-openagent#16767: a rehost is neither the session's creation nor its last write.
+    #[tokio::test]
+    async fn lists_a_dormant_session_with_its_header_time_and_its_transcripts_modification_time() {
+        let mut scene = scene();
+        let created_at = "2026-12-05T10:00:00.000Z";
+        let updated_at = "2026-12-06T11:22:33.000Z";
+        let cwd = scene.cwd.clone();
+        let header = serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": ID,
+            "timestamp": created_at,
+            "cwd": cwd,
+        });
+        std::fs::write(scene.session.as_str(), format!("{header}\n")).expect("session header");
+        std::fs::File::options()
+            .write(true)
+            .open(scene.session.as_str())
+            .expect("open session")
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_796_556_153))
+            .expect("transcript modification time");
+        record_park(&scene, &scene.session.clone()).await;
+
+        let rows = list(&mut scene).await;
+        let found = listed(&rows, ID);
+        assert_eq!(found.len(), 1, "{rows:?}");
+        assert_eq!(found[0]["dormant"], true);
+        assert_eq!(found[0]["createdAt"], created_at);
+        assert_eq!(found[0]["updatedAt"], updated_at);
+    }
 }
