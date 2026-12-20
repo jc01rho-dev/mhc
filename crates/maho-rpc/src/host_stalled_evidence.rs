@@ -246,9 +246,14 @@ pub fn holder_generation_ended(holder: &HolderGeneration, env: &HashMap<String, 
 
 /// Whether the generation's host CHILD is running, from its own pid record; `None` when unrecorded.
 ///
+/// On Linux the identity is the `osStart` the supervisor recorded from its child handle (field 22, clock ticks since
+/// boot) against a fresh observation; a recorded wall time proves nothing there, because procps derives it through
+/// btime, which shifts with the wall clock (senpi#3067 L2). Elsewhere it is the recorded `processStartTime`.
+///
 /// A live pid whose start time cannot be compared (none recorded, or none readable now) is preserved - a starved
 /// probe on a live host must not read as dead - unless the generation's heartbeat has stopped: a killed
 /// generation's pid can be handed to an unrelated process, which would otherwise keep the generation alive.
+/// The preserving warning is written once per pid file and pid in this process.
 pub fn host_child_alive(
     generation: &HostGenerationPaths,
     mut log: impl FnMut(String),
@@ -262,16 +267,35 @@ pub fn host_child_alive(
     if !crate::host_reservations::process_is_live(pid) {
         return Some(false);
     }
-    let observed = crate::host_reservations::read_process_start_time(pid);
-    // An exited, unreaped child (state Z) is absent, read right after the identity snapshot (senpi#4119).
-    if !crate::host_reservations::process_is_running(pid) {
+    let same = if cfg!(target_os = "linux") {
+        let recorded = record
+            .get("osStart")
+            .and_then(Value::as_str)
+            .filter(|ticks| !ticks.is_empty() && ticks.bytes().all(|byte| byte.is_ascii_digit()));
+        match crate::host_child_observation::observe_process(pid) {
+            crate::host_child_observation::ProcessObservation::Gone => return Some(false),
+            crate::host_child_observation::ProcessObservation::Present { os_start, .. } => {
+                recorded.map(|recorded| recorded == os_start)
+            }
+            crate::host_child_observation::ProcessObservation::Unknown => None,
+        }
+    } else {
+        let observed = crate::host_reservations::read_process_start_time(pid);
+        // An exited, unreaped child (state Z) is absent, read right after the identity snapshot (senpi#4119).
+        if !crate::host_reservations::process_is_running(pid) {
+            return Some(false);
+        }
+        record
+            .get("processStartTime")
+            .and_then(Value::as_str)
+            .zip(observed.as_deref())
+            .map(|(recorded, observed)| recorded == observed)
+    };
+    if !crate::host_reservations::process_is_live(pid) {
         return Some(false);
     }
-    if let (Some(recorded), Some(observed)) = (
-        record.get("processStartTime").and_then(Value::as_str),
-        observed.as_deref(),
-    ) {
-        return Some(recorded == observed);
+    if let Some(same) = same {
+        return Some(same);
     }
     if generation_heartbeat_stopped(generation, now_ms()) {
         log(format!(
@@ -279,10 +303,24 @@ pub fn host_child_alive(
         ));
         return Some(false);
     }
-    log(format!(
-        "host child pid {pid} start time unreadable; preserving generation"
-    ));
+    if first_unknown_child(format!("{}:{pid}", generation.child_pid_file.display())) {
+        log(format!(
+            "host child pid {pid} start time unreadable; preserving generation"
+        ));
+    }
     Some(true)
+}
+
+/// The (pid file, pid) pairs this process already warned about, kept for its whole lifetime: a process-local
+/// diagnostic history, never liveness evidence (senpi#3067 L3).
+fn first_unknown_child(pair: String) -> bool {
+    static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    WARNED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(pair)
 }
 
 /// The supervisor's report that it is waiting out a stalled child before escalating; a caller with a deadline on
@@ -561,5 +599,110 @@ mod tests {
             Some(false)
         );
         assert!(logs[0].contains("heartbeat stopped; releasing generation"));
+    }
+
+    /// senpi#3067 L2: on Linux a child is the same process exactly when its boot-relative start ticks match; a
+    /// recorded wall time neither keeps a reused pid alive nor releases the same child.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_child_identity_is_its_start_ticks_never_a_wall_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let generation = generation_paths(&host_daemon_directory_paths(temp.path()), "g");
+        std::fs::create_dir_all(&generation.dir).unwrap();
+        let pid = std::process::id();
+        let crate::host_child_observation::ProcessObservation::Present { os_start, .. } =
+            crate::host_child_observation::observe_process(pid)
+        else {
+            panic!("this process is observable");
+        };
+        let record =
+            |value: Value| std::fs::write(&generation.child_pid_file, value.to_string()).unwrap();
+        record(
+            serde_json::json!({"pid":pid,"processStartTime":"2026-11-07T12:00:00.000Z","osStart":os_start}),
+        );
+        assert_eq!(host_child_alive(&generation, |_| {}), Some(true));
+        let reused = (os_start.parse::<u64>().unwrap() - 1).to_string();
+        record(serde_json::json!({"pid":pid,"processStartTime":os_start,"osStart":reused}));
+        assert_eq!(host_child_alive(&generation, |_| {}), Some(false));
+        // No ticks recorded (an older record) or malformed ones prove nothing: a fresh heartbeat preserves the child.
+        alive(&generation, &fresh());
+        record(serde_json::json!({"pid":pid,"processStartTime":"2026-11-07T11:00:00.000Z"}));
+        assert_eq!(host_child_alive(&generation, |_| {}), Some(true));
+        record(
+            serde_json::json!({"pid":pid,"processStartTime":"2026-11-07T11:00:00.000Z","osStart":"bad"}),
+        );
+        assert_eq!(host_child_alive(&generation, |_| {}), Some(true));
+    }
+
+    /// senpi#3067 L3: the unknown-child warning is written once per pid file and pid, however often or concurrently
+    /// the child is read, and the suppression never changes a liveness answer.
+    #[test]
+    fn an_unknown_live_child_is_logged_once_per_generation_and_pid() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = host_daemon_directory_paths(temp.path());
+        let pid = std::process::id();
+        let generation = generation_paths(&paths, "g1");
+        std::fs::create_dir_all(&generation.dir).unwrap();
+        std::fs::write(
+            &generation.child_pid_file,
+            serde_json::json!({"pid":pid}).to_string(),
+        )
+        .unwrap();
+        let logs = std::sync::Mutex::new(Vec::new());
+        let read = |generation: &HostGenerationPaths| {
+            host_child_alive(generation, |message| logs.lock().unwrap().push(message))
+        };
+        let answers: Vec<Option<bool>> = std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..3).map(|_| scope.spawn(|| read(&generation))).collect();
+            readers
+                .into_iter()
+                .map(|reader| reader.join().unwrap())
+                .collect()
+        });
+        assert_eq!(answers, vec![Some(true); 3]);
+        assert_eq!(read(&generation_paths(&paths, "g1")), Some(true));
+        assert_eq!(logs.lock().unwrap().len(), 1);
+        let next = generation_paths(&paths, "g2");
+        std::fs::create_dir_all(&next.dir).unwrap();
+        std::fs::write(
+            &next.child_pid_file,
+            serde_json::json!({"pid":pid}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(read(&next), Some(true));
+        assert_eq!(logs.lock().unwrap().len(), 2);
+        std::fs::write(
+            &generation.child_pid_file,
+            serde_json::json!({"pid":u32::MAX}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(read(&generation), Some(false));
+        assert_eq!(logs.lock().unwrap().len(), 2);
+    }
+
+    /// senpi#3067 L3: the history keeps every pair, so the first warning stays suppressed after more distinct pairs
+    /// than the 1,024 it once held.
+    #[test]
+    fn an_unknown_child_warning_stays_suppressed_after_1025_other_pairs() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = host_daemon_directory_paths(temp.path());
+        let pid = std::process::id();
+        let mut logs = 0_usize;
+        let mut read = |name: &str| {
+            let generation = generation_paths(&paths, name);
+            std::fs::create_dir_all(&generation.dir).unwrap();
+            std::fs::write(
+                &generation.child_pid_file,
+                serde_json::json!({"pid":pid}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(host_child_alive(&generation, |_| logs += 1), Some(true));
+        };
+        read("g0");
+        for index in 1..=1_025 {
+            read(&format!("g{index}"));
+        }
+        read("g0");
+        assert_eq!(logs, 1_026);
     }
 }
