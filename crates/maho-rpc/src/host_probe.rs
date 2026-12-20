@@ -521,9 +521,10 @@ pub async fn authenticated_host_socket(
     if let Some(code) = socket_auth::pre_admission_refusal(&info) {
         return Err(Box::new(match code {
             "auth_required" => socket_auth::auth_required_error(endpoint),
-            socket_auth::RPC_HOST_OVERLOADED => {
-                socket_auth::host_overloaded_error(endpoint, socket_auth::retry_after_ms(&info["errorData"]))
-            }
+            socket_auth::RPC_HOST_OVERLOADED => socket_auth::host_overloaded_error(
+                endpoint,
+                socket_auth::retry_after_ms(&info["errorData"]),
+            ),
             socket_auth::RPC_HOST_UNAVAILABLE => socket_auth::host_unavailable_error(
                 endpoint,
                 info["error"].as_str().unwrap_or(code),
@@ -534,7 +535,6 @@ pub async fn authenticated_host_socket(
                 socket_auth::retry_after_ms(&info["errorData"]),
             ),
         }));
-    }
     }
     if let Some(auth) = info.get("data").and_then(|data| data.get("auth")) {
         let launch = auth["launch_id"]
