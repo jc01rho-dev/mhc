@@ -191,7 +191,7 @@ impl ExternalAdmission {
             .ledger
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !ledger.pending.is_empty() {
+        if ledger.pending.values().any(|lane| !lane.is_empty()) {
             return true;
         }
         ledger.restored.values().any(|owned| owned())
