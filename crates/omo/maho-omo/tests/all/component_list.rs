@@ -88,6 +88,57 @@ fn a_missing_slot_is_an_explicit_error_not_a_short_list() {
     assert!(try_omo_components(Some(slot("task")), Some(slot("memory")), &options()).is_ok());
 }
 
+/// Regression: the production list used to bind onboarding's failure log to
+/// `maho_core::config::get_agent_dir()`, the process-global agent dir, so a composition mounted
+/// with an injected agent dir wrote failures to the wrong place (the real home in tests).
+#[test]
+fn an_injected_agent_dir_receives_onboarding_registration_failures() {
+    let dir = tempfile::tempdir().expect("isolated agent dir");
+    let agent_dir = dir.path().join("custom-agent");
+    let options = OmoComponentOptions {
+        skills_root: dir.path().join("omo-skills"),
+        agent_dir: agent_dir.clone(),
+        state_dir: dir.path().join("omo-state"),
+        env: std::collections::BTreeMap::new(),
+        facts_read_only_bootstrap: false,
+        thread_host: Default::default(),
+    };
+    let onboarding = omo_components(slot("task"), slot("memory"), &options)
+        .into_iter()
+        .find(|component| component.name == "onboarding")
+        .expect("the onboarding component is in the list");
+    let provisioning = maho_omo::ProvisioningOptions {
+        env: Some(std::sync::Arc::new(|name: &str| {
+            (name == "PYTHONPYCACHEPREFIX").then(|| "/unused".to_owned())
+        })),
+        ..Default::default()
+    };
+    let extension = OmoExtension::with_options(
+        vec![onboarding],
+        manual_runtime_options(std::sync::Arc::new(RecordingLogger::new())),
+        provisioning,
+    );
+    let mut api = new_api();
+    // given the composition registered once on this api
+    extension.register(&mut api);
+    assert!(!agent_dir.join("logs").join("session.log").exists());
+    // when it registers again, its onboarding RPC handlers are refused as duplicates
+    extension.register(&mut api);
+    // then the injected agent dir receives the record
+    let text = std::fs::read_to_string(agent_dir.join("logs").join("session.log"))
+        .expect("the injected agent dir received the onboarding failure record");
+    let record: serde_json::Value =
+        serde_json::from_str(text.lines().next().expect("one line")).expect("record is json");
+    assert_eq!(record["level"], "warn");
+    assert_eq!(record["event"], "onboarding");
+    assert_eq!(record["action"], "register");
+    assert!(
+        record["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("already registered"))
+    );
+}
+
 #[test]
 fn every_registered_component_has_a_distinct_name() {
     let components = omo_components(slot("task"), slot("memory"), &options());
@@ -133,6 +184,7 @@ pub(crate) fn the_registered_loop_component_never_reports_itself_inactive() {
     // component still runs and never reports itself inactive through the shared runtime logger.
     let loop_options = OmoComponentOptions {
         skills_root: std::env::temp_dir().join("omo-skills"),
+        agent_dir: std::env::temp_dir().join("omo-agent"),
         state_dir: std::env::temp_dir().join("omo-state"),
         env: std::collections::BTreeMap::new(),
         facts_read_only_bootstrap: false,

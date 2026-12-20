@@ -97,6 +97,7 @@ impl OmoMount {
             memory,
             &maho_omo::OmoComponentOptions {
                 skills_root,
+                agent_dir: agent_dir.to_path_buf(),
                 state_dir,
                 facts_read_only_bootstrap: environment
                     .get("MAHO_FACTS_READ_ONLY_BOOTSTRAP")

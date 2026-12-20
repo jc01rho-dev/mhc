@@ -57,6 +57,10 @@ fn skills_root_from(env_root: Option<String>) -> PathBuf {
 #[derive(Clone)]
 pub struct OmoComponentOptions {
     pub skills_root: PathBuf,
+    /// The engine agent dir this composition belongs to: the host that mounts the session injects
+    /// it, and session-log records without a session context go to `<agent_dir>/logs/session.log`.
+    /// The default resolves it from `env`.
+    pub agent_dir: PathBuf,
     pub state_dir: PathBuf,
     pub env: BTreeMap<String, String>,
     pub facts_read_only_bootstrap: bool,
@@ -74,6 +78,7 @@ impl Default for OmoComponentOptions {
             .collect();
         Self {
             skills_root: builtin_skills_root(),
+            agent_dir: maho_omo_telemetry::product_identity::get_omo_agent_dir(&telemetry_env),
             state_dir: maho_omo_telemetry::product_identity::get_omo_native_state_dir(
                 &telemetry_env,
             ),
@@ -277,6 +282,10 @@ pub fn omo_components(
             }
         },
     ));
+    // Registration has no session context yet, so the injected agent dir is the owner; event
+    // handlers pass the live session's own `ctx.agent_dir` to the same sink.
+    let onboarding_log =
+        maho_omo_onboarding::component::session_log_sink(Some(options.agent_dir.clone()));
     components.push(component(
         "onboarding",
         maho_omo_onboarding::OnboardingComponent {
@@ -287,7 +296,7 @@ pub fn omo_components(
             applier: Some(std::sync::Arc::new(
                 crate::onboarding_memory_applier::PublishedMemoryFactsApplier,
             )),
-            log: Some(maho_omo_onboarding::component::engine_session_log_sink()),
+            log: Some(std::sync::Arc::clone(&onboarding_log)),
             ..Default::default()
         }),
     ));
@@ -299,7 +308,7 @@ pub fn omo_components(
         "onboarding-scan",
         maho_omo_onboarding::scan_component::OnboardingScanComponent::new(
             maho_omo_onboarding::scan_component::OnboardingScanComponentDependencies {
-                log: Some(maho_omo_onboarding::component::engine_session_log_sink()),
+                log: Some(onboarding_log),
                 ..Default::default()
             },
         ),

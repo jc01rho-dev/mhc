@@ -32,8 +32,23 @@ pub fn component_options(
     cwd: &Path,
     env: &std::collections::BTreeMap<String, String>,
 ) -> maho_omo::OmoComponentOptions {
+    let home = env
+        .get("HOME")
+        .filter(|home| !home.is_empty())
+        .cloned()
+        .unwrap_or_else(maho_core::config::home_dir);
+    let env_map: std::collections::HashMap<String, String> = env
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let agent_dir = std::path::PathBuf::from(maho_core::config::get_agent_dir_with(
+        &cwd.to_string_lossy(),
+        &home,
+        &env_map,
+    ));
     maho_omo::OmoComponentOptions {
         skills_root: maho_omo::builtin_skills_root(),
+        agent_dir,
         state_dir: cwd.join(".omo"),
         facts_read_only_bootstrap: env
             .get("MAHO_FACTS_READ_ONLY_BOOTSTRAP")

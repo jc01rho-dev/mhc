@@ -292,6 +292,7 @@ impl Extension for OnboardingScanComponent {
         if let Err(error) = self.register_rpc(api) {
             report_failure(
                 self.dependencies.log.as_ref(),
+                None,
                 "register",
                 &format!("scan: {}", error.message),
             );
@@ -670,7 +671,9 @@ mod tests {
         let records: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
         let sink = Arc::clone(&records);
         let log: OnboardingLog = Arc::new(
-            move |event: &str, record: &serde_json::Map<String, Value>| {
+            move |_agent_dir: Option<&std::path::Path>,
+                  event: &str,
+                  record: &serde_json::Map<String, Value>| {
                 sink.lock()
                     .expect("records")
                     .push((event.to_owned(), Value::Object(record.clone())));
