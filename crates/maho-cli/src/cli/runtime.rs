@@ -1407,6 +1407,9 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
     drop(process_lifetime);
     // senpi's endpoint `process.once("exit", unregisterTuiEndpointSync)`: nothing is left registered.
     maho_interactive::session_control_lifecycle::unregister_endpoints_at_exit();
+    // omo `process.once("exit", killChild)`: a memory catalog probe never outlives the host.
+    #[cfg(feature = "omo")]
+    maho_omo_memory::worker::model_preflight::kill_catalog_probes_at_exit();
     if let Some(code) = signal_code {
         std::process::exit(code);
     }
