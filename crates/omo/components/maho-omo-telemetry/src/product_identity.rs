@@ -197,7 +197,10 @@ pub fn mask_provider_and_model(provider: &str, model: &str) -> (String, String) 
 }
 
 /// Schema version shared by every native client.
-pub const OMO_NATIVE_SCHEMA_VERSION: u32 = 4;
+///
+/// v5: the collector path carries what the direct PostHog rows carry — the client's own PostHog property
+/// names, the provider and account lists, `utc_offset_minutes` and the wave-size buckets.
+pub const OMO_NATIVE_SCHEMA_VERSION: u32 = 5;
 
 const INSTALL_ID_FILE_NAME: &str = "install-id";
 
@@ -709,6 +712,10 @@ mod identity_tests {
             .join(":");
         assert_eq!(widest.len(), 39);
         assert!(widest.len() <= 64);
+    }
+    #[test]
+    fn schema_version_is_five() {
+        assert_eq!(OMO_NATIVE_SCHEMA_VERSION, 5);
     }
     #[test]
     fn static_allowlists_unique() {

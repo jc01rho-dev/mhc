@@ -352,6 +352,35 @@ pub fn read_time_zone(provider: Option<&(dyn Fn() -> String + Send + Sync)>) -> 
     (!zone.is_empty() && zone.len() <= 64).then(|| zone.to_string())
 }
 
+/// The local clock's offset from UTC in minutes, east-positive: `-new Date().getTimezoneOffset()`.
+fn local_utc_offset_minutes() -> Option<f64> {
+    let zone = chrono::Local::now().format("%:z").to_string();
+    if !zone.is_ascii() || zone.len() != 6 || zone.as_bytes()[3] != b':' {
+        return None;
+    }
+    let sign = match zone.as_bytes()[0] {
+        b'-' => -1,
+        b'+' => 1,
+        _ => return None,
+    };
+    let hours: i64 = zone[1..3].parse().ok()?;
+    let minutes: i64 = zone[4..6].parse().ok()?;
+    Some((sign * (hours * 60 + minutes)) as f64)
+}
+
+/// Real offsets run from UTC-12:00 to UTC+14:00; anything else (a broken clock) ships nothing.
+pub fn read_utc_offset_minutes(provider: Option<&(dyn Fn() -> f64 + Send + Sync)>) -> Option<i64> {
+    let minutes = match provider {
+        Some(provider) => provider(),
+        None => local_utc_offset_minutes().unwrap_or(f64::NAN),
+    };
+    if minutes.is_finite() && minutes.fract() == 0.0 && (-720.0..=840.0).contains(&minutes) {
+        Some(minutes as i64)
+    } else {
+        None
+    }
+}
+
 pub struct StartNativeSessionInput<'a> {
     pub options: &'a SenpiTelemetryOptions,
     pub session_id: &'a str,
@@ -458,6 +487,7 @@ pub fn start_native_session(
         read_connected_accounts(input.agent_dir, &env, EngineTables::load().as_ref());
     let reason = session_reason(input.payload);
     let timezone = read_time_zone(options.time_zone.as_deref());
+    let utc_offset = read_utc_offset_minutes(options.utc_offset_minutes.as_deref());
     let mut properties = serde_json::Map::from_iter([
         ("$session_id".into(), json!(hash)),
         ("$os".into(), json!(os.platform())),
@@ -482,6 +512,9 @@ pub fn start_native_session(
     ]);
     if let Some(timezone) = timezone {
         properties.insert("timezone".into(), json!(timezone));
+    }
+    if let Some(utc_offset) = utc_offset {
+        properties.insert("utc_offset_minutes".into(), json!(utc_offset));
     }
     if let Some(default_provider) = inventory.default_provider {
         properties.insert("default_provider".into(), json!(default_provider));
@@ -722,6 +755,21 @@ mod tests {
         );
         assert_eq!(read_time_zone(Some(&|| String::new())), None);
         assert_eq!(read_time_zone(Some(&|| "x".repeat(65))), None);
+    }
+
+    #[test]
+    fn utc_offset_accepts_only_an_integer_inside_the_real_range() {
+        assert_eq!(read_utc_offset_minutes(Some(&|| 540.0)), Some(540));
+        assert_eq!(read_utc_offset_minutes(Some(&|| -720.0)), Some(-720));
+        assert_eq!(read_utc_offset_minutes(Some(&|| 840.0)), Some(840));
+        for bogus in [841.0, -721.0, 540.5, f64::NAN, f64::INFINITY] {
+            assert_eq!(read_utc_offset_minutes(Some(&|| bogus)), None, "{bogus}");
+        }
+        // The local clock always answers inside the real range, or not at all.
+        assert!(matches!(
+            read_utc_offset_minutes(None),
+            None | Some(-720..=840)
+        ));
     }
 
     #[test]

@@ -1817,7 +1817,7 @@ mod tests {
             assert_eq!(message.properties["install_hash"], message.distinct_id);
             assert!(!message.properties.contains_key("install_id"));
             assert!(!message.properties.contains_key("machine_hash"));
-            assert_eq!(message.properties["schema_version"], 4);
+            assert_eq!(message.properties["schema_version"], 5);
             assert!(
                 !serde_json::to_string(&message.properties)
                     .unwrap()
@@ -1869,6 +1869,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let (mut component, messages) = component(t.path());
         component.options.time_zone = Some(Arc::new(|| "Asia/Seoul".into()));
+        component.options.utc_offset_minutes = Some(Arc::new(|| 540.0));
         let mut api = api();
         component.register(&mut api);
         let ctx = context(t.path(), "zoned");
@@ -1879,6 +1880,7 @@ mod tests {
         dispatch(&api, resume, &ctx).await;
         let started = session_started(&messages);
         assert_eq!(started["timezone"], "Asia/Seoul");
+        assert_eq!(started["utc_offset_minutes"], 540);
         let configs = events(&messages, "category_config");
         assert_eq!(configs.len(), 1);
         assert_eq!(configs[0].properties["$session_id"], started["$session_id"]);
