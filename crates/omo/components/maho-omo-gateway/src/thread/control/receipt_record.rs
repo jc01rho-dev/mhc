@@ -591,4 +591,33 @@ mod tests {
         );
         assert_eq!(parse_thread_link_url("omo-thread://v1/bad%2"), None);
     }
+
+    #[test]
+    fn error_json_keeps_refusal_template_provenance_for_receipt_replay() {
+        let mut slots = Slots::new();
+        slots.insert("device".to_owned(), "b".to_owned());
+        slots.insert("reason".to_owned(), "route_unlisted".to_owned());
+        let first = crate::thread::control::operations::error_json(
+            crate::thread::control::refusal_texts::refusal(
+                "control.relay_open_unreachable",
+                &slots,
+                Some(json!({ "device": "b", "reason": "route_unlisted", "created": false })),
+            ),
+        );
+        let input = json!({
+            "device": "studio",
+            "name": "remote-lane",
+            "prompt": "go",
+            "idempotency_key": "unrouted-1",
+        });
+        let record = encode_result("thread_create", &first, &input);
+        assert_eq!(
+            record["error"]["template"],
+            "control.relay_open_unreachable"
+        );
+        let again = decode_result(&record, &input);
+        let mut expected = first;
+        strip_provenance(&mut expected);
+        assert_eq!(again, expected);
+    }
 }

@@ -73,22 +73,19 @@ pub fn transport_failure(message: &str, on_unexpected: Option<&UnexpectedPort>) 
 /// A control body's answer: its result, its typed refusal as data, or its transport failure mapped. A surface with no
 /// logger port records an unexpected failure nowhere; [`finish_in`] hands it to the tools' port.
 pub fn finish(result: ControlResult<Value>) -> Value {
+    finish_reported(result, None)
+}
+
+/// [`finish`], an unexpected failure reaching `options.on_unexpected` (the engine's local log).
+pub fn finish_in(options: &ThreadToolsOptions, result: ControlResult<Value>) -> Value {
+    finish_reported(result, options.on_unexpected.as_ref())
+}
+
+fn finish_reported(result: ControlResult<Value>, on_unexpected: Option<&UnexpectedPort>) -> Value {
     match result {
         Ok(value) => value,
         Err(ControlError::Refused(failure)) => error_json(*failure),
-        Err(ControlError::Transport(message)) => transport_failure(&message, None),
-    }
-}
-
-/// [`finish`], an unexpected failure reaching `options.on_unexpected` (the engine's local log), and any templated
-/// refusal keeping its provenance for `ToolReceipts` to record and strip before leaving.
-pub fn finish_in(options: &ThreadToolsOptions, result: ControlResult<Value>) -> Value {
-    match result {
-        Ok(value) => value,
-        Err(ControlError::Refused(failure)) => super::control::refusal_texts::error_value(*failure),
-        Err(ControlError::Transport(message)) => {
-            transport_failure(&message, options.on_unexpected.as_ref())
-        }
+        Err(ControlError::Transport(message)) => transport_failure(&message, on_unexpected),
     }
 }
 
