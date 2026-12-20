@@ -14,6 +14,7 @@ use crate::manager::execution_mode::ExecutionMode;
 use crate::manager::isolation_wiring::IsolationSettings;
 use crate::runners::RunnerFailure;
 use crate::runners::in_process::shared_tool_filter::ChildToolRef;
+use crate::senpi::catalog_refresh::RefreshableModelCatalog;
 use crate::state::{IsolationMergeMode, ResolvedModelRecord, TaskRecord, TaskStatus};
 use crate::steering::DestructionPort;
 
@@ -206,6 +207,12 @@ impl PlanResolutionError {
 pub type ChildPlanner = Arc<
     dyn Fn(&ManagerStartSpec) -> Result<ResolvedChildPlan, Box<PlanResolutionError>> + Send + Sync,
 >;
+
+/// The live registry's refreshable catalog, read per spawn. A plan refused as `model_unavailable`
+/// is re-planned once after one forced catalog refresh, so a stale extension catalog never refuses
+/// a model its provider already serves (omo #16731). `None` disables the recheck.
+pub type ModelCatalogResolver =
+    Arc<dyn Fn() -> Option<Arc<dyn RefreshableModelCatalog>> + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartedTask {
@@ -424,6 +431,8 @@ pub struct TaskManagerOptions {
     pub store: crate::store::TaskRecordStore,
     pub runners: ManagedRunners,
     pub planner: ChildPlanner,
+    /// Optional live-catalog refresh seam for the `model_unavailable` one-refresh recheck.
+    pub model_catalog: Option<ModelCatalogResolver>,
     pub config: ManagerConfig,
     pub cwd: String,
     pub now: Option<Clock>,
@@ -469,6 +478,7 @@ impl TaskManagerOptions {
             store,
             runners,
             planner,
+            model_catalog: None,
             config: ManagerConfig::default(),
             cwd: cwd.into(),
             now: None,
