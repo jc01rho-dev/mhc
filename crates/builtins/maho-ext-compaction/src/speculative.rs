@@ -133,6 +133,13 @@ impl std::fmt::Display for SummaryGenerationError {
                     .as_deref()
                     .unwrap_or("Compaction summary request failed"),
             ),
+            Self::Stream(crate::speculative_summary::SummaryStreamError::IdleTimeout) => formatter.write_str(
+                "Summarization stream stalled: no provider events; treating the request as dead",
+            ),
+            Self::Stream(crate::speculative_summary::SummaryStreamError::DurationBudget) => formatter
+                .write_str(
+                    "Summarization stream exceeded its wall-clock budget; treating the request as too slow to keep the session waiting",
+                ),
             Self::Stream(error) => write!(formatter, "{error:?}"),
             Self::Overflow(error) => write!(formatter, "{error:?}"),
             Self::TotalBudget => formatter.write_str("summarization total budget exhausted"),
