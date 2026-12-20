@@ -1,10 +1,14 @@
 use std::sync::{Arc, Mutex};
 
 use maho_ai::api::openai_completions::{ConvertCompletionsMessagesOptions, convert_messages};
-use maho_ai::types::{AssistantMessageEvent, SimpleStreamOptions, StopReason, ThinkingLevel};
+use maho_ai::types::{
+    AssistantMessageEvent, ModelThinkingLevel, SimpleStreamOptions, StopReason, ThinkingLevel,
+    ThinkingLevelMap,
+};
 use serde_json::{Value, json};
 
 use super::harness::*;
+use crate::support::catalog_model::catalog_model_where;
 
 fn base_model(overrides: &[(&str, Value)]) -> maho_ai::types::Model {
     let mut model = catalog_model("openai", "gpt-4o-mini");
@@ -15,6 +19,75 @@ fn base_model(overrides: &[(&str, Value)]) -> maho_ai::types::Model {
         value[key] = override_value.clone();
     }
     serde_json::from_value(value).expect("model")
+}
+
+fn compat_value<'a>(model: &'a maho_ai::types::Model, key: &str) -> Option<&'a Value> {
+    model.compat.as_ref().and_then(|compat| compat.0.get(key))
+}
+
+fn ladder(model: &maho_ai::types::Model, level: ModelThinkingLevel) -> Option<&str> {
+    model.thinking_level_map.as_ref()?.get(&level)?.as_deref()
+}
+
+/// A full thinking-level map in `off, minimal, low, medium, high, xhigh, max` order.
+fn ladder_map(values: [Option<&str>; 7]) -> ThinkingLevelMap {
+    [
+        ModelThinkingLevel::Off,
+        ModelThinkingLevel::Minimal,
+        ModelThinkingLevel::Low,
+        ModelThinkingLevel::Medium,
+        ModelThinkingLevel::High,
+        ModelThinkingLevel::Xhigh,
+        ModelThinkingLevel::Max,
+    ]
+    .into_iter()
+    .zip(values.map(|value| value.map(str::to_owned)))
+    .collect()
+}
+
+/// senpi `groqReasoningModel`.
+fn groq_reasoning_model() -> maho_ai::types::Model {
+    catalog_model_where(
+        "groq",
+        "openai-completions",
+        |model| {
+            model.reasoning
+                && compat_value(model, "supportsStrictMode") == Some(&json!(true))
+                && ladder(model, ModelThinkingLevel::Medium) == Some("medium")
+        },
+        "strict-mode reasoning model that maps medium",
+    )
+}
+
+/// senpi `zaiGlm52Model`: the catalog retired GLM-5.2, but its id and ladder (off as none, high,
+/// max) are still served, and a current zai row with the same compat carries both. The id matters
+/// because GLM-5.3 ids always enable thinking.
+fn zai_glm_5_2_model() -> maho_ai::types::Model {
+    let mut model = catalog_model_where("zai", "openai-completions", |_| true, "current model");
+    model.id = "glm-5.2".to_owned();
+    model.name = "GLM-5.2".to_owned();
+    model.thinking_level_map = Some(ladder_map([
+        Some("none"),
+        None,
+        None,
+        None,
+        Some("high"),
+        None,
+        Some("max"),
+    ]));
+    model
+}
+
+/// senpi `openCodeGoReasoningModel`.
+fn open_code_go_reasoning_model() -> maho_ai::types::Model {
+    catalog_model_where(
+        "opencode-go",
+        "openai-completions",
+        |model| {
+            model.reasoning && compat_value(model, "maxTokensField") == Some(&json!("max_tokens"))
+        },
+        "reasoning model on max_tokens",
+    )
 }
 
 fn payload_capture(
@@ -173,7 +246,17 @@ async fn omits_strict_when_compat_disables_strict_mode() {
 
 #[tokio::test]
 async fn maps_groq_qwen_reasoning_levels_to_default_reasoning_effort() {
-    let model = catalog_model("groq", "qwen/qwen3.6-27b");
+    // A Groq model whose map sends "default" for its only reasoning tier (Qwen3.6 27B's metadata).
+    let mut model = groq_reasoning_model();
+    model.thinking_level_map = Some(ladder_map([
+        Some("none"),
+        None,
+        None,
+        None,
+        Some("default"),
+        None,
+        None,
+    ]));
     let payload = capture_simple(&model, Some(ThinkingLevel::Medium), None, None).await;
 
     assert_eq!(
@@ -195,7 +278,7 @@ async fn keeps_normal_reasoning_effort_for_groq_models_without_compat_mapping() 
 
 #[tokio::test]
 async fn enables_tool_stream_for_supported_z_ai_models_with_tools() {
-    let model = catalog_model("zai", "glm-5.2");
+    let model = zai_glm_5_2_model();
     let payload = capture_simple(&model, None, Some(vec![ping_tool()]), None).await;
 
     assert_eq!(payload.get("tool_stream"), Some(&json!(true)));
@@ -239,7 +322,7 @@ async fn does_not_send_disabled_thinking_for_glm_5_3_when_reasoning_is_off_throu
 
 #[tokio::test]
 async fn maps_z_ai_glm_5_2_thinking_levels_to_reasoning_effort() {
-    let model = catalog_model("zai", "glm-5.2");
+    let model = zai_glm_5_2_model();
     let cases = [
         (ThinkingLevel::Low, "high"),
         (ThinkingLevel::Medium, "high"),
@@ -262,7 +345,7 @@ async fn maps_z_ai_glm_5_2_thinking_levels_to_reasoning_effort() {
 
 #[tokio::test]
 async fn preserves_z_ai_thinking_when_replaying_reasoning_content() {
-    let model = catalog_model("zai", "glm-5.2");
+    let model = zai_glm_5_2_model();
     let mut replayed = assistant(
         vec![
             thinking_block("prior reasoning", Some("reasoning_content")),
@@ -328,7 +411,7 @@ async fn preserves_z_ai_thinking_when_replaying_reasoning_content() {
 
 #[tokio::test]
 async fn omits_z_ai_glm_5_2_reasoning_effort_when_thinking_is_off() {
-    let model = catalog_model("zai", "glm-5.2");
+    let model = zai_glm_5_2_model();
     let payload = capture_simple(&model, None, None, None).await;
 
     assert_eq!(
@@ -340,7 +423,7 @@ async fn omits_z_ai_glm_5_2_reasoning_effort_when_thinking_is_off() {
 
 #[tokio::test]
 async fn honors_z_ai_compat_override_that_disables_tool_stream() {
-    let mut model = catalog_model("zai", "glm-5.2");
+    let mut model = zai_glm_5_2_model();
     let mut compat = model.compat.clone().unwrap_or_default().0;
     compat.remove("zaiToolStream");
     model.compat = Some(maho_ai::model::ModelCompat(compat));
@@ -351,7 +434,7 @@ async fn honors_z_ai_compat_override_that_disables_tool_stream() {
 
 #[tokio::test]
 async fn respects_explicit_z_ai_tool_stream_compat_override() {
-    let mut model = catalog_model("zai", "glm-5.2");
+    let mut model = zai_glm_5_2_model();
     let mut compat = model.compat.clone().unwrap_or_default().0;
     compat.insert("zaiToolStream".to_owned(), json!(true));
     model.compat = Some(maho_ai::model::ModelCompat(compat));
@@ -362,7 +445,7 @@ async fn respects_explicit_z_ai_tool_stream_compat_override() {
 
 #[tokio::test]
 async fn omits_tool_stream_when_no_tools_are_provided() {
-    let model = catalog_model("zai", "glm-5.2");
+    let model = zai_glm_5_2_model();
     let payload = capture_simple(&model, None, None, None).await;
 
     assert_eq!(payload.get("tool_stream"), None);
@@ -370,7 +453,7 @@ async fn omits_tool_stream_when_no_tools_are_provided() {
 
 #[tokio::test]
 async fn maps_non_standard_provider_finish_reason_values_to_stop_reason_error() {
-    let model = catalog_model("zai", "glm-5.2");
+    let model = zai_glm_5_2_model();
     let transport = ScriptedTransport::success([
         json!({ "choices": [{ "delta": { "content": "partial" }, "finish_reason": null }] }),
         json!({
@@ -684,7 +767,7 @@ async fn replays_xiaomi_mi_mo_assistant_tool_calls_with_empty_reasoning_content_
 
 #[tokio::test]
 async fn normalizes_open_code_go_reasoning_deltas_to_reasoning_content_for_replay() {
-    let mut model = catalog_model("opencode-go", "kimi-k2.7-code");
+    let mut model = open_code_go_reasoning_model();
     model.compat = None;
     let transport = ScriptedTransport::success([json!({
         "id": "chatcmpl-opencode-go-reasoning",
@@ -736,7 +819,7 @@ async fn keeps_non_open_code_go_reasoning_deltas_on_the_original_reasoning_field
 
 #[tokio::test]
 async fn replays_open_code_go_reasoning_thinking_blocks_as_reasoning_content() {
-    let mut model = catalog_model("opencode-go", "kimi-k2.7-code");
+    let mut model = open_code_go_reasoning_model();
     model.compat = None;
     model.api = "openai-completions".to_owned();
     let mut replayed = assistant(
@@ -749,7 +832,7 @@ async fn replays_open_code_go_reasoning_thinking_blocks_as_reasoning_content() {
     if let maho_ai::types::Message::Assistant(assistant) = &mut replayed {
         let assistant = std::sync::Arc::make_mut(assistant);
         assistant.provider = "opencode-go".to_owned();
-        assistant.model = "kimi-k2.7-code".to_owned();
+        assistant.model = model.id.clone();
     }
     let resolved = maho_ai::api::openai_completions::get_compat(&model);
     let messages = convert_messages(
@@ -1066,8 +1149,11 @@ async fn omits_ant_ling_reasoning_for_unmapped_direct_reasoning_efforts_and_non_
 
 #[tokio::test]
 async fn sends_max_tokens_for_open_code_completions_models() {
-    for (provider, id) in [("opencode-go", "kimi-k2.7-code"), ("opencode", "kimi-k2.6")] {
-        let model = catalog_model(provider, id);
+    for model in [
+        open_code_go_reasoning_model(),
+        catalog_model("opencode", "kimi-k2.6"),
+    ] {
+        let (provider, id) = (&model.provider, &model.id);
         assert_eq!(
             model
                 .compat
@@ -1182,8 +1268,16 @@ async fn sends_max_tokens_for_built_in_and_custom_deep_seek_api_models() {
 
 #[tokio::test]
 async fn sends_max_tokens_for_z_ai_completions_models() {
-    for id in ["glm-5-turbo", "glm-5.2", "glm-5.3"] {
-        let model = catalog_model("zai", id);
+    let cases: Vec<maho_ai::types::Model> =
+        maho_ai::models_generated::get_builtin_provider_models("zai")
+            .expect("zai models")
+            .into_iter()
+            .filter(|model| model.api == "openai-completions")
+            .cloned()
+            .collect();
+    assert!(!cases.is_empty());
+    for model in cases {
+        let id = model.id.clone();
         assert_eq!(
             model
                 .compat

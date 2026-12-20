@@ -6,7 +6,7 @@ senpi	2ab543f952	2026-12-20	n/a	-	docs(changes): add fragment for #8989	기계 �
 senpi	0d47717623	2026-12-20	port	maho-ext-host	fix(extensions): drop stale-context errors from retired runner handlers	포크 runner는 report/emit_error로 핸들러 오류를 은퇴 여부와 무관하게 보고해, 은퇴 러너의 stale context 오류만 버리고 진짜 실패는 남기는 #3149 필터가 없음
 senpi	9210f6596e	2026-12-20	port	maho-tools	fix(coding-agent): fall back to rg on native grep ABI mismatch (#3532)	ABI 상수 "2"가 native_loader와 vendor/maho-grep에 중복 정의돼 어긋나면 auto에서도 모든 grep이 에러; 경고 후 rg 폴백·native만 거부하는 동작이 포크에 없음
 senpi	71f4c8e334	2026-12-20	n/a	-	fix(ai): attach catalog refresh fragment	기계 선분류: 문서·CI·변경 조각·락파일 전용
-senpi	48b508ad13	2026-12-20	port	maho-ai	fix(ai): refresh the OpenGateway model catalog [skip ci]	재판정(catalog): tools/golden/pin.mjs SENPI_CATALOG_PIN=47333c26 기준 models.json에 미반영; 카탈로그 재생성 필요
+senpi	48b508ad13	2026-12-20	ported	maho-ai	fix(ai): refresh the OpenGateway model catalog [skip ci]	ported: SENPI_CATALOG_PIN 7c2bffbac4(v2026.12.20)로 models.json 재생성(docs/senpi-sync/v2026.12.20/catalog.md)
 senpi	435574099c	2026-12-19	n/a	-	Add [Unreleased] section for next cycle	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	b0cc24dec5	2026-12-19	n/a	-	release: v2026.12.19-12	기계 선분류: 릴리스 버전 커밋
 senpi	e09cc834f6	2026-12-19	port	maho-machine-ops	fix(machine-ops): files.glob walks an absolute pattern from its fixed base with or without a scope root	포크 glob은 ctx.scope.root가 있을 때만 절대/.. 패턴을 split_glob_base로 분리; root 없으면 절대 패턴 고정 base walk 누락
@@ -47,7 +47,7 @@ senpi	393e5657db	2026-12-19	n/a	-	docs: record the subscription SDK compatibilit
 senpi	2c9124393b	2026-12-19	n/a	-	fix(deps): keep the subscription SDK catalog verifiable	구독 SDK 카탈로그 검증 수정, 포크 해당 없음
 senpi	c7305f6a0f	2026-12-19	n/a	-	fix(qa): retire the separate tsx transform cache after EQ runs	EQ tsx 변환 캐시 정리 스크립트·테스트만 변경, TS QA 인프라
 senpi	ac2e7e8613	2026-12-19	n/a	-	fix(deps): deduplicate compatible picomatch releases across workspace locks	기계 선분류: 문서·CI·변경 조각·락파일 전용
-senpi	4c614ed33b	2026-12-19	port	maho-ai	fix(ai): send native XHIGH on named Google releases	uses_google_thinking_level이 thinkingLevelMap.xhigh native XHIGH 조건을 누락함
+senpi	4c614ed33b	2026-12-19	ported	maho-ai	fix(ai): send native XHIGH on named Google releases	ported: uses_google_thinking_level가 버전 없는 이름의 native XHIGH 행을 discrete 경로로 보냄(google_shared.rs), 테스트 google_thinking_xhigh_catalog.rs
 senpi	c519b4c34a	2026-12-19	n/a	-	fix(tests): select catalog fixtures by capability	TS AI 테스트 카탈로그 픽스처 선택 수정뿐
 senpi	b9dd7e1678	2026-12-19	n/a	-	docs: record the offline release build fix for #9024	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	91af67702c	2026-12-19	n/a	-	test: compare Bun lint to recorded verdicts without downloading Biome	test/scripts 변경만
@@ -106,13 +106,13 @@ senpi	191e571231	2026-12-19	n/a	-	docs: record warm summary range reads in #8985
 senpi	27f0dae415	2026-12-19	n/a	-	fix(compaction): read only the retained tail when checking a warm summary	포크에는 warm-candidate fit 평가(warm_candidate/assessWarmCandidateFit)와 get_branch의 warmAnchor 꼬리 읽기가 없어 해당 경로 부재
 senpi	ba88201110	2026-12-19	n/a	-	fix(rpc): cover deferred model selection across queued follow-ups (#3900)	TS 테스트 파일만 변경(동작 변경 없음): 3900 deferred model selection 테스트
 senpi	73676a1f0e	2026-12-19	n/a	-	fix(ai): attach catalog refresh fragment	기계 선분류: 문서·CI·변경 조각·락파일 전용
-senpi	163315b09d	2026-12-19	port	maho-ai	fix(ai): refresh the bundled model catalog [skip ci]	재판정(catalog): tools/golden/pin.mjs SENPI_CATALOG_PIN=47333c26 기준 models.json에 미반영; 카탈로그 재생성 필요
+senpi	163315b09d	2026-12-19	ported	maho-ai	fix(ai): refresh the bundled model catalog [skip ci]	ported: SENPI_CATALOG_PIN 7c2bffbac4(v2026.12.20)로 models.json 재생성(docs/senpi-sync/v2026.12.20/catalog.md)
 senpi	dc7c17ea2a	2026-12-19	n/a	-	Add [Unreleased] section for next cycle	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	e8df0f6f91	2026-12-19	n/a	-	release: v2026.12.19-3	기계 선분류: 릴리스 버전 커밋
 senpi	27072fe8e5	2026-12-19	n/a	-	Add [Unreleased] section for next cycle	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	ad5b42614f	2026-12-19	n/a	-	release: v2026.12.19-2	기계 선분류: 릴리스 버전 커밋
 senpi	31f94d09dc	2026-12-19	n/a	-	fix(ai): attach catalog refresh fragment	기계 선분류: 문서·CI·변경 조각·락파일 전용
-senpi	a76075a980	2026-12-19	port	maho-ai	fix(ai): refresh the OpenGateway model catalog [skip ci]	재판정(catalog): tools/golden/pin.mjs SENPI_CATALOG_PIN=47333c26 기준 models.json에 미반영; 카탈로그 재생성 필요
+senpi	a76075a980	2026-12-19	ported	maho-ai	fix(ai): refresh the OpenGateway model catalog [skip ci]	ported: SENPI_CATALOG_PIN 7c2bffbac4(v2026.12.20)로 models.json 재생성(docs/senpi-sync/v2026.12.20/catalog.md)
 senpi	44118bef54	2026-12-19	n/a	-	Add [Unreleased] section for next cycle	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	cf44e962a5	2026-12-19	n/a	-	release: v2026.12.19	기계 선분류: 릴리스 버전 커밋
 senpi	3c42a45228	2026-12-19	port	maho-core	fix(lifecycle): re-apply #8984 (provider failures settle when a predicted retry never starts)	classifyTurnEnd/ledger.runActive 조건 미적용
@@ -284,7 +284,7 @@ senpi	b1530d6c10	2026-12-18	n/a	-	changes: fragment for #8884	기계 선분류: 
 senpi	e82f1c17f5	2026-12-18	n/a	-	docs(changes): fragment for #8892	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	53c925e259	2026-12-18	n/a	-	fix(ai): attach catalog refresh fragment	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	527356b500	2026-12-18	n/a	-	style: oxfmt	usage-limit-reset-marker.ts와 테스트의 oxfmt 포맷팅만 바꾼 스타일 커밋
-senpi	7fc4b90643	2026-12-18	port	maho-ai	fix(ai): refresh the bundled model catalog [skip ci]	재판정(catalog): tools/golden/pin.mjs SENPI_CATALOG_PIN=47333c26 기준 models.json에 미반영; 카탈로그 재생성 필요
+senpi	7fc4b90643	2026-12-18	ported	maho-ai	fix(ai): refresh the bundled model catalog [skip ci]	ported: SENPI_CATALOG_PIN 7c2bffbac4(v2026.12.20)로 models.json 재생성(docs/senpi-sync/v2026.12.20/catalog.md)
 senpi	e2a2791c3d	2026-12-18	port	maho-core,maho-cli	fix(schedule): a recurring schedule waits for a usage-limit reset instead of firing into the limit (#8793)	반복 스케줄이 usage-limit reset 마커를 읽어 reset 시각까지 다음 발생을 미루는 동작이 포크 schedule runner·delivery에 없음
 senpi	319223dd70	2026-12-18	n/a	-	docs(changes): fragment for #8890	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	7814bd0b07	2026-12-18	port	maho-ai	fix(ai): a 429 with unified-status rejected is a usage limit with its unified reset (#8792)	재판정(anth429): 포크 crates/maho-ai/src/api/anthropic_messages.rs:3919는 diagnostic_from_status만 사용해 429를 Unknown으로 분류하며 unified-status rejected를 quota로 분류하는 처리 없음
@@ -303,7 +303,7 @@ senpi	24783d94a7	2026-12-18	n/a	-	chore(entry-graphs): budget prompt-cache-ttl a
 senpi	889d1f7d02	2026-12-18	n/a	-	test(ai): fold the #2928 cases into the mocked completions suite; ship claude-sampling.ts in the generation fixture	TS 테스트 하네스·픽스처 정리(json-model-generation-fixture, mocked completions suite)만 바꾼 테스트 변경이다
 senpi	b7acc50172	2026-12-18	port	maho-ai	fix(ai): drop sampling params for Claude models that reject them on OpenAI-compatible routes (#2928)	supportsSamplingParams 호환 필드와 Claude(opus-4.7+·sonnet-5.5·haiku-5.5) temperature/top_p/top_k 제거 로직 없음
 senpi	6f891e6fe0	2026-12-18	n/a	-	fix(ai): attach catalog refresh fragment	기계 선분류: 문서·CI·변경 조각·락파일 전용
-senpi	e274f5c4bc	2026-12-18	port	maho-ai	fix(ai): refresh the OpenGateway model catalog [skip ci]	재판정(catalog): tools/golden/pin.mjs SENPI_CATALOG_PIN=47333c26 기준 models.json에 미반영; 카탈로그 재생성 필요
+senpi	e274f5c4bc	2026-12-18	ported	maho-ai	fix(ai): refresh the OpenGateway model catalog [skip ci]	ported: SENPI_CATALOG_PIN 7c2bffbac4(v2026.12.20)로 models.json 재생성(docs/senpi-sync/v2026.12.20/catalog.md)
 senpi	9722f6ecf7	2026-12-18	n/a	-	test(ask-user): an unrestorable required call keeps its gate after restart (#2966)	TS 테스트 파일만 변경(동작 변경 없음): ask-user-resume 재시작 게이트 테스트
 senpi	ac5fa5cf82	2026-12-18	n/a	-	docs(changes): fragment for #8880	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	f25f91e9bf	2026-12-18	n/a	-	fix: type the async step io as unknown; oxfmt	TS 타입 표기(io: Promise<unknown>)와 oxfmt 포맷만 바꾼 커밋
@@ -396,9 +396,9 @@ senpi	734e040691	2026-12-17	port	maho-ai	feat(ai): carry audio and video through
 senpi	ac53a3779c	2026-12-17	n/a	-	Add [Unreleased] section for next cycle	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	26c3eb847a	2026-12-17	n/a	-	release: v2026.12.17-2	기계 선분류: 릴리스 버전 커밋
 senpi	87331016f4	2026-12-17	n/a	-	fix(ai): attach catalog refresh fragment	기계 선분류: 문서·CI·변경 조각·락파일 전용
-senpi	cbbef21ca4	2026-12-17	port	maho-ai	fix(ai): refresh the bundled model catalog [skip ci]	재판정(catalog): tools/golden/pin.mjs SENPI_CATALOG_PIN=47333c26 기준 models.json에 미반영; 카탈로그 재생성 필요
+senpi	cbbef21ca4	2026-12-17	ported	maho-ai	fix(ai): refresh the bundled model catalog [skip ci]	ported: SENPI_CATALOG_PIN 7c2bffbac4(v2026.12.20)로 models.json 재생성(docs/senpi-sync/v2026.12.20/catalog.md)
 senpi	aa993fc9d7	2026-12-17	n/a	-	fix(ai): attach catalog refresh fragment	기계 선분류: 문서·CI·변경 조각·락파일 전용
-senpi	87bd610af0	2026-12-17	port	maho-ai	fix(ai): refresh the OpenGateway model catalog [skip ci]	재판정(catalog): tools/golden/pin.mjs SENPI_CATALOG_PIN=47333c26 기준 models.json에 미반영; 카탈로그 재생성 필요
+senpi	87bd610af0	2026-12-17	ported	maho-ai	fix(ai): refresh the OpenGateway model catalog [skip ci]	ported: SENPI_CATALOG_PIN 7c2bffbac4(v2026.12.20)로 models.json 재생성(docs/senpi-sync/v2026.12.20/catalog.md)
 senpi	39a0b948b9	2026-12-17	n/a	-	Add [Unreleased] section for next cycle	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	175074ed2c	2026-12-17	n/a	-	release: v2026.12.17	기계 선분류: 릴리스 버전 커밋
 senpi	e110ef3207	2026-12-17	n/a	-	docs(changes): the fragment for #8830	기계 선분류: 문서·CI·변경 조각·락파일 전용
@@ -487,7 +487,7 @@ senpi	8145d59d82	2026-12-16	n/a	-	Add [Unreleased] section for next cycle	기계
 senpi	b04ae8b7af	2026-12-16	n/a	-	release: v2026.12.16-2	기계 선분류: 릴리스 버전 커밋
 senpi	3fd8e18eb5	2026-12-16	port	maho-core	Reland #7528: refuse identity reads and redact matching JSON fields	identity read 거부 및 JSON 필드 redaction 재적용, 포크에 없음
 senpi	eb7b16720c	2026-12-16	n/a	-	fix(ai): attach catalog refresh fragment	기계 선분류: 문서·CI·변경 조각·락파일 전용
-senpi	16baf8d558	2026-12-16	port	maho-ai	fix(ai): refresh the bundled model catalog [skip ci]	재판정(catalog): tools/golden/pin.mjs SENPI_CATALOG_PIN=47333c26 기준 models.json에 미반영; 카탈로그 재생성 필요
+senpi	16baf8d558	2026-12-16	ported	maho-ai	fix(ai): refresh the bundled model catalog [skip ci]	ported: SENPI_CATALOG_PIN 7c2bffbac4(v2026.12.20)로 models.json 재생성(docs/senpi-sync/v2026.12.20/catalog.md)
 senpi	01430801bd	2026-12-16	n/a	-	test(coding-agent): drop the per-test timeout from the senpi#6736 regression	git show 확인: packages/coding-agent/test/ 하위 테스트 파일만 변경한 TS 테스트 인프라 정비 커밋으로 프로덕션 동작 변경 없음
 senpi	ef0815528d	2026-12-16	n/a	-	Add [Unreleased] section for next cycle	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	f4e72bc406	2026-12-16	n/a	-	release: v2026.12.16	기계 선분류: 릴리스 버전 커밋
@@ -513,7 +513,7 @@ senpi	ce55d79c21	2026-12-15	port	maho-core	fix(coding-agent): read roles only in
 senpi	0c3ff460cc	2026-12-15	n/a	-	Add [Unreleased] section for next cycle	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	0012752023	2026-12-15	n/a	-	release: v2026.12.15-6	기계 선분류: 릴리스 버전 커밋
 senpi	db5019069d	2026-12-15	n/a	-	fix(ai): attach catalog refresh fragment	기계 선분류: 문서·CI·변경 조각·락파일 전용
-senpi	24550fe8e9	2026-12-15	port	maho-ai	fix(ai): refresh the OpenGateway model catalog [skip ci]	재판정(catalog): tools/golden/pin.mjs SENPI_CATALOG_PIN=47333c26 기준 models.json에 미반영; 카탈로그 재생성 필요
+senpi	24550fe8e9	2026-12-15	ported	maho-ai	fix(ai): refresh the OpenGateway model catalog [skip ci]	ported: SENPI_CATALOG_PIN 7c2bffbac4(v2026.12.20)로 models.json 재생성(docs/senpi-sync/v2026.12.20/catalog.md)
 senpi	dc201db11f	2026-12-15	n/a	-	Add [Unreleased] section for next cycle	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	3b66d21144	2026-12-15	n/a	-	release: v2026.12.15-5	기계 선분류: 릴리스 버전 커밋
 senpi	a7b12fa0a3	2026-12-15	n/a	-	Revert "Merge pull request #8508 from code-yeongyu/automation/model-catalog-refresh"	되돌림 커밋(대상 8bbe51e0b1)
@@ -638,7 +638,7 @@ senpi	9b64807e1e	2026-12-15	already-present	maho-machine-ops	perf(machine-ops): 
 senpi	30c4776a22	2026-12-15	already-present	maho-ai	perf(ai): release consumed stream entries before queue compaction	VecDeque pop_front로 소비된 레코드가 즉시 drop되어 보관되지 않음
 senpi	4ed38a9cc8	2026-12-15	n/a	-	fix(coding-agent): keep bridge-started call keys when the quit budget persists held message ends	포크에 bridge-started call key(BridgedCallKeys/RULING-126/127) 메커니즘 없음
 senpi	4cdd240993	2026-12-15	port	maho-rpc	feat(rpc): correlate session model selections with durable receipts (#8714)	ModelChanged { effect_id: None } 전달로 set_model 효과가 durable receipt와 상관되지 않음
-senpi	a3ba75966f	2026-12-15	port	maho-ai	fix(ai): refresh the OpenGateway model catalog	재판정(catalog): tools/golden/pin.mjs SENPI_CATALOG_PIN=47333c26 기준 models.json에 미반영; 카탈로그 재생성 필요
+senpi	a3ba75966f	2026-12-15	ported	maho-ai	fix(ai): refresh the OpenGateway model catalog	ported: SENPI_CATALOG_PIN 7c2bffbac4(v2026.12.20)로 models.json 재생성(docs/senpi-sync/v2026.12.20/catalog.md)
 senpi	f1f985cb62	2026-12-15	n/a	-	docs(changes): add the change fragment for quit persistence	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	7488c661cd	2026-12-15	n/a	-	test(coding-agent): ledger the message-end persistence calls the quit-budget fix moved	git show 확인: packages/coding-agent/test/ 하위 테스트 파일만 변경한 TS 테스트 인프라 정비 커밋으로 프로덕션 동작 변경 없음
 senpi	5c274ba4bb	2026-12-15	port	maho-core	fix(coding-agent): persist queued message ends once when the quit budget expires	quit 예산 만료 시 대기 메시지 ends를 한 번만 persist하는 처리 없이 shutdown 이벤트만 보냄
@@ -1003,7 +1003,7 @@ senpi	9e3d482d7e	2026-12-11	port	maho-core	fix(session-holders): put a removed h
 senpi	69e1f1a465	2026-12-11	n/a	-	changes: fragment for senpi#8510	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	551c435cc9	2026-12-11	port	maho-core	fix(session-holders): re-publish a held record another process removed (omo#16533)	포크는 hold_session_file_with_identity에서 레코드를 쓰고 끝이며, 지워진 홀더 레코드를 다시 발행하는 omo#16533 기능이 없다.
 senpi	d520a79c77	2026-12-11	n/a	-	fix(ai): attach catalog refresh fragment	기계 선분류: 문서·CI·변경 조각·락파일 전용
-senpi	a1a4b58518	2026-12-11	port	maho-ai	fix(ai): refresh the OpenGateway model catalog [skip ci]	재판정(catalog): tools/golden/pin.mjs SENPI_CATALOG_PIN=47333c26 기준 models.json에 미반영; 카탈로그 재생성 필요
+senpi	a1a4b58518	2026-12-11	ported	maho-ai	fix(ai): refresh the OpenGateway model catalog [skip ci]	ported: SENPI_CATALOG_PIN 7c2bffbac4(v2026.12.20)로 models.json 재생성(docs/senpi-sync/v2026.12.20/catalog.md)
 senpi	1f73dde63c	2026-12-11	n/a	-	changes: fragment for #8506	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	995c0010c3	2026-12-11	n/a	-	ci: knip export coverage deepens the checked-out commit on a dispatch, unshallowing past depth 4096 (#8505)	knip export coverage CI의 shallow clone unshallow 로직과 스크립트 테스트 변경뿐
 senpi	f67a57ca48	2026-12-11	n/a	-	test: format the persisted-reopen regression	8500 planned-handoff persisted-reopen TS 회귀 테스트 포맷만 변경(test-only)
@@ -1058,9 +1058,9 @@ senpi	0f5a64ebd6	2026-12-10	n/a	-	fix(coding-agent): elide long two-line footer 
 senpi	40f3f2646a	2026-12-10	n/a	-	fix(coding-agent): preserve two-line footer indicators	TS 예제 two-line-footer 전용 변경
 senpi	274ebf3f34	2026-12-10	n/a	-	feat(coding-agent): add two-line footer example	packages/coding-agent/examples/extensions 예제 확장 샘플과 문서이고 포크엔 examples 확장 트리가 없다
 senpi	79ed06d5ec	2026-12-10	n/a	-	fix(ai): attach catalog refresh fragment	기계 선분류: 문서·CI·변경 조각·락파일 전용
-senpi	35b7669889	2026-12-10	port	maho-ai	fix(ai): refresh the bundled model catalog [skip ci]	재판정(catalog): tools/golden/pin.mjs SENPI_CATALOG_PIN=47333c26 기준 models.json에 미반영; 카탈로그 재생성 필요
+senpi	35b7669889	2026-12-10	ported	maho-ai	fix(ai): refresh the bundled model catalog [skip ci]	ported: SENPI_CATALOG_PIN 7c2bffbac4(v2026.12.20)로 models.json 재생성(docs/senpi-sync/v2026.12.20/catalog.md)
 senpi	8b1d0721a7	2026-12-10	n/a	-	fix(ai): attach catalog refresh fragment	기계 선분류: 문서·CI·변경 조각·락파일 전용
-senpi	1ca6ff5e1c	2026-12-10	port	maho-ai	fix(ai): refresh the OpenGateway model catalog [skip ci]	재판정(catalog): tools/golden/pin.mjs SENPI_CATALOG_PIN=47333c26 기준 models.json에 미반영; 카탈로그 재생성 필요
+senpi	1ca6ff5e1c	2026-12-10	ported	maho-ai	fix(ai): refresh the OpenGateway model catalog [skip ci]	ported: SENPI_CATALOG_PIN 7c2bffbac4(v2026.12.20)로 models.json 재생성(docs/senpi-sync/v2026.12.20/catalog.md)
 senpi	79c8ba862e	2026-12-10	n/a	-	Add [Unreleased] section for next cycle	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	89a9f1ba85	2026-12-09	n/a	-	test(coding-agent): drop per-test timeout overrides in provider-request-refusal suite	9509c332af 로 되돌려진 뒤 9d73276786 로 재적용됨(재적용 커밋에서 판정)
 senpi	5555a1e805	2026-12-09	n/a	-	docs(changes): fragment for senpi#8465	9509c332af 로 되돌려진 뒤 9d73276786 로 재적용됨(재적용 커밋에서 판정)
@@ -3137,7 +3137,7 @@ mhc	d5827cf7b7	2026-12-19	already-present	maho-ext-permission-system	fix(permiss
 mhc	49543a4b34	2026-12-19	port	maho-task	fix(task): walk the designated chain on refused models, keep rung reasoning	포크 reroute는 credential 실패만 분류해 다른 provider로 옮김; 지정 체인 순회·rung reasoning 유지·model_chain_exhausted가 없음
 mhc	e2bb8d4e3e	2026-12-19	port	maho-agent	feat(maho-agent): bound silent provider requests and held subscribers, add abandon_run	포크에 transport_silence/listener_timeout_ms는 있으나 Agent::abandon_run과 활성 런 가드가 없음
 mhc	2387f92881	2026-12-19	already-present	omo-config-core	feat(task): hold delegated children to task.allowedProviders	allowedProviders 파싱·자식 모델 스코프 fail-closed가 이미 이식됨(#505)
-mhc	f24753d52a	2026-12-19	port	maho-core	fix(maho-ai,maho-core): repoint catalog lookups at ids the senpi cb62f860fd catalog still ships	포크 기본 모델이 nvidia/fireworks/together/xiaomi에서 카탈로그에 없는 구 id를 가리켜 새 id로 재지정 필요
+mhc	f24753d52a	2026-12-19	ported	maho-core	fix(maho-ai,maho-core): repoint catalog lookups at ids the senpi cb62f860fd catalog still ships	ported: v2026.12.20 카탈로그 기준으로 빠진 ID를 조회하던 테스트와 기본 모델을 옮김(model_catalog.rs 동일, 기본 모델 nvidia·fireworks·together·xiaomi 4종)
 mhc	97581d70cb	2026-12-19	port	maho-ext-rules	fix(rules): take apply_patch targets from the applied file list first	포크 rules에 apply_patch 경로 추출 자체가 없어 appliedFiles 우선/헤더 폴백 로직 미이식(8684db3f 의존)
 mhc	bd0d4c7524	2026-12-19	port	maho-config,ulw-loop-core	feat(maho-ulw-session): delete expired .omo/evidence folders at session start	결정에 따라 maho-ulw-session 크레이트는 제외하나 evidence.retention_days 설정과 세션 시작 시 만료 .omo/evidence 스윕 동작이 포크에 없음
 mhc	79b9bb193a	2026-12-19	already-present	maho-ai	fix(ai): resend a Responses request without reasoning issued to another caller	포크에 UnissuedReasoningReplay가 있고 openai_responses.rs:2351에서 재전송 처리 이미 수행
@@ -3152,7 +3152,7 @@ mhc	2dc377c386	2026-12-19	already-present	maho-ai	fix(ai): cap Anthropic request
 mhc	f3570032a4	2026-12-19	port	maho-ext-compaction	fix(compaction): compaction.enabled false also stops the context-reduction handoff	포크 managed 조건에 settings.enabled가 없어 compaction.enabled false일 때 컨텍스트 감소 핸드오프가 멈추지 않음
 mhc	b80f26c000	2026-12-19	port	maho-omo-memory	fix(maho-memory): run reflection and dream children with memory-scoped tools only	재판정(reflTools): 동일 spawn_payload.rs가 --tools bash,edit,read 사용; REFLECTION_CHILD_TOOLS=read,grep,find,ls,edit,write 및 자격증명 제거 없음
 mhc	8f8f91f45d	2026-12-19	port	maho-ai	fix(ai): omit empty tools and rejected Claude sampling on openai-completions	포크에 supports_sampling_params/claude_sampling 없고 빈 tools 생략은 명시 옵션만 있어 compat 자동 감지 미구현
-mhc	c247b3b099	2026-12-19	port	maho-ai,tools	feat(maho-ai): regenerate the model catalog at senpi cb62f860fd for GPT-6.3 Astra	재판정(catalog): origin/main은 SENPI_CATALOG_PIN 47333c26·5개 astra 임시 복사만 보유; cb62f860fd 기준 전체 재생성 미적용
+mhc	c247b3b099	2026-12-19	ported	maho-ai,tools	feat(maho-ai): regenerate the model catalog at senpi cb62f860fd for GPT-6.3 Astra	ported: SENPI_CATALOG_PIN 7c2bffbac4(v2026.12.20)로 models.json 재생성(docs/senpi-sync/v2026.12.20/catalog.md)
 mhc	8684db3fe5	2026-12-19	port	maho-ext-rules	fix(rules): inject path rules after apply_patch too	포크 TRACKED_BUILTIN_TOOLS에 apply_patch·PATCH_TOOLS 없음; apply_patch 후 경로 규칙 주입 미구현
 mhc	bcbed460ef	2026-12-19	n/a	-	fix(launcher): keep mhc TCC identity stable across payload updates	macOS TCC 코드 아이덴티티 유지(posix_spawn disclaim)는 서명·공증 계열 결정 범위이고 포크 런처(mhc_launcher.rs)는 단순 exec 래퍼다.
 mhc	fe2a696b36	2026-12-18	port	maho-interactive	perf(interactive): stop idle frame spin and double repaints for static selectors	is_animating 기반 프레임 게이트·is_release_only 키 릴리스 무시·set_ui_request_wake가 포크에 없어 유휴 60Hz 스핀과 이중 리페인트가 남는다.

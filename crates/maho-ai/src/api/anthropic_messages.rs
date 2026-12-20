@@ -4187,12 +4187,14 @@ mod forced_choice_tests {
 mod cache_checkpoint_tests {
     use super::*;
 
+    /// senpi `catalogModel("anthropic", "anthropic-messages")`: the first current row by id.
     fn model() -> Model {
         crate::models_generated::get_builtin_provider_models("anthropic")
             .expect("models")
             .into_iter()
-            .find(|model| model.id == "claude-sonnet-4-5")
-            .expect("sonnet")
+            .filter(|model| model.api == "anthropic-messages" && model.deprecated != Some(true))
+            .min_by(|a, b| a.id.cmp(&b.id))
+            .expect("a current anthropic-messages model")
             .clone()
     }
 

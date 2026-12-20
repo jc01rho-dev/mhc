@@ -17,10 +17,9 @@ fn builtin(provider: &str, id: &str) -> Model {
 #[test]
 fn catalog_matches_senpi_generated_counts_and_order() {
     assert_eq!(get_builtin_providers().len(), 43);
-    // SENPI_CATALOG_PIN baseline (1994, including `meta` from providers/data/meta.json) + 5
-    // temporary hand-added `gpt-6.3-astra*` rows copied verbatim from senpi v2026.12.16
-    // (`f4e72bc406`) `gen-models.mjs` output until the full catalog refresh PR updates the pin.
-    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 1994 + 5);
+    // SENPI_CATALOG_PIN (v2026.12.20) `models.json` rows (2011) + the 7 `meta` rows from
+    // providers/data/meta.json.
+    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 2011 + 7);
     assert_eq!(
         get_builtin_providers().first().copied(),
         Some("alibaba-token-plan")
@@ -114,7 +113,7 @@ fn gpt_61_sol_catalog_preserves_route_budgets_efforts_and_aliases() {
 fn daybreak_catalog_preserves_provider_specific_metadata() {
     for provider in ["openai", "azure-openai-responses"] {
         for (id, context_window, input, output) in [
-            ("gpt-daybreak-blue-latest", 1_050_000, 4.0, 20.0),
+            ("gpt-daybreak-blue-latest", 1_050_000, 5.0, 30.0),
             ("gpt-daybreak-red-latest", 400_000, 12.5, 75.0),
         ] {
             let model = builtin(provider, id);
@@ -151,7 +150,7 @@ fn anthropic_claude_models_resolve_with_senpi_context_windows() {
         .into_iter()
         .filter(|m| m.id.starts_with("claude-"))
         .collect();
-    assert_eq!(claude.len(), 18);
+    assert_eq!(claude.len(), 16);
     let expected = [
         ("claude-fable-5", 1_000_000, 128_000),
         ("claude-fable-5-1", 1_000_000, 128_000),
@@ -266,7 +265,7 @@ fn thinking_levels_match_senpi() {
     );
     assert_eq!(clamp_thinking_level(&astra, L::Minimal), L::Low);
     assert_eq!(clamp_thinking_level(&astra, L::Off), L::Low);
-    let gpt4 = builtin("openai", "gpt-4");
+    let gpt4 = builtin("openai", "gpt-4.1");
     assert_eq!(get_supported_thinking_levels(&gpt4), vec![L::Off]);
     assert_eq!(clamp_thinking_level(&gpt4, L::High), L::Off);
     assert!(supports_xhigh(&opus) && supports_max(&opus));
@@ -2623,9 +2622,9 @@ const CATALOG_CASES: &[CatalogCase] = &[
         checks: &[Check::Has(&["off", "xhigh", "max"])],
     },
     CatalogCase {
-        title: "does not include xhigh or max for Claude Sonnet 4.5",
+        title: "does not include xhigh or max for a model on budget-based thinking (Haiku 4.5)",
         provider: "anthropic",
-        ids: &["claude-sonnet-4-5"],
+        ids: &["claude-haiku-4-5"],
         checks: &[Check::Lacks(&["xhigh", "max"])],
     },
     CatalogCase {

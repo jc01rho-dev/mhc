@@ -26,7 +26,7 @@ Upstream `v5.1.90` (`51654f5f7f`) is measured but not pinned, for the same reaso
 
 - `PINS.md` senpi row: latest upstream commit whose behavior has been ported (parity baseline).
 - `tools/golden/pin.mjs` `SENPI_PIN`: commit the golden fixtures were generated from.
-- `tools/golden/pin.mjs` `SENPI_CATALOG_PIN`: senpi commit `crates/maho-ai/data/models.json` is generated from (currently v2026.11.23, `47333c26cd`); it may lead the parity pin, see docs/divergences.md CAT-1. Temporary exception: 5 `gpt-6.3-astra*` rows (`openai`, `chatgpt-subscription`, `opencode`) were copied verbatim from senpi `v2026.12.16` (`f4e72bc406`) `gen-models.mjs` output (`1994 + 5 = 1999`) pending the full refresh PR (`senpi-03:30`..`64`).
+- `tools/golden/pin.mjs` `SENPI_CATALOG_PIN`: senpi commit `crates/maho-ai/data/models.json` is generated from (currently v2026.12.20, `7c2bffbac4`); it may lead the parity pin, see docs/divergences.md CAT-1. The classifier catalog (`CLASSIFIER_MODELS_JSON` in `crates/maho-ai/src/models_generated.rs`) and `crates/maho-ai/src/providers/data/model_data_manifest.json` follow the same commit; `providers/data/meta.json` and `radius.json` still carry the v2026.11.23 rows, see `docs/senpi-sync/v2026.12.20/catalog.md`.
 - `.github/workflows/ci.yml` `SENPI_PIN`: must equal pin.mjs (fixtures checkout).
 
 ## User extensions

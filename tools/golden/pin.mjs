@@ -8,8 +8,8 @@ import { resolve } from "node:path";
  * behaviour is ported. tools/check-pins.mjs only requires this commit to be an ancestor of that row.
  */
 export const SENPI_PIN = "f01af134919f0bbf24b2887000e2142dfd290567";
-/** senpi v2026.11.23: the commit crates/maho-ai/data/models.json is generated from (docs/divergences.md CAT-1). */
-export const SENPI_CATALOG_PIN = "47333c26cdba96631d64317284a06ca6e0aab68e";
+/** senpi v2026.12.20: the commit crates/maho-ai/data/models.json is generated from (docs/divergences.md CAT-1). */
+export const SENPI_CATALOG_PIN = "7c2bffbac4e2d4906386fbcf3dfae1dee6954f98";
 
 /** Returns the absolute SENPI_SRC path, or exits 3 when it is not a checkout at `pin`. */
 export function pinnedSenpiRoot(pin = SENPI_PIN) {

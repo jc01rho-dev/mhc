@@ -2938,7 +2938,12 @@ fn ping_tool() -> Tool {
 
 #[tokio::test]
 async fn compat_omits_reasoning_when_no_reasoning_is_requested() {
-    let model = builtin("github-copilot", "gpt-5-mini");
+    let model = support::catalog_model::catalog_model_where(
+        "github-copilot",
+        "openai-responses",
+        |model| model.reasoning,
+        "the requested properties",
+    );
     let payload = capture_payload(&model, &hello_context(), responses_options()).await;
     assert!(payload.get("reasoning").is_none(), "{payload}");
 }
@@ -3062,15 +3067,7 @@ async fn compat_sends_none_reasoning_effort_when_no_reasoning_is_requested() {
 
 #[tokio::test]
 async fn compat_omits_reasoning_effort_when_off_is_unsupported() {
-    for id in [
-        "gpt-5",
-        "gpt-5-mini",
-        "gpt-5-nano",
-        "gpt-5-pro",
-        "gpt-5.2-pro",
-        "gpt-5.4-pro",
-        "gpt-5.5-pro",
-    ] {
+    for id in ["gpt-5.2-pro", "gpt-5.4-pro", "gpt-5.5-pro"] {
         let model = builtin("openai", id);
         let payload = capture_payload(&model, &hello_context(), responses_options()).await;
         assert!(payload.get("reasoning").is_none(), "{id}: {payload}");
@@ -3534,7 +3531,13 @@ async fn thinking_matrix_does_not_send_an_unavailable_explicit_effort() {
 
 #[tokio::test]
 async fn thinking_matrix_does_not_send_an_unavailable_summary_default_effort() {
-    let model = builtin("openai", "gpt-5-pro");
+    // A reasoning summary defaults the effort to medium; this model offers no medium effort.
+    let mut model = builtin("openai", "gpt-5.2-pro");
+    model
+        .thinking_level_map
+        .as_mut()
+        .expect("gpt-5.2-pro ladder")
+        .insert(maho_ai::types::ModelThinkingLevel::Medium, None);
     let mut options = responses_options();
     options
         .extra

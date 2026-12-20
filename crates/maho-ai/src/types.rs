@@ -2148,6 +2148,7 @@ pub struct ImagesModelCost {
 pub enum InputModality {
     Text,
     Image,
+    Audio,
     Video,
 }
 

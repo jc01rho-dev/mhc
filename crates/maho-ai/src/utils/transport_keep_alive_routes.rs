@@ -35,7 +35,7 @@ mod tests {
     use super::*;
 
     fn model(api: &str, base_url: &str) -> Model {
-        let mut model = crate::models_generated::get_builtin_model("openai", "gpt-5-mini")
+        let mut model = crate::models_generated::get_builtin_model("openai", "gpt-5.4")
             .expect("builtin model")
             .clone();
         model.api = api.to_owned();

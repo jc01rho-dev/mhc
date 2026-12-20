@@ -175,9 +175,18 @@ pub(super) async fn process_frames(
     let response = reqwest::get(&server.origin)
         .await
         .expect("fixture response");
-    let model = crate::models_generated::get_builtin_model("openai", "gpt-5")
-        .expect("gpt-5")
+    // gpt-5 left the catalog; the recording keeps its id and price on a current Responses row.
+    let mut model = crate::models_generated::get_builtin_model("openai", "gpt-5.4")
+        .expect("gpt-5.4")
         .clone();
+    model.id = "gpt-5".to_owned();
+    model.cost.input = 1.25;
+    model.cost.output = 10.0;
+    model.cost.cache_read = 0.125;
+    model.cost.cache_write = 0.0;
+    model.cost.tiers = None;
+    model.cost.effective_rates = None;
+    model.cost.unknown = None;
     tokio::time::timeout(
         DEADLINE,
         process_responses_stream(
