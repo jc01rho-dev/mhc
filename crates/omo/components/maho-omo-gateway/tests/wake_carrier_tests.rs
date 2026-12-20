@@ -692,7 +692,7 @@ fn given_carrier_a_carrying_an_open_session_whose_last_row_was_settled_when_carr
     s.h.path("s1");
     assert!(is_open(&wake(&s.carrier, "s1")));
     let before = s.h.store.woken().list().expect("list");
-    for row in s.h.store.list(Some("s1"), None).expect("rows") {
+    for row in s.h.store.list(Some("s1"), None, None).expect("rows") {
         s.h.store
             .refuse_queued(
                 s.h.store.now(),

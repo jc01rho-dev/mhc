@@ -45,7 +45,7 @@ pub fn retract_queued_turn(
     turn_id: &str,
     sender: &str,
 ) -> Result<Value, crate::thread::store_ops::StoreError> {
-    let rows = store.list(Some(thread), None)?;
+    let rows = store.list(Some(thread), None, None)?;
     let row = rows.iter().find(|candidate| {
         candidate
             .reserved_turn_epoch

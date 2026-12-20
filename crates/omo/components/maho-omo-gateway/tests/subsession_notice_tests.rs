@@ -467,7 +467,7 @@ async fn a_notice_relayed_to_another_device_is_kept_on_intake_and_walks_two_loca
             // What B did with the relayed record, so a stalled hop names where it stopped.
             let rows = |target: &str| -> Vec<String> {
                 store_b
-                    .list(Some(target), None)
+                    .list(Some(target), None, None)
                     .unwrap_or_default()
                     .iter()
                     .map(|row| format!("{:?} notice={:?}", row.state, row.envelope.notice))
@@ -503,7 +503,7 @@ async fn a_notice_relayed_to_another_device_is_kept_on_intake_and_walks_two_loca
 
     // B kept the notice on the intake row, admitted it into lead, and queued it for root and grand.
     let intake = store_b
-        .list(Some(LEAD), None)
+        .list(Some(LEAD), None, None)
         .expect("lead's rows")
         .into_iter()
         .find(|row| row.ledger_id.is_some())
@@ -511,7 +511,7 @@ async fn a_notice_relayed_to_another_device_is_kept_on_intake_and_walks_two_loca
     assert_eq!(intake.envelope.notice.as_deref(), Some("dlv-1"));
     assert_eq!(lock(&lead_admitted).len(), 1);
     for target in [ROOT, GRAND] {
-        let rows = store_b.list(Some(target), None).expect("rows");
+        let rows = store_b.list(Some(target), None, None).expect("rows");
         assert_eq!(rows.len(), 1, "{target} is told once");
         assert_eq!(rows[0].envelope.notice.as_deref(), Some("dlv-1"));
         assert_eq!(

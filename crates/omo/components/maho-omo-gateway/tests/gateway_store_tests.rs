@@ -12,8 +12,9 @@ use maho_omo_gateway::thread::store::{
 };
 use maho_omo_gateway::thread::store_api::GatewayStoreApi;
 use maho_omo_gateway::thread::types::{
-    AdmissionLedger, ClaimOutcome, ClaimRequest, DeliveryState, EffectiveLane, EnqueueOutcome,
-    EnqueueRequest, EnvelopeOrigin, GatewayDeliveryMode, Provenance, ReceiptRef, ReconcileRequest,
+    AdmissionLedger, ClaimOutcome, ClaimRequest, DeliveryRow, DeliveryState, EffectiveLane,
+    EnqueueOutcome, EnqueueRequest, EnvelopeOrigin, GatewayDeliveryMode, Provenance, ReceiptRef,
+    ReconcileRequest,
 };
 use maho_omo_gateway::{gateway_database_path, gateway_inbox_directory};
 
@@ -78,7 +79,7 @@ fn a_store_another_binary_migrated_since_it_opened_refuses_every_op_and_writes_n
         .expect("a newer binary migrates the store");
 
     let read = store
-        .list(Some("lead"), None)
+        .list(Some("lead"), None, None)
         .expect_err("a read is refused");
     assert_eq!(read.code(), "gateway_schema_too_new");
     let write = store
@@ -125,7 +126,7 @@ fn a_target_nobody_runs_frees_a_backlog_slot_as_its_oldest_queued_row_expires() 
         .expect("enqueue");
     assert!(matches!(sent, EnqueueOutcome::Inserted { .. }), "{sent:?}");
     let oldest = store
-        .list(Some("lead"), None)
+        .list(Some("lead"), None, None)
         .expect("list")
         .into_iter()
         .find(|row| row.delivery_id == "d-0")
@@ -166,7 +167,7 @@ fn an_abandoned_receipt_refuses_its_retry_instead_of_sending_twice() {
         }
         other => panic!("expected the retry refused uncertain, got {other:?}"),
     }
-    let rows = store.list(Some("lead"), None).expect("list");
+    let rows = store.list(Some("lead"), None, None).expect("list");
     assert_eq!(rows.len(), 1, "no second delivery row: {rows:?}");
     assert_eq!(rows[0].delivery_id.as_str(), "d-1");
 }
@@ -227,7 +228,7 @@ fn a_newer_store_whose_reader_floor_this_binary_meets_stays_usable() {
     let opened = open(&dir);
     assert_eq!(
         opened
-            .list(Some("lead"), None)
+            .list(Some("lead"), None, None)
             .expect("a session opened afterwards reads the store")
             .len(),
         1
@@ -312,7 +313,7 @@ fn a_repeat_under_a_collapse_key_supersedes_the_queued_one_whose_retry_replays_t
         );
     }
 
-    let rows = store.list(Some("lead"), None).expect("list");
+    let rows = store.list(Some("lead"), None, None).expect("list");
     let state = |id: &str| {
         rows.iter()
             .find(|row| row.delivery_id == id)
@@ -373,7 +374,7 @@ fn a_repeat_the_session_already_took_an_earlier_one_for_is_absorbed_into_it() {
         other => panic!("expected the repeat absorbed, got {other:?}"),
     }
     let ids: Vec<String> = store
-        .list(Some("lead"), None)
+        .list(Some("lead"), None, None)
         .expect("list")
         .into_iter()
         .map(|row| row.delivery_id)
@@ -403,7 +404,7 @@ fn a_repeat_refused_after_superseding_the_queued_one_rolls_back_and_the_queued_o
     assert_eq!(refused.as_deref(), Some("pair_loop_guard"));
 
     let queued: Vec<String> = store
-        .list(Some("lead"), None)
+        .list(Some("lead"), None, None)
         .expect("list")
         .into_iter()
         .filter(|row| row.state == DeliveryState::Queued)
@@ -439,7 +440,7 @@ fn an_expired_row_taken_in_from_another_device_is_left_to_its_target() {
         "{later:?}"
     );
     let intake = store
-        .list(Some("lead"), None)
+        .list(Some("lead"), None, None)
         .expect("list")
         .into_iter()
         .find(|row| row.delivery_id == "d-intake")
@@ -491,7 +492,7 @@ fn a_row_taken_in_from_another_device_settles_and_is_continued_by_its_ledger_key
         .expect("reconcile");
     assert!(reconciled.queued.is_empty(), "{:?}", reconciled.queued);
     let states: Vec<(String, DeliveryState)> = store
-        .list(Some("lead"), None)
+        .list(Some("lead"), None, None)
         .expect("list")
         .into_iter()
         .map(|row| (row.delivery_id, row.state))
@@ -520,5 +521,177 @@ fn a_row_taken_in_from_another_device_settles_and_is_continued_by_its_ledger_key
     assert!(
         matches!(continued, EnqueueOutcome::Inserted { .. }),
         "{continued:?}"
+    );
+}
+
+#[test]
+fn a_state_filtered_list_returns_only_matching_rows_in_seq_order_using_the_target_state_index() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = open(&dir);
+    // Open the store once so the schema and every index exist before the raw connection writes rows.
+    store
+        .list(Some("sess-1"), None, None)
+        .expect("initial list");
+
+    let db = rusqlite::Connection::open(gateway_database_path(dir.path())).expect("raw connection");
+    let envelope = |id: &str, root: &str| {
+        format!(
+            r#"{{"provenance":{{"workspace":"Example","project":"project"}},"origin":{{"session":"sender"}},"actor":"sender","via":[],"root_id":"{root}","hop":0,"delivery_id":"{id}"}}"#
+        )
+    };
+    db.execute_batch("BEGIN").expect("begin");
+    {
+        let mut insert = db
+            .prepare(
+                "INSERT INTO deliveries (delivery_id, target_durable_id, seq, sender, sender_turn, envelope, body, bytes, mode_requested, mode_effective, state, root_id, hop, created_at, updated_at, expires_at, reserved_turn_epoch)
+                 VALUES (?1, 'sess-1', ?2, 'session:sender', 't', ?3, 'msg', 3, 'follow_up', 'follow_up', ?4, ?5, 0, 1, 1, 9999999999999, ?6)",
+            )
+            .expect("prepare insert");
+        // (id, seq, state, root, reserved epoch)
+        let rows = [
+            ("del-applied", 1_i64, "applied", "root-a", None::<i64>),
+            ("del-refused", 2, "refused", "root-a", None),
+            ("del-admitting", 3, "admitting", "root-a", Some(11_i64)),
+            ("del-queued", 4, "queued", "root-b", Some(12_i64)),
+        ];
+        for (id, seq, state, root, epoch) in rows {
+            insert
+                .execute(rusqlite::params![
+                    id,
+                    seq,
+                    envelope(id, root),
+                    state,
+                    root,
+                    epoch
+                ])
+                .expect("insert row");
+        }
+    }
+    db.execute_batch("COMMIT").expect("commit");
+
+    let plan_single: String = {
+        let mut stmt = db
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT * FROM deliveries WHERE target_durable_id = ? AND state = ? ORDER BY seq",
+            )
+            .expect("prepare explain single");
+        let details: Vec<String> = stmt
+            .query_map(rusqlite::params!["sess-1", "queued"], |row| {
+                row.get::<_, String>(3)
+            })
+            .expect("explain single rows")
+            .filter_map(Result::ok)
+            .collect();
+        details.join(" | ")
+    };
+    assert!(
+        plan_single.contains("deliveries_target_state_seq"),
+        "single-state plan should use the target/state/seq index: {plan_single}"
+    );
+    let plan_multi: String = {
+        let mut stmt = db
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT * FROM deliveries WHERE target_durable_id = ? AND state IN (?, ?) ORDER BY +seq",
+            )
+            .expect("prepare explain multi");
+        let details: Vec<String> = stmt
+            .query_map(rusqlite::params!["sess-1", "queued", "admitting"], |row| {
+                row.get::<_, String>(3)
+            })
+            .expect("explain multi rows")
+            .filter_map(Result::ok)
+            .collect();
+        details.join(" | ")
+    };
+    assert!(
+        plan_multi.contains("deliveries_target_state_seq"),
+        "multi-state plan should use the target/state/seq index: {plan_multi}"
+    );
+    drop(db);
+
+    let ids = |rows: Vec<DeliveryRow>| {
+        rows.into_iter()
+            .map(|row| row.delivery_id)
+            .collect::<Vec<_>>()
+    };
+    let empty = store
+        .list(Some("sess-1"), None, Some(&[]))
+        .expect("empty states list");
+    assert!(
+        empty.is_empty(),
+        "an explicit empty state list matches nothing"
+    );
+
+    let queued = store
+        .list(Some("sess-1"), None, Some(&[DeliveryState::Queued]))
+        .expect("queued list");
+    assert_eq!(ids(queued), vec!["del-queued"]);
+
+    let queued_or_admitting = store
+        .list(
+            Some("sess-1"),
+            None,
+            Some(&[DeliveryState::Queued, DeliveryState::Admitting]),
+        )
+        .expect("queued/admitting list");
+    assert_eq!(
+        ids(queued_or_admitting),
+        vec!["del-admitting", "del-queued"]
+    );
+
+    let root_applied = store
+        .list(None, Some("root-a"), Some(&[DeliveryState::Applied]))
+        .expect("root applied list");
+    assert_eq!(ids(root_applied), vec!["del-applied"]);
+
+    let all = store
+        .list(Some("sess-1"), None, None)
+        .expect("unfiltered list");
+    assert_eq!(
+        ids(all),
+        vec!["del-applied", "del-refused", "del-admitting", "del-queued"]
+    );
+
+    let read = maho_omo_gateway::thread::queued_turns::with_queued_turns(
+        store.as_ref(),
+        serde_json::json!({ "kind": "ok", "thread": "sess-1" }),
+    );
+    let turns = read
+        .get("queued_turns")
+        .and_then(|value| value.as_array())
+        .expect("queued_turns attached");
+    let summary: Vec<(String, String, String)> = turns
+        .iter()
+        .map(|turn| {
+            (
+                turn.get("turn_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                turn.get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                turn.get("delivery_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (
+                "11".to_owned(),
+                "queued".to_owned(),
+                "del-admitting".to_owned()
+            ),
+            (
+                "12".to_owned(),
+                "queued".to_owned(),
+                "del-queued".to_owned()
+            ),
+        ]
     );
 }

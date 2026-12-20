@@ -2681,12 +2681,63 @@ pub fn list_deliveries(
     ctx: &StoreContext,
     target_durable_id: Option<&str>,
     root_id: Option<&str>,
+    states: Option<&[DeliveryState]>,
 ) -> Result<Vec<DeliveryRow>, StoreError> {
+    // An explicit empty state list matches no row; do not run the query at all.
+    if let Some(states) = states
+        && states.is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    let state_clause = match states {
+        None => String::new(),
+        Some([_]) => " AND state = ?".to_owned(),
+        Some(many) => {
+            let placeholders = many.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+            format!(" AND state IN ({placeholders})")
+        }
+    };
+    let state_params: Vec<SqliteValue> = states
+        .unwrap_or(&[])
+        .iter()
+        .map(|state| v_str(state.as_str()))
+        .collect();
     if let Some(target) = target_durable_id {
-        return select_rows(ctx, "target_durable_id = ?", &[v_str(target)], Some("seq"));
+        let mut params = vec![v_str(target)];
+        params.extend(state_params);
+        // For a multi-state IN filter, `+seq` keeps SQLite off UNIQUE(target_durable_id, seq) (which would only
+        // avoid the tiny sort by scanning many historical rows) and drives the lookup through
+        // deliveries_target_state_seq(target_durable_id, state, seq).
+        let order = if states.is_some_and(|states| states.len() > 1) {
+            "+seq"
+        } else {
+            "seq"
+        };
+        return select_rows(
+            ctx,
+            &format!("target_durable_id = ?{state_clause}"),
+            &params,
+            Some(order),
+        );
     }
     if let Some(root) = root_id {
-        return select_rows(ctx, "root_id = ?", &[v_str(root)], Some("created_at, seq"));
+        let mut params = vec![v_str(root)];
+        params.extend(state_params);
+        return select_rows(
+            ctx,
+            &format!("root_id = ?{state_clause}"),
+            &params,
+            Some("created_at, seq"),
+        );
+    }
+    if let Some(states) = states {
+        let clause = if states.len() == 1 {
+            "state = ?".to_owned()
+        } else {
+            let placeholders = states.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+            format!("state IN ({placeholders})")
+        };
+        return select_rows(ctx, &clause, &state_params, Some("created_at, seq"));
     }
     select_rows(ctx, "1 = 1", &[], Some("created_at, seq"))
 }

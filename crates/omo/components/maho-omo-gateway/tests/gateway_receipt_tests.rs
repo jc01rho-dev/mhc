@@ -516,7 +516,7 @@ fn a_retained_receipt_exposes_each_refusal_without_changing_its_original_admissi
             }
             other => panic!("expected a replay, got {other:?}"),
         }
-        let rows = store.list(Some("target"), None).expect("list");
+        let rows = store.list(Some("target"), None, None).expect("list");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].state, DeliveryState::Refused);
         assert_eq!(rows[0].reason.as_deref(), Some(reason.as_str()));
@@ -644,7 +644,10 @@ fn a_queued_row_is_pending_until_its_lifetime_passes_and_then_settles_expired() 
             reason: ReceiptRefusalReason::Expired
         }
     );
-    let row = store.list(Some("target"), None).expect("list").remove(0);
+    let row = store
+        .list(Some("target"), None, None)
+        .expect("list")
+        .remove(0);
     assert_eq!(row.state, DeliveryState::Refused);
     assert_eq!(row.reason.as_deref(), Some("expired"));
     let marker = maho_omo_gateway::gateway_inbox_directory(dir.path(), "target").join("d-1");
@@ -702,7 +705,10 @@ fn a_claimed_row_has_no_outcome_until_the_session_file_proves_it_was_written() {
         ),
         ReceiptOutcome::Applied
     );
-    let row = store.list(Some("target"), None).expect("list").remove(0);
+    let row = store
+        .list(Some("target"), None, None)
+        .expect("list")
+        .remove(0);
     assert_eq!(row.state, DeliveryState::Applied);
 }
 

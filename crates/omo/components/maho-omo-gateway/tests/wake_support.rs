@@ -151,7 +151,7 @@ impl WakeHarness {
     }
 
     pub fn rows(&self, target: &str) -> Vec<(String, Option<String>)> {
-        let mut rows = self.store.list(Some(target), None).expect("list");
+        let mut rows = self.store.list(Some(target), None, None).expect("list");
         rows.sort_by_key(|row| row.created_at);
         rows.into_iter()
             .map(|row| (row.state.as_str().to_owned(), row.reason))
