@@ -1087,3 +1087,47 @@ fn given_two_threads_waking_the_same_session_concurrently_when_both_finish_then_
     });
     assert_eq!(s.carrier.serial_chain_count(), 0);
 }
+
+#[test]
+fn given_stop_racing_arm_while_schedule_runs_when_arm_finishes_then_returned_cancel_is_invoked() {
+    let h = WakeHarness::new();
+    let fake = FakeEngineHost::new(FakeEngineOptions::default());
+    let path = h.path("s1");
+    fake.set_snapshot(&path, streaming());
+
+    let slot: Arc<std::sync::OnceLock<Carrier>> = Arc::default();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let immediate: Arc<Mutex<Vec<maho_omo_gateway::thread::wake::carrier::ScheduledRun>>> =
+        Arc::default();
+    let slot_in = slot.clone();
+    let cancelled_in = cancelled.clone();
+    let immediate_in = immediate.clone();
+    let schedule: Schedule = Arc::new(move |run, delay_ms| {
+        if delay_ms == 0 {
+            immediate_in.lock().expect("immediate").push(run);
+            return Box::new(|| {});
+        }
+        // Simulate `carrier.stop()` landing while `arm()` is inside `(self.options.schedule)(...)`.
+        if let Some(carrier) = slot_in.get() {
+            carrier.stop();
+        }
+        let flag = cancelled_in.clone();
+        Box::new(move || flag.store(true, Ordering::SeqCst))
+    });
+
+    let carrier = carrier_over(
+        &h,
+        h.store.clone(),
+        &fake,
+        &Knobs::default(),
+        schedule,
+        None,
+    );
+    let _ = slot.set(carrier);
+    for run in std::mem::take(&mut *immediate.lock().expect("immediate")) {
+        run();
+    }
+    let carrier = slot.get().expect("carrier");
+    assert!(is_open(&wake(carrier, "s1")));
+    assert!(cancelled.load(Ordering::SeqCst));
+}
