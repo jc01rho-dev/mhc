@@ -105,6 +105,7 @@ impl TokenClient {
             }
             form.append_pair("client_id", &self.client_id);
             form.append_pair("client_secret", &self.client_secret);
+            let body = form.finish();
             let response = tokio::select! {
                 biased;
                 () = signal.cancelled() => anyhow::bail!("Google token request cancelled"),
@@ -116,7 +117,7 @@ impl TokenClient {
                         ("Content-Type".into(), "application/x-www-form-urlencoded".into()),
                         ("DPoP".into(), proof),
                     ],
-                    body: Some(form.finish()),
+                    body: Some(body),
                     timeout_ms: Some(TIMEOUT_MS),
                 }, signal) => result?,
             };
