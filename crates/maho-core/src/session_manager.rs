@@ -3392,22 +3392,27 @@ impl SessionManager {
     /// resident tail. `None` when `skip` exceeds the history or the tail no longer holds every
     /// entry after it (a compaction trim dropped some), so callers fall back to `entries()`.
     pub fn entries_after(&self, skip: usize) -> Option<Vec<Value>> {
+        Some(
+            self.resident_entries_after(skip)?
+                .into_iter()
+                .map(|entry| self.materialize_entry(entry))
+                .collect(),
+        )
+    }
+
+    /// `entries_after(skip)` before materialization: the resident entries it would materialize.
+    fn resident_entries_after(&self, skip: usize) -> Option<Vec<&Value>> {
         if self.mirror_trimmed && skip < self.trimmed_entry_count {
             return None;
         }
         let count = self.full_entry_count.checked_sub(skip)?;
-        let resident: Vec<&Value> = self
+        let mut resident: Vec<&Value> = self
             .file_entries
             .iter()
             .filter(|entry| entry_type(entry) != "session")
             .collect();
         let start = resident.len().checked_sub(count)?;
-        Some(
-            resident[start..]
-                .iter()
-                .map(|entry| self.materialize_entry(entry))
-                .collect(),
-        )
+        Some(resident.split_off(start))
     }
 
     /// Folds the whole history (every branch, append order, like `entries()`) without keeping a
@@ -4152,6 +4157,47 @@ impl SessionManager {
         match self.leaf_id.as_deref() {
             Some(id) => self.branch(Some(id)),
             None => Vec::new(),
+        }
+    }
+
+    /// The context entries a transcript replay renders, visited unmaterialized in order, each with
+    /// a materializer that returns that entry exactly as the materialized selection holds it.
+    /// While the resident mirror holds every entry (`entries_after(0)` is `Some`) the selection is
+    /// `current_context_entries()`; otherwise it is `build_context_entries(&entries(), leaf_id())`
+    /// over the full on-disk history. The selection reads only `type`, `id`, `parentId` and
+    /// `firstKeptEntryId`, which are never externalized, so selecting on the resident entries
+    /// picks the same entries.
+    // PERF-DIVERGENCE(senpi interactive-mode.ts renderSessionEntries): upstream reads its in-memory
+    // context entries; the port used to materialize (and clone) every one of them, and to
+    // materialize the whole resident history only to test `entries_after(0)`.
+    pub fn visit_replay_context_entries(
+        &self,
+        visit: &mut dyn FnMut(&Value, &dyn Fn(&Value) -> Value),
+    ) {
+        if self.resident_entries_after(0).is_some() {
+            let materialize =
+                |entry: &Value| self.materialize_refs(std::iter::once(entry)).remove(0);
+            let path = self.resident_path_refs(Some(self.leaf_id.as_deref().unwrap_or_default()));
+            for entry in context_entry_refs(path) {
+                visit(entry, &materialize);
+            }
+            return;
+        }
+        if self.mirror_trimmed && self.session_file.is_some() {
+            let all: Vec<Value> = self
+                .load_full_history_entries()
+                .into_iter()
+                .filter(|entry| entry_type(entry) != "session")
+                .collect();
+            let materialize = |entry: &Value| self.resident_store.materialize(entry);
+            for entry in context_entry_refs(session_path_refs(&all, self.leaf_id.as_deref())) {
+                visit(entry, &materialize);
+            }
+            return;
+        }
+        let materialized = |entry: &Value| entry.clone();
+        for entry in build_context_entries(&self.entries(), self.leaf_id.as_deref()) {
+            visit(&entry, &materialized);
         }
     }
 
@@ -5144,6 +5190,55 @@ mod tests {
         let marker = full[1]["id"].clone();
         let (_, tail) = manager.current_branch_tail(0, &mut |entry: &Value| entry["id"] == marker);
         assert_eq!(tail.as_slice(), &full[1..]);
+    }
+
+    #[test]
+    fn replay_context_entries_materialize_to_the_old_selection() {
+        let replay = |manager: &SessionManager| {
+            let mut entries = Vec::new();
+            manager.visit_replay_context_entries(&mut |entry, materialize| {
+                entries.push(materialize(entry));
+            });
+            entries
+        };
+        let old = |manager: &SessionManager| {
+            if manager.entries_after(0).is_none() {
+                build_context_entries(&manager.entries(), manager.leaf_id())
+            } else {
+                manager.current_context_entries()
+            }
+        };
+        let big = "x".repeat(64 * 1024);
+        let dir = tempfile::tempdir().expect("session directory");
+        let directory = dir.path().to_string_lossy();
+        let mut manager = SessionManager::create(&directory, Some(&directory), None);
+        assert_eq!(replay(&manager), old(&manager));
+
+        manager.append_message(json!({ "role": "user", "content": big, "timestamp": 0 }));
+        manager.append_custom("note", Some(json!({ "text": big })));
+        let kept = manager.append_message(json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": big }],
+            "timestamp": 1,
+        }));
+        assert!(manager.entries_after(0).is_some());
+        assert_eq!(replay(&manager), old(&manager));
+        assert_eq!(replay(&manager).len(), 3);
+
+        let kept_id = kept["id"].as_str().expect("kept");
+        manager.append_compaction(&big, kept_id, 10, None, Some(json!({ "input": 1 })), None);
+        manager.append_message(json!({ "role": "user", "content": "after", "timestamp": 2 }));
+        assert!(manager.entries_after(0).is_none());
+        assert_eq!(replay(&manager), old(&manager));
+
+        assert!(
+            manager
+                .create_branched_session(kept_id)
+                .expect("fork")
+                .is_some()
+        );
+        assert_eq!(replay(&manager), old(&manager));
+        assert!(!replay(&manager).is_empty());
     }
 
     #[test]
