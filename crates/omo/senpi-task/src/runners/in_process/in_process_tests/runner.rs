@@ -67,7 +67,10 @@ fn given_a_mismatch_whose_session_teardown_also_fails_when_start_runs_then_the_f
         "vendor-a",
         "luna",
     ));
-    let error = runner.start(&spec).expect_err("refused");
+    let error = match runner.start(&spec) {
+        Ok(_) => panic!("refused"),
+        Err(error) => error,
+    };
     assert_eq!(error.failure.kind, RunnerFailureKind::SessionTeardownFailed);
     assert!(
         error
