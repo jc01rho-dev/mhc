@@ -9,12 +9,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use maho_ext_api::{
-    EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionUi,
-    ExtensionUiDialogOptions, JsonValue, NotificationType, UiFuture,
+    EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent,
+    ExtensionMode, ExtensionUi, ExtensionUiDialogOptions, JsonValue, NotificationType,
+    SessionReason, UiFuture,
 };
 use maho_omo_agent_home::resolve_agent_home;
 use serde_json::json;
 
+use crate::crash_marker::{
+    AbnormalExit, CrashMarker, CrashMarkerClock, CrashMarkerIo, PidProbe, StateDir,
+    create_crash_marker, is_process_alive,
+};
 use crate::draft::{FeedbackKind, UploadRedactor};
 use crate::runtime::{
     FeedbackCommandUi, FeedbackCore, FeedbackCoreConfig, FeedbackSession, run_feedback_command,
@@ -66,6 +71,80 @@ pub struct FeedbackComponentOptions {
         Option<Arc<dyn maho_omo_memory::device_session::account_source::CredentialStore>>,
     /// Shared component logger supplied by the composition (`feedback.report_rejected`).
     pub logger: Option<Arc<dyn maho_ext_api::ComponentLogger>>,
+    /// Upstream `crashMarker: Partial<CrashMarkerIo>`: test seams for the crash marker.
+    pub crash_marker: CrashMarkerOverrides,
+}
+
+/// Upstream `Partial<CrashMarkerIo>`; unset fields use this process's pid, the OS liveness probe and
+/// the component clock.
+#[derive(Clone, Default)]
+pub struct CrashMarkerOverrides {
+    pub pid: Option<u32>,
+    pub is_alive: Option<PidProbe>,
+    pub now: Option<CrashMarkerClock>,
+}
+
+// A notice, never a dialog: a terminal an orchestrator starts gets its task typed in right after start, and a
+// dialog opened at first paint would take that input (oh-my-openagent#17092).
+pub const CRASH_NOTICE: &str = "OmO stopped unexpectedly last time. Run /bug to send a problem report; you see exactly what is sent before anything goes.";
+
+fn crash_section_text(exits: &[AbnormalExit]) -> String {
+    exits
+        .iter()
+        .map(|exit| {
+            format!(
+                "An OmO session started {} ended without a clean exit.",
+                exit.started_at
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Default)]
+struct CrashState {
+    tracking: bool,
+    /// The stopped runs the notice named; the next /bug in this process reports them, once.
+    unreported: Vec<AbnormalExit>,
+}
+
+/// Upstream `trackThisProcess`: claim the stale markers, record this process, and offer the report
+/// as a notice after the first paint. The host turns SIGTERM/SIGHUP into a `quit` shutdown, so the
+/// shutdown handler covers upstream's separate stop-signal watch.
+fn track_this_process(
+    marker: &CrashMarker,
+    crash: &Arc<Mutex<CrashState>>,
+    logger: Option<Arc<dyn maho_ext_api::ComponentLogger>>,
+    ctx: &ExtensionContext,
+) {
+    let taken = marker
+        .take_abnormal_exits()
+        .and_then(|exits| marker.mark_running().map(|()| exits));
+    let exits = match taken {
+        Ok(exits) => exits,
+        Err(error) => {
+            if let Some(logger) = logger.or_else(|| ctx.logger.clone()) {
+                logger.warn(
+                    "omo-senpi feedback could not record this session for crash reports",
+                    Some(&JsonValue::String(error.to_string())),
+                );
+            }
+            return;
+        }
+    };
+    if exits.is_empty() || marker.asking_disabled() {
+        return;
+    }
+    let ui = Arc::clone(&ctx.ui);
+    let crash = Arc::clone(crash);
+    let offer = move || {
+        lock(&crash).unreported = exits;
+        ui.notify(CRASH_NOTICE, NotificationType::Info);
+    };
+    match ctx.defer_macrotask.as_ref() {
+        Some(defer) => defer(Box::new(offer)),
+        None => offer(),
+    }
 }
 
 #[derive(Clone, Default)]
@@ -200,6 +279,31 @@ impl Extension for FeedbackComponent {
         let state_env = env.clone();
         let origin_env = env.clone();
         let env_for_commands = env.clone();
+        let interactive_surface =
+            env.get("OMO_NATIVE_SURFACE").map(String::as_str) != Some("desktop");
+        let state_dir: StateDir = Arc::new(move || {
+            fixed_state_dir
+                .clone()
+                .unwrap_or_else(|| state_dir_of(&state_env, &home))
+        });
+        let marker_now = options
+            .crash_marker
+            .now
+            .clone()
+            .unwrap_or_else(|| Arc::clone(&now));
+        let marker = Arc::new(create_crash_marker(
+            Arc::clone(&state_dir),
+            CrashMarkerIo {
+                pid: options.crash_marker.pid.unwrap_or_else(std::process::id),
+                is_alive: options
+                    .crash_marker
+                    .is_alive
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(is_process_alive)),
+                now: marker_now,
+            },
+        ));
+        let crash: Arc<Mutex<CrashState>> = Arc::default();
 
         let core = Arc::new(FeedbackCore::new(FeedbackCoreConfig {
             env,
@@ -207,11 +311,7 @@ impl Extension for FeedbackComponent {
             omo_version,
             maho_version,
             channel,
-            state_dir: Arc::new(move || {
-                fixed_state_dir
-                    .clone()
-                    .unwrap_or_else(|| state_dir_of(&state_env, &home))
-            }),
+            state_dir,
             api_origin: Arc::new(move || crate::submit::feedback_service_origin(&origin_env)),
             transport: options.transport.clone().unwrap_or_else(default_transport),
             logger: options.logger.clone(),
@@ -222,9 +322,19 @@ impl Extension for FeedbackComponent {
 
         let live: Arc<Mutex<LiveSessions>> = Arc::default();
         let on_start = Arc::clone(&live);
+        let start_marker = Arc::clone(&marker);
+        let start_crash = Arc::clone(&crash);
+        let start_logger = options.logger.clone();
         api.on(
             EventKind::SessionStart,
             Arc::new(move |_, ctx| {
+                // RPC mode binds a real UI context too (has_ui), with no person to answer the offer.
+                if ctx.mode == ExtensionMode::Tui && ctx.has_ui && interactive_surface {
+                    let first = !std::mem::replace(&mut lock(&start_crash).tracking, true);
+                    if first {
+                        track_this_process(&start_marker, &start_crash, start_logger.clone(), ctx);
+                    }
+                }
                 if let Some(id) = session_id_of(ctx) {
                     let mut sessions = lock(&on_start);
                     sessions.by_id.retain(|(key, _)| *key != id);
@@ -235,9 +345,24 @@ impl Extension for FeedbackComponent {
             }),
         );
         let on_shutdown = Arc::clone(&live);
+        let stop_marker = Arc::clone(&marker);
+        let stop_logger = options.logger.clone();
         api.on(
             EventKind::SessionShutdown,
-            Arc::new(move |_, ctx| {
+            Arc::new(move |event, ctx| {
+                let quit = matches!(event, ExtensionEvent::SessionShutdown(shutdown) if shutdown.reason == SessionReason::Quit);
+                let stopped = if quit {
+                    stop_marker.mark_stopped()
+                } else {
+                    Ok(())
+                };
+                let logger = stop_logger.clone().or_else(|| ctx.logger.clone());
+                if let (Err(error), Some(logger)) = (stopped, logger) {
+                    logger.warn(
+                        "omo-senpi feedback could not remove its crash marker",
+                        Some(&JsonValue::String(error.to_string())),
+                    );
+                }
                 if let Some(id) = session_id_of(ctx) {
                     let mut sessions = lock(&on_shutdown);
                     sessions.by_id.retain(|(key, _)| *key != id);
@@ -319,11 +444,23 @@ impl Extension for FeedbackComponent {
             let command_redactor = redactor.clone();
             let command_env = command_env.clone();
             let command_store = command_store.clone();
+            let command_crash = Arc::clone(&crash);
             api.register_command(
                 name,
                 Some(description.into()),
                 Some(hint.into()),
                 Arc::new(move |args: &str, ctx: &ExtensionContext| {
+                    // Only /bug carries the stopped runs the crash notice named, and only once.
+                    let exits = if kind == FeedbackKind::Bug {
+                        std::mem::take(&mut lock(&command_crash).unreported)
+                    } else {
+                        Vec::new()
+                    };
+                    let draft_input = if exits.is_empty() {
+                        json!({})
+                    } else {
+                        json!({"sections": [{"id": "crash", "text": crash_section_text(&exits)}]})
+                    };
                     let core = Arc::clone(&command_core);
                     let redactor = command_redactor.clone();
                     let command_env = command_env.clone();
@@ -345,7 +482,7 @@ impl Extension for FeedbackComponent {
                             || async move {
                                 Ok(prepare_core.prepare(
                                     Some(session_view(ctx)),
-                                    &json!({}),
+                                    &draft_input,
                                     &prepare_redact,
                                 ))
                             },
