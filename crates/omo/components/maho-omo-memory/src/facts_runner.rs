@@ -670,19 +670,11 @@ impl FactsExtractorRunner {
         let signal = input.signal.clone().unwrap_or_default();
         let cancel_state = signal.flag();
 
-        // The child runs from the identity's one stable work dir, pre-created here (senpi#8850).
+        // The child runs from the identity's one stable work dir, pre-created here through the
+        // EINTR-resilient fs boundary (senpi#8850).
         let work_dir = self.identity.paths.child_work.clone();
-        {
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            if let Err(err) = builder.create(&work_dir) {
-                return Err(format!("failed to create facts child work dir: {err}"));
-            }
+        if let Err(err) = memory_core::fs::create_dir_all(&work_dir) {
+            return Err(format!("failed to create facts child work dir: {err}"));
         }
 
         let payload_path = dir.join("facts-payload.json");
