@@ -17,7 +17,7 @@ use crate::host_handover_parked::{
 use crate::session_path_key::canonical_session_path;
 use maho_core::session_retirement::{RetirementFault, read_session_retirement};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// `faults: "throw" | "skip"`: whether a park whose retirement cannot be read refuses the caller (the listing
@@ -33,6 +33,8 @@ pub enum ParkFaults {
 pub struct ListablePark {
     pub park: HandoverParkedEntry,
     pub mtime_ms: f64,
+    /// The session header's `timestamp` in ISO 8601, when it names a valid one: the creation time, never a rehost.
+    pub created_at: Option<String>,
 }
 
 /// Why one park could not be judged as kept or retired.
@@ -44,23 +46,56 @@ enum ParkFault {
     Unreadable(String),
 }
 
-/// The durable id a park's session file names (the park's own when the file names none), when that session is
-/// retired (senpi `retiredPark`). A park whose file cannot be read is a fault of its own, never a silent "no id":
-/// the listing leaves that park out, logged, and never wakes it unproven (senpi#8102).
-fn retired_park(agent_dir: &Path, park: &HandoverParkedEntry) -> Result<Option<String>, ParkFault> {
-    let from_file =
-        match maho_core::foreign_session_holders::session_id_from_file(&park.session_path) {
-            Ok(id) => id,
+/// What one read of a park's session header found (senpi `inspectPark`).
+struct InspectedPark {
+    /// The durable id the file names (the park's own when the file names none), when that session is retired.
+    retired_id: Option<String>,
+    /// The header's creation time, never the rehost time.
+    created_at: Option<String>,
+}
+
+/// senpi `inspectPark` (senpi#16767): the header read for retirement also supplies the creation time. A park whose
+/// file cannot be read is a fault of its own, never a silent "no id": the listing leaves that park out, logged, and
+/// never wakes it unproven (senpi#8102).
+fn inspect_park(
+    agent_dir: Option<&Path>,
+    park: &HandoverParkedEntry,
+) -> Result<InspectedPark, ParkFault> {
+    let header =
+        match maho_core::foreign_session_holders::session_header_from_file(&park.session_path) {
+            Ok(header) => header,
             Err(error) => return Err(ParkFault::Unreadable(error.to_string())),
         };
-    let Some(id) = from_file.or_else(|| park.durable_session_id.clone()) else {
-        return Ok(None);
-    };
-    match read_session_retirement(agent_dir, &id) {
-        Ok(Some(_)) => Ok(Some(id)),
-        Ok(None) => Ok(None),
-        Err(fault) => Err(ParkFault::Retirement(Box::new(fault))),
+    let id = header
+        .as_ref()
+        .and_then(|header| header["id"].as_str())
+        .map(str::to_owned)
+        .or_else(|| park.durable_session_id.clone());
+    if let (Some(agent_dir), Some(id)) = (agent_dir, id) {
+        match read_session_retirement(agent_dir, &id) {
+            Ok(Some(_)) => {
+                return Ok(InspectedPark {
+                    retired_id: Some(id),
+                    created_at: None,
+                });
+            }
+            Ok(None) => {}
+            Err(fault) => return Err(ParkFault::Retirement(Box::new(fault))),
+        }
     }
+    let created_at = header
+        .as_ref()
+        .and_then(|header| header["timestamp"].as_str())
+        .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+        .map(|created| {
+            created
+                .with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        });
+    Ok(InspectedPark {
+        retired_id: None,
+        created_at,
+    })
 }
 
 fn kept_closed(park: &HandoverParkedEntry, why: &str) {
@@ -83,28 +118,29 @@ pub async fn listable_parks(
     };
     let mut listable = Vec::new();
     for park in read_handover_parked_sessions(daemon_dir).await {
-        if let Some(agent_dir) = agent_dir {
-            match retired_park(agent_dir, &park) {
-                Ok(Some(_id)) => {
-                    // Only while the record on disk is still the one read: an explicit reopen that re-recorded the
-                    // session in between keeps its new record (senpi#8094 review).
-                    clear_parked_session_if_unchanged(daemon_dir, &park).await;
-                    continue;
-                }
-                Ok(None) => {}
-                Err(ParkFault::Retirement(fault)) if faults == ParkFaults::Throw => {
-                    return Err(*fault);
-                }
-                Err(ParkFault::Retirement(fault)) => {
-                    kept_closed(&park, &format!("{} {}", fault.code(), fault.detail()));
-                    continue;
-                }
-                Err(ParkFault::Unreadable(why)) => {
-                    kept_closed(&park, &why);
-                    continue;
-                }
+        let created_at = match inspect_park(agent_dir, &park) {
+            Ok(InspectedPark {
+                retired_id: Some(_id),
+                ..
+            }) => {
+                // Only while the record on disk is still the one read: an explicit reopen that re-recorded the
+                // session in between keeps its new record (senpi#8094 review).
+                clear_parked_session_if_unchanged(daemon_dir, &park).await;
+                continue;
             }
-        }
+            Ok(InspectedPark { created_at, .. }) => created_at,
+            Err(ParkFault::Retirement(fault)) if faults == ParkFaults::Throw => {
+                return Err(*fault);
+            }
+            Err(ParkFault::Retirement(fault)) => {
+                kept_closed(&park, &format!("{} {}", fault.code(), fault.detail()));
+                continue;
+            }
+            Err(ParkFault::Unreadable(why)) => {
+                kept_closed(&park, &why);
+                continue;
+            }
+        };
         let Ok(file) = std::fs::metadata(&park.session_path) else {
             continue;
         };
@@ -116,7 +152,11 @@ pub async fn listable_parks(
             .ok()
             .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0.0, |since| since.as_secs_f64() * 1000.0);
-        listable.push(ListablePark { park, mtime_ms });
+        listable.push(ListablePark {
+            park,
+            mtime_ms,
+            created_at,
+        });
     }
     Ok(listable)
 }
@@ -286,7 +326,10 @@ pub async fn clear_retired_parks(
     };
     for park in read_handover_parked_sessions(daemon_dir).await {
         // A park whose retirement cannot be read here is not this one's to clear; the listing reports it.
-        if matches!(retired_park(agent_dir, &park), Ok(Some(id)) if id == durable_session_id) {
+        if matches!(
+            inspect_park(Some(agent_dir), &park),
+            Ok(InspectedPark { retired_id: Some(id), .. }) if id == durable_session_id
+        ) {
             clear_parked_session_if_unchanged(daemon_dir, &park).await;
         }
     }
@@ -355,13 +398,22 @@ pub fn dormant_rows(
     handles: &mut DormantHandles,
     mut reserve: impl FnMut() -> Option<String>,
 ) -> Vec<Value> {
-    let loaded: Vec<PathBuf> = rows
+    if parks.is_empty() {
+        return Vec::new();
+    }
+    // Each loaded path is resolved once per listing, not once per park (senpi#16767).
+    let loaded: BTreeSet<PathBuf> = rows
         .iter()
         .filter_map(|row| row["sessionPath"].as_str())
         .map(path_key)
         .collect();
     let mut out = Vec::new();
-    for ListablePark { park, mtime_ms } in parks {
+    for ListablePark {
+        park,
+        mtime_ms,
+        created_at,
+    } in parks
+    {
         if loaded.contains(&path_key(&park.session_path)) {
             continue;
         }
@@ -370,7 +422,18 @@ pub fn dormant_rows(
         };
         let idle_ms = crate::connection_handler::now_ms() - mtime_ms;
         let context = park_context(park);
-        out.push(dormant_row(park, &handle, idle_ms, &context));
+        let mut row = dormant_row(park, &handle, idle_ms, &context);
+        if let Some(created_at) = created_at {
+            row["createdAt"] = created_at.clone().into();
+        }
+        if let Some(updated) =
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(mtime_ms.trunc() as i64)
+        {
+            row["updatedAt"] = updated
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                .into();
+        }
+        out.push(row);
     }
     out
 }
