@@ -1858,10 +1858,12 @@ fn build_params(
         if compat.zai_tool_stream {
             params.insert("tool_stream".to_owned(), Value::Bool(true));
         }
-    } else if has_tool_history(&context.messages) && !compat.omit_empty_tools {
+    } else if options.is_none_or(|options| options.omit_empty_tools != Some(true))
+        && !compat.omit_empty_tools
+        && has_tool_history(&context.messages)
+    {
         // Anthropic (via LiteLLM/proxy) requires the tools param when the conversation has
         // tool_calls/tool_results.
-
         params.insert("tools".to_owned(), Value::Array(Vec::new()));
     }
 
