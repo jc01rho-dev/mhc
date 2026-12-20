@@ -3,6 +3,7 @@
 //! One upstream source file per Rust module:
 //! - `collect.ts` -> [`collect`]
 //! - `collect-host.ts` -> [`collect_host`]
+//! - `crash-marker.ts` -> [`crash_marker`]
 //! - `draft.ts` -> [`draft`]
 //! - `submit.ts` -> [`submit`]
 //! - `runtime.ts` -> [`runtime`]
@@ -10,6 +11,7 @@
 
 pub mod collect;
 pub mod collect_host;
+pub mod crash_marker;
 pub mod draft;
 pub mod index;
 pub mod runtime;
