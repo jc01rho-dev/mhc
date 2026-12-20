@@ -349,6 +349,13 @@ enum CopyOutcome {
 /// The outcome of a queued settings write, reported on the UI task in park order.
 type SettingsWriteSettle = Box<dyn FnOnce(&mut InteractiveMode, Result<(), String>)>;
 
+type PendingWriteWork = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+struct PendingWrite {
+    work: PendingWriteWork,
+    settle: SettingsWriteSettle,
+}
+
 /// A settings write queued by a user interaction. `SettingsManager::set` can `thread::sleep` on the
 /// file lock; it runs in `spawn_blocking` only after paint. `settle` reports the outcome on the UI
 /// task, in park order; `None` reports a failure the way the selector always has.
@@ -1323,6 +1330,7 @@ pub struct InteractiveMode {
     /// User-interaction settings writes (the selector's default model, recorded tips) deferred off
     /// the UI thread. See [`PendingSettingsWrite`].
     pending_settings_writes: Rc<RefCell<std::collections::VecDeque<PendingSettingsWrite>>>,
+    pending_writes: Rc<RefCell<std::collections::VecDeque<PendingWrite>>>,
     /// The newest `tipsHistory` record queued for the settings writer, read by tip resolution until
     /// that write settles, and the count of those writes queued so far.
     queued_tips_history: Option<std::collections::HashMap<String, u64>>,
@@ -3420,6 +3428,7 @@ impl InteractiveMode {
             refused_unknown_command_text: None,
             model_search_term: None,
             pending_settings_writes: Rc::new(RefCell::new(std::collections::VecDeque::new())),
+            pending_writes: Rc::new(RefCell::new(std::collections::VecDeque::new())),
             queued_tips_history: None,
             tips_history_writes: 0,
             pending_keybindings_edit: None,
@@ -6934,6 +6943,11 @@ impl InteractiveMode {
         self.set_tip_shown(tip_id, now_ms);
     }
 
+    #[doc(hidden)]
+    pub fn rename_session_for_test(&mut self, path: &str, name: Option<&str>) {
+        (self.session_rename_callback())(path, name);
+    }
+
     /// Whether parked work (`/new`, `/resume`, `/fork`, reload tails) is still in flight. The
     /// production loop keeps polling it within a frame while its waker fires.
     pub fn has_parked_actions(&self) -> bool {
@@ -9340,6 +9354,36 @@ impl InteractiveMode {
                 },
             );
         }
+        let pending_writes = std::mem::take(&mut *self.pending_writes.borrow_mut());
+        for write in pending_writes {
+            let PendingWrite { work, settle } = write;
+            self.park_action(
+                async move {
+                    match tokio::task::spawn_blocking(work).await {
+                        Ok(result) => result,
+                        Err(error) => Err(error.to_string()),
+                    }
+                },
+                move |mode, result| settle(mode, result),
+            );
+        }
+    }
+
+    fn session_rename_callback(&self) -> crate::components::session_selector::SessionRenameHandler {
+        let rename_writes = self.pending_writes.clone();
+        Box::new(move |path, name| {
+            let path = path.to_owned();
+            let name = name.map(str::to_owned);
+            rename_writes.borrow_mut().push_back(PendingWrite {
+                work: Box::new(move || -> Result<(), String> {
+                    let mut manager =
+                        maho_core::session_manager::SessionManager::open(&path, None, None, None)?;
+                    manager.append_session_info(name.as_deref());
+                    Ok(())
+                }),
+                settle: Box::new(|_: &mut InteractiveMode, _: Result<(), String>| {}),
+            });
+        })
     }
 
     /// Queue a global settings write from a user interaction; see [`PendingSettingsWrite`].
@@ -10181,13 +10225,7 @@ impl InteractiveMode {
                     exited.borrow_mut().take();
                 }),
                 Box::new(move || host.request_render()),
-                Some(Box::new(|path, name| {
-                    if let Ok(mut manager) =
-                        maho_core::session_manager::SessionManager::open(path, None, None, None)
-                    {
-                        manager.append_session_info(name);
-                    }
-                })),
+                Some(self.session_rename_callback()),
                 Some(true),
                 self.host_session_file().as_deref(),
                 std::env::var("HOME").ok(),

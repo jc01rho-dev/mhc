@@ -6049,6 +6049,86 @@ async fn real_loop_pumps_startup_initial_prompt_without_freezing_the_first_frame
 }
 
 #[tokio::test]
+async fn resume_picker_rename_is_written_after_paint_not_inline() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().to_string_lossy().into_owned();
+    let mut manager = maho_core::session_manager::SessionManager::create(&dir, Some(&dir), None);
+    manager.append_message(serde_json::json!({
+        "role": "user",
+        "content": "hi",
+        "timestamp": 1
+    }));
+    manager.append_message(serde_json::json!({
+        "role": "assistant",
+        "content": [],
+        "provider": "p",
+        "model": "m",
+        "timestamp": 2
+    }));
+    let path = manager.session_file().expect("session file").to_owned();
+    drop(manager);
+
+    let (mut mode, _directory) = native_mode();
+    mode.rename_session_for_test(&path, Some("renamed"));
+    let before = std::fs::read_to_string(&path).expect("read session before paint");
+    assert!(!before.contains("session_info"));
+    assert!(!mode.has_parked_action_for_test());
+
+    let (wake_tx, mut wake) = tokio::sync::mpsc::unbounded_channel();
+    let waker = std::task::Waker::from(std::sync::Arc::new(TurnWaker { wake: wake_tx }));
+    loop {
+        mode.poll_after_paint(&waker);
+        if !mode.has_parked_action_for_test() {
+            break;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), wake.recv())
+            .await
+            .expect("parked rename settles within 10s")
+            .expect("parked rename wakes the frame");
+    }
+
+    let after = std::fs::read_to_string(&path).expect("read session after paint");
+    let has_rename = after.lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .is_some_and(|entry| {
+                entry["type"].as_str() == Some("session_info")
+                    && entry["name"].as_str() == Some("renamed")
+            })
+    });
+    assert!(has_rename, "session_info rename entry written: {after}");
+}
+
+#[tokio::test]
+async fn resume_picker_rename_of_a_missing_file_is_silent() {
+    use maho_tui::tui::Component;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let missing = tmp
+        .path()
+        .join("missing.jsonl")
+        .to_string_lossy()
+        .into_owned();
+    let (mut mode, _directory) = native_mode();
+    mode.rename_session_for_test(&missing, Some("nope"));
+
+    let (wake_tx, mut wake) = tokio::sync::mpsc::unbounded_channel();
+    let waker = std::task::Waker::from(std::sync::Arc::new(TurnWaker { wake: wake_tx }));
+    loop {
+        mode.poll_after_paint(&waker);
+        if !mode.has_parked_action_for_test() {
+            break;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), wake.recv())
+            .await
+            .expect("parked missing rename settles within 10s")
+            .expect("parked missing rename wakes the frame");
+    }
+
+    let frame = mode.render(80).join("\n");
+    assert!(!frame.contains("nope"));
+}
+
+#[tokio::test]
 async fn double_escape_on_empty_editor_opens_tree_within_the_window() {
     use maho_tui::tui::Component;
     let (mut mode, _directory) = native_mode();
