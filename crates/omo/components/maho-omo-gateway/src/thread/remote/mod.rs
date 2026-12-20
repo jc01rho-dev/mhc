@@ -7,6 +7,7 @@ pub mod address_book;
 pub mod agentd;
 pub mod attach_pool;
 pub mod closed_rows;
+pub mod context_tail;
 pub mod cross_device;
 pub mod device_service;
 pub mod far_request;

@@ -130,6 +130,8 @@ mod intake_tests;
 mod ledger_change_tests;
 #[path = "live_surface_endpoints_tests.rs"]
 mod live_surface_endpoints_tests;
+#[path = "local_entry_page_tests.rs"]
+mod local_entry_page_tests;
 #[path = "native_thread_host_tests.rs"]
 mod native_thread_host_tests;
 #[path = "prompt_tests.rs"]
