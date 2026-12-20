@@ -123,6 +123,7 @@ impl ManagedLspClient for GatedClient {
         Box::pin(async {
             Ok(LspDiagnosticsResult {
                 items: Vec::new(),
+                unconfirmed: None,
                 transient_error: None,
             })
         })

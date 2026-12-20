@@ -108,6 +108,7 @@ impl ManagedLspClient for FakeClient {
             self.active.fetch_sub(1, Ordering::SeqCst);
             (self.handler)(file_path).map(|items| LspDiagnosticsResult {
                 items,
+                unconfirmed: None,
                 transient_error: None,
             })
         })
@@ -223,6 +224,86 @@ async fn abort_after_first_file_schedules_no_later_file() {
 
     assert!(matches!(result, Err(LspError::Aborted)), "{result:?}");
     assert_eq!(*visited.lock().expect("visited"), vec![file("a.ts")]);
+}
+
+#[tokio::test]
+async fn unconfirmed_file_diagnostics_are_reported_by_the_directory_scan() {
+    const MESSAGE: &str = "Earlier diagnostics for a.ts may not reflect this edit.";
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let root = workspace.path().to_string_lossy().into_owned();
+    let file = |name: &str| workspace.path().join(name).to_string_lossy().into_owned();
+    struct UnconfirmedClient;
+    impl ManagedLspClient for UnconfirmedClient {
+        fn start(&self) -> ClientFuture<'_, Result<(), LspError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn initialize(&self) -> ClientFuture<'_, Result<(), LspError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stop(&self) -> ClientFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        fn command(&self) -> Vec<String> {
+            vec!["fake".to_string()]
+        }
+        fn diagnostics<'a>(
+            &'a self,
+            _file_path: &'a str,
+            _signal: Option<&'a AbortSignal>,
+        ) -> ClientFuture<'a, Result<LspDiagnosticsResult, LspError>> {
+            Box::pin(async {
+                Ok(LspDiagnosticsResult {
+                    items: vec![],
+                    unconfirmed: Some(crate::lsp::client::DiagnosticsUnconfirmed {
+                        kind: "not_republished",
+                        message: MESSAGE.to_string(),
+                    }),
+                    transient_error: None,
+                })
+            })
+        }
+    }
+    let manager = LspManager::new(LspManagerOptions {
+        client_factory: Some(Arc::new(|_, _| {
+            Ok(Arc::new(UnconfirmedClient) as SharedClient)
+        })),
+        reaper_interval_ms: Some(60_000),
+        ..LspManagerOptions::default()
+    });
+
+    let result = aggregate_diagnostics_for_directory(
+        &root,
+        ".ts",
+        Some(SeverityFilter::All),
+        Some(1),
+        DirectoryDiagnosticsOptions {
+            list_files: Some(fixed_files(vec![file("a.ts")])),
+            manager: Some(manager.clone()),
+            max_concurrency: Some(1),
+            workspace_root: Some(root.clone()),
+            server: Some(typescript_server()),
+            signal: None,
+            ..DirectoryDiagnosticsOptions::default()
+        },
+    )
+    .await
+    .expect("aggregate");
+    manager.stop_all().await;
+
+    assert_eq!(result.total_diagnostics, 0);
+    assert_eq!(
+        result.unconfirmed_files,
+        vec![DirectoryDiagnosticsUnconfirmedFile {
+            file: file("a.ts"),
+            kind: "not_republished",
+            message: MESSAGE.to_string(),
+        }]
+    );
+    assert!(result.output.contains("Unconfirmed diagnostics:"));
+    assert!(result.output.contains(MESSAGE));
 }
 
 #[tokio::test]

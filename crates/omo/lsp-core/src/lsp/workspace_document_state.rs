@@ -382,6 +382,20 @@ impl WorkspaceDocumentState {
         }
     }
 
+    /// TS `previousPublish`: what the server last published for an EARLIER state of this
+    /// document (#9271). A push-only server may skip republishing an unchanged result, so once
+    /// the freshness window closes this is its latest word on the file. A publish for a later
+    /// version than the snapshot is never returned.
+    pub fn previous_publish(&self, snapshot: &DiagnosticSnapshot) -> Option<Vec<Diagnostic>> {
+        let documents = self.lock();
+        let publish = documents.by_uri(&snapshot.uri)?.last_publish.as_ref()?;
+        let earlier = match publish.version {
+            Some(version) => version < snapshot.version as f64,
+            None => publish.document_generation_at_arrival < snapshot.document_generation,
+        };
+        earlier.then(|| publish.diagnostics.clone())
+    }
+
     /// TS `hasEarlierVersionlessCleanPublish`: an earlier versionless publish already proved
     /// this document clean-format capable (empty diagnostics from an older generation).
     pub fn has_earlier_versionless_clean_publish(&self, snapshot: &DiagnosticSnapshot) -> bool {
