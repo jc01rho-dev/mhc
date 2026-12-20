@@ -26,7 +26,10 @@ use maho_thread_address_core::{HERE, ParsedAddress, parse_address};
 use serde_json::{Value, json};
 
 use super::adapter::BoxFuture;
-use super::errors::{UNEXPECTED_FAILURE_MESSAGE, thread_tool_failure};
+use super::errors::{
+    UNEXPECTED_FAILURE_MESSAGE, UnexpectedPort, report_unexpected, thread_tool_failure,
+    with_unexpected_log,
+};
 use super::store_api::GatewayStoreApi;
 use super::store_ops::hash_args;
 use super::store_tool_receipts::{
@@ -199,7 +202,10 @@ fn is_uncertain_answer(answer: &Value) -> bool {
         .is_some_and(|code| code.ends_with("_uncertain") || code == "delivered_unconfirmed")
 }
 
-fn remote_store_error(error: &super::store_ops::StoreError) -> Value {
+fn remote_store_error(
+    error: &super::store_ops::StoreError,
+    on_unexpected: Option<&UnexpectedPort>,
+) -> Value {
     if let Some(refusal) = super::tool_receipts::schema_refusal(error) {
         return json!({ "kind": "error", "error": refusal });
     }
@@ -211,9 +217,10 @@ fn remote_store_error(error: &super::store_ops::StoreError) -> Value {
             None,
         );
     }
+    let logged = report_unexpected(on_unexpected, &error.message());
     remote_failure(
         "internal_error",
-        UNEXPECTED_FAILURE_MESSAGE,
+        with_unexpected_log(UNEXPECTED_FAILURE_MESSAGE, &logged),
         "Retry the call; if it keeps failing, check the gateway store.",
         None,
     )
@@ -227,6 +234,7 @@ pub fn with_remote_thread_tools_receipted(
     port: Arc<dyn RemoteThreadPort>,
     store: Arc<dyn GatewayStoreApi>,
     caller_session_id: Arc<dyn Fn() -> String + Send + Sync>,
+    on_unexpected: Option<UnexpectedPort>,
 ) -> Vec<ThreadTool> {
     tools
         .into_iter()
@@ -238,6 +246,7 @@ pub fn with_remote_thread_tools_receipted(
             let port = Arc::clone(&port);
             let store = Arc::clone(&store);
             let caller_session_id = Arc::clone(&caller_session_id);
+            let on_unexpected = on_unexpected.clone();
             ThreadTool {
                 execute: Arc::new(move |call_id: &str, args: Value| {
                     let address = args
@@ -280,6 +289,7 @@ pub fn with_remote_thread_tools_receipted(
                     let port = Arc::clone(&port);
                     let store = Arc::clone(&store);
                     let caller = caller_session_id();
+                    let on_unexpected = on_unexpected.clone();
                     Box::pin(async move {
                         let scope = ToolReceiptScope {
                             principal: format!("session:{caller}"),
@@ -300,7 +310,7 @@ pub fn with_remote_thread_tools_receipted(
                             args_hash,
                             retry_uncertain: false,
                         }) {
-                            Err(error) => return remote_store_error(&error),
+                            Err(error) => return remote_store_error(&error, on_unexpected.as_ref()),
                             Ok(ToolReceiptBegin::Replay { result }) => {
                                 if result.get("kind").and_then(Value::as_str) == Some("ok") {
                                     return match receipt::reconcile_remote_receipt(
@@ -310,7 +320,9 @@ pub fn with_remote_thread_tools_receipted(
                                         &result,
                                     ) {
                                         Ok(answer) => answer,
-                                        Err(error) => remote_store_error(&error),
+                                        Err(error) => {
+                                            remote_store_error(&error, on_unexpected.as_ref())
+                                        }
                                     };
                                 }
                                 return super::thread_row::current_result(result);
@@ -371,4 +383,38 @@ pub fn with_remote_thread_tools_receipted(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::thread::errors::UnexpectedLogged;
+    use crate::thread::store_ops::StoreError;
+    use std::sync::Mutex;
+
+    #[test]
+    fn remote_store_error_routes_unexpected_message_to_port_without_leaking() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let port: UnexpectedPort = Arc::new(move |error: &str| {
+            sink.lock().expect("lock").push(error.to_owned());
+            UnexpectedLogged::Written("/home/u/.maho/logs/remote.log".to_owned())
+        });
+        let answer = remote_store_error(
+            &StoreError::Message("sqlite /secret/gateway.db failed".to_owned()),
+            Some(&port),
+        );
+        assert_eq!(answer["error"]["code"], "internal_error", "{answer}");
+        assert!(!answer.to_string().contains("/secret"), "{answer}");
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("/home/u/.maho/logs/remote.log")),
+            "{answer}"
+        );
+        assert_eq!(
+            *seen.lock().expect("lock"),
+            vec!["sqlite /secret/gateway.db failed".to_owned()]
+        );
+    }
 }

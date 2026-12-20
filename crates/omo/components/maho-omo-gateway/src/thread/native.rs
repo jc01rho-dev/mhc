@@ -319,6 +319,7 @@ impl Extension for NativeThreadComponent {
                                     port,
                                     component.store.clone(),
                                     Arc::new(move || remote_caller.clone()),
+                                    component.engine.unexpected_port(),
                                 )
                             }
                             None => component.tools.clone(),

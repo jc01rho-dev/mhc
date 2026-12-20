@@ -1686,6 +1686,96 @@ fn the_sdks_port_receives_an_unreadable_store_and_the_answer_names_only_its_file
     assert!(!handed.to_string().contains(&seen[0]), "{handed}");
 }
 
+#[test]
+fn the_sdks_port_receives_host_failures_through_hand_over_and_set_metadata() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let store = store(&dir);
+    let engine = GatewayEngine::new(GatewayEngineOptions {
+        sender_provenance: None,
+        store: store.clone(),
+        endpoints: GatewayEndpointPort::inert(),
+        resolve: Arc::new(|_, _| {
+            Box::pin(async {
+                GatewayResolution::Error(thread_tool_failure("not_found", "unused", "none", None))
+            })
+        }),
+        now: None,
+    });
+    let host: Arc<dyn ThreadHost> =
+        Arc::new(FailingHost("host broke at /secret/socket.sock".to_owned()));
+    let control_seen = Arc::new(Mutex::new(Vec::new()));
+    let control_sink = Arc::clone(&control_seen);
+    let root = cwd.clone();
+    let control = Arc::new(maho_omo_gateway::thread::tools::ThreadToolsOptions {
+        store: store.clone(),
+        engine: engine.clone(),
+        caller_session_id: Arc::new(|| OPENER.to_owned()),
+        caller_name: None,
+        caller_provenance: Arc::new(|| Provenance {
+            workspace: "unclassified".into(),
+            project: "test".into(),
+            lane: None,
+            session: None,
+        }),
+        host: Some(host),
+        caller_workspace_root: Arc::new(move || root.clone()),
+        sessions_directory: None,
+        remote: None,
+        caller_reply_targets: Arc::new(Vec::new),
+        caller_reply_senders: Arc::new(Vec::new),
+        installed_engine_version: None,
+        on_unexpected: Some(Arc::new(move |error: &str| {
+            control_sink.lock().expect("lock").push(error.to_owned());
+            maho_omo_gateway::thread::errors::UnexpectedLogged::Nothing
+        })),
+    });
+    let sdk_seen = Arc::new(Mutex::new(Vec::new()));
+    let sdk_sink = Arc::clone(&sdk_seen);
+    let sdk = maho_omo_gateway::thread::sdk::ThreadSdk::new(
+        maho_omo_gateway::thread::sdk::ThreadSdkOptions {
+            agent_dir: cwd.clone(),
+            cwd,
+            env: std::collections::BTreeMap::new(),
+            uid: 501,
+            user: "qa-user".into(),
+            store,
+            engine,
+            workspaces: None,
+            same_device_wake: None,
+            control: Some(control),
+        },
+    )
+    .with_unexpected_port(Arc::new(move |error: &str| {
+        sdk_sink.lock().expect("lock").push(error.to_owned());
+        maho_omo_gateway::thread::errors::UnexpectedLogged::Written(
+            "/home/u/.maho/logs/sdk-unexpected.log".to_owned(),
+        )
+    }));
+
+    let handed = block_on(sdk.hand_over(REVIEWER, BUILDER, None, false));
+    assert_eq!(handed["error"]["code"], "internal_error", "{handed}");
+    assert!(!handed.to_string().contains("/secret"), "{handed}");
+    assert!(
+        handed["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("/home/u/.maho/logs/sdk-unexpected.log")),
+        "{handed}"
+    );
+
+    let updated = block_on(sdk.set_metadata(REVIEWER, &json!({ "role": "qa" }), false));
+    assert_eq!(updated["error"]["code"], "internal_error", "{updated}");
+    assert!(!updated.to_string().contains("/secret"), "{updated}");
+    assert!(
+        updated["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("/home/u/.maho/logs/sdk-unexpected.log")),
+        "{updated}"
+    );
+    assert_eq!(sdk_seen.lock().expect("lock").len(), 2);
+    assert!(control_seen.lock().expect("lock").is_empty());
+}
+
 // #15901 `thread_restart`: moves a thread onto the newest engine installed on the device that holds it, keeping its
 // id, its transcript and the messages its gateway holds. A thread in use is refused unless `interrupt` aborts that
 // work first, and a thread an interactive terminal holds is refused naming that terminal.
@@ -1705,6 +1795,7 @@ struct RestartHost {
     activity: Option<String>,
     engine: Mutex<String>,
     reopened_engine: String,
+    next_reopened_engine: Mutex<Option<String>>,
     state_before: Value,
     state_after_interrupt: Value,
     interrupt_reply: Value,
@@ -1752,7 +1843,13 @@ impl RestartHost {
             }
             "unload_session" => {
                 *self.loaded.lock().expect("loaded") = false;
-                *self.engine.lock().expect("engine") = self.reopened_engine.clone();
+                let next = self
+                    .next_reopened_engine
+                    .lock()
+                    .expect("next")
+                    .take()
+                    .unwrap_or_else(|| self.reopened_engine.clone());
+                *self.engine.lock().expect("engine") = next;
                 ok(
                     json!({ "outcome": "unloaded", "dropped": { "deliveries": [], "user_messages": [] } }),
                 )
@@ -1837,6 +1934,7 @@ fn restartable(configure: impl FnOnce(&mut RestartHost)) -> Restartable {
         activity: None,
         engine: Mutex::new(OLD_ENGINE.to_owned()),
         reopened_engine: INSTALLED_ENGINE.to_owned(),
+        next_reopened_engine: Mutex::new(None),
         state_before: json!({ "isStreaming": false }),
         state_after_interrupt: json!({ "isStreaming": false }),
         interrupt_reply: json!({
@@ -2170,6 +2268,34 @@ fn a_host_that_reopens_the_thread_on_the_old_engine_answers_not_applied_with_bot
         Some(&json!(INSTALLED_ENGINE))
     );
     assert_eq!(details.get("restarted"), Some(&json!(true)));
+    assert_eq!(details.get("kind"), None);
+}
+
+#[test]
+fn unkeyed_consecutive_restarts_succeed_after_host_handoff() {
+    let restartable = restartable(|host| {
+        *host.next_reopened_engine.lock().expect("next") = Some(OLD_ENGINE.to_owned());
+    });
+    let first = run(
+        &restartable.component,
+        "thread_restart",
+        json!({ "thread": RESTARTED }),
+    );
+    assert_eq!(first["error"]["code"], "not_applied", "{first}");
+
+    let second = run(
+        &restartable.component,
+        "thread_restart",
+        json!({ "thread": RESTARTED }),
+    );
+    assert_eq!(second["kind"], "ok", "{second}");
+    assert_eq!(second["restarted"], json!(true), "{second}");
+    assert_eq!(
+        second["engine_version"],
+        json!(INSTALLED_ENGINE),
+        "{second}"
+    );
+    assert_eq!(restartable.host.sent("open_session").len(), 2);
 }
 
 #[test]

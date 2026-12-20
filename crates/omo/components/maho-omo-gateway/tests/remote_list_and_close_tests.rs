@@ -84,6 +84,7 @@ struct ScriptedRemote {
     sent_commands: Mutex<Vec<(String, String, Value, SessionCommandOptions)>>,
     endpoint_replies: Mutex<VecDeque<RemoteCommandOutcome>>,
     sent_endpoint: Mutex<Vec<(String, Value)>>,
+    reopened_rows: Mutex<Option<Vec<RemoteSessionRow>>>,
     device_listing_calls: Mutex<usize>,
     wake_enabled: Mutex<bool>,
     lookup_enabled: Mutex<bool>,
@@ -109,6 +110,7 @@ impl ScriptedRemote {
             sent_commands: Mutex::new(Vec::new()),
             endpoint_replies: Mutex::new(VecDeque::new()),
             sent_endpoint: Mutex::new(Vec::new()),
+            reopened_rows: Mutex::new(None),
             device_listing_calls: Mutex::new(0),
             wake_enabled: Mutex::new(true),
             lookup_enabled: Mutex::new(true),
@@ -243,7 +245,16 @@ impl RemoteSessionsPort for ScriptedRemote {
     }
 
     fn endpoint_command(&self, device: String, rpc: Value) -> BoxFuture<RemoteCommandOutcome> {
+        let is_open = rpc.get("type").and_then(Value::as_str) == Some("open_session");
         lock(&self.sent_endpoint).push((device, rpc));
+        if is_open {
+            let replacement = lock(&self.reopened_rows).take();
+            if let Some(rows) = replacement
+                && let Ok(listed) = lock(&self.listing).as_mut()
+            {
+                listed.rows = rows;
+            }
+        }
         let next = lock(&self.endpoint_replies).pop_front().unwrap_or_else(|| {
             RemoteCommandOutcome::Refused {
                 reason: "unsupported".to_owned(),
@@ -299,6 +310,17 @@ fn make_component(
     cwd: String,
     remote_backend: Arc<ScriptedRemote>,
 ) -> GatewayThreadComponent {
+    make_component_with_relay_host(dir, sessions_dir, view, cwd, remote_backend, false)
+}
+
+fn make_component_with_relay_host(
+    dir: &tempfile::TempDir,
+    sessions_dir: Option<std::path::PathBuf>,
+    view: ThreadHostView,
+    cwd: String,
+    remote_backend: Arc<ScriptedRemote>,
+    relay_host: bool,
+) -> GatewayThreadComponent {
     let store: Arc<dyn GatewayStoreApi> = create_gateway_store(GatewayStoreOptions::new(
         dir.path().to_string_lossy().into_owned(),
     ))
@@ -308,7 +330,11 @@ fn make_component(
         remote_backend.clone(),
         Some(remote_backend),
     ));
-    let locator = Arc::new(RelayControlLocator::new(surface));
+    let locator = if relay_host {
+        Arc::new(RelayControlLocator::new(surface).with_relay_session_host())
+    } else {
+        Arc::new(RelayControlLocator::new(surface))
+    };
     let runtime = SessionRuntimePort {
         phase: Arc::new(|| RuntimePhase::Idle),
         admission_gate: Arc::new(|| SessionAdmissionGate {
@@ -1409,4 +1435,166 @@ fn a_read_while_the_relay_connects_reads_the_local_session_file_and_a_miss_keeps
     );
     assert_eq!(missing["kind"], "error", "{missing}");
     assert_eq!(missing["error"]["code"], "device_unavailable", "{missing}");
+}
+
+#[test]
+fn an_idle_remote_thread_restarts_on_its_own_device_and_reads_back_its_engine_version() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cwd = dir.path().join("app");
+    std::fs::create_dir_all(&cwd).expect("mkdir");
+    let cwd_str = cwd.to_string_lossy().into_owned();
+
+    let other_row = RemoteSessionRow {
+        device: "c".to_owned(),
+        session_id: "rk-c".to_owned(),
+        durable_id: Some(B_ID.to_owned()),
+        title: "Other".to_owned(),
+        project: "/work/c".to_owned(),
+        path: "/work/c".to_owned(),
+        state: "idle".to_owned(),
+        updated_ms: 1_000,
+        engine_version: Some("2026.10.1".to_owned()),
+        ..RemoteSessionRow::default()
+    };
+    let remote = ScriptedRemote::new(
+        vec![
+            RemoteDevice {
+                device: "b".to_owned(),
+                label: "Laptop".to_owned(),
+                online: true,
+                platform: Some("darwin".to_owned()),
+                kind: Some("laptop".to_owned()),
+                last_seen_ms: Some(1_700_000_000_000),
+            },
+            RemoteDevice {
+                device: "c".to_owned(),
+                label: "Studio".to_owned(),
+                online: true,
+                platform: Some("linux".to_owned()),
+                kind: Some("desktop".to_owned()),
+                last_seen_ms: Some(1_700_000_000_000),
+            },
+        ],
+        vec![
+            RemoteSessionRow {
+                device: "b".to_owned(),
+                session_id: "rk-b-old".to_owned(),
+                durable_id: Some(B_ID.to_owned()),
+                title: "Remote".to_owned(),
+                project: "/work/b".to_owned(),
+                path: "/work/b".to_owned(),
+                state: "idle".to_owned(),
+                updated_ms: 1_000,
+                engine_version: Some("2026.11.19-3".to_owned()),
+                ..RemoteSessionRow::default()
+            },
+            other_row.clone(),
+        ],
+    );
+    *lock(&remote.command_replies) = VecDeque::from([
+        RemoteCommandOutcome::Ok {
+            response: json!({ "success": true, "data": { "isStreaming": false } }),
+            local: false,
+            located: None,
+        },
+        RemoteCommandOutcome::Ok {
+            response: json!({
+                "success": true,
+                "data": { "outcome": "unloaded", "sessionPath": "/work/b/b.jsonl" },
+            }),
+            local: false,
+            located: None,
+        },
+    ]);
+    *lock(&remote.endpoint_replies) = VecDeque::from([RemoteCommandOutcome::Ok {
+        response: json!({
+            "success": true,
+            "data": {
+                "sessionId": "rk-b-new",
+                "durableSessionId": B_ID,
+                "cwd": "/work/b",
+                "name": "Remote",
+                "status": "open",
+            },
+        }),
+        local: false,
+        located: None,
+    }]);
+    *lock(&remote.reopened_rows) = Some(vec![
+        RemoteSessionRow {
+            device: "b".to_owned(),
+            session_id: "rk-b-new".to_owned(),
+            durable_id: Some(B_ID.to_owned()),
+            title: "Remote".to_owned(),
+            project: "/work/b".to_owned(),
+            path: "/work/b".to_owned(),
+            state: "idle".to_owned(),
+            updated_ms: 2_000,
+            engine_version: Some("2026.12.9".to_owned()),
+            ..RemoteSessionRow::default()
+        },
+        other_row,
+    ]);
+
+    let local = local_session(LOCAL_ID, &cwd_str);
+    let view = ThreadHostView {
+        hosts: vec![AddressBookHost {
+            socket: local.socket.clone(),
+            list_sessions: Some(HostListSessions::ok(vec![local.host_session()])),
+            endpoint_kind: Some(GatewayEndpointKind::RpcHost),
+            alive: Some(true),
+            reason: None,
+            legacy: false,
+        }],
+        sessions: vec![local],
+        disk: Vec::new(),
+    };
+    let component = make_component_with_relay_host(&dir, None, view, cwd_str, remote.clone(), true);
+
+    let restarted = run(
+        &component,
+        "thread_restart",
+        json!({ "thread": format!("b/{B_ID}") }),
+    );
+    assert_eq!(restarted["kind"], "ok", "{restarted}");
+    assert_eq!(restarted["thread"], B_ID, "{restarted}");
+    assert_eq!(restarted["device"], "b", "{restarted}");
+    assert_eq!(restarted["restarted"], json!(true), "{restarted}");
+    assert_eq!(
+        restarted["previous_engine_version"],
+        json!("2026.11.19-3"),
+        "{restarted}"
+    );
+    assert_eq!(
+        restarted["engine_version"],
+        json!("2026.12.9"),
+        "{restarted}"
+    );
+    assert_eq!(restarted.get("installed_version"), None, "{restarted}");
+
+    let sent_commands = lock(&remote.sent_commands);
+    assert!(
+        sent_commands.iter().any(|(device, _, rpc, _)| {
+            device == "b" && rpc["type"] == "unload_session" && rpc.get("effectId").is_none()
+        }),
+        "{sent_commands:?}"
+    );
+    assert!(
+        sent_commands.iter().all(|(device, _, _, _)| device == "b"),
+        "{sent_commands:?}"
+    );
+    let sent_endpoint = lock(&remote.sent_endpoint);
+    assert!(
+        sent_endpoint.iter().any(|(device, rpc)| {
+            device == "b"
+                && rpc["type"] == "open_session"
+                && rpc["session"] == B_ID
+                && rpc["sessionPath"] == "/work/b/b.jsonl"
+        }),
+        "{sent_endpoint:?}"
+    );
+    assert!(
+        sent_endpoint.iter().all(|(device, _)| device == "b"),
+        "{sent_endpoint:?}"
+    );
 }

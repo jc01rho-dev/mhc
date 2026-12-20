@@ -181,7 +181,9 @@ fn replayed(
 }
 
 fn is_uncertain(error: &ThreadToolFailure) -> bool {
-    error.uncertain == Some(true) || error.code.as_str().ends_with("_uncertain")
+    error.uncertain == Some(true)
+        || error.code.as_str().ends_with("_uncertain")
+        || error.code.as_str() == "delivered_unconfirmed"
 }
 
 struct BookTarget<'a> {

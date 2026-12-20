@@ -190,6 +190,7 @@ async fn keyed_remote_send_answers_from_the_relay_receipt_once_per_sender() {
         Arc::clone(&port) as Arc<dyn RemoteThreadPort>,
         Arc::clone(&store),
         Arc::new(|| "caller-a".to_owned()),
+        None,
     );
     let send_a = &caller_a[0].execute;
 
@@ -236,6 +237,7 @@ async fn keyed_remote_send_answers_from_the_relay_receipt_once_per_sender() {
         Arc::clone(&port) as Arc<dyn RemoteThreadPort>,
         Arc::clone(&store),
         Arc::new(|| "caller-b".to_owned()),
+        None,
     );
     let second_sender = (caller_b[0].execute)(
         "c4",

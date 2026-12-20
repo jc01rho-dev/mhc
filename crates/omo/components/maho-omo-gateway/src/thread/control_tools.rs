@@ -91,6 +91,14 @@ fn finish_reported(result: ControlResult<Value>, on_unexpected: Option<&Unexpect
 
 /// One call's reading of the host, or the failure the call answers when no host is connected or none answered.
 pub async fn thread_call(options: &ThreadToolsOptions) -> Result<ThreadCall, Value> {
+    thread_call_with_port(options, options.on_unexpected.as_ref()).await
+}
+
+/// [`thread_call`], routing an unexpected host failure to `on_unexpected` (B8, #14951).
+pub async fn thread_call_with_port(
+    options: &ThreadToolsOptions,
+    on_unexpected: Option<&UnexpectedPort>,
+) -> Result<ThreadCall, Value> {
     let Some(host) = options.host.clone() else {
         return Err(error_json(thread_tool_failure(
             "device_unavailable",
@@ -102,7 +110,7 @@ pub async fn thread_call(options: &ThreadToolsOptions) -> Result<ThreadCall, Val
     let view = host
         .list_view()
         .await
-        .map_err(|error| transport_failure(&error, options.on_unexpected.as_ref()))?;
+        .map_err(|error| transport_failure(&error, on_unexpected))?;
     let now = rfc3339(options.store.now());
     let book = book_of(&view, &[], &now);
     Ok(ThreadCall {
@@ -135,6 +143,7 @@ fn flag(args: &Value, key: &str) -> Option<bool> {
 }
 
 type ControlBody = fn(Arc<ThreadToolsOptions>, Value) -> BoxFuture<Value>;
+type ControlCallBody = fn(Arc<ThreadToolsOptions>, &str, Value) -> BoxFuture<Value>;
 
 fn tool(
     options: &Arc<ThreadToolsOptions>,
@@ -149,6 +158,22 @@ fn tool(
         description,
         parameters,
         execute: Arc::new(move |_call_id: &str, args: Value| body(options.clone(), args)),
+    }
+}
+
+fn tool_with_call_id(
+    options: &Arc<ThreadToolsOptions>,
+    name: &str,
+    description: String,
+    parameters: Value,
+    body: ControlCallBody,
+) -> ThreadTool {
+    let options = options.clone();
+    ThreadTool {
+        name: name.to_owned(),
+        description,
+        parameters,
+        execute: Arc::new(move |call_id: &str, args: Value| body(options.clone(), call_id, args)),
     }
 }
 
@@ -301,9 +326,17 @@ fn interrupt_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Va
     })
 }
 
+fn restart_operation_id(idempotency_key: Option<&str>, call_id: &str) -> String {
+    idempotency_key
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map_or_else(|| format!("call:{call_id}"), str::to_owned)
+}
+
 /// `thread_restart` (#15901): moves a thread onto the engine installed on its device, keeping its id, transcript and
 /// held messages.
-fn restart_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value> {
+fn restart_body(options: Arc<ThreadToolsOptions>, call_id: &str, args: Value) -> BoxFuture<Value> {
+    let call_id = call_id.to_owned();
     Box::pin(async move {
         let Some(thread) = text(&args, "thread") else {
             return invalid("thread must be a thread address.");
@@ -318,14 +351,7 @@ fn restart_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Valu
             all_scope: flag(&args, "all_scope").unwrap_or(false),
             idempotency_key: text(&args, "idempotency_key").map(str::to_owned),
         };
-        // The reopen runs under its own id derived from the call's (`context.operationId` + `:restart-reopen`): a body
-        // that is not handed the call id keys it by the caller's idempotency key, else by the thread it reopens.
-        let operation_id = input
-            .idempotency_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-            .map_or_else(|| format!("restart:{thread}"), str::to_owned);
+        let operation_id = restart_operation_id(input.idempotency_key.as_deref(), &call_id);
         finish_in(
             &options,
             restart_thread(&options, &call, &input, &operation_id).await,
@@ -689,7 +715,7 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
             ),
             interrupt_body,
         ),
-        tool(
+        tool_with_call_id(
             options,
             "thread_restart",
             format!("Restarts another session onto the newest omo engine installed on its device, keeping its id, transcript and held messages, for when tool.thread_list() in an eval cell or a send names engine_outdated; a session mid-turn is refused unless interrupt: true, and one in an interactive terminal is refused naming it{ROUTE_TO_TASK}"),
@@ -817,4 +843,21 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
             archive_body,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unkeyed_restart_calls_derive_distinct_operation_ids_from_call_id() {
+        assert_eq!(restart_operation_id(None, "call-1"), "call:call-1");
+        assert_eq!(restart_operation_id(None, "call-2"), "call:call-2");
+        assert_ne!(
+            restart_operation_id(None, "call-1"),
+            restart_operation_id(None, "call-2")
+        );
+        assert_eq!(restart_operation_id(Some("  "), "call-3"), "call:call-3");
+        assert_eq!(restart_operation_id(Some(" k-1 "), "call-3"), "k-1");
+    }
 }

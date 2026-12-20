@@ -4,17 +4,22 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::executor::block_on;
 use maho_omo_gateway::thread::adapter::{EndpointLiveness, GatewayEndpointPort};
 use maho_omo_gateway::thread::engine::{
     GatewayEngine, GatewayEngineOptions, GatewayResolution, GatewayTarget,
 };
+use maho_omo_gateway::thread::errors::thread_tool_failure;
 use maho_omo_gateway::thread::sdk::{ThreadSdk, ThreadSdkOptions};
+use maho_omo_gateway::thread::send_book::{SendClass, through_send_book};
 use maho_omo_gateway::thread::store::{GatewayStoreOptions, create_gateway_store};
 use maho_omo_gateway::thread::store_api::GatewayStoreApi;
 use maho_omo_gateway::thread::tools::{ThreadToolsOptions, create_thread_tools};
-use maho_omo_gateway::thread::types::{GatewayDeliveryMode, GatewayDeliveryResult, Provenance};
+use maho_omo_gateway::thread::types::{
+    GatewayDeliveryMode, GatewayDeliveryResult, GatewaySender, Provenance,
+};
 use serde_json::{Value, json};
 
 struct World {
@@ -192,4 +197,98 @@ fn a_refused_send_releases_its_book_receipt_so_the_same_key_runs_again() {
     let again = world.send(Via::Sdk, "t-here", "hello", "k-refused");
     assert_eq!(again["kind"], "ok", "{again}");
     assert_eq!(again["deduplicated"], json!(false), "{again}");
+}
+
+#[test]
+fn an_uncertain_or_delivered_unconfirmed_send_keeps_its_book_receipt_and_replays_on_retry() {
+    let world = world();
+    let sender = GatewaySender::Cli {
+        uid: 501,
+        user: "qa".into(),
+    };
+    let hashed = json!({ "message": "hello", "delivery": null, "expected_turn_id": null });
+
+    let unconfirmed_calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&unconfirmed_calls);
+    let first = block_on(through_send_book(
+        world.store.as_ref(),
+        &sender,
+        "t-here",
+        "k-unconfirmed",
+        SendClass::Local,
+        &hashed,
+        Box::pin(async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            GatewayDeliveryResult::Error {
+                error: thread_tool_failure(
+                    "delivered_unconfirmed",
+                    "The send left this process without confirmation.",
+                    "Read the thread before retrying.",
+                    None,
+                ),
+            }
+        }),
+    ));
+    assert!(
+        matches!(&first, GatewayDeliveryResult::Error { error } if error.code.as_str() == "delivered_unconfirmed"),
+        "{first:?}"
+    );
+    let count = Arc::clone(&unconfirmed_calls);
+    let replay = block_on(through_send_book(
+        world.store.as_ref(),
+        &sender,
+        "t-here",
+        "k-unconfirmed",
+        SendClass::Local,
+        &hashed,
+        Box::pin(async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            GatewayDeliveryResult::Error {
+                error: thread_tool_failure("not_found", "should not run", "none", None),
+            }
+        }),
+    ));
+    assert_eq!(replay, first);
+    assert_eq!(unconfirmed_calls.load(Ordering::SeqCst), 1);
+
+    let flagged_calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&flagged_calls);
+    let mut flagged_error = thread_tool_failure(
+        "device_unavailable",
+        "The reply was lost after dispatch.",
+        "Read the thread before retrying.",
+        None,
+    );
+    flagged_error.uncertain = Some(true);
+    let first_flagged = block_on(through_send_book(
+        world.store.as_ref(),
+        &sender,
+        "t-here",
+        "k-uncertain-flag",
+        SendClass::Local,
+        &hashed,
+        Box::pin(async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            GatewayDeliveryResult::Error {
+                error: flagged_error,
+            }
+        }),
+    ));
+    let count = Arc::clone(&flagged_calls);
+    let replay_flagged = block_on(through_send_book(
+        world.store.as_ref(),
+        &sender,
+        "t-here",
+        "k-uncertain-flag",
+        SendClass::Local,
+        &hashed,
+        Box::pin(async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            GatewayDeliveryResult::Error {
+                error: thread_tool_failure("not_found", "should not run", "none", None),
+            }
+        }),
+    ));
+    assert_eq!(replay_flagged, first_flagged);
+    assert_eq!(flagged_calls.load(Ordering::SeqCst), 1);
 }

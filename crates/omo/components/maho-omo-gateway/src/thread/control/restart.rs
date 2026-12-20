@@ -143,25 +143,29 @@ async fn restart_inner(
                 "Another client still holds thread {thread}, so its process kept running and nothing was restarted."
             ),
             "Detach that client (or close the thread there), then restart it again.",
-            Some(json!({ "thread": thread })),
+            Some(Value::Object(identity_of(control.as_ref()))),
         )));
     }
+    let reopen_target = match device.as_deref() {
+        Some(device) => format!("{device}/{thread}"),
+        None => thread.clone(),
+    };
     let reopen_id = format!("{operation_id}:restart-reopen");
     let reopened = create_body(
         options.clone(),
         reopen_id.clone(),
-        json!({ "thread": thread, "idempotency_key": reopen_id }),
+        json!({ "thread": reopen_target, "idempotency_key": reopen_id }),
         None,
     )
     .await;
-    if let Some(failure) = reopened_failure(&thread, &reopened) {
+    if let Some(failure) = reopened_failure(&thread, device.as_deref(), &reopened) {
         return Ok(error_json(failure));
     }
     let after = match engine_now(options, &thread, device.as_deref()).await {
         Ok(after) => after,
         Err(answer) => return Ok(answer),
     };
-    let answer = ok_json(&ThreadRestartOk {
+    let ok = ThreadRestartOk {
         thread: thread.clone(),
         device,
         restarted: true,
@@ -169,11 +173,11 @@ async fn restart_inner(
         engine_version: after.clone(),
         previous_engine_version: before,
         installed_version: installed.clone(),
-    });
+    };
     if let (Some(after), Some(installed)) = (after.as_deref(), installed.as_deref())
         && engine_outdated(&thread, Some(after), Some(installed)).is_some()
     {
-        let mut details = answer;
+        let mut details = serde_json::to_value(&ok).unwrap_or(Value::Null);
         if let Some(fields) = details.as_object_mut() {
             fields.insert("reason".into(), json!("host_not_handed_over"));
         }
@@ -186,7 +190,7 @@ async fn restart_inner(
             Some(details),
         )));
     }
-    Ok(answer)
+    Ok(ok_json(&ok))
 }
 
 /// The engine version the holder of `thread` reports now: this device's listing, or the other device's account row.
@@ -197,13 +201,14 @@ async fn engine_now(
     device: Option<&str>,
 ) -> Result<Option<String>, Value> {
     let call = thread_call(options).await?;
-    if device.is_none() {
+    let Some(device) = device else {
         return Ok(call
             .view
             .target_session(thread)
             .and_then(|session| session.engine_version.clone()));
-    }
-    match locate_control(&call, thread, true).await {
+    };
+    let target = format!("{device}/{thread}");
+    match locate_control(&call, &target, true).await {
         LocatedControl::Control(control) => Ok(control.engine_version()),
         _ => Ok(None),
     }
@@ -211,7 +216,11 @@ async fn engine_now(
 
 /// The failure a reopen that did not answer `ok` becomes: the reopen's own failure, with the thread named and the
 /// unload and the failed reopen stated, since the thread is unloaded either way.
-fn reopened_failure(thread: &str, reopened: &Value) -> Option<ThreadToolFailure> {
+fn reopened_failure(
+    thread: &str,
+    device: Option<&str>,
+    reopened: &Value,
+) -> Option<ThreadToolFailure> {
     if reopened.get("kind").and_then(Value::as_str) == Some("ok") {
         return None;
     }
@@ -234,6 +243,9 @@ fn reopened_failure(thread: &str, reopened: &Value) -> Option<ThreadToolFailure>
         _ => Map::new(),
     };
     details.insert("thread".into(), json!(thread));
+    if let Some(device) = device {
+        details.insert("device".into(), json!(device));
+    }
     details.insert("unloaded".into(), json!(true));
     details.insert("reopened".into(), json!(false));
     let code = failure.code.as_str();

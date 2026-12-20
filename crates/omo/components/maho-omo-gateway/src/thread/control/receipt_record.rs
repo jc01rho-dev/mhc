@@ -22,27 +22,346 @@ const INPUT: &str = "\u{0}input";
 const LINK: &str = "\u{0}link";
 const GUIDE: &str = "\u{0}guide";
 
-/// The fields whose value is a core-produced identifier (design lane ruling): stored as it is, even when an input is
-/// part of it (thread "peer" resolves to "dur-peer"; a worktree's path names its branch), and by reference only when the
-/// whole value equals an input field. Any other text that carries input is left out of the record.
-const IDENTIFIERS: &[&str] = &[
-    "thread",
-    "thread_id",
-    "session_id",
-    "sessionId",
-    "durable_id",
-    "delivery_id",
-    "turn_id",
-    "device",
-    "root_id",
-    "cwd",
-    "path",
-    "repository",
-    "base",
-    "branch",
-    "dropped_deliveries",
-    "detached_children",
+type LeafPath = Vec<String>;
+type Leaves = Vec<(LeafPath, String)>;
+type ShapeTable = &'static [(&'static str, FieldShape)];
+
+/// A shape describes only the protocol values in this variant (upstream `receipt-record.ts` `Shape`).
+/// Unlisted strings are prose: stored by whole-field reference, thread link, or omitted when carrying input.
+/// Arrays use the shape of one element.
+#[derive(Clone, Copy)]
+enum FieldShape {
+    /// Closed protocol enum/tag/version field: stored verbatim, never dropped by `carries_input`.
+    Closed,
+    /// Core-produced identifier or timestamp: stored by reference only when equal to a whole input field, else verbatim.
+    Id,
+    /// Background job failure reason: whole-field reference, else `"unknown"` if carrying input, else verbatim.
+    JobReason,
+    /// Object (or array of objects) with per-field shapes.
+    Object(ShapeTable),
+    /// Composed object shape; later tables override earlier ones (like JS object spread).
+    Merge(&'static [ShapeTable]),
+}
+
+const HOLD_SHAPE: ShapeTable = &[
+    ("kind", FieldShape::Closed),
+    ("key", FieldShape::Closed),
+    ("since", FieldShape::Id),
 ];
+
+const MODEL_SHAPE: ShapeTable = &[("provider", FieldShape::Id), ("id", FieldShape::Id)];
+
+const JOB_SHAPE: ShapeTable = &[("id", FieldShape::Id), ("kind", FieldShape::Id)];
+
+const FAILED_JOB_SHAPE: ShapeTable = &[
+    ("id", FieldShape::Id),
+    ("kind", FieldShape::Id),
+    ("reason", FieldShape::JobReason),
+];
+
+const WORKTREE_SHAPE: ShapeTable = &[
+    ("path", FieldShape::Id),
+    ("branch", FieldShape::Id),
+    ("base", FieldShape::Id),
+    ("repository", FieldShape::Id),
+    ("setup_session_left_open", FieldShape::Id),
+];
+
+const LIVENESS_SHAPE: ShapeTable = &[
+    ("kind", FieldShape::Closed),
+    ("activity", FieldShape::Closed),
+    ("evidence", FieldShape::Closed),
+    ("host", FieldShape::Id),
+    ("reason", FieldShape::Closed),
+    ("hold", FieldShape::Object(HOLD_SHAPE)),
+];
+
+const WAITING_ON_SHAPE: ShapeTable = &[
+    ("kind", FieldShape::Closed),
+    ("reason", FieldShape::Closed),
+    ("until", FieldShape::Id),
+    ("device", FieldShape::Id),
+];
+
+const BACKLOG_SHAPE: ShapeTable = &[("oldest_at", FieldShape::Id)];
+
+const ENGINE_OUTDATED_SHAPE: ShapeTable = &[
+    ("engine_version", FieldShape::Closed),
+    ("installed_version", FieldShape::Closed),
+];
+
+const ROW_SHAPE: ShapeTable = &[
+    ("status", FieldShape::Closed),
+    ("state", FieldShape::Closed),
+    ("surface", FieldShape::Closed),
+    ("controls", FieldShape::Closed),
+    ("activity", FieldShape::Closed),
+    ("verification", FieldShape::Closed),
+    ("model", FieldShape::Object(MODEL_SHAPE)),
+    ("hold", FieldShape::Object(HOLD_SHAPE)),
+    ("error_code", FieldShape::Closed),
+    ("engine_version", FieldShape::Closed),
+    ("turn_id", FieldShape::Id),
+    ("created_at", FieldShape::Id),
+    ("updated_at", FieldShape::Id),
+    ("as_of", FieldShape::Id),
+    ("cwd", FieldShape::Id),
+    ("machine", FieldShape::Id),
+    ("liveness", FieldShape::Object(LIVENESS_SHAPE)),
+    ("waiting_on", FieldShape::Object(WAITING_ON_SHAPE)),
+    ("backlog", FieldShape::Object(BACKLOG_SHAPE)),
+    ("engine_outdated", FieldShape::Object(ENGINE_OUTDATED_SHAPE)),
+];
+
+const DELIVERY_NEXT_ACTION_SHAPE: ShapeTable = &[
+    ("resume", FieldShape::Closed),
+    ("tool", FieldShape::Closed),
+    ("thread", FieldShape::Id),
+];
+
+const DELIVERY_SHAPE: ShapeTable = &[
+    ("kind", FieldShape::Closed),
+    ("turn_id", FieldShape::Id),
+    ("reason", FieldShape::Closed),
+    ("waiting_on", FieldShape::Object(WAITING_ON_SHAPE)),
+    (
+        "next_action",
+        FieldShape::Object(DELIVERY_NEXT_ACTION_SHAPE),
+    ),
+];
+
+const OUTCOME_SHAPE: ShapeTable = &[("kind", FieldShape::Closed), ("reason", FieldShape::Closed)];
+
+const SEND_SHAPE: ShapeTable = &[
+    ("delivery_id", FieldShape::Id),
+    ("thread_id", FieldShape::Id),
+    ("effective_mode", FieldShape::Closed),
+    ("endpoint_kind", FieldShape::Closed),
+    ("not_carried", FieldShape::Closed),
+    ("outcome", FieldShape::Object(OUTCOME_SHAPE)),
+    ("delivery", FieldShape::Object(DELIVERY_SHAPE)),
+];
+
+const ALIAS_SHAPE: ShapeTable = &[
+    ("alias_scope", FieldShape::Closed),
+    ("alias_unavailable", FieldShape::Closed),
+    ("local_name_unavailable", FieldShape::Closed),
+];
+
+const SWITCH_STATE_SHAPE: ShapeTable = &[
+    ("model", FieldShape::Object(MODEL_SHAPE)),
+    ("thinking_level", FieldShape::Closed),
+];
+
+const COMMON_ROOT_SHAPE: ShapeTable = &[
+    ("kind", FieldShape::Closed),
+    ("thread", FieldShape::Id),
+    ("device", FieldShape::Id),
+    ("receipt_expires_at", FieldShape::Closed),
+];
+
+const EMBEDDED_ERROR_SHAPE: ShapeTable = &[
+    ("code", FieldShape::Closed),
+    ("details", FieldShape::Object(DETAILS_SHAPE)),
+];
+
+const PROMPT_EXTRA_SHAPE: ShapeTable = &[("error", FieldShape::Object(EMBEDDED_ERROR_SHAPE))];
+
+const CREATED_BY_SHAPE: ShapeTable = &[("thread", FieldShape::Id), ("device", FieldShape::Id)];
+
+const CREATE_SHAPE: ShapeTable = &[
+    ("workspace_scope", FieldShape::Closed),
+    (
+        "prompt",
+        FieldShape::Merge(&[SEND_SHAPE, PROMPT_EXTRA_SHAPE]),
+    ),
+    ("worktree", FieldShape::Object(WORKTREE_SHAPE)),
+    ("warnings", FieldShape::Object(EMBEDDED_ERROR_SHAPE)),
+    ("created_by", FieldShape::Object(CREATED_BY_SHAPE)),
+];
+
+const UNLOAD_SHAPE: ShapeTable = &[
+    ("dropped_deliveries", FieldShape::Id),
+    ("detached_children", FieldShape::Id),
+];
+
+const HANDOFF_SHAPE: ShapeTable = &[("resolved_by", FieldShape::Closed)];
+
+const GRACEFUL_SHAPE: ShapeTable = &[("stopped_wake_sources", FieldShape::Id)];
+
+const CLOSE_SHAPE: ShapeTable = &[
+    ("reason", FieldShape::Closed),
+    ("dropped_deliveries", FieldShape::Id),
+    ("graceful", FieldShape::Object(GRACEFUL_SHAPE)),
+];
+
+const INTERRUPT_BACKGROUND_SHAPE: ShapeTable = &[
+    ("status", FieldShape::Closed),
+    ("stopped", FieldShape::Object(JOB_SHAPE)),
+    ("failed", FieldShape::Object(FAILED_JOB_SHAPE)),
+];
+
+const INTERRUPT_SHAPE: ShapeTable = &[
+    ("turn_id", FieldShape::Id),
+    ("background", FieldShape::Object(INTERRUPT_BACKGROUND_SHAPE)),
+];
+
+const RESTART_SHAPE: ShapeTable = &[
+    ("reason", FieldShape::Closed),
+    ("engine_version", FieldShape::Closed),
+    ("previous_engine_version", FieldShape::Closed),
+    ("installed_version", FieldShape::Closed),
+];
+
+const RETRACT_SHAPE: ShapeTable = &[
+    ("turn_id", FieldShape::Id),
+    ("reason", FieldShape::Closed),
+    ("status", FieldShape::Closed),
+];
+
+const SET_MODEL_SHAPE: ShapeTable = &[
+    ("model", FieldShape::Object(MODEL_SHAPE)),
+    ("model_switch", FieldShape::Closed),
+    ("in_effect", FieldShape::Object(SWITCH_STATE_SHAPE)),
+    ("pending", FieldShape::Object(SWITCH_STATE_SHAPE)),
+];
+
+const SET_REASONING_SHAPE: ShapeTable =
+    &[("level", FieldShape::Closed), ("scope", FieldShape::Closed)];
+
+const DEVICE_ENTRY_SHAPE: ShapeTable = &[
+    ("id", FieldShape::Id),
+    ("device", FieldShape::Id),
+    ("state", FieldShape::Closed),
+    ("platform", FieldShape::Closed),
+    ("kind", FieldShape::Closed),
+];
+
+const DEVICES_SHAPE: ShapeTable = &[
+    ("transport", FieldShape::Closed),
+    ("devices", FieldShape::Object(DEVICE_ENTRY_SHAPE)),
+];
+
+const HARNESS_CAPABILITIES_SHAPE: ShapeTable = &[
+    ("structured_output", FieldShape::Closed),
+    ("usage", FieldShape::Closed),
+    ("presets", FieldShape::Closed),
+    ("reasoning", FieldShape::Closed),
+    ("handover", FieldShape::Closed),
+    ("models", FieldShape::Closed),
+    ("placement", FieldShape::Closed),
+];
+
+const HARNESS_ENTRY_SHAPE: ShapeTable = &[
+    ("id", FieldShape::Id),
+    ("route", FieldShape::Closed),
+    ("origin", FieldShape::Closed),
+    (
+        "capabilities",
+        FieldShape::Object(HARNESS_CAPABILITIES_SHAPE),
+    ),
+];
+
+const HARNESS_REJECTED_SHAPE: ShapeTable = &[("path", FieldShape::Id)];
+
+const HARNESSES_SHAPE: ShapeTable = &[
+    ("harnesses", FieldShape::Object(HARNESS_ENTRY_SHAPE)),
+    ("rejected", FieldShape::Object(HARNESS_REJECTED_SHAPE)),
+];
+
+const CLEANUP_SHAPE: ShapeTable = &[
+    ("kind", FieldShape::Closed),
+    ("reason", FieldShape::Closed),
+    ("path", FieldShape::Id),
+];
+
+const HOLDER_SHAPE: ShapeTable = &[("thread", FieldShape::Id), ("device", FieldShape::Id)];
+
+const DETAILS_SHAPE: ShapeTable = &[
+    ("worktree", FieldShape::Object(WORKTREE_SHAPE)),
+    ("cleanup", FieldShape::Object(CLEANUP_SHAPE)),
+    ("holder", FieldShape::Object(HOLDER_SHAPE)),
+    ("background_failed", FieldShape::Object(FAILED_JOB_SHAPE)),
+    ("thread", FieldShape::Id),
+    ("thread_id", FieldShape::Id),
+    ("session_id", FieldShape::Id),
+    ("sessionId", FieldShape::Id),
+    ("durable_id", FieldShape::Id),
+    ("delivery_id", FieldShape::Id),
+    ("turn_id", FieldShape::Id),
+    ("device", FieldShape::Id),
+    ("root_id", FieldShape::Id),
+    ("cwd", FieldShape::Id),
+    ("path", FieldShape::Id),
+    ("created_at", FieldShape::Id),
+    ("updated_at", FieldShape::Id),
+    ("dropped_deliveries", FieldShape::Id),
+    ("detached_children", FieldShape::Id),
+    ("code", FieldShape::Closed),
+    ("status", FieldShape::Closed),
+    ("state", FieldShape::Closed),
+    ("surface", FieldShape::Closed),
+    ("reason", FieldShape::Closed),
+    ("in_use", FieldShape::Closed),
+    ("remedy", FieldShape::Closed),
+    ("local_name_unavailable", FieldShape::Closed),
+    ("effective_mode", FieldShape::Closed),
+    ("endpoint_kind", FieldShape::Closed),
+    ("engine_version", FieldShape::Closed),
+    ("previous_engine_version", FieldShape::Closed),
+    ("installed_version", FieldShape::Closed),
+    ("receipt_expires_at", FieldShape::Closed),
+    ("budget", FieldShape::Closed),
+    ("command", FieldShape::Closed),
+    ("capability", FieldShape::Closed),
+    ("unload", FieldShape::Closed),
+    ("field", FieldShape::Closed),
+];
+
+/// Refusal template slots that carry core identifiers or closed protocol tokens rather than free-form caller prose.
+const REFUSAL_CLOSED_OR_ID_SLOTS: &[&str] = &[
+    "device", "thread", "worktree", "reason", "max_keys", "delivery", "count",
+];
+
+fn operation_shape(operation: &str) -> FieldShape {
+    match operation {
+        "thread_archive" => FieldShape::Merge(&[COMMON_ROOT_SHAPE, ROW_SHAPE]),
+        "thread_unload" => FieldShape::Merge(&[COMMON_ROOT_SHAPE, ROW_SHAPE, UNLOAD_SHAPE]),
+        "thread_create" => {
+            FieldShape::Merge(&[COMMON_ROOT_SHAPE, ROW_SHAPE, ALIAS_SHAPE, CREATE_SHAPE])
+        }
+        "thread_handoff" => {
+            FieldShape::Merge(&[COMMON_ROOT_SHAPE, ROW_SHAPE, SEND_SHAPE, HANDOFF_SHAPE])
+        }
+        "thread_send" => FieldShape::Merge(&[COMMON_ROOT_SHAPE, ROW_SHAPE, SEND_SHAPE]),
+        "thread_close" => FieldShape::Merge(&[COMMON_ROOT_SHAPE, CLOSE_SHAPE]),
+        "thread_interrupt" => FieldShape::Merge(&[COMMON_ROOT_SHAPE, INTERRUPT_SHAPE]),
+        "thread_restart" => FieldShape::Merge(&[COMMON_ROOT_SHAPE, RESTART_SHAPE]),
+        "thread_retract" => FieldShape::Merge(&[COMMON_ROOT_SHAPE, RETRACT_SHAPE]),
+        "thread_rename" => FieldShape::Merge(&[COMMON_ROOT_SHAPE, ALIAS_SHAPE]),
+        "thread_set_model" => FieldShape::Merge(&[COMMON_ROOT_SHAPE, SET_MODEL_SHAPE]),
+        "thread_set_reasoning" => FieldShape::Merge(&[COMMON_ROOT_SHAPE, SET_REASONING_SHAPE]),
+        "devices" => FieldShape::Merge(&[COMMON_ROOT_SHAPE, DEVICES_SHAPE]),
+        "harnesses" => FieldShape::Merge(&[COMMON_ROOT_SHAPE, HARNESSES_SHAPE]),
+        _ => FieldShape::Object(COMMON_ROOT_SHAPE),
+    }
+}
+
+fn lookup_field(shape: Option<FieldShape>, key: &str) -> Option<FieldShape> {
+    match shape? {
+        FieldShape::Object(fields) => fields
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, child)| *child),
+        FieldShape::Merge(tables) => tables.iter().rev().find_map(|table| {
+            table
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, child)| *child)
+        }),
+        FieldShape::Closed | FieldShape::Id | FieldShape::JobReason => None,
+    }
+}
 
 /// The stored key: the scope's hash, so a lookup and the stored value agree and the key itself never lands on disk.
 pub fn stored_key(principal: &str, operation: &str, key: &str) -> String {
@@ -51,40 +370,43 @@ pub fn stored_key(principal: &str, operation: &str, key: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Every string the call was given, by its path in the input (`thread`, `prompt.message`, ...), the first of a path
-/// order that does not matter: a reference names a field whose value equals the stored text.
-fn input_leaves(value: &Value, path: &str, into: &mut Vec<(String, String)>) {
+/// Every string the call was given, by its segment path in the input (`["thread"]`, `["prompt", "message"]`, ...).
+/// The top-level `idempotency_key` is already hashed by the store and never echoed in results, so it is excluded here
+/// so a short key like `"k"` or `"1"` never collides with protocol tokens or timestamps.
+fn input_leaves(value: &Value, path: &mut LeafPath, into: &mut Leaves) {
     match value {
         Value::String(text) if !text.is_empty() && !path.is_empty() => {
-            into.push((path.to_owned(), text.clone()));
+            into.push((path.clone(), text.clone()));
         }
         Value::Array(items) => {
             for (index, item) in items.iter().enumerate() {
-                input_leaves(item, &format!("{path}[{index}]"), into);
+                path.push(index.to_string());
+                input_leaves(item, path, into);
+                path.pop();
             }
         }
         Value::Object(object) => {
             for (key, item) in object {
-                let next = if path.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{path}.{key}")
-                };
-                input_leaves(item, &next, into);
+                if path.is_empty() && key == "idempotency_key" {
+                    continue;
+                }
+                path.push(key.clone());
+                input_leaves(item, path, into);
+                path.pop();
             }
         }
         _ => {}
     }
 }
 
-fn reference_to<'a>(leaves: &'a [(String, String)], text: &str) -> Option<&'a str> {
+fn reference_to<'a>(leaves: &'a [(LeafPath, String)], text: &str) -> Option<&'a [String]> {
     leaves
         .iter()
         .find(|(_, value)| value == text)
-        .map(|(path, _)| path.as_str())
+        .map(|(path, _)| path.as_slice())
 }
 
-fn carries_input(leaves: &[(String, String)], text: &str) -> bool {
+fn carries_input(leaves: &[(LeafPath, String)], text: &str) -> bool {
     leaves
         .iter()
         .any(|(_, value)| text.contains(value.as_str()))
@@ -141,24 +463,39 @@ fn unescape_link_label(label: &str) -> String {
     out
 }
 
-/// A typed reference to an input field by name: `{ "\u{0}input": path }`.
-fn input_ref(path: &str) -> Value {
+/// A typed reference to an input field by segment path: `{ "\u{0}input": ["field", ...] }`.
+fn input_ref(path: &[String]) -> Value {
     let mut map = Map::new();
-    map.insert(INPUT.to_owned(), Value::String(path.to_owned()));
+    map.insert(
+        INPUT.to_owned(),
+        Value::Array(path.iter().cloned().map(Value::String).collect()),
+    );
     Value::Object(map)
 }
 
 /// A core identifier: a reference when it is a whole input field, else its literal value.
-fn identifier(leaves: &[(String, String)], value: &str) -> Value {
+fn identifier(leaves: &[(LeafPath, String)], value: &str) -> Value {
     match reference_to(leaves, value) {
         Some(path) => input_ref(path),
         None => Value::String(value.to_owned()),
     }
 }
 
-fn encode_string(text: &str, leaves: &[(String, String)]) -> Option<Value> {
+fn encode_string(
+    text: &str,
+    leaves: &[(LeafPath, String)],
+    shape: Option<FieldShape>,
+) -> Option<Value> {
+    match shape {
+        Some(FieldShape::Closed) => return Some(Value::String(text.to_owned())),
+        Some(FieldShape::Id) => return Some(identifier(leaves, text)),
+        _ => {}
+    }
     if let Some(path) = reference_to(leaves, text) {
         return Some(input_ref(path));
+    }
+    if matches!(shape, Some(FieldShape::JobReason)) && carries_input(leaves, text) {
+        return Some(Value::String("unknown".to_owned()));
     }
     if let Some((label, url)) = parse_link(text)
         && let Some(thread_id) = parse_thread_link_url(url)
@@ -183,21 +520,29 @@ fn encode_string(text: &str, leaves: &[(String, String)]) -> Option<Value> {
     Some(Value::String(text.to_owned()))
 }
 
-fn encode_value(value: &Value, leaves: &[(String, String)]) -> Option<Value> {
+fn encode_value(
+    value: &Value,
+    leaves: &[(LeafPath, String)],
+    shape: Option<FieldShape>,
+) -> Option<Value> {
     match value {
-        Value::String(text) => encode_string(text, leaves),
+        Value::String(text) => encode_string(text, leaves, shape),
         Value::Array(items) => Some(Value::Array(
             items
                 .iter()
-                .filter_map(|item| encode_value(item, leaves))
+                .filter_map(|item| encode_value(item, leaves, shape))
                 .collect(),
         )),
-        Value::Object(object) => encode_object(object, leaves),
+        Value::Object(object) => encode_object(object, leaves, shape),
         other => Some(other.clone()),
     }
 }
 
-fn encode_object(object: &Map<String, Value>, leaves: &[(String, String)]) -> Option<Value> {
+fn encode_object(
+    object: &Map<String, Value>,
+    leaves: &[(LeafPath, String)],
+    shape: Option<FieldShape>,
+) -> Option<Value> {
     let guided = guidance_of(object);
     let mut out = Map::new();
     for (key, item) in object {
@@ -221,24 +566,8 @@ fn encode_object(object: &Map<String, Value>, leaves: &[(String, String)]) -> Op
             out.insert(key.clone(), Value::Object(record));
             continue;
         }
-        let encoded = if IDENTIFIERS.contains(&key.as_str()) {
-            match item {
-                Value::String(text) => Some(identifier(leaves, text)),
-                Value::Array(items) => Some(Value::Array(
-                    items
-                        .iter()
-                        .filter_map(|entry| match entry {
-                            Value::String(text) => Some(identifier(leaves, text)),
-                            other => encode_value(other, leaves),
-                        })
-                        .collect(),
-                )),
-                _ => encode_value(item, leaves),
-            }
-        } else {
-            encode_value(item, leaves)
-        };
-        if let Some(encoded) = encoded {
+        let child_shape = lookup_field(shape, key);
+        if let Some(encoded) = encode_value(item, leaves, child_shape) {
             out.insert(key.clone(), encoded);
         }
     }
@@ -250,16 +579,16 @@ fn is_guide(item: &Value) -> bool {
         .is_some_and(|object| object.contains_key(GUIDE))
 }
 
-/// The parts of a path as `inputAt` walks them: `prompt.message`, `items[0]`, `a[0].b`.
-fn path_segments(path: &str) -> Vec<&str> {
+/// Legacy dotted/bracket path segments (`prompt.message`, `items[0]`, `a[0].b`) for receipts written before segment arrays.
+fn legacy_path_segments(path: &str) -> Vec<&str> {
     path.split(['.', '[', ']'])
         .filter(|segment| !segment.is_empty())
         .collect()
 }
 
-fn input_at(input: &Value, path: &str) -> Value {
+fn input_at_segments<'a>(input: &Value, segments: impl Iterator<Item = &'a str>) -> Value {
     let mut node = input;
-    for segment in path_segments(path) {
+    for segment in segments {
         let next = match node {
             Value::Object(object) => object.get(segment),
             Value::Array(items) => segment
@@ -274,6 +603,20 @@ fn input_at(input: &Value, path: &str) -> Value {
         }
     }
     node.clone()
+}
+
+fn input_at(input: &Value, path: &Value) -> Option<Value> {
+    match path {
+        Value::String(text) => Some(input_at_segments(
+            input,
+            legacy_path_segments(text).into_iter(),
+        )),
+        Value::Array(items) => {
+            let segments: Option<Vec<&str>> = items.iter().map(Value::as_str).collect();
+            Some(input_at_segments(input, segments?.into_iter()))
+        }
+        _ => None,
+    }
 }
 
 /// A decoded value as the slot it fills: `String(value ?? "")`.
@@ -291,8 +634,10 @@ fn decode_value(value: &Value, input: &Value) -> Value {
             Value::Array(items.iter().map(|item| decode_value(item, input)).collect())
         }
         Value::Object(record) => {
-            if let Some(path) = record.get(INPUT).and_then(Value::as_str) {
-                return input_at(input, path);
+            if let Some(path) = record.get(INPUT)
+                && let Some(resolved) = input_at(input, path)
+            {
+                return resolved;
             }
             if let Some(link) = record.get(LINK).and_then(Value::as_object) {
                 let id = slot_text(
@@ -357,8 +702,16 @@ pub const RERUN_ON_REPEAT: &[&str] = &["thread_list", "thread_read"];
 
 /// Whether a repeat of `operation` whose receipt holds `record` runs the call again instead of replaying it.
 pub fn reruns_on_repeat(operation: &str, record: &Value) -> bool {
-    let refused = record.get("kind").and_then(Value::as_str) == Some("error");
-    RERUN_ON_REPEAT.contains(&operation) && !refused
+    if !RERUN_ON_REPEAT.contains(&operation) {
+        return false;
+    }
+    let error = (record.get("kind").and_then(Value::as_str) == Some("error"))
+        .then(|| record.get("error"))
+        .flatten()
+        .and_then(Value::as_object);
+    // A structured record never holds a sentence; a receipt written before it (its refusal stored whole) re-runs as before.
+    let structured = error.is_some_and(|error| !error.contains_key("message"));
+    !structured
 }
 
 /// The record a receipt stores for `result`, given the call's own input.
@@ -371,28 +724,39 @@ pub fn encode_result(operation: &str, result: &Value, input: &Value) -> Value {
         return json!({ "kind": kind });
     }
     let mut leaves = Vec::new();
-    input_leaves(input, "", &mut leaves);
+    let mut path = Vec::new();
+    input_leaves(input, &mut path, &mut leaves);
     if kind == "error" {
         return json!({ "kind": "error", "error": encode_refusal(result, &leaves) });
     }
-    encode_value(result, &leaves).unwrap_or(Value::Null)
+    encode_value(result, &leaves, Some(operation_shape(operation))).unwrap_or(Value::Null)
 }
 
-/// A refusal as its code, the template refusal() rendered it from with each slot by reference or literal, and its
-/// details.
-fn encode_refusal(result: &Value, leaves: &[(String, String)]) -> Value {
+/// A refusal as its code, uncertain flag (when set), the template refusal() rendered it from with each slot by
+/// reference or literal, and its details.
+fn encode_refusal(result: &Value, leaves: &[(LeafPath, String)]) -> Value {
     let error_value = result.get("error");
     let error = error_value.and_then(Value::as_object);
     let code = error
         .and_then(|error| error.get("code"))
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let uncertain = error
+        .and_then(|error| error.get("uncertain"))
+        .and_then(Value::as_bool)
+        == Some(true);
     let details = error
         .and_then(|error| error.get("details"))
         .filter(|details| !details.is_null())
-        .map(|details| encode_value(details, leaves).unwrap_or(Value::Null));
+        .map(|details| {
+            encode_value(details, leaves, Some(FieldShape::Object(DETAILS_SHAPE)))
+                .unwrap_or(Value::Null)
+        });
     let mut base = Map::new();
     base.insert("code".to_owned(), Value::String(code.to_owned()));
+    if uncertain {
+        base.insert("uncertain".to_owned(), Value::Bool(true));
+    }
     if let Some(details) = details {
         base.insert("details".to_owned(), details);
     }
@@ -401,6 +765,10 @@ fn encode_refusal(result: &Value, leaves: &[(String, String)]) -> Value {
     };
     let mut slots = Map::new();
     for (name, value) in &made.slots {
+        if REFUSAL_CLOSED_OR_ID_SLOTS.contains(&name.as_str()) {
+            slots.insert(name.clone(), identifier(leaves, value));
+            continue;
+        }
         match reference_to(leaves, value) {
             Some(path) => {
                 slots.insert(name.clone(), input_ref(path));
@@ -432,6 +800,7 @@ pub fn decode_result(record: &Value, input: &Value) -> Value {
         .get("code")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let uncertain = error.get("uncertain").and_then(Value::as_bool) == Some(true);
     let template = error.get("template").and_then(Value::as_str);
     let slots: Slots = error
         .get("slots")
@@ -452,7 +821,18 @@ pub fn decode_result(record: &Value, input: &Value) -> Value {
     } else {
         code
     };
-    let failure = replay_refusal(code, template, &slots, details);
+    let mut failure = replay_refusal(code, template, &slots, details);
+    if uncertain {
+        failure.uncertain = Some(true);
+        if template.is_none() {
+            failure.message = format!(
+                "The first call under this idempotency key ended uncertain with {}; it may have acted.",
+                failure.code.as_str()
+            );
+            failure.next_action =
+                "Read the target transcript before deciding whether to retry.".to_owned();
+        }
+    }
     json!({ "kind": "error", "error": failure })
 }
 
@@ -479,13 +859,14 @@ pub fn encode_note(error: &Value, input: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default();
     let mut leaves = Vec::new();
-    input_leaves(input, "", &mut leaves);
+    let mut path = Vec::new();
+    input_leaves(input, &mut path, &mut leaves);
     let mut note = Map::new();
     note.insert("message".to_owned(), Value::String(code.to_owned()));
     if let Some(details) = error
         .get("details")
         .filter(|details| !details.is_null())
-        .and_then(|details| encode_value(details, &leaves))
+        .and_then(|details| encode_value(details, &leaves, Some(FieldShape::Object(DETAILS_SHAPE))))
     {
         note.insert("details".to_owned(), details);
     }
@@ -495,7 +876,7 @@ pub fn encode_note(error: &Value, input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::thread::control::prompt_guidance::queued_prompt_guidance;
+    use crate::thread::control::prompt_guidance::{BEHIND_CAP_GUIDANCE, queued_prompt_guidance};
     use crate::thread::control::refusal_texts::{strip_provenance, with_guidance};
 
     fn input_value() -> Value {
@@ -619,5 +1000,135 @@ mod tests {
         let mut expected = first;
         strip_provenance(&mut expected);
         assert_eq!(again, expected);
+    }
+
+    #[test]
+    fn short_keys_and_inputs_never_drop_closed_schema_fields_or_timestamps() {
+        let mut cap_slots = Slots::new();
+        cap_slots.insert("thread".to_owned(), "dur-1".to_owned());
+        cap_slots.insert("reason".to_owned(), "cap".to_owned());
+        cap_slots.insert("count".to_owned(), "3".to_owned());
+        let prompt_obj = with_guidance(
+            json!({
+                "delivery": {
+                    "kind": "follow_up",
+                    "waiting_on": { "kind": "engine_turn_cap", "reason": "cap" }
+                },
+                "error": { "code": "turn_active" }
+            })
+            .as_object()
+            .cloned()
+            .expect("object"),
+            "next_action",
+            BEHIND_CAP_GUIDANCE,
+            &cap_slots,
+        );
+        let create_ans = json!({
+            "kind": "ok",
+            "thread": "dur-1",
+            "name": "a",
+            "status": "live",
+            "state": "idle",
+            "surface": "daemon",
+            "created_at": "2026-12-20T00:00:00Z",
+            "updated_at": "2026-12-20T01:00:00Z",
+            "engine_version": "2026.12.9",
+            "local_name_unavailable": "device_unavailable",
+            "warnings": [{ "code": "alias_taken" }],
+            "prompt": Value::Object(prompt_obj),
+        });
+        for input in [
+            json!({ "name": "a", "prompt": "turn", "idempotency_key": "k" }),
+            json!({ "name": "o", "prompt": "2026", "idempotency_key": "1" }),
+        ] {
+            let record = encode_result("thread_create", &create_ans, &input);
+            let again = decode_result(&record, &input);
+            assert_eq!(again["kind"], "ok", "{input} -> {again}");
+            assert_eq!(again["status"], "live", "{again}");
+            assert_eq!(again["state"], "idle", "{again}");
+            assert_eq!(again["surface"], "daemon", "{again}");
+            assert_eq!(again["created_at"], "2026-12-20T00:00:00Z", "{again}");
+            assert_eq!(again["updated_at"], "2026-12-20T01:00:00Z", "{again}");
+            assert_eq!(again["engine_version"], "2026.12.9", "{again}");
+            assert_eq!(
+                again["local_name_unavailable"], "device_unavailable",
+                "{again}"
+            );
+            assert_eq!(
+                again["prompt"]["delivery"]["waiting_on"]["kind"], "engine_turn_cap",
+                "{again}"
+            );
+            assert_eq!(again["prompt"]["error"]["code"], "turn_active", "{again}");
+            assert_eq!(again["warnings"][0]["code"], "alias_taken", "{again}");
+            assert!(
+                again["prompt"]["next_action"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("paused its automatic turns")),
+                "{again}"
+            );
+        }
+
+        let restart_ans = json!({
+            "kind": "ok",
+            "thread": "dur-1",
+            "restarted": true,
+            "engine_version": "2026.12.9",
+            "previous_engine_version": "2026.11.19-3",
+            "installed_version": "2026.12.9",
+        });
+        let restart_input = json!({ "thread": "dur-1", "idempotency_key": "2026" });
+        let restart_rec = encode_result("thread_restart", &restart_ans, &restart_input);
+        let restart_again = decode_result(&restart_rec, &restart_input);
+        assert_eq!(restart_again, restart_ans);
+
+        let mut relay_slots = Slots::new();
+        relay_slots.insert("device".to_owned(), "b".to_owned());
+        relay_slots.insert("reason".to_owned(), "route_unlisted".to_owned());
+        let refused = crate::thread::control::operations::error_json(
+            crate::thread::control::refusal_texts::refusal(
+                "control.relay_open_unreachable",
+                &relay_slots,
+                Some(json!({ "device": "b", "reason": "route_unlisted", "created": false })),
+            ),
+        );
+        let short_input = json!({ "device": "studio", "name": "route", "idempotency_key": "k" });
+        let refused_rec = encode_result("thread_create", &refused, &short_input);
+        assert_eq!(
+            refused_rec["error"]["template"], "control.relay_open_unreachable",
+            "{refused_rec}"
+        );
+        let refused_again = decode_result(&refused_rec, &short_input);
+        let mut expected = refused;
+        strip_provenance(&mut expected);
+        assert_eq!(refused_again, expected);
+    }
+
+    #[test]
+    fn uncertain_refusal_preserves_uncertain_flag_and_safe_guidance_on_replay() {
+        let input = json!({ "thread": "b/dur-1", "idempotency_key": "uncertain-k" });
+        let first = json!({
+            "kind": "error",
+            "error": {
+                "code": "device_unavailable",
+                "message": "Device b did not answer after the command left this device.",
+                "next_action": "Read the target transcript before deciding whether to retry.",
+                "details": { "device": "b", "reason": "request_timeout" },
+                "uncertain": true,
+            },
+        });
+        let record = encode_result("thread_close", &first, &input);
+        assert_eq!(record["error"]["uncertain"], true, "{record}");
+        let again = decode_result(&record, &input);
+        assert_eq!(again["kind"], "error", "{again}");
+        assert_eq!(again["error"]["code"], "device_unavailable", "{again}");
+        assert_eq!(again["error"]["uncertain"], true, "{again}");
+        assert_eq!(again["error"]["details"]["reason"], "request_timeout");
+        assert!(
+            !again["error"]["next_action"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("new idempotency_key"),
+            "{again}"
+        );
     }
 }

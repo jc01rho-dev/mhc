@@ -204,7 +204,9 @@ impl ThreadSdk {
         );
         Box::pin(async move {
             if let Some(control) = &options.control {
-                let call = match super::control_tools::thread_call(control).await {
+                let call = match super::control_tools::thread_call_with_port(control, port.as_ref())
+                    .await
+                {
                     Ok(call) => call,
                     Err(answer) => return without_thrown(answer),
                 };
@@ -248,10 +250,13 @@ impl ThreadSdk {
     /// (`set_thread_metadata_op`); without a thread surface, in this device's store only.
     pub fn set_metadata(&self, thread: &str, value: &Value, all_scope: bool) -> BoxFuture<Value> {
         let options = self.options.clone();
+        let port = self.unexpected_port();
         let (thread, value) = (thread.to_owned(), value.clone());
         Box::pin(async move {
             if let Some(control) = &options.control {
-                let call = match super::control_tools::thread_call(control).await {
+                let call = match super::control_tools::thread_call_with_port(control, port.as_ref())
+                    .await
+                {
                     Ok(call) => call,
                     Err(answer) => return without_thrown(answer),
                 };
