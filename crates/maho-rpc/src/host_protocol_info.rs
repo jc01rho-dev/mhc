@@ -1,4 +1,3 @@
-use maho_core::engine_build_identity::EngineBuildIdentity;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -53,6 +52,9 @@ pub struct HostProtocolInfo {
 pub enum HostLifecycle {
     Ready,
     Stopping,
+    /// A supervisor whose child stopped answering new connections (oh-my-openagent#14659): it refuses new work and
+    /// is replaced, and it cannot be asked to admit a handoff.
+    Unresponsive,
 }
 
 /// An engine ordinal on the wire: exactly five numbers, else `None` (never a guessed ordinal).
@@ -63,23 +65,6 @@ pub fn parse_engine_ordinal(value: &Value) -> Option<[f64; 5]> {
         .map(Value::as_f64)
         .collect::<Option<Vec<_>>>()?;
     parsed.try_into().ok()
-}
-
-/// A requester's stated engine `{ text, ordinal }`: `Ok(None)` when it sent none, `Err(())` when what it sent is
-/// malformed.
-pub fn parse_wire_engine(value: Option<&Value>) -> Result<Option<EngineBuildIdentity>, ()> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let object = value.as_object().ok_or(())?;
-    let text = object.get("text").and_then(Value::as_str).ok_or(())?;
-    let ordinal = object
-        .get("ordinal")
-        .and_then(parse_engine_ordinal)
-        .ok_or(())?;
-    Ok(Some(maho_core::engine_build_identity::engine_identity_of(
-        text, ordinal,
-    )))
 }
 
 pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
@@ -120,6 +105,7 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
         lifecycle: match object.get("lifecycle").and_then(Value::as_str) {
             Some("ready") => Some(HostLifecycle::Ready),
             Some("stopping") => Some(HostLifecycle::Stopping),
+            Some("unresponsive") => Some(HostLifecycle::Unresponsive),
             _ => None,
         },
         protocol_version: object

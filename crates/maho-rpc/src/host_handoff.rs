@@ -85,12 +85,14 @@ pub async fn handoff_host_locked(
     }
     launch_successor(socket, agent_dir, options, &context, None).await
 }
-/// A host from before senpi#7044 cannot be asked; this requester's own engine check stands for it.
+/// A host from before senpi#7044 cannot be asked, and neither can a child its supervisor reports `unresponsive` (the
+/// replacement oh-my-openagent#14659 needs); this requester's own engine check stands for both.
 async fn host_veto(socket: &str, host: &HostProtocolInfo) -> Option<HandoffRefusal> {
     if !host
         .capabilities
         .iter()
         .any(|capability| capability == crate::host_decision::HANDOFF_ADMISSION_CAPABILITY)
+        || host.lifecycle == Some(crate::host_protocol_info::HostLifecycle::Unresponsive)
     {
         return None;
     }

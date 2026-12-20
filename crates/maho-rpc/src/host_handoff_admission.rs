@@ -9,7 +9,9 @@
 //!
 //! `admit_handoff` is answered with `success: true` whatever the verdict, like `begin_handover`:
 //! `{ admitted: true }` or `{ refused, detail }`.
-use maho_core::engine_build_identity::{EngineBuildIdentity, older_engine_detail};
+use maho_core::engine_build_identity::{
+    EngineBuildIdentity, engine_identity_of, older_engine_detail,
+};
 use serde_json::{Map, Value, json};
 
 pub const ADMIT_HANDOFF_COMMAND: &str = "admit_handoff";
@@ -24,6 +26,21 @@ pub enum HandoffAdmission {
 }
 
 /// The host's verdict on a successor engine a requester stated, judged against this host's own `engine`.
+/// A requester's stated engine `{ text, ordinal }`: `Ok(None)` when it sent none, `Err(())` when what it sent is
+/// malformed.
+pub fn parse_wire_engine(value: Option<&Value>) -> Result<Option<EngineBuildIdentity>, ()> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let object = value.as_object().ok_or(())?;
+    let text = object.get("text").and_then(Value::as_str).ok_or(())?;
+    let ordinal = object
+        .get("ordinal")
+        .and_then(crate::host_protocol_info::parse_engine_ordinal)
+        .ok_or(())?;
+    Ok(Some(engine_identity_of(text, ordinal)))
+}
+
 pub fn judge_handoff_admission(
     record: &Map<String, Value>,
     engine: &EngineBuildIdentity,
@@ -37,17 +54,15 @@ pub fn judge_handoff_admission(
             detail: "allow_downgrade must be a boolean".into(),
         };
     }
-    let successor =
-        match crate::host_protocol_info::parse_wire_engine(record.get("successor_engine")) {
-            Ok(successor) => successor,
-            Err(()) => {
-                return HandoffAdmission::Refused {
-                    reason: "invalid_request",
-                    detail: "successor_engine must be { text, ordinal: [y, m, d, n, epoch] }"
-                        .into(),
-                };
-            }
-        };
+    let successor = match parse_wire_engine(record.get("successor_engine")) {
+        Ok(successor) => successor,
+        Err(()) => {
+            return HandoffAdmission::Refused {
+                reason: "invalid_request",
+                detail: "successor_engine must be { text, ordinal: [y, m, d, n, epoch] }".into(),
+            };
+        }
+    };
     if allow_downgrade.and_then(Value::as_bool) == Some(true) {
         return HandoffAdmission::Admitted;
     }
@@ -93,10 +108,9 @@ pub fn handoff_admission_log_line(
             format!("handoff admission refused ({reason}): {detail}")
         }
         HandoffAdmission::Admitted => {
-            let successor =
-                crate::host_protocol_info::parse_wire_engine(record.get("successor_engine"))
-                    .ok()
-                    .flatten();
+            let successor = parse_wire_engine(record.get("successor_engine"))
+                .ok()
+                .flatten();
             let stated = successor
                 .as_ref()
                 .map_or("unstated", |successor| successor.text.as_str());
