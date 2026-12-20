@@ -3,8 +3,9 @@
 //! Secrets passed on a command line, redacted from text that leaves the machine: a long flag whose
 //! name is sensitive (`--password x`, `--token=x`, `--api-key "a b"`, also across a line
 //! continuation), a known client's short flag (`mysql -p...`, `sshpass -p x`, `redis-cli -a x`,
-//! `docker login -p x`), `curl -u user:pw` (only the password half), a `PGPASSWORD=`-style
-//! assignment, a sensitive flag's value in an argument list, and a secret stated in prose.
+//! `docker login -p x`), also across line continuations, `curl -u user:pw` (only the password half;
+//! the user of a quoted credential stays), a `PGPASSWORD=`-style assignment, a sensitive flag's
+//! value in an argument list, and a secret stated in prose when the value looks like one.
 
 use std::sync::OnceLock;
 
@@ -18,8 +19,14 @@ use super::share_sensitive_key::is_sensitive_key_name;
 
 const REDACTED: &str = "<redacted>";
 const SEP: &str = r"[ \t]+";
+/// A line continuation: a backslash and a newline, as the shell reads it.
+const CONT: &str = r"\\(?:\r\n|\n)";
+/// Whitespace as the shell reads a command: a line continuation is part of it.
+const CMD_SEP: &str = r"(?:[ \t]|\\(?:\r\n|\n))+";
+/// The rest of one command: crosses a line continuation, never a newline or `;`, `&`, `|`.
+const SAME_COMMAND: &str = r"(?:\\(?:\r\n|\n)|[^;&|\n])*?";
 /// A value: double-quoted, single-quoted or bare. Always the last three groups of a pattern.
-const VALUE: &str = r#"(?:"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)'|([^\s"']+))"#;
+const VALUE: &str = r#"(?:"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)'|([^\s"'\\][^\s"']*))"#;
 
 struct Flags {
     /// `--password x`, `--token=x`, across a continuation: name, separator, then [`VALUE`].
@@ -28,9 +35,11 @@ struct Flags {
     client: Regex,
     /// `PGPASSWORD=x`: the assignment that stays, then [`VALUE`].
     env: Regex,
-    /// `curl -u user:pw`: the prefix with the user, then [`VALUE`].
+    /// `curl -u user:pw`, `--user=user:pw`, `-uuser:pw`, quoted or not, across a continuation: the
+    /// prefix with the user, then the quote, the quoted user and password, the bare user and
+    /// password.
     curl_user: Regex,
-    /// `password is hunter2x`: the words that stay, then [`VALUE`].
+    /// `password is hunter2x`: the words that stay, then [`VALUE`], then the word going on.
     prose: Regex,
     /// Boolean switches whose names read as sensitive take no value (`pg_dump --no-password db`).
     boolean_switch: Regex,
@@ -40,6 +49,10 @@ struct Flags {
     prompting_client: Regex,
     /// Words before a command's program that are not its program: `VAR=value`, `sudo`, `env`.
     not_program: Regex,
+    /// After a number in prose: a length (`the password is 12 characters long`), not a secret.
+    length_unit: Regex,
+    /// A word, also hyphenated (`short-lived`): the sentence going on.
+    prose_word: Regex,
 }
 
 fn flags() -> &'static Flags {
@@ -54,27 +67,30 @@ fn flags() -> &'static Flags {
         }
         Flags {
             long: compile(&format!(
-                r#"(?i)--([A-Za-z][A-Za-z0-9_-]{{0,63}})(=|{SEP}(?:\\(?:\r\n|\n)[ \t]*)?){VALUE}"#
+                r#"(?i)--([A-Za-z][A-Za-z0-9_-]{{0,63}})(=|{SEP}(?:{CONT}[ \t]*)?){VALUE}"#
             )),
             // Only the command's own program counts for the prompt exception, and a flag may not
             // cross a command separator. `sshpass -p` and `docker login -p` also take the value
             // glued on (`-ppw`, `-p=pw`); only mysql's glued `-p` can be the start of `-password`.
+            // A line continuation counts as whitespace here.
             client: compile(&format!(
-                r"(\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[^;&|\n]*?{SEP}-p(?:\\(?:\r\n|\n))?(?!assword)|\bsshpass\b[^;&|\n]*?{SEP}-p[ \t]*|\bredis-cli\b[^;&|\n]*?{SEP}-a{SEP}|\bdocker\b[^;&|\n]*?{SEP}login\b[^;&|\n]*?{SEP}-p(?:[ \t]+|=)?){VALUE}"
+                r"(\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b{SAME_COMMAND}{CMD_SEP}-p(?:{CONT})?(?!assword)|\bsshpass\b{SAME_COMMAND}{CMD_SEP}-p(?:{CMD_SEP})?|\bredis-cli\b{SAME_COMMAND}{CMD_SEP}-a{CMD_SEP}|\bdocker\b{SAME_COMMAND}{CMD_SEP}login\b{SAME_COMMAND}{CMD_SEP}-p(?:{CMD_SEP}|=)?){VALUE}"
             )),
             env: compile(&format!(
                 r"\b((?:PGPASSWORD|MYSQL_PWD|REDISCLI_AUTH|SSHPASS)[ \t]*=[ \t]*){VALUE}"
             )),
             curl_user: compile(&format!(
-                r#"(\bcurl\b[^|;&\n]*?(?:[ \t]-u[ \t]*|[ \t]--user(?:[ \t]+|=))(?:[^\s:'"]*:)?){VALUE}"#
+                r#"(\bcurl\b{SAME_COMMAND}{CMD_SEP}(?:-u|--user(?![\w-]))(?:=|{CMD_SEP})?)(?:(["'])([^:\n"'\\]*:)((?:(?!\2)[^\n])*)\2|([^\s:"'\\]*:)([^\s"'\\][^\s"']*))"#
             )),
             prose: compile(&format!(
-                r"(?i)\b((?:password|passphrase|passwd|secret|token)[ \t]+(?:is|was)(?:[ \t]*:[ \t]*|[ \t]+)){VALUE}"
+                r"(?i)\b((?:password|passphrase|passwd|secret|token)[ \t]+(?:is|was)(?:[ \t]*:[ \t]*|[ \t]+)){VALUE}([ \t]+[A-Za-z]+)?"
             )),
             boolean_switch: compile(r"(?i)^(?:no|ask|skip)-"),
             from_elsewhere: compile(r"(?i)-(?:stdin|file|path|env|prompt|command|cmd)$"),
             prompting_client: compile(r"(?i)^(?:psql|mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)$"),
             not_program: compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*=.*|(?i:sudo)|(?i:env))$"),
+            length_unit: compile(r"(?i)^[ \t]+(?:characters?|chars?|letters?|digits?|bytes?|long)$"),
+            prose_word: compile(r"^[A-Za-z]+(?:-[A-Za-z]+)*$"),
         }
     })
 }
@@ -84,6 +100,20 @@ fn takes_no_value(name: &str) -> bool {
     // A match that fails to run counts as a flag that takes a value, so its value is redacted.
     flags.boolean_switch.is_match(name).unwrap_or(false)
         || flags.from_elsewhere.is_match(name).unwrap_or(false)
+}
+
+/// senpi `proseLooksSecret`: a bare value in prose goes only when it looks like a secret (a digit
+/// or a symbol in it). A word, also a hyphenated one (`short-lived`), and a length stay.
+fn prose_looks_secret(value: &str, next: &str) -> bool {
+    let flags = flags();
+    if !value.is_empty()
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && flags.length_unit.is_match(next).unwrap_or(false)
+    {
+        return false;
+    }
+    // A match that fails to run counts as secret-looking, so the value is redacted.
+    !flags.prose_word.is_match(value).unwrap_or(false)
 }
 
 /// Whether the program of the command these words start (its first word past env assignments,
@@ -168,23 +198,26 @@ pub fn redact_flag_secrets(text: &str, tally: &mut ShareRedactionTally) -> Strin
         format!("{}{quote}{REDACTED}{quote}", group(caps, 1))
     });
     result = replace_all(&flags.curl_user, &result, |caps| {
-        let (value, quote) = value_and_quote(caps, 2);
-        if already_redacted(value) {
+        let quote = group(caps, 2);
+        let (user, password) = if quote.is_empty() {
+            (group(caps, 5), group(caps, 6))
+        } else {
+            (group(caps, 3), group(caps, 4))
+        };
+        if already_redacted(password) {
             return group(caps, 0).to_owned();
         }
         count(tally, ShareRedactionCategory::Credential);
-        format!("{}{quote}{REDACTED}{quote}", group(caps, 1))
+        format!("{}{quote}{user}{REDACTED}{quote}", group(caps, 1))
     });
     replace_all(&flags.prose, &result, |caps| {
         let (value, quote) = value_and_quote(caps, 2);
-        // A plain word cannot be told from a sentence (`the secret is that we cache`), so only a
-        // value that looks like a secret (a digit or symbol) or a quoted one goes.
-        if (quote.is_empty() && value.chars().all(|c| c.is_alphabetic())) || already_redacted(value)
-        {
+        let next = group(caps, 5);
+        if (quote.is_empty() && !prose_looks_secret(value, next)) || already_redacted(value) {
             return group(caps, 0).to_owned();
         }
         count(tally, ShareRedactionCategory::Credential);
-        format!("{}{quote}{REDACTED}{quote}", group(caps, 1))
+        format!("{}{quote}{REDACTED}{quote}{next}", group(caps, 1))
     })
 }
 
@@ -267,6 +300,9 @@ mod tests {
             "tool --path /tmp/x",
             "mkdir -p /tmp/x",
             "ssh -p 2222 host",
+            // A user without a password is not a credential.
+            "curl -u alice https://example.com",
+            "curl --user-agent=Foo:bar https://x",
         ] {
             assert_eq!(redact(command), command);
         }
@@ -385,6 +421,41 @@ mod tests {
         }
     }
 
+    /// A client's flag and its value may be split by a line continuation.
+    #[test]
+    fn a_client_password_across_a_line_continuation_is_redacted() {
+        for (command, expected) in [
+            (
+                format!("mysql \\\n  -u root \\\n  -p{PASSWORD} db"),
+                "mysql \\\n  -u root \\\n  -p<redacted> db",
+            ),
+            (
+                format!("mysql -u root \\\n -p'{PASSWORD} x' db"),
+                "mysql -u root \\\n -p'<redacted>' db",
+            ),
+            (
+                format!("sshpass -p \\\n {PASSWORD} ssh host"),
+                "sshpass -p \\\n <redacted> ssh host",
+            ),
+            (
+                format!("curl \\\n -u alice:{PASSWORD} https://x"),
+                "curl \\\n -u alice:<redacted> https://x",
+            ),
+        ] {
+            assert_eq!(redact(&command), expected, "{command}");
+        }
+    }
+
+    /// A quoted `curl` credential is one value, but only its password half goes.
+    #[test]
+    fn a_quoted_curl_credential_keeps_its_user() {
+        let command = format!("curl -u 'alice:{PASSWORD} x y' https://x");
+        let mut tally = ShareRedactionTally::new();
+        let redacted = redact_flag_secrets(&command, &mut tally);
+        assert_eq!(redacted, "curl -u 'alice:<redacted>' https://x");
+        assert_eq!(tally.get(&ShareRedactionCategory::Credential), Some(&1));
+    }
+
     #[test]
     fn a_secret_in_prose_goes_only_when_it_looks_like_one() {
         assert_eq!(
@@ -395,15 +466,24 @@ mod tests {
             redact(&format!("the token is:{PASSWORD}")),
             "the token is:<redacted>"
         );
+        // The word after the value is not part of it, and survives.
+        assert_eq!(
+            redact(&format!("my password is {PASSWORD} for the db")),
+            "my password is <redacted> for the db"
+        );
         // A plain word cannot be told from a sentence, so it stays (documented, accepted).
-        assert_eq!(
-            redact("my password is swordfish please"),
-            "my password is swordfish please"
-        );
-        assert_eq!(
-            redact("the secret is that we cache"),
-            "the secret is that we cache"
-        );
+        for sentence in [
+            "my password is swordfish please",
+            "the secret is that we cache",
+            "the token is generated by the server",
+            "this token is per-request",
+            "The access token is short-lived",
+            "the token was consumed",
+            // A length, not a secret.
+            "the password is 12 characters long",
+        ] {
+            assert_eq!(redact(sentence), sentence);
+        }
     }
 
     #[test]

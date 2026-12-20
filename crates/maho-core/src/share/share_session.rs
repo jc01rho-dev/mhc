@@ -573,4 +573,40 @@ mod tests {
         assert!(text.contains("1 home path") && text.contains("No viewer is configured"));
         assert!(text.contains(&prepared.sha256[..12]));
     }
+
+    /// A secret already redacted ahead of a later short flag: ssh's port stays and the one secret
+    /// counts once.
+    #[test]
+    fn a_redacted_sshpass_secret_keeps_sshs_port_and_counts_once() {
+        let token = format!("ghp_{}", "a".repeat(36));
+        let context = ShareRedactionContext::default();
+        let first = prepare_share(
+            &|sanitize| {
+                Ok(sanitize(json!({
+                    "command": format!("sshpass -p {token} ssh -p 2222 host")
+                }))
+                .to_string())
+            },
+            &context,
+            true,
+        )
+        .expect("prepared");
+        assert!(first.html.contains("ssh -p 2222 host"), "{}", first.html);
+        assert_eq!(
+            first.tally.get(&ShareRedactionCategory::Credential),
+            Some(&1)
+        );
+        let again = prepare_share(
+            &|sanitize| {
+                Ok(sanitize(Value::String(first.html.clone()))
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned())
+            },
+            &context,
+            true,
+        )
+        .expect("prepared");
+        assert_eq!(again.html, first.html);
+    }
 }
