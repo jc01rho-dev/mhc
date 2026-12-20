@@ -120,7 +120,10 @@ impl World {
     }
 
     fn rows(&self, thread: &str) -> usize {
-        self.store.list(Some(thread), None).expect("list").len()
+        self.store
+            .list(Some(thread), None, None)
+            .expect("list")
+            .len()
     }
 }
 
