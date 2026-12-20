@@ -158,12 +158,11 @@ impl SessionWatch {
     }
 
     fn deliver(&self, call: impl FnOnce() -> Result<(), String>) -> bool {
-        if call().is_err() {
+        let done = self.core().done;
+        if !done && call().is_err() {
             self.finish("listener_failed");
-            false
-        } else {
-            true
         }
+        !self.core().done
     }
 
     fn report_lost(&self, reason: &str) {
@@ -456,6 +455,9 @@ impl SessionWatch {
         }
         while !self.core().done {
             if let Err(code) = self.attach().await {
+                if self.core().done {
+                    return;
+                }
                 if ACCESS_REFUSED.contains(&code.as_str()) {
                     self.finish(&format!("access:{code}"));
                     return;
@@ -477,6 +479,9 @@ impl SessionWatch {
                 (self.link.delay)(wait).await;
                 wait = (wait * 2).min(RETRY_MAX_MS);
                 continue;
+            }
+            if self.core().done {
+                return;
             }
             match self.resync_once(restarted).await {
                 Ok(false) => return,
