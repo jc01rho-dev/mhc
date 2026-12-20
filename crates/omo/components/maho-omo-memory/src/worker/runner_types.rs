@@ -32,6 +32,16 @@ pub trait ReflectionReservationPort {
         let _ = wait_timeout_ms;
         Ok(None)
     }
+    /// Moves a queued run that must never launch late aside (omo #15917); see
+    /// `run_reconciliation_stale_queue::set_aside_stale_queue`. Ports without a store set nothing aside.
+    fn set_aside_pending(
+        &self,
+        is_stale: &super::run_finalization_types::StaleQueuePredicate<'_>,
+        wait_timeout_ms: Option<u64>,
+    ) -> Result<Option<ReservedRun>, memory_core::reflection::ReservationError> {
+        let _ = (is_stale, wait_timeout_ms);
+        Ok(None)
+    }
 }
 
 pub struct ReflectionRunResult {

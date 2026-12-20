@@ -8,6 +8,10 @@ use std::{future::Future, path::Path, pin::Pin};
 pub type ReconcileFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + 'a>>;
 pub trait ReflectionRecoveryPort {
     fn hostname(&self) -> String;
+    /// This machine's launcher machine hash (memory-core `launcher_host`), for the machine-aware ownership rule.
+    fn machine_id(&self) -> Option<String> {
+        memory_core::reflection::current_launcher_machine_id()
+    }
     fn pid_liveness(&self, pid: u32) -> memory_core::locks::ProcessLiveness;
     fn process_start(&self, pid: u32) -> Option<String>;
     fn classify(&self, pid: Option<u64>, start: Option<Option<&str>>) -> RunProcessVerdict;
@@ -414,6 +418,12 @@ pub async fn reconcile_reflection_runs_observed(
             Err(error) => return Err(error.to_string()),
         }
     }
+    super::run_reconciliation_stale_queue::set_aside_stale_queue(
+        context,
+        recovery,
+        defer_on_scheduler_contention,
+    )?;
+    throw_if_aborted(signal)?;
     let prelaunch = reconcile_prelaunch_with_signal(context, recovery, signal)?;
     throw_if_aborted(signal)?;
     if let Some(result) = prelaunch {
