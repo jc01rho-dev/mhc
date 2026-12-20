@@ -138,6 +138,16 @@ impl Extension for McpExtension {
     }
 }
 
+/// EventResult has no Debug, so a failed assertion prints only an error's message.
+fn describe_result(result: &Result<EventResult, ExtensionFailure>) -> String {
+    match result {
+        Ok(EventResult::None) => "Ok(None)".into(),
+        Ok(EventResult::BeforeAgentStart(_)) => "Ok(BeforeAgentStart)".into(),
+        Ok(_) => "Ok(other)".into(),
+        Err(failure) => format!("Err({})", failure.message),
+    }
+}
+
 /// The MCP service log, where the lifecycle reports its async errors (upstream `wrapAsync` sink).
 fn service_log(agent_dir: &Path) -> String {
     std::fs::read_to_string(agent_dir.join("service.log")).unwrap_or_default()
@@ -1102,7 +1112,8 @@ async fn session_start_returns_before_its_attach_and_its_failure_is_logged() {
     // MCP block, instead of failing the turn.
     assert!(
         matches!(result, Ok(EventResult::None)),
-        "the turn goes on: {result:?}"
+        "the turn goes on: {}",
+        describe_result(&result)
     );
     let log = service_log(root.path());
     assert!(log.contains("mcp.session_start"), "{log}");
@@ -1115,7 +1126,8 @@ async fn session_start_returns_before_its_attach_and_its_failure_is_logged() {
     let result = before_handler(&mut before_again, &ctx).await;
     assert!(
         matches!(result, Ok(EventResult::None)),
-        "the later turn goes on: {result:?}"
+        "the later turn goes on: {}",
+        describe_result(&result)
     );
     assert!(service.lock().await.config.is_none(), "no second attach");
     let log = service_log(root.path());
@@ -1162,7 +1174,8 @@ async fn shutdown_cancels_a_session_start_attach_waiting_for_the_service() {
     .expect("cancelled attach settles");
     assert!(
         matches!(result, Ok(EventResult::None)),
-        "the turn goes on: {result:?}"
+        "the turn goes on: {}",
+        describe_result(&result)
     );
     let log = service_log(root.path());
     assert!(log.contains("without a result"), "{log}");
@@ -1187,7 +1200,8 @@ async fn a_session_start_attach_slower_than_the_turn_bound_still_attaches() {
     let result = before_handler(&mut turn_event(), &ctx).await;
     assert!(
         matches!(result, Ok(EventResult::None)),
-        "the timed-out turn goes on: {result:?}"
+        "the timed-out turn goes on: {}",
+        describe_result(&result)
     );
     let log = service_log(root.path());
     assert!(log.contains("MCP attach timed out"), "{log}");
@@ -1201,7 +1215,8 @@ async fn a_session_start_attach_slower_than_the_turn_bound_still_attaches() {
     .expect("the attach settles for the next turn");
     assert!(
         matches!(result, Ok(EventResult::BeforeAgentStart(_))),
-        "the later turn composes the MCP block: {result:?}"
+        "the later turn composes the MCP block: {}",
+        describe_result(&result)
     );
     assert!(
         service.lock().await.config.is_some(),
@@ -1245,7 +1260,8 @@ async fn a_turn_dropped_during_its_attach_leaves_the_attach_running() {
     .expect("the attach settles for the next turn");
     assert!(
         matches!(result, Ok(EventResult::BeforeAgentStart(_))),
-        "the later turn composes the MCP block: {result:?}"
+        "the later turn composes the MCP block: {}",
+        describe_result(&result)
     );
     assert!(
         service.lock().await.config.is_some(),
