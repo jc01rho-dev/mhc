@@ -628,9 +628,10 @@ mod tests {
         let _restored = republish_lost_holder_records().await;
 
         assert!(
-            !first_record.try_exists()?,
+            !first_record.exists(),
             "the blocked record's write failure stays inside its own repair"
         );
+        assert_eq!(std::fs::read_to_string(&blocked_root)?, "not a directory");
         assert!(second_record.try_exists()?);
         assert_eq!(holder_pids(&second_file).await?, vec![101]);
         std::fs::remove_file(&blocked_root)?;
