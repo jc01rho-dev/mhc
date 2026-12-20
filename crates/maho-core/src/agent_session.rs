@@ -23357,13 +23357,18 @@ impl AgentSession {
         self.record_repository_identity().await;
         self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionStart(event))
             .await;
-        if let Some(file) = self
-            .with_session_manager(|manager| manager.session_file().map(std::path::PathBuf::from))
-        {
+        let (restore_file, malformed_move_id) = self.with_session_manager(|manager| {
+            (
+                manager.session_file().map(std::path::PathBuf::from),
+                manager.malformed_move_id_at_load(),
+            )
+        });
+        if let Some(file) = restore_file {
             let session = self.clone();
             if let Err(error_message) =
                 crate::session_move::extension_state::restore_moved_state_with_mark(
                     &file,
+                    Some(malformed_move_id),
                     move |delivery| async move {
                         session
                             .emit_session_move(

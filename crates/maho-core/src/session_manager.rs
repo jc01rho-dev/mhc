@@ -1188,6 +1188,7 @@ pub struct SessionManager {
     /// The mirror's last `full_entry_count - verbatim_from_count` entries are the history's own tail, in order.
     verbatim_from_count: usize,
     history_reductions: crate::session_history_reduce::HistoryReductions,
+    malformed_move_id_at_load: bool,
     last_write_error: Option<String>,
     /// Set when an append to the flushed file failed and may have left a partial last line.
     tail_may_be_torn: bool,
@@ -1308,6 +1309,7 @@ impl SessionManager {
             history_generation: 0,
             verbatim_from_count: 0,
             history_reductions: crate::session_history_reduce::HistoryReductions::new(),
+            malformed_move_id_at_load: false,
         };
         if persist && !manager.session_dir.is_empty() {
             let _ = std::fs::create_dir_all(&manager.session_dir);
@@ -1810,6 +1812,7 @@ impl SessionManager {
         self.mirror_trimmed = false;
         self.trimmed_entry_count = 0;
         self.resident_store.clear();
+        self.malformed_move_id_at_load = false;
         let Some(current) = self.session_file.clone() else {
             return Ok(());
         };
@@ -1853,7 +1856,12 @@ impl SessionManager {
                     blobs_dir: None,
                 },
             );
+            let mut malformed_move_id = false;
             let mut prepare = |entry: &mut Value| {
+                crate::session_move::extension_state::fold_malformed_move_id(
+                    &mut malformed_move_id,
+                    entry,
+                );
                 staging.externalize_in_place_with_min(entry, LOAD_EXTERNALIZE_MIN_BYTES);
                 shrink_json_to_fit(entry);
             };
@@ -1890,6 +1898,7 @@ impl SessionManager {
                 return Ok(());
             }
             self.file_entries = entries;
+            self.malformed_move_id_at_load = malformed_move_id;
             self.invalidate_entries_cache();
             self.session_id = self
                 .file_entries
@@ -2011,6 +2020,7 @@ impl SessionManager {
         self.trimmed_entry_count = 0;
         self.full_entry_count = 0;
         self.resident_store.clear();
+        self.malformed_move_id_at_load = false;
         if let Some(previous_blobs_dir) = previous_blobs_dir {
             let _ = std::fs::remove_dir_all(previous_blobs_dir);
         }
@@ -2311,6 +2321,10 @@ impl SessionManager {
         entry: Value,
         recovery_owner: Option<&crate::session_recovery_identity::RecoveryCarrier>,
     ) {
+        crate::session_move::extension_state::fold_malformed_move_id(
+            &mut self.malformed_move_id_at_load,
+            &entry,
+        );
         // PERF-DIVERGENCE(senpi session-manager.ts): upstream keeps one object per entry; the port deep-cloned each appended entry for externalize, for the push, and again for persist, so this moves the entry through externalize into file_entries and persists from there. Stored and written values are identical.
         let entry = self.resident_store.externalize_owned(entry);
         let id = entry.get("id").and_then(Value::as_str).map(str::to_owned);
@@ -3145,6 +3159,10 @@ impl SessionManager {
 
     pub fn session_file(&self) -> Option<&str> {
         self.session_file.as_deref()
+    }
+
+    pub fn malformed_move_id_at_load(&self) -> bool {
+        self.malformed_move_id_at_load
     }
 
     pub fn is_persisted(&self) -> bool {
