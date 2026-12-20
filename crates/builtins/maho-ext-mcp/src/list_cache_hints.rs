@@ -91,7 +91,6 @@ fn normalize_ttl_ms(value: Option<&Value>) -> Option<f64> {
 /// Folds each list's pages into its cache hints: a fresh collection starts empty, so an absent hint means the
 /// list carried none. Interior mutability lets the paginator's page closure record without borrowing it
 /// exclusively.
-#[derive(Debug, Default)]
 pub struct McpListCacheHintsRecorder {
     hints: Mutex<McpListHintsByKind>,
     now: Arc<dyn Fn() -> f64 + Send + Sync>,
