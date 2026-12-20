@@ -212,4 +212,23 @@ mod tests {
         assert_eq!(snapshot.units[0].counts.paused, 1);
         assert!(snapshot.waiting.is_empty());
     }
+
+    /// RevTask #7: the unfinished nodes of a held run count as paused, like held tasks.
+    #[test]
+    fn held_run_counts_unfinished_nodes_as_paused() {
+        let mut held = run(
+            "wf_5",
+            RunStatus::Paused,
+            &[
+                ("a", NodeState::Running),
+                ("b", NodeState::Blocked),
+                ("c", NodeState::Completed),
+            ],
+        );
+        held.held = true;
+        let snapshot = dag_snapshot(&[held]);
+        assert_eq!(snapshot.units[0].counts.paused, 2);
+        assert_eq!(snapshot.units[0].counts.running, 0);
+        assert_eq!(snapshot.waiting.len(), 1);
+    }
 }
