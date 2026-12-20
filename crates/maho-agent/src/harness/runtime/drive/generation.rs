@@ -291,6 +291,9 @@ pub async fn run_generation(
         maho_ai::types::ModelThinkingLevel::High => Some(maho_ai::types::ThinkingLevel::High),
         maho_ai::types::ModelThinkingLevel::Xhigh => Some(maho_ai::types::ThinkingLevel::Xhigh),
         maho_ai::types::ModelThinkingLevel::Max => Some(maho_ai::types::ThinkingLevel::Max),
+        maho_ai::types::ModelThinkingLevel::Persistent => {
+            Some(maho_ai::types::ThinkingLevel::Persistent)
+        }
     };
     options.stream.request.signal = Some(drive.gate.signal());
     options.stream.request.telemetry_context =

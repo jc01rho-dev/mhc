@@ -1001,6 +1001,7 @@ fn thinking_to_model_level(level: ThinkingLevel) -> ModelThinkingLevel {
         ThinkingLevel::High => ModelThinkingLevel::High,
         ThinkingLevel::Xhigh => ModelThinkingLevel::Xhigh,
         ThinkingLevel::Max => ModelThinkingLevel::Max,
+        ThinkingLevel::Persistent => ModelThinkingLevel::Persistent,
     }
 }
 

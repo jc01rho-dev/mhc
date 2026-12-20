@@ -30,7 +30,9 @@ use crate::api::constrained_sampling::{
 use crate::api::responses_completion_grace::format_responses_completion_stall;
 use crate::api::transform_messages::{TransformMessagesOptions, transform_messages_with_sources};
 use crate::context_provenance::ContextProvenance;
-use crate::models::{calculate_cost, supports_configuration_update};
+use crate::models::{
+    calculate_cost, infer_openai_thinking_level_map, supports_configuration_update,
+};
 use crate::types::{
     AssistantMessage, AssistantMessageEvent, ContentBlock, Context, DoneReason, GrammarFormat,
     InputModality, Message, Model, ProviderNativeContent, StopReason, TextContent, TextPhase,
@@ -511,7 +513,20 @@ pub fn convert_responses_messages_with_provenance(
                 {
                     continue;
                 }
-                let next = json!({ "type": "configuration_update", "reasoning": { "effort": update.effort } });
+                let effort = if update.effort == "persistent" {
+                    infer_openai_thinking_level_map(model).and_then(|map| {
+                        map.get(&crate::types::ModelThinkingLevel::Persistent)
+                            .cloned()
+                            .flatten()
+                    })
+                } else {
+                    Some(update.effort.clone())
+                };
+                let Some(effort) = effort else {
+                    continue;
+                };
+                let next =
+                    json!({ "type": "configuration_update", "reasoning": { "effort": effort } });
                 match messages.last() {
                     Some(Value::Object(previous))
                         if previous.get("type").and_then(Value::as_str)

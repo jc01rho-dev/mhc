@@ -2714,6 +2714,15 @@ fn configuration_update(effort: &str, timestamp: i64) -> Message {
 }
 
 #[test]
+fn persistent_configuration_update_uses_wire_mapping_and_omits_unsupported_value() {
+    let astra = builtin("openai", "gpt-6.3-astra");
+    let ordinary = builtin("openai", "gpt-6-astra");
+    let input = convert_plain(&astra, vec![configuration_update("persistent", 1)]);
+    assert_eq!(input[0]["reasoning"]["effort"], json!("disabled"));
+    assert!(convert_plain(&ordinary, vec![configuration_update("persistent", 1)]).is_empty());
+}
+
+#[test]
 fn configuration_updates_place_the_update_immediately_before_the_next_user_message() {
     let model = maho_ai::models_generated::get_builtin_model("openai", "gpt-6-astra")
         .expect("catalog configuration-update model")
@@ -3436,6 +3445,25 @@ fn thinking_context() -> Context {
         system_prompt: None,
         messages: vec![user_message("Hello")],
         tools: None,
+    }
+}
+
+// senpi#8834: the local level must not leak into the Responses request.
+#[tokio::test]
+async fn thinking_matrix_sends_persistent_as_disabled_for_gpt_6_3_astra() {
+    for id in ["gpt-6.3-astra", "gpt-6.3-astra-fast"] {
+        let model = builtin("openai", id);
+        let simple = SimpleStreamOptions {
+            reasoning: Some(ThinkingLevel::Persistent),
+            ..simple_options()
+        };
+
+        let payload = capture_simple_payload(&model, &thinking_context(), simple).await;
+        assert_eq!(
+            payload["reasoning"]["effort"],
+            json!("disabled"),
+            "{id}: {payload}"
+        );
     }
 }
 

@@ -245,6 +245,7 @@ pub fn to_stream_reasoning(level: Option<ModelThinkingLevel>) -> Option<Thinking
         Some(ModelThinkingLevel::High) => Some(ThinkingLevel::High),
         Some(ModelThinkingLevel::Xhigh) => Some(ThinkingLevel::Xhigh),
         Some(ModelThinkingLevel::Max) => Some(ThinkingLevel::Max),
+        Some(ModelThinkingLevel::Persistent) => Some(ThinkingLevel::Persistent),
     }
 }
 pub fn build_user_message(

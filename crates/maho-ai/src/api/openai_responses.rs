@@ -2544,6 +2544,7 @@ fn resolve_simple_options(
     let reasoning_effort = match clamped_reasoning {
         None | Some(ModelThinkingLevel::Off) => None,
         Some(ModelThinkingLevel::Max) if supports_max(model) => Some(String::from("max")),
+        Some(ModelThinkingLevel::Persistent) => Some(String::from("persistent")),
         Some(level) => {
             let thinking = match level {
                 ModelThinkingLevel::Off => ThinkingLevel::Medium,
@@ -2553,6 +2554,7 @@ fn resolve_simple_options(
                 ModelThinkingLevel::High => ThinkingLevel::High,
                 ModelThinkingLevel::Xhigh => ThinkingLevel::Xhigh,
                 ModelThinkingLevel::Max => ThinkingLevel::Max,
+                ModelThinkingLevel::Persistent => ThinkingLevel::Persistent,
             };
             clamp_max_for_openai(thinking, supports_xhigh(model))
                 .map(|level| ModelThinkingLevel::from(level).as_str().to_owned())

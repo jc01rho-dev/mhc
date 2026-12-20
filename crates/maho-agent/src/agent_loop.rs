@@ -387,6 +387,9 @@ async fn run_loop(
                                 maho_ai::types::ThinkingLevel::Max => {
                                     maho_ai::types::ModelThinkingLevel::Max
                                 }
+                                maho_ai::types::ThinkingLevel::Persistent => {
+                                    maho_ai::types::ModelThinkingLevel::Persistent
+                                }
                             },
                         ),
                     },

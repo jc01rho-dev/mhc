@@ -213,6 +213,7 @@ pub enum ThinkingLevel {
     High,
     Xhigh,
     Max,
+    Persistent,
 }
 
 /// `"off" | ThinkingLevel`.
@@ -226,10 +227,11 @@ pub enum ModelThinkingLevel {
     High,
     Xhigh,
     Max,
+    Persistent,
 }
 
 impl ModelThinkingLevel {
-    pub const ALL: [ModelThinkingLevel; 7] = [
+    pub const ALL: [ModelThinkingLevel; 8] = [
         ModelThinkingLevel::Off,
         ModelThinkingLevel::Minimal,
         ModelThinkingLevel::Low,
@@ -237,6 +239,7 @@ impl ModelThinkingLevel {
         ModelThinkingLevel::High,
         ModelThinkingLevel::Xhigh,
         ModelThinkingLevel::Max,
+        ModelThinkingLevel::Persistent,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -248,6 +251,7 @@ impl ModelThinkingLevel {
             ModelThinkingLevel::High => "high",
             ModelThinkingLevel::Xhigh => "xhigh",
             ModelThinkingLevel::Max => "max",
+            ModelThinkingLevel::Persistent => "persistent",
         }
     }
 
@@ -257,13 +261,14 @@ impl ModelThinkingLevel {
 }
 
 impl ThinkingLevel {
-    pub const ALL: [ThinkingLevel; 6] = [
+    pub const ALL: [ThinkingLevel; 7] = [
         ThinkingLevel::Minimal,
         ThinkingLevel::Low,
         ThinkingLevel::Medium,
         ThinkingLevel::High,
         ThinkingLevel::Xhigh,
         ThinkingLevel::Max,
+        ThinkingLevel::Persistent,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -274,6 +279,7 @@ impl ThinkingLevel {
             ThinkingLevel::High => "high",
             ThinkingLevel::Xhigh => "xhigh",
             ThinkingLevel::Max => "max",
+            ThinkingLevel::Persistent => "persistent",
         }
     }
 
@@ -291,6 +297,7 @@ impl From<ThinkingLevel> for ModelThinkingLevel {
             ThinkingLevel::High => ModelThinkingLevel::High,
             ThinkingLevel::Xhigh => ModelThinkingLevel::Xhigh,
             ThinkingLevel::Max => ModelThinkingLevel::Max,
+            ThinkingLevel::Persistent => ModelThinkingLevel::Persistent,
         }
     }
 }

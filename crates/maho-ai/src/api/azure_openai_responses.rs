@@ -671,6 +671,7 @@ pub fn stream_simple(
         None | Some(ModelThinkingLevel::Off) => None,
         Some(ModelThinkingLevel::Max) if supports_max(model) => Some(String::from("max")),
         Some(ModelThinkingLevel::Max) => Some(String::from("high")),
+        Some(ModelThinkingLevel::Persistent) => Some(String::from("high")),
         Some(level) => {
             let thinking = match level {
                 ModelThinkingLevel::Off => ThinkingLevel::Medium,
@@ -680,6 +681,7 @@ pub fn stream_simple(
                 ModelThinkingLevel::High => ThinkingLevel::High,
                 ModelThinkingLevel::Xhigh => ThinkingLevel::Xhigh,
                 ModelThinkingLevel::Max => ThinkingLevel::Max,
+                ModelThinkingLevel::Persistent => ThinkingLevel::Persistent,
             };
             Some(ModelThinkingLevel::from(thinking).as_str().to_owned())
         }
