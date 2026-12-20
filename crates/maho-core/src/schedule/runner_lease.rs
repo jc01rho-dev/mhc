@@ -244,6 +244,7 @@ fn holder_records() -> &'static Mutex<HashMap<PathBuf, Weak<HolderRecord>>> {
 }
 impl Drop for HolderRecord {
     fn drop(&mut self) {
+        crate::session_holder_republish::stop_keeping_holder_record(&self.path);
         let _records = holder_records()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -315,7 +316,7 @@ pub(crate) fn hold_session_file_with_endpoint(
     )
 }
 
-fn hold_session_file_with_identity(
+pub(crate) fn hold_session_file_with_identity(
     session_file: &Path,
     session_id: &str,
     cwd: &str,
@@ -324,7 +325,7 @@ fn hold_session_file_with_identity(
     now: u64,
     endpoint: Option<&SessionHolderEndpoint>,
 ) -> Result<SessionHold> {
-    let directory = session_holders_dir(session_file, session_id)?;
+    let (directory, resolved_file) = holders_dir(session_file, session_id)?;
     ensure_dir(&directory)?;
     let admission = fs::OpenOptions::new()
         .create(true)
@@ -358,6 +359,11 @@ fn hold_session_file_with_identity(
             }
             let mine = serde_json::to_string(&record_json)?;
             write_atomic(&path, &mine)?;
+            crate::session_holder_republish::keep_holder_record_published(
+                &path,
+                &mine,
+                &resolved_file,
+            );
             let record = Arc::new(HolderRecord {
                 path: path.clone(),
                 mine,
@@ -413,13 +419,22 @@ pub(crate) fn native_pid_alive(pid: u32) -> bool {
 }
 
 pub(crate) fn session_holders_dir(session_file: &Path, session_id: &str) -> Result<PathBuf> {
+    Ok(holders_dir(session_file, session_id)?.0)
+}
+
+/// The holder directory of `session_file` plus the moved-path resolved session file it was built from
+/// (senpi#2898), so a record's put-back resolves the path once and cannot disagree with its directory.
+fn holders_dir(session_file: &Path, session_id: &str) -> Result<(PathBuf, String)> {
     let resolved = super::moved_paths::resolve(&session_file.to_string_lossy());
     let parent = Path::new(&resolved)
         .parent()
         .ok_or_else(|| ScheduleError::Invalid("session file has no parent".into()))?;
-    Ok(parent
-        .join("session-holders")
-        .join(encode_session_id(session_id)))
+    Ok((
+        parent
+            .join("session-holders")
+            .join(encode_session_id(session_id)),
+        resolved,
+    ))
 }
 pub(crate) enum LockState {
     Free,
