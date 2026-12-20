@@ -306,9 +306,10 @@ pub const PARENT_MODEL_FALLBACK_REASONS: [ParentModelFallbackReason; 5] = [
 ];
 
 /// `MODEL_REFUSAL_REASONS` (`state/record-types.ts`).
-pub const MODEL_REFUSAL_REASONS: [ModelRefusalReason; 5] = [
+pub const MODEL_REFUSAL_REASONS: [ModelRefusalReason; 6] = [
     ModelRefusalReason::UsageLimit,
     ModelRefusalReason::NotSignedIn,
+    ModelRefusalReason::ModelNotFound,
     ModelRefusalReason::Unavailable,
     ModelRefusalReason::Refused,
     ModelRefusalReason::Error,
@@ -320,6 +321,7 @@ pub const MODEL_REFUSAL_REASONS: [ModelRefusalReason; 5] = [
 pub enum ModelRefusalReason {
     UsageLimit,
     NotSignedIn,
+    ModelNotFound,
     Unavailable,
     Refused,
     Error,

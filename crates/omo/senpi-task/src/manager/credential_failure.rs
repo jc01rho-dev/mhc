@@ -33,6 +33,13 @@ pub fn usage_limit_scope(message: &str) -> Option<UsageLimitScope> {
         },
     )
 }
+// A designated model that no provider can resolve: advance the designated chain whatever the provider,
+// because a sibling model on the same provider can still exist.
+const MODEL_NOT_FOUND: &str = r#"(?i)\bmodel_not_found\b|\bunknown provider for model\b|\bthe model\s+[`'"]?[\w.:/-]+[`'"]?\s+does not exist\b|\bnot_found_error\b[^}]{0,120}?\bmodel:\s*[\w.:/-]|\bmodels/[\w.:-]+ is not found\b"#;
+
+pub fn is_model_not_found(message: &str) -> bool {
+    matches(MODEL_NOT_FOUND, message)
+}
 // A provider answer that no other model on the SAME provider can fix: the stored credential is
 // rejected (401, an invalid key, a lapsed subscription), has expired with only a fresh /login to renew
 // it ("Meta session expired (status 403). Run `/login meta` ..."), or can no longer be refreshed.
@@ -101,6 +108,9 @@ fn model_id_of(record: &TaskRecord) -> Option<&str> {
 /// spent usage limit says the task stopped on it (and, when nothing was left, that no other model
 /// could take over).
 pub fn terminal_failure_message(record: Option<&TaskRecord>, failure_message: &str) -> String {
+    if is_model_not_found(failure_message) {
+        return failure_message.to_string();
+    }
     let Some(record) = record else {
         return failure_message.to_string();
     };
@@ -163,6 +173,12 @@ pub fn runtime_fallback_candidates(
     record: &TaskRecord,
     message: &str,
 ) -> RuntimeFallbackCandidates {
+    if is_model_not_found(message) {
+        return RuntimeFallbackCandidates {
+            remaining: record.fallback_models.clone().unwrap_or_default(),
+            ..Default::default()
+        };
+    }
     let provider = record
         .resolved_model
         .as_ref()
@@ -206,6 +222,7 @@ pub fn runtime_fallback_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::ResolvedModelSource;
     #[test]
     fn command_hint_does_not_name_a_model_but_family_and_premium_do() {
         assert_eq!(
@@ -330,5 +347,66 @@ mod tests {
             terminal_failure_message(Some(&record), "500: overloaded"),
             "500: overloaded"
         );
+    }
+
+    #[test]
+    fn model_not_found_shapes_are_recognized() {
+        for message in [
+            "error: model_not_found (gpt-6)",
+            "unknown provider for model gpt-6",
+            "The model `gpt-5` does not exist",
+            "The model 'gpt-5' does not exist",
+            r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-sonnet-5"}}"#,
+            "models/gemini-2.5-pro is not found",
+        ] {
+            assert!(is_model_not_found(message), "{message}");
+        }
+    }
+
+    #[test]
+    fn model_not_found_negative_shapes_are_not_matched() {
+        for message in [
+            r#"{"type":"error","error":{"type":"not_found_error","message":"resource missing"}}"#,
+            r#"{"type":"not_found_error"} model: gpt-6"#,
+            "401 unauthorized",
+            "500: overloaded",
+            "the model does not exist",
+            "something odd happened",
+        ] {
+            assert!(!is_model_not_found(message), "{message}");
+        }
+    }
+
+    #[test]
+    fn terminal_message_has_no_provider_hint_for_model_not_found() {
+        let record = record_on("openai", "gpt-6-luna-fast");
+        for message in [
+            "The model `gpt-6-luna-fast` does not exist",
+            "model_not_found",
+            "models/gemini-2.5-pro is not found",
+        ] {
+            assert_eq!(terminal_failure_message(Some(&record), message), message);
+        }
+    }
+
+    #[test]
+    fn runtime_fallback_candidates_keeps_all_fallbacks_for_model_not_found() {
+        let mut record = record_on("openai", "gpt-6-luna-fast");
+        record.fallback_models = Some(vec![
+            ResolvedModelRecord::new(ResolvedModelSource::Category, "openai", "gpt-6-luna"),
+            ResolvedModelRecord::new(ResolvedModelSource::Category, "anthropic", "claude-5"),
+        ]);
+        let candidates = runtime_fallback_candidates(&record, "model_not_found");
+        assert_eq!(
+            candidates
+                .remaining
+                .iter()
+                .map(|model| model.display.clone())
+                .collect::<Vec<_>>(),
+            vec!["openai/gpt-6-luna", "anthropic/claude-5"]
+        );
+        assert!(candidates.skipped.is_empty());
+        assert!(candidates.retained.is_empty());
+        assert_eq!(candidates.limit, None);
     }
 }
