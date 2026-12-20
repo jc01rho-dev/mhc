@@ -10,6 +10,9 @@ use crate::utils::provider_diagnostic_vocabulary::{
     ProviderFailureFacts, classify_provider_failure,
 };
 
+/// HTTP response-header lookup as the JS `Headers.get` callback.
+pub type HeaderLookup = dyn Fn(&str) -> Option<String>;
+
 /// Largest serialized error envelope parsed for classification.
 const ERROR_ENVELOPE_MAX_BYTES: usize = 8_192;
 
@@ -28,7 +31,7 @@ fn header_number(headers: &dyn Fn(&str) -> Option<String>, name: &str) -> f64 {
 pub fn anthropic_provider_diagnostic_from_error(
     status: Option<u16>,
     body: Option<&Value>,
-    headers: Option<&dyn Fn(&str) -> Option<String>>,
+    headers: Option<&HeaderLookup>,
     now_ms: i64,
 ) -> Option<ProviderDiagnostic> {
     let code = match body
