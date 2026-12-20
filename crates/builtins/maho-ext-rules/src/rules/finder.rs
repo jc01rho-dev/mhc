@@ -156,17 +156,26 @@ pub fn find_rule_candidates(
             }
         }
         for (distance, directory) in directories.iter().enumerate() {
+            let mut override_found = false;
             for source in PROJECT_SINGLE_FILES {
-                if !options.disabled_sources.contains(*source) {
-                    add_file(
-                        &mut candidates,
-                        cache,
-                        &directory.join(source),
-                        &root,
-                        source,
-                        distance,
-                        false,
-                    );
+                if options.disabled_sources.contains(*source) {
+                    continue;
+                }
+                if override_found && OVERRIDDEN_SINGLE_FILES.contains(source) {
+                    continue;
+                }
+                let existed = directory.join(source).is_file();
+                add_file(
+                    &mut candidates,
+                    cache,
+                    &directory.join(source),
+                    &root,
+                    source,
+                    distance,
+                    false,
+                );
+                if existed && *source == "AGENTS.override.md" {
+                    override_found = true;
                 }
             }
         }
