@@ -246,6 +246,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(attach_rx);
             let task_ctx = ctx.clone();
             let attach_task_handle = tokio::spawn(async move {
+                let ctx = task_ctx.clone();
                 let outcome: Result<(), ExtensionFailure> = async move {
                     let env = std::env::vars().collect();
                     let mut service = service_handle.lock().await;
