@@ -2846,6 +2846,8 @@ pub struct RpcConnectionHandler {
     /// senpi `options.toolRuntime`: a single-session `--mode rpc` process advertises its `--tool-runtime` as
     /// `tool_runtime:<value>`.
     tool_runtime: Option<crate::host_capabilities::ToolRuntimeKind>,
+    /// senpi `options.realtimeAudio`: only the dedicated stdio rpc process hands `realtime` a private stream.
+    realtime: Option<std::sync::Arc<crate::realtime::RpcRealtime>>,
     /// senpi `sessionControl`: the session's `registerControlEndpoint` host and the `wake` command's target.
     session_control: std::sync::Arc<crate::host_session_control::HostSessionControl>,
     /// senpi#7572: whether one of the run's designated answerers is attached (host-reported for workers).
@@ -3156,6 +3158,7 @@ impl RpcConnectionHandler {
             relocation: Default::default(),
             connection_roles: Default::default(),
             tool_runtime: None,
+            realtime: None,
             session_control,
             answerer_presence: ui.answerer_presence.clone(),
             dialog_binding,
@@ -3167,6 +3170,14 @@ impl RpcConnectionHandler {
         tool_runtime: Option<crate::host_capabilities::ToolRuntimeKind>,
     ) -> Self {
         self.tool_runtime = tool_runtime;
+        self
+    }
+    /// senpi `options.realtimeAudio`: the single-session stdio process advertises `realtime_audio` and serves
+    /// `realtime` (senpi 1e72dc85b0).
+    pub fn with_realtime_audio(mut self, realtime_audio: bool) -> Self {
+        if realtime_audio {
+            self.realtime = Some(std::sync::Arc::new(crate::realtime::RpcRealtime::default()));
+        }
         self
     }
     pub fn with_connection_roles(
@@ -3412,6 +3423,29 @@ impl RpcConnectionHandler {
             return Ok(None);
         }
         let kind = parsed.as_ref().and_then(|value| value["type"].as_str());
+        if kind == Some("realtime")
+            && let Some(command) = &parsed
+        {
+            let result = match self.answer_realtime(command).await {
+                Ok(()) => crate::rpc_types::RpcResponseResult::Success { data: None },
+                Err(error) => crate::rpc_types::RpcResponseResult::Error {
+                    error,
+                    error_code: None,
+                    error_data: None,
+                },
+            };
+            return crate::jsonl::serialize_json_line(&crate::rpc_types::RpcResponse {
+                id: command
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                record_type: crate::rpc_types::ResponseRecordType::Response,
+                command: "realtime".into(),
+                session_id: None,
+                result,
+            })
+            .map(Some);
+        }
         if kind == Some("host_response")
             && let Some(frame) = &parsed
         {
@@ -3670,6 +3704,14 @@ impl RpcConnectionHandler {
             self.local_replacements
                 .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
+        if replaces
+            && let Some(realtime) = &self.realtime
+            && let Ok(Some(line)) = &result
+            && serde_json::from_str::<serde_json::Value>(line)
+                .is_ok_and(|record| record["success"] == true)
+        {
+            realtime.close();
+        }
         if kind == Some("get_state")
             && let Ok(Some(line)) = &result
             && let Ok(mut record) = serde_json::from_str::<serde_json::Value>(line)
@@ -3701,14 +3743,40 @@ impl RpcConnectionHandler {
                 .iter()
                 .filter_map(|capability| capability.as_str().map(str::to_owned))
                 .collect::<Vec<_>>();
-            record["data"]["capabilities"] = serde_json::json!(classic_protocol_capabilities(
+            let mut capabilities = classic_protocol_capabilities(
                 &capabilities,
                 self.tool_runtime,
                 CLASSIC_BASE_CAPABILITIES,
-            ));
+            );
+            if self.realtime.is_some()
+                && !capabilities
+                    .iter()
+                    .any(|capability| capability == "realtime_audio")
+            {
+                capabilities.push("realtime_audio".into());
+            }
+            record["data"]["capabilities"] = serde_json::json!(capabilities);
             return crate::jsonl::serialize_json_line(&record).map(Some);
         }
         result
+    }
+    /// senpi `case "realtime"`: the stdio process owns one private stream per connection; audio never reaches
+    /// the session history or the host fanout.
+    async fn answer_realtime(&self, command: &serde_json::Value) -> Result<(), String> {
+        let Some(realtime) = &self.realtime else {
+            return Err("Realtime audio requires single-session stdio RPC.".into());
+        };
+        let input = command
+            .get("input")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let out = self.ui.out.clone();
+        let emit: maho_ai::api::openai_realtime::RealtimeEventHandler =
+            std::sync::Arc::new(move |event| {
+                let event = serde_json::to_value(&event).unwrap_or(serde_json::Value::Null);
+                (out)(serde_json::json!({"type": "realtime_event", "event": event}));
+            });
+        realtime.handle(&self.session, &input, emit).await
     }
     fn out_record(&self, record: serde_json::Value) {
         (self.ui.out)(record);
@@ -3818,6 +3886,9 @@ impl RpcConnectionHandler {
         }
     }
     pub async fn release(&self) {
+        if let Some(realtime) = &self.realtime {
+            realtime.close();
+        }
         // senpi `sessionControl?.dispose()`: every control edge source stops here.
         self.session_control.dispose();
         self.grant_presentation
@@ -6790,6 +6861,83 @@ mod connection_events_tests {
         assert_eq!(resolved[0]["outcome"], "timed_out");
         assert_eq!(resolved[0]["requestId"], "req_timeout");
         capable.release().await;
+    }
+    /// senpi 1e72dc85b0: `realtime` is served only by the dedicated stdio rpc handler, which advertises
+    /// `realtime_audio`; a host binding refuses it and never lists the capability.
+    #[tokio::test]
+    async fn realtime_audio_is_only_served_and_advertised_by_the_stdio_handler() {
+        let session = session();
+        let (host, _) = handler(&session, &[]).await;
+        let refused = answer(
+            &host,
+            serde_json::json!({"id":"rt","type":"realtime","input":{"type":"start"}}),
+        )
+        .await;
+        assert_eq!(refused["success"], false);
+        assert_eq!(
+            refused["error"],
+            "Realtime audio requires single-session stdio RPC."
+        );
+        let info = answer(
+            &host,
+            serde_json::json!({"id":"p","type":"get_protocol_info"}),
+        )
+        .await;
+        assert!(
+            !info["data"]["capabilities"]
+                .as_array()
+                .expect("capabilities")
+                .iter()
+                .any(|capability| capability == "realtime_audio")
+        );
+        host.release().await;
+        let (stdio, _) = handler(&session, &[]).await;
+        let stdio = stdio.with_realtime_audio(true);
+        let info = answer(
+            &stdio,
+            serde_json::json!({"id":"p","type":"get_protocol_info"}),
+        )
+        .await;
+        assert!(
+            info["data"]["capabilities"]
+                .as_array()
+                .expect("capabilities")
+                .iter()
+                .any(|capability| capability == "realtime_audio")
+        );
+        let not_ready = answer(
+            &stdio,
+            serde_json::json!({"id":"a","type":"realtime","input":{"type":"audio","data":"AAA="}}),
+        )
+        .await;
+        assert_eq!(not_ready["success"], false);
+        assert_eq!(not_ready["error"], "Realtime session is not ready.");
+        let invalid = answer(
+            &stdio,
+            serde_json::json!({"id":"i","type":"realtime","input":{"type":"audio"}}),
+        )
+        .await;
+        assert_eq!(invalid["success"], false);
+        let refused_model = answer(
+            &stdio,
+            serde_json::json!({"id":"s","type":"realtime","input":{"type":"start"}}),
+        )
+        .await;
+        assert_eq!(refused_model["success"], false);
+        assert!(
+            refused_model["error"]
+                .as_str()
+                .expect("error text")
+                .contains("OpenAI"),
+            "{refused_model}"
+        );
+        let closed = answer(
+            &stdio,
+            serde_json::json!({"id":"c","type":"realtime","input":{"type":"close"}}),
+        )
+        .await;
+        assert_eq!(closed["success"], true);
+        stdio.release().await;
     }
 }
 #[cfg(test)]
