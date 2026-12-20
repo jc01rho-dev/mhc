@@ -4987,8 +4987,17 @@ impl InteractiveMode {
                 self.add_custom_entry_to_chat(entry);
                 continue;
             }
-            if !Self::entry_projects_message(entry) {
+            let count = Self::entry_message_count(entry);
+            if count == 0 {
                 continue;
+            }
+            // senpi `sessionEntryItemsOf` flat-maps each entry's messages: a compaction projects
+            // its system message and pinned first user message before its summary. Skipping
+            // compactions hides only the summary.
+            for _ in 1..count {
+                if let Some(leading) = messages.next() {
+                    self.add_history_message(&leading);
+                }
             }
             let message = messages.next();
             if skip_compaction && entry["type"] == "compaction" {
@@ -5023,13 +5032,21 @@ impl InteractiveMode {
         manager.current_context_entries()
     }
 
-    /// Cardinality of `session_entry_to_context_messages` without constructing its sole message.
-    fn entry_projects_message(entry: &serde_json::Value) -> bool {
+    /// Cardinality of `session_entry_to_context_messages` without constructing its messages: a
+    /// compaction that pins the session's first user message projects it (and any `systemMessage`)
+    /// before its summary.
+    fn entry_message_count(entry: &serde_json::Value) -> usize {
         match entry["type"].as_str() {
-            Some("message") => entry.get("message").is_some(),
-            Some("configuration_update" | "custom_message" | "compaction") => true,
-            Some("branch_summary") => entry["summary"].as_str().is_some_and(|s| !s.is_empty()),
-            _ => false,
+            Some("message") => usize::from(entry.get("message").is_some()),
+            Some("configuration_update" | "custom_message") => 1,
+            Some("compaction") => {
+                1 + usize::from(entry.get("systemMessage").is_some())
+                    + usize::from(maho_core::session_brief::compaction_pins_brief(entry))
+            }
+            Some("branch_summary") => {
+                usize::from(entry["summary"].as_str().is_some_and(|s| !s.is_empty()))
+            }
+            _ => 0,
         }
     }
 
@@ -17361,11 +17378,19 @@ mod tests {
             json!({"type": "configuration_update"}),
             json!({"type": "custom_message", "display": false}),
             json!({"type": "compaction", "summary": ""}),
+            json!({"type": "compaction", "summary": "digest",
+                "firstUserMessage": {"entryId": "u1", "message": {"role": "user", "content": "first"}}}),
+            json!({"type": "compaction", "summary": "digest",
+                "firstUserMessage": {"entryId": "u1", "message": null}}),
+            json!({"type": "compaction", "summary": "digest", "firstUserMessage": {"message": {"role": "user"}}}),
+            json!({"type": "compaction", "summary": "digest",
+                "systemMessage": {"role": "custom", "customType": "note", "content": "n", "display": false},
+                "firstUserMessage": {"entryId": "u1", "message": {"role": "user", "content": "first"}}}),
             json!({"type": "custom"}),
             json!({"type": "thinking_level_change"}),
             json!({"type": "unknown"}),
         ] {
-            let consumed = usize::from(InteractiveMode::entry_projects_message(&entry));
+            let consumed = InteractiveMode::entry_message_count(&entry);
             eprintln!(
                 "RP2_OWNER {}",
                 serde_json::json!({"tag": "projection", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"entry":entry,"count":consumed,"materialized":session_entry_to_context_messages(&entry)}})

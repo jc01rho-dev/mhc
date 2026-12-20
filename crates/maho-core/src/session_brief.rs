@@ -132,6 +132,15 @@ pub fn pin_before_kept_window(path: &[Value], first_kept_entry_id: &str) -> Opti
     }))
 }
 
+/// Whether a compaction entry projects its `firstUserMessage` pin as a context message; the
+/// projection and the transcript replay count both read this.
+pub fn compaction_pins_brief(entry: &Value) -> bool {
+    entry
+        .get("firstUserMessage")
+        .and_then(|pin| pin.get("message"))
+        .is_some_and(Value::is_object)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

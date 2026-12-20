@@ -619,10 +619,8 @@ pub fn session_entry_to_context_messages(entry: &Value) -> Vec<Value> {
                 m["timestamp"] = Value::from(parse_entry_timestamp(entry));
                 m
             });
-            let pinned = entry
-                .get("firstUserMessage")
-                .and_then(|pin| pin.get("message"))
-                .cloned();
+            let pinned = crate::session_brief::compaction_pins_brief(entry)
+                .then(|| entry["firstUserMessage"]["message"].clone());
             [
                 system.into_iter().collect::<Vec<_>>(),
                 pinned.into_iter().collect::<Vec<_>>(),
@@ -2816,7 +2814,7 @@ impl SessionManager {
         entry
     }
 
-    fn brief_before_kept_window(&self, first_kept_entry_id: &str) -> Option<Value> {
+    pub(crate) fn brief_before_kept_window(&self, first_kept_entry_id: &str) -> Option<Value> {
         let path = self.current_branch();
         let located = crate::session_brief::find_session_brief_in_entries(&path)?;
         if located.holder.get("type").and_then(Value::as_str) == Some("message")
