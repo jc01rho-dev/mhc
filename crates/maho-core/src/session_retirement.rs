@@ -883,10 +883,221 @@ pub fn session_id_from_file(session_path: &str) -> Option<String> {
     None
 }
 
+struct QueuedOpenWaiter {
+    key: u64,
+    tx: tokio::sync::oneshot::Sender<()>,
+    granted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+type OpenWaiterMap =
+    std::collections::HashMap<String, std::collections::VecDeque<QueuedOpenWaiter>>;
+
+/// senpi `HostOpens`: host-local FIFO of opens waiting behind the active opener for one durable id
+/// (senpi#9003). The active opener is not queued; waiters hold a oneshot sender. The map entry
+/// exists while a turn is active (even with an empty waiter deque) and is removed when the last
+/// turn releases. Different ids have independent queues, so unrelated opens never block each other.
+#[derive(Default)]
+pub struct RetirementOpenQueue {
+    waiters: std::sync::Mutex<OpenWaiterMap>,
+    next_key: std::sync::atomic::AtomicU64,
+}
+
+/// Host context an RPC open passes to [`RetirementAdmission::admit`]: the shared wait queue and
+/// the bounded wait (the host's close grace). The fork has no per-open abort signal on the RPC
+/// open path; an abandoned waiter is removed by its future's drop guard instead, and the grace
+/// timeout bounds a stuck restore.
+#[derive(Clone)]
+pub struct HostOpens {
+    pub queue: std::sync::Arc<RetirementOpenQueue>,
+    pub grace: std::time::Duration,
+}
+
+impl RetirementOpenQueue {
+    /// Wait for this host's turn to open `id`. The first opener for an idle id takes the turn
+    /// immediately; a concurrent same-id opener queues FIFO behind it (including a restart
+    /// restore). A wait longer than `grace` fails [`RetirementFault::LockUnavailable`] without
+    /// stealing the active opener's admission. The returned [`TurnLease`] passes the turn to the
+    /// next waiter after the file lock releases.
+    async fn acquire_turn(
+        self: &std::sync::Arc<Self>,
+        id: &str,
+        grace: std::time::Duration,
+        store: PathBuf,
+    ) -> Result<TurnLease, RetirementFault> {
+        let (rx, key, granted) = {
+            let mut waiters = self
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            use std::collections::hash_map::Entry;
+            match waiters.entry(id.to_owned()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(std::collections::VecDeque::new());
+                    return Ok(TurnLease {
+                        queue: std::sync::Arc::clone(self),
+                        id: id.to_owned(),
+                        handed: false,
+                    });
+                }
+                Entry::Occupied(mut entry) => {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let key = self
+                        .next_key
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let granted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    entry.get_mut().push_back(QueuedOpenWaiter {
+                        key,
+                        tx,
+                        granted: std::sync::Arc::clone(&granted),
+                    });
+                    (rx, key, granted)
+                }
+            }
+        };
+        let mut guard = WaiterGuard {
+            queue: std::sync::Arc::clone(self),
+            id: id.to_owned(),
+            key,
+            granted,
+            disarmed: false,
+        };
+        match tokio::time::timeout(grace, rx).await {
+            Ok(Ok(())) => {
+                guard.disarmed = true;
+                Ok(TurnLease {
+                    queue: std::sync::Arc::clone(self),
+                    id: id.to_owned(),
+                    handed: false,
+                })
+            }
+            Ok(Err(_closed)) | Err(_elapsed) => {
+                guard.cleanup();
+                Err(RetirementFault::LockUnavailable { store })
+            }
+        }
+    }
+
+    /// Pop the front live waiter and hand it the turn; with no live waiters left, drop the id's
+    /// entry so the next opener takes the turn directly. Called by the active [`TurnLease`] after
+    /// its file lock is released (senpi `leave` / `releaseLock(...).finally(leave)`).
+    fn pass_turn(&self, id: &str) {
+        let mut waiters = self
+            .waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(queue) = waiters.get_mut(id) else {
+            return;
+        };
+        while let Some(waiter) = queue.pop_front() {
+            if waiter.tx.send(()).is_ok() {
+                waiter
+                    .granted
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return;
+            }
+        }
+        waiters.remove(id);
+    }
+
+    #[cfg(test)]
+    fn waiter_count(&self, id: &str) -> usize {
+        self.waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .map(std::collections::VecDeque::len)
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn entry_present(&self, id: &str) -> bool {
+        self.waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(id)
+    }
+}
+
+/// Active host-local turn for one durable id. Handoff is idempotent; `Drop` is the safety net for
+/// every exit path (early error, rollback, forgotten release).
+struct TurnLease {
+    queue: std::sync::Arc<RetirementOpenQueue>,
+    id: String,
+    handed: bool,
+}
+
+impl TurnLease {
+    fn handoff(&mut self) {
+        if self.handed {
+            return;
+        }
+        self.handed = true;
+        self.queue.pass_turn(&self.id);
+    }
+}
+
+impl Drop for TurnLease {
+    fn drop(&mut self) {
+        self.handoff();
+    }
+}
+
+/// Removes a queued waiter when its wait is abandoned (timeout, closed channel, or dropped
+/// future). If `pass_turn` already popped and signaled this waiter (`granted == true`), passes
+/// the turn to the next waiter instead of swallowing it.
+struct WaiterGuard {
+    queue: std::sync::Arc<RetirementOpenQueue>,
+    id: String,
+    key: u64,
+    granted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    disarmed: bool,
+}
+
+impl WaiterGuard {
+    fn cleanup(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        self.disarmed = true;
+        self.remove_or_pass();
+    }
+
+    fn remove_or_pass(&self) {
+        let was_granted = {
+            let mut waiters = self
+                .queue
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(queue) = waiters.get_mut(&self.id)
+                && let Some(pos) = queue.iter().position(|w| w.key == self.key)
+            {
+                queue.remove(pos);
+                false
+            } else {
+                self.granted.load(std::sync::atomic::Ordering::Acquire)
+            }
+        };
+        if was_granted {
+            self.queue.pass_turn(&self.id);
+        }
+    }
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        self.remove_or_pass();
+    }
+}
+
 /// Holds the identity across physical admission and consumes its marker only at the successful reply
 /// (senpi `admitRetirement`).
 pub struct RetirementAdmission {
     lock: Option<RetirementLock>,
+    turn: Option<TurnLease>,
     recorded: Option<SessionRetirement>,
     consuming: bool,
 }
@@ -899,6 +1110,7 @@ impl RetirementAdmission {
         session_path: Option<&str>,
         durable_session_id: Option<&str>,
         explicit: bool,
+        host: Option<HostOpens>,
     ) -> Result<Option<Self>, RetirementFault> {
         let Some(agent_dir) = agent_dir else {
             return Ok(None);
@@ -917,11 +1129,27 @@ impl RetirementAdmission {
             }
             return Ok(None);
         };
-        let lock = RetirementLock::acquire(agent_dir.to_path_buf(), id.clone()).await?;
+        // senpi#9003: serialize overlapping opens of the same durable id on this host, including a
+        // restart restore, before touching the cross-process file lock.
+        let turn = match host.as_ref() {
+            Some(host) => {
+                let store = store_dir(agent_dir);
+                Some(host.queue.acquire_turn(&id, host.grace, store).await?)
+            }
+            None => None,
+        };
+        let lock = match RetirementLock::acquire(agent_dir.to_path_buf(), id.clone()).await {
+            Ok(lock) => lock,
+            Err(fault) => {
+                drop(turn);
+                return Err(fault);
+            }
+        };
         let recorded = match lock.read() {
             Ok(recorded) => recorded,
             Err(fault) => {
                 let _released = lock.release();
+                drop(turn);
                 return Err(fault);
             }
         };
@@ -929,12 +1157,14 @@ impl RetirementAdmission {
             (Some(retired), false) => {
                 let fault = RetirementFault::Retired(retired);
                 let _released = lock.release();
+                drop(turn);
                 return Err(fault);
             }
             (recorded, _) => recorded,
         };
         Ok(Some(Self {
             lock: Some(lock),
+            turn,
             recorded,
             consuming: false,
         }))
@@ -987,10 +1217,14 @@ impl RetirementAdmission {
     }
 
     pub fn release(mut self) -> Result<(), String> {
-        match self.lock.take() {
+        let result = match self.lock.take() {
             Some(lock) => lock.release(),
             None => Ok(()),
+        };
+        if let Some(mut turn) = self.turn.take() {
+            turn.handoff();
         }
+        result
     }
 }
 
@@ -998,6 +1232,9 @@ impl Drop for RetirementAdmission {
     fn drop(&mut self) {
         if let Some(lock) = self.lock.take() {
             let _released = lock.release();
+        }
+        if let Some(mut turn) = self.turn.take() {
+            turn.handoff();
         }
     }
 }
@@ -1251,13 +1488,13 @@ mod tests {
             RetirementOutcome::Retired(marker.clone())
         );
         assert_eq!(
-            RetirementAdmission::admit(Some(&agent_dir), Some(&path), None, false)
+            RetirementAdmission::admit(Some(&agent_dir), Some(&path), None, false, None)
                 .await
                 .err(),
             Some(RetirementFault::Retired(marker.clone()))
         );
         // A failed explicit open rolls the marker back.
-        let failed = RetirementAdmission::admit(Some(&agent_dir), Some(&path), None, true)
+        let failed = RetirementAdmission::admit(Some(&agent_dir), Some(&path), None, true, None)
             .await
             .unwrap()
             .expect("admitted");
@@ -1268,10 +1505,11 @@ mod tests {
             Some(marker.clone())
         );
         // A successful explicit open consumes it.
-        let mut admitted = RetirementAdmission::admit(Some(&agent_dir), Some(&path), None, true)
-            .await
-            .unwrap()
-            .expect("admitted");
+        let mut admitted =
+            RetirementAdmission::admit(Some(&agent_dir), Some(&path), None, true, None)
+                .await
+                .unwrap()
+                .expect("admitted");
         admitted.check(Some("retirement-control")).unwrap();
         admitted.consume().unwrap();
         // The successful open only releases its lock: a rollback would put the consumed marker back.
@@ -1407,7 +1645,7 @@ mod tests {
         std::fs::create_dir_all(&store).unwrap();
         std::fs::write(store.join(format!("{id}.json.lock")), dead_owner()).unwrap();
 
-        let mut admission = RetirementAdmission::admit(Some(agent), None, Some(id), false)
+        let mut admission = RetirementAdmission::admit(Some(agent), None, Some(id), false, None)
             .await
             .unwrap()
             .expect("durable admission");
@@ -1436,13 +1674,13 @@ mod tests {
         };
         std::fs::write(store.join(format!("{id}.json.lock")), dead_owner()).unwrap();
 
-        let refused = RetirementAdmission::admit(Some(agent), None, Some(id), false)
+        let refused = RetirementAdmission::admit(Some(agent), None, Some(id), false, None)
             .await
             .unwrap_err();
         assert_eq!(refused.code(), "session_retired");
         assert_eq!(refused.detail(), serde_json::to_value(&marker).unwrap());
 
-        let mut reopening = RetirementAdmission::admit(Some(agent), Some(&path), None, true)
+        let mut reopening = RetirementAdmission::admit(Some(agent), Some(&path), None, true, None)
             .await
             .unwrap()
             .expect("explicit admission");
@@ -1472,7 +1710,7 @@ mod tests {
         let store = store_dir(agent);
         std::fs::create_dir_all(&store).unwrap();
 
-        let held = RetirementAdmission::admit(Some(agent), Some(&path), None, false)
+        let held = RetirementAdmission::admit(Some(agent), Some(&path), None, false, None)
             .await
             .unwrap()
             .expect("admission");
@@ -1527,14 +1765,14 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        let err = RetirementAdmission::admit(Some(agent), None, Some(id), false)
+        let err = RetirementAdmission::admit(Some(agent), None, Some(id), false, None)
             .await
             .unwrap_err();
         assert_eq!(err.code(), "retirement_store_unavailable");
         assert_eq!(err.detail()["action"], "check_retirement_store_and_retry");
 
         std::fs::write(&sidecar, dead_owner()).unwrap();
-        let admission = RetirementAdmission::admit(Some(agent), None, Some(id), false)
+        let admission = RetirementAdmission::admit(Some(agent), None, Some(id), false, None)
             .await
             .unwrap()
             .expect("dead owner reclaimed");
@@ -1553,7 +1791,7 @@ mod tests {
         let lock = store.join(format!("{id}.json.lock"));
         std::fs::create_dir(&lock).unwrap();
 
-        let err = RetirementAdmission::admit(Some(agent), None, Some(id), false)
+        let err = RetirementAdmission::admit(Some(agent), None, Some(id), false, None)
             .await
             .unwrap_err();
         assert_eq!(err.code(), "retirement_store_unavailable");
@@ -1619,7 +1857,7 @@ mod tests {
             RetirementOutcome::Retired(m) => m,
             other => panic!("{other:?}"),
         };
-        let mut held = RetirementAdmission::admit(Some(agent), Some(&path), None, true)
+        let mut held = RetirementAdmission::admit(Some(agent), Some(&path), None, true, None)
             .await
             .unwrap()
             .expect("explicit admission");
@@ -1656,5 +1894,214 @@ mod tests {
 
         assert_eq!(read_session_retirement(agent, id).unwrap(), Some(marker));
         assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), replacement);
+    }
+
+    fn host_opens(grace_ms: u64) -> (HostOpens, std::sync::Arc<RetirementOpenQueue>) {
+        let queue = std::sync::Arc::new(RetirementOpenQueue::default());
+        let host = HostOpens {
+            queue: std::sync::Arc::clone(&queue),
+            grace: std::time::Duration::from_millis(grace_ms),
+        };
+        (host, queue)
+    }
+
+    async fn open_with_host(
+        dir: &Path,
+        id: &str,
+        explicit: bool,
+        host: &HostOpens,
+    ) -> Result<Option<RetirementAdmission>, RetirementFault> {
+        RetirementAdmission::admit(Some(dir), None, Some(id), explicit, Some(host.clone())).await
+    }
+
+    fn poll_once<F: std::future::Future>(fut: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        std::future::Future::poll(fut, &mut cx)
+    }
+
+    /// senpi#9003: hands off one identity in FIFO order while another identity opens independently.
+    #[tokio::test]
+    async fn host_queue_hands_off_one_identity_in_order_while_another_opens_independently() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (host, queue) = host_opens(10_000);
+        let id = "restoring";
+
+        let first = open_with_host(dir, id, false, &host)
+            .await
+            .unwrap()
+            .expect("first admission");
+
+        let f2 = open_with_host(dir, id, false, &host);
+        tokio::pin!(f2);
+        let f3 = open_with_host(dir, id, false, &host);
+        tokio::pin!(f3);
+        assert!(poll_once(f2.as_mut()).is_pending());
+        assert!(poll_once(f3.as_mut()).is_pending());
+        assert_eq!(queue.waiter_count(id), 2);
+
+        let other = open_with_host(dir, "independent", false, &host)
+            .await
+            .unwrap()
+            .expect("independent admission");
+        other.release().unwrap();
+
+        first.check(Some(id)).unwrap();
+        first.release().unwrap();
+
+        // Third waiter stays blocked until the second releases.
+        assert!(poll_once(f3.as_mut()).is_pending());
+
+        let second = f2.await.unwrap().expect("second admission");
+        second.check(Some(id)).unwrap();
+        second.release().unwrap();
+
+        let third = f3.await.unwrap().expect("third admission");
+        third.check(Some(id)).unwrap();
+        third.release().unwrap();
+
+        assert_eq!(queue.waiter_count(id), 0);
+        assert!(!queue.entry_present(id));
+        assert!(std::fs::read_dir(store_dir(dir)).unwrap().next().is_none());
+    }
+
+    /// senpi#9003: removes an abandoned waiter while the current opener is still active.
+    #[tokio::test]
+    async fn host_queue_removes_abandoned_waiter_while_active_opener_holds_turn() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (host, queue) = host_opens(10_000);
+        let id = "abandoned-waiter";
+
+        let first = open_with_host(dir, id, false, &host)
+            .await
+            .unwrap()
+            .expect("first admission");
+        {
+            let abandoned = open_with_host(dir, id, false, &host);
+            tokio::pin!(abandoned);
+            assert!(poll_once(abandoned.as_mut()).is_pending());
+            assert_eq!(queue.waiter_count(id), 1);
+        }
+
+        assert_eq!(queue.waiter_count(id), 0);
+        assert!(queue.entry_present(id));
+        first.check(Some(id)).unwrap();
+        first.release().unwrap();
+
+        let next = open_with_host(dir, id, false, &host)
+            .await
+            .unwrap()
+            .expect("reopened after abandon");
+        next.check(Some(id)).unwrap();
+        next.release().unwrap();
+        assert!(!queue.entry_present(id));
+    }
+
+    /// senpi#9003: hands off to a later caller when the middle waiter leaves, including after signal.
+    #[tokio::test]
+    async fn host_queue_hands_off_to_later_caller_when_middle_waiter_leaves() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (host, queue) = host_opens(10_000);
+        let id = "middle-leaves";
+
+        let first = open_with_host(dir, id, false, &host)
+            .await
+            .unwrap()
+            .expect("first admission");
+        let middle = open_with_host(dir, id, false, &host);
+        tokio::pin!(middle);
+        let last = open_with_host(dir, id, false, &host);
+        tokio::pin!(last);
+        assert!(poll_once(middle.as_mut()).is_pending());
+        assert!(poll_once(last.as_mut()).is_pending());
+        assert_eq!(queue.waiter_count(id), 2);
+
+        // Release hands the turn to `middle`; dropping `middle` before it resumes passes the turn to `last`.
+        first.release().unwrap();
+        drop(middle);
+
+        let next = last.await.unwrap().expect("last waiter admitted");
+        next.check(Some(id)).unwrap();
+        next.release().unwrap();
+        assert!(!queue.entry_present(id));
+    }
+
+    /// senpi#9003: bounds the wait without stealing the original admission.
+    #[tokio::test]
+    async fn host_queue_bounds_wait_without_stealing_original_admission() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (host, queue) = host_opens(10_000);
+        let id = "bounded-wait";
+
+        let first = open_with_host(dir, id, false, &host)
+            .await
+            .unwrap()
+            .expect("first admission");
+
+        let zero_grace = HostOpens {
+            queue: std::sync::Arc::clone(&queue),
+            grace: std::time::Duration::ZERO,
+        };
+        let err = open_with_host(dir, id, false, &zero_grace)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RetirementFault::LockUnavailable { .. }));
+        assert_eq!(err.code(), "retirement_store_unavailable");
+        assert_eq!(err.detail()["action"], "check_retirement_store_and_retry");
+
+        first.check(Some(id)).unwrap();
+        assert_eq!(queue.waiter_count(id), 0);
+        assert!(queue.entry_present(id));
+
+        first.release().unwrap();
+        assert!(!queue.entry_present(id));
+    }
+
+    /// senpi#9003: checks the restored marker after rollback and clears the queue after refusal.
+    #[tokio::test]
+    async fn host_queue_checks_restored_marker_after_rollback_and_clears_after_refusal() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let id = "rolled-back";
+        let marker = {
+            let lock = RetirementLock::acquire(dir.to_path_buf(), id.to_owned())
+                .await
+                .unwrap();
+            let rec = lock.record(RetirementReason::Requested).unwrap();
+            lock.release().unwrap();
+            rec
+        };
+
+        let (host, queue) = host_opens(10_000);
+        let mut reopening = open_with_host(dir, id, true, &host)
+            .await
+            .unwrap()
+            .expect("explicit reopen");
+        reopening.consume().unwrap();
+
+        let refused = open_with_host(dir, id, false, &host);
+        tokio::pin!(refused);
+        assert!(poll_once(refused.as_mut()).is_pending());
+        assert_eq!(queue.waiter_count(id), 1);
+
+        reopening.rollback().unwrap();
+
+        let err = refused.await.unwrap_err();
+        assert_eq!(err, RetirementFault::Retired(marker.clone()));
+        assert!(!queue.entry_present(id));
+        assert_eq!(read_session_retirement(dir, id).unwrap(), Some(marker));
+
+        let mut reopen_again = open_with_host(dir, id, true, &host)
+            .await
+            .unwrap()
+            .expect("second explicit reopen");
+        reopen_again.consume().unwrap();
+        reopen_again.release().unwrap();
+        assert!(!queue.entry_present(id));
+        assert_eq!(read_session_retirement(dir, id).unwrap(), None);
     }
 }

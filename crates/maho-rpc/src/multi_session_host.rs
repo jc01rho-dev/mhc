@@ -230,6 +230,9 @@ pub struct HostCore {
     pending_capabilities: std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>>,
     /// Each connection's opens still in flight (senpi `opensByConnection`): an open's barrier settles when it answers.
     opens_by_connection: std::sync::Mutex<OpensByConnection>,
+    /// Same-durable-id opens queued behind the active opener on this host (senpi `opensByDurableId`,
+    /// senpi#9003): an overlapping open or restart restore waits its turn before touching the file lock.
+    opens_by_durable_id: std::sync::Arc<maho_core::session_retirement::RetirementOpenQueue>,
     /// The client each connection declared with `set_client_info { client_id }` (senpi#6443): two connections of one
     /// client share an id. A connection that named none is its own client, as it was without the capability.
     client_ids: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
@@ -480,6 +483,9 @@ impl HostCore {
             memory_pressure: std::sync::atomic::AtomicBool::new(false),
             pending_capabilities: Default::default(),
             opens_by_connection: Default::default(),
+            opens_by_durable_id: std::sync::Arc::new(
+                maho_core::session_retirement::RetirementOpenQueue::default(),
+            ),
             client_ids: Default::default(),
             bindings: Default::default(),
             options,
@@ -4026,6 +4032,10 @@ impl HostCore {
             session_path.as_deref(),
             durable_session_id.as_deref(),
             explicit_reopen,
+            Some(maho_core::session_retirement::HostOpens {
+                queue: std::sync::Arc::clone(&self.opens_by_durable_id),
+                grace: std::time::Duration::from_millis(self.options.close_grace_ms),
+            }),
         )
         .await
         {
