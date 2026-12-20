@@ -7,8 +7,9 @@
 //! stay in the child's own (ledgered) group. `spawn` without `detached` and with `detached: true` leads its own group
 //! through the POSIX go-line shim, so the handle is on record before the program runs; `detached: true` is ledgered as
 //! detached and never swept. On Windows every launch is contained by the job and reports the command it started;
-//! `detached: true` starts the command outside the job (`CreateProcessW` with breakaway) in this process, so upstream's
-//! `launch-shim` re-entry process (which only exists because Node cannot call kernel32) is not needed.
+//! `detached: true` starts the command outside the job (`CreateProcessW` with breakaway) in this process. A synchronous
+//! Windows launch runs through the job-mode launch shim (`shim_launch`), which places the command in the job before it
+//! runs: its pid reaches the worker only after it ended, too late for the server to assign it.
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
@@ -20,8 +21,11 @@ use crate::go_shim::{ErrnoException, Shell, enoent_error, shim_target};
 use crate::launch_barrier::{ExitOutcome, StdioKind};
 use crate::launch_env_names::{ProcessEnv, process_env, without_internal_env};
 use crate::protocol::{LaunchApi, LaunchContainment, LaunchLifetime, LaunchOrigin};
+use crate::shim_launch::{
+    ShimConfig, ShimLaunchError, breakaway_command_line as shim_command_line,
+    job_spawn_sync as shim_spawn_sync,
+};
 use crate::windows_breakaway::{BreakawayError, load_kernel32_process, start_breakaway};
-use crate::windows_command_line::{quote_windows_argument, windows_command_line};
 use crate::worker_launch::{
     WorkerLaunchClient, WorkerLaunchError, WorkerLaunchOutcome, WorkerLaunchRequest,
 };
@@ -44,6 +48,8 @@ pub enum GatedSpawnError {
     Enoent(Box<ErrnoException>),
     #[error(transparent)]
     Breakaway(#[from] BreakawayError),
+    #[error(transparent)]
+    Shim(#[from] ShimLaunchError),
     #[error("launches that lead their own group are POSIX-only")]
     PosixOnly,
 }
@@ -462,17 +468,30 @@ pub struct ExecError {
     pub signal: Option<String>,
 }
 
+/// `breakaway_command_line` lives in `shim_launch`; re-exported here for the sibling callers that name it here.
+pub use crate::shim_launch::breakaway_command_line;
+
 /// `node:child_process` as a gated module: the same launch functions, each passing the barrier.
 #[derive(Clone)]
 pub struct GatedChildProcess {
     client: SharedClient,
     win32: bool,
+    /// The launch shim a synchronous Windows launch runs through (its re-entry command and the job's name).
+    shim: ShimConfig,
 }
 
 /// `createGatedChildProcess(module, client, platform)`: `win32` selects the Windows containment (the job) and the
 /// `started` report; it is injectable so the Windows mode is testable on every OS.
-pub fn create_gated_child_process(client: SharedClient, win32: bool) -> GatedChildProcess {
-    GatedChildProcess { client, win32 }
+pub fn create_gated_child_process(
+    client: SharedClient,
+    win32: bool,
+    shim: ShimConfig,
+) -> GatedChildProcess {
+    GatedChildProcess {
+        client,
+        win32,
+        shim,
+    }
 }
 
 impl GatedChildProcess {
@@ -523,13 +542,17 @@ impl GatedChildProcess {
         )
     }
 
-    /// `spawnSync`.
+    /// `spawnSync`. On Windows it runs through the job-mode launch shim, which places the command in the job before
+    /// it runs, and reports no `started`: the shim already assigned it.
     pub fn spawn_sync(
         &self,
         command: &str,
         args: &[String],
         options: &SpawnOptions,
     ) -> Result<SyncOutput, GatedSpawnError> {
+        if self.win32 {
+            return self.job_sync(LaunchApi::CpSpawnSync, command, args, options);
+        }
         run_inherited_sync(
             &self.client,
             LaunchApi::CpSpawnSync,
@@ -547,14 +570,18 @@ impl GatedChildProcess {
         args: &[String],
         options: &SpawnOptions,
     ) -> Result<Result<Vec<u8>, ExecError>, GatedSpawnError> {
-        let output = run_inherited_sync(
-            &self.client,
-            LaunchApi::CpExecFileSync,
-            self.inherited(),
-            file,
-            args,
-            options,
-        )?;
+        let output = if self.win32 {
+            self.job_sync(LaunchApi::CpExecFileSync, file, args, options)?
+        } else {
+            run_inherited_sync(
+                &self.client,
+                LaunchApi::CpExecFileSync,
+                self.inherited(),
+                file,
+                args,
+                options,
+            )?
+        };
         Ok(exec_result(file, output).map(|ok| ok.stdout.into_bytes()))
     }
 
@@ -564,16 +591,57 @@ impl GatedChildProcess {
         line: &str,
         options: &SpawnOptions,
     ) -> Result<Result<Vec<u8>, ExecError>, GatedSpawnError> {
-        let (shell, args) = shell_line(self.win32, line);
-        let output = run_inherited_sync(
-            &self.client,
-            LaunchApi::CpExecFileSync,
-            self.inherited(),
-            &shell,
-            &args,
-            options,
-        )?;
+        let output = if self.win32 {
+            // `execSync` always runs through a shell: `shell: true` means `%ComSpec%`, else cmd.exe.
+            let mut options = options.clone();
+            if options.shell.is_none() {
+                options.shell = Some(Shell::Enabled(true));
+            }
+            self.job_sync(LaunchApi::CpExecFileSync, line, &[], &options)?
+        } else {
+            let (shell, args) = shell_line(self.win32, line);
+            run_inherited_sync(
+                &self.client,
+                LaunchApi::CpExecFileSync,
+                self.inherited(),
+                &shell,
+                &args,
+                options,
+            )?
+        };
         Ok(exec_result(line, output).map(|ok| ok.stdout.into_bytes()))
+    }
+
+    /// A synchronous Windows launch: the job-mode shim starts the command inside the generation's job, and the
+    /// server records the launch's ack and proof as for any other. A refusal is the shim's own error.
+    fn job_sync(
+        &self,
+        api: LaunchApi,
+        command: &str,
+        args: &[String],
+        options: &SpawnOptions,
+    ) -> Result<SyncOutput, GatedSpawnError> {
+        let source = options.env.clone().unwrap_or_else(process_env);
+        let env = without_internal_env(&source);
+        let line = shim_command_line(command, args, options.shell.as_ref(), &source);
+        match run_job_shim_sync(
+            &self.client,
+            api,
+            &self.shim,
+            &line,
+            &env,
+            options.cwd.as_deref(),
+        ) {
+            Ok(run) => Ok(SyncOutput {
+                pid: run.pid,
+                status: run.status,
+                signal: None,
+                stdout: run.stdout,
+                stderr: run.stderr,
+            }),
+            Err(GatedSpawnError::Shim(error)) => Err(shim_failure(error, command, args)),
+            Err(error) => Err(error),
+        }
     }
 
     /// The promisified `exec`: runs the gated launch to completion and resolves `{ stdout, stderr }`, or fails with
@@ -649,7 +717,7 @@ impl GatedChildProcess {
         };
         let source = options.env.clone().unwrap_or_else(process_env);
         let env = without_internal_env(&source);
-        let line = breakaway_command_line(command, args, options.shell.as_ref(), &source);
+        let line = shim_command_line(command, args, options.shell.as_ref(), &source);
         let started = load_kernel32_process()
             .ok_or_else(|| BreakawayError::new("LoadKernel32", 0))
             .and_then(|kernel| start_breakaway(kernel, &line, &env));
@@ -690,6 +758,49 @@ impl GatedChildProcess {
     }
 }
 
+/// A synchronous Windows launch through the job-mode shim: records the launch, waits on the ack, runs the shim and
+/// reports the command done. The shim's refusal propagates for the caller to map.
+pub(crate) fn run_job_shim_sync(
+    client: &SharedClient,
+    api: LaunchApi,
+    shim: &ShimConfig,
+    command_line: &str,
+    env: &ProcessEnv,
+    cwd: Option<&std::path::Path>,
+) -> Result<crate::shim_launch::JobShimRun, GatedSpawnError> {
+    let launch_id = {
+        let mut guard = lock(client);
+        let id = guard.acquire(request(api, LaunchContainment::Job, LaunchLifetime::Owned))?;
+        guard.invoke(&id)?;
+        id
+    };
+    match shim_spawn_sync(shim, command_line, env, cwd) {
+        Ok(run) => {
+            report_done(client, &launch_id, run.status, None);
+            Ok(run)
+        }
+        Err(error) => {
+            report_done(client, &launch_id, Some(1), None);
+            Err(GatedSpawnError::Shim(error))
+        }
+    }
+}
+
+/// What a shim refusal stands for: `ENOENT` for a program the shim could not find, the shim's own code otherwise.
+fn shim_failure(error: ShimLaunchError, command: &str, args: &[String]) -> GatedSpawnError {
+    if error.code == "ENOENT" {
+        return GatedSpawnError::Enoent(Box::new(ErrnoException {
+            message: format!("spawnSync {command} ENOENT"),
+            errno: -4058,
+            code: "ENOENT".to_string(),
+            syscall: format!("spawnSync {command}"),
+            path: command.to_string(),
+            spawnargs: args.to_vec(),
+        }));
+    }
+    GatedSpawnError::Shim(error)
+}
+
 fn shell_line(win32: bool, line: &str) -> (String, Vec<String>) {
     if win32 {
         (
@@ -728,45 +839,6 @@ fn exec_result(command: &str, output: SyncOutput) -> Result<ExecOutput, ExecErro
     }
 }
 
-/// The command line the breakaway launch starts, by Node's own rules for `shell` on Windows: a shell named `cmd` or
-/// `cmd.exe` gets `/d /s /c "<command>"` with the command passed through verbatim (cmd.exe does not understand the C
-/// runtime's `\"` escaping); any other shell gets `-c <command>` with normal quoting. `shell: true` means `%ComSpec%`,
-/// else cmd.exe.
-pub fn breakaway_command_line(
-    command: &str,
-    args: &[String],
-    shell: Option<&Shell>,
-    env: &ProcessEnv,
-) -> String {
-    let program = match shell {
-        None | Some(Shell::Enabled(false)) => {
-            let mut argv = vec![command.to_string()];
-            argv.extend(args.iter().cloned());
-            return windows_command_line(&argv);
-        }
-        Some(Shell::Path(path)) => path.clone(),
-        Some(Shell::Enabled(true)) => env
-            .get("ComSpec")
-            .cloned()
-            .unwrap_or_else(|| "cmd.exe".to_string()),
-    };
-    let line = std::iter::once(command)
-        .chain(args.iter().map(String::as_str))
-        .collect::<Vec<_>>()
-        .join(" ");
-    // Both separators: `C:/Windows/System32/cmd.exe` is the same interpreter as the backslash form, and
-    // picking the `-c` form for it silently makes cmd.exe ignore the command.
-    let name = program
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(&program)
-        .to_lowercase();
-    if name == "cmd" || name == "cmd.exe" {
-        return format!("{} /d /s /c \"{line}\"", quote_windows_argument(&program));
-    }
-    windows_command_line(&[program, "-c".to_string(), line])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -794,8 +866,8 @@ mod tests {
             },
         )));
         (
-            create_gated_child_process(Arc::clone(&client), true),
-            create_gated_child_process(client, false),
+            create_gated_child_process(Arc::clone(&client), true, ShimConfig::default()),
+            create_gated_child_process(client, false, ShimConfig::default()),
             messages,
         )
     }
@@ -815,25 +887,217 @@ mod tests {
         })
     }
 
+    /// A stand-in for the launch shim in job mode (a `/bin/sh` script): it writes `report` to the report file, prints
+    /// the role, job name, command line and re-entry it was handed on stdout, `stderr` on stderr, and exits with `exit`.
+    #[cfg(unix)]
+    fn job_shim(report: &str, exit: i32, stderr: &str) -> ShimConfig {
+        let script = format!(
+            "printf '%s' '{report}' > \"$SENPI_LAUNCH_SHIM_REPORT\"; \
+             printf '%s\\n' \"$SENPI_INTERNAL_ROLE\" \"$SENPI_TOOL_CHILD_JOB\" \"$SENPI_LAUNCH_SHIM_COMMAND_LINE\" \
+             \"${{SENPI_TOOL_CHILD_REENTRY-unset}}\"; \
+             printf '%s' '{stderr}' >&2; exit {exit}"
+        );
+        let reentry = serde_json::json!({ "command": "/bin/sh", "args": ["-c", script] });
+        ShimConfig {
+            reentry: Some(reentry.to_string()),
+            job_name: Some("Local\\senpi-tool-child-test".to_string()),
+        }
+    }
+
+    #[cfg(unix)]
+    fn sync_client() -> SharedClient {
+        Arc::new(Mutex::new(WorkerLaunchClient::new(
+            WorkerLaunchClientOptions {
+                clock: BarrierClock::create(4).expect("clock"),
+                post: Box::new(|_| {}),
+                job_id: Box::new(|| "job-1".to_string()),
+                skip_ack_wait: true,
+                ack_timeout_ms: Some(5_000),
+                worker_id: None,
+            },
+        )))
+    }
+
+    // senpi#8555 review P1: a synchronous launch's pid arrives only after it ended, too late for the server to assign
+    // it, so the launch shim starts it already inside the generation's job.
     #[cfg(unix)]
     #[test]
-    fn records_job_containment_and_reports_the_started_pid_for_spawn_sync_in_win32_mode() {
-        let (win32, _, messages) = recording();
-        let result = win32
-            .spawn_sync("true", &[], &SpawnOptions::default())
-            .expect("spawn_sync");
-        assert_eq!(
-            launched(&messages).map(|request| request.containment),
-            Some(LaunchContainment::Job)
+    fn runs_spawn_sync_through_the_job_shim_which_starts_the_command_inside_the_job_and_returns_its_result()
+     {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&messages);
+        let client = Arc::new(Mutex::new(WorkerLaunchClient::new(
+            WorkerLaunchClientOptions {
+                clock: BarrierClock::create(4).expect("clock"),
+                post: Box::new(move |message| lock(&sink).push(message)),
+                job_id: Box::new(|| "job-1".to_string()),
+                skip_ack_wait: true,
+                ack_timeout_ms: Some(5_000),
+                worker_id: None,
+            },
+        )));
+        let cp = create_gated_child_process(
+            Arc::clone(&client),
+            true,
+            job_shim(r#"{"pid":4321}"#, 3, ""),
         );
-        let started: Vec<_> = lock(&messages)
+        let result = cp
+            .spawn_sync(
+                "x.exe",
+                &["a b".to_string()],
+                &SpawnOptions {
+                    env: Some(HashMap::from([(
+                        crate::launch_env_names::TOOL_CHILD_REENTRY_ENV.to_string(),
+                        "stale".to_string(),
+                    )])),
+                    ..SpawnOptions::default()
+                },
+            )
+            .expect("spawn_sync");
+        assert_eq!(result.status, Some(3));
+        assert_eq!(result.pid, 4321);
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout),
+            "launch-shim\nLocal\\senpi-tool-child-test\nx.exe \"a b\"\nunset\n"
+        );
+        assert!(result.stderr.is_empty());
+        let request = lock(&messages)
             .iter()
-            .filter_map(|message| match message {
-                WorkerLaunchMessage::Started { pid, breakaway, .. } => Some((*pid, *breakaway)),
+            .rev()
+            .find_map(|message| match message {
+                WorkerLaunchMessage::Launch { request, .. } => Some(request.clone()),
                 _ => None,
             })
-            .collect();
-        assert_eq!(started, vec![(result.pid, false)]);
+            .expect("a launch");
+        assert_eq!(
+            (request.api, request.containment, request.lifetime),
+            (
+                LaunchApi::CpSpawnSync,
+                LaunchContainment::Job,
+                LaunchLifetime::Owned
+            )
+        );
+        assert!(
+            !lock(&messages)
+                .iter()
+                .any(|message| matches!(message, WorkerLaunchMessage::Started { .. })),
+            "the shim already assigned the command, so no started report is sent"
+        );
+        assert!(matches!(
+            lock(&messages).last(),
+            Some(WorkerLaunchMessage::Done {
+                exit_code: Some(3),
+                ..
+            })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runs_exec_sync_through_the_shim_with_the_shells_command_line_and_fails_on_a_non_zero_status()
+    {
+        let client = sync_client();
+        let cp = create_gated_child_process(
+            Arc::clone(&client),
+            true,
+            job_shim(r#"{"pid":4321}"#, 3, "boom"),
+        );
+        let options = SpawnOptions {
+            env: Some(HashMap::from([(
+                "ComSpec".to_string(),
+                "cmd.exe".to_string(),
+            )])),
+            ..SpawnOptions::default()
+        };
+        let failed = cp
+            .exec_sync("echo hi", &options)
+            .expect("spawned")
+            .expect_err("a non-zero status is an error");
+        assert_eq!(failed.code, Some(3));
+        assert_eq!(failed.stderr, "boom");
+        assert_eq!(
+            failed.stdout.lines().nth(2),
+            Some("cmd.exe /d /s /c \"echo hi\"")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn returns_exec_file_syncs_stdout_when_the_command_succeeds() {
+        let client = sync_client();
+        let cp = create_gated_child_process(
+            Arc::clone(&client),
+            true,
+            job_shim(r#"{"pid":4321}"#, 0, ""),
+        );
+        let out = cp
+            .exec_file_sync(
+                "x.exe",
+                &["--version".to_string()],
+                &SpawnOptions::default(),
+            )
+            .expect("execFileSync")
+            .expect("exit 0");
+        let out = String::from_utf8(out).expect("utf8");
+        assert_eq!(out.lines().nth(2), Some("x.exe --version"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_a_program_the_shim_could_not_find_as_enoent_like_an_ungated_launch() {
+        let client = sync_client();
+        let report = r#"{"code":"ENOENT","message":"tool_child_breakaway_failed: CreateProcessW failed (win32 error 2)"}"#;
+        let cp = create_gated_child_process(Arc::clone(&client), true, job_shim(report, 70, ""));
+        let error = match cp.spawn_sync("missing.exe", &[], &SpawnOptions::default()) {
+            Err(error) => error,
+            Ok(_) => panic!("a shim that could not find the program is an error"),
+        };
+        match error {
+            GatedSpawnError::Enoent(enoent) => {
+                assert_eq!(enoent.code, "ENOENT");
+                assert_eq!(enoent.path, "missing.exe");
+            }
+            other => panic!("expected ENOENT, got {other}"),
+        }
+        let exec = cp
+            .exec_file_sync("missing.exe", &[], &SpawnOptions::default())
+            .expect_err("execFileSync fails for a missing program");
+        assert!(matches!(exec, GatedSpawnError::Enoent(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_synchronous_launch_when_the_shim_cannot_place_the_command_in_the_job() {
+        let client = sync_client();
+        // A job that cannot be opened fails with win32 error 2 too: it is a refusal, never a missing program.
+        let refused = r#"{"code":"tool_child_job_assign_failed","message":"tool_child_job_assign_failed: OpenJobObjectW failed (win32 error 2)"}"#;
+        let cp = create_gated_child_process(Arc::clone(&client), true, job_shim(refused, 70, ""));
+        let error = match cp.spawn_sync("x.exe", &[], &SpawnOptions::default()) {
+            Err(error) => error,
+            Ok(_) => panic!("a refusal is an error"),
+        };
+        match error {
+            GatedSpawnError::Shim(error) => {
+                assert_eq!(error.code, "tool_child_job_assign_failed");
+                assert!(
+                    error
+                        .message
+                        .contains("OpenJobObjectW failed (win32 error 2)")
+                );
+            }
+            other => panic!("expected the shim's refusal, got {other}"),
+        }
+        let no_name = create_gated_child_process(Arc::clone(&client), true, ShimConfig::default());
+        let error = match no_name.spawn_sync("x.exe", &[], &SpawnOptions::default()) {
+            Err(error) => error,
+            Ok(_) => panic!("a launch without a job name must be refused"),
+        };
+        assert!(
+            error
+                .to_string()
+                .starts_with("tool_child_job_assign_failed: "),
+            "{error}"
+        );
     }
 
     #[cfg(unix)]
