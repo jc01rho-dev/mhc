@@ -41,6 +41,7 @@ pub const ANTHROPIC_THIRD_PARTY_BILLING_MARKER: &str =
     "Third-party apps now draw from your extra usage";
 
 pub const GOOGLE_PLAN_ALLOWANCE_MARKER: &str = "Monthly Google AI Ultra plan allowance reached";
+pub const GOOGLE_PLAN_RATE_LIMIT_MARKER: &str = "Per-minute limit on the Google AI Ultra plan";
 
 pub fn is_anthropic_third_party_billing_message(error_message: Option<&str>) -> bool {
     error_message.is_some_and(|message| {
@@ -601,6 +602,8 @@ pub fn classify_error_message(error_message: &str) -> ErrorMessageClass {
     let text = strip_provider_request_ids(error_message);
     if error_message.is_empty() {
         ErrorMessageClass::Unknown
+    } else if text.contains(GOOGLE_PLAN_RATE_LIMIT_MARKER) {
+        ErrorMessageClass::Retryable
     } else if NON_RETRYABLE_PROVIDER_ERROR_PATTERN.is_match(&text) {
         ErrorMessageClass::NonRetryable
     } else if RETRYABLE_PROVIDER_ERROR_PATTERN.is_match(&text) {
@@ -1869,6 +1872,16 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    #[test]
+    fn google_per_minute_quota_exceeded_is_retryable() {
+        assert_eq!(
+            classify_error_message(
+                "429 Quota exceeded for PerMinute; Per-minute limit on the Google AI Ultra plan"
+            ),
+            ErrorMessageClass::Retryable
+        );
     }
 
     #[test]
