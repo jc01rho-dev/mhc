@@ -13,6 +13,7 @@ use telemetry_core::{
 use crate::otlp::TransportInput;
 use crate::otlp_events::is_otlp_event;
 use crate::otlp_projection::{otlp_projection, otlp_spans};
+use crate::product_identity::OMO_NATIVE_SCHEMA_VERSION;
 
 /// The collector transport that drops every event outside the pinned OTLP set on capture.
 struct EventFilteredOtlp(OtlpTelemetryTransport);
@@ -75,51 +76,16 @@ pub fn create_senpi_otlp_transport(
     if ingest_key.is_empty() || !is_otlp_event(&message.event) {
         return None;
     }
-    let properties = &message.properties;
-    let version = properties
+    let version = message
+        .properties
         .get("package_version")
         .and_then(|value| value.as_str())
         .unwrap_or("0.0.0")
         .to_string();
-    let os = telemetry_core::SystemTelemetryOsProvider;
-    let platform = os.platform();
     let spool_root = crate::index::get_senpi_agent_dir(&input.env);
     let mut instance = [0_u8; 16];
     getrandom::fill(&mut instance).ok()?;
-    let resource = serde_json::Map::from_iter([
-        ("service.name".to_string(), json!("omo-senpi")),
-        ("service.version".to_string(), json!(version)),
-        ("service.instance.id".to_string(), json!(hex_of(&instance))),
-        ("omo.install.hash".to_string(), json!(message.distinct_id)),
-        ("omo.schema.version".to_string(), json!(4)),
-        (
-            "omo.surface".to_string(),
-            json!(
-                if properties.get("surface").and_then(|v| v.as_str()) == Some("desktop") {
-                    "desktop"
-                } else {
-                    "cli"
-                }
-            ),
-        ),
-        (
-            "omo.ci".to_string(),
-            json!(properties.get("ci") == Some(&json!(true))),
-        ),
-        (
-            "os.type".to_string(),
-            json!(if platform == "win32" {
-                "windows"
-            } else {
-                platform.as_str()
-            }),
-        ),
-        ("os.version".to_string(), json!(os_version(&os.release()))),
-        ("host.arch".to_string(), json!(otel_host_arch(&os.arch()))),
-        ("telemetry.sdk.name".to_string(), json!("omo-otel-minimal")),
-        ("telemetry.sdk.language".to_string(), json!("nodejs")),
-        ("telemetry.sdk.version".to_string(), json!("1.0.0")),
-    ]);
+    let resource = senpi_otlp_resource(message, &version, &instance);
     let transport = create_otlp_telemetry_transport(CreateOtlpTelemetryTransportInput {
         product_env_prefix: "OMO_SENPI".into(),
         ingest_key: ingest_key.into(),
@@ -159,13 +125,61 @@ pub fn create_senpi_otlp_transport(
     Some(Arc::new(EventFilteredOtlp(transport)))
 }
 
+fn senpi_otlp_resource(
+    message: &TelemetryCaptureMessage,
+    version: &str,
+    instance: &[u8; 16],
+) -> serde_json::Map<String, serde_json::Value> {
+    let properties = &message.properties;
+    let os = telemetry_core::SystemTelemetryOsProvider;
+    let platform = os.platform();
+    serde_json::Map::from_iter([
+        ("service.name".to_string(), json!("omo-senpi")),
+        ("service.version".to_string(), json!(version)),
+        ("service.instance.id".to_string(), json!(hex_of(instance))),
+        ("omo.install.hash".to_string(), json!(message.distinct_id)),
+        (
+            "omo.schema.version".to_string(),
+            json!(OMO_NATIVE_SCHEMA_VERSION),
+        ),
+        (
+            "omo.surface".to_string(),
+            json!(
+                if properties.get("surface").and_then(|v| v.as_str()) == Some("desktop") {
+                    "desktop"
+                } else {
+                    "cli"
+                }
+            ),
+        ),
+        (
+            "omo.ci".to_string(),
+            json!(properties.get("ci") == Some(&json!(true))),
+        ),
+        (
+            "os.type".to_string(),
+            json!(if platform == "win32" {
+                "windows"
+            } else {
+                platform.as_str()
+            }),
+        ),
+        ("os.version".to_string(), json!(os_version(&os.release()))),
+        ("host.arch".to_string(), json!(otel_host_arch(&os.arch()))),
+        ("telemetry.sdk.name".to_string(), json!("omo-otel-minimal")),
+        ("telemetry.sdk.language".to_string(), json!("nodejs")),
+        ("telemetry.sdk.version".to_string(), json!("1.0.0")),
+    ])
+}
+
 fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::os_version;
+    use super::{os_version, senpi_otlp_resource};
+    use telemetry_core::TelemetryCaptureMessage;
 
     #[test]
     fn os_version_keeps_the_leading_dotted_run() {
@@ -175,5 +189,27 @@ mod tests {
         assert_eq!(os_version("7"), "0.0");
         assert_eq!(os_version(""), "0.0");
         assert_eq!(os_version("1.2.3.4.5"), "1.2.3.4");
+    }
+
+    #[test]
+    fn resource_carries_the_declared_schema_version() {
+        let message = TelemetryCaptureMessage {
+            uuid: None,
+            timestamp: None,
+            distinct_id: "a".repeat(64),
+            event: "turn_completed".into(),
+            properties: serde_json::Map::from_iter([
+                ("package_version".to_string(), serde_json::json!("5.1.48")),
+                ("surface".to_string(), serde_json::json!("cli")),
+                ("ci".to_string(), serde_json::json!(false)),
+            ]),
+        };
+        let resource = senpi_otlp_resource(&message, "5.1.48", &[0; 16]);
+        assert_eq!(
+            resource.get("omo.schema.version"),
+            Some(&serde_json::json!(
+                crate::product_identity::OMO_NATIVE_SCHEMA_VERSION
+            ))
+        );
     }
 }
