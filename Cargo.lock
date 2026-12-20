@@ -6265,8 +6265,10 @@ dependencies = [
 name = "maho-omo-ulw-loop"
 version = "0.0.0"
 dependencies = [
+ "filetime",
  "maho-ext-api",
  "maho-ext-host",
+ "maho-omo-config-core",
  "maho-omo-idle-injection",
  "maho-omo-start-work-continuation",
  "maho-test-support",

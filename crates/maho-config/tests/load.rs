@@ -1703,3 +1703,30 @@ fn load_native_cached_reloads_for_another_environment() {
     assert_fresh(&base, &cwd, &env);
     assert_fresh(&profiled, &cwd, &work);
 }
+
+#[test]
+fn evidence_retention_days_accepts_zero_and_rejects_negative() {
+    let t = Tree::new();
+    t.write(
+        "home/p/.omo/omo.jsonc",
+        r#"{"evidence": {"retention_days": 7}}"#,
+    );
+    let loaded = t.load("home/p");
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    assert_eq!(loaded.view["evidence"]["retention_days"], json!(7));
+
+    t.write(
+        "home/p/.omo/omo.jsonc",
+        r#"{"evidence": {"retention_days": 0}}"#,
+    );
+    let zero = t.load("home/p");
+    assert!(zero.diagnostics.is_empty(), "{:?}", zero.diagnostics);
+    assert_eq!(zero.view["evidence"]["retention_days"], json!(0));
+
+    t.write(
+        "home/p/.omo/omo.jsonc",
+        r#"{"evidence": {"retention_days": -1}}"#,
+    );
+    let invalid = t.load("home/p");
+    assert!(!invalid.diagnostics.is_empty());
+}
