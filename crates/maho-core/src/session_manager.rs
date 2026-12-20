@@ -4183,10 +4183,10 @@ impl SessionManager {
     // PERF-DIVERGENCE(senpi interactive-mode.ts renderSessionEntries): upstream reads its in-memory
     // context entries; the port used to materialize (and clone) every one of them, and to
     // materialize the whole resident history only to test `entries_after(0)`.
-    pub fn visit_replay_context_entries(
-        &self,
-        visit: &mut dyn FnMut(&Value, &dyn Fn(&Value) -> Value),
-    ) {
+    pub fn visit_replay_context_entries<F>(&self, visit: &mut F)
+    where
+        F: FnMut(&Value, &dyn Fn(&Value) -> Value) + ?Sized,
+    {
         if self.resident_entries_after(0).is_some() {
             let materialize =
                 |entry: &Value| self.materialize_refs(std::iter::once(entry)).remove(0);

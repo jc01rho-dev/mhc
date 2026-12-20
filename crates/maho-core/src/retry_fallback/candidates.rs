@@ -22,6 +22,8 @@ pub fn rung_selector(
     )
 }
 
+pub type SkippedModelFn<'a> = dyn Fn(&str) -> Option<&'static str> + 'a;
+
 pub struct CandidateFilters<'a> {
     pub models: &'a [Model],
     pub tried: &'a HashSet<String>,
@@ -30,7 +32,7 @@ pub struct CandidateFilters<'a> {
     pub is_circuit_open: &'a dyn Fn(&str) -> bool,
     /// Why a model's every rung is out for this walk, or `None` when it is not: a network blip on it
     /// (senpi#3344), or a configuration error its route answered (senpi#8557).
-    pub skipped_model: Option<&'a dyn Fn(&str) -> Option<&'static str>>,
+    pub skipped_model: Option<&'a SkippedModelFn<'a>>,
     /// Providers whose account-wide usage limit or billing failure this session saw: their entries are skipped.
     pub is_provider_spent: Option<&'a dyn Fn(&str) -> bool>,
     pub skip: &'a mut dyn FnMut(&str, &str),
@@ -341,7 +343,7 @@ mod tests {
             is_suppressed: &mut is_suppressed,
             is_auth_available: &|_| true,
             is_circuit_open: &|_| false,
-            is_model_skipped: None,
+            skipped_model: None,
             is_provider_spent: None,
             skip: &mut skip,
         };

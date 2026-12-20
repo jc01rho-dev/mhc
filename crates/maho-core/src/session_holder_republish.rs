@@ -353,9 +353,10 @@ mod test_support {
     static PAUSED: AtomicBool = AtomicBool::new(false);
     static OBSERVERS: OnceLock<Mutex<Vec<Sender<Vec<PathBuf>>>>> = OnceLock::new();
 
+    type BeforeRenameHook = Box<dyn FnOnce(&Path, &Path)>;
+
     thread_local! {
-        static BEFORE_RENAME: RefCell<Option<Box<dyn FnOnce(&Path, &Path)>>> =
-            const { RefCell::new(None) };
+        static BEFORE_RENAME: RefCell<Option<BeforeRenameHook>> = const { RefCell::new(None) };
     }
 
     /// Serialises the tests of this module: the pause gate and the thread-local seam are process-wide.
@@ -410,7 +411,7 @@ mod test_support {
         BEFORE_RENAME.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     }
 
-    pub(super) fn take_before_rename() -> Option<Box<dyn FnOnce(&Path, &Path)>> {
+    pub(super) fn take_before_rename() -> Option<BeforeRenameHook> {
         BEFORE_RENAME.with(|slot| slot.borrow_mut().take())
     }
 }
