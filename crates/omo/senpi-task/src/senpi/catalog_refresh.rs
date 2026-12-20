@@ -30,6 +30,9 @@ pub trait RefreshableModelCatalog: Send + Sync {
     ) -> Result<CatalogRefreshReport, String>;
 }
 
+/// Sink for a refresh failure message: the provider name and its error.
+pub type CatalogRefreshWarn<'a> = Option<&'a dyn Fn(&str, &str)>;
+
 /// Run `check`; when it reports a catalog miss, refresh the catalog once and return the re-run's
 /// answer. `check(false)` is the first read; the one re-run receives `after_refresh = true` so a
 /// caller caching catalog reads can read past its cache. With no refreshable catalog the check
@@ -40,7 +43,7 @@ pub fn recheck_after_catalog_refresh<T>(
     missed: &dyn Fn(&T) -> bool,
     catalog: Option<&dyn RefreshableModelCatalog>,
     env: Option<&BTreeMap<String, String>>,
-    warn: Option<&dyn Fn(&str, &str)>,
+    warn: CatalogRefreshWarn<'_>,
 ) -> T {
     let first = check(false);
     let Some(catalog) = catalog else {

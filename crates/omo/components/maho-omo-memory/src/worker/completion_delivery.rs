@@ -133,7 +133,7 @@ pub fn consume_pending_reflection_completions(
     }
     if !collapsed.is_empty() {
         let mut fingerprints = BTreeMap::new();
-        for record in collapsed {
+        for record in &collapsed {
             let detail = String::from_utf16_lossy(
                 &record
                     .detail
@@ -180,7 +180,7 @@ pub fn consume_pending_reflection_completions(
             REFLECTION_SUMMARY_ENTRY_TYPE,
             serde_json::to_value(summary).map_err(ArtifactError::Json)?,
         );
-        for record in collapsed {
+        for record in &collapsed {
             consumed.push(mark_delivered(dir, record, live.session_id(), now_ms)?);
         }
     }

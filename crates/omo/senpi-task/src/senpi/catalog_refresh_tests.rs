@@ -57,10 +57,10 @@ fn listing(initially_listed: bool) -> (Arc<AtomicBool>, Arc<Mutex<Vec<bool>>>) {
     )
 }
 
-fn run_check(
-    listed: &AtomicBool,
-    checks: &Mutex<Vec<bool>>,
-) -> impl FnMut(bool) -> &'static str + '_ {
+fn run_check<'a>(
+    listed: &'a AtomicBool,
+    checks: &'a Mutex<Vec<bool>>,
+) -> impl FnMut(bool) -> &'static str + 'a {
     move |after_refresh| {
         checks.lock().unwrap().push(after_refresh);
         if listed.load(Ordering::SeqCst) {
