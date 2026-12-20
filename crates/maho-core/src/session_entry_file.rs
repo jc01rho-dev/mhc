@@ -588,6 +588,7 @@ mod tests {
 #[cfg(test)]
 mod transcript_load_8951_tests {
     use super::*;
+    use crate::session_file_identity::capture_transcript_base;
     use sha2::{Digest, Sha256};
 
     fn write(dir: &Path, content: &str) -> String {
