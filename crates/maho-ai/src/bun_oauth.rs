@@ -36,6 +36,15 @@ pub fn register_bun_oauth_flows() {
                 )) as Arc<dyn OAuthAuth>)
             })
         }),
+        google_per_user_quota: Arc::new(|options| {
+            Box::pin(async move {
+                Ok(
+                    crate::auth::oauth::google_per_user_quota::create_google_per_user_quota_oauth(
+                        options,
+                    ),
+                )
+            })
+        }),
     });
 }
 

@@ -361,10 +361,12 @@ mod tests {
         path::Path,
         sync::{Arc, Mutex},
     };
+    type CapturedMessage = (String, Option<StreamingBehavior>, Option<Value>);
+
     #[derive(Default)]
     struct Capture {
         entries: Mutex<Vec<(String, Option<Value>)>>,
-        messages: Mutex<Vec<(String, Option<StreamingBehavior>, Option<Value>)>>,
+        messages: Mutex<Vec<CapturedMessage>>,
     }
     impl ExtensionActions for Capture {
         fn send_message(

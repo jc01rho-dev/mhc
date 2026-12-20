@@ -15,6 +15,8 @@ pub mod cursor_agent_wire;
 pub mod devin_agent;
 #[path = "google_fetch_option.rs"]
 pub mod google_fetch_option;
+#[path = "google_interactions_stream.rs"]
+pub mod google_interactions_stream;
 #[path = "google_provider_diagnostic.rs"]
 pub mod google_provider_diagnostic;
 #[path = "google_provider_native.rs"]

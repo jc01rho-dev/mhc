@@ -171,7 +171,7 @@ mod tests {
         assert!(row.binary.is_none());
         assert!(row.capabilities.fork);
         assert_eq!(row.capabilities.presets, HARNESS_PRESETS);
-        assert_eq!(row.capabilities.reasoning.len(), 7);
+        assert_eq!(row.capabilities.reasoning.len(), 8);
         assert!(row.capabilities.structured_output.is_none());
 
         let plain = harnesses_result(false, None);
