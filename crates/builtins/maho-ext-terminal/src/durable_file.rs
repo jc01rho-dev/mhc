@@ -94,23 +94,40 @@ pub fn restore_file_in(
         return RestoreOutcome::Lost;
     }
     manager.bind_monitor_id(&monitor.monitor_id, &id);
-    if let Some(change) = change {
-        let change = match change {
-            DetachedChange::Created => "created",
-            DetachedChange::Replaced => "replaced",
-            DetachedChange::Modified => "modified",
-            DetachedChange::Gone => unreachable!(),
-        };
-        registry.emit_file_line(&id, format!("changed while detached: {change} {path}"));
+    // Keep the old checkpoint until delivery so a second restart can rediscover a muted change.
+    let sink = writer
+        .as_deref()
+        .map(crate::terminal_manifest::TerminalManifestWriter::file_checkpoint_sink);
+    match change {
+        Some(change) => {
+            let change = match change {
+                DetachedChange::Created => "created",
+                DetachedChange::Replaced => "replaced",
+                DetachedChange::Modified => "modified",
+                DetachedChange::Gone => unreachable!(),
+            };
+            let on_delivered = sink.map(|sink| {
+                let (monitor_id, live) = (monitor.monitor_id.clone(), live.clone());
+                Box::new(move || sink(&monitor_id, live)) as crate::file_monitor_record::OnDelivered
+            });
+            registry.emit_file_line(
+                &id,
+                format!("changed while detached: {change} {path}"),
+                on_delivered,
+            );
+        }
+        None => {
+            if let Some(writer) = writer {
+                writer.schedule_checkpoint(&monitor.monitor_id, live);
+            }
+        }
     }
-    if let Some(writer) = writer {
-        writer.schedule_checkpoint(&monitor.monitor_id, live);
-    }
-    let outcome = crate::restore::reapply_persisted_mute(monitor, &id, |ids| {
-        registry.pause(ids);
-    });
     registry.adopt_fire_window(&monitor.monitor_id, &monitor.fire_window);
-    outcome
+    if monitor.delivery_paused {
+        RestoreOutcome::Muted
+    } else {
+        RestoreOutcome::Restored
+    }
 }
 pub fn file_checkpoint(path: &std::path::Path) -> std::io::Result<TerminalManifestCheckpoint> {
     file_checkpoint_with_identity(path, None)
@@ -332,6 +349,50 @@ mod filesystem_tests {
         assert!(!resumed[0].paused);
         assert_eq!(resumed[0].fire_window.as_ref().unwrap().count, 0);
         assert_eq!(resumed[0].fire_window.as_ref().unwrap().start_ms, 12.0);
+        registry.dispose();
+        assert_eq!(manager.active_size().unwrap(), 0);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn a_muted_detached_change_is_held_until_resume_then_delivered_once()
+    -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("watched");
+        std::fs::write(&path, b"old")?;
+        let saved = file_checkpoint(&path)?;
+        std::fs::write(&path, b"new")?;
+        let manifest=crate::restore::parse_terminal_manifest(&serde_json::json!({"monitors":[{"monitorId":"mon_muted","sessionId":"s","description":"watch","runtimeKind":"file","durabilityClass":"checkpointed-file","path":"watched","cwd":dir.path().to_string_lossy(),"event":"modify","createdAt":1,"expiresAt":null,"persistent":true,"suspended":true,"lastCheckpoint":saved,"deliveryPaused":true,"fireWindow":{"startMs":1,"count":0}}],"backgroundSessions":[],"updatedAt":1}),"s").unwrap();
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut registry = crate::monitor_registry::MonitorRegistry::new(move |event| {
+            sender.send(event).unwrap();
+        });
+        let mut manager = crate::manager::TerminalManager::default();
+        assert_eq!(
+            restore_file(
+                &manifest.monitors[0],
+                &mut registry,
+                &mut manager,
+                None,
+                2.0
+            ),
+            crate::restore::RestoreOutcome::Muted
+        );
+        assert!(registry.snapshot()[0].paused);
+        // The muted watch delivers nothing, not even the detached-change notice.
+        assert!(events.try_recv().is_err());
+        assert_eq!(
+            registry.resume(Some(&["watch_1".to_owned()])),
+            vec![("watch_1".to_owned(), 0)]
+        );
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .expect("deferred line")
+            .expect("event");
+        assert!(
+            matches!(event, crate::monitor_registry::MonitorEvent::Line { line, .. }
+                if line == "changed while detached: modified watched"),
+            "{event:?}"
+        );
         registry.dispose();
         assert_eq!(manager.active_size().unwrap(), 0);
         Ok(())

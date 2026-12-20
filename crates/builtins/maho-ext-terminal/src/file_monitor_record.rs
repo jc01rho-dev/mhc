@@ -5,6 +5,16 @@
 use crate::terminal_manifest_model::{FileEvent, TerminalManifestCheckpoint};
 use std::path::PathBuf;
 
+/// Upstream `deferredRestore` callback: work run once the restored notice has been delivered.
+pub type OnDelivered = Box<dyn FnOnce() + Send>;
+
+/// Upstream `FileMonitorRecord.deferredRestore`: a restored notice held until the watch can
+/// deliver again, paired with the checkpoint write that follows its delivery.
+pub struct DeferredRestore {
+    pub line: String,
+    pub on_delivered: Option<OnDelivered>,
+}
+
 pub struct FileMonitorRecord {
     pub id: String,
     pub description: String,
@@ -17,6 +27,8 @@ pub struct FileMonitorRecord {
     pub checkpoint: TerminalManifestCheckpoint,
     pub paused: bool,
     pub settled: bool,
+    /// Upstream `deferredRestore`: a muted or parked restore's notice, delivered on rearm.
+    pub deferred_restore: Option<DeferredRestore>,
     pub(crate) reservation: Option<crate::manager::CapacityReservation>,
 }
 
@@ -51,6 +63,7 @@ pub fn new_file_record(input: NewFileRecordInput) -> FileMonitorRecord {
         checkpoint: initial,
         paused: false,
         settled: false,
+        deferred_restore: None,
         reservation: None,
     }
 }

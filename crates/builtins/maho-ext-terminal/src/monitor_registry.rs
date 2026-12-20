@@ -210,6 +210,15 @@ fn now_ms() -> f64 {
         .as_secs_f64()
         * 1000.0
 }
+/// What one blocking file check pass reports to its watch task: the events to emit, whether the
+/// watch settled (and with which summary), and a deferred restore notice delivered this pass.
+struct FileCheckPass {
+    events: Vec<MonitorEvent>,
+    settled: bool,
+    summary: Option<String>,
+    delivered: bool,
+    on_delivered: Option<crate::file_monitor_record::OnDelivered>,
+}
 impl MonitorRegistry {
     pub fn new(emit: impl Fn(MonitorEvent) + Send + Sync + 'static) -> Self {
         Self::new_with_ended(emit, |_| {})
@@ -386,6 +395,7 @@ impl MonitorRegistry {
             (timeout_ms, false),
             monitor_id,
             approved_parent,
+            false,
         )
     }
     pub fn register_persistent_file(
@@ -410,6 +420,7 @@ impl MonitorRegistry {
             (crate::shared::DURABLE_MONITOR_EXPIRY_MS, true),
             None,
             approved_parent,
+            false,
         )
     }
     pub fn restore_persistent_file(
@@ -442,6 +453,7 @@ impl MonitorRegistry {
             lifetime,
             Some(&monitor.monitor_id),
             monitor.approved_parent.as_deref().map(std::path::Path::new),
+            monitor.delivery_paused,
         )?;
         if let Some(snapshot) = self
             .file_snapshots
@@ -459,6 +471,9 @@ impl MonitorRegistry {
         self.publish_state();
         Ok(registered)
     }
+    /// `registerFile`'s lifetime half: the watch's deadline, its stable id, the approved parent it
+    /// must still resolve to, and whether it starts muted (a persisted mute).
+    #[allow(clippy::too_many_arguments)]
     fn register_file_lifetime(
         &mut self,
         description: &str,
@@ -467,6 +482,7 @@ impl MonitorRegistry {
         lifetime: (u64, bool),
         monitor_id: Option<&str>,
         approved_parent: Option<&std::path::Path>,
+        paused: bool,
     ) -> std::io::Result<(String, String)> {
         if self.disposed {
             return Err(std::io::Error::other(
@@ -495,6 +511,7 @@ impl MonitorRegistry {
             lifetime,
             monitor_id,
             None,
+            paused,
         )
     }
     /// Opens a guarded file registration (upstream `registerFile` up to `proveWatchTarget`): the
@@ -545,7 +562,7 @@ impl MonitorRegistry {
             }
         };
         let reservation = self.registrations.finish(pending, true);
-        self.adopt_file(proven, lifetime, monitor_id, reservation)
+        self.adopt_file(proven, lifetime, monitor_id, reservation, false)
     }
     /// `registerFile` end to end: reserve, prove under the registration deadline without holding
     /// the registry lock across a filesystem step, then adopt the watch.
@@ -574,6 +591,7 @@ impl MonitorRegistry {
         lifetime: (u64, bool),
         monitor_id: Option<&str>,
         reservation: Option<crate::manager::CapacityReservation>,
+        paused: bool,
     ) -> std::io::Result<(String, String)> {
         let crate::file_monitor_source::ProvenFileWatch {
             mut record,
@@ -589,6 +607,7 @@ impl MonitorRegistry {
         let description = description.as_str();
         record.id = id.clone();
         record.reservation = reservation;
+        record.paused = paused;
         let file = std::sync::Arc::new(std::sync::Mutex::new(record));
         let checker = file.clone();
         let emit = self.emit.clone();
@@ -601,6 +620,7 @@ impl MonitorRegistry {
                 id: id.clone(),
                 monitor_id: Some(monitor_id.clone()),
                 description: description.to_owned(),
+                paused,
                 started_at_ms: now_ms(),
                 persistent: Some(persistent),
                 deadline_ms: (!persistent).then_some(now_ms() + timeout_ms as f64),
@@ -650,8 +670,10 @@ impl MonitorRegistry {
                 if paused && !timed_out && watcher_error.is_none() {
                     continue;
                 }
-                let Ok((events, settled, summary)) = tokio::task::spawn_blocking(move || {
+                let Ok(pass) = tokio::task::spawn_blocking(move || {
                     let mut summary = None;
+                    let mut delivered = false;
+                    let mut on_delivered = None;
                     let mut file = blocking.lock().expect("file monitor");
                     let events: Vec<MonitorEvent> = if let Some(error) = watcher_error {
                         let events: Vec<MonitorEvent> = file.stop(&error).into_iter().collect();
@@ -670,23 +692,52 @@ impl MonitorRegistry {
                             .into_iter()
                             .collect()
                     } else {
+                        // Upstream `#checkFile`: a deferred restore notice runs first, once the
+                        // record is live, unpaused and unparked, before this pass checks the file.
+                        let mut events = Vec::new();
+                        if let Some(deferred) = file.deferred_restore.take() {
+                            delivered = true;
+                            on_delivered = deferred.on_delivered;
+                            events.push(MonitorEvent::Line {
+                                id: file.id.clone(),
+                                description: file.description.clone(),
+                                line: deferred.line,
+                                human_input: false,
+                            });
+                        }
                         match file.check() {
-                            Ok(events) => events,
+                            Ok(more) => events.extend(more),
                             Err(error) => {
                                 summary = Some(format!("watcher error: {error}"));
-                                file.stop(summary.as_deref().unwrap_or("watcher error"))
-                                    .into_iter()
-                                    .collect()
+                                events.extend(
+                                    file.stop(summary.as_deref().unwrap_or("watcher error")),
+                                );
                             }
                         }
+                        events
                     };
-                    (events, file.settled, summary)
+                    FileCheckPass {
+                        events,
+                        settled: file.settled,
+                        summary,
+                        delivered,
+                        on_delivered,
+                    }
                 })
                 .await
                 else {
                     return;
                 };
-                if settled {
+                if pass.delivered
+                    && let Some(snapshot) = snapshots
+                        .lock()
+                        .expect("file snapshots")
+                        .get_mut(&runtime_id)
+                {
+                    snapshot.fire_count = Some(snapshot.fire_count.unwrap_or(0) + 1);
+                    snapshot.last_fired_at_ms = Some(now_ms());
+                }
+                if pass.settled {
                     let snapshot = snapshots
                         .lock()
                         .expect("file snapshots")
@@ -695,17 +746,20 @@ impl MonitorRegistry {
                         emit_ended(
                             &ended,
                             &snapshot,
-                            file_settle_reason(summary.as_deref().unwrap_or("")),
+                            file_settle_reason(pass.summary.as_deref().unwrap_or("")),
                             None,
                             now_ms(),
                         );
                     }
                 }
                 publish_snapshot(&records, &snapshots, &rpc_slot, &transitions);
-                for event in events {
+                for event in pass.events {
                     emit(event);
                 }
-                if settled {
+                if let Some(done) = pass.on_delivered {
+                    done();
+                }
+                if pass.settled {
                     return;
                 }
             }
@@ -859,33 +913,48 @@ impl MonitorRegistry {
         }
         self.publish_state();
     }
-    pub fn emit_file_line(&self, id: &str, line: String) -> bool {
+    pub fn emit_file_line(
+        &self,
+        id: &str,
+        line: String,
+        on_delivered: Option<crate::file_monitor_record::OnDelivered>,
+    ) -> bool {
         let Some((file, _)) = self.files.get(id) else {
             return false;
         };
-        let event = {
-            let file = file.lock().expect("file monitor");
-            if file.settled {
-                return false;
-            }
-            MonitorEvent::Line {
-                id: file.id.clone(),
-                description: file.description.clone(),
-                line,
-                human_input: false,
-            }
+        let mut file = file.lock().expect("file monitor");
+        if file.settled {
+            return false;
+        }
+        // Upstream `emitFileLine`: a paused or parked record stores the notice for delivery on
+        // rearm instead of emitting it now; the checkpoint callback waits with it.
+        if file.paused || *self.parked.borrow() {
+            file.deferred_restore =
+                Some(crate::file_monitor_record::DeferredRestore { line, on_delivered });
+            return true;
+        }
+        let event = MonitorEvent::Line {
+            id: file.id.clone(),
+            description: file.description.clone(),
+            line,
+            human_input: false,
         };
+        let file_id = file.id.clone();
+        drop(file);
         if let Some(snapshot) = self
             .file_snapshots
             .lock()
             .expect("file snapshots")
-            .get_mut(id)
+            .get_mut(&file_id)
         {
             snapshot.fire_count = Some(snapshot.fire_count.unwrap_or(0) + 1);
             snapshot.last_fired_at_ms = Some(now_ms());
         }
         self.publish_state();
         (self.emit)(event);
+        if let Some(done) = on_delivered {
+            done();
+        }
         true
     }
     pub fn snapshot(&self) -> Vec<MonitorSnapshotEntry> {
@@ -947,6 +1016,7 @@ impl MonitorRegistry {
         });
         let mut resumed = vec![];
         let mut pending_events = vec![];
+        let mut pending_callbacks: Vec<crate::file_monitor_record::OnDelivered> = vec![];
         for id in ids {
             if let Some(dropped) = records.get_mut(&id).and_then(CommandMonitor::resume) {
                 resumed.push((id, dropped));
@@ -957,36 +1027,62 @@ impl MonitorRegistry {
                 continue;
             }
             if let Some((file, _)) = self.files.get(&id) {
-                let (events, settled) = {
+                let (events, settled, deferred, on_delivered) = {
                     let mut file = file.lock().expect("file monitor");
                     if !file.paused || file.settled {
                         continue;
                     }
                     file.paused = false;
-                    let events = file.check().unwrap_or_else(|error| {
+                    // Upstream `#checkFile` on resume: a deferred restore notice goes out before
+                    // the check events, and its checkpoint callback runs after delivery.
+                    let mut events = Vec::new();
+                    let mut on_delivered = None;
+                    if !*self.parked.borrow()
+                        && let Some(deferred_restore) = file.deferred_restore.take()
+                    {
+                        events.push(MonitorEvent::Line {
+                            id: file.id.clone(),
+                            description: file.description.clone(),
+                            line: deferred_restore.line,
+                            human_input: false,
+                        });
+                        on_delivered = deferred_restore.on_delivered;
+                    }
+                    let check_events = file.check().unwrap_or_else(|error| {
                         file.stop(&format!("watcher error: {error}"))
                             .into_iter()
                             .collect()
                     });
-                    (events, file.settled)
+                    events.extend(check_events);
+                    (events, file.settled, on_delivered.is_some(), on_delivered)
                 };
                 let mut snapshots = self.file_snapshots.lock().expect("file snapshots");
                 if settled {
                     snapshots.shift_remove(&id);
                 } else if let Some(snapshot) = snapshots.get_mut(&id) {
                     snapshot.paused = false;
+                    if deferred {
+                        snapshot.fire_count = Some(snapshot.fire_count.unwrap_or(0) + 1);
+                        snapshot.last_fired_at_ms = Some(now_ms());
+                    }
                     if let Some(window) = &mut snapshot.fire_window {
                         window.count = 0;
                     }
                 }
                 resumed.push((id, 0));
                 pending_events.extend(events);
+                if let Some(done) = on_delivered {
+                    pending_callbacks.push(done);
+                }
             }
         }
         drop(records);
         self.publish_state();
         for event in pending_events {
             (self.emit)(event);
+        }
+        for done in pending_callbacks {
+            done();
         }
         resumed
     }

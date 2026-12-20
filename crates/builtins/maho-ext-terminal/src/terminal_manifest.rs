@@ -24,6 +24,11 @@ pub fn create_terminal_manifest_store(
         }),
     })
 }
+/// `scheduleCheckpoint` for a restored file watch: the checkpoint a deferred notice writes once it
+/// has been delivered.
+pub type FileCheckpointSink =
+    std::sync::Arc<dyn Fn(&str, TerminalManifestCheckpoint) + Send + Sync>;
+
 pub struct TerminalManifestWriter {
     pub store: SidecarStore,
     session_id: String,
@@ -32,6 +37,9 @@ pub struct TerminalManifestWriter {
     pending: BTreeMap<String, TerminalManifestCheckpoint>,
     /// Shared so a live rpc watch can checkpoint without the writer lock (`rpc_checkpoint_sink`).
     pending_rpc: std::sync::Arc<std::sync::Mutex<BTreeMap<String, TerminalManifestRpcCheckpoint>>>,
+    /// Shared so a restored file watch can write its checkpoint when its deferred notice delivers.
+    pending_file_sink:
+        std::sync::Arc<std::sync::Mutex<BTreeMap<String, TerminalManifestCheckpoint>>>,
     pub persist_failure: Option<SidecarError>,
     /// Told after `persist_failure` is set, so durability already reported to the host can be withdrawn.
     pub on_persist_failure: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -65,6 +73,7 @@ impl TerminalManifestWriter {
             backgrounds: IndexMap::new(),
             pending: BTreeMap::new(),
             pending_rpc: Default::default(),
+            pending_file_sink: Default::default(),
             persist_failure: None,
             on_persist_failure: None,
             rpc_agent_dir: None,
@@ -453,7 +462,7 @@ impl TerminalManifestWriter {
                         &monitor,
                         registry,
                         manager,
-                        None,
+                        Some(&mut *self),
                         now,
                         remaining_ms,
                     )
@@ -469,9 +478,13 @@ impl TerminalManifestWriter {
                         |_, runtime, record| registry.register(runtime, record),
                     )
                 }
-                MonitorDurabilityClass::CheckpointedFile => {
-                    crate::durable_file::restore_file(&monitor, registry, manager, None, now)
-                }
+                MonitorDurabilityClass::CheckpointedFile => crate::durable_file::restore_file(
+                    &monitor,
+                    registry,
+                    manager,
+                    Some(&mut *self),
+                    now,
+                ),
             };
             match outcome {
                 RestoreOutcome::Restored => digest.restored += 1,
@@ -494,11 +507,6 @@ impl TerminalManifestWriter {
                 }
                 self.adopt_restored(adopted);
                 registry.adopt_fire_window(&monitor.monitor_id, &monitor.fire_window);
-                if let Some(id) = manager.resolve_id(&monitor.monitor_id)
-                    && let Some(checkpoint) = registry.file_checkpoint(&id)
-                {
-                    self.schedule_checkpoint(&monitor.monitor_id, checkpoint);
-                }
             }
         }
         digest.lost += state.background_sessions.len();
@@ -527,9 +535,6 @@ impl TerminalManifestWriter {
             tokio::spawn(start);
             Ok(id)
         };
-        let mut pause = |ids: &[String]| {
-            registry.pause(ids);
-        };
         let mut bind = |monitor_id: &str, runtime_id: &str| {
             manager.bind_monitor_id(monitor_id, runtime_id);
         };
@@ -538,7 +543,6 @@ impl TerminalManifestWriter {
             remaining_ms,
             crate::durable_rpc::CheckpointedRpcRestoreDeps {
                 arm: &mut arm,
-                pause: &mut pause,
                 writer: Some(self.rpc_checkpoint_sink()),
                 bind_monitor_id: Some(&mut bind),
                 session_id: Some(self.session_id.clone()),
@@ -603,6 +607,17 @@ impl TerminalManifestWriter {
                 .insert(id.to_owned(), checkpoint);
         })
     }
+    /// Upstream file restore's `checkpoint` callback: a restored file watch writes its checkpoint
+    /// when its deferred detached-change notice is delivered (or at once when there is no change).
+    pub fn file_checkpoint_sink(&self) -> FileCheckpointSink {
+        let pending = self.pending_file_sink.clone();
+        std::sync::Arc::new(move |id, checkpoint| {
+            pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id.to_owned(), checkpoint);
+        })
+    }
     fn take_pending_rpc(&self) -> BTreeMap<String, TerminalManifestRpcCheckpoint> {
         std::mem::take(
             &mut self
@@ -611,8 +626,21 @@ impl TerminalManifestWriter {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
     }
+    fn take_pending_file_sink(&self) -> BTreeMap<String, TerminalManifestCheckpoint> {
+        std::mem::take(
+            &mut self
+                .pending_file_sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
     fn absorb_pending(&mut self) {
         for (id, checkpoint) in std::mem::take(&mut self.pending) {
+            if let Some(entry) = self.entries.get_mut(&id) {
+                entry.last_checkpoint = Some(checkpoint);
+            }
+        }
+        for (id, checkpoint) in self.take_pending_file_sink() {
             if let Some(entry) = self.entries.get_mut(&id) {
                 entry.last_checkpoint = Some(checkpoint);
             }
@@ -629,7 +657,12 @@ impl TerminalManifestWriter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_empty();
-        if !self.pending.is_empty() || rpc_pending {
+        let file_sink_pending = !self
+            .pending_file_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        if !self.pending.is_empty() || rpc_pending || file_sink_pending {
             self.absorb_pending();
             self.persist(now).await;
         }
@@ -789,6 +822,99 @@ mod tests {
         )
         .unwrap();
         assert_eq!(persisted.monitors[0].last_checkpoint, Some(checkpoint));
+        registry.dispose();
+        manager.teardown().unwrap();
+    }
+    /// terminal-durable-file.test.ts: a detached change found while muted keeps the old checkpoint
+    /// through two restarts; the notice is held until the watch is rearmed and unparked, then the
+    /// checkpoint writes once with the delivered notice.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_muted_detached_change_survives_two_restarts_and_reports_once_on_rearm() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.txt");
+        let mut writer = TerminalManifestWriter::new(dir.path(), "s");
+        writer
+            .record_register(
+                MonitorRegistration {
+                    monitor_id: "mon_saved".to_owned(),
+                    spec: MonitorSpec::File {
+                        description: "watch".to_owned(),
+                        path: "late.txt".to_owned(),
+                        event: FileEvent::Create,
+                        timeout_ms: 300_000.0,
+                        cwd: dir.path().to_string_lossy().into_owned(),
+                        approved_parent: None,
+                        persistent: true,
+                    },
+                },
+                10.0,
+            )
+            .await;
+        writer.entries.get_mut("mon_saved").unwrap().delivery_paused = true;
+        let absent = crate::durable_file::file_checkpoint(&path).unwrap();
+        assert!(!absent.present);
+        writer.schedule_checkpoint("mon_saved", absent);
+        writer.record_shutdown(20.0).await;
+        std::fs::write(&path, b"landed").unwrap();
+
+        // First muted restart: the change is detected but neither delivered nor checkpointed.
+        let mut first = TerminalManifestWriter::new(dir.path(), "s");
+        let mut manager = crate::manager::TerminalManager::default();
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut registry = crate::monitor_registry::MonitorRegistry::new(move |event| {
+            sender.send(event).unwrap();
+        });
+        let digest = first.restore_live(&mut manager, &mut registry, 30.0).await;
+        assert_eq!(digest.muted, 1, "{digest:?}");
+        assert!(registry.snapshot()[0].paused);
+        assert!(events.try_recv().is_err());
+        first.record_shutdown(40.0).await;
+        registry.dispose();
+        manager.teardown().unwrap();
+
+        // Second muted restart: the old checkpoint still rediscovers the same change.
+        let mut second = TerminalManifestWriter::new(dir.path(), "s");
+        let mut manager = crate::manager::TerminalManager::default();
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut registry = crate::monitor_registry::MonitorRegistry::new(move |event| {
+            sender.send(event).unwrap();
+        });
+        let digest = second.restore_live(&mut manager, &mut registry, 50.0).await;
+        assert_eq!(digest.muted, 1, "{digest:?}");
+        assert!(events.try_recv().is_err());
+        let id = registry.snapshot()[0].id.clone();
+
+        // Parked rearm does not deliver; unpark releases the deferred notice.
+        registry.park();
+        assert_eq!(
+            registry.resume(Some(std::slice::from_ref(&id))),
+            vec![(id.clone(), 0)]
+        );
+        assert!(events.try_recv().is_err());
+        registry.unpark();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .expect("deferred notice")
+            .expect("event");
+        assert!(
+            matches!(event, crate::monitor_registry::MonitorEvent::Line { line, .. }
+                if line == format!("changed while detached: created {}", path.display())),
+            "{event:?}"
+        );
+        second.flush(60.0).await;
+        let persisted = crate::restore::parse_terminal_manifest(
+            &second.store.read().await.unwrap().unwrap(),
+            "s",
+        )
+        .unwrap();
+        assert!(
+            persisted.monitors[0]
+                .last_checkpoint
+                .as_ref()
+                .is_some_and(|checkpoint| checkpoint.present),
+            "checkpoint should advance only after delivery"
+        );
         registry.dispose();
         manager.teardown().unwrap();
     }
