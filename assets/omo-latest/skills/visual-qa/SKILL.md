@@ -60,9 +60,9 @@ or from a shell:
 bun <frontend skill dir>/scripts/detect/cli.ts --reflow --json <url>
 ```
 
-What it inspects is the page as the browser painted it, never the source files: contrast measured against the background that is really painted behind the text; the type scale and the order of headings; overflow at every width from 320 to 1440 px with an unbroken stress string injected; and decoration and copy tells.
+What it inspects is the page as the browser painted it, never the source files: contrast measured against the background that is really painted behind the text; the type scale and the order of headings; overflow at every width from 320 to 1440 px with an unbroken stress string injected; hover and focus layout shifts (`hover-layout-shift`); and decoration and copy tells.
 
-Every error or warning is a FAIL on the matching checklist item before any reviewer sees the page: contrast maps to E2, type scale to B8, layout to A9 or A13, surfaces and scaffolds to F8/F9, wrapping to C4. Fix the source and run it again. Keep the JSON output beside the captures and paste it into both reviewer prompts as evidence. Advisories are not FAILs; carry them into the verdict as taste findings.
+Every error or warning is a FAIL on the matching checklist item before any reviewer sees the page: contrast maps to E2, type scale to B8, layout to A9 or A13, state stability under hover and focus to G2/H5, surfaces and scaffolds to F8/F9, wrapping to C4. Fix the source and run it again. Keep the JSON output beside the captures and paste it into both reviewer prompts as evidence. Advisories are not FAILs; carry them into the verdict as taste findings.
 
 ### Capture hygiene - validate before dispatching reviewers
 
@@ -302,7 +302,7 @@ Items A13, B8, E7, F8 and F9 adapt Impeccable's craft-floor reference (Apache-2.
 - H2 Loading shows something at once (placeholder or skeleton); a spinner only for waits past about one second, with a short specific description; an indicator that stops moving is a FAIL.
 - H3 Failure is reported next to the object with its cause; success is shown by the changed state; a toast only for outcomes not visible in place; no alert for routine or undoable actions and none at launch.
 - H4 Alerts: the title states the situation, the message is at most two short sentences, buttons are outcome verbs (not "OK"), Cancel is present whenever a destructive option exists, the destructive option is styled so, and the alert never scrolls.
-- H5 Every control shows hover (pointer), pressed, focused and disabled states; disabled is dimmed but legible; a toggle's on and off differ by more than colour.
+- H5 Every control shows hover (pointer), pressed, focused and disabled states; disabled is dimmed but legible; a toggle's on and off differ by more than colour; hovering or focusing a control never changes its layout box or shifts neighbours (`hover-layout-shift`: keep border width reserved at rest, never mutate padding, margin, font-weight, font-size, or letter-spacing on hover/focus).
 - H6 Sheets and modals: one at a time; always a visible way out (Cancel or Back beside Done); a grabber on resizable sheets; unsaved changes are confirmed before dismissal.
 - H7 Long operations are cancellable when safe; a cancel with consequences warns first.
 - H8 Permission and consent requests appear in context, not at launch unless core; a pre-prompt screen has one button that opens the system prompt and no exit that dodges it; the purpose text says what the data is for.

@@ -110,7 +110,7 @@ impl Account {
 }
 
 /// The account from a roster alone, no listing read: what a resolution on this device's own book needs.
-pub fn roster_account(here: Option<String>, roster: Option<Vec<AccountDevice>>) -> Account {
+fn roster_account(here: Option<String>, roster: Option<Vec<AccountDevice>>) -> Account {
     let online = device_rows(roster.as_deref().unwrap_or(&[]));
     Account {
         here,
