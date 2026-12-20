@@ -28,8 +28,8 @@ use super::engine::{GatewayResolution, GatewayResolve, resolve_from_entries};
 use super::host_view::ThreadHost;
 use super::live_surface::{LiveThreadSurface, LiveThreadSurfaceOptions, SharedEnumeration};
 use super::registration::{
-    ControlEndpoint, SessionActivity, SessionControlActionsPort, register_control_endpoint,
-    session_runtime_port, waits_for_answer,
+    ControlEndpoint, SessionActivity, SessionControlActionsPort, control_endpoint_reachable,
+    host_socket_of, register_control_endpoint, session_runtime_port, waits_for_answer,
 };
 use super::store::{GatewayStoreOptions, create_gateway_store};
 use super::store_api::GatewayStoreApi;
@@ -174,6 +174,9 @@ impl Extension for NativeThreadComponent {
         let questions: Arc<Mutex<BTreeSet<String>>> = Arc::default();
         let runtime = api.runtime.clone();
         let host = self.host.clone();
+        // The host's public socket, as the extension profile's session context names it (upstream `hostSocketOf(pi)`):
+        // an RPC session reaches its registrar only through it, so a session without one serves no endpoint.
+        let host_socket = host_socket_of(&api.profile.session_context).map(str::to_owned);
         let start_active = active.clone();
         let start_questions = questions.clone();
         api.on(
@@ -183,6 +186,7 @@ impl Extension for NativeThreadComponent {
                 let host = host.clone();
                 let active = start_active.clone();
                 let questions = start_questions.clone();
+                let reachable = control_endpoint_reachable(ctx.mode, host_socket.as_deref());
                 Box::pin(async move {
                     // The process's wake starts at the session start (upstream `pi.on("session_start", () =>
                     // startWake(eventCtx))`), before the component's own store: one carrier per agent directory, and
@@ -328,7 +332,7 @@ impl Extension for NativeThreadComponent {
                         },
                     );
                     release(previous).await;
-                    if let Some(control) = control {
+                    if let Some(control) = control.filter(|_| reachable) {
                         let agent_dir = ctx.agent_dir.clone();
                         // Off the session_start path, as upstream registers: the engine may run a pass while it
                         // registers, and that pass must not wait on this handler.
