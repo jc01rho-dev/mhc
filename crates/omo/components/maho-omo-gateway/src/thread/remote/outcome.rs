@@ -327,6 +327,77 @@ pub fn undispatched(failure: &ThreadToolFailure) -> bool {
         })
 }
 
+// The refusals that mean the other side runs a build without the record (senpi#6240): the device service refuses a record
+// the engine's method classes do not name before it leaves the device (`method_unclassified`), senpi's delegated
+// connection refuses an unclassified type (`delegation_unclassified`), and an older engine refuses an unknown command.
+const ENGINE_LACKS_RECORD: [&str; 6] = [
+    "method_unclassified",
+    "delegation_unclassified",
+    "unknown_command",
+    "engine_capability_missing",
+    "unsupported_command",
+    "method_unknown",
+];
+
+/// Whether `reason` says the other device's engine has no such record, as an older build answers (`engineLacksRecord`).
+pub fn engine_lacks_record(reason: &str) -> bool {
+    ENGINE_LACKS_RECORD.contains(&reason) || reason.starts_with("Unknown command")
+}
+
+// #15887: the device service's own answers for a record or a type it does not take. With the reasons above, the only
+// refusals an omo update can change; every other reason the device sent is answered as its own refusal.
+const SERVICE_LACKS_RECORD: [&str; 2] = ["unsupported", "unknown_type"];
+
+// #15887: the engine's typed refusals of a prompt whose session's provider cannot authenticate on that device (a missing
+// key or an expired login it could not refresh, as senpi-task's start-failure-cause reads them). Nothing ran there.
+const NO_CREDENTIALS: [&str; 2] = [
+    "provider_credentials_missing",
+    "provider_credentials_expired",
+];
+
+/// Whether `reason` is the engine's refusal of a prompt whose session has no model credential on that device (#15887).
+pub fn no_credentials(reason: &str) -> bool {
+    NO_CREDENTIALS.contains(&reason)
+}
+
+/// `relay.engine_no_credentials` (#15887): nothing ran there; the remedy is a provider sign-in on that device.
+pub fn engine_no_credentials_failure(device: &str, reason: &str) -> ThreadToolFailure {
+    thread_tool_failure(
+        "prompt_not_started",
+        format!(
+            "Device {device} refused the command ({reason}): the session there has no model credential it can use, so nothing ran."
+        ),
+        format!(
+            "Sign in to a model provider on device {device}, or set that session's model to one whose provider is signed in there, then send again; or address another thread."
+        ),
+        Some(json!({ "device": device, "reason": reason, "remedy": "provider_sign_in" })),
+    )
+}
+
+/// An engine refusal of a command no earlier rule named, by what its reason names (#15887): a missing provider
+/// credential there (`relay.engine_no_credentials`), an older build there (`relay.engine_outdated`, the only answer that
+/// says to update omo), or that device's own refusal (`relay.engine_refused`). `raw_reason` is compared as received;
+/// `reason` is its escaped form, the one printed.
+fn engine_refusal(device: &str, raw_reason: &str, reason: &str) -> ThreadToolFailure {
+    if no_credentials(raw_reason) {
+        return engine_no_credentials_failure(device, reason);
+    }
+    if engine_lacks_record(raw_reason) || SERVICE_LACKS_RECORD.contains(&raw_reason) {
+        return thread_tool_failure(
+            "unsupported",
+            format!("Device {device} refused the command ({reason})."),
+            "Update omo on that device, or address a thread on this device.",
+            Some(json!({ "device": device, "reason": reason, "remedy": "update_omo" })),
+        );
+    }
+    thread_tool_failure(
+        "unsupported",
+        format!("Device {device} refused the command ({reason})."),
+        format!("Act on that reason on device {device}, or address another thread."),
+        Some(json!({ "device": device, "reason": reason })),
+    )
+}
+
 /// Maps a [`RemoteCommandOutcome`] failure (`Refused` / `Uncertain`) into a [`ThreadToolFailure`], escaping any
 /// free-form reason text from the other device (#13304, `thread/remote/outcome.ts` `outcomeFailure`).
 pub fn relay_outcome_failure(
@@ -451,12 +522,7 @@ pub fn relay_outcome_failure(
             "Read it on that device, or ask that thread for a summary with thread_send (tool.thread_send() in an eval cell).",
             Some(json!({ "device": device, "reason": reason })),
         )),
-        _ => Box::new(thread_tool_failure(
-            "unsupported",
-            format!("Device {device} refused the command ({reason})."),
-            "Update omo on that device, or address a thread on this device.",
-            Some(json!({ "device": device, "reason": reason })),
-        )),
+        _ => Box::new(engine_refusal(device, raw_reason, &reason)),
     }
 }
 
@@ -593,6 +659,11 @@ pub fn outcome_failure(
                 "Break the cycle or start a new task instead of forwarding again.",
                 Some(json!({ "device": device, "reason": reason })),
             ),
+            // #15887: the session there has no model credential: nothing ran, and the remedy is a sign-in there.
+            r if no_credentials(r) => json!({
+                "kind": "error",
+                "error": engine_no_credentials_failure(device, &escape_for_display(r)),
+            }),
             "message_too_long" | "record_too_large" => remote_failure(
                 "message_too_large",
                 format!("The message exceeded device {device}'s limit ({reason})."),
@@ -1086,6 +1157,146 @@ mod tests {
             reason: "unsupported".to_owned(),
             detail: Some("attach_required".to_owned()),
         }));
+    }
+
+    fn refused_for(reason: &str) -> RemoteCommandOutcome {
+        RemoteCommandOutcome::Refused {
+            reason: reason.to_owned(),
+            detail: None,
+        }
+    }
+
+    // outcome.test.ts (#15887): only a reason that names an older build there carries the update remedy; any other is
+    // that device's refusal.
+    #[test]
+    fn a_refusal_that_names_an_older_build_is_unsupported_with_the_update_remedy() {
+        for reason in ["method_unclassified", "unknown_type", "unsupported"] {
+            let failure = relay_outcome_failure(&refused_for(reason), "b");
+            assert_eq!(failure.code.as_str(), "unsupported", "{reason}");
+            assert_eq!(
+                failure.details,
+                Some(json!({ "device": "b", "reason": reason, "remedy": "update_omo" })),
+                "{reason}"
+            );
+        }
+        let bare = relay_outcome_failure(&capability_missing(None), "b");
+        assert_eq!(bare.code.as_str(), "unsupported");
+        assert_eq!(
+            bare.details.as_ref().and_then(|d| d.get("remedy")),
+            Some(&json!("update_omo"))
+        );
+    }
+
+    #[test]
+    fn a_refusal_reason_this_device_does_not_know_names_the_reason_with_no_update_remedy() {
+        let failure = relay_outcome_failure(&refused_for("admission_paused"), "b");
+        assert_eq!(failure.code.as_str(), "unsupported");
+        assert_eq!(
+            failure.details,
+            Some(json!({ "device": "b", "reason": "admission_paused" }))
+        );
+    }
+
+    #[test]
+    fn engine_lacks_record_reads_the_older_build_reasons() {
+        for reason in [
+            "method_unclassified",
+            "delegation_unclassified",
+            "unknown_command",
+            "engine_capability_missing",
+            "unsupported_command",
+            "method_unknown",
+            "Unknown command: admit_external_message",
+        ] {
+            assert!(engine_lacks_record(reason), "{reason}");
+        }
+        for reason in [
+            "unsupported",
+            "unknown_type",
+            "admission_paused",
+            "provider_credentials_missing",
+        ] {
+            assert!(!engine_lacks_record(reason), "{reason}");
+        }
+    }
+
+    // refusal-texts.golden.test.ts (#15887): the three answers, byte for byte.
+    #[test]
+    fn the_engine_refusal_answers_render_their_golden_text() {
+        let goldens = [
+            (
+                "method_unclassified",
+                "unsupported",
+                "Device dev-b refused the command (method_unclassified).",
+                "Update omo on that device, or address a thread on this device.",
+            ),
+            (
+                "provider_credentials_missing",
+                "prompt_not_started",
+                "Device dev-b refused the command (provider_credentials_missing): the session there has no model credential it can use, so nothing ran.",
+                "Sign in to a model provider on device dev-b, or set that session's model to one whose provider is signed in there, then send again; or address another thread.",
+            ),
+            (
+                "x-reason",
+                "unsupported",
+                "Device dev-b refused the command (x-reason).",
+                "Act on that reason on device dev-b, or address another thread.",
+            ),
+        ];
+        for (reason, code, message, next_action) in goldens {
+            let failure = relay_outcome_failure(&refused_for(reason), "dev-b");
+            assert_eq!(failure.code.as_str(), code, "{reason}");
+            assert_eq!(failure.message, message, "{reason}");
+            assert_eq!(failure.next_action, next_action, "{reason}");
+        }
+    }
+
+    // relay-transport.test.ts (#15887): b's engine refuses the admission for a reason that is not a version gap. A
+    // session with no model credential there is answered with the sign-in remedy, any other reason as b's own refusal;
+    // neither carries the update remedy.
+    #[test]
+    fn an_admission_refused_for_a_reason_that_is_not_a_version_gap_never_says_update() {
+        for (reason, code, remedy) in [
+            (
+                "provider_credentials_missing",
+                "prompt_not_started",
+                Some("provider_sign_in"),
+            ),
+            (
+                "provider_credentials_expired",
+                "prompt_not_started",
+                Some("provider_sign_in"),
+            ),
+            ("admission_paused", "unsupported", None),
+        ] {
+            let failure = relay_outcome_failure(&refused_for(reason), "b");
+            assert_eq!(failure.code.as_str(), code, "{reason}");
+            let details = failure.details.clone().expect("details");
+            assert_eq!(details["device"], "b", "{reason}");
+            assert_eq!(details["reason"], reason, "{reason}");
+            assert_eq!(
+                details.get("remedy").and_then(Value::as_str),
+                remedy,
+                "{reason}"
+            );
+
+            // The device service send path answers the same for a missing credential.
+            if remedy.is_some() {
+                let sent = result_of(
+                    &addr(),
+                    "b",
+                    &refused(reason, None),
+                    "prompt",
+                    "start",
+                    None,
+                );
+                assert_eq!(sent["error"]["code"], "prompt_not_started", "{sent}");
+                assert_eq!(
+                    sent["error"]["details"],
+                    json!({ "device": "b", "reason": reason, "remedy": "provider_sign_in" })
+                );
+            }
+        }
     }
 
     #[test]
