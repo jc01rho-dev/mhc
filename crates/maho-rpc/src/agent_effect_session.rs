@@ -98,7 +98,7 @@ fn queued_change_status(change: QueuedInputChange) -> QueuedChangeStatus {
     }
 }
 
-fn abort_source_name(source: AbortSource) -> &'static str {
+pub(crate) fn abort_source_name(source: AbortSource) -> &'static str {
     match source {
         AbortSource::User => "user",
         AbortSource::System => "system",

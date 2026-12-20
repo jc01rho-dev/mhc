@@ -58,6 +58,9 @@ pub struct SessionCloseState {
     pub retain_on_disconnect: bool,
     pub reservation_key: Option<String>,
     pub writing: bool,
+    /// Set only when host shutdown won the close claim (senpi#6194); carried to the abort so
+    /// extensions attribute the interrupt to the system, not a user Stop.
+    pub close_cause: Option<maho_ext_api::HostShutdownCause>,
 }
 pub struct DurableSessionIdentity {
     pub state: RpcSessionState,
@@ -828,12 +831,14 @@ impl RpcSessionRegistry {
             .get(handle)
             .filter(|entry| entry.close.state == RpcSessionState::Closing)
             .ok_or_else(|| RpcSessionRegistryError::new("unknown_session", None, None))?;
+        let close_cause = entry.close.close_cause;
         let completion = if let Some(runtime) = &entry.runtime {
             Some(
                 crate::session_teardown::close_runtime_with_grace(
                     Arc::clone(runtime),
                     entry.scope.clone(),
                     grace_ms,
+                    close_cause,
                 )
                 .await,
             )

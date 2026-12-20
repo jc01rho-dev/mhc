@@ -443,6 +443,7 @@ async fn real_session_queue_commands_preserve_recovery_order() {
         Arc::new(runtime),
         scope.clone(),
         30000,
+        None,
     )
     .await
     {

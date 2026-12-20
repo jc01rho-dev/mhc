@@ -193,7 +193,13 @@ mod regression_tests {
         ctx.has_ui = false;
         ctx.session_manager = history.clone();
         let paused = runtime
-            .event(&maho_ext_api::ExtensionEvent::SessionAbort, &ctx)
+            .event(
+                &maho_ext_api::ExtensionEvent::SessionAbort {
+                    abort_source: None,
+                    abort_cause: None,
+                },
+                &ctx,
+            )
             .await
             .unwrap()
             .unwrap();

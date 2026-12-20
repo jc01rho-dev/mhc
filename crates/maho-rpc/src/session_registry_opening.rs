@@ -81,6 +81,7 @@ pub fn build_opening_entry(input: OpeningInput<'_>) -> OpeningEntry {
             retain_on_disconnect,
             reservation_key: session_path.clone(),
             writing: false,
+            close_cause: None,
         },
         identity: session_identity(&stored_profile),
         profile: stored_profile.clone(),

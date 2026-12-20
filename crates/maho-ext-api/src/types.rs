@@ -3989,7 +3989,12 @@ pub enum ExtensionEvent {
     /// `session_stop` (senpi#7084): every owner ends its work for good; the answers are the dispatch's
     /// outcome, not part of the event.
     SessionStop(SessionStopEvent),
-    SessionAbort,
+    /// An abort outside a running turn (retry backoff, compaction, queued continuation). A user
+    /// abort leaves `abort_source`/`abort_cause` absent; a host shutdown carries system provenance.
+    SessionAbort {
+        abort_source: Option<AbortSource>,
+        abort_cause: Option<HostShutdownCause>,
+    },
     SessionMoveExport {
         move_id: String,
         dir: PathBuf,
@@ -4172,7 +4177,7 @@ impl ExtensionEvent {
             Self::SessionCompactFailed { .. } => EventKind::SessionCompactFailed,
             Self::SessionShutdown(_) => EventKind::SessionShutdown,
             Self::SessionStop(_) => EventKind::SessionStop,
-            Self::SessionAbort => EventKind::SessionAbort,
+            Self::SessionAbort { .. } => EventKind::SessionAbort,
             Self::SessionMoveExport { .. } => EventKind::SessionMoveExport,
             Self::SessionMoveImport { .. } => EventKind::SessionMoveImport,
             Self::SessionHoldChanged { .. } => EventKind::SessionHoldChanged,
@@ -4224,6 +4229,15 @@ pub enum AbortSource {
     User,
     System,
     Provider,
+}
+
+/// senpi `HostShutdownCause` (`{ kind: "host_shutdown" }`): the RPC host stopped between turns,
+/// interrupting idle compaction or queued work. Extensions use it to avoid marking the
+/// interruption as a user Stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HostShutdownCause {
+    HostShutdown,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiPromptKind {
@@ -8030,7 +8044,10 @@ pub enum AgentSessionEvent {
     },
     AgentSettled,
     AgentIdle,
-    SessionAbort,
+    SessionAbort {
+        abort_source: Option<AbortSource>,
+        abort_cause: Option<HostShutdownCause>,
+    },
     ResumeCompactionRequired {
         projection: JsonValue,
         notice: String,

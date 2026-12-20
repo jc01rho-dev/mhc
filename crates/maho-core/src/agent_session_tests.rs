@@ -7876,7 +7876,7 @@ async fn aborting_pending_input_emits_session_abort_once() {
     assert_eq!(
         lock(&events)
             .iter()
-            .filter(|event| matches!(event, AgentSessionEvent::SessionAbort))
+            .filter(|event| matches!(event, AgentSessionEvent::SessionAbort { .. }))
             .count(),
         1
     );
@@ -7897,7 +7897,7 @@ async fn aborting_retry_backoff_emits_session_abort() {
     assert_eq!(
         lock(&events)
             .iter()
-            .filter(|event| matches!(event, AgentSessionEvent::SessionAbort))
+            .filter(|event| matches!(event, AgentSessionEvent::SessionAbort { .. }))
             .count(),
         1
     );
@@ -7917,10 +7917,46 @@ async fn aborting_idle_compaction_emits_session_abort() {
     assert_eq!(
         lock(&events)
             .iter()
-            .filter(|event| matches!(event, AgentSessionEvent::SessionAbort))
+            .filter(|event| matches!(event, AgentSessionEvent::SessionAbort { .. }))
             .count(),
         1
     );
+}
+
+// senpi#6194: a host stop interrupting idle compaction emits a system-attributed session_abort
+// carrying the host-shutdown cause, so goal/loop extensions do not treat it as a user Stop.
+#[tokio::test]
+async fn host_shutdown_abort_attributes_session_abort_to_system() {
+    let session = test_session();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        lock(&sink).push(event.clone());
+    }));
+    session.state().compaction_abort_controller =
+        Some(crate::compaction::lifecycle::CompactionAbortController::new());
+    session
+        .abort_with_cause(Some(maho_ext_api::HostShutdownCause::HostShutdown))
+        .await;
+    let abort_events: Vec<AgentSessionEvent> = lock(&events)
+        .iter()
+        .filter(|event| matches!(event, AgentSessionEvent::SessionAbort { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(abort_events.len(), 1, "exactly one session_abort");
+    match &abort_events[0] {
+        AgentSessionEvent::SessionAbort {
+            abort_source,
+            abort_cause,
+        } => {
+            assert_eq!(*abort_source, Some(maho_ext_api::AbortSource::System));
+            assert_eq!(
+                *abort_cause,
+                Some(maho_ext_api::HostShutdownCause::HostShutdown)
+            );
+        }
+        _ => unreachable!("filtered to SessionAbort"),
+    }
 }
 
 /// senpi#7985: a person's kept input runs once - however its Stop's release and the run's end race - and only for
@@ -20652,7 +20688,7 @@ async fn user_abort_joins_settling_boundary_and_is_delivered_once() {
     assert_eq!(
         lock(&events)
             .iter()
-            .filter(|event| matches!(event, AgentSessionEvent::SessionAbort))
+            .filter(|event| matches!(event, AgentSessionEvent::SessionAbort { .. }))
             .count(),
         1
     );
@@ -20685,7 +20721,7 @@ async fn settled_precedes_late_user_join_abort_and_inactive_settle_is_noop() {
     let _subscription = session.subscribe(Arc::new(move |event| {
         if matches!(
             event,
-            AgentSessionEvent::AgentSettled | AgentSessionEvent::SessionAbort
+            AgentSessionEvent::AgentSettled | AgentSessionEvent::SessionAbort { .. }
         ) {
             lock(&captured).push(event.clone());
         }
@@ -20696,7 +20732,7 @@ async fn settled_precedes_late_user_join_abort_and_inactive_settle_is_noop() {
     let events = lock(&events);
     assert_eq!(events.len(), 2);
     assert!(matches!(events[0], AgentSessionEvent::AgentSettled));
-    assert!(matches!(events[1], AgentSessionEvent::SessionAbort));
+    assert!(matches!(events[1], AgentSessionEvent::SessionAbort { .. }));
 }
 
 #[tokio::test]
@@ -24486,7 +24522,7 @@ async fn abort_cancels_prompt_stuck_in_before_agent_start_and_emits_session_abor
     let session_abort_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = session_abort_seen.clone();
     let _sub = session.subscribe(Arc::new(move |event| {
-        if matches!(event, AgentSessionEvent::SessionAbort) {
+        if matches!(event, AgentSessionEvent::SessionAbort { .. }) {
             seen.store(true, Ordering::SeqCst);
         }
     }));
@@ -27782,7 +27818,7 @@ async fn an_abandoned_preflight_never_starts_its_turn_or_writes_the_transcript()
     let session_abort_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = session_abort_seen.clone();
     let _sub = session.subscribe(Arc::new(move |event| {
-        if matches!(event, AgentSessionEvent::SessionAbort) {
+        if matches!(event, AgentSessionEvent::SessionAbort { .. }) {
             seen.store(true, Ordering::SeqCst);
         }
     }));

@@ -202,7 +202,13 @@ impl GoalExtension {
                         let reference = reference(context);
                         // Abort before clearing: the abort path may persist/refresh goal state.
                         runtime
-                            .event(&ExtensionEvent::SessionAbort, context)
+                            .event(
+                                &ExtensionEvent::SessionAbort {
+                                    abort_source: None,
+                                    abort_cause: None,
+                                },
+                                context,
+                            )
                             .await?;
                         let cleared = crate::store::clear_goal(&reference)
                             .await
@@ -701,7 +707,10 @@ mod tests {
         .unwrap();
         clock.store(1500, std::sync::atomic::Ordering::SeqCst);
         api.registered.handlers[&EventKind::SessionAbort][0](
-            &mut ExtensionEvent::SessionAbort,
+            &mut ExtensionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            },
             &context,
         )
         .await

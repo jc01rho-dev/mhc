@@ -894,10 +894,12 @@ impl GoalDelivery {
                 self.todo_backstop.lock().map_err(failure)?.reset_chain();
                 self.pending.store(false, Ordering::Release);
             }
-            ExtensionEvent::SessionAbort => {
+            ExtensionEvent::SessionAbort { abort_source, .. } => {
                 // An abort cancels the parked wait before the rest of this handling can yield (senpi#4050).
                 self.runtime.monitor.lock().map_err(failure)?.cancel_wait();
-                if let Some(goal) = goal.filter(|goal| goal.status == GoalStatus::Paused)
+                // senpi#6194: a host shutdown is not a user Stop; it must not mark the goal stop-paused.
+                if *abort_source != Some(maho_ext_api::AbortSource::System)
+                    && let Some(goal) = goal.filter(|goal| goal.status == GoalStatus::Paused)
                     && crate::stop_pause::stop_hold_live(ctx)
                 {
                     crate::stop_pause::mark_stop_paused(&self.api, &goal.id)?;

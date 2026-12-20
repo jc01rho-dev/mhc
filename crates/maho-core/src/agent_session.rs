@@ -11172,8 +11172,23 @@ impl AgentSession {
     }
 
     pub async fn abort(&self) {
-        if let Some(pending) = self.begin_user_abort(false) {
-            self.finish_user_abort(pending).await;
+        self.abort_with_cause(None).await;
+    }
+
+    /// senpi `abort({ cause })`: a host shutdown carries `host_shutdown` attribution so an
+    /// interrupted compaction or queued follow-up emits a system `session_abort` that goal/loop
+    /// extensions do not treat as a user Stop.
+    pub async fn abort_with_cause(&self, cause: Option<maho_ext_api::HostShutdownCause>) {
+        let system = cause.is_some();
+        // A streaming abort is carried by the run's agent_end (system provenance); only the gaps
+        // between turns emit session_abort. senpi `abortForHostShutdown`; the fork's system streaming
+        // abort is the deadline abort path.
+        if system && self.is_streaming() {
+            self.abort_for_deadline().await;
+            return;
+        }
+        if let Some(pending) = self.begin_abort(false, system) {
+            self.finish_abort(pending, cause).await;
         } else if self.agent_run_active.load(Ordering::SeqCst) {
             // senpi abort(): an Esc that joined an open agent_end boundary returns at once; a boundary
             // handler that holds the run is still released after the grace, without abort() waiting for it.
@@ -11261,9 +11276,22 @@ impl AgentSession {
     }
 
     fn begin_user_abort(&self, keep_queued: bool) -> Option<bool> {
-        *lock(&self.stop_interrupt) = Some(
-            json!({"pauseSeq":self.user_abort_generation.load(Ordering::SeqCst)+1,"at":chrono::Utc::now().to_rfc3339()}),
-        );
+        self.begin_abort(keep_queued, false)
+    }
+
+    /// Begins an abort; `system` marks a between-turns host shutdown (senpi#6194): System provenance
+    /// and no user-Stop pause-seq or `user_aborted` marker.
+    fn begin_abort(&self, keep_queued: bool, system: bool) -> Option<bool> {
+        let source = if system {
+            maho_ext_api::AbortSource::System
+        } else {
+            maho_ext_api::AbortSource::User
+        };
+        if !system {
+            *lock(&self.stop_interrupt) = Some(
+                json!({"pauseSeq":self.user_abort_generation.load(Ordering::SeqCst)+1,"at":chrono::Utc::now().to_rfc3339()}),
+            );
+        }
         // senpi abort(): streaming aborts are carried by agent_end provenance; only gaps need session_abort.
         let streaming = self.is_streaming();
         let had_retry_backoff = self.state().retry_abort_controller.is_some();
@@ -11285,8 +11313,10 @@ impl AgentSession {
             && (had_retry_backoff || had_compaction_or_pending || had_cleared_queues);
         self.user_abort_generation.fetch_add(1, Ordering::SeqCst);
         lock(&self.settled_delivery).cancel();
-        self.state().user_aborted = true;
-        self.state().abort_source = Some(maho_ext_api::AbortSource::User);
+        if !system {
+            self.state().user_aborted = true;
+        }
+        self.state().abort_source = Some(source);
         if let Some(signal) = self.state().extension_event_signal.as_ref() {
             signal.abort();
         }
@@ -11316,7 +11346,7 @@ impl AgentSession {
             && self
                 .state()
                 .abort_provenance
-                .join_open_boundary(maho_ext_api::AbortSource::User)
+                .join_open_boundary(source)
                 .is_some()
         {
             // senpi#4054 (ce3cc093a4): signal the raw subscriber holding the core's finalization at
@@ -11327,19 +11357,14 @@ impl AgentSession {
             return None;
         }
         if in_flight.is_some() {
-            let joined = self
-                .state()
-                .abort_provenance
-                .join(maho_ext_api::AbortSource::User, streaming);
+            let joined = self.state().abort_provenance.join(source, streaming);
             if joined.abort_current_agent {
                 self.agent.abort(None);
             }
             return Some(should_emit_abort);
         }
         if streaming {
-            self.state()
-                .abort_provenance
-                .begin(maho_ext_api::AbortSource::User);
+            self.state().abort_provenance.begin(source);
         }
         if !keep_queued {
             self.agent.suppress_queued_message_drain();
@@ -11354,6 +11379,16 @@ impl AgentSession {
     }
 
     async fn finish_user_abort(&self, should_emit_abort: bool) {
+        self.finish_abort(should_emit_abort, None).await;
+    }
+
+    /// `cause` is `Some` for a host shutdown; the emitted `session_abort` then carries system
+    /// provenance and the host-shutdown cause (senpi#6194).
+    async fn finish_abort(
+        &self,
+        should_emit_abort: bool,
+        cause: Option<maho_ext_api::HostShutdownCause>,
+    ) {
         let wait = lock(&self.user_abort_wait).clone();
         if let Some(wait) = wait {
             wait.clone().await;
@@ -11366,9 +11401,19 @@ impl AgentSession {
             }
         }
         if should_emit_abort {
-            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort)
-                .await;
-            self.emit(AgentSessionEvent::SessionAbort);
+            let (abort_source, abort_cause) = match cause {
+                Some(cause) => (Some(maho_ext_api::AbortSource::System), Some(cause)),
+                None => (None, None),
+            };
+            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort {
+                abort_source,
+                abort_cause,
+            })
+            .await;
+            self.emit(AgentSessionEvent::SessionAbort {
+                abort_source,
+                abort_cause,
+            });
         }
         self.release_queued_deliveries(&self.queued_delivery_tickets(), "aborted");
         self.note_stopped_run_ended();
@@ -22759,9 +22804,15 @@ impl AgentSession {
         // swallowed (source cleared -> normal abort path) and the captured join is delivered once.
         let late_user_abort = self.state().abort_provenance.take_late_join_and_close();
         if late_user_abort {
-            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort)
-                .await;
-            self.emit(AgentSessionEvent::SessionAbort);
+            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            })
+            .await;
+            self.emit(AgentSessionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            });
         }
         let batch =
             lock(&self.settled_delivery).finish(self.user_abort_generation.load(Ordering::SeqCst));
@@ -22850,9 +22901,15 @@ impl AgentSession {
     async fn emit_late_user_abort(&self) {
         let joined = self.state().abort_provenance.take_late_user_join();
         if joined {
-            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort)
-                .await;
-            self.emit(AgentSessionEvent::SessionAbort);
+            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            })
+            .await;
+            self.emit(AgentSessionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            });
         }
     }
 

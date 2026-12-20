@@ -220,6 +220,98 @@ async fn registered_session_start_forces_full_delivery_when_anchor_is_missing() 
     assert!(fields.sentinel_delivery.autonomous_preamble_delivered);
     session.dispose().await;
 }
+// senpi#6194 (loop-extension.test.ts): after a loop is created, a host-shutdown session_abort
+// must not pause it (the timer stays armed); shutdown still owns suspension.
+#[tokio::test]
+async fn host_shutdown_session_abort_does_not_pause_the_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().to_path_buf();
+    let ready = Arc::new(Mutex::new(None));
+    let capture = ready.clone();
+    let mut extension = LoopExtension::new(Arc::new(move |ctx| crate::types::LoopStoreRef {
+        base_dir: base.clone(),
+        session_id: ctx.session_manager.session_id().into(),
+    }));
+    extension.now = Arc::new(|| 1000.0);
+    extension.on_controller_ready = Some(Arc::new(move |controller| {
+        *capture.lock().unwrap() = Some(controller)
+    }));
+    let session = real_session();
+    let runner = maho_ext_host::ExtensionRunner::from_static(vec![Box::new(extension)], context());
+    session.set_extension_runner(runner).await;
+    session.bind_extensions(Default::default()).await;
+    let controller = ready.lock().unwrap().clone().unwrap();
+    let LoopCreateOutcome::Created(created) = controller
+        .start_dynamic(StartDynamicRequest {
+            original_args: "check".into(),
+            prompt: "check".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("creation rejected")
+    };
+    crate::tools::ScheduleWakeupSchedulerPort::schedule_wakeup(
+        controller.as_ref(),
+        crate::tools::ScheduleWakeupRequest {
+            loop_id: created.loop_id.clone(),
+            requested_delay_seconds: 60.0,
+            delay_seconds: 60.0,
+            reason: "wait".into(),
+            prompt: "check".into(),
+            noop: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    controller
+        .event(&ExtensionEvent::SessionAbort {
+            abort_source: Some(AbortSource::System),
+            abort_cause: Some(HostShutdownCause::HostShutdown),
+        })
+        .await
+        .unwrap();
+    let saved = crate::store::read_loop_state(&crate::types::LoopStoreRef {
+        base_dir: dir.path().into(),
+        session_id: session.session_id(),
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let crate::types::CronEntry::Dynamic { lifecycle, .. } = &saved.entries[&created.loop_id]
+    else {
+        panic!("expected dynamic")
+    };
+    assert_ne!(
+        lifecycle.phase(),
+        crate::types::LoopPhase::Suspended,
+        "host shutdown must not pause the loop"
+    );
+
+    controller
+        .event(&ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+            closed: false,
+            reason: SessionReason::Quit,
+            target_session_file: None,
+            signal: None,
+        }))
+        .await
+        .unwrap();
+    let saved = crate::store::read_loop_state(&crate::types::LoopStoreRef {
+        base_dir: dir.path().into(),
+        session_id: session.session_id(),
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let crate::types::CronEntry::Dynamic { lifecycle, .. } = &saved.entries[&created.loop_id]
+    else {
+        panic!("expected dynamic")
+    };
+    assert_eq!(lifecycle.phase(), crate::types::LoopPhase::Suspended);
+}
+
 #[tokio::test]
 async fn registered_session_creation_dispatch_wakeup_pause_and_shutdown() {
     let dir = tempfile::tempdir().unwrap();

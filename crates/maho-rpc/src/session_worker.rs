@@ -646,7 +646,7 @@ impl WorkerState {
             H::McpFormBound { .. }
             | H::McpFormAvailability { .. }
             | H::McpFormSettlement { .. } => Ok(None),
-            H::Close => {
+            H::Close { cause } => {
                 self.closing
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 self.private_forms.abort_all();
@@ -658,9 +658,12 @@ impl WorkerState {
                 }
                 lock(&self.roles).clear();
                 if let Some(session) = self.current() {
-                    let _ =
-                        crate::session_teardown::dispose_runtime(&session.runtime, &session.scope)
-                            .await;
+                    let _ = crate::session_teardown::dispose_runtime(
+                        &session.runtime,
+                        &session.scope,
+                        cause,
+                    )
+                    .await;
                 }
                 std::process::exit(0)
             }

@@ -224,6 +224,7 @@ impl WorkerSessionRegistry {
                     retain_on_disconnect: false,
                     reservation_key: profile.session_path.clone(),
                     writing: false,
+                    close_cause: None,
                 },
                 identity: crate::session_registry::session_identity(&profile),
                 profile,
@@ -497,6 +498,7 @@ impl WorkerSessionRegistry {
                         retain_on_disconnect: retain,
                         reservation_key: None,
                         writing: true,
+                        close_cause: None,
                     },
                     identity: crate::session_registry::session_identity(&stored),
                     cwd: profile.runtime.cwd.clone(),
@@ -747,17 +749,17 @@ impl WorkerSessionRegistry {
     }
     /// Asks the worker to leave and waits for its actual exit; the grace deadline quarantines it.
     pub async fn close_marked(&self, handle: &str) -> Result<(), RpcSessionRegistryError> {
-        let worker = {
+        let close = {
             let state = lock(&self.state);
             state
                 .entries
                 .get(handle)
                 .filter(|entry| entry.close.state == RpcSessionState::Closing)
-                .map(|entry| Arc::clone(&entry.worker))
+                .map(|entry| (Arc::clone(&entry.worker), entry.close.close_cause))
         };
-        let worker =
-            worker.ok_or_else(|| RpcSessionRegistryError::new("unknown_session", None, None))?;
-        worker.close(self.close_grace_ms).await;
+        let (worker, cause) =
+            close.ok_or_else(|| RpcSessionRegistryError::new("unknown_session", None, None))?;
+        worker.close(self.close_grace_ms, cause).await;
         Ok(())
     }
     pub fn list_sessions(&self, include_workers: bool) -> Vec<serde_json::Value> {
@@ -880,6 +882,7 @@ mod tests {
                     retain_on_disconnect: true,
                     reservation_key: None,
                     writing: false,
+                    close_cause: None,
                 },
                 identity: crate::session_registry::session_identity(&profile),
                 profile,

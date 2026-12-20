@@ -1873,6 +1873,13 @@ impl HostCore {
             reason
         };
         let parking = reason == HANDOFF_PARKED_REASON;
+        // senpi#6194: only a host stop carries shutdown attribution; a handoff/eviction close is
+        // an ordinary session end and must not suppress user-abort handling.
+        let host_cause = if reason == "host_shutdown" {
+            Some(maho_ext_api::HostShutdownCause::HostShutdown)
+        } else {
+            None
+        };
         if let Some(workers) = &self.workers {
             let record = workers
                 .with_entry(session_id, |entry| {
@@ -1891,6 +1898,11 @@ impl HostCore {
             let Some(retained) = workers.force_close(session_id) else {
                 return;
             };
+            if let Some(cause) = host_cause {
+                workers.with_entry(session_id, |entry| {
+                    entry.close.close_cause = Some(cause);
+                });
+            }
             self.write_park_record(record.filter(|_| retained.is_some()))
                 .await;
             let _ = workers.close_marked(session_id).await;
@@ -1935,6 +1947,7 @@ impl HostCore {
                 .filter(|_| parking);
             entry.close.attachments = 0;
             entry.close.state = crate::session_registry::RpcSessionState::Closing;
+            entry.close.close_cause = host_cause;
             (retained, record)
         };
         // Written once the claim is won and awaited before the drain proceeds, or the generation can hand over
