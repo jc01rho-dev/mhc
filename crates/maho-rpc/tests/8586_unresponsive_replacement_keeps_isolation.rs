@@ -134,7 +134,7 @@ async fn the_successor_argv_carries_only_the_recorded_extensions_and_no_extensio
         Some(launch_profile(
             &std::env::current_dir().unwrap().to_string_lossy(),
             &["--no-extensions".to_owned()],
-            &[recorded_extension.clone()],
+            std::slice::from_ref(&recorded_extension),
             true,
         )),
     );
