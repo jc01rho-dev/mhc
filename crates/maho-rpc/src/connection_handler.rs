@@ -1833,8 +1833,14 @@ async fn handle_session_command_with_sink(
             // id reaches this handler as the command's `sessionId`.
             let routed=sink.as_ref().filter(|_|command.session_id.is_some());
             if let Some(sink)=routed{sink(serde_json::json!({"type":"bash_start"}));}
-            let result=session.execute_user_bash(bash_command,None,exclude_from_context.unwrap_or(false),execution_id.clone()).await;
+            // senpi#8554: a retained session can outlive its worktree; its cwd is refused typed before the command runs.
+            let result=session.execute_user_bash_in_session_cwd(bash_command,None,exclude_from_context.unwrap_or(false),execution_id.clone()).await;
             if let Some(sink)=routed{sink(serde_json::json!({"type":"bash_end"}));}
+            let result=match result{
+                Err(mut failure) if failure.not_directory.is_some()=>{failure.message=crate::rpc_types::RPC_ERROR_SESSION_CWD_NOT_DIRECTORY.to_owned();return Some(session_switch_failure(command,"bash",failure));}
+                Err(failure) if failure.missing_cwd.is_some()=>return Some(session_switch_failure(command,"bash",failure)),
+                result=>result.map_err(|failure|failure.message),
+            };
             ("bash",result.map(|result|Some(serde_json::to_value(result).unwrap_or(serde_json::Value::Null))))
         },
         RpcCommandBody::RecordBashResult{command,result,exclude_from_context}=>{

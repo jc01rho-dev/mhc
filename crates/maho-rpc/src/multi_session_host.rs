@@ -322,6 +322,9 @@ pub struct HostCore {
     /// The handles this generation gave the parked sessions it listed (senpi `dormantHandles`): a listed dormant
     /// row's handle is the one the open that loads it uses, so the session keeps the handle it was listed under.
     dormant_handles: std::sync::Mutex<crate::session_dormant::DormantHandles>,
+    /// The session headers this host's listings read (senpi `listedHeaders`, senpi#8730): each listing replaces the
+    /// map, and an unchanged session file version reuses the header it already read.
+    listed_headers: std::sync::Mutex<crate::session_dormant::ListedHeaderCache>,
     /// The one host reading a `list_sessions` reply is built from (senpi#8657); `ListingMemory::read` unless a
     /// test installs its own reader to count readings.
     listing_memory_reader:
@@ -526,6 +529,9 @@ impl HostCore {
             parks: std::sync::OnceLock::new(),
             dormant_handles: std::sync::Mutex::new(
                 crate::session_dormant::DormantHandles::default(),
+            ),
+            listed_headers: std::sync::Mutex::new(
+                crate::session_dormant::ListedHeaderCache::default(),
             ),
             listing_memory_reader: std::sync::Mutex::new(std::sync::Arc::new(
                 ListingMemory::read as fn() -> ListingMemory,
@@ -839,45 +845,56 @@ impl HostCore {
         .map_err(|refusal| refused(refusal.message, refusal.code))
     }
     /// senpi `wakeForCommand`: a command naming a listed dormant row's handle loads that session first (senpi#7609).
-    /// Returns the refusal that answered the command when the wake failed, `None` when there is nothing to wake (a
-    /// read, a handle nothing listed, a concurrency the caller keeps) or the session is loaded now.
+    /// `Err` is the refusal that answered the command when the wake failed; `Ok(None)` when there is nothing to wake
+    /// (a read, a handle nothing listed, a concurrency the caller keeps) or the session is loaded now. A teardown
+    /// (`close_session`, `unload_session`) never starts a runtime: it answers `Ok(Some)` with the unloaded park it
+    /// ends (senpi#8554).
     async fn wake_for_command(
         self: &std::sync::Arc<Self>,
         command: &crate::rpc_types::RpcCommand,
-    ) -> Option<serde_json::Value> {
+    ) -> Result<Option<crate::session_dormant::DormantEnd>, serde_json::Value> {
         if self.workers.is_some() || self.is_draining() {
-            return None;
+            return Ok(None);
         }
-        let handle = command.session_id.clone()?;
+        let Some(handle) = command.session_id.clone() else {
+            return Ok(None);
+        };
         let kind = match &command.body {
             crate::rpc_types::RpcCommandBody::ParkSession { .. }
             | crate::rpc_types::RpcCommandBody::ClaimSession { .. }
-            | crate::rpc_types::RpcCommandBody::Warm { .. } => return None,
+            | crate::rpc_types::RpcCommandBody::Warm { .. } => return Ok(None),
             crate::rpc_types::RpcCommandBody::AttachSession { .. }
             | crate::rpc_types::RpcCommandBody::ReclaimSession { .. }
-            | crate::rpc_types::RpcCommandBody::ReleaseAttachment => return None,
+            | crate::rpc_types::RpcCommandBody::ReleaseAttachment => return Ok(None),
             crate::rpc_types::RpcCommandBody::ListSessions { .. }
-            | crate::rpc_types::RpcCommandBody::RetireSession { .. } => return None,
-            _ => serde_json::to_value(command)
+            | crate::rpc_types::RpcCommandBody::RetireSession { .. } => return Ok(None),
+            _ => match serde_json::to_value(command)
                 .ok()
-                .and_then(|value| value["type"].as_str().map(str::to_owned))?,
+                .and_then(|value| value["type"].as_str().map(str::to_owned))
+            {
+                Some(kind) => kind,
+                None => return Ok(None),
+            },
         };
         // A read does not load the session: it answers as for any handle nothing is loaded under.
         if crate::session_attachment_gate::ATTACH_GATE_EXEMPT.contains(&kind.as_str())
             && crate::method_effects::method_effect(&kind)
                 == Some(crate::method_effects::MethodEffect::Read)
         {
-            return None;
+            return Ok(None);
         }
         if self.registry.lock().await.get(&handle).is_some() {
-            return None;
+            return Ok(None);
         }
-        let path = self
+        let Some(path) = self
             .dormant_handles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .path_of(&handle)
-            .map(std::path::Path::to_path_buf)?;
+            .map(std::path::Path::to_path_buf)
+        else {
+            return Ok(None);
+        };
         let park = crate::session_dormant::listable_parks(
             self.handover_parked_dir
                 .get()
@@ -885,6 +902,7 @@ impl HostCore {
             Some(self.options.agent_dir.as_path()),
             false,
             crate::session_dormant::ParkFaults::Skip,
+            None,
         )
         .await
         .unwrap_or_default()
@@ -893,13 +911,45 @@ impl HostCore {
             crate::session_path_key::canonical_session_path(std::path::Path::new(
                 &listed.park.session_path,
             )) == path
-        })?
-        .park;
+        });
+        let Some(park) = park.map(|listed| listed.park) else {
+            return Ok(None);
+        };
+        if matches!(
+            command.body,
+            crate::rpc_types::RpcCommandBody::CloseSession { .. }
+                | crate::rpc_types::RpcCommandBody::UnloadSession { .. }
+        ) {
+            // senpi `parksNotLoaded` + the recheck after it: a handle an open took meanwhile, a listing rebound, or a
+            // park a loaded row names gets the normal gates instead.
+            let registry = self.registry.lock().await;
+            let still_listed = self
+                .dormant_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .path_of(&handle)
+                == Some(path.as_path());
+            let rows = registry.list_sessions(true);
+            let loaded = rows.iter().any(|row| {
+                row["sessionPath"].as_str().is_some_and(|loaded| {
+                    crate::session_path_key::canonical_session_path(std::path::Path::new(loaded))
+                        == path
+                })
+            });
+            if registry.get(&handle).is_some() || !still_listed || loaded {
+                return Ok(None);
+            }
+            return Ok(Some(crate::session_dormant::DormantEnd {
+                path,
+                park,
+                rows,
+            }));
+        }
         // Boxed: the open seam's future is large, and inlining it into every caller's state (`handle` runs this on
         // each command) would overflow a test thread's stack in debug builds.
         match Box::pin(self.reopen_parked_under_handle(park, Some(handle.clone()))).await {
-            Ok(()) => None,
-            Err(failure) => Some(serde_json::json!({
+            Ok(()) => Ok(None),
+            Err(failure) => Err(serde_json::json!({
                 "type": "response",
                 "command": kind,
                 "success": false,
@@ -909,6 +959,177 @@ impl HostCore {
                 "id": command.id,
             })),
         }
+    }
+    /// senpi `claimDormantEnd` and the dormant arms of `close` and `unload_session` (senpi#8554): a dormant handle
+    /// owns only a park, so ending it never opens the session's working directory. The listing is claimed against a
+    /// concurrent open or a second close before any write, an explicit retirement still applies to the parked file,
+    /// open children still refuse an unload, and only a park unchanged since it was read is removed.
+    async fn end_dormant(
+        self: &std::sync::Arc<Self>,
+        connection: Option<&str>,
+        command: &crate::rpc_types::RpcCommand,
+        value: &serde_json::Value,
+        end: crate::session_dormant::DormantEnd,
+    ) {
+        let handle = command.session_id.clone().unwrap_or_default();
+        let retire = match &command.body {
+            crate::rpc_types::RpcCommandBody::CloseSession { retire } => {
+                Some(retire.unwrap_or(false))
+            }
+            _ => None,
+        };
+        let kind = if retire.is_some() {
+            "close_session"
+        } else {
+            "unload_session"
+        };
+        let response = |result: crate::rpc_types::RpcResponseResult| {
+            serde_json::to_value(crate::rpc_types::RpcResponse {
+                id: command.id.clone(),
+                record_type: crate::rpc_types::ResponseRecordType::Response,
+                command: kind.into(),
+                session_id: Some(handle.clone()),
+                result,
+            })
+            .unwrap_or_default()
+        };
+        let refusal = |code: &str| {
+            response(crate::rpc_types::RpcResponseResult::Error {
+                error: code.into(),
+                error_code: None,
+                error_data: None,
+            })
+        };
+        let Some(dir) = self.handover_parked_dir.get().cloned() else {
+            self.respond_record(
+                connection,
+                &handle,
+                refusal(crate::rpc_types::RPC_ERROR_UNKNOWN_SESSION),
+            );
+            return;
+        };
+        if self.is_draining() {
+            self.respond_record(
+                connection,
+                &handle,
+                refusal(crate::rpc_types::RPC_ERROR_HOST_DRAINING),
+            );
+            return;
+        }
+        let claim = self
+            .dormant_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .claim_close(&end.park.session_path, &handle);
+        let refused = match claim {
+            crate::session_dormant::DormantCloseClaim::Claimed => None,
+            crate::session_dormant::DormantCloseClaim::Busy => {
+                Some(crate::rpc_types::RPC_ERROR_SESSION_BUSY)
+            }
+            crate::session_dormant::DormantCloseClaim::Closing => {
+                Some(crate::rpc_types::RPC_ERROR_SESSION_CLOSING)
+            }
+        };
+        if let Some(code) = refused {
+            self.respond_record(connection, &handle, refusal(code));
+            return;
+        }
+        let (answer, cleared) = if let Some(retire) = retire {
+            match self.retire_dormant(retire, &end.park).await {
+                Err(Some(failure)) => {
+                    // Raw error text names host paths: the host log keeps it, the client reads the typed fault.
+                    eprintln!(
+                        "senpi rpc close_session {handle} kept no retirement: {}",
+                        failure.host_log
+                    );
+                    let answer = response(crate::rpc_types::RpcResponseResult::Error {
+                        error: "retirement_failed".into(),
+                        error_code: Some("retirement_failed".into()),
+                        error_data: Some(failure.error_data),
+                    });
+                    (answer, false)
+                }
+                Err(None) => (refusal("retirement_failed"), false),
+                Ok(()) => {
+                    if crate::host_handover_parked::clear_parked_session_if_unchanged(
+                        &dir, &end.park,
+                    )
+                    .await
+                    {
+                        let answer =
+                            response(crate::rpc_types::RpcResponseResult::Success { data: None });
+                        (answer, true)
+                    } else {
+                        (refusal(crate::rpc_types::RPC_ERROR_SESSION_BUSY), false)
+                    }
+                }
+            }
+        } else {
+            let children = end
+                .park
+                .durable_session_id
+                .as_deref()
+                .map(|parent| open_child_session_ids(&end.rows, parent))
+                .unwrap_or_default();
+            let answer = crate::session_unload::dormant_unload_answer(
+                value,
+                &children,
+                &end.park.session_path,
+            );
+            if answer["data"]["outcome"] != "unloaded" {
+                (answer, false)
+            } else if crate::host_handover_parked::clear_parked_session_if_unchanged(
+                &dir, &end.park,
+            )
+            .await
+            {
+                (answer, true)
+            } else {
+                (refusal(crate::rpc_types::RPC_ERROR_SESSION_BUSY), false)
+            }
+        };
+        self.dormant_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish_close(&end.park.session_path, &handle, cleared);
+        self.respond_record(connection, &handle, answer);
+    }
+    /// An explicit retirement of a parked file (senpi#8554): under the id its header names, else the park's own.
+    /// `Err(None)` when neither names one.
+    async fn retire_dormant(
+        &self,
+        retire: bool,
+        park: &crate::host_handover_parked::HandoverParkedEntry,
+    ) -> Result<(), Option<maho_core::session_retirement::RetirementFailure>> {
+        if !retire {
+            return Ok(());
+        }
+        if maho_core::session_retirement::session_id_from_file(&park.session_path).is_some() {
+            return self
+                .record_retirement(&park.session_path)
+                .await
+                .map_err(Some);
+        }
+        let Some(id) = park.durable_session_id.clone() else {
+            return Err(None);
+        };
+        let lock = maho_core::session_retirement::RetirementLock::acquire(
+            self.options.agent_dir.clone(),
+            id,
+        )
+        .await
+        .map_err(|fault| {
+            Some(maho_core::session_retirement::describe_retirement_failure(
+                &fault,
+            ))
+        })?;
+        let recorded = lock.record(maho_core::session_retirement::RetirementReason::Requested);
+        let _released = lock.release();
+        recorded.map(|_| ()).map_err(|fault| {
+            Some(maho_core::session_retirement::describe_retirement_failure(
+                &fault,
+            ))
+        })
     }
     /// A client's `open_session` of a parked path with the park record's launch choices wherever the request names
     /// none (senpi#7380 `withParkedChoices`); the open then clears the record as before.
@@ -2542,9 +2763,21 @@ impl HostCore {
         }
         // senpi router `handle` (`SessionCommandRouter.handle`): a command naming a listed dormant handle loads that
         // session first, so the gate and the arm below see it loaded; a refused wake is the command's own answer.
-        if let Some(refusal) = Box::pin(self.wake_for_command(&command)).await {
-            self.respond_record(connection, "", refusal);
-            return Ok(());
+        match Box::pin(self.wake_for_command(&command)).await {
+            Err(refusal) => {
+                self.respond_record(connection, "", refusal);
+                return Ok(());
+            }
+            Ok(Some(end)) => {
+                // senpi#8554: a dormant handle owns only a park, never a runtime or an attachment, so no attachment
+                // gate applies. Ending it is host work a drain waits for, though the registry names no session.
+                self.sessionless_requests
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _sessionless = SessionlessGuard(&self.sessionless_requests);
+                Box::pin(self.end_dormant(connection, &command, &value, end)).await;
+                return Ok(());
+            }
+            Ok(None) => {}
         }
         // senpi router `handle`: socket ownership is checked before lifecycle routing and worker dispatch.
         let kind = value["type"].as_str().unwrap_or_default();
@@ -2915,6 +3148,7 @@ impl HostCore {
                     Some(&agent_dir),
                     self.is_draining(),
                     crate::session_dormant::ParkFaults::Throw,
+                    Some(&self.listed_headers),
                 )
                 .await
                 {
@@ -4297,6 +4531,18 @@ impl HostCore {
             _ => None,
         };
         let opened_path = profile.session_path.clone();
+        // senpi#8554 `openUnderDormantHandle`: opening a listed park and ending it exclude each other.
+        if let Some(path) = opened_path.as_deref()
+            && !self
+                .dormant_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .begin_open(path)
+        {
+            return Err(OpenRefusal::plain(
+                crate::rpc_types::RPC_ERROR_SESSION_CLOSING,
+            ));
+        }
         let mut opened = self
             .open_admitted(
                 connection,
@@ -6619,6 +6865,7 @@ impl HostCore {
             Some(self.options.agent_dir.as_path()),
             false,
             crate::session_dormant::ParkFaults::Skip,
+            None,
         )
         .await
         .unwrap_or_default();
