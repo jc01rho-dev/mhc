@@ -98,7 +98,7 @@ fn replace_plan(
 
 /// The import plan for `<home>/.omo/config.jsonc`.
 pub fn codex_import_plan(home: &Path, stamp: &str) -> Plan {
-    let omo = home.join(".omo");
+    let omo = crate::env::omo_home_dir_from_home(home);
     let target = user_candidate(home, &RealFs);
     let backup_dir = omo.join(format!("migration-backup-{stamp}-opencode-config"));
     let source = omo.join("config.jsonc");
@@ -245,7 +245,7 @@ pub fn run_startup_migration_with(
     let batch = run_migrations(
         &plans,
         &BatchOptions {
-            omo_dir: home.join(".omo"),
+            omo_dir: crate::env::omo_home_dir_from_home(home),
             dry_run: false,
             env: process,
         },

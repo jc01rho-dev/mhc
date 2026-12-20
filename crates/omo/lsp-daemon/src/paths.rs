@@ -237,6 +237,20 @@ pub fn daemon_base_dir(
         }
         return Ok(platform.flavor.resolve(override_dir));
     }
+    if let Some(configured) = env
+        .get("OMO_HOME")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        let resolved = if platform.flavor.is_absolute(configured) {
+            platform.flavor.resolve(configured)
+        } else {
+            let abs = std::path::absolute(std::path::Path::new(configured))
+                .unwrap_or_else(|_| PathBuf::from(configured));
+            platform.flavor.resolve(&abs.to_string_lossy())
+        };
+        return Ok(platform.flavor.join(&[&resolved, "lsp-daemon"]));
+    }
     Ok(platform
         .flavor
         .join(&[&platform.home_dir, ".omo", "lsp-daemon"]))

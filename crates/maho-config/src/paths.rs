@@ -30,9 +30,9 @@ pub struct Candidate {
     pub scope: Scope,
 }
 
-/// The user candidate inside `<home>/.omo` (read even when it is a symlink).
+/// The user candidate inside `<omo home>` (read even when it is a symlink).
 pub fn user_candidate(home: &Path, fs: &dyn ConfigFs) -> PathBuf {
-    let dir = home.join(".omo");
+    let dir = crate::env::omo_home_dir_from_home(home);
     let jsonc = dir.join("omo.jsonc");
     let json = dir.join("omo.json");
     if !fs.exists(&jsonc) && fs.exists(&json) {

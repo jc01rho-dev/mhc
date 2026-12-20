@@ -92,6 +92,16 @@ pub fn identity_names() -> Vec<PathBuf> {
         );
         names.push(home.join(".config").join("typevault").join("identity.json"));
     }
+    if let Some(omo_home) = std::env::var("OMO_HOME")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        let root =
+            std::path::absolute(Path::new(&omo_home)).unwrap_or_else(|_| PathBuf::from(&omo_home));
+        names.push(root.join("device-identity.json"));
+        names.push(root.join("device-service").join("device-identity.json"));
+    }
     if let Some(xdg) = std::env::var_os(XDG_CONFIG_HOME_ENV).filter(|value| !value.is_empty()) {
         names.push(PathBuf::from(xdg).join("typevault").join("identity.json"));
     }

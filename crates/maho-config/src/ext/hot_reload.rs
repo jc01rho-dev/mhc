@@ -108,7 +108,7 @@ pub fn watch_targets(inputs: &WatchInputs<'_>) -> WatchPlan {
         }
         true
     };
-    let user_omo = inputs.home.join(".omo");
+    let user_omo = crate::env::omo_home_dir_from_home(inputs.home);
     let user_watched = if fs.is_dir(&user_omo) {
         push(dir_watch(&user_omo, &FILE_FILTERS), &mut targets)
     } else if fs.is_dir(inputs.home) {

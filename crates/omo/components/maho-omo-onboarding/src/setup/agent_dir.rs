@@ -22,17 +22,39 @@ pub fn runtime_home(env: &BTreeMap<String, String>) -> String {
 }
 
 /// Where omo keeps engine state: an explicit override, otherwise the canonical branded location.
+pub(crate) fn omo_home_from_env(
+    home: &std::path::Path,
+    configured: Option<&str>,
+) -> std::path::PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return home.join(".omo");
+    };
+    let absolute = std::path::absolute(std::path::Path::new(raw))
+        .unwrap_or_else(|_| std::path::PathBuf::from(raw));
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 pub fn canonical_agent_dir(env: &BTreeMap<String, String>, home: &str) -> PathBuf {
     for name in AGENT_DIR_ENV_NAMES {
         if let Some(configured) = env.get(name).map(|v| v.trim()).filter(|v| !v.is_empty()) {
             return std::path::absolute(configured).unwrap_or_else(|_| PathBuf::from(configured));
         }
     }
-    default_agent_dir(Path::new(home))
+    omo_home_from_env(Path::new(home), env.get("OMO_HOME").map(String::as_str)).join("agent")
 }
 
 pub fn default_agent_dir(home: &Path) -> PathBuf {
-    home.join(".omo").join("agent")
+    omo_home_from_env(home, std::env::var("OMO_HOME").ok().as_deref()).join("agent")
 }
 
 #[cfg(test)]

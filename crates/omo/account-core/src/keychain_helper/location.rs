@@ -107,7 +107,9 @@ fn newest_first(left: &str, right: &str) -> std::cmp::Ordering {
 
 /// The release versions a standalone omo provisioned under `~/.omo/binary-runtime/`; none when it has none.
 fn standalone_runtime_versions(home: &str) -> Vec<String> {
-    std::fs::read_dir(posix_join(&[home, ".omo", "binary-runtime"]))
+    let omo_home = crate::account_home::omo_home_in(home);
+    let omo_home_str = omo_home.to_string_lossy();
+    std::fs::read_dir(posix_join(&[&omo_home_str, "binary-runtime"]))
         .map(|entries| {
             entries
                 .flatten()
@@ -162,10 +164,12 @@ fn machine_candidates_with_versions(
         .filter(|version| release_parts(version).is_some())
         .collect();
     standalone.sort_by(|a, b| newest_first(a, b));
+    let omo_home = crate::account_home::omo_home_in(home);
+    let omo_home_str = omo_home.to_string_lossy().into_owned();
     candidates.extend(
         standalone
             .iter()
-            .map(|version| posix_join(&[home, ".omo", "binary-runtime", version, "omo-keychain"])),
+            .map(|version| posix_join(&[&omo_home_str, "binary-runtime", version, "omo-keychain"])),
     );
     candidates
 }

@@ -518,7 +518,7 @@ pub fn clear_override(store: &OverrideStore, id: &str) -> OverrideStore {
 /// omo's own configuration tree is user-owned and read-only for this plugin. The guard covers the
 /// entire `~/.omo` directory rather than a list of filenames.
 pub fn is_forbidden_override_path(path: &Path) -> bool {
-    let omo_root = super::management_key::home_dir().join(".omo");
+    let omo_root = super::management_key::omo_home_dir();
     let canonical = |value: &Path| std::fs::canonicalize(value).unwrap_or_else(|_| absolute(value));
     let root = canonical(&omo_root);
     let target = canonical(path);
