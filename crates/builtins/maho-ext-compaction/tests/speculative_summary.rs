@@ -51,11 +51,76 @@ fn summary_reserve_and_disabled_reasoning_are_bounded() {
 }
 
 #[test]
-fn reasoning_chooses_first_non_null_supported_effort() {
+fn responses_summary_uses_the_mapped_off_setting() {
     let model: Model = serde_json::from_value(json!({"id":"m","name":"m","provider":"custom","api":"openai-responses","baseUrl":"https://example.com","reasoning":true,"thinkingLevelMap":{"low":null,"medium":"mid"},"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":10000,"maxTokens":8000})).unwrap();
     assert_eq!(
         summarization_reasoning_options(&model),
-        json!({"reasoningEffort":"medium","reasoningSummary":null})
+        json!({"reasoningSummary":null})
+    );
+}
+
+#[test]
+fn summary_thinking_options_bound_the_budget() {
+    let completions: Model = serde_json::from_value(json!({"id":"m","name":"m","provider":"custom","api":"openai-completions","baseUrl":"https://example.com","reasoning":true,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":10000,"maxTokens":8000})).unwrap();
+    let options = summary_thinking_options(&completions, 3000);
+    assert_eq!(options["thinkingBudgets"]["low"], json!(1500));
+    assert_eq!(options["thinkingBudgets"]["minimal"], json!(1024));
+
+    let google_model = |id: &str| -> Model {
+        serde_json::from_value(json!({"id":id,"name":"pro","provider":"google","api":"google-generative-ai","baseUrl":"https://example.com","reasoning":true,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":10000,"maxTokens":8000})).unwrap()
+    };
+    assert_eq!(
+        summary_thinking_options(&google_model("gemini-2.5-pro"), 3000)["thinking"],
+        json!({"enabled":true,"budgetTokens":1500})
+    );
+
+    let options = summary_thinking_options(&google_model("gemini-4-neon"), 3000);
+    assert_eq!(options["thinking"]["level"], "LOW");
+    assert!(options["thinking"].get("budgetTokens").is_none());
+
+    let plain: Model = serde_json::from_value(json!({"id":"m","name":"m","provider":"custom","api":"openai-completions","baseUrl":"https://example.com","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":10000,"maxTokens":8000})).unwrap();
+    assert_eq!(summary_thinking_options(&plain, 3000), json!({}));
+    // The wire assertions (thinking_token_budget, thinking:{type:"disabled"}, string-thinking)
+    // belong to the maho-ai adapter tests; this crate only shapes the options.
+}
+
+#[test]
+fn reasoning_options_prefer_minimal_and_off() {
+    let base = |api: &str, provider: &str, map: Value| -> Model {
+        serde_json::from_value(json!({"id":"m","name":"m","provider":provider,"api":api,"baseUrl":"https://example.com","reasoning":true,"thinkingLevelMap":map,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":10000,"maxTokens":8000})).unwrap()
+    };
+    let completions = base(
+        "openai-completions",
+        "custom",
+        json!({"minimal":"minimal","low":"low"}),
+    );
+    assert_eq!(
+        summarization_reasoning_options(&completions),
+        json!({"reasoningEffort":"minimal"})
+    );
+    let responses = base(
+        "openai-responses",
+        "custom",
+        json!({"minimal":"minimal","low":"low"}),
+    );
+    assert_eq!(
+        summarization_reasoning_options(&responses),
+        json!({"reasoningSummary":null})
+    );
+    assert!(!has_summarization_reasoning_override(&responses));
+    let no_off = base(
+        "openai-responses",
+        "custom",
+        json!({"off":null,"minimal":null}),
+    );
+    assert_eq!(
+        summarization_reasoning_options(&no_off),
+        json!({"reasoningEffort":"low","reasoningSummary":null})
+    );
+    let copilot = base("openai-responses", "github-copilot", json!({}));
+    assert_eq!(
+        summarization_reasoning_options(&copilot)["reasoningEffort"],
+        "low"
     );
 }
 
@@ -143,7 +208,7 @@ async fn summary_dispatch_uses_native_messages_and_supplied_runtime_runner() {
         assert_eq!(context.system_prompt.as_deref(), Some("agent prompt"));
         assert_eq!(context.messages.len(), 2);
         assert_eq!(options.max_tokens, Some(5000));
-        assert_eq!(options.extra["toolChoice"], "none");
+        assert!(!options.extra.contains_key("toolChoice"));
         assert_eq!(options.request.cwd.as_deref(), Some("/work/session"));
         // senpi#3406: the session id reaches the stream options (x-opencode-session source).
         assert_eq!(options.session_id.as_deref(), Some("session-3406"));
@@ -180,7 +245,6 @@ async fn summary_dispatch_uses_native_messages_and_supplied_runtime_runner() {
             signal: None,
             max_duration: std::time::Duration::from_secs(5),
             omit_reasoning_options: false,
-            forbid_tool_calls: true,
             stream_runner: Some(&runner),
             cwd: Some("/work/session".into()),
             session_id: Some("session-3406".into()),
@@ -271,7 +335,6 @@ async fn summary_request_drops_conversation_bound_thinking_blocks() {
             signal: None,
             max_duration: std::time::Duration::from_secs(5),
             omit_reasoning_options: false,
-            forbid_tool_calls: false,
             stream_runner: Some(&runner),
             cwd: None,
             session_id: None,
@@ -620,4 +683,283 @@ async fn overflow_attempt_cap_stops_paid_requests_with_time_remaining() {
         inputs.windows(2).all(|pair| pair[1] < pair[0]),
         "each actual summary retry shrinks input: {inputs:?}"
     );
+}
+
+struct CapturedSummaryCall {
+    tool_names: Option<Vec<String>>,
+    extra: serde_json::Map<String, serde_json::Value>,
+    messages: Vec<maho_ai::types::Message>,
+}
+
+fn summary_text_stream(model: &Model, text: &str) -> maho_ai::types::AssistantMessageEventStream {
+    let stream = maho_ai::utils::event_stream::create_assistant_message_event_stream();
+    let mut response = maho_ai::utils::lazy::setup_error_message(model, "");
+    response.stop_reason = maho_ai::types::StopReason::Stop;
+    response.error_message = None;
+    response.content = vec![maho_ai::types::ContentBlock::text(text)];
+    stream.push(maho_ai::types::AssistantMessageEvent::Done {
+        reason: maho_ai::types::DoneReason::Stop,
+        message: response,
+    });
+    stream
+}
+
+fn summary_empty_stop_stream(model: &Model) -> maho_ai::types::AssistantMessageEventStream {
+    let stream = maho_ai::utils::event_stream::create_assistant_message_event_stream();
+    let mut response = maho_ai::utils::lazy::setup_error_message(model, "");
+    response.stop_reason = maho_ai::types::StopReason::Stop;
+    response.error_message = None;
+    stream.push(maho_ai::types::AssistantMessageEvent::Done {
+        reason: maho_ai::types::DoneReason::Stop,
+        message: response,
+    });
+    stream
+}
+
+fn summary_tool_call_stream(model: &Model) -> maho_ai::types::AssistantMessageEventStream {
+    let stream = maho_ai::utils::event_stream::create_assistant_message_event_stream();
+    let mut response = maho_ai::utils::lazy::setup_error_message(model, "");
+    response.stop_reason = maho_ai::types::StopReason::ToolUse;
+    response.error_message = None;
+    response.content = vec![maho_ai::types::ContentBlock::ToolCall(
+        maho_ai::types::ToolCall {
+            id: "call_read".into(),
+            name: "read".into(),
+            arguments: serde_json::Map::new(),
+            incomplete: None,
+            error_message: None,
+            thought_signature: None,
+            namespace: None,
+        },
+    )];
+    stream.push(maho_ai::types::AssistantMessageEvent::Done {
+        reason: maho_ai::types::DoneReason::ToolUse,
+        message: response,
+    });
+    stream
+}
+
+fn summary_snapshot(
+    model: Model,
+    tools: Vec<maho_ai::types::Tool>,
+    context_window: u64,
+    extra_messages: Vec<serde_json::Value>,
+) -> maho_ext_compaction::speculative::SpeculativeCompactionSnapshot {
+    use maho_core::compaction::{
+        compaction::prepare_compaction, settings::default_compaction_settings,
+    };
+    let entries = [
+        json!({"type":"message","id":"old","parentId":null,"timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":"old ".repeat(500),"timestamp":0}}),
+        json!({"type":"message","id":"keep","parentId":"old","timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":"continue task","timestamp":0}}),
+    ];
+    let mut settings = default_compaction_settings();
+    settings.keep_recent_tokens = 1;
+    let mut preparation =
+        prepare_compaction(&entries, &settings, true, false).expect("preparation");
+    preparation.messages_to_summarize.extend(extra_messages);
+    maho_ext_compaction::speculative::SpeculativeCompactionSnapshot {
+        generation: 1,
+        expected_revision: 1,
+        model,
+        context_window,
+        preparation,
+        branch_entries: entries.to_vec(),
+        prompt_variant: maho_ext_compaction::prompts::PromptVariant::Default,
+        custom_instructions: None,
+        system_prompt: None,
+        tools,
+        origin: None,
+    }
+}
+
+fn read_tool() -> maho_ai::types::Tool {
+    serde_json::from_value(json!({
+        "name": "read",
+        "description": "Read a file",
+        "parameters": {"type": "object", "properties": {}}
+    }))
+    .expect("read tool")
+}
+
+#[tokio::test]
+async fn anthropic_summary_replays_only_used_tool_schemas_and_forbids_calls() {
+    use std::sync::{Arc, Mutex};
+    let model: Model = serde_json::from_value(json!({"id":"claude","name":"claude","provider":"anthropic","api":"anthropic-messages","baseUrl":"https://example.com","reasoning":true,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":200000,"maxTokens":8192})).expect("model");
+    let read = read_tool();
+    let unused: maho_ai::types::Tool = serde_json::from_value(json!({
+        "name": "unused",
+        "description": "Unused",
+        "parameters": {"type": "object", "properties": {}}
+    }))
+    .expect("unused tool");
+    let mut assistant = maho_ai::utils::lazy::setup_error_message(&model, "");
+    assistant.stop_reason = maho_ai::types::StopReason::ToolUse;
+    assistant.error_message = None;
+    assistant.content = vec![maho_ai::types::ContentBlock::ToolCall(
+        maho_ai::types::ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: serde_json::Map::new(),
+            incomplete: None,
+            error_message: None,
+            thought_signature: None,
+            namespace: None,
+        },
+    )];
+    let tool_result = maho_ai::types::Message::ToolResult(maho_ai::types::ToolResultMessage {
+        tool_call_id: "c1".into(),
+        tool_name: "read".into(),
+        content: vec![maho_ai::types::ContentBlock::text("file")],
+        details: None,
+        usage: None,
+        nested_calls: None,
+        added_tool_names: None,
+        is_error: false,
+        timestamp: 3,
+    });
+    let snapshot = summary_snapshot(
+        model,
+        vec![read, unused],
+        200000,
+        vec![
+            serde_json::to_value(&assistant).expect("assistant"),
+            serde_json::to_value(&tool_result).expect("tool result"),
+        ],
+    );
+    let calls = Arc::new(Mutex::new(Vec::<CapturedSummaryCall>::new()));
+    let recorded = Arc::clone(&calls);
+    let runner: SummaryStreamRunner = Arc::new(move |model, context, options| {
+        recorded.lock().expect("calls").push(CapturedSummaryCall {
+            tool_names: context
+                .tools
+                .as_ref()
+                .map(|tools| tools.iter().map(|tool| tool.name.clone()).collect()),
+            extra: options.extra.clone(),
+            messages: context.messages.clone(),
+        });
+        summary_text_stream(model, "recovered summary")
+    });
+    let result = maho_ext_compaction::speculative::run_extension_compaction(
+        &snapshot,
+        Some("faux".into()),
+        false,
+        false,
+        None,
+        None,
+        Some(&runner),
+        &|_| {},
+    )
+    .await
+    .expect("compaction")
+    .expect("summary");
+    assert_eq!(result.summary, "recovered summary");
+    let calls = calls.lock().expect("calls");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool_names, Some(vec!["read".to_string()]));
+    assert_eq!(calls[0].extra["toolChoice"], json!("none"));
+    assert_eq!(calls[0].extra["thinkingEnabled"], json!(false));
+    assert!(calls[0].messages.iter().any(
+        |message| matches!(message, maho_ai::types::Message::ToolResult(result) if result.tool_call_id == "c1")
+    ));
+}
+
+#[tokio::test]
+async fn bare_tool_call_is_not_retried() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let model: Model = serde_json::from_value(json!({"id":"faux","name":"faux","provider":"faux","api":"faux","baseUrl":"https://example.com","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":200000,"maxTokens":8192})).expect("model");
+    let snapshot = summary_snapshot(model, vec![read_tool()], 200000, Vec::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let runner: SummaryStreamRunner = Arc::new(move |model, _, _| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        summary_tool_call_stream(model)
+    });
+    let result = maho_ext_compaction::speculative::run_extension_compaction(
+        &snapshot,
+        Some("faux".into()),
+        false,
+        false,
+        None,
+        None,
+        Some(&runner),
+        &|_| {},
+    )
+    .await;
+    let message = match result {
+        Err(maho_ext_compaction::speculative::SummaryGenerationError::EmptySummary(message)) => {
+            message
+        }
+        other => panic!("expected empty summary, got {other:?}"),
+    };
+    assert!(message.contains("ToolUse"), "{message}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn completions_summary_omits_tools_and_caps_thinking_across_empty_stop_retry() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let model: Model = serde_json::from_value(json!({"id":"relay","name":"relay","provider":"openai","api":"openai-completions","baseUrl":"https://example.com","reasoning":true,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":200000,"maxTokens":32768})).expect("model");
+    let read = read_tool();
+    let system = json!({
+        "role": "system",
+        "content": "mid-session tool declaration",
+        "toolsAdded": [serde_json::to_value(&read).expect("tool")],
+        "timestamp": 3,
+    });
+    let snapshot = summary_snapshot(model, vec![read], 200000, vec![system]);
+    let calls = Arc::new(Mutex::new(Vec::<CapturedSummaryCall>::new()));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let recorded = Arc::clone(&calls);
+    let counter = Arc::clone(&attempts);
+    let runner: SummaryStreamRunner = Arc::new(move |model, context, options| {
+        let attempt = counter.fetch_add(1, Ordering::SeqCst);
+        recorded.lock().expect("calls").push(CapturedSummaryCall {
+            tool_names: context
+                .tools
+                .as_ref()
+                .map(|tools| tools.iter().map(|tool| tool.name.clone()).collect()),
+            extra: options.extra.clone(),
+            messages: context.messages.clone(),
+        });
+        if attempt == 0 {
+            summary_empty_stop_stream(model)
+        } else {
+            summary_text_stream(model, "recovered summary")
+        }
+    });
+    let result = maho_ext_compaction::speculative::run_extension_compaction(
+        &snapshot,
+        Some("faux".into()),
+        false,
+        false,
+        None,
+        None,
+        Some(&runner),
+        &|_| {},
+    )
+    .await
+    .expect("compaction")
+    .expect("summary");
+    assert_eq!(result.summary, "recovered summary");
+    let calls = calls.lock().expect("calls");
+    assert_eq!(calls.len(), 2);
+    for call in calls.iter() {
+        assert!(call.tool_names.is_none(), "{:?}", call.tool_names);
+        assert!(!call.extra.contains_key("toolChoice"));
+        assert_eq!(call.extra["omitEmptyTools"], json!(true));
+        assert_eq!(call.extra["preferDisabledThinking"], json!(true));
+        assert_eq!(call.extra["thinkingBudgets"]["low"], json!(2048));
+        assert_eq!(call.extra["thinkingBudgets"]["high"], json!(2048));
+        assert!(call.messages.iter().all(
+            |message| !matches!(message, maho_ai::types::Message::System(system) if !system.tools_added.is_empty())
+        ));
+    }
+    assert_eq!(calls[0].extra["reasoningEffort"], json!("low"));
+    assert!(!calls[1].extra.contains_key("reasoningEffort"));
 }

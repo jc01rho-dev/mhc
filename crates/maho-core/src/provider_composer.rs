@@ -847,6 +847,18 @@ impl Provider for ComposedProvider {
                 model,
                 context,
                 options.map(|stream| SimpleStreamOptions {
+                    tool_choice: stream
+                        .extra
+                        .get("toolChoice")
+                        .and_then(|value| serde_json::from_value(value.clone()).ok()),
+                    reasoning: stream
+                        .extra
+                        .get("reasoning")
+                        .and_then(|value| serde_json::from_value(value.clone()).ok()),
+                    thinking_budgets: stream
+                        .extra
+                        .get("thinkingBudgets")
+                        .and_then(|value| serde_json::from_value(value.clone()).ok()),
                     stream,
                     ..Default::default()
                 }),
@@ -1333,6 +1345,52 @@ mod tests {
             [
                 "Unknown context size for proxy/nobody-has-this-model-id; using 128000 tokens. Set contextWindow in models.json."
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn extension_stream_simple_receives_tool_choice_and_reasoning_from_extra() {
+        let seen: Arc<
+            std::sync::Mutex<
+                Option<(
+                    Option<maho_ai::types::ToolChoice>,
+                    Option<maho_ai::types::ThinkingLevel>,
+                )>,
+            >,
+        > = Arc::new(std::sync::Mutex::new(None));
+        let recorded = Arc::clone(&seen);
+        let extension = ProviderConfigInput {
+            config: ModelsJsonProvider {
+                api: Some("openai-completions".into()),
+                ..Default::default()
+            },
+            stream_simple: Some(Arc::new(move |_, _, options| {
+                *recorded.lock().expect("options") = options
+                    .as_ref()
+                    .map(|options| (options.tool_choice, options.reasoning));
+                AssistantMessageEventStream::assistant()
+            })),
+            ..Default::default()
+        };
+        let mut provider = composed(None);
+        provider.extension = Some(extension);
+        let mut extra = serde_json::Map::new();
+        extra.insert("toolChoice".into(), serde_json::json!("none"));
+        extra.insert("reasoning".into(), serde_json::json!("low"));
+        let _stream = provider.stream(
+            &test_model(),
+            &Context::default(),
+            Some(StreamOptions {
+                extra,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            *seen.lock().expect("options"),
+            Some((
+                Some(maho_ai::types::ToolChoice::None),
+                Some(maho_ai::types::ThinkingLevel::Low)
+            ))
         );
     }
 

@@ -467,7 +467,6 @@ async fn run_extension_compaction_with_body(
         snapshot.preparation.settings.summarization_max_duration_ms,
     );
     let mut overflow_attempts = 0;
-    let mut tool_retry_spent = false;
     let mut reasoning_retry_spent = false;
     loop {
         if signal.is_some_and(maho_ai::utils::abort::AbortSignal::aborted) {
@@ -503,7 +502,6 @@ async fn run_extension_compaction_with_body(
                             attempt_ms.min(remaining) / 1000.,
                         ),
                         omit_reasoning_options: reasoning_retry_spent,
-                        forbid_tool_calls: tool_retry_spent,
                         stream_runner,
                         cwd: cwd.clone(),
                         session_id: session_id.clone(),
@@ -576,13 +574,6 @@ async fn run_extension_compaction_with_body(
         let serialized = serde_json::to_value(&response).expect("assistant messages serialize");
         let text = summary::get_summary_text(&serialized);
         if text.is_empty() {
-            if response.stop_reason == StopReason::ToolUse
-                && !snapshot.tools.is_empty()
-                && !tool_retry_spent
-            {
-                tool_retry_spent = true;
-                continue;
-            }
             if response.stop_reason == StopReason::Stop
                 && summary::has_summarization_reasoning_override(&snapshot.model)
                 && !reasoning_retry_spent

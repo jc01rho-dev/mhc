@@ -1,4 +1,4 @@
-use maho_ai::types::{Model, ModelThinkingLevel};
+use maho_ai::types::{Message, Model, ModelThinkingLevel, Tool};
 use serde_json::{Value, json};
 
 pub fn summary_max_tokens(model: &Model, context_window: u64) -> u64 {
@@ -14,6 +14,55 @@ pub fn summary_max_tokens(model: &Model, context_window: u64) -> u64 {
     }
 }
 
+/// Numeric adapters share the ceiling with visible text. Keep at least half for the answer and
+/// never spend more than the usual low effort allowance. Level-only APIs (Responses, Gemini 3+,
+/// adaptive Claude) cannot enforce a token split, so they get their off setting or lowest level.
+pub fn summary_thinking_options(model: &Model, max_tokens: u64) -> Value {
+    if !model.reasoning {
+        return json!({});
+    }
+    let cap = 2048.min(max_tokens / 2);
+    let budgets = json!({
+        "minimal": cap.min(1024),
+        "low": cap,
+        "medium": cap,
+        "high": cap,
+        "max": cap,
+    });
+    let minimal_native = model
+        .thinking_level_map
+        .as_ref()
+        .and_then(|map| map.get(&ModelThinkingLevel::Minimal))
+        .and_then(Option::as_deref)
+        == Some("minimal");
+    match model.api.as_str() {
+        "google-generative-ai" | "google-vertex" => {
+            if maho_ai::api::google_shared::uses_google_thinking_level(model) {
+                let level = if minimal_native { "MINIMAL" } else { "LOW" };
+                json!({"thinking":{"enabled":true,"level":level}})
+            } else {
+                json!({"thinking":{"enabled":true,"budgetTokens":cap}})
+            }
+        }
+        "claude-sdk-oauth" => json!({"reasoning":"low","thinkingBudgets":budgets}),
+        "pi-messages" => json!({"reasoning":"low"}),
+        "openai-completions" => json!({"preferDisabledThinking":true,"thinkingBudgets":budgets}),
+        "mistral-conversations" => match &model.thinking_level_map {
+            Some(map) => {
+                let effort = map
+                    .get(&ModelThinkingLevel::Off)
+                    .and_then(Option::as_deref)
+                    .unwrap_or("low");
+                json!({"reasoningEffort":effort})
+            }
+            None => json!({}),
+        },
+        _ => json!({"thinkingBudgets":budgets}),
+    }
+}
+
+/// The empty-stop retry can drop an effort pin or the Anthropic disabled marker. Numeric limits
+/// and Completions switches survive every attempt.
 pub fn summarization_reasoning_options(model: &Model) -> Value {
     if !model.reasoning {
         return json!({});
@@ -21,37 +70,46 @@ pub fn summarization_reasoning_options(model: &Model) -> Value {
     if model.api == "anthropic-messages" {
         return json!({"thinkingEnabled":false});
     }
-    let effort = [
-        (ModelThinkingLevel::Low, "low"),
-        (ModelThinkingLevel::Medium, "medium"),
-        (ModelThinkingLevel::High, "high"),
-    ]
-    .into_iter()
-    .find(|(level, _)| {
-        !matches!(
-            model
-                .thinking_level_map
-                .as_ref()
-                .and_then(|map| map.get(level)),
-            Some(None)
-        )
-    });
-    let Some((_, effort)) = effort else {
-        return json!({});
+    let levels = maho_ai::models::infer_thinking_level_map(model);
+    let get = |level: ModelThinkingLevel| -> Option<Option<String>> {
+        levels.as_ref().and_then(|map| map.get(&level)).cloned()
+    };
+    let effort = if matches!(get(ModelThinkingLevel::Minimal), Some(Some(_))) {
+        Some("minimal")
+    } else {
+        [
+            (ModelThinkingLevel::Low, "low"),
+            (ModelThinkingLevel::Medium, "medium"),
+            (ModelThinkingLevel::High, "high"),
+        ]
+        .into_iter()
+        .find(|(level, _)| !matches!(get(*level), Some(None)))
+        .map(|(_, effort)| effort)
     };
     match model.api.as_str() {
         "openai-responses" | "openai-codex-responses" | "azure-openai-responses" => {
-            json!({"reasoningEffort":effort,"reasoningSummary":null})
+            // With no effort pin the Responses adapters emit the model's off value (normally
+            // "none"). Some models explicitly disallow it.
+            if !matches!(get(ModelThinkingLevel::Off), Some(None))
+                && model.provider != "github-copilot"
+            {
+                return json!({"reasoningSummary":null});
+            }
+            effort.map_or(
+                json!({}),
+                |effort| json!({"reasoningEffort":effort,"reasoningSummary":null}),
+            )
         }
-        "openai-completions" => json!({"reasoningEffort":effort}),
+        "openai-completions" => {
+            effort.map_or(json!({}), |effort| json!({"reasoningEffort":effort}))
+        }
         _ => json!({}),
     }
 }
 
 pub fn has_summarization_reasoning_override(model: &Model) -> bool {
-    summarization_reasoning_options(model)
-        .as_object()
-        .is_some_and(|options| !options.is_empty())
+    let options = summarization_reasoning_options(model);
+    options.get("reasoningEffort").is_some() || options.get("thinkingEnabled").is_some()
 }
 
 pub fn get_summary_text(message: &Value) -> String {
@@ -152,6 +210,41 @@ pub type SummaryStreamRunner = std::sync::Arc<
         + Sync,
 >;
 
+/// Keep only schemas needed to replay Anthropic `tool_use` blocks. New calls are forbidden even
+/// when the history requires those declarations.
+pub fn summary_replay_tools(
+    snapshot_tools: &[Tool],
+    api: &str,
+    messages: &[Message],
+) -> Option<Vec<Tool>> {
+    if api != "anthropic-messages" || snapshot_tools.is_empty() {
+        return None;
+    }
+    let names: std::collections::HashSet<&str> = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::ToolResult(result) => Some(result.tool_name.as_str()),
+            _ => None,
+        })
+        .collect();
+    Some(
+        snapshot_tools
+            .iter()
+            .filter(|tool| names.contains(tool.name.as_str()))
+            .cloned()
+            .collect(),
+    )
+}
+
+/// System messages can redeclare tools even when `Context.tools` is absent.
+fn without_tool_declarations(mut message: Message) -> Message {
+    if let Message::System(system) = &mut message {
+        system.tools_added.clear();
+        system.tools_removed.clear();
+    }
+    message
+}
+
 pub struct SummaryRequestOptions<'a> {
     pub snapshot: &'a crate::speculative::SpeculativeCompactionSnapshot,
     pub messages: &'a [Value],
@@ -162,7 +255,6 @@ pub struct SummaryRequestOptions<'a> {
     pub signal: Option<&'a maho_ai::utils::abort::AbortSignal>,
     pub max_duration: std::time::Duration,
     pub omit_reasoning_options: bool,
-    pub forbid_tool_calls: bool,
     pub stream_runner: Option<&'a SummaryStreamRunner>,
     /// senpi `summarizationStream`: `{ ...options, cwd: context.cwd }`, the absolute session directory
     /// subprocess-backed providers (Claude SDK) need before they accept a summary request.
@@ -202,6 +294,13 @@ pub async fn generate_summary_message(
         &crate::summarization_turn_order::normalize_summarization_turn_order(&typed),
         chrono::Utc::now().timestamp_millis(),
     );
+    let model = &options.snapshot.model;
+    let max_tokens = summary_max_tokens(model, options.snapshot.context_window);
+    let replay_tools = summary_replay_tools(&options.snapshot.tools, &model.api, &messages);
+    let messages: Vec<Message> = messages
+        .into_iter()
+        .map(without_tool_declarations)
+        .collect();
     let context = maho_ai::types::Context {
         active_tool_names: None,
         system_prompt: Some(
@@ -213,14 +312,11 @@ pub async fn generate_summary_message(
                 .into(),
         ),
         messages,
-        tools: (!options.snapshot.tools.is_empty()).then(|| options.snapshot.tools.clone()),
+        tools: replay_tools.clone().filter(|tools| !tools.is_empty()),
     };
     let controller = maho_ai::utils::abort::AbortController::new();
     let mut stream_options = maho_ai::types::StreamOptions {
-        max_tokens: Some(summary_max_tokens(
-            &options.snapshot.model,
-            options.snapshot.context_window,
-        )),
+        max_tokens: Some(max_tokens),
         extra_body: options.extra_body,
         session_id: options.session_id,
         request: maho_ai::types::ProviderRequestOptions {
@@ -245,20 +341,29 @@ pub async fn generate_summary_message(
         },
         ..Default::default()
     };
+    if let Some(thinking) = summary_thinking_options(model, max_tokens).as_object() {
+        stream_options.extra.extend(thinking.clone());
+    }
     if !options.omit_reasoning_options
-        && let Some(reasoning) =
-            summarization_reasoning_options(&options.snapshot.model).as_object()
+        && let Some(reasoning) = summarization_reasoning_options(model).as_object()
     {
         stream_options.extra.extend(reasoning.clone());
     }
-    if options.forbid_tool_calls {
+    if replay_tools.as_ref().is_some_and(|tools| !tools.is_empty())
+        || model.api == "claude-sdk-oauth"
+    {
         stream_options
             .extra
             .insert("toolChoice".into(), json!("none"));
     }
+    if model.api == "openai-completions" {
+        stream_options
+            .extra
+            .insert("omitEmptyTools".into(), json!(true));
+    }
     let stream = match options.stream_runner {
-        Some(runner) => runner(&options.snapshot.model, &context, stream_options),
-        None => maho_ai::compat::stream(&options.snapshot.model, &context, Some(stream_options)),
+        Some(runner) => runner(model, &context, stream_options),
+        None => maho_ai::compat::stream(model, &context, Some(stream_options)),
     };
     consume_summary_stream(
         &stream,

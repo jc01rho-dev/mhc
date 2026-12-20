@@ -3396,6 +3396,17 @@ impl ProviderStreams for OpenAiCompletionsApi {
                     .as_ref()
                     .and_then(|options| options.extra.get("preferDisabledThinking"))
                     .and_then(Value::as_bool),
+                reasoning_effort: options
+                    .as_ref()
+                    .and_then(|options| options.extra.get("reasoningEffort"))
+                    .and_then(Value::as_str)
+                    .and_then(ModelThinkingLevel::parse),
+                thinking_budgets: options
+                    .as_ref()
+                    .and_then(|options| options.extra.get("thinkingBudgets"))
+                    .and_then(|budgets| {
+                        serde_json::from_value::<ThinkingBudgets>(budgets.clone()).ok()
+                    }),
                 stream: options.unwrap_or_default(),
                 ..OpenAiCompletionsOptions::default()
             }),
