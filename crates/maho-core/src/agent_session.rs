@@ -14128,15 +14128,20 @@ impl AgentSession {
                     if crate::provider_failure::refuses_provider(&message) {
                         controller.note_refused_provider(&message.provider);
                     }
-                    switched = controller
-                        .try_fallback(
-                            reason,
-                            crate::retry_fallback::cooldown::SelectorFailure {
-                                error_message: Some(&error),
-                                retry_after_ms: hint.map(|hint| hint as f64),
-                            },
-                        )
-                        .await?;
+                    let failure = crate::retry_fallback::cooldown::SelectorFailure {
+                        error_message: Some(&error),
+                        retry_after_ms: hint.map(|hint| hint as f64),
+                    };
+                    // A model configuration failure's walk excludes every rung of the failing model (senpi#8557).
+                    switched = if crate::retry_fallback::model_config_error::is_model_config_failure(
+                        &message,
+                    ) {
+                        controller
+                            .try_fallback_model_config(reason, failure)
+                            .await?
+                    } else {
+                        controller.try_fallback(reason, failure).await?
+                    };
                     if switched
                         && tier_routed
                         && tier

@@ -23,7 +23,8 @@ pub struct ResolvedRetryFallbackSettings {
     pub chains: FallbackChains,
     pub revert_policy: FallbackRevertPolicy,
     /// senpi `retry.modelConfigFallback` (default off): let a model configuration error, a route that does not
-    /// serve the model, hop to the next rung when that rung is another provider or model id (omo#10832).
+    /// serve the model, hop to the next rung on another provider or model id, skipping the failing model's other
+    /// thinking levels (senpi#8557).
     pub model_config_fallback: bool,
 }
 

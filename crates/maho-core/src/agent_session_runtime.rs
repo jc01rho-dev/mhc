@@ -2264,6 +2264,57 @@ mod tests {
         );
     }
 
+    /// senpi#8557: `set_retry_fallback` keeps the profile's `modelConfigFallback` (omitted, `false` or `true`) in the
+    /// policy it applies and in the one a replacement keeps: a profile's `true` enables the hop, and its explicit
+    /// `false` overrides a host setting that enabled it.
+    #[tokio::test]
+    async fn a_set_retry_fallback_profile_keeps_model_config_fallback_over_the_host_setting() {
+        let (_dir, mut runtime) = runtime_fixture().await;
+        let host = serde_json::from_value::<crate::settings_manager::Settings>(
+            serde_json::json!({"retry": {"enabled": true, "modelConfigFallback": true}}),
+        )
+        .expect("host settings");
+        runtime
+            .session()
+            .with_settings_manager_mut(|settings| {
+                settings.set(crate::settings_manager::SettingsScope::Global, &host)
+            })
+            .expect("host settings");
+        let resolved = |runtime: &AgentSessionRuntime| {
+            runtime.session().with_settings_manager(|settings| {
+                crate::retry_fallback::settings::resolve_retry_fallback_settings(
+                    settings.get().get("retry"),
+                )
+                .model_config_fallback
+            })
+        };
+        for (model_config_fallback, expected) in
+            [(None, true), (Some(false), false), (Some(true), true)]
+        {
+            let mut profile = serde_json::json!({
+                "modelFallback": true,
+                "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+            });
+            if let Some(value) = model_config_fallback {
+                profile["modelConfigFallback"] = serde_json::json!(value);
+            }
+            runtime.set_retry_fallback(&profile);
+            assert_eq!(resolved(&runtime), expected, "{model_config_fallback:?}");
+        }
+        // A replacement starts on a fresh settings manager, where an explicit profile value still decides.
+        for (model_config_fallback, expected) in [(Some(false), false), (Some(true), true)] {
+            let profile = serde_json::json!({
+                "modelFallback": true,
+                "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+                "modelConfigFallback": model_config_fallback,
+            });
+            runtime.set_retry_fallback(&profile);
+            assert!(runtime.new_session(Default::default()).await.expect("new"));
+            assert_eq!(resolved(&runtime), expected, "{model_config_fallback:?}");
+        }
+        runtime.dispose().await;
+    }
+
     #[tokio::test]
     async fn with_session_runs_against_the_replacement_and_switch_cwd_errors_stay_typed() {
         let (dir, mut runtime) = runtime_fixture().await;

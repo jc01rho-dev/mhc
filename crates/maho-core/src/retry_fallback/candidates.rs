@@ -28,8 +28,9 @@ pub struct CandidateFilters<'a> {
     pub is_suppressed: &'a mut dyn FnMut(&str) -> bool,
     pub is_auth_available: &'a dyn Fn(&str) -> bool,
     pub is_circuit_open: &'a dyn Fn(&str) -> bool,
-    /// A model whose every rung is out for this walk (a network blip on it, senpi#3344).
-    pub is_model_skipped: Option<&'a dyn Fn(&str) -> bool>,
+    /// Why a model's every rung is out for this walk, or `None` when it is not: a network blip on it
+    /// (senpi#3344), or a configuration error its route answered (senpi#8557).
+    pub skipped_model: Option<&'a dyn Fn(&str) -> Option<&'static str>>,
     /// Providers whose account-wide usage limit or billing failure this session saw: their entries are skipped.
     pub is_provider_spent: Option<&'a dyn Fn(&str) -> bool>,
     pub skip: &'a mut dyn FnMut(&str, &str),
@@ -97,11 +98,9 @@ fn scan_candidates(
             continue;
         }
         let base = base_selector(&selector);
-        if filters
-            .is_model_skipped
-            .is_some_and(|skipped| skipped(&base))
-        {
-            (filters.skip)(raw, "network-blip");
+        let model_skip = filters.skipped_model.and_then(|skipped| skipped(&base));
+        if let Some(reason) = model_skip {
+            (filters.skip)(raw, reason);
             continue;
         }
         if filters.tried.contains(&rung_selector(
@@ -224,7 +223,7 @@ mod tests {
             is_suppressed: &mut is_suppressed,
             is_auth_available: &|_| true,
             is_circuit_open: &is_circuit_open,
-            is_model_skipped: None,
+            skipped_model: None,
             is_provider_spent: Some(&is_provider_spent),
             skip: &mut skip,
         };
@@ -360,6 +359,47 @@ mod tests {
                 .iter()
                 .any(|(raw, reason)| raw.contains("claude-fable-5-2") && reason == "execution-gate"),
             "{skipped:?}"
+        );
+    }
+
+    /// senpi#8557: a model configuration error's walk excludes every rung of the failing model, so the failing
+    /// model at another thinking level never comes back as the fallback. The skip names its reason.
+    #[test]
+    fn a_model_config_skip_excludes_every_rung_of_the_failing_model_with_its_reason() {
+        let models = models();
+        let entries: Vec<String> = ["p/a:high", "q/d"]
+            .iter()
+            .map(|entry| (*entry).to_owned())
+            .collect();
+        let tried = HashSet::new();
+        let mut is_suppressed = |base: &str| base == "q/d";
+        let skipped_model = |base: &str| (base == "p/a").then_some("model-config");
+        let mut skipped: Vec<(String, String)> = Vec::new();
+        let mut skip = |raw: &str, reason: &str| skipped.push((raw.to_owned(), reason.to_owned()));
+        let mut filters = CandidateFilters {
+            models: &models,
+            tried: &tried,
+            is_suppressed: &mut is_suppressed,
+            is_auth_available: &|_| true,
+            is_circuit_open: &|_| false,
+            skipped_model: Some(&skipped_model),
+            is_provider_spent: None,
+            skip: &mut skip,
+        };
+        let current = CurrentRung {
+            model: &models[0],
+            thinking_level: None,
+        };
+        assert_eq!(
+            first_usable_candidate(&entries, &current, &mut filters).map(|c| c.model.id),
+            None
+        );
+        assert_eq!(
+            skipped,
+            vec![
+                ("p/a:high".to_owned(), "model-config".to_owned()),
+                ("q/d".to_owned(), "suppressed".to_owned()),
+            ]
         );
     }
 
