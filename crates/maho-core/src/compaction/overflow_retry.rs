@@ -27,7 +27,7 @@ impl std::fmt::Display for SummarizationOverflowExhaustedError {
 impl std::error::Error for SummarizationOverflowExhaustedError {}
 fn estimate_wire_tokens(message: &Value) -> u64 {
     let base = estimate_tokens(message);
-    let serialized = message.to_string();
+    let serialized = super::compaction::provider_visible_payload_text(message);
     let extra = cjk_extra_chars(&serialized);
     base.saturating_add(u64::try_from(extra.div_ceil(4)).unwrap_or(u64::MAX))
 }
@@ -393,6 +393,19 @@ mod tests {
             )
             .is_none()
         );
+    }
+    // senpi#9012: the wire CJK surcharge follows provider-visible fields, never local UI details.
+    #[test]
+    fn non_wire_details_do_not_pay_the_cjk_surcharge() {
+        let base = json!({"role":"user","content":"\u{d55c}\u{ae00}","timestamp":0});
+        let with_details = json!({"role":"user","content":"한글","details":{"note":"\u{6f22}\u{5b57}"},"timestamp":0});
+        assert_eq!(estimate_total_tokens(&[base.clone()]), 2);
+        assert_eq!(
+            estimate_total_tokens(std::slice::from_ref(&with_details)),
+            2
+        );
+        let content_cjk = json!({"role":"user","content":"\u{d55c}\u{ae00}\u{6f22}\u{5b57}","details":{"note":"x".repeat(100)},"timestamp":0});
+        assert_eq!(estimate_total_tokens(&[content_cjk]), 3);
     }
     #[test]
     fn cjk_density_is_charged_in_wire_fields() {

@@ -56,6 +56,37 @@ fn message_role(message: &Value) -> Option<&str> {
     message.get("role").and_then(Value::as_str)
 }
 
+/// senpi `providerVisiblePayload` (senpi#9012): only the fields a provider request carries, so local UI
+/// `details` metadata (toolResult, custom, compaction summary) never pays the CJK surcharge.
+fn provider_visible_payload(message: &Value) -> Value {
+    let role = message_role(message);
+    let fields: &[&str] = match role {
+        Some("system") => &["content", "sections", "toolsAdded"],
+        Some("user") | Some("assistant") => &["content"],
+        Some("toolResult") => &["toolName", "content"],
+        Some("custom") => &["customType", "content"],
+        Some("bashExecution") => &["command", "output"],
+        Some("branchSummary") | Some("compactionSummary") => &["summary"],
+        Some("configurationUpdate") => &[],
+        _ => return message.clone(),
+    };
+    let mut projected = serde_json::Map::new();
+    if let Some(role) = role {
+        projected.insert("role".to_string(), Value::String(role.to_string()));
+    }
+    for field in fields {
+        if let Some(value) = message.get(*field) {
+            projected.insert((*field).to_string(), value.clone());
+        }
+    }
+    Value::Object(projected)
+}
+
+/// The provider-visible JSON text the wire and cut-point CJK surcharges are charged on (senpi#9012).
+pub fn provider_visible_payload_text(message: &Value) -> String {
+    provider_visible_payload(message).to_string()
+}
+
 /// senpi contextMessagesForCompactionEntry.
 pub fn context_messages_for_compaction_entry(entry: &Value) -> Vec<Value> {
     if entry_type(entry) == Some("compaction") {
@@ -511,7 +542,7 @@ pub fn cjk_extra_chars(text: &str) -> usize {
 
 pub fn estimate_cut_point_tokens(message: &Value) -> u64 {
     let base = estimate_tokens(message);
-    let serialized = message.to_string();
+    let serialized = provider_visible_payload_text(message);
     let extra = cjk_extra_chars(&serialized);
     base.saturating_add(u64::try_from(extra.div_ceil(4)).unwrap_or(u64::MAX))
 }
@@ -1987,6 +2018,23 @@ mod tests {
 
     fn assistant_text(text: &str) -> Value {
         json!({ "role": "assistant", "content": [{ "type": "text", "text": text }], "stopReason": "stop", "usage": usage(10, 10, 20), "timestamp": 0 })
+    }
+
+    // senpi#9012: a tool result's CJK previews live in local UI `details`, which no provider sees, so the
+    // cut-point CJK surcharge must not count them; CJK in the content still counts.
+    #[test]
+    fn cut_point_estimate_ignores_non_wire_details() {
+        let plain = json!({"role":"toolResult","toolCallId":"call_1","toolName":"eval",
+            "content":[{"type":"text","text":"ok"}],"isError":false,"timestamp":1});
+        let with_details = json!({"role":"toolResult","toolCallId":"call_1","toolName":"eval",
+            "content":[{"type":"text","text":"ok"}],"isError":false,
+            "details":{"statusEvents":[{"preview":"\u{6f22}\u{5b57}".repeat(200)}]},"timestamp":1});
+        assert_eq!(
+            estimate_cut_point_tokens(&with_details),
+            estimate_cut_point_tokens(&plain)
+        );
+        let cjk_content = json!({"role":"user","content":"\u{d55c}\u{ae00}\u{d55c}\u{ae00}"});
+        assert!(estimate_cut_point_tokens(&cjk_content) > estimate_tokens(&cjk_content));
     }
 
     fn assistant_response(stop_reason: &str, error_message: Option<&str>) -> AssistantMessage {
