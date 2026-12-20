@@ -20,6 +20,7 @@ use super::errors::thread_tool_failure;
 use super::host_view::ThreadHost;
 use super::reply_permission::{ReplySender, consumed_senders_of};
 use super::reply_target::reply_target_mismatch;
+use super::send_book::{SendClass, deliver_through_book};
 use super::store_api::GatewayStoreApi;
 use super::store_extensions::{DeclaredSessionOp, SessionCaller, StoreExtensionResult};
 use super::types::{GatewayDeliveryMode, GatewayDeliveryResult, GatewaySender};
@@ -241,7 +242,17 @@ pub(crate) async fn deliver_thread_send(
     } else {
         None
     };
-    let result = engine.deliver(request).await;
+    // A key the caller named admits through the one send book before any transport (#15021); a call's own id is no
+    // key a repeat could name, so a send without one goes straight to the engine.
+    let named = args
+        .get("idempotency_key")
+        .and_then(Value::as_str)
+        .is_some_and(|key| !key.trim().is_empty());
+    let result = if named {
+        deliver_through_book(&engine, request, SendClass::Local).await
+    } else {
+        engine.deliver(request).await
+    };
     let answered = delivery_result(result, thread_link(&target, thread));
     let answer_is_ok = answered.get("kind").and_then(Value::as_str) == Some("ok");
     crate::thread::engine_outdated::with_target_engine_outdated(
