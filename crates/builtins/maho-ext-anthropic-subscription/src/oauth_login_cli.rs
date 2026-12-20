@@ -197,6 +197,12 @@ impl LoginTransaction {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        // The previous dir this login may roll back to, marked before the slot stopped referencing it (senpi#5600).
+        let rollback_dir = write
+            .as_ref()
+            .and_then(|written| written.previous.as_ref())
+            .filter(|previous| previous.is_claude_cli())
+            .and_then(|previous| previous.dir_id.clone());
         let store_result = if let Some(WrittenLogin { written, previous }) = write {
             self.oauth
                 .store
@@ -221,6 +227,14 @@ impl LoginTransaction {
         };
         // If storage failed, do not delete a directory a still-written slot may own.
         store_result?;
+        // Only once the slot references the previous dir again; a marker left behind protects a referenced dir.
+        if let Some(dir_id) = rollback_dir {
+            let _ = crate::claude_cli_relogin_pending::clear_relogin_pending(
+                &self.oauth.cli.agent_dir,
+                &dir_id,
+            )
+            .await;
+        }
         self.remove(&self.dir_id).await
     }
 
@@ -328,16 +342,26 @@ pub(crate) async fn login(
                 && previous.is_claude_cli()
                 && let Some(dir_id) = previous.dir_id
             {
+                let retire_dir_id = dir_id.clone();
+                let agent_dir = oauth.cli.agent_dir.clone();
                 match tokio::spawn(async move { transaction.remove(&dir_id).await }).await {
                     Ok(Ok(RemoveAccountDirOutcome::Removed)) => {}
                     Ok(Ok(RemoveAccountDirOutcome::RemovedWithoutSignOut)) => progress(
                         ui,
                         "Signed in; the previous Claude login could not be signed out, its dir was removed",
                     ),
-                    Ok(Ok(RemoveAccountDirOutcome::NotAnAccountDir) | Err(_)) | Err(_) => progress(
-                        ui,
-                        "Signed in, but the previous Claude account dir could not be removed",
-                    ),
+                    Ok(Ok(RemoveAccountDirOutcome::NotAnAccountDir) | Err(_)) | Err(_) => {
+                        // The dir is left as an ordinary duplicate for a later load to retire.
+                        let _ = crate::claude_cli_relogin_pending::clear_relogin_pending(
+                            &agent_dir,
+                            &retire_dir_id,
+                        )
+                        .await;
+                        progress(
+                            ui,
+                            "Signed in, but the previous Claude account dir could not be removed",
+                        );
+                    }
                 }
             }
             Ok(credential)
@@ -397,6 +421,7 @@ async fn conduct_login(
     };
     let write = transaction.write.clone();
     let dir_id = transaction.dir_id.clone();
+    let login_agent_dir = oauth.cli.agent_dir.clone();
     oauth
         .store
         .modify(
@@ -421,6 +446,18 @@ async fn conduct_login(
                     let previous = accounts
                         .into_iter()
                         .find(|candidate| candidate.name == name);
+                    // Marked before this write publishes the slot that stops referencing the previous dir.
+                    if let Some(previous_dir) = previous
+                        .as_ref()
+                        .filter(|candidate| candidate.is_claude_cli())
+                        .and_then(|candidate| candidate.dir_id.as_deref())
+                    {
+                        crate::claude_cli_relogin_pending::mark_relogin_pending(
+                            &login_agent_dir,
+                            previous_dir,
+                        )
+                        .await?;
+                    }
                     let written = signed_in_slot(previous.as_ref(), name, dir_id, profile);
                     let next = with_slot(base, &written)?;
                     *write

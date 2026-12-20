@@ -191,6 +191,7 @@ pub fn stream_anthropic_subscription(
             &deps.environment,
             request,
             &deps.agent_dir,
+            Some(deps.executable.as_path()),
         )
         .await;
         let (mut pool, pool_error) = match pool {

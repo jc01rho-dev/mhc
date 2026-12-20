@@ -208,6 +208,7 @@ pub async fn managed_pool(
     host: &BTreeMap<String, String>,
     request: Option<&BTreeMap<String, String>>,
     agent_dir: &Path,
+    executable: Option<&Path>,
 ) -> anyhow::Result<Option<ManagedPool>> {
     use maho_ai::auth::types::Credential;
     let mut credential = store.read(PROVIDER_ID, None).await?;
@@ -265,6 +266,15 @@ pub async fn managed_pool(
     {
         let _ = crate::claude_cli_account_dir::backfill_account_links(agent_dir, &slots).await;
     }
+    // Duplicate Claude CLI account dirs are signed out and removed after the read, outside its lock (senpi#5600).
+    crate::claude_cli_account_retire::retire_duplicate_account_dirs(
+        agent_dir,
+        store,
+        executable,
+        &environment,
+        &|message: String| maho_ext_api::diagnostic(&message),
+    )
+    .await;
     let mut accounts = crate::accounts::list_accounts(
         credential
             .as_ref()
@@ -617,10 +627,17 @@ mod tests {
             &BTreeMap::new(),
         );
         let agent_dir = tempfile::tempdir().expect("agent dir");
-        let pool = managed_pool(&store, &settings, &environment, None, agent_dir.path())
-            .await
-            .expect("pool")
-            .expect("managed");
+        let pool = managed_pool(
+            &store,
+            &settings,
+            &environment,
+            None,
+            agent_dir.path(),
+            None,
+        )
+        .await
+        .expect("pool")
+        .expect("managed");
         assert_eq!(pool.lane, TokenInjection::OAuthSlots);
         assert_eq!(pool.accounts.len(), 1);
         assert_eq!(pool.pinned_account.as_deref(), Some("env"));
@@ -698,10 +715,17 @@ mod tests {
             )
             .await
             .expect("seed");
-        let pool = managed_pool(&store, &settings_default(), &environment, None, temp.path())
-            .await
-            .expect("pool")
-            .expect("managed");
+        let pool = managed_pool(
+            &store,
+            &settings_default(),
+            &environment,
+            None,
+            temp.path(),
+            None,
+        )
+        .await
+        .expect("pool")
+        .expect("managed");
         assert_eq!(pool.lane, TokenInjection::OAuthSlots);
         assert_eq!(pool.accounts.len(), 2);
         pool.refresh_selected(
@@ -875,6 +899,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             agent_dir.path(),
+            None,
         )
         .await
         .err()
@@ -887,6 +912,7 @@ mod tests {
                 &BTreeMap::new(),
                 None,
                 agent_dir.path(),
+                None,
             )
             .await
             .expect("explicit ambient")
@@ -1170,6 +1196,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             agent_dir.path(),
+            None,
         )
         .await
         .expect("pool")
@@ -1271,6 +1298,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             agent_dir.path(),
+            None,
         )
         .await
         .expect("pool");
@@ -1306,6 +1334,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             agent_dir.path(),
+            None,
         )
         .await
         .expect("pool");
