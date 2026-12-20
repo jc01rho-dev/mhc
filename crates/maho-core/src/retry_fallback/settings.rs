@@ -22,6 +22,9 @@ pub struct ResolvedRetryFallbackSettings {
     pub model_fallback: bool,
     pub chains: FallbackChains,
     pub revert_policy: FallbackRevertPolicy,
+    /// senpi `retry.modelConfigFallback` (default off): let a model configuration error, a route that does not
+    /// serve the model, hop to the next rung when that rung is another provider or model id (omo#10832).
+    pub model_config_fallback: bool,
 }
 
 pub fn default_fallback_chains() -> FallbackChains {
@@ -70,6 +73,10 @@ pub fn resolve_retry_fallback_settings(settings: Option<&Value>) -> ResolvedRetr
             Some("cooldown-expiry") => FallbackRevertPolicy::CooldownExpiry,
             _ => FallbackRevertPolicy::Turn,
         },
+        model_config_fallback: settings
+            .and_then(|s| s.get("modelConfigFallback"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }
 }
 
@@ -152,6 +159,18 @@ mod tests {
         assert!(
             resolve_retry_fallback_settings(Some(&settings)).chains["claude-fable-5"].is_empty()
         );
+    }
+    /// senpi#8557: `retry.modelConfigFallback` is an opt-in; unset and any non-`true` value leave it off.
+    #[test]
+    fn the_model_config_hop_is_off_unless_switched_on() {
+        let resolve = |value: Option<Value>| {
+            resolve_retry_fallback_settings(value.as_ref()).model_config_fallback
+        };
+        assert!(!resolve(None));
+        assert!(!resolve(Some(json!({}))));
+        assert!(!resolve(Some(json!({"modelConfigFallback": false}))));
+        assert!(!resolve(Some(json!({"modelConfigFallback": "yes"}))));
+        assert!(resolve(Some(json!({"modelConfigFallback": true}))));
     }
     #[test]
     fn explicit_never_and_disabled_are_preserved() {

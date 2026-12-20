@@ -12613,12 +12613,11 @@ impl AgentSession {
         {
             return false;
         }
-        if Self::is_local_failure(message)
-            || self.is_required_compaction_error(message)
-            || crate::retry_fallback::model_config_error::is_model_config_failure(message)
-        {
+        if Self::is_local_failure(message) || self.is_required_compaction_error(message) {
             return false;
         }
+        let refused_provider =
+            crate::provider_failure::refuses_provider(message).then_some(message.provider.as_str());
         message.stop_reason == StopReason::Error
             && self.request_shape_decision(message)
                 == crate::retry_fallback::request_shape::RequestShapeDecision::NotRequestShape
@@ -12634,12 +12633,20 @@ impl AgentSession {
                 .content
                 .iter()
                 .any(|content| matches!(content, maho_ai::types::ContentBlock::ToolCall(_)))
-            && self
-                .can_try_fallback_refused(
-                    crate::provider_failure::refuses_provider(message)
-                        .then_some(message.provider.as_str()),
-                )
-                .await
+            && self.can_try_fallback_refused(refused_provider).await
+            // A model configuration error hops only when `retry.modelConfigFallback` allows it (omo#10832).
+            && (!crate::retry_fallback::model_config_error::is_model_config_failure(message)
+                || self.can_hop_model_config_failure(refused_provider).await)
+    }
+
+    /// senpi `canHopModelConfigFailure(refusedProvider)`: a model configuration error hops only when
+    /// `retry.modelConfigFallback` allows it (omo#10832).
+    async fn can_hop_model_config_failure(&self, refused_provider: Option<&str>) -> bool {
+        self.retry_fallback
+            .lock()
+            .await
+            .as_mut()
+            .is_some_and(|controller| controller.can_hop_model_config_failure(refused_provider))
     }
 
     /// senpi `canTryFallback(refusedProvider)` (senpi#2491).
@@ -13828,12 +13835,14 @@ impl AgentSession {
                     request_shape_recover = true;
                 }
             }
+            // Reported whether or not a fallback hop then handled the turn: the route still does not serve the
+            // model (senpi#8557).
+            if crate::retry_fallback::model_config_error::is_model_config_failure(&message) {
+                self.report_model_config_error(&message);
+            }
             if !request_shape_recover
                 && !heap_future(|| self.retry_can_admit_provider(&message)).await
             {
-                if crate::retry_fallback::model_config_error::is_model_config_failure(&message) {
-                    self.report_model_config_error(&message);
-                }
                 if let Some(error) = message.error_message.clone()
                     && maho_ai::utils::overflow::is_cursor_quota_resource_exhausted(
                         &maho_ai::utils::overflow::CursorExhaustionProbe::from_message(&message),

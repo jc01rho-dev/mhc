@@ -298,8 +298,8 @@ impl PartialEq for AgentSessionLaunchProfile {
     }
 }
 
-/// senpi `applyRetryFallbackProfile`: overlays `{ modelFallback, fallbackChains }` on the session's
-/// settings as an in-memory override that is never written to a settings file.
+/// senpi `applyRetryFallbackProfile`: overlays `{ modelFallback, fallbackChains, modelConfigFallback }` on the
+/// session's settings as an in-memory override that is never written to a settings file.
 pub fn apply_retry_fallback_profile(
     settings: &mut crate::settings_manager::SettingsManager,
     profile: &serde_json::Value,
@@ -310,6 +310,14 @@ pub fn apply_retry_fallback_profile(
     }
     if let Some(chains) = profile.get("fallbackChains") {
         retry.insert("fallbackChains".to_owned(), chains.clone());
+    }
+    // senpi#8557: a profile's own `modelConfigFallback` (omitted, `false` or `true`) decides this session's hop,
+    // so an explicit `false` overrides a host setting that enabled it.
+    if let Some(model_config_fallback) = profile.get("modelConfigFallback") {
+        retry.insert(
+            "modelConfigFallback".to_owned(),
+            model_config_fallback.clone(),
+        );
     }
     settings.apply_overrides(&serde_json::Map::from_iter([(
         "retry".to_owned(),

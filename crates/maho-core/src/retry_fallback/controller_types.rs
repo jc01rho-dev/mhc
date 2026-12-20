@@ -48,6 +48,8 @@ pub struct CircuitFailure {
 pub struct FallbackSettings {
     pub model_fallback: bool,
     pub chains: BTreeMap<String, Vec<String>>,
+    /// senpi `retry.modelConfigFallback`; absent means off.
+    pub model_config_fallback: Option<bool>,
 }
 
 /// The events a fallback controller emits (upstream `RetryFallbackControllerDeps.emit`).
