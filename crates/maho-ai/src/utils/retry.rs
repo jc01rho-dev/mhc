@@ -684,6 +684,7 @@ mod tests {
         assert!(is_retryable_assistant_error(&message));
         message.error_cause = Some(crate::types::AssistantErrorCause::ModelConfig {
             model: "faux/faux-1".into(),
+            pool_empty: None,
         });
         assert!(!is_retryable_assistant_error(&message));
     }
