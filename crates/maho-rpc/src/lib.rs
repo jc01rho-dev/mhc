@@ -146,6 +146,7 @@ pub mod host_reservations;
 pub mod host_run_activity;
 pub mod host_runner;
 pub mod host_scope;
+pub mod host_scratch_scan;
 pub mod host_session_accounts;
 pub mod host_session_control;
 pub mod host_session_detach;
