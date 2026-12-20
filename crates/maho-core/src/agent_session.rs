@@ -15232,6 +15232,7 @@ impl AgentSession {
                 persist_default,
                 notice: notice.clone(),
                 switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                effect_id: effect_id.map(str::to_owned),
             });
             self.emit(AgentSessionEvent::ModelChangePending {
                 model,
@@ -15363,6 +15364,7 @@ impl AgentSession {
                         persist_default,
                         notice: notice.clone(),
                         switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                        effect_id: effect_id.map(str::to_owned),
                     });
                     self.emit(AgentSessionEvent::ModelChangePending {
                         model,
@@ -15586,6 +15588,7 @@ impl AgentSession {
                     persist_default: true,
                     notice: notice.clone(),
                     switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                    effect_id: None,
                 });
                 self.emit(AgentSessionEvent::ModelChangePending {
                     model,
@@ -15859,6 +15862,7 @@ impl AgentSession {
                 persist_default: false,
                 notice: "Resume compaction required before the first provider request".into(),
                 switch_token_scale: 1.0,
+                effect_id: None,
             });
         }
         Ok(())
