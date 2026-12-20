@@ -232,16 +232,30 @@ pub fn stream_anthropic_subscription(
             .and_then(|_| {
                 crate::limit_recheck::accounts_for_turn(&deps.agent_dir, session, &context)
             });
+        // senpi#8850: a session that keeps no transcript is never resident and never writes a frames seed.
+        let ephemeral_session = options
+            .as_ref()
+            .map(|options| {
+                options
+                    .stream
+                    .extra
+                    .get("ephemeralSession")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
         // senpi `residentAuthLaneMessages`: the account this session's SDK transcript lives under is preferred while
         // it can serve (senpi#2891). Only the resident lane passes it; a one-shot turn has no transcript to follow.
-        let resident_lane = options.as_ref().is_some_and(|options| {
-            options.stream.request.stream_kind == Some(maho_ai::types::StreamKind::Main)
-        }) && deps
-            .settings
-            .values
-            .get("resumeMode")
-            .and_then(serde_json::Value::as_str)
-            != Some("off");
+        let resident_lane = !ephemeral_session
+            && options.as_ref().is_some_and(|options| {
+                options.stream.request.stream_kind == Some(maho_ai::types::StreamKind::Main)
+            })
+            && deps
+                .settings
+                .values
+                .get("resumeMode")
+                .and_then(serde_json::Value::as_str)
+                != Some("off");
         // A summary (or any other non-main request) belongs to the same session: prefer the live session's
         // account, or a restored binding's, exactly like the resident path does (senpi#2987).
         let preferred_account = match options
@@ -408,7 +422,7 @@ pub fn stream_anthropic_subscription(
                 watch.reconcile(session, messages); watch.prompt_note(session, messages, &resolved.to_sdk)
             });
             let options_json = match &options {
-                Some(options) => json!({"toolChoice":options.tool_choice,"reasoning":options.reasoning,"thinkingBudgets":options.thinking_budgets}),
+                Some(options) => json!({"toolChoice":options.tool_choice,"reasoning":options.reasoning,"thinkingBudgets":options.thinking_budgets,"ephemeralSession":options.stream.extra.get("ephemeralSession").cloned().unwrap_or(serde_json::Value::Null)}),
                 None => json!({}),
             };
             if let Some(session) = options.as_ref().and_then(|options|options.stream.session_id.as_deref()) {
@@ -420,8 +434,8 @@ pub fn stream_anthropic_subscription(
             let mut configuration = crate::options::build_query_configuration(crate::options::QueryOptionsInput { model: &model_json, context: &context_json, stream_options: &options_json, settings: &deps.settings, lane, cwd: &deps.cwd, agent_dir: &deps.agent_dir, config_directory: ".omo", tools: Some(&resolved.sdk_tools), executable: deps.executable.to_str(), session_id: options.as_ref().and_then(|options|options.stream.session_id.as_deref()) })?;
             asked_legacy_long_context = crate::context_window::asks_legacy_long_context(configuration["model"].as_str());
             if options.as_ref().is_none_or(|options| options.tool_choice != Some(maho_ai::types::ToolChoice::None)) && !resolved.custom_tools.is_empty() { configuration["customTools"] = json!(resolved.custom_tools); }
-            let resident = options.as_ref().filter(|_| resident_lane).and_then(|options| options.stream.session_id.as_deref());
-            if resident.is_none() && options.as_ref().is_some_and(|options| options.stream.request.stream_kind == Some(maho_ai::types::StreamKind::Main)) {
+            let resident = if ephemeral_session { None } else { options.as_ref().filter(|_| resident_lane).and_then(|options| options.stream.session_id.as_deref()) };
+            if !ephemeral_session && resident.is_none() && options.as_ref().is_some_and(|options| options.stream.request.stream_kind == Some(maho_ai::types::StreamKind::Main)) {
                 // Settings are read per turn, so this is the first admission to see a reload or edit that turned the lane
                 // off: close the resident process it left now, not at the idle reaper (senpi#5580).
                 if deps.settings.values.get("resumeMode").and_then(serde_json::Value::as_str) == Some("off")
@@ -439,7 +453,7 @@ pub fn stream_anthropic_subscription(
                 // senpi checks `compact_boundary` in the loop both lanes share; the resident turn delivers through a
                 // callback, so the boundary is recorded here and the turn is stopped once the registry returns it.
                 let mut native_compaction = false;
-                let result = registry.turn(crate::session_stream::ResidentInput { session, account: &account, model: &model.id, context: &context_json, options: &configuration, executable: &deps.executable, environment: &environment, auth_lane: lane_name, custom: &resolved.to_sdk, tool_note: tool_note.as_deref(), now: (deps.now)() as u64, transcript_available: true, signal: signal.as_ref(), credential_digest: credential_digest.as_deref(), context_window, seed_model: Some(&model), cold_seed_replay: Some(crate::settings::resolve_cold_seed_replay(&deps.settings)), verify_initialization }, |message| {
+                let result = registry.turn(crate::session_stream::ResidentInput { session, account: &account, model: &model.id, context: &context_json, options: &configuration, executable: &deps.executable, environment: &environment, auth_lane: lane_name, custom: &resolved.to_sdk, tool_note: tool_note.as_deref(), now: (deps.now)() as u64, transcript_available: true, signal: signal.as_ref(), credential_digest: credential_digest.as_deref(), context_window, seed_model: Some(&model), cold_seed_replay: if ephemeral_session { Some("flat") } else { Some(crate::settings::resolve_cold_seed_replay(&deps.settings)) }, verify_initialization }, |message| {
                     crate::auth_attempt::record_limit_windows(&message, &account);
                     if native_compaction { return; }
                     if senpi_owns_compaction && message["type"] == "system" && message["subtype"] == "compact_boundary" { native_compaction = true; return; }

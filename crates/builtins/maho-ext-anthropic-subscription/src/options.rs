@@ -240,8 +240,24 @@ pub fn tool_options(
     if tool_less {
         options.insert("maxTurns".into(), json!(1));
     }
+    // senpi#8850: a session that keeps no transcript leaves no Claude Code session record either.
+    let ephemeral = input
+        .stream_options
+        .get("ephemeralSession")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if ephemeral {
+        options.insert("persistSession".into(), json!(false));
+    }
+    let mut extra_args = serde_json::Map::new();
     if strict {
-        options.insert("extraArgs".into(), json!({"strict-mcp-config":null}));
+        extra_args.insert("strict-mcp-config".into(), serde_json::Value::Null);
+    }
+    if ephemeral {
+        extra_args.insert("no-session-persistence".into(), serde_json::Value::Null);
+    }
+    if !extra_args.is_empty() {
+        options.insert("extraArgs".into(), serde_json::Value::Object(extra_args));
     }
     options
 }
