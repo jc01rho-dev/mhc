@@ -2507,5 +2507,13 @@ mod queue_ownership_tests {
         // A commit against the current revision lands.
         assert!(agent.set_messages_if_unchanged(revision, derived.clone(), |_| true));
         assert_eq!(agent.state().messages(), derived.as_slice());
+        // An append between the read and the commit invalidates the read revision too.
+        let revision = agent.with_messages_at_revision(|_, revision| revision);
+        agent.append_messages(first.clone());
+        let mut appended = derived.clone();
+        appended.extend(first);
+        assert_ne!(agent.with_messages_at_revision(|_, now| now), revision);
+        assert!(!agent.set_messages_if_unchanged(revision, derived, |_| true));
+        assert_eq!(agent.state().messages(), appended.as_slice());
     }
 }
