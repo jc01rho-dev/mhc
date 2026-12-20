@@ -2544,9 +2544,9 @@ struct SessionWorkRelease {
 }
 
 impl SessionWorkRelease {
-    fn release(&self) -> bool {
+    fn release(&self) {
         let Some(guard) = lock(&self.guard).take() else {
-            return false;
+            return;
         };
         let inputs_settled = self
             .input_hold
@@ -2556,7 +2556,6 @@ impl SessionWorkRelease {
         if inputs_settled {
             self.admission.notify_inputs_settled();
         }
-        true
     }
 }
 
@@ -8841,15 +8840,16 @@ impl AgentSession {
                     state.aborted = true;
                     state.work.as_ref().and_then(std::sync::Weak::upgrade)
                 };
+                if let Some(inner) = weak.upgrade() {
+                    AgentSession { inner }.state().prompt_start_pending = false;
+                }
                 if let Some(work) = work {
                     work.release();
                 }
-                if let Some(inner) = weak.upgrade() {
-                    let session = AgentSession { inner };
-                    session.state().prompt_start_pending = false;
-                    if inputs_settled {
-                        session.external_admission.notify_inputs_settled();
-                    }
+                if inputs_settled && let Some(inner) = weak.upgrade() {
+                    AgentSession { inner }
+                        .external_admission
+                        .notify_inputs_settled();
                 }
             });
             if signal.aborted() {
@@ -10039,8 +10039,8 @@ impl AgentSession {
             Some(preflight) => (Some(preflight.input_hold), Some(preflight.abort)),
             None => (None, None),
         };
-        let _session_work = if let Some(abort_state) = preflight_abort_state.as_ref() {
-            let mut state = lock(abort_state);
+        let session_work = if let Some(abort_state) = preflight_abort_state {
+            let mut state = lock(&abort_state);
             if state.aborted
                 || options
                     .preflight_abort
