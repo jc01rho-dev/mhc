@@ -9,7 +9,10 @@ use maho_core::{
     settings_manager::{InMemorySettingsStorage, SettingsManager},
 };
 use maho_rpc::{
-    connection_handler::{build_rpc_session_state, handle_input_line, handle_session_command},
+    connection_handler::{
+        build_rpc_session_state, build_rpc_session_state_with_dialogs, handle_input_line,
+        handle_session_command,
+    },
     rpc_types::{RpcCommand, RpcResponseResult},
     session_attribution::SessionActivityRegistry,
     session_registry::{OpenAdmission, RpcSessionLaunchProfile, RpcSessionRegistry},
@@ -414,6 +417,516 @@ async fn state_carries_session_quiescence_for_an_idle_session() {
             "reason": "idle",
             "blockers": []
         })
+    );
+    session.dispose().await;
+}
+
+// senpi#8849 (upstream 3124d9ba5c, test/suite/regressions/8849-session-quiescence.test.ts). The upstream
+// regression mocks the session lifecycle getter and calls `buildRpcSessionState`; the fork has no getter
+// mocking, so the pure verdict cases build a real idle lifecycle snapshot, shallow-merge the same overrides
+// upstream spreads over it (seq/epoch/revision forced to the upstream constants), and call the verdict fn.
+// The live-session cases (input admission, restored delivery) go through the real builder and get_state.
+
+const QUIESCENCE_SINCE: &str = "2026-11-01T00:00:00.000Z";
+// Date.parse("2099-11-01T00:00:00.000Z"): a far-future provider retry deadline.
+const RETRY_AT_MS: u64 = 4_097_174_400_000;
+
+fn quiescence_human_wait(kind: &str) -> serde_json::Value {
+    json!({
+        "kind": kind,
+        "originSessionId": "root",
+        "requestId": kind,
+        "revision": 1,
+        "since": QUIESCENCE_SINCE,
+    })
+}
+
+fn quiescence_stalled_waits() -> serde_json::Value {
+    json!({
+        "human": [quiescence_human_wait("stalled")],
+        "background": [],
+        "children": 0,
+    })
+}
+
+fn quiescence_unattended_hold() -> serde_json::Value {
+    json!({"kind": "unattended", "since": QUIESCENCE_SINCE})
+}
+
+/// Shallow-merge `overrides` onto a real idle lifecycle (seq/epoch/revision forced like upstream's
+/// `project(fields)`), then evaluate the pure verdict. `adjust` sets the non-lifecycle facts/live inputs
+/// upstream mocks on the session (compacting, pending counts, retry wait, ...).
+fn project_quiescence(
+    session: &maho_core::agent_session::AgentSession,
+    overrides: serde_json::Value,
+    adjust: impl FnOnce(
+        &mut maho_core::session_quiescence::SessionQuiescenceFacts,
+        &mut maho_core::session_quiescence::SessionQuiescenceLive,
+    ),
+) -> serde_json::Value {
+    let mut lifecycle_json = session.lifecycle_snapshot();
+    lifecycle_json["seq"] = json!(42);
+    lifecycle_json["epoch"] = json!(3);
+    lifecycle_json["humanInputRevision"] = json!(9);
+    if let (Some(base), Some(over)) = (lifecycle_json.as_object_mut(), overrides.as_object()) {
+        for (key, value) in over {
+            base.insert(key.clone(), value.clone());
+        }
+    }
+    let lifecycle: maho_core::session_lifecycle_types::SessionLifecycle =
+        serde_json::from_value(lifecycle_json).expect("lifecycle snapshot round-trips");
+    let mut facts = maho_core::session_quiescence::SessionQuiescenceFacts {
+        lifecycle,
+        holds: Vec::new(),
+        activity_busy: false,
+        is_streaming: false,
+        is_compacting: false,
+        is_bash_running: false,
+        run_paused: false,
+        pending_message_count: 0,
+        paused_held_input_count: 0,
+        pending_questions: 0,
+        pending_dialogs: 0,
+        retry_wait_until: None,
+        engine_turn_cap: false,
+        blocked_by_history: false,
+    };
+    let mut live = maho_core::session_quiescence::SessionQuiescenceLive {
+        input_admission_pending: false,
+        pending_delivery: false,
+        retrying: false,
+    };
+    adjust(&mut facts, &mut live);
+    let quiescence = maho_core::session_quiescence::session_quiescence(&facts, &live);
+    serde_json::to_value(quiescence).expect("quiescence serializes")
+}
+
+/// Upstream: `it.each(["done","failed","cancelled"]) ("a %s run can be quiet")`.
+#[tokio::test]
+async fn quiescence_terminal_runs_can_be_quiet() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session_in(&temp).await;
+    for state in ["done", "failed", "cancelled"] {
+        let q = project_quiescence(&session, json!({"state": state}), |_, _| {});
+        assert_eq!(q["version"], json!(1), "state {state}");
+        assert_eq!(q["seq"], json!(42), "state {state}");
+        assert_eq!(q["epoch"], json!(3), "state {state}");
+        assert_eq!(q["humanInputRevision"], json!(9), "state {state}");
+        assert_eq!(q["quiet"], json!(true), "state {state}");
+        assert_eq!(q["reason"], json!("ended"), "state {state}");
+        assert_eq!(q["blockers"], json!([]), "state {state}");
+        assert!(
+            q.get("retryAtMs").is_none(),
+            "no retry deadline for {state}"
+        );
+    }
+    session.dispose().await;
+}
+
+/// Upstream: "reports an inert stall as quiet before restart" and "a reopened unattended stall is quiet even
+/// though the legacy paused flag is true". The verdict never reads legacy `paused`; only the RunFence-derived
+/// `run_paused` fact (false here), so the mocked legacy paused=true has no input to affect.
+#[tokio::test]
+async fn quiescence_inert_stall_and_unattended_hold_are_quiet() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session_in(&temp).await;
+
+    let q = project_quiescence(
+        &session,
+        json!({"state": "waiting_human", "waitingOn": quiescence_stalled_waits()}),
+        |_, _| {},
+    );
+    assert_eq!(q["quiet"], json!(true));
+    assert_eq!(q["reason"], json!("stalled"));
+    assert_eq!(q["blockers"], json!([]));
+
+    let unattended = json!({
+        "state": "held",
+        "holds": [quiescence_unattended_hold()],
+        "waitingOn": quiescence_stalled_waits(),
+    });
+    let q = project_quiescence(&session, unattended, |_, _| {});
+    assert_eq!(q["quiet"], json!(true));
+    assert_eq!(q["reason"], json!("unattended"));
+    assert_eq!(q["blockers"], json!([]));
+
+    session.dispose().await;
+}
+
+/// Upstream: `it.each(["question","approval","goal_blocked","goal_paused","interrupted_run"])
+/// ("an unattended hold cannot mask a %s wait")`.
+#[tokio::test]
+async fn quiescence_unattended_hold_cannot_mask_live_human_waits() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session_in(&temp).await;
+    for kind in [
+        "question",
+        "approval",
+        "goal_blocked",
+        "goal_paused",
+        "interrupted_run",
+    ] {
+        let mut waits = quiescence_stalled_waits();
+        waits["human"] = json!([
+            quiescence_human_wait("stalled"),
+            quiescence_human_wait(kind)
+        ]);
+        let overrides = json!({
+            "state": "held",
+            "holds": [quiescence_unattended_hold()],
+            "waitingOn": waits,
+        });
+        let q = project_quiescence(&session, overrides, |_, _| {});
+        assert_eq!(q["quiet"], json!(false), "kind {kind}");
+        let blockers = q["blockers"].as_array().expect("blockers array");
+        assert!(
+            blockers.contains(&json!(kind)),
+            "kind {kind}: blockers {blockers:?}"
+        );
+        assert!(!blockers.contains(&json!("unattended")));
+        assert!(!blockers.contains(&json!("stalled")));
+    }
+    session.dispose().await;
+}
+
+/// Upstream: `it.each(["run_fence","session_hold","inherited_hold"]) ("an additional %s blocks")`.
+#[tokio::test]
+async fn quiescence_additional_holds_block_beside_unattended() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session_in(&temp).await;
+    for kind in ["run_fence", "session_hold", "inherited_hold"] {
+        let extra = json!({"kind": kind, "since": QUIESCENCE_SINCE});
+        let overrides = json!({
+            "state": "held",
+            "holds": [quiescence_unattended_hold(), extra],
+            "waitingOn": quiescence_stalled_waits(),
+        });
+        let q = project_quiescence(&session, overrides, |_, _| {});
+        assert_eq!(q["quiet"], json!(false), "hold {kind}");
+        let blockers = q["blockers"].as_array().expect("blockers array");
+        assert!(
+            blockers.contains(&json!(kind)),
+            "hold {kind}: blockers {blockers:?}"
+        );
+    }
+    session.dispose().await;
+}
+
+/// Upstream: the `it.each([...])` table "blocks on %s even without a live turn" (running, children,
+/// background, restoring, run_paused, children/background masked beneath an unattended hold, retry).
+#[tokio::test]
+async fn quiescence_blocks_without_a_live_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session_in(&temp).await;
+
+    let mut stalled_children = quiescence_stalled_waits();
+    stalled_children["children"] = json!(2);
+    let mut stalled_background_omitted = quiescence_stalled_waits();
+    stalled_background_omitted["backgroundOmitted"] = json!(1);
+
+    let cases: Vec<(&str, serde_json::Value, &str)> = vec![
+        ("running", json!({"state": "running"}), "running"),
+        (
+            "waiting_children",
+            json!({"state": "waiting_children"}),
+            "children",
+        ),
+        (
+            "waiting_background",
+            json!({"state": "waiting_background"}),
+            "background",
+        ),
+        ("restoring", json!({"restoring": true}), "restoring"),
+        ("run_paused", json!({"runPaused": true}), "run_paused"),
+        (
+            "children beneath an unattended hold",
+            json!({
+                "state": "held",
+                "holds": [quiescence_unattended_hold()],
+                "waitingOn": stalled_children,
+            }),
+            "children",
+        ),
+        (
+            "background omitted beneath an unattended hold",
+            json!({
+                "state": "held",
+                "holds": [quiescence_unattended_hold()],
+                "waitingOn": stalled_background_omitted,
+            }),
+            "background",
+        ),
+        (
+            "scheduled retry",
+            json!({
+                "state": "failed",
+                "failure": {"reason": "provider_error", "retryAtMs": RETRY_AT_MS},
+            }),
+            "retry",
+        ),
+    ];
+
+    for (label, overrides, expected) in cases {
+        let q = project_quiescence(&session, overrides, |_, _| {});
+        assert_eq!(q["quiet"], json!(false), "case {label}");
+        let blockers = q["blockers"].as_array().expect("blockers array");
+        assert!(
+            blockers.contains(&json!(expected)),
+            "case {label}: blockers {blockers:?} should contain {expected}"
+        );
+    }
+    session.dispose().await;
+}
+
+/// Upstream: "keeps child, background and scheduled retry evidence beneath a stall".
+#[tokio::test]
+async fn quiescence_keeps_child_background_retry_evidence_beneath_stall() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session_in(&temp).await;
+
+    let mut waits = quiescence_stalled_waits();
+    waits["children"] = json!(1);
+    waits["background"] = json!([{
+        "source": "provider-retry",
+        "activeCount": 1,
+        "retryAtMs": RETRY_AT_MS,
+    }]);
+    let overrides = json!({
+        "state": "held",
+        "holds": [quiescence_unattended_hold()],
+        "waitingOn": waits,
+    });
+    let q = project_quiescence(&session, overrides, |_, _| {});
+    assert_eq!(q["quiet"], json!(false));
+    let blockers = q["blockers"].as_array().expect("blockers array");
+    for expected in ["children", "background", "retry"] {
+        assert!(
+            blockers.contains(&json!(expected)),
+            "expected {expected} in blockers {blockers:?}"
+        );
+    }
+    assert_eq!(q["retryAtMs"].as_u64(), Some(RETRY_AT_MS));
+    session.dispose().await;
+}
+
+/// Upstream: "includes live work while a lifecycle update is still pending" (isCompacting,
+/// pendingMessageCount, isBashRunning read live beneath an unattended/stalled lifecycle).
+#[tokio::test]
+async fn quiescence_includes_live_work_facts_beneath_stall() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session_in(&temp).await;
+    let overrides = json!({
+        "state": "held",
+        "holds": [quiescence_unattended_hold()],
+        "waitingOn": quiescence_stalled_waits(),
+    });
+    let q = project_quiescence(&session, overrides, |facts, _live| {
+        facts.is_compacting = true;
+        facts.pending_message_count = 1;
+        facts.is_bash_running = true;
+    });
+    assert_eq!(q["quiet"], json!(false));
+    let blockers = q["blockers"].as_array().expect("blockers array");
+    for expected in ["compacting", "pending_messages", "bash"] {
+        assert!(
+            blockers.contains(&json!(expected)),
+            "expected {expected} in blockers {blockers:?}"
+        );
+    }
+    session.dispose().await;
+}
+
+/// Blocker-mapping core of upstream "checks the live question and dialog registries before their lifecycle
+/// event": a pending question/dialog count turns an otherwise-quiet unattended/stalled lifecycle blocked.
+/// The full live-registry integration is skipped in the fork (see report): there is no session-keyed global
+/// question bridge for the free state builder, and the builder hardcodes `pending_questions` to 0; the pure
+/// verdict mapping is what is expressible without that harness.
+#[tokio::test]
+async fn quiescence_maps_pending_question_and_dialog_counts() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session_in(&temp).await;
+    let overrides = json!({
+        "state": "held",
+        "holds": [quiescence_unattended_hold()],
+        "waitingOn": quiescence_stalled_waits(),
+    });
+
+    let q = project_quiescence(&session, overrides.clone(), |facts, _live| {
+        facts.pending_questions = 1;
+    });
+    assert_eq!(q["quiet"], json!(false));
+    assert!(
+        q["blockers"]
+            .as_array()
+            .expect("blockers array")
+            .contains(&json!("question")),
+        "question blockers {:?}",
+        q["blockers"]
+    );
+
+    let q = project_quiescence(&session, overrides, |facts, _live| {
+        facts.pending_dialogs = 1;
+    });
+    assert_eq!(q["quiet"], json!(false));
+    assert!(
+        q["blockers"]
+            .as_array()
+            .expect("blockers array")
+            .contains(&json!("dialog")),
+        "dialog blockers {:?}",
+        q["blockers"]
+    );
+
+    session.dispose().await;
+}
+
+/// Dialog half of the live-registry case through the builder seam: `build_rpc_session_state_with_dialogs`
+/// counts the supplied open frames into the quiescence `dialog` blocker before any lifecycle event.
+#[tokio::test]
+async fn state_quiescence_counts_passed_dialog_frames() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session_in(&temp).await;
+    let frame = json!({"id": "dialog-1", "type": "extension_ui_request", "method": "confirm"});
+    let state = build_rpc_session_state_with_dialogs(&session, None, vec![frame]);
+    let q = &state["quiescence"];
+    assert_eq!(q["quiet"], json!(false));
+    let blockers = q["blockers"].as_array().expect("blockers array");
+    assert!(
+        blockers.contains(&json!("dialog")),
+        "dialog blockers {blockers:?}"
+    );
+    session.dispose().await;
+}
+
+/// Upstream: "get_state reflects an input arriving and settling between reads at the same lifecycle revision".
+#[tokio::test]
+async fn get_state_quiescence_tracks_input_admission_between_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session_in(&temp).await;
+
+    let snapshot = session.lifecycle_snapshot();
+    let revision = json!({
+        "seq": snapshot["seq"],
+        "epoch": snapshot["epoch"],
+        "humanInputRevision": snapshot["humanInputRevision"],
+    });
+
+    async fn read_quiescence(
+        session: &maho_core::agent_session::AgentSession,
+        id: &str,
+    ) -> serde_json::Value {
+        let line = format!(r#"{{"id":"{id}","sessionId":"sess-1","type":"get_state"}}"#);
+        let wire = handle_input_line(session, &line)
+            .await
+            .expect("get_state handles")
+            .expect("a response line");
+        let value: serde_json::Value = serde_json::from_str(&wire).expect("response json");
+        assert_eq!(value["success"], json!(true));
+        value["data"]["quiescence"].clone()
+    }
+
+    let before = read_quiescence(&session, "before").await;
+    assert_eq!(before["quiet"], json!(true));
+    assert_eq!(before["reason"], json!("idle"));
+    assert_eq!(before["seq"], revision["seq"]);
+    assert_eq!(before["epoch"], revision["epoch"]);
+    assert_eq!(before["humanInputRevision"], revision["humanInputRevision"]);
+
+    let hold = session.external_admission().begin_input(false, false);
+    let during = read_quiescence(&session, "during").await;
+    assert_eq!(during["quiet"], json!(false));
+    let blockers = during["blockers"].as_array().expect("blockers array");
+    assert!(
+        blockers.contains(&json!("input_admission")),
+        "during blockers {blockers:?}"
+    );
+    assert_eq!(during["seq"], revision["seq"]);
+    assert_eq!(during["epoch"], revision["epoch"]);
+    assert_eq!(during["humanInputRevision"], revision["humanInputRevision"]);
+
+    hold.end();
+    let after = read_quiescence(&session, "after").await;
+    assert_eq!(after["quiet"], json!(true), "after quiescence {after}");
+    assert_eq!(after["seq"], revision["seq"]);
+    assert_eq!(after["epoch"], revision["epoch"]);
+    assert_eq!(after["humanInputRevision"], revision["humanInputRevision"]);
+
+    session.dispose().await;
+}
+
+/// Upstream: "does not confuse a restored delivery with an idle session before it enters the queue".
+#[tokio::test]
+async fn state_quiescence_restored_delivery_ownership() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session_in(&temp).await;
+
+    let owned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let ownership = std::sync::Arc::new({
+        let owned = std::sync::Arc::clone(&owned);
+        move || owned.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    session
+        .external_admission()
+        .restore_queued("restored", ownership);
+
+    let state = build_rpc_session_state(&session, None);
+    let q = &state["quiescence"];
+    assert_eq!(q["quiet"], json!(false));
+    let blockers = q["blockers"].as_array().expect("blockers array");
+    assert!(
+        blockers.contains(&json!("pending_messages")),
+        "restored-owned blockers {blockers:?}"
+    );
+
+    owned.store(false, std::sync::atomic::Ordering::SeqCst);
+    let state = build_rpc_session_state(&session, None);
+    let q = &state["quiescence"];
+    assert_eq!(q["quiet"], json!(true), "after ownership release: {q}");
+    assert_eq!(q["blockers"], json!([]));
+
+    session.dispose().await;
+}
+
+/// Upstream: "keeps the earliest scheduled wake and never copies the provider error". The verdict only
+/// carries the earliest timestamp; the retry wait's error/diagnostic fields are never passed to it.
+#[tokio::test]
+async fn quiescence_keeps_earliest_retry_wake_and_hides_provider_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session_in(&temp).await;
+    let overrides = json!({
+        "state": "failed",
+        "failure": {
+            "reason": "provider_error",
+            "message": "private diagnostic",
+            "retryAtMs": RETRY_AT_MS,
+        },
+    });
+    let q = project_quiescence(&session, overrides, |facts, _live| {
+        facts.retry_wait_until = Some("2099-10-31T23:59:59.000Z".to_owned());
+    });
+    assert_eq!(q["quiet"], json!(false));
+    assert_eq!(q["blockers"], json!(["retry"]));
+    // The retryWait deadline is one second before the failure's retryAtMs; the earliest wins.
+    assert_eq!(q["retryAtMs"].as_u64(), Some(RETRY_AT_MS - 1000));
+    let serialized = serde_json::to_string(&q).expect("serialize verdict");
+    assert!(!serialized.contains("private diagnostic"));
+    session.dispose().await;
+}
+
+/// Fork-added coverage for the ported `engine_turn_cap` fact (senpi#7138): the upstream QuiescenceBlocker
+/// type and the fork facts carry it, even though the 8849 regression table does not enumerate it.
+#[tokio::test]
+async fn quiescence_engine_turn_cap_blocks() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session_in(&temp).await;
+    let q = project_quiescence(&session, json!({}), |facts, _live| {
+        facts.engine_turn_cap = true;
+    });
+    assert_eq!(q["quiet"], json!(false));
+    let blockers = q["blockers"].as_array().expect("blockers array");
+    assert!(
+        blockers.contains(&json!("engine_turn_cap")),
+        "engine_turn_cap blockers {blockers:?}"
     );
     session.dispose().await;
 }
