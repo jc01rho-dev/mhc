@@ -488,6 +488,35 @@ pub async fn run_set_model(ctx: &EffectCommandContext, command: &Value) -> Value
         Some(_) => Some(EffectLedger::for_session(&ctx.session).await),
         None => None,
     };
+    if tracked && !ctx.session.has_availability_snapshot() {
+        ctx.session.refresh_availability().await;
+        if !ctx.session.has_availability_snapshot() {
+            // cold tracked request: do not fall back to a blocking registry read.
+            let failed = transitioned(
+                ledger.as_ref(),
+                effect_id,
+                EffectState::Failed,
+                EffectPatch {
+                    outcome: Some(EffectOutcome {
+                        kind: EffectOutcomeKind::Error,
+                        reason: None,
+                        detail: None,
+                        action: None,
+                        abort_source: None,
+                        aborted_by: None,
+                    }),
+                    ..Default::default()
+                },
+            );
+            return refuse(
+                id,
+                "set_model",
+                "Model not found or unavailable",
+                None,
+                failed.map(|failed| effect_answer(&failed, ctx.session_id.as_deref(), false)),
+            );
+        }
+    }
     let model = match ctx.session.find_available_model(provider, model_id).await {
         Ok(model) => model,
         Err(error) => return refuse(id, "set_model", &error, None, None),

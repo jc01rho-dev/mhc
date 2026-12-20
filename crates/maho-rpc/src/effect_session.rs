@@ -120,6 +120,18 @@ pub trait EffectSession: Send + Sync {
     fn session_file(&self) -> Option<String>;
     /// `isStreaming`.
     fn is_streaming(&self) -> bool;
+    /// Whether a model switch is currently held for compaction.
+    fn has_pending_model_switch(&self) -> bool {
+        false
+    }
+    /// Whether an availability snapshot has been published.
+    fn has_availability_snapshot(&self) -> bool {
+        true
+    }
+    /// Wait for a cold availability refresh to complete.
+    fn refresh_availability(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     /// `currentAbortSource`.
     fn current_abort_source(&self) -> Option<String>;
     /// `clientMessageId` of `agent.state.streamingMessage`.

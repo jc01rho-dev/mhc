@@ -97,6 +97,10 @@ pub struct EffectLedger {
     admissions: Arc<ClientAdmissions>,
     durable_session_id: String,
     records: Mutex<HashMap<String, RpcEffectRecord>>,
+    /// Serializes asynchronous model admission and idle delivery (senpi#8718).
+    model_tail: tokio::sync::Mutex<()>,
+    /// Cancels only a queued selection, never the turn it waits for.
+    waiting_model: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 fn registry() -> MutexGuard<'static, HashMap<String, Arc<EffectLedger>>> {
@@ -156,6 +160,8 @@ impl EffectLedger {
             admissions,
             durable_session_id,
             records: Mutex::new(records),
+            model_tail: tokio::sync::Mutex::new(()),
+            waiting_model: Mutex::default(),
         };
         ledger.seal_on_reopen(&switched_by, &thinking_by);
         ledger
@@ -186,6 +192,38 @@ impl EffectLedger {
         let ledger = Arc::new(Self::new(session.clone(), admissions));
         ledgers.insert(route, ledger.clone());
         ledger
+    }
+
+    /// Serialize model admission and idle delivery across connections (senpi#8718).
+    pub async fn order_model<F, T>(&self, work: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        let _guard = self.model_tail.lock().await;
+        work.await
+    }
+
+    /// Cancel the queued model selection, if any.
+    pub fn waiting_model_call(&self) {
+        let cb = self
+            .waiting_model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    pub fn set_waiting_model(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .waiting_model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cb;
+    }
+
+    pub fn clear_waiting_model(&self) {
+        self.set_waiting_model(None);
     }
 
     /// The ledger already built for `route`, if any.

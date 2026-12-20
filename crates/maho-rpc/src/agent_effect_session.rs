@@ -155,6 +155,27 @@ impl EffectSession for AgentEffectSession {
         self.session.is_streaming()
     }
 
+    fn has_pending_model_switch(&self) -> bool {
+        self.session.pending_model_switch().is_some()
+    }
+
+    fn has_availability_snapshot(&self) -> bool {
+        self.session
+            .model_runtime()
+            .as_ref()
+            .map(|runtime| runtime.has_availability_snapshot())
+            .unwrap_or(true)
+    }
+
+    fn refresh_availability(&self) -> BoxFuture<'_, ()> {
+        let session = self.session.clone();
+        Box::pin(async move {
+            if let Some(runtime) = session.model_runtime() {
+                let _ = runtime.get_available(None).await;
+            }
+        })
+    }
+
     fn current_abort_source(&self) -> Option<String> {
         self.session
             .current_abort_source()
