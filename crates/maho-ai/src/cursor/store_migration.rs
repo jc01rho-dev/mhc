@@ -217,6 +217,7 @@ pub fn regroup_stored_cursor_models(models: &[Model]) -> Vec<Model> {
                     .map(|modality| match modality {
                         InputModality::Text => "text".to_owned(),
                         InputModality::Image => "image".to_owned(),
+                        InputModality::Audio => "audio".to_owned(),
                         InputModality::Video => "video".to_owned(),
                     })
                     .collect(),
