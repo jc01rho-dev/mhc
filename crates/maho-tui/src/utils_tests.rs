@@ -712,3 +712,61 @@ mod segmenter_exports {
         assert_eq!(words, [("hello", true), (" ", false), ("world", true)]);
     }
 }
+
+mod grapheme_segments {
+    //! Port of senpi packages/tui/test/grapheme-segments.test.ts.
+    use super::*;
+    use unicode_segmentation::UnicodeSegmentation;
+
+    fn segmenter_clusters(text: &str) -> Vec<&str> {
+        text.graphemes(true).collect()
+    }
+
+    #[test]
+    fn yields_the_same_clusters_as_the_segmenter_for_each_joining_class() {
+        let inputs = [
+            "",
+            "plain ascii status line (12s, esc to interrupt)",
+            "tab\tand\u{01}control\u{7f} then LF\n",
+            "한글 漢字 日本語 アカ Ａ，。「」 жλé ©™→⠀─",
+            "\u{1F600}\u{20000}\u{1D49C} \u{1FAC8}",
+            "a\r\nb",
+            "e\u{301} か\u{3099} ｶ\u{3099}",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+            "\u{2764}\u{FE0F} \u{1F44D}\u{1F3FD}",
+            "\u{1F1F0}\u{1F1F7}\u{1F1FA}",
+            "\u{1F3F4}\u{E0067}\u{E0062}\u{E007F}",
+            "\u{1100}\u{1161}\u{11A8} \u{AC00}\u{11A8}",
+            "\u{915}\u{94D}\u{915} \u{915}\u{903}",
+            "\u{E17}\u{E33} \u{EB3}",
+            "\u{600}\u{661} \u{D4E}\u{D15}",
+            "\u{16D63}a",
+            "a\u{AD}b\u{200B}c",
+            "\u{F870}a \u{E000}a",
+            "\u{378}a",
+            "\u{3131}\u{314F} \u{5D0}\u{5D1} \u{628}",
+        ];
+        for text in inputs {
+            let actual: Vec<&str> = graphemes(text).collect();
+            assert_eq!(actual, segmenter_clusters(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn grapheme_indices_match_the_clusters_and_cover_the_text() {
+        for text in [
+            "stream r1 line 7",
+            "한글 漢字 \u{1F600}\u{20000}",
+            "e\u{301} \u{1F1F0}\u{1F1F7} \u{1100}\u{1161}",
+            "",
+        ] {
+            let mut offset = 0;
+            for (index, segment) in crate::utils::grapheme_indices(text) {
+                assert_eq!(index, offset);
+                assert_eq!(&text[index..index + segment.len()], segment);
+                offset += segment.len();
+            }
+            assert_eq!(offset, text.len());
+        }
+    }
+}

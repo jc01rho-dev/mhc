@@ -1,7 +1,7 @@
 //! Port of streaming-reveal-content.ts; grapheme-aware content preserves opaque metadata.
+use maho_tui::utils::grapheme_indices;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use unicode_segmentation::UnicodeSegmentation;
 #[derive(Default)]
 pub struct BlockUnitCounter {
     entries: BTreeMap<usize, (String, usize, usize)>,
@@ -16,7 +16,7 @@ impl BlockUnitCounter {
             if *count > 0 && text.len() > old.len() && text.starts_with(old.as_str()) {
                 let mut n = *count - 1;
                 let mut last = *tail;
-                for (i, _) in text[*tail..].grapheme_indices(true) {
+                for (i, _) in grapheme_indices(&text[*tail..]) {
                     n += 1;
                     last = *tail + i;
                 }
@@ -29,7 +29,7 @@ impl BlockUnitCounter {
         }
         let mut n = 0;
         let mut last = 0;
-        for (i, _) in text.grapheme_indices(true) {
+        for (i, _) in grapheme_indices(text) {
             n += 1;
             last = i;
         }
@@ -50,7 +50,7 @@ impl BlockUnitCounter {
                 let mut count = *n - 1;
                 let mut new_end = *last;
                 let mut new_last = *last;
-                for (i, g) in text[*last..].grapheme_indices(true).take(units - count) {
+                for (i, g) in grapheme_indices(&text[*last..]).take(units - count) {
                     count += 1;
                     new_last = *last + i;
                     new_end = new_last + g.len();
@@ -65,7 +65,7 @@ impl BlockUnitCounter {
         let mut count = 0;
         let mut end = 0;
         let mut last = 0;
-        for (i, g) in text.grapheme_indices(true).take(units) {
+        for (i, g) in grapheme_indices(text).take(units) {
             count += 1;
             last = i;
             end = i + g.len();

@@ -13,7 +13,7 @@ use std::sync::LazyLock;
 use icu_segmenter::options::WordBreakInvariantOptions;
 use icu_segmenter::{WordSegmenter, WordSegmenterBorrowed};
 use regex::Regex;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{Graphemes as UnicodeGraphemes, UnicodeSegmentation};
 
 use crate::process_env;
 use crate::unicode_tables::{CC, CF, CJK, CODEPOINT_FLAGS, CS, DI, MARK, MC, RGI_EMOJI, WIDE, WS};
@@ -43,8 +43,92 @@ fn east_asian_width(c: char) -> usize {
 }
 
 /// Iterates extended grapheme clusters (senpi's shared `Intl.Segmenter` with grapheme granularity).
-pub fn graphemes(text: &str) -> impl Iterator<Item = &str> {
-    text.graphemes(true)
+///
+/// PERF-DIVERGENCE(senpi utils.ts): upstream's `graphemeSegments` skips the ICU segmenter for
+/// printable ASCII and text with no code point that can join a neighbour; this port takes the
+/// same fast path over code points and falls back to `unicode-segmentation` otherwise.
+pub fn graphemes(text: &str) -> Graphemes<'_> {
+    if text.chars().all(is_single_code_point_cluster) {
+        Graphemes(GraphemesInner::CodePoints(text.char_indices(), text))
+    } else {
+        Graphemes(GraphemesInner::Clusters(text.graphemes(true)))
+    }
+}
+
+pub struct Graphemes<'a>(GraphemesInner<'a>);
+
+enum GraphemesInner<'a> {
+    CodePoints(std::str::CharIndices<'a>, &'a str),
+    Clusters(UnicodeGraphemes<'a>),
+}
+
+impl<'a> Iterator for Graphemes<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        match &mut self.0 {
+            GraphemesInner::CodePoints(chars, text) => chars
+                .next()
+                .map(|(index, ch)| &text[index..index + ch.len_utf8()]),
+            GraphemesInner::Clusters(clusters) => clusters.next(),
+        }
+    }
+}
+
+/// Byte offset and text of each extended grapheme cluster, with the same fast path as [`graphemes`].
+pub fn grapheme_indices(text: &str) -> GraphemeIndices<'_> {
+    GraphemeIndices {
+        graphemes: graphemes(text),
+        offset: 0,
+    }
+}
+
+pub struct GraphemeIndices<'a> {
+    graphemes: Graphemes<'a>,
+    offset: usize,
+}
+
+impl<'a> Iterator for GraphemeIndices<'a> {
+    type Item = (usize, &'a str);
+
+    fn next(&mut self) -> Option<(usize, &'a str)> {
+        let segment = self.graphemes.next()?;
+        let index = self.offset;
+        self.offset += segment.len();
+        Some((index, segment))
+    }
+}
+
+/// Code points that cannot share a cluster with a neighbour (UAX #29 GB3-GB13), conservatively:
+/// marks, format characters, emoji modifiers, regional indicators, private use and every
+/// non-ASCII code point outside Han/Hiragana/Katakana/Bopomofo/precomposed Hangul fall back to
+/// the segmenter.
+fn is_single_code_point_cluster(c: char) -> bool {
+    let cp = u32::from(c);
+    if c == '\r' || has(c, MARK | MC | CF) {
+        return false;
+    }
+    if c.is_ascii() {
+        return true;
+    }
+    if (0x1f3fb..=0x1f3ff).contains(&cp)
+        || (0x1f1e6..=0x1f1ff).contains(&cp)
+        || (0xe000..=0xf8ff).contains(&cp)
+        || (0xf0000..=0xffffd).contains(&cp)
+        || (0x100000..=0x10fffd).contains(&cp)
+    {
+        return false;
+    }
+    // Hangul jamo join each other (GB6-GB8); only the precomposed syllables U+AC00..U+D7A3
+    // below are single clusters.
+    if (0x1100..=0x11ff).contains(&cp)
+        || (0x3130..=0x318f).contains(&cp)
+        || (0xa960..=0xa97f).contains(&cp)
+        || (0xd7b0..=0xd7ff).contains(&cp)
+    {
+        return false;
+    }
+    has(c, CJK)
 }
 
 /// A word-granularity segment, mirroring `Intl.SegmentData` for word segmentation.
