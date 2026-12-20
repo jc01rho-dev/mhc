@@ -7,11 +7,13 @@
 //! is true of it. The Keychain item is named from the config dir path as the owner's engine spells it, never
 //! resolved (senpi#7968), so the read and the renewal both run under that spelling, falling back to the resolved
 //! spelling only when the owner's has no item.
+use crate::claude_cli_keychain::KeychainLogin;
 use crate::claude_cli_login::{ClaudeCliLoginRead, is_account_dir};
 use crate::claude_cli_owner_refresh::{
     OwnerLoginRefreshInput, OwnerLoginRefreshTimeout, refresh_owner_login,
 };
 use serde_json::{Value, json};
+use sha2::Digest;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -75,6 +77,18 @@ pub type KeychainRead = Arc<
         + Sync,
 >;
 
+/// The rich Keychain read behind the unlinked login probe (senpi `readClaudeCliKeychain`): like [`KeychainRead`],
+/// but keeps the item modification date an engine-opaque login can be told rotated by.
+pub type KeychainLoginRead = Arc<
+    dyn Fn(
+            &Path,
+            u64,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<KeychainLogin>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// The owner-run renewal (senpi's scripted `query` in tests): runs the claude CLI on the given owner config dir
 /// until it settles or the signal aborts. `None` on the boundary is the real spawn ([`run_owner_refresh`]).
 pub type OwnerRefreshRunner = Arc<
@@ -94,6 +108,7 @@ pub type OwnerRefreshRunner = Arc<
 pub struct LinkedBoundary {
     pub now: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub read_keychain: KeychainRead,
+    pub read_keychain_login: KeychainLoginRead,
     pub run_refresh: Option<OwnerRefreshRunner>,
     pub owner_refresh_timeout: Duration,
     pub retry_wait: Option<crate::claude_cli_owner_refresh::LockRetryWait>,
@@ -102,11 +117,12 @@ pub struct LinkedBoundary {
 impl Default for LinkedBoundary {
     fn default() -> Self {
         let deps = crate::claude_cli_keychain::KeychainReaderDeps::default_deps();
+        let token_deps = deps.clone();
         Self {
             now: Arc::new(|| maho_ai::utils::diagnostics::now_ms().max(0) as u64),
             read_keychain: Arc::new(move |config_dir: &Path, now: u64| {
                 let config_dir = config_dir.to_path_buf();
-                let deps = deps.clone();
+                let deps = token_deps.clone();
                 Box::pin(async move {
                     crate::claude_cli_keychain::read_claude_cli_keychain_token(
                         &config_dir,
@@ -114,6 +130,14 @@ impl Default for LinkedBoundary {
                         &deps,
                     )
                     .await
+                })
+            }),
+            read_keychain_login: Arc::new(move |config_dir: &Path, now: u64| {
+                let config_dir = config_dir.to_path_buf();
+                let deps = deps.clone();
+                Box::pin(async move {
+                    crate::claude_cli_keychain::read_claude_cli_keychain(&config_dir, now, &deps)
+                        .await
                 })
             }),
             run_refresh: None,
@@ -161,6 +185,97 @@ async fn read_owner_login(engine: &OwnerAccountDir, boundary: &LinkedBoundary) -
         store,
         config_dir: spelled,
     }
+}
+
+/// The verdict of re-reading a login after an authentication rejection (senpi `LoginAfterRejection`): the stored
+/// login already changed (`replaced`), only the CLI can read the current opaque store (`opaque`), or nothing
+/// suggests a different login (`unchanged`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginAfterRejection {
+    Replaced,
+    Opaque,
+    Unchanged,
+}
+
+/// The login an unlinked CLI slot's own directory holds (senpi `readClaudeCliLogin` plus the Keychain metadata):
+/// the file store first, then the Keychain under that one directory. Unlike [`read_owner_login`], there is no owner
+/// spelling and no renewal: a regular account reopens its own opaque store through a fresh CLI process.
+pub async fn read_cli_login(account_dir: &Path, boundary: &LinkedBoundary) -> KeychainLogin {
+    let now = (boundary.now)();
+    let file = crate::claude_cli_login::read_claude_cli_login(account_dir, now);
+    if !matches!(file, ClaudeCliLoginRead::Missing) {
+        return KeychainLogin {
+            read: file,
+            modified_at: None,
+        };
+    }
+    let Some(keychain) = (boundary.read_keychain_login)(account_dir, now).await else {
+        return KeychainLogin {
+            read: ClaudeCliLoginRead::Missing,
+            modified_at: None,
+        };
+    };
+    if matches!(keychain.read, ClaudeCliLoginRead::Missing) {
+        return KeychainLogin {
+            read: ClaudeCliLoginRead::Missing,
+            modified_at: None,
+        };
+    }
+    keychain
+}
+
+/// `claude-cli\0{dir}\0{kind}` digest of a prepared login, adding the access token for a readable one or the
+/// Keychain modification date for an opaque unreadable one (senpi `loginDigest`). A changed Keychain date therefore
+/// changes the resident credential digest and retires the CLI even though the secret itself was never read.
+pub fn login_digest(resolved: &Path, login: &KeychainLogin) -> String {
+    let mut digest = sha2::Sha256::new();
+    digest.update(b"claude-cli\0");
+    digest.update(resolved.to_string_lossy().as_bytes());
+    digest.update(b"\0");
+    let kind = match &login.read {
+        ClaudeCliLoginRead::Token(_) => "token",
+        ClaudeCliLoginRead::Missing => "missing",
+        ClaudeCliLoginRead::Unreadable => "unreadable",
+        ClaudeCliLoginRead::Stale => "stale",
+    };
+    digest.update(kind.as_bytes());
+    if let ClaudeCliLoginRead::Token(access) = &login.read {
+        digest.update(access.as_bytes());
+    } else if matches!(login.read, ClaudeCliLoginRead::Unreadable)
+        && let Some(modified_at) = &login.modified_at
+    {
+        digest.update(modified_at.as_bytes());
+    }
+    format!("{:x}", digest.finalize())
+}
+
+/// Whether the rejected login was replaced, is opaque to this engine, or is unchanged (senpi
+/// `loginAfterRejection`). `prepared_digest` is the digest the rejected attempt was spawned with; `linked` marks a
+/// slot served by an owner token, which must supply a readable token and so never retries an opaque store.
+pub fn login_after_rejection(
+    prepared: &KeychainLogin,
+    prepared_digest: &str,
+    latest: &KeychainLogin,
+    resolved: &Path,
+    linked: bool,
+) -> LoginAfterRejection {
+    if matches!(latest.read, ClaudeCliLoginRead::Token(_))
+        && login_digest(resolved, latest) != prepared_digest
+    {
+        return LoginAfterRejection::Replaced;
+    }
+    // Only a regular (unlinked) CLI can reopen its own opaque store. A linked account runs on the owner's token
+    // and must present a readable one; its opaque login is not retried here.
+    if !linked
+        && (matches!(latest.read, ClaudeCliLoginRead::Unreadable)
+            || matches!(prepared.read, ClaudeCliLoginRead::Unreadable))
+    {
+        if latest.modified_at.is_some() && latest.modified_at != prepared.modified_at {
+            return LoginAfterRejection::Replaced;
+        }
+        return LoginAfterRejection::Opaque;
+    }
+    LoginAfterRejection::Unchanged
 }
 
 /// Why the owner's login could not be used, each told truly (senpi `linkedLoginError`). Test-only visibility:
@@ -433,6 +548,7 @@ mod tests {
         let refreshes = Arc::new(Mutex::new(Vec::new()));
         let boundary = {
             let keychain = keychain.clone();
+            let keychain_login = keychain.clone();
             LinkedBoundary {
                 now: Arc::new(|| NOW),
                 read_keychain: Arc::new(move |config_dir: &Path, _now: u64| {
@@ -448,6 +564,24 @@ mod tests {
                             .get(&config_dir)
                             .cloned()
                             .or_else(|| state.read.clone())
+                    })
+                }),
+                read_keychain_login: Arc::new(move |config_dir: &Path, _now: u64| {
+                    let state = keychain_login.clone();
+                    let config_dir = config_dir.to_path_buf();
+                    Box::pin(async move {
+                        let guard = state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let read = guard
+                            .items
+                            .get(&config_dir)
+                            .cloned()
+                            .or_else(|| guard.read.clone());
+                        read.map(|read| crate::claude_cli_keychain::KeychainLogin {
+                            read,
+                            modified_at: None,
+                        })
                     })
                 }),
                 run_refresh: None,
@@ -856,6 +990,85 @@ mod tests {
             ),
             Err(nix::errno::Errno::ESRCH),
             "the child is killed and reaped before the refusal returns"
+        );
+    }
+
+    fn token_login(access: &str) -> KeychainLogin {
+        KeychainLogin {
+            read: ClaudeCliLoginRead::Token(access.into()),
+            modified_at: None,
+        }
+    }
+
+    fn opaque_login(modified_at: Option<&str>) -> KeychainLogin {
+        KeychainLogin {
+            read: ClaudeCliLoginRead::Unreadable,
+            modified_at: modified_at.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn login_after_rejection_matches_the_upstream_verdicts() {
+        let dir = Path::new("/tmp/accounts/0123456789abcdef0123456789abcdef");
+        // A rotated readable token is a replacement; the same token is unchanged.
+        let prepared = token_login("a");
+        let digest = login_digest(dir, &prepared);
+        assert_eq!(
+            login_after_rejection(&prepared, &digest, &token_login("b"), dir, false),
+            LoginAfterRejection::Replaced
+        );
+        assert_eq!(
+            login_after_rejection(&prepared, &digest, &token_login("a"), dir, false),
+            LoginAfterRejection::Unchanged
+        );
+        // An unlinked opaque login whose Keychain date moved is a replacement; the same date is opaque.
+        let d1 = "20261213083000";
+        let d2 = "20261213083001";
+        let opaque = opaque_login(Some(d1));
+        let opaque_digest = login_digest(dir, &opaque);
+        assert_eq!(
+            login_after_rejection(&opaque, &opaque_digest, &opaque_login(Some(d2)), dir, false),
+            LoginAfterRejection::Replaced
+        );
+        assert_eq!(
+            login_after_rejection(&opaque, &opaque_digest, &opaque_login(Some(d1)), dir, false),
+            LoginAfterRejection::Opaque
+        );
+        // A hidden date (no mdat) stays opaque rather than claiming a replacement.
+        let hidden = opaque_login(None);
+        let hidden_digest = login_digest(dir, &hidden);
+        assert_eq!(
+            login_after_rejection(&hidden, &hidden_digest, &opaque_login(None), dir, false),
+            LoginAfterRejection::Opaque
+        );
+        // A linked slot must present a readable token: its opaque login is never retried here.
+        assert_eq!(
+            login_after_rejection(&opaque, &opaque_digest, &opaque_login(Some(d2)), dir, true),
+            LoginAfterRejection::Unchanged
+        );
+    }
+
+    /// senpi#8604 worker fixture: a readable login re-read after a rejection is `unchanged`.
+    #[tokio::test]
+    async fn a_readable_cli_login_is_unchanged_after_rejection() {
+        let temp = tempfile::tempdir().expect("temp");
+        let dir = temp.path();
+        write_login(dir, "readable-token", NOW + 3_600_000);
+        let boundary = LinkedBoundary {
+            now: Arc::new(|| NOW),
+            ..Default::default()
+        };
+        let prepared = read_cli_login(dir, &boundary).await;
+        assert!(
+            matches!(prepared.read, ClaudeCliLoginRead::Token(_)),
+            "expected a file token, got {:?}",
+            prepared.read
+        );
+        let digest = login_digest(dir, &prepared);
+        let latest = read_cli_login(dir, &boundary).await;
+        assert_eq!(
+            login_after_rejection(&prepared, &digest, &latest, dir, false),
+            LoginAfterRejection::Unchanged
         );
     }
 }

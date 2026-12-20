@@ -2,6 +2,7 @@
 use crate::{
     accounts::{AccountSlot, AccountSource},
     affinity::AllAccountsBlockedError,
+    claude_cli_linked_login::LoginAfterRejection,
     errors::{SdkErrorClassification, SdkErrorKind},
     model_blocks::{
         ModelBlocks, merge_model_blocks, model_block_key, prune_model_blocks, with_model_block,
@@ -150,6 +151,10 @@ pub fn error_text(error: &Value) -> String {
         .map(str::to_owned)
         .unwrap_or_else(|| error.to_string())
 }
+
+/// A refresh grant the token endpoint already refused (`invalid_grant`): never ask the CLI to replay it (senpi#8604).
+static INVALID_GRANT_PATTERN: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?i)\binvalid_grant\b").expect("invalid_grant pattern"));
 
 /// Only a verdict that the account itself cannot serve anyone is shared through the credential store: a confirmed
 /// account-level usage limit, a billing or organization refusal, or a rejected token (senpi#3466).
@@ -664,6 +669,7 @@ pub struct FailoverTurn<'a> {
     agent_dir: Option<&'a Path>,
     rechecked_accounts: Option<crate::limit_recheck::RecheckedAccounts>,
     rechecking: bool,
+    login_after_rejection: Option<LoginAfterRejection>,
 }
 
 impl<'a> FailoverTurn<'a> {
@@ -697,6 +703,7 @@ impl<'a> FailoverTurn<'a> {
             agent_dir: options.agent_dir,
             rechecked_accounts: options.rechecked_accounts,
             rechecking: false,
+            login_after_rejection: None,
         }
     }
     /// The warm seat: the account holding this session's prompt cache, when it is still in the pool and
@@ -869,6 +876,11 @@ impl<'a> FailoverTurn<'a> {
             }
         }
     }
+    /// Records the post-rejection login verdict the lane computed for the attempt about to fail (senpi
+    /// `loginAfterRejection`). [`Self::on_failure`] takes it, so it applies to exactly one attempt.
+    pub fn note_login_after_rejection(&mut self, login: LoginAfterRejection) {
+        self.login_after_rejection = Some(login);
+    }
     /// Classifies a failed attempt; `Err` ends the turn with that error.
     pub async fn on_failure(
         &mut self,
@@ -878,6 +890,8 @@ impl<'a> FailoverTurn<'a> {
         visible: bool,
         now: f64,
     ) -> anyhow::Result<FailureStep> {
+        // A verdict noted for one attempt applies only to that attempt; take it so it never leaks into a later one.
+        let noted_login = self.login_after_rejection.take();
         let classified = ClassifiedSdkError {
             classification,
             original: failure.clone(),
@@ -941,6 +955,51 @@ impl<'a> FailoverTurn<'a> {
                 delay_ms: Some(delay_ms),
                 long_context_refused: false,
             });
+        }
+        // senpi#8604: an auth rejection may be a login this engine could not read (opaque) or one that rotated in
+        // place. A fresh CLI can reopen the opaque store; share the single stored-material retry with an observable
+        // replacement. Never replay visible output, retry a recheck, spend the shared retry twice, or replay a grant
+        // the server already refused.
+        if classification.kind == SdkErrorKind::AuthError
+            && let Some(login) = noted_login
+        {
+            let retried = self.retried_on_stored_material.contains(&account.name);
+            let retry_opaque = login == LoginAfterRejection::Opaque
+                && !retried
+                && crate::errors::sign_in_required(&failure).is_none()
+                && !INVALID_GRANT_PATTERN.is_match(&error_text(&failure));
+            if login == LoginAfterRejection::Replaced || retry_opaque {
+                if visible || self.rechecking || retried {
+                    return Err(classified.into());
+                }
+                if retry_opaque {
+                    // A concurrent sign-in may also have moved the slot to a new directory. Spend the retry on the
+                    // material currently stored, like the dirId-superseded path does.
+                    let store = self.store;
+                    let provider = self.provider;
+                    let model = self.model;
+                    let Some(Credential::OAuth(current)) = store.read(provider, None).await? else {
+                        return Err(classified.into());
+                    };
+                    let stored = crate::accounts::list_accounts(&current, None)?;
+                    let latest = crate::affinity::clear_expired_blocks(&stored, now)
+                        .into_iter()
+                        .find(|slot| slot.name == account.name);
+                    let Some(latest) = latest.filter(|slot| {
+                        crate::sign_in_again::is_servable_account_slot(slot)
+                            && usable(slot, now, model)
+                    }) else {
+                        return Err(classified.into());
+                    };
+                    self.replace(latest);
+                }
+                self.retried_on_stored_material.insert(account.name.clone());
+                return Ok(FailureStep::RetrySame {
+                    account: account.name.clone(),
+                    delay_ms: None,
+                    long_context_refused: false,
+                });
+            }
         }
         let blocked = blocked_account(
             account,
@@ -1764,6 +1823,189 @@ mod tests {
                 .is_none()
         );
     }
+
+    const CLI_DIR_OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const CLI_DIR_NEW: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    fn cli_slot_dir(name: &str, dir_id: &str) -> AccountSlot {
+        AccountSlot {
+            name: name.into(),
+            store: Some(crate::accounts::AccountStore::ClaudeCli),
+            dir_id: Some(dir_id.into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_opaque_login_retries_the_stored_directory_without_blocking() {
+        // senpi#8604 + the it.each(["unchanged","opaque"]) refresh test: the old attempt ran in DIR_OLD, but the
+        // store already holds the re-signed-in DIR_NEW. An opaque verdict re-reads the store, adopts the current
+        // directory, and retries the same account once without writing a block.
+        let old = cli_slot_dir("a", CLI_DIR_OLD);
+        let new = cli_slot_dir("a", CLI_DIR_NEW);
+        let accounts = [old.clone()];
+        let store = seeded(&[new]).await;
+        let mut turn = turn(&accounts, &store, None, None);
+        turn.note_login_after_rejection(LoginAfterRejection::Opaque);
+        let error = serde_json::json!("authentication_failed: token revoked");
+        let step = turn
+            .on_failure(&old, error.clone(), classify(&error), false, 0.0)
+            .await
+            .expect("a retry step");
+        assert!(
+            matches!(step, FailureStep::RetrySame { account, .. } if account == "a"),
+            "expected a same-account retry, got {step:?}"
+        );
+        assert_eq!(
+            turn.account("a").expect("a").dir_id.as_deref(),
+            Some(CLI_DIR_NEW),
+            "the retry runs on the stored current directory"
+        );
+        assert!(
+            stored(&store).await["accounts"][0]
+                .get("blockReason")
+                .is_none(),
+            "an opaque retry must not block the account"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_opaque_rejection_blocks_the_cli_account() {
+        // Upstream issue-8604 test b: the fresh CLI also rejects the opaque login. The shared retry is spent, so
+        // the second failure blocks with auth_error.
+        let account = cli_slot_dir("a", CLI_DIR_OLD);
+        let accounts = [account.clone()];
+        let store = seeded(&accounts).await;
+        let mut turn = turn(&accounts, &store, None, None);
+        let error = serde_json::json!("authentication_failed: token revoked");
+        turn.note_login_after_rejection(LoginAfterRejection::Opaque);
+        assert!(matches!(
+            turn.on_failure(&account, error.clone(), classify(&error), false, 0.0)
+                .await
+                .expect("retry"),
+            FailureStep::RetrySame { .. }
+        ));
+        turn.note_login_after_rejection(LoginAfterRejection::Opaque);
+        let step = turn
+            .on_failure(&account, error.clone(), classify(&error), false, 0.0)
+            .await
+            .expect("a blocking step");
+        match step {
+            FailureStep::Stop { blocked, .. } | FailureStep::Rotate { blocked, .. } => {
+                assert_eq!(blocked.block_reason.as_deref(), Some("auth_error"));
+            }
+            other => panic!("expected a blocking step, got {other:?}"),
+        }
+        assert_eq!(
+            stored(&store).await["accounts"][0]["blockReason"],
+            serde_json::json!("auth_error")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_opaque_rejection_with_visible_output_throws_without_blocking() {
+        // Upstream test c: visible output must never be replayed, and the single rejection is not blocked.
+        let account = cli_slot_dir("a", CLI_DIR_OLD);
+        let accounts = [account.clone()];
+        let store = seeded(&accounts).await;
+        let mut turn = turn(&accounts, &store, None, None);
+        turn.note_login_after_rejection(LoginAfterRejection::Opaque);
+        let error = serde_json::json!("authentication_failed: token revoked");
+        let result = turn
+            .on_failure(&account, error.clone(), classify(&error), true, 0.0)
+            .await;
+        assert!(result.is_err(), "visible output must not trigger a retry");
+        assert!(
+            stored(&store).await["accounts"][0]
+                .get("blockReason")
+                .is_none(),
+            "no block is written when the turn throws"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replacement_after_the_opaque_retry_is_spent_throws_without_block() {
+        // Upstream test d: the item changes during the fresh attempt, so the second rejection reads as
+        // `replaced`, but the shared retry is already spent on the opaque attempt: throw without blocking.
+        let account = cli_slot_dir("a", CLI_DIR_OLD);
+        let accounts = [account.clone()];
+        let store = seeded(&accounts).await;
+        let mut turn = turn(&accounts, &store, None, None);
+        let error = serde_json::json!("authentication_failed: token revoked");
+        turn.note_login_after_rejection(LoginAfterRejection::Opaque);
+        assert!(matches!(
+            turn.on_failure(&account, error.clone(), classify(&error), false, 0.0)
+                .await
+                .expect("retry"),
+            FailureStep::RetrySame { .. }
+        ));
+        turn.note_login_after_rejection(LoginAfterRejection::Replaced);
+        let result = turn
+            .on_failure(&account, error.clone(), classify(&error), false, 0.0)
+            .await;
+        assert!(
+            result.is_err(),
+            "a spent retry throws, never a blind replay"
+        );
+        assert!(
+            stored(&store).await["accounts"][0]
+                .get("blockReason")
+                .is_none(),
+            "the replaced login is not blocked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_refresh_grant_is_not_retried_and_blocks() {
+        // Upstream test e: an explicit invalid_grant is a refused refresh; never ask the CLI to replay it. The
+        // opaque retry is suppressed and the account blocks as auth_error.
+        let account = cli_slot_dir("a", CLI_DIR_OLD);
+        let accounts = [account.clone()];
+        let store = seeded(&accounts).await;
+        let mut turn = turn(&accounts, &store, None, None);
+        turn.note_login_after_rejection(LoginAfterRejection::Opaque);
+        let error = serde_json::json!(
+            "authentication_failed: 401 invalid_grant: The refresh token was revoked"
+        );
+        let step = turn
+            .on_failure(&account, error.clone(), classify(&error), false, 0.0)
+            .await
+            .expect("a blocking step");
+        assert!(
+            matches!(step, FailureStep::Stop { .. } | FailureStep::Rotate { .. }),
+            "a refused grant blocks, got {step:?}"
+        );
+        assert_eq!(
+            stored(&store).await["accounts"][0]["blockReason"],
+            serde_json::json!("auth_error")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_opaque_login_that_requires_sign_in_blocks() {
+        // classification.signInRequired (the fork's sign_in_required stand-in) suppresses the opaque retry: the
+        // login itself is gone, so the account blocks as auth_error.
+        let account = cli_slot_dir("a", CLI_DIR_OLD);
+        let accounts = [account.clone()];
+        let store = seeded(&accounts).await;
+        let mut turn = turn(&accounts, &store, None, None);
+        turn.note_login_after_rejection(LoginAfterRejection::Opaque);
+        let error = serde_json::json!(
+            "authentication_failed: OAuth session expired and could not be refreshed; please sign in again"
+        );
+        let step = turn
+            .on_failure(&account, error.clone(), classify(&error), false, 0.0)
+            .await
+            .expect("a blocking step");
+        assert!(
+            matches!(step, FailureStep::Stop { .. } | FailureStep::Rotate { .. }),
+            "a sign-in-required rejection blocks, got {step:?}"
+        );
+        assert_eq!(
+            stored(&store).await["accounts"][0]["blockReason"],
+            serde_json::json!("auth_error")
+        );
+    }
+
     #[tokio::test]
     async fn account_fallback_off_allows_one_account_attempt() {
         let accounts = [slot("a"), slot("b")];

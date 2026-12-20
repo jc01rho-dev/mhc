@@ -7,7 +7,11 @@ use crate::{
     settings::ProviderSettings,
 };
 use sha2::Digest;
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 pub const EXPIRING_WITHIN_MS: f64 = 5.0 * 60000.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenInjection {
@@ -41,6 +45,20 @@ pub struct PreparedSlot {
     pub verify_initialization: bool,
     /// senpi `laneFor`: `claude-cli` for a claude CLI account, else the pool's lane.
     pub lane: TokenInjection,
+    /// senpi `PreparedSlot.loginAfterRejection`: the post-rejection login probe for an unlinked CLI slot; `None`
+    /// for token, linked-owner and connection-probe slots.
+    pub login_probe: Option<LoginProbe>,
+}
+
+/// The login an unlinked CLI slot was prepared with, so a post-rejection re-read can tell a rotated or
+/// engine-opaque login from an unchanged one (senpi#8604).
+#[derive(Clone)]
+pub struct LoginProbe {
+    pub account_dir: PathBuf,
+    pub prepared: crate::claude_cli_keychain::KeychainLogin,
+    pub digest: String,
+    /// Always `false` for a prepared probe: only an unlinked regular CLI reopens its own opaque store.
+    pub linked: bool,
 }
 const TRANSIENT_REFRESH_FAILURE: &str = r"\bstatus=5\d\d\b|\bTimeoutError\b";
 /// senpi `refreshFailure`: throttling, server errors and timeouts on the token endpoint are not a verdict on the
@@ -438,6 +456,7 @@ pub async fn prepared_environment(
         credential_digest,
         lane,
         verify_initialization: false,
+        login_probe: None,
     })
 }
 /// Prepare a named CLI-store slot without normal turn admission or account selection.
@@ -469,6 +488,7 @@ pub(crate) fn prepare_claude_cli_probe(
         credential_digest: config_dir_digest(&account_dir),
         lane: TokenInjection::ClaudeCli,
         verify_initialization: true,
+        login_probe: None,
     })
 }
 
@@ -511,11 +531,26 @@ async fn prepare_claude_cli_slot(
             boundary.retry_wait.clone(),
         )
         .await?;
+        // senpi#6511/#8604: digest the slot's own login (file store then Keychain kind plus token/modification
+        // date), so an in-place rotation or a changed opaque Keychain item retires the resident; the same read
+        // re-checks after a rejection. A regular CLI reopens its own opaque store via the fresh process a retry
+        // spawns.
+        let prepared_login =
+            crate::claude_cli_linked_login::read_cli_login(&account_dir, boundary).await;
+        let credential_digest =
+            crate::claude_cli_linked_login::login_digest(&account_dir, &prepared_login);
+        let login_probe = LoginProbe {
+            account_dir: account_dir.clone(),
+            prepared: prepared_login,
+            digest: credential_digest.clone(),
+            linked: false,
+        };
         return Ok(PreparedSlot {
             env,
-            credential_digest: config_dir_digest(&account_dir),
+            credential_digest,
             lane: TokenInjection::ClaudeCli,
             verify_initialization: true,
+            login_probe: Some(login_probe),
         });
     };
     let dir_id = slot.dir_id.as_deref().unwrap_or_default();
@@ -539,7 +574,25 @@ async fn prepare_claude_cli_slot(
         credential_digest: format!("{:x}", sha2::Sha256::digest(access_token.as_bytes())),
         lane: TokenInjection::ClaudeCli,
         verify_initialization: false,
+        login_probe: None,
     })
+}
+
+/// Re-reads the login after an auth rejection and reports whether it rotated, is opaque to this engine, or is
+/// unchanged (senpi `loginAfterRejection`). The failed attempt's resident is closed on the error path, so a
+/// `replaced`/`opaque` retry spawns a fresh CLI that reads the current login itself.
+pub async fn login_after_rejection(
+    probe: &LoginProbe,
+    boundary: &crate::claude_cli_linked_login::LinkedBoundary,
+) -> crate::claude_cli_linked_login::LoginAfterRejection {
+    let latest = crate::claude_cli_linked_login::read_cli_login(&probe.account_dir, boundary).await;
+    crate::claude_cli_linked_login::login_after_rejection(
+        &probe.prepared,
+        &probe.digest,
+        &latest,
+        &probe.account_dir,
+        probe.linked,
+    )
 }
 #[cfg(test)]
 mod tests {
