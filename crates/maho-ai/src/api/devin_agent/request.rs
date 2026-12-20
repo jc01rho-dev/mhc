@@ -308,3 +308,39 @@ fn split_content(content: &[ContentBlock]) -> (String, Vec<ImageData>) {
     }
     (text, images)
 }
+
+/// JSON view of the chat request handed to the `onPayload` hook. The TS hook receives the live
+/// protobuf message; the Rust port hands it the same fields as JSON, which is what every hook reads.
+pub fn chat_request_payload(request: &GetChatMessageRequest) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    object.insert("prompt".to_owned(), serde_json::json!(request.prompt));
+    object.insert(
+        "chatMessagePrompts".to_owned(),
+        serde_json::json!(request.chat_message_prompts.len()),
+    );
+    object.insert("tools".to_owned(), serde_json::json!(request.tools.len()));
+    object.insert(
+        "chatModelName".to_owned(),
+        serde_json::json!(request.chat_model_name),
+    );
+    object.insert(
+        "chatModelUid".to_owned(),
+        serde_json::json!(request.chat_model_uid),
+    );
+    object.insert(
+        "cascadeId".to_owned(),
+        serde_json::json!(request.cascade_id),
+    );
+    if let Some(configuration) = &request.configuration {
+        object.insert(
+            "configuration".to_owned(),
+            serde_json::json!({
+                "maxTokens": configuration.max_tokens,
+                "temperature": configuration.temperature,
+                "topP": configuration.top_p,
+                "stopPatterns": configuration.stop_patterns,
+            }),
+        );
+    }
+    serde_json::Value::Object(object)
+}

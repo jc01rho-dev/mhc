@@ -174,6 +174,35 @@ pub fn stream_anthropic_subscription(
     let stream = create_assistant_message_event_stream();
     let events = stream.clone();
     tokio::spawn(async move {
+        // The lane sends through the Claude Code subprocess, not an HTTP payload, so the request hook sees the turn's
+        // context (read-only) before anything starts and can refuse it (senpi#8465).
+        if let Some(options) = options.as_ref() {
+            let payload = json!({
+                "model": model.id.clone(),
+                "systemPrompt": context.system_prompt.clone(),
+                "messages": context.messages.clone(),
+            });
+            if let Err(error) = options
+                .stream
+                .request
+                .apply_payload_hook(&payload, &model, None)
+                .await
+            {
+                let mut mapper = crate::stream_events::StreamEventContext::new(
+                    model.clone(),
+                    (deps.now)(),
+                    BTreeMap::new(),
+                );
+                mapper.output.stop_reason = StopReason::Error;
+                mapper.output.error_message = Some(error);
+                events.push(Event::Error {
+                    reason: ErrorReason::Error,
+                    error: mapper.output,
+                });
+                events.end(None);
+                return;
+            }
+        }
         let signal = options
             .as_ref()
             .and_then(|options| options.stream.request.signal.clone());

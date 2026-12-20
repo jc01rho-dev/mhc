@@ -26,7 +26,7 @@ use crate::api::devin_agent::r#gen::cascade_pb::{
 };
 use crate::api::devin_agent::request::{
     DevinChatRequestInput, DevinModelAssignment, build_devin_chat_request,
-    build_devin_router_prompt,
+    build_devin_router_prompt, chat_request_payload,
 };
 use crate::api::devin_agent::stream_state::{
     DevinStreamState, apply_devin_response, create_devin_stream_state, finalize_blocks,
@@ -239,6 +239,13 @@ async fn drive(
         top_p: None,
         stop_sequences: None,
     });
+    // The request hook sees the request before it is sent and can refuse it; the protobuf frame is not rewritten.
+    if options.request.on_payload.is_some() || options.request.async_on_payload.is_some() {
+        let _ = options
+            .request
+            .apply_payload_hook(&chat_request_payload(&request), model, None)
+            .await?;
+    }
     let mut http_request = client.post(format!(
         "{}{}",
         session.chat_base_url, DEVIN_CHAT_MESSAGE_PATH

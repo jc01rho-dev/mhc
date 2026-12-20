@@ -357,7 +357,7 @@ pub async fn run_extension_compaction_for_context(
                         let sanitized = sanitize
                             .and_then(|hook| hook(&payload, &model, metadata.as_ref()))
                             .unwrap_or(payload);
-                        transform(sanitized)
+                        transform(sanitized, Some(model))
                             .await
                             .map(Some)
                             .map_err(|error| error.message)
