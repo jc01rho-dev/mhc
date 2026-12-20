@@ -339,6 +339,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     // win32 hops carry a pipe secret instead of a key.
     #[cfg(not(unix))]
     let internal_key_fd = None;
+    // senpi `loadHostChildTrustHandOff`: the engine trust generation this supervisor adopted, if any (senpi#6312).
+    let adopted_trust = crate::engine_trust::adopted_engine_trust();
     // senpi `spawnHostChild`: the environment that binds the child to this supervisor and its generation.
     let child_env = crate::host_lifecycle_launch::host_child_env(
         env.clone(),
@@ -351,6 +353,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
             internal: &internal,
             internal_secret: internal_secret.is_some(),
             internal_key_fd,
+            trust_hand_off: adopted_trust.as_ref(),
             supervisor_start: hop.supervisor_start.as_ref(),
             lifetime_fifo: _lifetime_binding
                 .as_ref()

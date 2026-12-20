@@ -78,7 +78,12 @@ fn process_env() -> BTreeMap<String, String> {
 fn trust_hand_off(platform: &str) -> HostEnvironment {
     crate::engine_trust::adopted_engine_trust()
         .and_then(|marker| {
-            crate::engine_trust::engine_trust_hand_off_environment(&marker, platform).ok()
+            crate::engine_trust::engine_trust_hand_off_environment(
+                &marker,
+                platform,
+                &BTreeMap::new(),
+            )
+            .ok()
         })
         .unwrap_or_default()
 }

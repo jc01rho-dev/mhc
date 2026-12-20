@@ -436,14 +436,19 @@ pub fn adopted_engine_trust() -> Option<EngineTrustMarker> {
         .clone()
 }
 
+/// The entries a daemon or handover successor is forced to receive: the generation, a marker with an empty `restore`
+/// (a daemon's allowlist must not be bypassed by restored values) and no hop. A host child inherits its supervisor's
+/// environment, so its hand-off applies the same removals to that `base` rather than overlaying a partial result on
+/// it (senpi#6325).
 pub fn engine_trust_hand_off_environment(
     marker: &EngineTrustMarker,
     platform: &str,
+    base: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, EngineTrustContractError> {
     let mut cleared = marker.clone();
     cleared.restore.clear();
     build_trust_launch_environment(
-        &BTreeMap::new(),
+        base,
         TrustLaunchOptions {
             marker: &cleared,
             hop: false,
@@ -532,7 +537,8 @@ mod tests {
             TrustMarkerArrival::Foreign("ambiguous")
         );
 
-        let handoff = engine_trust_hand_off_environment(&server, "linux").expect("handoff");
+        let handoff =
+            engine_trust_hand_off_environment(&server, "linux", &BTreeMap::new()).expect("handoff");
         let mut expected = server.clone();
         expected.restore.clear();
         assert_eq!(
