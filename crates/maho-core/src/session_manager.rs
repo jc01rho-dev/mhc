@@ -1599,6 +1599,8 @@ impl SessionManager {
             "parentSession": resolved_source_path,
             "forkedFromLeafId": last_copied_entry_id,
         });
+        let fork_lock = crate::session_file_lock::lock_transcript(&new_session_file)
+            .map_err(|error| format!("Cannot fork: {error}"))?;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1615,6 +1617,7 @@ impl SessionManager {
             }
         }
         drop(file);
+        drop(fork_lock);
         let manager = Self::open(
             &new_session_file,
             Some(&dir),
@@ -1857,24 +1860,38 @@ impl SessionManager {
                 },
             );
             let mut malformed_move_id = false;
-            let mut prepare = |entry: &mut Value| {
-                crate::session_move::extension_state::fold_malformed_move_id(
-                    &mut malformed_move_id,
-                    entry,
-                );
-                staging.externalize_in_place_with_min(entry, LOAD_EXTERNALIZE_MIN_BYTES);
-                shrink_json_to_fit(entry);
-            };
-            let (entries, identity) = if self.captures_transcript_base {
-                crate::session_entry_file::load_entries_from_file_with_identity_prepared(
-                    &current,
-                    &mut prepare,
-                )
-            } else {
-                (
-                    load_entries_from_file_prepared(&current, &mut prepare),
-                    None,
-                )
+            let mut original_hash: Option<sha2::Sha256> = None;
+            let (entries, identity) = {
+                let mut saw_header = false;
+                let mut prepare = |entry: &mut Value| {
+                    if !saw_header {
+                        saw_header = true;
+                        let version = entry.get("version").and_then(Value::as_i64).unwrap_or(1);
+                        if entry_type(entry) == "session" && version < CURRENT_SESSION_VERSION {
+                            original_hash = Some(<sha2::Sha256 as sha2::Digest>::new());
+                        }
+                    }
+                    if let Some(hasher) = original_hash.as_mut() {
+                        migration_fingerprint_line(hasher, entry);
+                    }
+                    crate::session_move::extension_state::fold_malformed_move_id(
+                        &mut malformed_move_id,
+                        entry,
+                    );
+                    staging.externalize_in_place_with_min(entry, LOAD_EXTERNALIZE_MIN_BYTES);
+                    shrink_json_to_fit(entry);
+                };
+                if self.captures_transcript_base {
+                    crate::session_entry_file::load_entries_from_file_with_identity_prepared(
+                        &current,
+                        &mut prepare,
+                    )
+                } else {
+                    (
+                        load_entries_from_file_prepared(&current, &mut prepare),
+                        None,
+                    )
+                }
             };
             if self.captures_transcript_base && !entries.is_empty() {
                 self.transcript_file.capture(identity, Some(&entries));
@@ -1916,9 +1933,35 @@ impl SessionManager {
             self.release_blobs_dir_unless_shared();
             self.resident_store.absorb(&staging);
             if migrate_to_current_version(&mut self.file_entries) {
-                self.rewrite_file();
-                // The migration rewrote the mirror as the whole history, so trimming below is free to
-                // fold it again; nothing is missing from the mirror while `mirror_trimmed` is false.
+                #[cfg(test)]
+                tests::run_before_migration_recheck_hook();
+                if self.persist {
+                    match crate::session_file_lock::lock_transcript(&current) {
+                        Ok(_lock) => {
+                            if let Some(expected) = original_hash
+                                .map(|hasher| hex::encode(sha2::Digest::finalize(hasher)))
+                            {
+                                let mut on_disk = <sha2::Sha256 as sha2::Digest>::new();
+                                for entry in load_entries_from_file(&current) {
+                                    migration_fingerprint_line(&mut on_disk, &entry);
+                                }
+                                if hex::encode(sha2::Digest::finalize(on_disk)) != expected {
+                                    return Err(
+                                        "Session changed during migration; reopen it before writing"
+                                            .to_owned(),
+                                    );
+                                }
+                            }
+                            self.rewrite_file_locked(&current);
+                        }
+                        Err(error) if crate::session_file_lock::unavailable(&error) => {
+                            self.last_write_error = None;
+                        }
+                        Err(error) => {
+                            self.last_write_error = Some(error.to_string());
+                        }
+                    }
+                }
             }
             self.build_index();
             self.flushed = true;
@@ -2188,6 +2231,25 @@ impl SessionManager {
         if !self.file_entries.iter().all(is_disposable_entry) {
             return false;
         }
+        let mut expected = String::new();
+        for entry in &self.file_entries {
+            expected.push_str(&serialize_entry(&self.materialize_for_write(entry)));
+            expected.push('\n');
+        }
+        let Ok(_lock) = crate::session_file_lock::lock_transcript(&session_file) else {
+            return false;
+        };
+        match std::fs::read(&session_file) {
+            Ok(actual) if actual == expected.as_bytes() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return false,
+        }
+        if crate::session_write_reservation::has_other_live_session_writer(
+            &session_file,
+            &self.writer_owner(),
+        ) {
+            return false;
+        }
         if let Err(error) = std::fs::remove_file(&session_file)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -2210,11 +2272,22 @@ impl SessionManager {
         let Some(session_file) = self.session_file.clone() else {
             return;
         };
-        if let Err(error) = self.write_fence.assert_owned(&session_file) {
+        let _lock = match crate::session_file_lock::lock_transcript(&session_file) {
+            Ok(lock) => lock,
+            Err(error) => {
+                self.last_write_error = Some(error.to_string());
+                return;
+            }
+        };
+        self.rewrite_file_locked(&session_file);
+    }
+
+    fn rewrite_file_locked(&mut self, session_file: &str) {
+        if let Err(error) = self.write_fence.assert_owned(session_file) {
             eprintln!("cannot rewrite session: {error}");
             return;
         }
-        crate::session_write_reservation::reserve_session_write(&session_file);
+        crate::session_write_reservation::reserve_session_write(session_file);
         let mut content = String::new();
         for entry in &self.file_entries {
             // PERF-DIVERGENCE(senpi session-manager.ts): upstream serializes each stored object directly; this borrows entries without resident tokens instead of deep-cloning them through materialize. Serialized text is identical.
@@ -2226,7 +2299,7 @@ impl SessionManager {
             captured = Some(identity)
         };
         let written = crate::session_file_replace::replace_file_atomically(
-            Path::new(&session_file),
+            Path::new(session_file),
             &[content.as_bytes()],
             if self.captures_transcript_base {
                 Some(&mut record as crate::session_file_replace::CaptureIdentity<'_>)
@@ -2259,18 +2332,24 @@ impl SessionManager {
         crate::session_write_reservation::reserve_session_write(&session_file);
         // PERF-DIVERGENCE(senpi session-manager.ts _persist): upstream scans every entry for an assistant message on each append; once flushed both branches below append the line regardless, so this skips the O(n) scan (and the materialize) then. Bytes written are identical.
         if self.flushed {
+            let _lock = crate::session_file_lock::lock_transcript(&session_file)?;
+            let mut separator = false;
             if self.tail_may_be_torn {
-                let recovery = crate::session_write_recovery::truncate_to_last_complete_line(
+                let repair = crate::session_write_recovery::truncate_to_last_complete_line(
                     Path::new(&session_file),
                     self.torn_tail_cause,
                 )?;
                 self.tail_may_be_torn = false;
-                if let Some(recovery) = recovery {
-                    self.report_recovery(recovery);
+                match repair {
+                    Some(crate::session_write_recovery::TailRepair::Complete) => separator = true,
+                    Some(crate::session_write_recovery::TailRepair::SetAside(recovery)) => {
+                        self.report_recovery(recovery)
+                    }
+                    None => {}
                 }
             }
             let persisted_entry = self.materialize_for_write(&self.file_entries[order]);
-            let appended = append_line(&session_file, &persisted_entry);
+            let appended = append_line(&session_file, &persisted_entry, separator);
             if let Err(error) = &appended {
                 self.tail_may_be_torn = true;
                 self.torn_tail_cause = crate::session_write_recovery::session_recovery_cause(error);
@@ -2430,12 +2509,28 @@ impl SessionManager {
         session_file: &str,
         cause: crate::session_write_recovery::SessionRecoveryCause,
     ) -> Result<(), String> {
-        match crate::session_entry_file::terminate_final_session_line(
-            Path::new(session_file),
-            cause,
-        )
-        .map_err(|error| error.to_string())?
-        {
+        let lock = match crate::session_file_lock::lock_transcript(session_file) {
+            Ok(lock) => lock,
+            Err(error) if crate::session_file_lock::unavailable(&error) => {
+                self.tail_may_be_torn = true;
+                self.torn_tail_cause = cause;
+                return Ok(());
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let repair =
+            crate::session_entry_file::terminate_final_session_line(Path::new(session_file), cause);
+        drop(lock);
+        let outcome = match repair {
+            Ok(outcome) => outcome,
+            Err(error) if crate::session_file_lock::unavailable(&error) => {
+                self.tail_may_be_torn = true;
+                self.torn_tail_cause = cause;
+                return Ok(());
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        match outcome {
             Some(crate::session_entry_file::FinalLineRepair::SetAside(recovery)) => {
                 self.report_recovery(recovery)
             }
@@ -3174,19 +3269,43 @@ impl SessionManager {
         if self.persist {
             return Ok(());
         }
-        let dir = get_default_session_dir_path(&self.cwd, &get_agent_dir());
-        std::fs::create_dir_all(&dir)?;
-        let timestamp = self
+        let invalid = |message: &str| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, message.to_owned())
+        };
+        let header = self
             .file_entries
             .first()
-            .and_then(|entry| entry.get("timestamp"))
+            .filter(|entry| entry_type(entry) == "session");
+        let Some(header_id) = header
+            .and_then(|header| header.get("id"))
             .and_then(Value::as_str)
-            .unwrap_or_default()
+            .filter(|id| *id == self.session_id)
+        else {
+            return Err(invalid(
+                "Cannot persist a session without a matching header",
+            ));
+        };
+        if !is_valid_session_id(header_id) {
+            return Err(invalid("Cannot persist an invalid session id"));
+        }
+        let Some(stamp) = header
+            .and_then(|header| header.get("timestamp"))
+            .and_then(Value::as_str)
+            .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+        else {
+            return Err(invalid("Cannot persist an invalid session timestamp"));
+        };
+        let stamp = stamp
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
             .replace([':', '.'], "-");
-        let path = Path::new(&dir)
-            .join(format!("{timestamp}_{}.jsonl", self.session_id))
-            .to_string_lossy()
-            .into_owned();
+        let dir = get_default_session_dir_path(&self.cwd, &get_agent_dir());
+        let candidate = Path::new(&dir).join(format!("{stamp}_{}.jsonl", self.session_id));
+        if candidate.parent() != Some(Path::new(&dir)) {
+            return Err(invalid("Invalid session file location"));
+        }
+        std::fs::create_dir_all(&dir)?;
+        let path = candidate.to_string_lossy().into_owned();
         crate::session_write_reservation::reserve_session_write(&path);
         self.session_dir = dir;
         self.session_file = Some(path);
@@ -4471,13 +4590,24 @@ pub fn serialize_entry(entry: &Value) -> String {
     serde_json::to_string(entry).unwrap_or_else(|_| "null".to_owned())
 }
 
-fn append_line(session_file: &str, entry: &Value) -> std::io::Result<()> {
+fn migration_fingerprint_line(hasher: &mut sha2::Sha256, entry: &Value) {
+    use sha2::Digest;
+    hasher.update(serialize_entry(entry).as_bytes());
+    hasher.update(b"\n");
+}
+
+fn append_line(session_file: &str, entry: &Value, separator: bool) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(session_file)?;
     // PERF-DIVERGENCE(senpi session-manager.ts): upstream appendFileSync builds the line once; the port allocated a second String via format!, this appends the newline to the serialized line. Bytes appended are identical.
-    let mut line = serialize_entry(entry);
+    let mut line = if separator {
+        String::from("\n")
+    } else {
+        String::new()
+    };
+    line.push_str(&serialize_entry(entry));
     line.push('\n');
     file.write_all(line.as_bytes())
 }
@@ -4661,6 +4791,138 @@ impl crate::session_history_reduce::HistorySource for ManagerHistory<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static BEFORE_MIGRATION_RECHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn run_before_migration_recheck_hook() {
+        let hook = BEFORE_MIGRATION_RECHECK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[test]
+    fn enable_persistence_rejects_invalid_in_memory_header_before_allocating() {
+        for (id, timestamp) in [
+            ("group/subgroup", "1970-01-01T00:00:00.000Z"),
+            ("sdk", "not/a/time"),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let dir = tmp.path().to_string_lossy().into_owned();
+            let mut session = SessionManager::in_memory(
+                &dir,
+                None,
+                Some(vec![json!({
+                    "type": "session",
+                    "id": id,
+                    "timestamp": timestamp,
+                    "cwd": dir,
+                    "version": 3,
+                })]),
+            );
+            assert!(session.enable_persistence().is_err());
+            assert!(!session.is_persisted());
+            assert!(session.session_file().is_none());
+        }
+    }
+
+    #[test]
+    fn opening_a_v2_file_refuses_a_same_length_change_before_migration() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let path = tmp.path().join("legacy.jsonl");
+        let fixture = format!(
+            "{}\n{}\n",
+            json!({"type":"session","version":2,"id":"legacy","timestamp":"2026-01-01T00:00:00.000Z","cwd":dir}),
+            json!({"type":"message","id":"m1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"hello","timestamp":1}})
+        );
+        let replacement = fixture.replace("hello", "peer!");
+        assert_eq!(fixture.len(), replacement.len());
+        std::fs::write(&path, &fixture).expect("write fixture");
+        let hook_path = path.clone();
+        let hook_replacement = replacement.clone();
+        BEFORE_MIGRATION_RECHECK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(&hook_path, &hook_replacement).expect("peer write");
+            }));
+        });
+        let err = SessionManager::open(&path.to_string_lossy(), Some(&dir), None, None)
+            .err()
+            .expect("migration must refuse changed source");
+        assert!(err.to_lowercase().contains("changed"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), replacement);
+        assert_eq!(std::fs::read_dir(tmp.path()).expect("dir").count(), 1);
+    }
+
+    #[test]
+    fn discard_header_only_file_refuses_when_locked_or_modified_by_peer() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.persist_header_now().expect("header");
+        let file = manager.session_file().expect("file").to_owned();
+
+        let held = crate::session_file_lock::lock_transcript(&file).expect("lock");
+        assert!(!manager.discard_header_only_file());
+        assert!(Path::new(&file).exists());
+        drop(held);
+
+        let peer_line = format!(
+            "{}\n",
+            json!({"type":"message","id":"peer","parentId":null,"timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"user","content":"from-peer","timestamp":2}})
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .expect("open")
+            .write_all(peer_line.as_bytes())
+            .expect("append");
+        assert!(!manager.discard_header_only_file());
+        assert!(
+            std::fs::read_to_string(&file)
+                .expect("read")
+                .contains("from-peer")
+        );
+    }
+
+    #[test]
+    fn deferred_torn_tail_completed_by_peer_adds_newline_separator_without_truncating() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.append_message(json!({ "role": "user", "content": "hi", "timestamp": 1 }));
+        manager.append_message(
+            json!({ "role": "assistant", "content": [], "stopReason": "stop", "timestamp": 2 }),
+        );
+        let file = manager.session_file().expect("file").to_owned();
+        let peer_entry = json!({"type":"custom","customType":"peer-done","id":"p1","parentId":null,"timestamp":"2026-01-01T00:00:03.000Z","data":{"ok":true}});
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .expect("open")
+            .write_all(serialize_entry(&peer_entry).as_bytes())
+            .expect("write unterminated peer line");
+        manager.tail_may_be_torn = true;
+        manager.append_message(json!({ "role": "user", "content": "after-peer", "timestamp": 4 }));
+        let text = std::fs::read_to_string(&file).expect("read");
+        let parsed: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid jsonl line"))
+            .collect();
+        assert!(
+            parsed
+                .iter()
+                .any(|entry| entry["customType"] == "peer-done")
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|entry| entry["message"]["content"] == "after-peer")
+        );
+    }
 
     fn holder_record(manager: &SessionManager) -> std::path::PathBuf {
         Path::new(manager.session_file().expect("session file"))

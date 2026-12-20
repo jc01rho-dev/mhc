@@ -114,10 +114,19 @@ pub fn backup_torn_bytes(
 /// An append that failed part-way (ENOSPC) can leave a partial line, and the next append would be glued
 /// onto it, losing both entries on reload. A file that already ends in a newline is left untouched and
 /// returns `None`; a refused copy fails before anything is cut.
+/// Outcome of inspecting a deferred torn tail under the transcript lock (senpi#8656).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TailRepair {
+    /// A peer finished the unterminated tail while repair was deferred; prepend `\n` instead of cutting.
+    Complete,
+    /// Torn bytes were copied aside and truncated.
+    SetAside(SessionRecovery),
+}
+
 pub fn truncate_to_last_complete_line(
     path: &Path,
     cause: SessionRecoveryCause,
-) -> std::io::Result<Option<SessionRecovery>> {
+) -> std::io::Result<Option<TailRepair>> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let metadata = file.metadata()?;
     let size = metadata.len();
@@ -147,9 +156,15 @@ pub fn truncate_to_last_complete_line(
             }
             let mut torn = chunk[newline + 1..read].to_vec();
             torn.extend_from_slice(&tail);
+            if let Ok(line) = std::str::from_utf8(&torn)
+                && (serde_json::from_str::<serde_json::Value>(line).is_ok()
+                    || crate::session_torn_line::entry_after_torn_prefix(line).is_some())
+            {
+                return Ok(Some(TailRepair::Complete));
+            }
             let recovery = backup_torn_bytes(path, &torn, cause)?;
             file.set_len(complete_length)?;
-            return Ok(Some(recovery));
+            return Ok(Some(TailRepair::SetAside(recovery)));
         }
         let mut next = chunk[..read].to_vec();
         next.extend_from_slice(&tail);
@@ -245,9 +260,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("s.jsonl");
         std::fs::write(&path, "{\"a\":1}\n{\"b\":").expect("write");
-        let recovery = truncate_to_last_complete_line(&path, SessionRecoveryCause::DiskFull)
-            .expect("truncate")
-            .expect("recovery");
+        let Some(TailRepair::SetAside(recovery)) =
+            truncate_to_last_complete_line(&path, SessionRecoveryCause::DiskFull)
+                .expect("truncate")
+        else {
+            panic!("expected SetAside recovery");
+        };
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "{\"a\":1}\n");
         assert_eq!(recovery.dropped_bytes, 5);
         assert_eq!(recovery.cause, SessionRecoveryCause::DiskFull);
@@ -273,6 +291,21 @@ mod tests {
             std::fs::read_to_string(&path).expect("read"),
             "{\"a\":1}\n{\"b\":"
         );
+        assert!(backups(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_peer_completed_unterminated_tail_returns_complete_without_truncating() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("s.jsonl");
+        let content = "{\"a\":1}\n{\"b\":2}";
+        std::fs::write(&path, content).expect("write");
+        assert_eq!(
+            truncate_to_last_complete_line(&path, SessionRecoveryCause::WriteFailed)
+                .expect("truncate"),
+            Some(TailRepair::Complete)
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), content);
         assert!(backups(dir.path()).is_empty());
     }
 

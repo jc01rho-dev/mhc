@@ -211,11 +211,18 @@ pub fn replace_file_atomically(
             )),
         };
     }
-    sync_directory(&directory)?;
     if let (Some(capture), Some(identity)) = (capture, identity) {
         capture(identity);
     }
-    Ok(())
+    sync_directory(&directory)
+        .map_err(|cause| std::io::Error::new(cause.kind(), SessionReplaceCommitted { cause }))
+}
+
+/// Replacement is in place; only the directory fsync after rename failed (senpi `committed: true`).
+#[derive(Debug, thiserror::Error)]
+#[error("Session replacement committed but directory sync failed: {cause}")]
+pub struct SessionReplaceCommitted {
+    pub cause: std::io::Error,
 }
 
 #[cfg(test)]

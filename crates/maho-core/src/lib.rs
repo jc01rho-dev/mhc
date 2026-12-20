@@ -195,6 +195,7 @@ pub mod session_entry_file;
 pub mod session_entry_materializer;
 pub mod session_export;
 pub mod session_file_identity;
+pub mod session_file_lock;
 pub mod session_file_replace;
 pub mod session_history_reduce;
 pub mod session_holder_records;
