@@ -39,7 +39,7 @@ use maho_omo_gateway::thread::wake::runtime::{
     ThreadWakeStart, WakeSettings, process_intake_admission, process_same_device_wake,
     start_thread_wake_at_session,
 };
-use maho_omo_gateway::thread::woken_types::WokenSessionState;
+use maho_omo_gateway::thread::woken_types::{WokenSessionFence, WokenSessionState};
 use omo_config_core::ResolvedSessionWakeSettings;
 use serde_json::{Value, json};
 
@@ -370,6 +370,275 @@ fn queued_waiting_order_and_held_result_from_row_follow_upstream_precedence() {
             ..
         } if w.kind == "hold"
     ));
+}
+
+#[test]
+fn a_hold_acquired_during_the_device_check_stops_the_claim_even_at_the_same_revision() {
+    let h = WakeHarness::new();
+    h.intake_row("t", "d-held", "dev-a");
+    let gate = Arc::new(Mutex::new(SessionAdmissionGate {
+        can_admit: true,
+        hold_reason: None,
+        editor_revision: 0,
+        turn_epoch: 1,
+    }));
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let emitted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let runtime = SessionRuntimePort {
+        phase: Arc::new(|| RuntimePhase::Idle),
+        admission_gate: {
+            let gate = gate.clone();
+            Arc::new(move || gate.lock().expect("gate").clone())
+        },
+        admit_external_message: {
+            let calls = calls.clone();
+            let emitted = emitted.clone();
+            Arc::new(move |input| {
+                let id = input.delivery_id.clone();
+                calls.lock().expect("calls").push(id.clone());
+                emitted.lock().expect("emitted").push(id);
+                Ok(AdmitResult {
+                    kind: ExternalAdmissionKind::Started,
+                    turn_epoch: 1,
+                })
+            })
+        },
+        reserve_turns_through: None,
+        list_admitted_deliveries: {
+            let emitted = emitted.clone();
+            Arc::new(move || AdmissionLedger {
+                pending: Vec::new(),
+                emitted: emitted.lock().expect("emitted").clone(),
+            })
+        },
+    };
+    let drain = InboxDrain::new(InboxDrainOptions {
+        store: h.store.clone(),
+        runtime,
+        durable_id: "t".into(),
+        session_path: Arc::new(|| None),
+        now: None,
+        log: None,
+        notify: None,
+        on_admitted: None,
+        on_notice_admitted: None,
+        admit_intake: Some(Arc::new({
+            let asked = asked.clone();
+            let gate = gate.clone();
+            move |device: &str| {
+                let first = {
+                    let mut asked = asked.lock().expect("asked");
+                    asked.push(device.to_owned());
+                    asked.len() == 1
+                };
+                // The submission hold begins while the sending device is being checked.
+                if first {
+                    let mut gate = gate.lock().expect("gate");
+                    gate.can_admit = false;
+                    gate.editor_revision = 1;
+                }
+                IntakeAdmission::Admitted
+            }
+        })),
+        wake_gated: None,
+    });
+    let event = |reason: WakeReason| DrainWakeEvent {
+        reason,
+        delivery_ids: None,
+    };
+
+    drain.drain(&event(WakeReason::Command)).expect("command");
+    drain
+        .drain(&event(WakeReason::Submission))
+        .expect("submission");
+    let row = h
+        .store
+        .delivery_view("d-held")
+        .expect("view")
+        .expect("row")
+        .row;
+    assert_eq!(row.state, DeliveryState::Queued);
+    assert_eq!(row.attempt, 0);
+    assert!(row.claimed_at.is_none());
+    assert!(calls.lock().expect("calls").is_empty());
+    assert_eq!(*asked.lock().expect("asked"), vec!["dev-a".to_owned()]);
+
+    // The hold ends without an editor revision change; a non-submission wake must still retry it.
+    *gate.lock().expect("gate") = SessionAdmissionGate {
+        can_admit: true,
+        hold_reason: None,
+        editor_revision: 1,
+        turn_epoch: 1,
+    };
+    drain.drain(&event(WakeReason::Inbox)).expect("inbox");
+    drain.drain(&event(WakeReason::Emitted)).expect("emitted");
+    assert_eq!(
+        *asked.lock().expect("asked"),
+        vec!["dev-a".to_owned(), "dev-a".to_owned()]
+    );
+    let row = h
+        .store
+        .delivery_view("d-held")
+        .expect("view")
+        .expect("row")
+        .row;
+    assert_eq!(row.state, DeliveryState::Applied);
+    assert_eq!(row.attempt, 1);
+}
+
+#[test]
+fn a_late_wake_cannot_claim_for_a_replaced_registration_even_on_the_same_socket() {
+    let h = WakeHarness::new();
+    h.queue_row("t", "d-1");
+    h.store
+        .register_incarnation("t", "old-inc", Some("old-sock"), Some("tui"))
+        .expect("register old incarnation");
+    let admitted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let drain = InboxDrain::new(InboxDrainOptions {
+        store: h.store.clone(),
+        runtime: runtime_for_drain(admitted.clone()),
+        durable_id: "t".into(),
+        session_path: Arc::new(|| None),
+        now: None,
+        log: None,
+        notify: None,
+        on_admitted: None,
+        on_notice_admitted: None,
+        admit_intake: None,
+        wake_gated: None,
+    });
+    drain.set_incarnation("old-inc");
+
+    // Another registration replaces this drain's incarnation on the same live socket.
+    h.store
+        .register_incarnation("t", "replacement-inc", Some("fake:tui"), Some("tui"))
+        .expect("register replacement incarnation");
+
+    let result = drain
+        .drain(&DrainWakeEvent {
+            reason: WakeReason::Submission,
+            delivery_ids: None,
+        })
+        .expect("fenced drain");
+    assert!(result.admitted.is_empty(), "{result:?}");
+    assert!(admitted.lock().expect("admitted").is_empty());
+    let row = h
+        .store
+        .delivery_view("d-1")
+        .expect("view")
+        .expect("row")
+        .row;
+    assert_eq!(row.state, DeliveryState::Queued);
+    assert_eq!(row.attempt, 0);
+    assert!(row.claimed_at.is_none());
+
+    // The replacement registration is the rightful receiver and claims the row on its own wake.
+    drain.set_incarnation("replacement-inc");
+    drain
+        .drain(&DrainWakeEvent {
+            reason: WakeReason::Inbox,
+            delivery_ids: None,
+        })
+        .expect("replacement drain");
+    let row = h
+        .store
+        .delivery_view("d-1")
+        .expect("view")
+        .expect("row")
+        .row;
+    assert_eq!(row.state, DeliveryState::Admitted);
+    assert_eq!(row.attempt, 1);
+}
+
+#[test]
+fn an_opening_at_claim_stops_the_batch_then_hand_back_admits_both_deliveries() {
+    let h = WakeHarness::new();
+    h.queue_row("t", "d-1");
+    h.queue_row("t", "d-2");
+    h.store
+        .register_incarnation("t", "inc-1", Some("sock"), Some("tui"))
+        .expect("register incarnation");
+    // A live opening lease is present when the claim takes the store's write lock.
+    h.store
+        .woken()
+        .request("t", "/sessions/t.jsonl")
+        .expect("woken request");
+    h.store.woken().start("t").expect("woken start");
+    let admitted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let drain = InboxDrain::new(InboxDrainOptions {
+        store: h.store.clone(),
+        runtime: runtime_for_drain(admitted.clone()),
+        durable_id: "t".into(),
+        session_path: Arc::new(|| None),
+        now: None,
+        log: None,
+        notify: None,
+        on_admitted: None,
+        on_notice_admitted: None,
+        admit_intake: None,
+        wake_gated: None,
+    });
+    drain.set_incarnation("inc-1");
+
+    let result = drain
+        .drain(&DrainWakeEvent {
+            reason: WakeReason::Submission,
+            delivery_ids: None,
+        })
+        .expect("opening drain");
+    let reported: Vec<(String, ExternalAdmissionKind)> = result
+        .admitted
+        .iter()
+        .map(|admission| (admission.delivery_id.clone(), admission.kind))
+        .collect();
+    assert_eq!(
+        reported,
+        vec![
+            ("d-1".to_owned(), ExternalAdmissionKind::HeldDraft),
+            ("d-2".to_owned(), ExternalAdmissionKind::HeldDraft),
+        ]
+    );
+    assert!(admitted.lock().expect("admitted").is_empty());
+    for id in ["d-1", "d-2"] {
+        let row = h.store.delivery_view(id).expect("view").expect("row").row;
+        assert_eq!(row.state, DeliveryState::Queued, "{id}");
+        assert_eq!(row.attempt, 0, "{id}");
+    }
+    assert!(h.store.woken().gated("t").expect("gated"));
+
+    // The opener hands the session back: end the lease, then the next wake admits both in order.
+    let generation = h
+        .store
+        .woken()
+        .list()
+        .expect("list")
+        .into_iter()
+        .find(|row| row.durable_id == "t")
+        .expect("opening row")
+        .generation;
+    let ended = h
+        .store
+        .woken()
+        .end(&WokenSessionFence::new("t", generation))
+        .expect("end call");
+    assert!(ended.is_ok(), "the opening lease was still owned");
+    assert!(!h.store.woken().gated("t").expect("gated after end"));
+
+    drain
+        .drain(&DrainWakeEvent {
+            reason: WakeReason::Inbox,
+            delivery_ids: None,
+        })
+        .expect("hand-back drain");
+    let admitted_ids = admitted.lock().expect("admitted").clone();
+    assert!(admitted_ids.contains(&"d-1".to_owned()));
+    assert!(admitted_ids.contains(&"d-2".to_owned()));
+    for id in ["d-1", "d-2"] {
+        let row = h.store.delivery_view(id).expect("view").expect("row").row;
+        assert_eq!(row.state, DeliveryState::Admitted, "{id}");
+        assert_eq!(row.attempt, 1, "{id}");
+    }
 }
 
 fn runtime_for_drain(admitted: Arc<Mutex<Vec<String>>>) -> SessionRuntimePort {

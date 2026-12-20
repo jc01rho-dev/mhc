@@ -155,6 +155,7 @@ mod tests {
                 .claim(&ClaimRequest {
                     now: 1_000,
                     delivery_id: id.into(),
+                    incarnation: None,
                     self_identity: me.clone(),
                     lane: EffectiveLane::FollowUp,
                 })

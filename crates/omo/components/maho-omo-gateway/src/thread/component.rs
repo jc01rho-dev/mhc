@@ -691,6 +691,7 @@ impl GatewayThreadComponent {
         endpoint_socket: Option<&str>,
         endpoint_kind: Option<&str>,
     ) -> Result<(), super::store_ops::StoreError> {
+        self.drain.set_incarnation(incarnation);
         self.store.register_incarnation(
             &self.durable_id,
             incarnation,

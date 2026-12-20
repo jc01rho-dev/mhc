@@ -36,6 +36,9 @@ struct World {
     when_idle: Vec<(String, Option<WhenIdle>)>,
     /// Scripted admission answers, one per admit call, before the default behaviour.
     scripted: std::collections::VecDeque<ExternalAdmissionKind>,
+    /// When true the runtime's live gate reports an active draft hold (can_admit false); released without changing
+    /// `editor_revision`, matching an input submission hold that ends without an editor edit.
+    input_held: bool,
     /// The `start_turn_epoch` seats the drain asked the engine to open at, in call order.
     seats: Vec<Option<i64>>,
     /// The `reserve_turns_through` floors the drain told a seat-taking engine, in call order.
@@ -52,6 +55,7 @@ fn world() -> Arc<Mutex<World>> {
         pending: Vec::new(),
         when_idle: Vec::new(),
         scripted: std::collections::VecDeque::new(),
+        input_held: false,
         seats: Vec::new(),
         floors: Vec::new(),
     }))
@@ -138,11 +142,18 @@ fn port(world: &Arc<Mutex<World>>, takes_seats: bool) -> SessionRuntimePort {
     });
     SessionRuntimePort {
         phase: Arc::new(move || phase.lock().expect("world").phase),
-        admission_gate: Arc::new(move || SessionAdmissionGate {
-            can_admit: true,
-            hold_reason: None,
-            editor_revision: 0,
-            turn_epoch: gate.lock().expect("world").epoch,
+        admission_gate: Arc::new(move || {
+            let w = gate.lock().expect("world");
+            SessionAdmissionGate {
+                can_admit: !w.input_held,
+                hold_reason: if w.input_held {
+                    Some("draft".to_owned())
+                } else {
+                    None
+                },
+                editor_revision: 0,
+                turn_epoch: w.epoch,
+            }
         }),
         admit_external_message: Arc::new(move |input| {
             admit_into(&mut admit.lock().expect("world"), &input)
@@ -550,6 +561,7 @@ fn claim(store: &Arc<dyn GatewayStoreApi>, id: &str, lane: EffectiveLane) -> Del
         .claim(&ClaimRequest {
             now: 1_001,
             delivery_id: id.into(),
+            incarnation: None,
             self_identity: store.identity().expect("identity"),
             lane,
         })
@@ -1257,4 +1269,119 @@ fn a_failed_requeue_after_rereserve_failure_is_logged_and_still_stops() {
         "the requeue failure is itself logged: {logs:?}"
     );
     assert!(out.admitted.is_empty() && out.outcomes.is_empty());
+}
+
+/// #16797: a hold released by the next submission is retried by any later wake reading the live gate, even at the
+/// same editor revision and for a reason that used to be non-releasing (`command`/`inbox`).
+fn released_input_hold_is_retried_on(reason: WakeReason) {
+    let fixture = fixture();
+    {
+        let mut world = fixture.world.lock().expect("world");
+        world.phase = RuntimePhase::MidTurn;
+        world.epoch = 1;
+    }
+    send(&fixture.store, "d-1", GatewayDeliveryMode::Auto, None);
+    send(&fixture.store, "d-2", GatewayDeliveryMode::Auto, None);
+
+    // The input hold is active before the wakes and stays set through both passes.
+    fixture.world.lock().expect("world").input_held = true;
+    let held_inbox = fixture
+        .drain
+        .drain(&DrainWakeEvent {
+            reason: WakeReason::Inbox,
+            delivery_ids: None,
+        })
+        .expect("held inbox pass");
+    assert!(
+        held_inbox
+            .admitted
+            .iter()
+            .all(|admission| admission.kind == ExternalAdmissionKind::HeldDraft),
+        "{held_inbox:?}"
+    );
+    fixture
+        .drain
+        .drain(&DrainWakeEvent {
+            reason: WakeReason::Command,
+            delivery_ids: None,
+        })
+        .expect("held command pass");
+    assert_eq!(row(&fixture.store, "d-1").attempt, 0);
+    assert_eq!(row(&fixture.store, "d-2").attempt, 0);
+
+    // The submission edge is late (command) or never arrives (inbox): ending input releases the live gate without an
+    // editor revision change.
+    fixture.world.lock().expect("world").input_held = false;
+    let result = fixture
+        .drain
+        .drain(&DrainWakeEvent {
+            reason,
+            delivery_ids: None,
+        })
+        .expect("retry pass");
+
+    assert_eq!(
+        kinds(&result),
+        vec![
+            ("d-1".to_owned(), ExternalAdmissionKind::Steered),
+            ("d-2".to_owned(), ExternalAdmissionKind::Steered),
+        ]
+    );
+    let world = fixture.world.lock().expect("world");
+    assert!(world.calls.contains(&("steer", "d-1".to_owned())));
+    assert!(world.calls.contains(&("steer", "d-2".to_owned())));
+    drop(world);
+    assert_eq!(row(&fixture.store, "d-1").state, DeliveryState::Admitted);
+    assert_eq!(row(&fixture.store, "d-2").state, DeliveryState::Admitted);
+    assert_eq!(row(&fixture.store, "d-1").attempt, 1);
+    assert_eq!(row(&fixture.store, "d-2").attempt, 1);
+}
+
+#[test]
+fn a_command_wake_retries_a_released_input_hold_without_waiting_for_submission() {
+    released_input_hold_is_retried_on(WakeReason::Command);
+}
+
+#[test]
+fn an_inbox_wake_retries_a_released_input_hold_without_waiting_for_submission() {
+    released_input_hold_is_retried_on(WakeReason::Inbox);
+}
+
+#[test]
+fn a_draft_hold_between_claim_and_admission_keeps_the_delivery_queued_until_the_next_pass() {
+    // The real-engine tail of the upstream case (submit, tool boundary, transcript `applied`, tokens on disk) has no
+    // control-endpoint/ledger harness in this fork; the drain/store seam is what is asserted here.
+    let fixture = fixture();
+    send(&fixture.store, "d-1", GatewayDeliveryMode::Auto, None);
+    fixture.world.lock().expect("world").scripted =
+        std::collections::VecDeque::from([ExternalAdmissionKind::HeldDraft]);
+
+    let held = start_pass(&fixture);
+    assert_eq!(
+        kinds(&held),
+        vec![("d-1".to_owned(), ExternalAdmissionKind::HeldDraft)]
+    );
+    let row = row(&fixture.store, "d-1");
+    assert_eq!(row.state, DeliveryState::Queued, "{row:?}");
+    assert_eq!(
+        row.attempt, 1,
+        "the claim bumped once; the requeue does not"
+    );
+
+    // The draft ends and the next wake re-reads the live gate: the stale held revision does not block, and the row is
+    // claimed once more and admitted.
+    let result = fixture
+        .drain
+        .drain(&DrainWakeEvent {
+            reason: WakeReason::Submission,
+            delivery_ids: None,
+        })
+        .expect("retry pass");
+    assert_eq!(
+        kinds(&result),
+        vec![("d-1".to_owned(), ExternalAdmissionKind::Started)]
+    );
+    let row = row(&fixture.store, "d-1");
+    assert_eq!(row.state, DeliveryState::Admitted, "{row:?}");
+    assert_eq!(row.attempt, 2);
 }

@@ -214,6 +214,7 @@ mod tests {
             .claim(&crate::thread::types::ClaimRequest {
                 now: 1_001,
                 delivery_id: "d-1".into(),
+                incarnation: None,
                 self_identity: store.identity().expect("identity"),
                 lane: crate::thread::types::EffectiveLane::Start,
             })
@@ -236,6 +237,7 @@ mod tests {
             .claim(&crate::thread::types::ClaimRequest {
                 now: 1_001,
                 delivery_id: "d-1".into(),
+                incarnation: None,
                 self_identity: store.identity().expect("identity"),
                 lane: crate::thread::types::EffectiveLane::Steer,
             })

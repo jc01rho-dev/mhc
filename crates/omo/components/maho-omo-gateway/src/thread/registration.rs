@@ -249,6 +249,10 @@ pub async fn register_control_endpoint(
         ));
         return None;
     }
+    // The drain claims for this incarnation from its first pass, so a registration that replaced it on the same
+    // socket fences every later claim of this one.
+    let incarnation = uuid::Uuid::new_v4().to_string();
+    component.drain.set_incarnation(incarnation.as_str());
     let recorded = Arc::new(AtomicBool::new(false));
     let drain = {
         let recorded = recorded.clone();
@@ -289,7 +293,6 @@ pub async fn register_control_endpoint(
             return None;
         }
     };
-    let incarnation = uuid::Uuid::new_v4().to_string();
     if let Err(error) = GatewayStoreApi::register_incarnation(
         component.store.as_ref(),
         &durable_id,

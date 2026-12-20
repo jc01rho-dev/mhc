@@ -37,12 +37,12 @@ use super::schema::{
     gateway_table_rebuild,
 };
 use super::types::{
-    ClaimOutcome, ClaimRequest, DeliveryRow, DeliveryState, DeliveryTransition, EffectiveLane,
-    EnqueueOutcome, EnqueueRequest, EnvelopeOrigin, GatewayDeliveryMode, GatewayStoreConfig,
-    GatewayStoreEvent, GatewayStoreStats, IntakeOutcome, IntakeRecord, IntakeRequest,
-    OutcomeRecord, ProcessIdentity, ReceiptOutcome, ReceiptRef, ReceiptRefusalReason,
-    ReconcileOutcome, ReconcileRequest, RecordOutcomeRequest, RefusalNotice, RefusalReason,
-    StoredDeliveryEnvelope,
+    ClaimLostReason, ClaimOutcome, ClaimRequest, DeliveryRow, DeliveryState, DeliveryTransition,
+    EffectiveLane, EnqueueOutcome, EnqueueRequest, EnvelopeOrigin, GatewayDeliveryMode,
+    GatewayStoreConfig, GatewayStoreEvent, GatewayStoreStats, IntakeOutcome, IntakeRecord,
+    IntakeRequest, OutcomeRecord, ProcessIdentity, ReceiptOutcome, ReceiptRef,
+    ReceiptRefusalReason, ReconcileOutcome, ReconcileRequest, RecordOutcomeRequest, RefusalNotice,
+    RefusalReason, StoredDeliveryEnvelope,
 };
 use crate::paths::{gateway_database_path, gateway_inbox_directory, gateway_root_directory};
 
@@ -1845,12 +1845,41 @@ pub fn refuse_expired_queued(
 pub fn claim(ctx: &StoreContext, request: &ClaimRequest) -> Result<ClaimOutcome, StoreError> {
     transaction(ctx, "claim", || {
         let Some(row) = select_row(ctx, &request.delivery_id)? else {
-            return Ok(ClaimOutcome::Lost { state: None });
+            return Ok(ClaimOutcome::Lost {
+                state: None,
+                reason: None,
+            });
         };
         if row.state != DeliveryState::Queued {
             return Ok(ClaimOutcome::Lost {
                 state: Some(row.state),
+                reason: None,
             });
+        }
+        // Registration and opening can both change after the pass's read. Check under the claim's write lock,
+        // leaving the marker and attempt count untouched for the rightful receiver.
+        if let Some(incarnation) = &request.incarnation {
+            let owner = ctx.one(
+                "SELECT incarnation, endpoint_socket FROM session_meta WHERE durable_id = ?",
+                &[v_str(&row.target_durable_id)],
+            )?;
+            // Legacy discovery has no published incarnation. A cleared endpoint retains its incarnation.
+            if let Some(owner) = &owner
+                && let Some(owner_incarnation) = row_opt_str(owner, "incarnation")
+                && (owner_incarnation != *incarnation
+                    || row_opt_str(owner, "endpoint_socket").is_none())
+            {
+                return Ok(ClaimOutcome::Lost {
+                    state: Some(row.state),
+                    reason: None,
+                });
+            }
+            if super::store_woken_ops::is_gated(ctx, &row.target_durable_id, request.now)? {
+                return Ok(ClaimOutcome::Lost {
+                    state: Some(row.state),
+                    reason: Some(ClaimLostReason::Opening),
+                });
+            }
         }
         if row.expires_at <= request.now {
             transition(
@@ -1863,6 +1892,7 @@ pub fn claim(ctx: &StoreContext, request: &ClaimRequest) -> Result<ClaimOutcome,
             unlink_marker(ctx, &row.target_durable_id, &row.delivery_id);
             return Ok(ClaimOutcome::Lost {
                 state: Some(DeliveryState::Refused),
+                reason: None,
             });
         }
         let claimed_by = serde_json::to_string(&request.self_identity).unwrap_or_default();
@@ -1873,7 +1903,10 @@ pub fn claim(ctx: &StoreContext, request: &ClaimRequest) -> Result<ClaimOutcome,
         unlink_marker(ctx, &row.target_durable_id, &row.delivery_id);
         match select_row(ctx, &request.delivery_id)? {
             Some(row) => Ok(ClaimOutcome::Claimed { row: Box::new(row) }),
-            None => Ok(ClaimOutcome::Lost { state: None }),
+            None => Ok(ClaimOutcome::Lost {
+                state: None,
+                reason: None,
+            }),
         }
     })
 }
@@ -1884,7 +1917,10 @@ pub fn record_outcome(
 ) -> Result<ClaimOutcome, StoreError> {
     transaction(ctx, "record_outcome", || {
         let Some(row) = select_row(ctx, &request.delivery_id)? else {
-            return Ok(ClaimOutcome::Lost { state: None });
+            return Ok(ClaimOutcome::Lost {
+                state: None,
+                reason: None,
+            });
         };
         let owned = matches!(
             row.state,
@@ -1896,6 +1932,7 @@ pub fn record_outcome(
         if !owned {
             return Ok(ClaimOutcome::Lost {
                 state: Some(row.state),
+                reason: None,
             });
         }
         match &request.outcome {
@@ -1944,7 +1981,10 @@ pub fn record_outcome(
         }
         match select_row(ctx, &request.delivery_id)? {
             Some(row) => Ok(ClaimOutcome::Claimed { row: Box::new(row) }),
-            None => Ok(ClaimOutcome::Lost { state: None }),
+            None => Ok(ClaimOutcome::Lost {
+                state: None,
+                reason: None,
+            }),
         }
     })
 }
