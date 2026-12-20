@@ -167,6 +167,9 @@ pub struct SummaryRequestOptions<'a> {
     /// senpi `summarizationStream`: `{ ...options, cwd: context.cwd }`, the absolute session directory
     /// subprocess-backed providers (Claude SDK) need before they accept a summary request.
     pub cwd: Option<String>,
+    /// senpi#3406: `sessionManager.getSessionId()` rides the summary request so OpenCode providers
+    /// send `x-opencode-session` for it.
+    pub session_id: Option<String>,
 }
 
 pub async fn generate_summary_message(
@@ -219,6 +222,7 @@ pub async fn generate_summary_message(
             options.snapshot.context_window,
         )),
         extra_body: options.extra_body,
+        session_id: options.session_id,
         request: maho_ai::types::ProviderRequestOptions {
             api_key: options.api_key,
             headers: options.headers,

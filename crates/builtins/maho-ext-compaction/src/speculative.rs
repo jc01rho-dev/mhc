@@ -262,6 +262,7 @@ pub async fn run_extension_compaction(
         headers,
         None,
         None,
+        None,
         signal,
         stream_runner,
         on_progress,
@@ -378,6 +379,8 @@ pub async fn run_extension_compaction_for_context(
         // senpi `SpeculativeCompactionContext.cwd`: the absolute session directory rides every summary
         // request (`{ ...options, cwd: context.cwd }`) for subprocess-backed providers.
         Some(context.cwd.to_string_lossy().into_owned()),
+        // senpi#3406: the session id rides the summary request so OpenCode sends x-opencode-session.
+        Some(session_id.to_owned()).filter(|id| !id.is_empty()),
         signal,
         Some(&runner),
         on_progress,
@@ -401,6 +404,7 @@ async fn run_extension_compaction_with_body(
     headers: Option<maho_ai::types::ProviderHeaders>,
     extra_body: Option<serde_json::Map<String, Value>>,
     cwd: Option<String>,
+    session_id: Option<String>,
     signal: Option<&maho_ai::utils::abort::AbortSignal>,
     stream_runner: Option<&crate::speculative_summary::SummaryStreamRunner>,
     on_progress: &(dyn Fn(&str) + Sync),
@@ -487,6 +491,7 @@ async fn run_extension_compaction_with_body(
                         forbid_tool_calls: tool_retry_spent,
                         stream_runner,
                         cwd: cwd.clone(),
+                        session_id: session_id.clone(),
                     },
                     on_progress,
                 )

@@ -145,6 +145,8 @@ async fn summary_dispatch_uses_native_messages_and_supplied_runtime_runner() {
         assert_eq!(options.max_tokens, Some(5000));
         assert_eq!(options.extra["toolChoice"], "none");
         assert_eq!(options.request.cwd.as_deref(), Some("/work/session"));
+        // senpi#3406: the session id reaches the stream options (x-opencode-session source).
+        assert_eq!(options.session_id.as_deref(), Some("session-3406"));
         let stream = maho_ai::utils::event_stream::create_assistant_message_event_stream();
         let mut response = maho_ai::utils::lazy::setup_error_message(model, "");
         response.stop_reason = maho_ai::types::StopReason::Stop;
@@ -181,6 +183,7 @@ async fn summary_dispatch_uses_native_messages_and_supplied_runtime_runner() {
             forbid_tool_calls: true,
             stream_runner: Some(&runner),
             cwd: Some("/work/session".into()),
+            session_id: Some("session-3406".into()),
         },
         &|_| {},
     )
@@ -271,6 +274,7 @@ async fn summary_request_drops_conversation_bound_thinking_blocks() {
             forbid_tool_calls: false,
             stream_runner: Some(&runner),
             cwd: None,
+            session_id: None,
         },
         &|_| {},
     )
