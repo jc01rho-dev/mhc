@@ -285,22 +285,12 @@ enum Reason {
     Length,
 }
 
+#[derive(Default)]
 struct RunOptions {
     target: Option<Model>,
     reason: Option<Reason>,
     native: bool,
     declared: Option<Vec<Tool>>,
-}
-
-impl Default for RunOptions {
-    fn default() -> Self {
-        Self {
-            target: None,
-            reason: None,
-            native: false,
-            declared: None,
-        }
-    }
 }
 
 async fn run(text: &str, options: RunOptions) -> Outcome {

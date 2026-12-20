@@ -111,6 +111,7 @@ fn inputs_and_events_keep_the_typescript_wire_shape() {
 
 // senpi#8834: a successful HTTP upgrade can still be followed by invalid_model.
 #[tokio::test]
+#[allow(clippy::result_large_err)]
 async fn rejects_a_provider_refusal_before_readiness_without_changing_the_model() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("address");

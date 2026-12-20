@@ -694,7 +694,7 @@ mod tests {
                 "stopReason": "stop",
                 "timestamp": 1,
             });
-            let converted = convert_to_llm(&[saved.clone()]);
+            let converted = convert_to_llm(std::slice::from_ref(&saved));
             assert_eq!(converted[0], saved);
         }
     }
@@ -714,7 +714,7 @@ mod tests {
             "stopReason": "stop",
             "timestamp": 1,
         });
-        let converted = convert_to_llm(&[saved.clone()]);
+        let converted = convert_to_llm(std::slice::from_ref(&saved));
         let Some(blocks) = converted[0]["content"].as_array() else {
             panic!("expected content blocks")
         };

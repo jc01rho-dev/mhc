@@ -559,7 +559,7 @@ mod tests {
                 "escaped control characters, separators and numbers",
                 json!({
                     "content": "a\nb\u{0000}c\u{001f}d\u{2028}e",
-                    "numbers": [0.0, 1e-7, -12.5e10, 3.14159, 9007199254740991_i64],
+                    "numbers": [0.0, 1e-7, -12.5e10, 3.25, 9007199254740991_i64],
                 })
                 .to_string(),
             ),

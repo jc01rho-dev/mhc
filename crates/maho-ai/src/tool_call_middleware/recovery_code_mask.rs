@@ -364,7 +364,8 @@ mod tests {
         let mut mask = create_recovery_code_mask();
         let mut segments = mask.feed("```\ncode line\n```\nafter", None);
         segments.extend(mask.finish());
-        assert_eq!(scan_text(&segments), "after");
+        // senpi acdff74890: the newline that closes the fence starts a fresh scannable line.
+        assert_eq!(scan_text(&segments), "\nafter");
     }
 
     #[test]
