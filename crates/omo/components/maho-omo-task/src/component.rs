@@ -416,9 +416,10 @@ impl TaskComponent {
         component.set_pause_custody(
             api,
             crate::event_bridge::TaskPauseCustody {
-                bridge: Arc::new(crate::run_pause_bridge::EngineRunPauseBridge::new(
-                    component.engine.pause.clone(),
-                )),
+                bridge: Arc::new(
+                    crate::run_pause_bridge::EngineRunPauseBridge::new(component.engine.pause.clone())
+                        .with_native(component.engine.runtime.clone()),
+                ),
                 session_id: custody_session,
                 fail_resume: {
                     let store = component.engine.store.clone();
