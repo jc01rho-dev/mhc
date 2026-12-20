@@ -4,7 +4,8 @@
 
 use serde_json::Value;
 
-use super::errors::{ThreadToolFailure, thread_tool_failure};
+use super::errors::ThreadToolFailure;
+use super::operation_errors::thread_operation_failure;
 use super::read_cursor::{
     EntryCursor, EntryCursorDecode, decode_entry_cursor, encode_entry_cursor,
 };
@@ -42,7 +43,7 @@ pub enum EntryPageOutcome {
 }
 
 pub fn stale_entry_cursor() -> ThreadToolFailure {
-    thread_tool_failure(
+    thread_operation_failure(
         "cursor_stale",
         "The transcript changed after this cursor was issued, so its position no longer names the same entries.",
         "Re-read the thread without a cursor to restart from a current revision.",
