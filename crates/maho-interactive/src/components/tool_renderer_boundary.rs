@@ -4,10 +4,13 @@ use std::rc::Rc;
 
 use maho_tui::tui::Component;
 
+/// Builds the fallback component the first time the renderer fails.
+pub type CreateFallback = Box<dyn FnMut() -> Option<Rc<RefCell<dyn Component>>>>;
+
 pub struct ToolRendererBoundary {
     component: Rc<RefCell<dyn Component>>,
     component_disposed: bool,
-    create_fallback: Box<dyn FnMut() -> Option<Rc<RefCell<dyn Component>>>>,
+    create_fallback: CreateFallback,
     fallback: Option<Rc<RefCell<dyn Component>>>,
     failed: bool,
     on_failure: Box<dyn FnMut()>,
@@ -18,7 +21,7 @@ impl ToolRendererBoundary {
     /// over the whole tool input.
     pub fn new(
         component: Rc<RefCell<dyn Component>>,
-        create_fallback: Box<dyn FnMut() -> Option<Rc<RefCell<dyn Component>>>>,
+        create_fallback: CreateFallback,
         on_failure: Box<dyn FnMut()>,
     ) -> Self {
         Self {

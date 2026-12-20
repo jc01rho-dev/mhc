@@ -278,7 +278,7 @@ impl ToolExecutionRenderer {
         let expanded = self.state.expanded;
         let theme = self.theme.clone();
         // Built only when shown: it serializes the whole arguments, which a streaming call grows on every delta.
-        let mut fallback = move || -> Option<Rc<RefCell<dyn Component>>> {
+        let fallback = move || -> Option<Rc<RefCell<dyn Component>>> {
             note_call_fallback();
             Some(create_tool_call_fallback_with_args(
                 &tool_name, &args, expanded, &theme,
@@ -314,7 +314,7 @@ impl ToolExecutionRenderer {
         let tool_result = result.as_tool_result();
         let show_images = self.state.show_images;
         let theme = self.theme.clone();
-        let mut fallback = move || -> Option<Rc<RefCell<dyn Component>>> {
+        let fallback = move || -> Option<Rc<RefCell<dyn Component>>> {
             create_tool_result_fallback(Some(&result.as_tool_result()), show_images, &theme)
         };
         let Some(renderer) = self.get_call_renderer() else {

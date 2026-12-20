@@ -12733,7 +12733,7 @@ impl InteractiveMode {
             })
             .clone();
         let before = presentation.borrow().notices.len();
-        update(&mut *presentation.borrow_mut());
+        update(&mut presentation.borrow_mut());
         let after = presentation.borrow().notices.len();
         for index in before..after {
             self.chat
