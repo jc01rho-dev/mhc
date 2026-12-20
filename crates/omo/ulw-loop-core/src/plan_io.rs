@@ -127,6 +127,16 @@ pub fn read_ulw_loop_plan(
     read_ulw_loop_plan_sync(repo_root, scope)
 }
 
+/// The plan [`read_ulw_loop_plan`] would read, without refreshing the materialized views or
+/// taking the mutation lock: read-only observers (session hooks, status peeks) never write.
+/// Upstream 7a6ae96a2b `peekPlan`.
+pub fn peek_ulw_loop_plan(
+    repo_root: impl AsRef<Path>,
+    scope: Option<&UlwLoopScope>,
+) -> Result<UlwLoopPlan, UlwLoopError> {
+    read_ulw_loop_plan_sync(repo_root, scope)
+}
+
 pub fn list_ulw_loop_session_ids(repo_root: impl AsRef<Path>) -> Vec<String> {
     let dir = ulw_loop_dir(repo_root, None);
     let Ok(entries) = fs::read_dir(dir) else {
