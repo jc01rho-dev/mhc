@@ -17,32 +17,33 @@ fn find_python() -> Option<PathBuf> {
     None
 }
 
+const PYTHON_RUNNER_TAIL: &str = r#"
+if __name__ == '__main__':
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    result = unittest.TestResult()
+    ran = []
+    def walk(s):
+        for item in s:
+            if isinstance(item, unittest.TestSuite):
+                walk(item)
+            else:
+                ran.append(item._testMethodName)
+    walk(suite)
+    suite.run(result)
+    payload = {
+        'ok': result.wasSuccessful(),
+        'ran': sorted(ran),
+        'failures': [[t.id(), tb] for t, tb in result.failures],
+        'errors': [[t.id(), tb] for t, tb in result.errors],
+    }
+    print(json.dumps(payload))
+    sys.exit(0 if result.wasSuccessful() else 1)
+"#;
+
 fn run_python_suite(py: &Path, suite_body: &str, expected_cases: &[&str]) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let script = tmp.path().join("suite.py");
-    let full_source = format!(
-        "{suite_body}\n\n\
-if __name__ == '__main__':\n\
-    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])\n\
-    result = unittest.TestResult()\n\
-    ran = []\n\
-    def walk(s):\n\
-        for item in s:\n\
-            if isinstance(item, unittest.TestSuite):\n\
-                walk(item)\n\
-            else:\n\
-                ran.append(item._testMethodName)\n\
-    walk(suite)\n\
-    suite.run(result)\n\
-    payload = {{\n\
-        'ok': result.wasSuccessful(),\n\
-        'ran': sorted(ran),\n\
-        'failures': [[t.id(), tb] for t, tb in result.failures],\n\
-        'errors': [[t.id(), tb] for t, tb in result.errors],\n\
-    }}\n\
-    print(json.dumps(payload))\n\
-    sys.exit(0 if result.wasSuccessful() else 1)\n"
-    );
+    let full_source = format!("{suite_body}\n{PYTHON_RUNNER_TAIL}");
     std::fs::write(&script, full_source).expect("write python suite");
 
     let skill_dir = skills_root().join("ultimate-browsing");
