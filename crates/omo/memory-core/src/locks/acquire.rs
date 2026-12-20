@@ -1,7 +1,9 @@
 //! Exclusive file-backed lock acquisition, recovery of dead owners, and scoped execution.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::candidate_sweep::{CandidateSweepOptions, sweep_stale_lock_candidates};
@@ -93,6 +95,54 @@ impl<'a> AcquireLockOptions<'a> {
     /// Creates default lock acquisition options.
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+type CandidateUnlinkFn = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
+type SharingClassifierFn = Arc<dyn Fn(&std::io::Error) -> bool + Send + Sync>;
+
+/// Overridable candidate-filesystem seams (upstream `LockCandidateFs`).
+///
+/// Production installs none of them. They exist so the Windows-only sharing paths of publishing and
+/// stale-owner recovery can be exercised deterministically on any host.
+#[derive(Clone, Default)]
+pub struct LockCandidateFs {
+    pub unlink: Option<CandidateUnlinkFn>,
+    pub is_sharing_error: Option<SharingClassifierFn>,
+}
+
+thread_local! {
+    static CANDIDATE_FS: RefCell<LockCandidateFs> = RefCell::new(LockCandidateFs::default());
+}
+
+/// Installs candidate-filesystem overrides for the current thread and returns a restore closure.
+///
+/// Thread-local so concurrently running tests cannot replace each other's filesystem.
+pub fn set_lock_candidate_fs_for_tests(next: LockCandidateFs) -> impl FnOnce() {
+    let previous = CANDIDATE_FS.with(|fs| fs.replace(next));
+    move || {
+        CANDIDATE_FS.with(|fs| fs.replace(previous));
+    }
+}
+
+/// The candidate-filesystem overrides currently installed (empty in production).
+pub fn current_candidate_fs() -> LockCandidateFs {
+    CANDIDATE_FS.with(|fs| fs.borrow().clone())
+}
+
+fn unlink_lock_file(path: &Path) -> std::io::Result<()> {
+    match current_candidate_fs().unlink {
+        Some(unlink) => unlink(path),
+        None => std::fs::remove_file(path),
+    }
+}
+
+/// True for a Windows sharing error on an unlink: the holder still has the file open or
+/// delete-pending. An override installed for tests wins; otherwise this is Windows-only.
+fn is_unlink_sharing_error(error: &std::io::Error) -> bool {
+    match current_candidate_fs().is_sharing_error {
+        Some(classify) => classify(error),
+        None => super::candidate_sweep::default_is_sharing_error(error),
     }
 }
 
@@ -376,7 +426,7 @@ fn recover_dead_owner(
         {
             return Ok(false);
         }
-        match std::fs::remove_file(lock_path) {
+        match unlink_lock_file(lock_path) {
             Ok(()) => {
                 if let Some(previous) = current.record.filter(is_lock_owner_proven_dead) {
                     PROVEN_DEAD_TAKEOVERS
@@ -386,6 +436,14 @@ fn recover_dead_owner(
                 }
                 Ok(true)
             }
+            // A dead record can still be its live owner's to release: a counting lease retained for
+            // a child records the child's pid, so once the child exits its supervisor releases a
+            // record this contender has just proven dead (#12089). A Windows sharing error means
+            // that release (or a reader) still holds the file open or delete-pending: the race is
+            // lost, nothing is reclaimed, and the next poll sees the lock free or still held.
+            Err(e) if is_unlink_sharing_error(&e) => Ok(false),
+            // The proven-dead primary vanished between the fence read and this unlink (Windows CI,
+            // #11644): it is already reclaimed.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
             Err(e) => Err(e),
         }
