@@ -29,7 +29,7 @@ fn final_answer(unverified: &str) -> String {
     )
 }
 
-/// `GPT63_RULES`, in table order.
+/// The gpt-6.3 rule table, in order.
 pub fn gpt63_rules() -> Vec<Gpt63Rule> {
     vec![
         Gpt63Rule {
