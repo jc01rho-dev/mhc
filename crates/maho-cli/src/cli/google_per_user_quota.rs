@@ -6,7 +6,8 @@
 //! provider is registered only when the host app turns it on and supplies its client, through
 //! the brand-prefixed environment (`<PREFIX>GOOGLE_PER_USER_QUOTA=1`, `..._CLIENT_ID`,
 //! `..._CLIENT_SECRET`). Otherwise nothing is registered or listed. Model requests carry
-//! `<product>/<version>` of the running brand as their User-Agent.
+//! `<product>/<version>` of the running brand as their User-Agent, or the exact value of
+//! `..._USER_AGENT` when the host app sets it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -66,13 +67,15 @@ pub fn register_google_per_user_quota(
     let Some(client_secret) = env_value("GOOGLE_PER_USER_QUOTA_CLIENT_SECRET") else {
         return;
     };
+    let user_agent = env_value("GOOGLE_PER_USER_QUOTA_USER_AGENT")
+        .unwrap_or_else(|| format!("{}/{}", identity.product, identity.version));
     let provider = match google_per_user_quota_provider(GooglePerUserQuotaProviderOptions {
         client: GooglePerUserQuotaClient {
             client_id,
             client_secret,
         },
         secret_store,
-        user_agent: format!("{}/{}", identity.product, identity.version),
+        user_agent,
     }) {
         Ok(provider) => provider,
         Err(error) => std::panic::panic_any(maho_ext_api::ExtensionFailure::new(error.to_string())),
@@ -243,6 +246,29 @@ mod tests {
                 Some(BTreeMap::from([(
                     "User-Agent".to_owned(),
                     "omo/5.1.2".to_owned()
+                )])),
+                "{}",
+                model.id
+            );
+        }
+    }
+
+    #[test]
+    fn lets_the_host_app_set_the_exact_user_agent() {
+        let mut env = client_env();
+        flag_on(&mut env);
+        env.insert(
+            "SENPI_GOOGLE_PER_USER_QUOTA_USER_AGENT".to_owned(),
+            "omo/5.1.101".to_owned(),
+        );
+        let providers = record_registrations(env);
+        assert_eq!(providers.len(), 1);
+        for model in providers[0].get_models() {
+            assert_eq!(
+                model.headers,
+                Some(BTreeMap::from([(
+                    "User-Agent".to_owned(),
+                    "omo/5.1.101".to_owned()
                 )])),
                 "{}",
                 model.id
