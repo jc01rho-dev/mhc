@@ -64,9 +64,14 @@ pub struct ExplorationTranscriptContainer {
     projection_ptrs: Vec<usize>,
     assistant_detail: Vec<Option<bool>>,
     entry_snapshot: Vec<Option<Value>>,
-    /// Times `render` rebuilt the exploration projection. A reused paint does not increment it.
+    /// Per projected item (display child), the index in `children` where it starts.
+    projection_starts: Vec<usize>,
+    /// Times `render` walked the exploration projection (fully or from a restart point).
     #[cfg(test)]
     projection_walks: u64,
+    /// Children visited across projection walks (an incremental restart visits only the suffix).
+    #[cfg(test)]
+    projection_visits: u64,
 }
 
 fn child_ptr(child: &TranscriptChild) -> usize {
@@ -88,8 +93,11 @@ impl ExplorationTranscriptContainer {
             projection_ptrs: Vec::new(),
             assistant_detail: Vec::new(),
             entry_snapshot: Vec::new(),
+            projection_starts: Vec::new(),
             #[cfg(test)]
             projection_walks: 0,
+            #[cfg(test)]
+            projection_visits: 0,
         }
     }
 
@@ -138,64 +146,57 @@ impl ExplorationTranscriptContainer {
         self.projection_ptrs.clear();
         self.assistant_detail.clear();
         self.entry_snapshot.clear();
+        self.projection_starts.clear();
     }
 
-    /// Child set and the inputs the projection reads are unchanged, so the last grouped children
-    /// are still the ones `display` holds.
-    fn projection_current(&self) -> bool {
-        if self.projection_ptrs.len() != self.children.len() {
-            return false;
-        }
-        for (index, child) in self.children.iter().enumerate() {
-            let Some(cached_ptr) = self.projection_ptrs.get(index) else {
-                return false;
-            };
-            if child_ptr(child) != *cached_ptr {
-                return false;
+    /// Leading children whose identity and projected inputs match what the last projection read.
+    fn unchanged_children(&self) -> usize {
+        let limit = self.projection_ptrs.len().min(self.children.len());
+        for index in 0..limit {
+            let child = &self.children[index];
+            if child_ptr(child) != self.projection_ptrs[index] {
+                return index;
             }
             match child {
                 TranscriptChild::Tool(card) => {
                     if card.borrow().exploration_cache.borrow().is_none() {
-                        return false;
+                        return index;
                     }
                 }
                 TranscriptChild::Assistant(card) => {
                     let detail = card.borrow().is_exploration_detail();
                     if self.assistant_detail.get(index).copied() != Some(Some(detail)) {
-                        return false;
+                        return index;
                     }
                 }
                 TranscriptChild::Entry(card) => {
                     let current = &card.borrow().custom_entry;
                     match self.entry_snapshot.get(index) {
                         Some(Some(cached)) if cached == current => {}
-                        _ => return false,
+                        _ => return index,
                     }
                 }
                 TranscriptChild::Other(_) => {}
             }
         }
-        true
+        limit
     }
 
-    fn remember_projection(&mut self) {
-        self.assistant_detail = self
-            .children
-            .iter()
-            .map(|child| match child {
+    fn remember_projection_from(&mut self, from: usize) {
+        self.assistant_detail.truncate(from);
+        self.entry_snapshot.truncate(from);
+        self.projection_ptrs.truncate(from);
+        for child in &self.children[from..] {
+            self.assistant_detail.push(match child {
                 TranscriptChild::Assistant(card) => Some(card.borrow().is_exploration_detail()),
                 _ => None,
-            })
-            .collect();
-        self.entry_snapshot = self
-            .children
-            .iter()
-            .map(|child| match child {
+            });
+            self.entry_snapshot.push(match child {
                 TranscriptChild::Entry(card) => Some(card.borrow().custom_entry.clone()),
                 _ => None,
-            })
-            .collect();
-        self.projection_ptrs = self.children.iter().map(child_ptr).collect();
+            });
+            self.projection_ptrs.push(child_ptr(child));
+        }
     }
 
     fn group_for(
@@ -238,16 +239,29 @@ fn flush_group(
 
 impl Component for ExplorationTranscriptContainer {
     fn render(&mut self, width: usize) -> Vec<String> {
-        if self.projection_current() {
+        let unchanged = self.unchanged_children();
+        if unchanged == self.children.len() && unchanged == self.projection_ptrs.len() {
             // Child lines are painted by `display`. Skipping the walk does not skip those renders:
             // tool cards and Other children mutate in place with no container invalidation.
             return self.display.render(width);
         }
+        // A projected item starts with no group open, so restart at the item holding the child
+        // before the first changed one (the changed child may join it) and keep earlier items.
+        let item = if unchanged == 0 {
+            0
+        } else {
+            self.projection_starts
+                .partition_point(|&start| start < unchanged)
+                .saturating_sub(1)
+        };
+        let from = self.projection_starts.get(item).copied().unwrap_or(0);
         #[cfg(test)]
         {
             self.projection_walks = self.projection_walks.saturating_add(1);
         }
-        let mut projected: Vec<Rc<RefCell<dyn Component>>> = Vec::new();
+        let mut projected = std::mem::take(self.display.children_mut());
+        projected.truncate(item);
+        self.projection_starts.truncate(item);
         let mut group: Option<Rc<RefCell<ExplorationGroup>>> = None;
         let mut members: Vec<Rc<RefCell<dyn Component>>> = Vec::new();
         let mut calls: GroupCalls = Vec::new();
@@ -256,7 +270,11 @@ impl Component for ExplorationTranscriptContainer {
         // appended after it are not part of the group's members.
         let mut members_at_set = 0;
 
-        for child in &self.children {
+        for (index, child) in self.children.iter().enumerate().skip(from) {
+            #[cfg(test)]
+            {
+                self.projection_visits = self.projection_visits.saturating_add(1);
+            }
             if let TranscriptChild::Tool(card) = child {
                 let call = exploration_call(&card.borrow());
                 if let Some(call) = call {
@@ -264,6 +282,7 @@ impl Component for ExplorationTranscriptContainer {
                         let existing = Self::group_for(&mut self.groups, &self.theme, card);
                         group = Some(Rc::clone(&existing));
                         projected.push(existing as Rc<RefCell<dyn Component>>);
+                        self.projection_starts.push(index);
                     }
                     members.push(child.component());
                     calls.push((Rc::clone(card), call));
@@ -295,6 +314,7 @@ impl Component for ExplorationTranscriptContainer {
                 members_at_set,
             );
             projected.push(child.component());
+            self.projection_starts.push(index);
         }
         flush_group(
             &mut group,
@@ -304,7 +324,7 @@ impl Component for ExplorationTranscriptContainer {
             members_at_set,
         );
 
-        self.remember_projection();
+        self.remember_projection_from(from);
         *self.display.children_mut() = projected;
         self.display.render(width)
     }
@@ -435,5 +455,114 @@ mod tests {
             second.ends_with(first.as_slice()),
             "warming must extend the previous tail"
         );
+    }
+
+    fn read_tool_card(
+        theme: &Theme,
+        id: &str,
+        path: &str,
+    ) -> Rc<RefCell<crate::components::tool_execution::ToolExecutionComponent>> {
+        use crate::components::tool_execution::{
+            ToolExecutionComponent, ToolExecutionOptions, ToolExecutionPresentation,
+        };
+        use crate::components::tool_execution_types::ToolExecutionResult;
+        use maho_tools::definition::ToolContent;
+        let card = Rc::new(RefCell::new(ToolExecutionComponent::new(
+            "read",
+            id,
+            serde_json::json!({ "file_path": path }),
+            ToolExecutionOptions {
+                show_images: Some(false),
+                image_width_cells: None,
+            },
+            None,
+            "/tmp/project",
+            ToolExecutionPresentation::Classic,
+            None,
+            theme.clone(),
+        )));
+        card.borrow_mut().update_result(
+            ToolExecutionResult {
+                content: vec![ToolContent::text("body\n")],
+                details: None,
+                is_error: false,
+            },
+            false,
+        );
+        card.borrow_mut().stop_animation();
+        card
+    }
+
+    fn probe(text: &'static str) -> TranscriptChild {
+        TranscriptChild::Other(Rc::new(RefCell::new(Probe {
+            hits: Rc::new(Cell::new(0)),
+            text: Rc::new(Cell::new(text)),
+        })))
+    }
+
+    #[test]
+    fn status_tick_on_the_last_card_rewalks_only_the_last_item() {
+        let mut transcript = container();
+        let theme = theme();
+        for _ in 0..40 {
+            transcript.add_child(probe("row"));
+        }
+        let card = read_tool_card(&theme, "call-1", "a.rs");
+        transcript.add_child(TranscriptChild::Tool(Rc::clone(&card)));
+        let first = transcript.render(48);
+        let visits_before = transcript.projection_visits;
+        assert_eq!(visits_before, 41);
+        card.borrow_mut().invalidate();
+        let second = transcript.render(48);
+        assert_eq!(transcript.projection_visits - visits_before, 2);
+        assert_eq!(transcript.projection_walks, 2);
+        assert_eq!(transcript.groups.len(), 1);
+        assert_eq!(second, first);
+        transcript.invalidate();
+        assert_eq!(second, transcript.render(48));
+    }
+
+    #[test]
+    fn changed_card_inside_a_group_restarts_at_the_group_start() {
+        let mut transcript = container();
+        let theme = theme();
+        for _ in 0..3 {
+            transcript.add_child(probe("prefix"));
+        }
+        let card_a = read_tool_card(&theme, "call-a", "a.rs");
+        let card_b = read_tool_card(&theme, "call-b", "b.rs");
+        transcript.add_child(TranscriptChild::Tool(Rc::clone(&card_a)));
+        transcript.add_child(TranscriptChild::Tool(Rc::clone(&card_b)));
+        transcript.add_child(probe("tail"));
+        let _ = transcript.render(48);
+        let visits_before = transcript.projection_visits;
+        card_b.borrow_mut().invalidate();
+        let updated = transcript.render(48);
+        assert_eq!(transcript.projection_visits - visits_before, 3);
+        assert_eq!(transcript.groups.len(), 1);
+        transcript.invalidate();
+        assert_eq!(updated, transcript.render(48));
+    }
+
+    #[test]
+    fn removing_and_inserting_children_matches_a_fresh_projection() {
+        let mut transcript = container();
+        let theme = theme();
+        transcript.add_child(TranscriptChild::Tool(read_tool_card(&theme, "c1", "a.rs")));
+        transcript.add_child(TranscriptChild::Tool(read_tool_card(&theme, "c2", "b.rs")));
+        transcript.add_child(probe("mid"));
+        transcript.add_child(TranscriptChild::Tool(read_tool_card(&theme, "c3", "c.rs")));
+        let _ = transcript.render(48);
+        transcript.children_mut().remove(1);
+        let after_remove = transcript.render(48);
+        transcript.invalidate();
+        assert_eq!(after_remove, transcript.render(48));
+        transcript.children_mut().insert(
+            1,
+            TranscriptChild::Tool(read_tool_card(&theme, "c4", "d.rs")),
+        );
+        let after_insert = transcript.render(48);
+        transcript.invalidate();
+        assert_eq!(after_insert, transcript.render(48));
     }
 }
