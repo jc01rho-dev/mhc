@@ -8,7 +8,7 @@ fn warnings(logger: &McpLogger) -> usize {
     logger
         .get_ring_buffer()
         .iter()
-        .filter(|line| line.contains("file sink disabled"))
+        .filter(|line| line.contains("file sink paused after write failure; retrying"))
         .count()
 }
 
@@ -42,17 +42,17 @@ fn unwritable_sink_warns_once_skips_for_five_seconds_then_retries() {
     logger.log("info", "four", None, None).unwrap();
     assert_eq!(
         warnings(&logger),
-        2,
-        "retry after the window fails again and warns again"
+        1,
+        "retry after the window fails again but the outage was already noted"
     );
     advance(Duration::from_secs(4));
     logger.log("info", "five", None, None).unwrap();
-    assert_eq!(warnings(&logger), 2);
+    assert_eq!(warnings(&logger), 1);
 
     std::fs::remove_file(&blocker).unwrap();
     advance(Duration::from_secs(1));
     logger.log("info", "six", None, None).unwrap();
-    assert_eq!(warnings(&logger), 2);
+    assert_eq!(warnings(&logger), 1);
     let written = std::fs::read_to_string(&logger.file_path).unwrap();
     assert!(written.contains("\"message\":\"six\""));
     assert!(!written.contains("\"message\":\"five\""));

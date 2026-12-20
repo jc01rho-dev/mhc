@@ -16,7 +16,7 @@ fn writes_parseable_jsonl_entries_and_private_permissions() {
             deferred: false,
         },
     );
-    assert!(status.written && !status.disabled);
+    assert!(status.written && !status.paused);
     let path = root.path().join("logs/config-reload.log");
     let content = fs::read_to_string(&path).unwrap();
     let entry: serde_json::Value = serde_json::from_str(content.trim()).unwrap();
@@ -75,7 +75,7 @@ fn write_failure_disables_future_attempts() {
         LogLevel::Warn,
         LogEvent::WatcherStarted { target_count: 2.0 },
     );
-    assert!(!first.written && first.disabled);
+    assert!(!first.written && first.paused);
     assert_eq!(first, next);
 }
 #[test]
