@@ -22,6 +22,7 @@ use maho_omo_gateway::thread::control::prompt_guidance::queued_prompt_guidance;
 use maho_omo_gateway::thread::control::refusal_texts::{
     Slots, refusal_result, strip_provenance, with_guidance,
 };
+use maho_omo_gateway::thread::control_tools::transport_failure;
 use maho_omo_gateway::thread::engine::GatewayResolution;
 use maho_omo_gateway::thread::errors::thread_tool_failure;
 use maho_omo_gateway::thread::host_view::ThreadHost;
@@ -767,4 +768,44 @@ fn a_repeated_read_replays_a_recorded_refusal_and_runs_an_answered_read_again() 
         "the refused read replays its recorded refusal"
     );
     assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_thrown_transport_failure_settles_its_receipt_under_the_failure_code_never_the_exception_text()
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    let options = GatewayStoreOptions::new(dir.path().to_string_lossy().into_owned());
+    let store: Arc<dyn GatewayStoreApi> = create_gateway_store(options).expect("store");
+    let receipts = ToolReceipts::new(store);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let args = rename_args("rename-thrown");
+    let thrown = transport_failure("device_unavailable:/run/secret socket exploded");
+    let first = run_once(&receipts, &runs, args.clone(), thrown);
+    assert_eq!(first["error"]["code"], "device_unavailable", "{first}");
+    assert!(
+        first.get("thrown").is_none(),
+        "the thrown text never leaves the wrapper: {first}"
+    );
+    let retried = run_once(&receipts, &runs, args, renamed());
+    assert_eq!(
+        retried["error"]["code"], "idempotency_uncertain",
+        "{retried}"
+    );
+    assert_eq!(
+        retried["error"]["details"]["error_note"],
+        "device_unavailable"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    let connection =
+        rusqlite::Connection::open(gateway_database_path(dir.path())).expect("store file");
+    let note: String = connection
+        .query_row(
+            "SELECT error_note FROM receipts WHERE principal = ?1 AND operation = 'thread_rename' AND status = 'uncertain'",
+            rusqlite::params![format!("session:{CALLER}")],
+            |row| row.get(0),
+        )
+        .expect("the uncertain receipt");
+    assert_eq!(note, r#"{"message":"device_unavailable"}"#);
+    assert!(!note.contains("secret"), "{note}");
 }

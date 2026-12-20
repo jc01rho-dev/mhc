@@ -172,6 +172,17 @@ fn receipt_optional(name: &str) -> bool {
     name == "thread_list"
 }
 
+/// What a receipt records of a failed call, and so what a retry under its key replays (B8): the failure's own code,
+/// never the thrown exception's text (non-disclosure, #14995).
+fn failure_note(result: &Value) -> String {
+    let mut note = Map::new();
+    note.insert(
+        "message".to_owned(),
+        Value::String(error_code(result).unwrap_or("internal_error").to_owned()),
+    );
+    Value::Object(note).to_string()
+}
+
 /// The receipt note of a `thread_create` left uncertain (#14569): its first uncertain answer's message and details (the
 /// reason, a worktree it kept, a cleanup), so a retry answers that cause and can finish what the first run made.
 pub fn uncertain_note(result: &Value) -> String {
@@ -515,8 +526,10 @@ impl ToolReceipts {
             return;
         }
         let settlement = match (thrown, undecided) {
-            (Some(message), _) => ToolReceiptSettlement::Uncertain {
-                error_note: message,
+            // The call threw after it was admitted: it may have acted, so its receipt records the failure as uncertain
+            // under its code, never the exception's text (B8).
+            (Some(_message), _) => ToolReceiptSettlement::Uncertain {
+                error_note: failure_note(result),
             },
             (None, Some(note)) => ToolReceiptSettlement::Uncertain { error_note: note },
             (None, None) => ToolReceiptSettlement::Completed { result: record },
