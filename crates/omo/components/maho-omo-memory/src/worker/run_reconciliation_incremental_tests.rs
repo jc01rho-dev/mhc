@@ -279,3 +279,133 @@ async fn given_a_terminal_run_whose_receipt_write_fails_when_passes_run_then_it_
             .exists()
     );
 }
+
+/// `write_run_json_atomic`'s own steps, with the rename handed back to the caller: the temporary is written
+/// and synced now, and published whenever the caller renames it.
+fn prepare_atomic_rewrite(path: &Path, value: &serde_json::Value) -> (PathBuf, PathBuf) {
+    use std::io::Write;
+    let temporary = path.with_file_name(format!(
+        "{}.prepared-{}",
+        path.file_name().unwrap().to_string_lossy(),
+        std::process::id()
+    ));
+    let mut file = std::fs::File::create_new(&temporary).unwrap();
+    file.write_all(serde_json::to_string_pretty(value).unwrap().as_bytes())
+        .unwrap();
+    file.write_all(b"\n").unwrap();
+    file.sync_all().unwrap();
+    (temporary, path.to_path_buf())
+}
+
+/// Prepares the run's next generation during its first receipt append, and appends for real.
+struct RewritingReceipts {
+    run_dir: PathBuf,
+    run_id: String,
+    next_generation: &'static str,
+    publications: Mutex<Vec<(PathBuf, PathBuf)>>,
+}
+impl MemoryReceiptsPort for RewritingReceipts {
+    fn append(&self, runtime_dir: &Path, input: &MemoryReceiptInput) -> Result<bool, String> {
+        let mut publications = self.publications.lock().unwrap();
+        if publications.is_empty()
+            && matches!(input, MemoryReceiptInput::Run { run_id, .. } if *run_id == self.run_id)
+        {
+            for (file, field) in [("ledger.json", "startedAt"), ("final.json", "generation")] {
+                let path = self.run_dir.join(file);
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                value[field] = serde_json::Value::from(self.next_generation);
+                publications.push(prepare_atomic_rewrite(&path, &value));
+            }
+        }
+        memory_core::receipts::append_memory_receipt_once(runtime_dir, input)
+    }
+}
+
+// Review 6288686758: an atomic rewrite whose temporary was written before the marker and renamed after the
+// pass keeps the temporary's mtime, so the published files look older than the marker that certified the
+// old generation.
+#[tokio::test]
+async fn given_a_new_generation_prepared_during_the_receipt_append_and_renamed_after_the_pass_when_the_next_full_pass_runs_then_both_generations_have_a_receipt()
+ {
+    // given
+    let runs = finalized_runs(1);
+    let run_id = runs.run_ids[0].clone();
+    let receipts = RewritingReceipts {
+        run_dir: runs.runs_dir.join(&run_id),
+        run_id: run_id.clone(),
+        next_generation: "2026-08-12T10:00:00.000Z",
+        publications: Mutex::new(Vec::new()),
+    };
+    let context = RunFinalizationContext {
+        identity: &runs.identity,
+        reservation: &IdleReservation,
+        launch: None,
+        now_ms: &|| 1_723_370_460_000,
+        receipts: Some(&receipts),
+        warn: None,
+    };
+    assert_eq!(
+        reconcile_reflection_runs_with_signal(&context, &NoRecovery, None, true, None).await,
+        Ok(Vec::new())
+    );
+    let publications = std::mem::take(&mut *receipts.publications.lock().unwrap());
+    assert_eq!(publications.len(), 2);
+    for (temporary, path) in publications {
+        std::fs::rename(temporary, path).unwrap();
+    }
+
+    // when
+    assert_eq!(
+        reconcile_reflection_runs_with_signal(&context, &NoRecovery, None, true, None).await,
+        Ok(Vec::new())
+    );
+
+    // then
+    let generations: std::collections::BTreeSet<String> =
+        memory_core::receipts::read_memory_receipts(
+            &runs.identity.paths.runtime,
+            &Default::default(),
+        )
+        .unwrap()
+        .receipts
+        .into_iter()
+        .filter_map(|receipt| match receipt.input {
+            MemoryReceiptInput::Run {
+                run_id: receipted,
+                generation,
+                ..
+            } if receipted == run_id => Some(generation),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        generations.contains("2026-08-12T10:00:00.000Z"),
+        "{generations:?}"
+    );
+    assert_eq!(generations.len(), 2, "{generations:?}");
+}
+
+#[tokio::test]
+async fn given_a_version_one_marker_without_fingerprints_when_the_next_pass_runs_then_the_run_is_reread_and_the_marker_replaced()
+ {
+    // given
+    let runs = finalized_runs(1);
+    let run_dir = runs.runs_dir.join(&runs.run_ids[0]);
+    write_run_json_atomic(
+        &run_dir.join(RUN_RECONCILED_MARKER),
+        &serde_json::json!({ "version": 1, "runId": runs.run_ids[0] }),
+        0o600,
+    )
+    .unwrap();
+    let receipts = RecordingReceipts::default();
+
+    // when
+    let unsettled = pass(&runs, &receipts).await;
+
+    // then
+    assert_eq!(receipts.take(), runs.run_ids);
+    assert_eq!(unsettled, Some(0));
+    let marker: serde_json::Value = read_run_json(&run_dir.join(RUN_RECONCILED_MARKER)).unwrap();
+    assert_eq!(marker["version"], 2);
+}

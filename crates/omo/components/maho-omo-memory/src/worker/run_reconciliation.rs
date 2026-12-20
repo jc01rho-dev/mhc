@@ -381,8 +381,11 @@ pub struct ReconcilePassState {
 
 /// Marks a terminal run directory whose receipt is backfilled and which holds no temporary, so later
 /// passes skip it. A terminal run never changes again; re-reading every one of them on every pass made
-/// a pass grow with every run the identity ever kept (omo #12355). The marker is honoured only while it
-/// is at least as new as the run's ledger and terminal sentinels, so a rewritten generation is reconsidered.
+/// a pass grow with every run the identity ever kept (omo #12355). The marker records each state file's
+/// publication fingerprint and is honoured only while every one is unchanged. Modification times alone
+/// cannot order a publication: an atomic rewrite renames a temporary that keeps the mtime it was written
+/// with, so a generation written before the marker and renamed after it still looks older. The rename
+/// publishes a new inode and moves its change time, which the fingerprint sees.
 const RUN_RECONCILED_MARKER: &str = "reconciled.json";
 const RUN_STATE_FILES: [&str; 4] = [
     "ledger.json",
@@ -460,6 +463,8 @@ pub async fn reconcile_reflection_runs_observed(
             || path.join("abandoned.json").exists()
             || path.join("quarantined.json").exists()
         {
+            // Fingerprinted before the backfill reads the run, so the marker certifies only what it read.
+            let state = state_fingerprints(&path)?;
             let backfilled = super::run_receipt_backfill::backfill_run_receipt_sync(
                 &context.identity.paths.runtime,
                 &path,
@@ -468,9 +473,8 @@ pub async fn reconcile_reflection_runs_observed(
                     .warn
                     .map(|warn| warn as &dyn Fn(&str, &std::collections::BTreeMap<String, String>)),
             );
-            if backfilled && kept_temporaries == 0 {
-                mark_reconciled(&path)?;
-            } else {
+            let settled = backfilled && kept_temporaries == 0 && mark_reconciled(&path, &state)?;
+            if !settled {
                 unsettled_runs += 1;
             }
             continue;
@@ -540,38 +544,92 @@ pub async fn reconcile_reflection_runs_observed(
     }
     Ok(results)
 }
-fn mark_reconciled(run_dir: &Path) -> Result<(), String> {
+/// Publishes the reconciled marker for the generation the pass read (`state`, fingerprinted before the
+/// read), and only while the run still holds it: the marker is removed when a fingerprint moved by the
+/// time it is written. A publication after that changes a fingerprint, so a later pass rereads the run.
+fn mark_reconciled(run_dir: &Path, state: &StateFingerprints) -> Result<bool, String> {
     let run_id = run_dir
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let marker = run_dir.join(RUN_RECONCILED_MARKER);
     super::run_artifacts::write_run_json_atomic(
-        &run_dir.join(RUN_RECONCILED_MARKER),
-        &serde_json::json!({ "version": 1, "runId": run_id }),
+        &marker,
+        &serde_json::json!({ "version": 2, "runId": run_id, "state": state }),
         0o600,
     )
-    .map_err(|error| error.to_string())
-}
-fn is_reconciled_run(run_dir: &Path) -> Result<bool, String> {
-    let Some(marked) = modified_at(&run_dir.join(RUN_RECONCILED_MARKER))? else {
-        return Ok(false);
-    };
-    for file in RUN_STATE_FILES {
-        if modified_at(&run_dir.join(file))?.is_some_and(|changed| changed > marked) {
-            return Ok(false);
-        }
+    .map_err(|error| error.to_string())?;
+    if state_fingerprints(run_dir)? == *state {
+        return Ok(true);
     }
-    Ok(true)
-}
-fn modified_at(path: &Path) -> Result<Option<std::time::SystemTime>, String> {
-    match std::fs::metadata(path) {
-        Ok(metadata) => metadata
-            .modified()
-            .map(Some)
-            .map_err(|error| error.to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    match std::fs::remove_file(&marker) {
+        Ok(()) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.to_string()),
     }
+}
+fn is_reconciled_run(run_dir: &Path) -> Result<bool, String> {
+    let marker = run_dir.join(RUN_RECONCILED_MARKER);
+    if !marker.exists() {
+        return Ok(false);
+    }
+    let Ok(recorded) = read_run_json::<serde_json::Value>(&marker) else {
+        return Ok(false);
+    };
+    // A marker without fingerprints (version 1) is reread once and replaced by the pass that settles the run.
+    let Some(recorded) = recorded.get("state").and_then(serde_json::Value::as_object) else {
+        return Ok(false);
+    };
+    let current = state_fingerprints(run_dir)?;
+    Ok(RUN_STATE_FILES.iter().all(|file| {
+        recorded.get(*file).and_then(serde_json::Value::as_str)
+            == current.get(*file).and_then(Option::as_deref)
+    }))
+}
+/// Each state file's publication fingerprint, `None` when it is absent.
+type StateFingerprints = std::collections::BTreeMap<String, Option<String>>;
+fn state_fingerprints(run_dir: &Path) -> Result<StateFingerprints, String> {
+    let mut fingerprints = StateFingerprints::new();
+    for file in RUN_STATE_FILES {
+        let fingerprint = match std::fs::metadata(run_dir.join(file)) {
+            Ok(metadata) => Some(file_fingerprint(&metadata)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.to_string()),
+        };
+        fingerprints.insert(file.to_owned(), fingerprint);
+    }
+    Ok(fingerprints)
+}
+/// inode, size, and nanosecond modification and change times.
+#[cfg(unix)]
+fn file_fingerprint(metadata: &std::fs::Metadata) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
+    let nanos = |seconds: i64, nanoseconds: i64| {
+        i128::from(seconds) * 1_000_000_000 + i128::from(nanoseconds)
+    };
+    Ok(format!(
+        "{}:{}:{}:{}",
+        metadata.ino(),
+        metadata.size(),
+        nanos(metadata.mtime(), metadata.mtime_nsec()),
+        nanos(metadata.ctime(), metadata.ctime_nsec()),
+    ))
+}
+/// Size and nanosecond modification and creation times: std exposes no stable inode or change time
+/// here, so a rename that keeps both times is not seen.
+#[cfg(not(unix))]
+fn file_fingerprint(metadata: &std::fs::Metadata) -> Result<String, String> {
+    let nanos = |time: std::io::Result<std::time::SystemTime>| {
+        time.ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |elapsed| elapsed.as_nanos())
+    };
+    Ok(format!(
+        "{}:{}:{}",
+        metadata.len(),
+        nanos(metadata.modified()),
+        nanos(metadata.created()),
+    ))
 }
 fn read_ledger_or_none(run_dir: &Path) -> Option<ReservationRunLedger> {
     parse_reservation_run_ledger(read_run_json(&run_dir.join("ledger.json")).ok()?).ok()
