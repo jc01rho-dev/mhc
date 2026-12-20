@@ -4707,6 +4707,237 @@ fn the_in_place_context_estimate_hydrates_a_tokenized_transcript_like_the_full_o
     assert_eq!(session.estimate_runtime_context_tokens(), untokenized);
 }
 
+/// A custom message with text and an image, as an extension's prompt aside carries.
+fn image_custom_message(data: &str) -> AgentMessage {
+    session_message_from_value(json!({
+        "role": "custom",
+        "customType": "admission-aside",
+        "content": [
+            { "type": "text", "text": "aside ".repeat(50) },
+            { "type": "image", "data": data, "mimeType": "image/png" }
+        ],
+        "display": true,
+        "timestamp": 4
+    }))
+    .expect("custom message")
+}
+
+#[test]
+fn the_in_place_final_admission_measure_matches_the_full_measure() {
+    let session = test_session();
+    let messages = context_estimate_transcript(&"q".repeat(4 * 1024));
+    let extra = vec![
+        image_custom_message(&"aGVsbG8=".repeat(300)),
+        make_user_message("queued steering", None, None),
+    ];
+    let none: &[AgentMessage] = &[];
+    // Every prefix: no usage yet, usage last, failed turns before and after the newest usage.
+    for length in 0..=messages.len() {
+        session.agent.set_messages(messages[..length].to_vec());
+        for extra in [&extra[..], &extra[..1], none] {
+            assert_eq!(
+                session
+                    .final_admission_measure_in_place(extra, false)
+                    .expect("in-place measure"),
+                Some(
+                    session
+                        .final_admission_estimate(extra, false)
+                        .expect("full measure")
+                ),
+                "prefix of {length} messages with {} additions",
+                extra.len()
+            );
+        }
+    }
+    // A compacted branch sums every message, and an appended assistant or tool result can move
+    // the counted mask or the usage: those take the full measure.
+    assert_eq!(
+        session
+            .final_admission_measure_in_place(&extra, true)
+            .expect("compacted"),
+        None
+    );
+    let assistant = [usage_assistant("stop", 10, None)];
+    assert_eq!(
+        session
+            .final_admission_measure_in_place(&assistant, false)
+            .expect("assistant addition"),
+        None
+    );
+    let result = [tool_result("failed", "late output")];
+    assert_eq!(
+        session
+            .final_admission_measure_in_place(&result, false)
+            .expect("tool result addition"),
+        None
+    );
+}
+
+#[test]
+fn the_in_place_final_admission_measure_hydrates_a_tokenized_transcript_like_the_full_one() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let session = test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
+    let large = "z".repeat(40 * 1024);
+    let mut messages = context_estimate_transcript(&large);
+    // An image before the newest usage is measured but not estimated.
+    messages.push(image_custom_message(&"aGVsbG8=".repeat(5 * 1024)));
+    messages.push(usage_assistant("stop", 2_000, None));
+    messages.push(make_user_message(&large, None, None));
+    session.agent.set_messages(messages);
+    let extra = vec![
+        image_custom_message(&"aGVsbG8=".repeat(300)),
+        make_user_message("queued", None, None),
+    ];
+    let untokenized = session
+        .final_admission_estimate(&extra, false)
+        .expect("untokenized measure");
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    store.externalize_string(&large);
+    store.spill_resident();
+    session.release_idle_runtime_messages();
+    assert!(
+        session.agent.with_messages(|messages| {
+            messages.iter().any(|message| {
+                agent_message_content_blocks(message).iter().any(|block| {
+                    matches!(block, maho_ai::types::ContentBlock::Image(image)
+                        if image.data.starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX))
+                })
+            })
+        }),
+        "an image payload must be tokenized for this test to exercise its hydration"
+    );
+    assert_eq!(
+        session
+            .final_admission_measure_in_place(&extra, false)
+            .expect("in-place measure"),
+        Some(untokenized)
+    );
+    assert_eq!(
+        session
+            .final_admission_estimate(&extra, false)
+            .expect("full measure"),
+        untokenized
+    );
+}
+
+/// The continuation admission estimate as it was: built from the whole materialized context.
+fn full_context_estimate(session: &AgentSession) -> crate::compaction::ContextUsageEstimate {
+    let messages = session.with_session_manager(|manager| manager.current_context().messages);
+    crate::compaction::estimate_context_tokens(&crate::messages::filter_context_excluded_messages(
+        messages,
+    ))
+}
+
+/// The stale-usage check as it was: on the whole materialized branch.
+fn full_stale_usage(session: &AgentSession) -> bool {
+    session.with_session_manager(|manager| {
+        let branch = manager.current_branch();
+        let Some(boundary) = branch
+            .iter()
+            .rposition(|entry| entry["type"] == "compaction")
+        else {
+            return false;
+        };
+        crate::compaction::get_last_assistant_usage(&branch[boundary + 1..]).is_none()
+    })
+}
+
+fn assert_continuation_estimate_matches(session: &AgentSession, step: &str) {
+    assert_eq!(
+        session.current_context_estimate(),
+        full_context_estimate(session),
+        "{step}"
+    );
+    assert_eq!(
+        session.no_assistant_usage_after_latest_compaction(),
+        full_stale_usage(session),
+        "{step}"
+    );
+}
+
+#[test]
+fn continuation_admission_estimate_matches_the_full_context_estimate() {
+    for compacted in [false, true] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+        let session =
+            test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
+        let large = "k".repeat(40 * 1024);
+        assert_continuation_estimate_matches(&session, "empty");
+        let transcript = context_estimate_transcript(&large);
+        let (before, after) = transcript.split_at(6);
+        let mut ids = Vec::new();
+        for (index, message) in before.iter().enumerate() {
+            let value = session_message_to_value(message).expect("message value");
+            let entry = session.with_session_manager_mut(|manager| manager.append_message(value));
+            ids.push(entry["id"].as_str().expect("entry id").to_owned());
+            assert_continuation_estimate_matches(
+                &session,
+                &format!("compacted={compacted}, before compaction, message {index}"),
+            );
+        }
+        session.with_session_manager_mut(|manager| {
+            manager.append_custom_message(
+                "admission-aside",
+                json!([
+                    { "type": "text", "text": "aside" },
+                    { "type": "image", "data": "aGVsbG8=".repeat(5 * 1024), "mimeType": "image/png" }
+                ]),
+                true,
+                None,
+            )
+        });
+        assert_continuation_estimate_matches(
+            &session,
+            &format!("compacted={compacted}, custom message"),
+        );
+        if compacted {
+            session.with_session_manager_mut(|manager| {
+                manager.append_compaction("digest", &ids[2], 1000, None, None, None)
+            });
+            assert_continuation_estimate_matches(&session, "compaction");
+        }
+        for (index, message) in after.iter().enumerate() {
+            let value = session_message_to_value(message).expect("message value");
+            session.with_session_manager_mut(|manager| manager.append_message(value));
+            assert_continuation_estimate_matches(
+                &session,
+                &format!("compacted={compacted}, after compaction, message {index}"),
+            );
+        }
+
+        // Spilled strings hydrate from the blob files exactly as the full build reads them.
+        session.with_session_manager(|manager| manager.resident_store().spill_resident());
+        assert_continuation_estimate_matches(&session, &format!("compacted={compacted}, spilled"));
+        let (unmaterialized, store) = session.with_session_manager(|manager| {
+            (
+                manager.current_context_messages_unmaterialized(),
+                manager.resident_store().clone(),
+            )
+        });
+        let unmaterialized = unmaterialized.expect("no retained-message checkpoint");
+        assert!(
+            unmaterialized
+                .iter()
+                .any(crate::session_resident_store::contains_resident_token),
+            "the context must hold resident tokens for this test to exercise hydration"
+        );
+        assert!(
+            estimate_context_tokens_hydrating(unmaterialized, &store).is_some(),
+            "the hydrating estimate must answer while the store has every string"
+        );
+
+        // With the blobs gone the hydrating estimate declines, and the full build answers.
+        let blobs = store.resolved_blobs_dir().expect("blobs dir");
+        std::fs::remove_dir_all(&blobs).expect("remove blobs");
+        assert_continuation_estimate_matches(
+            &session,
+            &format!("compacted={compacted}, blobs removed"),
+        );
+    }
+}
+
 /// Print mode's exit reads `last_runtime_assistant` instead of scanning `messages()`: both pick
 /// the same message, aborted and errored ones included, after an idle spill and in a parked child.
 #[test]
@@ -4829,6 +5060,56 @@ fn idle_release_keeps_the_cached_context_usage_instead_of_rehydrating_the_transc
         cached,
         "control: a recompute without the blobs differs"
     );
+}
+
+#[test]
+fn runtime_emptiness_matches_messages_without_hydrating_an_idle_transcript() {
+    let empty = test_session();
+    assert!(empty.runtime_messages_are_empty());
+    assert!(empty.messages().is_empty());
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "m".repeat(40 * 1024);
+    let spilled = session_with_a_spilled_transcript(&dir, &large);
+    spilled.release_idle_runtime_messages();
+    assert!(spilled.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert!(!spilled.runtime_messages_are_empty());
+    assert!(
+        raw_first_user_text(&spilled)
+            .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX),
+        "the emptiness test must not hydrate the transcript"
+    );
+    assert!(spilled.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert!(!spilled.messages().is_empty());
+
+    // A parked child's agent transcript is empty, but `messages()` rebuilds it from the context.
+    let child_temp = tempfile::tempdir().expect("tempdir");
+    let child_dir = child_temp.path().to_str().expect("utf8 dir").to_owned();
+    let mut manager = SessionManager::create("/workspace", Some(&child_dir), None);
+    manager.append_message(serde_json::json!({
+        "role": "user",
+        "content": [{ "type": "text", "text": "n".repeat(48 * 1024) }],
+        "timestamp": 1
+    }));
+    // The session file is written once an assistant reply exists, and only a written one parks.
+    manager.append_message(serde_json::json!({
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "done" }],
+        "api": "faux",
+        "provider": "faux",
+        "model": "faux-1",
+        "usage": maho_ai::types::Usage::default(),
+        "stopReason": "stop",
+        "timestamp": 2
+    }));
+    let child = test_session_with_manager(manager);
+    child.rebuild_session_context().expect("rebuild context");
+    child.park_idle_child_memory();
+    assert!(child.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(child.message_count(), 0);
+    assert!(!child.runtime_messages_are_empty());
+    assert!(!child.messages().is_empty());
 }
 
 #[tokio::test]
@@ -5195,6 +5476,124 @@ fn idle_release_never_restores_messages_into_a_child_parked_mid_release() {
     let rehydrated = session.messages();
     assert_eq!(rehydrated.len(), 2);
     assert_eq!(user_message_text(&rehydrated[0]), large_user);
+}
+
+/// The token the idle release gives `text`: a content hash, the same in every store.
+fn resident_token(text: &str) -> String {
+    crate::session_resident_store::ResidentStringStore::default().externalize_string(text)
+}
+
+fn raw_user_texts(session: &AgentSession) -> Vec<String> {
+    session
+        .agent
+        .with_messages(|messages| messages.iter().map(user_message_text).collect())
+}
+
+/// Runs `action` with `hook` called before every blob file a spill on this thread writes.
+fn with_spill_write_hook(hook: impl FnMut(&str) + 'static, action: impl FnOnce()) {
+    crate::session_resident_store::BEFORE_SPILL_WRITE
+        .with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    action();
+    crate::session_resident_store::BEFORE_SPILL_WRITE.with(|slot| slot.borrow_mut().take());
+}
+
+#[test]
+fn idle_release_writes_blobs_outside_the_session_manager_lock() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "l".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    // Written by the release's first spill (already resident) and by its second (the transcript).
+    let resident = "w".repeat(40 * 1024);
+    store.externalize_string(&resident);
+    let fresh = "v".repeat(40 * 1024);
+    session.agent.set_messages(vec![
+        make_user_message(&large, None, None),
+        make_user_message(&fresh, None, None),
+    ]);
+    let expected = [
+        (resident_token(&resident), resident.clone()),
+        (resident_token(&fresh), fresh.clone()),
+    ];
+    let probe = session.clone();
+    let reader = store.clone();
+    let writes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = std::rc::Rc::clone(&writes);
+    with_spill_write_hook(
+        move |id| {
+            assert!(
+                probe.session_manager.try_lock().is_ok(),
+                "a blob write must not hold the session manager lock"
+            );
+            let (token, text) = expected
+                .iter()
+                .find(|(token, _)| token.ends_with(id))
+                .expect("only the two unspilled strings are written");
+            assert_eq!(
+                &reader.materialize_string(token, None),
+                text,
+                "a string stays readable until its blob is written"
+            );
+            seen.set(seen.get() + 1);
+        },
+        || session.release_idle_runtime_messages(),
+    );
+
+    assert_eq!(writes.get(), 2);
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(store.stats().blob_count, 0);
+    let texts: Vec<String> = session.messages().iter().map(user_message_text).collect();
+    assert_eq!(texts, vec![large, fresh]);
+}
+
+#[test]
+fn a_second_idle_release_writes_no_blob_and_hydrates_the_same_transcript() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "s".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    let fresh = "e".repeat(40 * 1024);
+    session.agent.set_messages(vec![
+        make_user_message(&large, None, None),
+        make_user_message(&fresh, None, None),
+    ]);
+    let original = raw_user_texts(&session);
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    let count_writes = |release: &dyn Fn()| {
+        let writes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = std::rc::Rc::clone(&writes);
+        with_spill_write_hook(move |_| seen.set(seen.get() + 1), release);
+        writes.get()
+    };
+
+    assert_eq!(
+        count_writes(&|| session.release_idle_runtime_messages()),
+        1,
+        "only the string not yet on disk is written"
+    );
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.hydrate_runtime_messages_for_run();
+    assert_eq!(raw_user_texts(&session), original);
+    session.agent_run_active.store(false, Ordering::SeqCst);
+
+    // The next settle finds every string on disk: nothing is written or kept resident, and each
+    // absorbed string counts as evicted once, as the spill that rewrote it in place counted it.
+    let before = store.stats();
+    assert_eq!(count_writes(&|| session.release_idle_runtime_messages()), 0);
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    let after = store.stats();
+    assert_eq!(after.blob_count, 0);
+    assert_eq!(after.evicted_count, before.evicted_count + 2);
+    assert_eq!(
+        after.evicted_bytes,
+        before.evicted_bytes + large.len() + fresh.len()
+    );
+    let read: Vec<String> = session.messages().iter().map(user_message_text).collect();
+    assert_eq!(read, original);
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.hydrate_runtime_messages_for_run();
+    assert_eq!(raw_user_texts(&session), original);
 }
 
 #[test]
@@ -16226,6 +16625,92 @@ async fn context_usage_ignores_compaction_on_an_abandoned_branch() {
         session.get_context_usage().expect("usage").tokens,
         Some(1000)
     );
+}
+
+fn assert_compacted_walk(manager: &SessionManager, expected: bool, label: &str) {
+    assert_eq!(
+        branch_compacted_without_post_compaction_usage_materialized(manager),
+        expected,
+        "materialized: {label}"
+    );
+    assert_eq!(
+        branch_compacted_without_post_compaction_usage(manager),
+        expected,
+        "walk: {label}"
+    );
+}
+
+#[test]
+fn compacted_without_usage_walk_matches_the_materialized_branch_tail() {
+    use maho_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
+    let assistant = |content: &str, stop_reason: StopReason, input: u64| {
+        let mut message = faux_assistant_message(
+            content,
+            FauxAssistantMessageOptions {
+                stop_reason: Some(stop_reason),
+                ..Default::default()
+            },
+        );
+        message.usage.input = input;
+        serde_json::to_value(&message).expect("assistant")
+    };
+    let big = "x".repeat(64 * 1024);
+    let mut manager = SessionManager::in_memory("/tmp", None, None);
+    assert_compacted_walk(&manager, false, "empty");
+
+    let root = manager.append_message(json!({"role": "user", "content": "first", "timestamp": 0}));
+    let before = manager.append_message(assistant("answer", StopReason::Stop, 1000));
+    assert_compacted_walk(&manager, false, "no compaction");
+
+    manager.append_compaction(
+        "digest",
+        root["id"].as_str().expect("root"),
+        10,
+        None,
+        None,
+        None,
+    );
+    assert_compacted_walk(&manager, true, "usage only before the compaction");
+
+    manager.append_message(json!({"role": "user", "content": big.clone(), "timestamp": 1}));
+    manager.append_message(assistant(&big, StopReason::Aborted, 1000));
+    manager.append_message(assistant("failed", StopReason::Error, 1000));
+    manager.append_message(assistant("empty usage", StopReason::Stop, 0));
+    // Valid stop reason and usage, but no `AssistantMessage`: the full parse rejects it.
+    let mut unparsable = assistant("no timestamp", StopReason::Stop, 1000);
+    unparsable
+        .as_object_mut()
+        .expect("object")
+        .remove("timestamp");
+    manager.append_message(unparsable);
+    assert_compacted_walk(&manager, true, "no usable usage after the compaction");
+
+    let usable = manager.append_message(assistant(&big, StopReason::Stop, 1000));
+    manager.append_message(assistant("aborted", StopReason::Aborted, 1000));
+    assert_compacted_walk(&manager, false, "usable usage after the compaction");
+    manager.drop_materialized_cache();
+    assert_compacted_walk(&manager, false, "usable usage, no materialized view");
+
+    manager.append_compaction(
+        "second digest",
+        usable["id"].as_str().expect("usable"),
+        10,
+        None,
+        None,
+        None,
+    );
+    assert_compacted_walk(&manager, true, "usage only before the second compaction");
+
+    manager
+        .set_leaf(usable["id"].as_str())
+        .expect("usable leaf");
+    assert_compacted_walk(&manager, false, "leaf before the second compaction");
+    manager
+        .set_leaf(before["id"].as_str())
+        .expect("pre-compaction leaf");
+    assert_compacted_walk(&manager, false, "leaf before any compaction");
+    manager.reset_leaf();
+    assert_compacted_walk(&manager, false, "null leaf");
 }
 
 #[tokio::test]
