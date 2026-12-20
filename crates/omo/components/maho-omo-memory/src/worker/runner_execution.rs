@@ -139,13 +139,10 @@ pub async fn execute_reflection_run(
                     if attempt > 1 {
                         hard_deadline.set(reread_admitted_deadline(run_dir)?);
                     }
-                    let fork = input_ref
-                        .route
-                        .is_some_and(|route| route.route == super::fork_cost::Route::Fork);
                     let args = super::reflection_spawn_input::prepare_reflection_candidate_spawn(
                         super::reflection_spawn_input::ReflectionCandidateSpawnInput {
-                            parent_session_file: input_ref.parent_session_file.filter(|_| fork),
-                            parent_cwd: input_ref.parent_cwd.filter(|_| fork),
+                            parent_session_file: None,
+                            parent_cwd: None,
                             run: input_ref.run,
                             worktree: worktree_ref,
                             merge_policy: input_ref.merge_policy,

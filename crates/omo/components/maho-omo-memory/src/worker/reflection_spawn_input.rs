@@ -2,9 +2,7 @@ use super::{
     memory_model_attempts::ReflectionModelCandidate,
     model_preflight::Launcher,
     run_artifacts::RunAttempt,
-    spawn_payload::{
-        PrepareReflectionSpawnInput, prepare_reflection_fork_spawn, prepare_reflection_spawn,
-    },
+    spawn_payload::{PrepareReflectionSpawnInput, prepare_reflection_spawn},
     spawn_types::{DreamPeoplePolicy, ReflectionSpawnArgs},
 };
 use memory_core::{
@@ -61,7 +59,6 @@ pub fn prepare_reflection_candidate_spawn(
             .and_then(|value| usize::try_from(value).ok())
             .unwrap_or(200),
     };
-    let fork = input.parent_session_file.is_some();
     let budget = input.config["memory"]["compile_warn_tokens"]
         .as_u64()
         .and_then(|value| usize::try_from(value).ok())
@@ -113,11 +110,7 @@ pub fn prepare_reflection_candidate_spawn(
         launch: input.launch,
         now_ms: input.now_ms,
     };
-    if fork {
-        prepare_reflection_fork_spawn(prepared)
-    } else {
-        prepare_reflection_spawn(prepared)
-    }
+    prepare_reflection_spawn(prepared)
 }
 
 #[cfg(test)]

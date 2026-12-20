@@ -37,6 +37,21 @@ fn recover_unpublished_worktree_tip(
     if !worktree.dir.exists() {
         return Ok(false);
     }
+    let kind = if ledger.value()["kind"].as_str() == Some("dream") {
+        "dream"
+    } else {
+        "reflection"
+    };
+    if let super::child_edits_commit::ChildEditsCommit::Failed(_) =
+        super::child_edits_commit::commit_reflection_child_edits(
+            &worktree,
+            run_dir,
+            &context.identity.id,
+            kind,
+        )?
+    {
+        return Ok(false);
+    }
     let base_sha = ledger.value()["baseSha"]
         .as_str()
         .ok_or("Missing baseSha")?;

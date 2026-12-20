@@ -1,3 +1,5 @@
+pub mod child_credential_env;
+pub mod child_edits_commit;
 pub mod completion;
 pub mod completion_contracts;
 pub mod completion_delivery;

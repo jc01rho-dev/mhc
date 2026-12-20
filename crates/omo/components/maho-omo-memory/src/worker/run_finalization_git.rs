@@ -651,6 +651,26 @@ fn finalize(
         let base_sha = ledger.value()["baseSha"]
             .as_str()
             .ok_or("Missing baseSha")?;
+        // A reflection or dream child has file tools only (#16172), so the parent stages and commits
+        // its edits here, before the completion gate reads the tip.
+        let kind = if ledger.value()["kind"].as_str() == Some("dream") {
+            "dream"
+        } else {
+            "reflection"
+        };
+        if let super::child_edits_commit::ChildEditsCommit::Failed(detail) =
+            super::child_edits_commit::commit_reflection_child_edits(
+                &worktree,
+                run_dir,
+                &identity.id,
+                kind,
+            )?
+        {
+            let result = decision("failed", Some("completion_validation"), Some(detail), None);
+            checkpoint(&path, &result)?;
+            cleanup()?;
+            return Ok(result);
+        }
         // A run that only overran the description cap is repaired here, before the pure gate runs.
         preflight_descriptions(&worktree, base_sha, warn);
         match validate_completion(&worktree, base_sha, worktree.exec.as_ref()) {
