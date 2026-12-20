@@ -3,12 +3,18 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LoopGuardKind {
     Identical,
+    Discovery,
     Similar,
     Cycle,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum LoopGuardDetection {
     Identical {
+        tool_name: String,
+        count: usize,
+        fingerprint: String,
+    },
+    Discovery {
         tool_name: String,
         count: usize,
         fingerprint: String,
@@ -30,6 +36,7 @@ impl LoopGuardDetection {
     pub const fn kind(&self) -> LoopGuardKind {
         match self {
             Self::Identical { .. } => LoopGuardKind::Identical,
+            Self::Discovery { .. } => LoopGuardKind::Discovery,
             Self::Similar { .. } => LoopGuardKind::Similar,
             Self::Cycle { .. } => LoopGuardKind::Cycle,
         }
@@ -37,6 +44,7 @@ impl LoopGuardDetection {
     pub fn fingerprint(&self) -> &str {
         match self {
             Self::Identical { fingerprint, .. }
+            | Self::Discovery { fingerprint, .. }
             | Self::Similar { fingerprint, .. }
             | Self::Cycle { fingerprint, .. } => fingerprint,
         }
@@ -44,6 +52,7 @@ impl LoopGuardDetection {
     pub const fn count(&self) -> usize {
         match self {
             Self::Identical { count, .. }
+            | Self::Discovery { count, .. }
             | Self::Similar { count, .. }
             | Self::Cycle { count, .. } => *count,
         }
@@ -51,6 +60,7 @@ impl LoopGuardDetection {
     fn maximum_count(&self) -> usize {
         match self {
             Self::Identical { .. } | Self::Similar { .. } => TRACK_WINDOW,
+            Self::Discovery { .. } => TRACK_WINDOW / 2,
             Self::Cycle { period, .. } => TRACK_WINDOW / period,
         }
     }
@@ -75,6 +85,46 @@ fn target_identity(record: &ToolCallRecord) -> Option<String> {
             .map(String::from)
     })
 }
+const DISCOVERY_TOOL: &str = "mcp_list_resources";
+
+pub fn detect_discovery_run(records: &[ToolCallRecord]) -> Option<LoopGuardDetection> {
+    let mut named: Option<ToolCallRecord> = None;
+    let mut named_count = 0usize;
+    let mut unscoped_count = 0usize;
+    for i in (0..records.len()).rev() {
+        let record = &records[i];
+        if record.tool_name != DISCOVERY_TOOL {
+            break;
+        }
+        if record.args_json == "{}" {
+            unscoped_count += 1;
+        } else {
+            if named.is_none() {
+                // validate named server args: object with exactly one key "server" string
+                let parsed: serde_json::Value = serde_json::from_str(&record.args_json).ok()?;
+                let obj = parsed.as_object()?;
+                if obj.len() != 1 || !obj.get("server").and_then(|v| v.as_str()).is_some() {
+                    break;
+                }
+                named = Some(record.clone());
+            } else if named.as_ref().unwrap().signature != record.signature {
+                break;
+            }
+            named_count += 1;
+        }
+    }
+    let named = named?;
+    let count = named_count.min(unscoped_count);
+    if count < DISCOVERY_VARIANT_REPEAT_THRESHOLD {
+        return None;
+    }
+    Some(LoopGuardDetection::Discovery {
+        tool_name: DISCOVERY_TOOL.into(),
+        count,
+        fingerprint: named.signature,
+    })
+}
+
 pub fn detect_identical_run(records: &[ToolCallRecord]) -> Option<LoopGuardDetection> {
     let last = records.last()?;
     let count = records
@@ -211,6 +261,7 @@ pub fn detect_loop(
     gate: &mut NoticeGate,
 ) -> Option<LoopGuardDetection> {
     let detections = [
+        detect_discovery_run(records),
         detect_identical_run(records),
         detect_cycle(records),
         detect_similar_run(records),
