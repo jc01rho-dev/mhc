@@ -518,6 +518,10 @@ impl SessionManager for ContextSessionManager {
         self.active();
         self.session.get_branch()
     }
+    fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<SessionEntry> {
+        self.active();
+        self.session.get_latest_branch_entry_of_kind(kind)
+    }
     fn has_entry(&self, id: &str) -> bool {
         self.active();
         self.session.has_entry(id)

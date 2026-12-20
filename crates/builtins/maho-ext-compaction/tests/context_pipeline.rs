@@ -3,13 +3,14 @@ use maho_ext_compaction::{
     emergency_prune::EmergencyPruneLatch,
 };
 use serde_json::json;
+use std::borrow::Cow;
 
 #[test]
 fn sdk_lane_stands_down_admission_pruning_and_reminder() {
     let messages = [json!({"role":"user","content":"task","timestamp":0})];
     let mut latch = EmergencyPruneLatch::default();
     let output = build_compaction_context(CompactionContextInput {
-        messages: &messages,
+        messages: Cow::Borrowed(&messages[..]),
         entry_ids: &Vec::<Option<String>>::new,
         model: None,
         branch_entries: &[],
@@ -44,7 +45,7 @@ fn local_lane_injects_reminder_after_budget_projection() {
     let mut latch = EmergencyPruneLatch::default();
     let mut state = ContextReductionState::default();
     let output = build_compaction_context(CompactionContextInput {
-        messages: &messages,
+        messages: Cow::Borrowed(&messages[..]),
         entry_ids: &Vec::<Option<String>>::new,
         model: None,
         branch_entries: &[],

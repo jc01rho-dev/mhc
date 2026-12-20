@@ -7856,6 +7856,10 @@ impl SessionManager for ForwardProbe {
         self.hit("get_branch_tail");
         (7, Vec::new())
     }
+    fn get_latest_branch_entry_of_kind(&self, _: &str) -> Option<SessionEntry> {
+        self.hit("get_latest_branch_entry_of_kind");
+        None
+    }
     fn visit_branch_unmaterialized(&self, _: &mut dyn FnMut(&JsonValue)) {
         self.hit("visit_branch_unmaterialized");
     }
@@ -7924,6 +7928,11 @@ fn context_session_manager_forwards_every_overridable_read() {
     );
     assert_eq!(session.get_usage_totals(), Some(JsonValue::Null));
     assert_eq!(session.get_branch_tail(0, &mut |_| true).0, 7);
+    assert!(
+        session
+            .get_latest_branch_entry_of_kind("compaction")
+            .is_none()
+    );
     session.visit_branch_unmaterialized(&mut |_| {});
     assert!(
         session
@@ -7950,6 +7959,7 @@ fn context_session_manager_forwards_every_overridable_read() {
             "reduce_history_memoized",
             "get_usage_totals",
             "get_branch_tail",
+            "get_latest_branch_entry_of_kind",
             "visit_branch_unmaterialized",
             "get_context_agent_messages",
             "get_leaf_id",

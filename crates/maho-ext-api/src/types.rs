@@ -1664,6 +1664,14 @@ pub trait SessionManager: ToolSessionManager {
         let (_, tail) = self.get_branch_tail(0, &mut |data| keep(data) && satisfied(data));
         tail.into_iter().filter(|entry| keep(&entry.data)).collect()
     }
+    /// The newest entry of `get_branch()` whose type is `kind`. Hosts walk back from the leaf and
+    /// materialize only that entry instead of copying the whole branch.
+    fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<SessionEntry> {
+        self.get_branch()
+            .into_iter()
+            .rev()
+            .find(|entry| entry.kind == kind)
+    }
     /// Visits every entry on the current branch in root-to-leaf order without materializing large
     /// spilled string payloads. Callers that only inspect types, custom records, roles, timestamps
     /// or metadata avoid rehydrating giant tool outputs and images.
