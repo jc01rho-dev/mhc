@@ -37,6 +37,7 @@ use serde_json::{Map, Value, json};
 
 use crate::cursor::composer_prompt::{
     CURSOR_MCP_PROVIDER_IDENTIFIER, CURSOR_NATIVE_TOOL_NAMES, build_cursor_operating_prefix,
+    is_cursor_composer_model,
 };
 use crate::models::calculate_cost;
 use crate::session_resources::register_session_resource_cleanup;
@@ -415,8 +416,17 @@ impl ConversationBlobStore {
     }
 }
 
+/// A conversation's cached server state plus the prompt layout that produced it.
+#[derive(Clone)]
+struct CachedConversation {
+    state: ConversationStateStructure,
+    /// The host follows the optional tool map, whose presence can change between turns.
+    host_prompt_index: usize,
+    composer: bool,
+}
+
 struct ConversationCaches {
-    state: HashMap<String, ConversationStateStructure>,
+    state: HashMap<String, CachedConversation>,
     blobs: HashMap<String, Arc<Mutex<ConversationBlobStore>>>,
     key_sessions: HashMap<String, String>,
     live_keys: HashMap<String, u32>,
@@ -3133,7 +3143,7 @@ fn extract_text(content: &[ContentBlock]) -> String {
 struct GrpcRequestState {
     conversation_id: String,
     blob_store: Arc<Mutex<ConversationBlobStore>>,
-    conversation_state: Option<ConversationStateStructure>,
+    cached: Option<CachedConversation>,
     force_resume_action: bool,
     pinned_requested_model: Option<RequestedModel>,
     pinned_model_details: Option<ModelDetails>,
@@ -3141,7 +3151,7 @@ struct GrpcRequestState {
 
 struct GrpcRequestOutput {
     request_bytes: Vec<u8>,
-    conversation_state: ConversationStateStructure,
+    cache_entry: CachedConversation,
     requested_model: RequestedModel,
     model_details: ModelDetails,
 }
@@ -3222,25 +3232,25 @@ async fn build_grpc_request(
         },
     );
 
-    let cached_prompt_head: Vec<Vec<u8>> = state
-        .conversation_state
-        .as_ref()
-        .map(|cached| {
-            cached
-                .root_prompt_messages_json
-                .iter()
-                .take(system_prompt_ids.len())
-                .map(|bytes| bytes.to_vec())
-                .collect()
-        })
-        .unwrap_or_default();
-    let has_matching_prompt = cached_prompt_head.len() == system_prompt_ids.len()
-        && system_prompt_ids
-            .iter()
-            .zip(cached_prompt_head.iter())
-            .all(|(id, cached)| id == cached);
-    let base_state = match &state.conversation_state {
-        Some(cached) if has_matching_prompt => cached.clone(),
+    // Tool discovery changes the leading blob, not the host instructions. Compare the
+    // host in each turn's own layout and keep Composer's operating rules as a boundary.
+    let host_prompt_index = system_prompt_ids.len().saturating_sub(1);
+    let composer = is_cursor_composer_model(&model.id);
+    let cached = state.cached.as_ref();
+    let cached_host_id = cached.and_then(|cached| {
+        cached
+            .state
+            .root_prompt_messages_json
+            .get(cached.host_prompt_index)
+    });
+    let host_matches = cached.is_some_and(|cached| {
+        cached.composer == composer
+            && cached_host_id
+                .zip(system_prompt_ids.get(host_prompt_index))
+                .is_some_and(|(cached_host, host)| &cached_host[..] == host.as_slice())
+    });
+    let base_state = match cached {
+        Some(cached) if host_matches => cached.state.clone(),
         _ => ConversationStateStructure {
             root_prompt_messages_json: system_prompt_ids
                 .iter()
@@ -3327,7 +3337,11 @@ async fn build_grpc_request(
 
     Ok(GrpcRequestOutput {
         request_bytes,
-        conversation_state,
+        cache_entry: CachedConversation {
+            state: conversation_state,
+            host_prompt_index,
+            composer,
+        },
         requested_model,
         model_details,
     })
@@ -6176,7 +6190,7 @@ async fn run_attempt(ctx: &mut AttemptContext<'_>) -> Result<AttemptOutcome, Str
         GrpcRequestState {
             conversation_id: conversation_id.clone(),
             blob_store: blob_store.clone(),
-            conversation_state: cached_state,
+            cached: cached_state,
             force_resume_action: ctx.force_resume_action,
             pinned_requested_model: ctx.pinned.requested_model.clone(),
             pinned_model_details: ctx.pinned.model_details.clone(),
@@ -6193,11 +6207,23 @@ async fn run_attempt(ctx: &mut AttemptContext<'_>) -> Result<AttemptOutcome, Str
     if ctx.pinned.model_details.is_none() {
         ctx.pinned.model_details = Some(request_output.model_details.clone());
     }
-    conversations().state.insert(
-        conversation_id.clone(),
-        request_output.conversation_state.clone(),
-    );
+    conversations()
+        .state
+        .insert(conversation_id.clone(), request_output.cache_entry.clone());
     enforce_conversation_total_blob_limit();
+
+    let checkpoint_conversation_id = conversation_id.clone();
+    let checkpoint_entry = request_output.cache_entry.clone();
+    let on_conversation_checkpoint = move |checkpoint: &ConversationStateStructure| {
+        conversations().state.insert(
+            checkpoint_conversation_id.clone(),
+            CachedConversation {
+                state: checkpoint.clone(),
+                host_prompt_index: checkpoint_entry.host_prompt_index,
+                composer: checkpoint_entry.composer,
+            },
+        );
+    };
 
     let request_context_tools = build_mcp_tool_definitions(ctx.context.tools.as_deref());
 
@@ -6392,7 +6418,7 @@ async fn run_attempt(ctx: &mut AttemptContext<'_>) -> Result<AttemptOutcome, Str
                 on_tool_result.as_ref(),
                 ctx.usage_state,
                 &request_context_tools,
-                None,
+                Some(&on_conversation_checkpoint),
             )
             .await;
             if is_turn_ended {
@@ -7468,7 +7494,7 @@ mod tests {
             GrpcRequestState {
                 conversation_id: "conv-1".to_owned(),
                 blob_store: Arc::new(Mutex::new(ConversationBlobStore::new())),
-                conversation_state: None,
+                cached: None,
                 force_resume_action: false,
                 pinned_requested_model: None,
                 pinned_model_details: None,
@@ -7514,7 +7540,7 @@ mod tests {
             GrpcRequestState {
                 conversation_id: "conv-1".to_owned(),
                 blob_store: Arc::new(Mutex::new(ConversationBlobStore::new())),
-                conversation_state: None,
+                cached: None,
                 force_resume_action: true,
                 pinned_requested_model: None,
                 pinned_model_details: None,
