@@ -32,6 +32,9 @@ pub mod github_copilot_endpoint;
 pub mod github_copilot_headers;
 pub mod google_generative_ai;
 pub mod google_generative_ai_lazy;
+pub mod google_interactions;
+pub mod google_interactions_errors;
+pub mod google_interactions_lazy;
 #[cfg(test)]
 mod google_interleave_capture_tests;
 #[cfg(test)]

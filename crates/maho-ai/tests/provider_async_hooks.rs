@@ -4,8 +4,8 @@ use std::time::Duration;
 use axum::{Router, body::Bytes, routing::post};
 use maho_ai::api::{
     anthropic_messages, azure_openai_responses, bedrock_converse_stream, google_generative_ai,
-    google_vertex, mistral_conversations, openai_codex_responses, openai_completions,
-    openai_responses, pi_messages,
+    google_interactions, google_vertex, mistral_conversations, openai_codex_responses,
+    openai_completions, openai_responses, pi_messages,
 };
 use maho_ai::types::{
     AssistantMessageEventStream, Context, InputModality, Model, ModelCost, ProviderRequestOptions,
@@ -144,6 +144,7 @@ fn start(model: &Model, options: StreamOptions) -> AssistantMessageEventStream {
             bedrock_converse_stream::stream(model, &context, Some(options))
         }
         "google-generative-ai" => google_generative_ai::stream(model, &context, Some(options)),
+        "google-interactions" => google_interactions::stream(model, &context, Some(options)),
         "google-vertex" => google_vertex::stream(model, &context, Some(options)),
         "mistral-conversations" => mistral_conversations::stream(model, &context, Some(options)),
         "openai-codex-responses" => openai_codex_responses::stream(model, &context, Some(options)),
@@ -407,6 +408,7 @@ const COUNTED_APIS: &[&str] = &[
     "azure-openai-responses",
     "bedrock-converse-stream",
     "google-generative-ai",
+    "google-interactions",
     "google-vertex",
     "mistral-conversations",
     "openai-codex-responses",
@@ -438,7 +440,18 @@ async fn every_streaming_adapter_counts_a_transport_chunk_that_becomes_no_event(
     for api in COUNTED_APIS {
         let server = WireServer::with_body("text/event-stream", ": keepalive\n\n").await;
         let model = model(api, &server.url);
-        let stream = start(&model, options(ProviderRequestOptions::default()));
+        let mut stream_options = options(ProviderRequestOptions::default());
+        if *api == "google-interactions" {
+            stream_options.request.headers = Some(
+                [(
+                    "Authorization".to_owned(),
+                    Some("Bearer loopback-key".to_owned()),
+                )]
+                .into_iter()
+                .collect(),
+            );
+        }
+        let stream = start(&model, stream_options);
         let _ = bounded(stream.result()).await;
         assert!(
             stream.provider_chunk_count() >= 1,
