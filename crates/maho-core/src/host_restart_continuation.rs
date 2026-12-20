@@ -1,5 +1,5 @@
 //! Port of senpi `packages/coding-agent/src/core/host-restart-continuation.ts` (senpi#7063, senpi#7080,
-//! senpi#8500).
+//! senpi#8500, senpi#8959).
 
 use std::collections::HashSet;
 
@@ -16,6 +16,7 @@ use crate::stop_resume_directive::STOP_RESUME_CUSTOM_TYPE;
 pub const HOST_DRAIN_HOLD_KEY: &str = "host-drain";
 pub const INTERRUPTED_RUN_HOLD_KEY: &str = "interrupted-run";
 pub const SESSION_CONTROL_DELIVERY_TYPE: &str = "session_control_delivery";
+/// Productive continuations without a person's input or a peer delivery in between (senpi#7079, senpi#8959).
 pub const RESTART_CONTINUATION_LIMIT: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +42,18 @@ impl RestartHoldReason {
 struct RestartVerdict {
     should_continue: bool,
     reason: Option<RestartHoldReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewInput {
+    Person,
+    Peer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunOrigin {
+    Person,
+    Engine,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,23 +122,25 @@ fn is_user_message(entry: &Value) -> bool {
             == Some("user")
 }
 
-fn is_new_input(entry: &Value) -> bool {
+/// A person starts a new run. A peer resets the same budget but leaves the engine as the run's origin (senpi#7768).
+fn new_input(entry: &Value) -> Option<NewInput> {
     match entry.get("type").and_then(Value::as_str) {
-        Some("message") => {
-            entry
-                .get("message")
-                .and_then(|message| message.get("role"))
-                .and_then(Value::as_str)
-                == Some("user")
-        }
+        Some("message") => is_user_message(entry).then_some(NewInput::Person),
         Some("custom_message") => {
-            let Some(custom_type) = entry.get("customType").and_then(Value::as_str) else {
-                return false;
-            };
-            custom_type == SESSION_CONTROL_DELIVERY_TYPE
-                || resets_engine_turn_history(custom_type, entry.get("details"))
+            let custom_type = entry.get("customType").and_then(Value::as_str)?;
+            if resets_engine_turn_history(custom_type, entry.get("details")) {
+                return Some(NewInput::Person);
+            }
+            if custom_type != SESSION_CONTROL_DELIVERY_TYPE {
+                return None;
+            }
+            Some(if is_person_delivery(entry) {
+                NewInput::Person
+            } else {
+                NewInput::Peer
+            })
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -157,53 +172,64 @@ pub fn engine_started_last_run(branch: &[Value]) -> bool {
 /// `planned` is whether the superseded generation's drain recorded the change (its [`HOST_DRAIN_HOLD_KEY`] hold): the
 /// host cut the run on purpose, so a run a person started continues too (senpi#8500). A crash leaves no such hold.
 fn restart_verdict(branch: &[Value], planned: bool) -> RestartVerdict {
-    let mut continuations = 0usize;
-    let mut progressed = false;
+    let mut origin: Option<RunOrigin> = None;
     // The newest model response, fixed at the first assistant entry met: its absence of a stop reason is still a
     // response, so an older assistant's `error` is never mistaken for the newest (senpi#7449).
     let mut last_response: Option<Option<&str>> = None;
-    let mut engine_started: Option<bool> = None;
+    let mut latest_progress: Option<bool> = None;
+    let mut progressed = false;
+    let mut since_input = 0usize;
+    let mut saw_input = false;
     for entry in branch.iter().rev() {
-        if engine_started.is_some() {
-            break;
-        }
-        if last_response.is_none()
-            && entry.get("type").and_then(Value::as_str) == Some("message")
-            && entry
-                .get("message")
-                .and_then(|message| message.get("role"))
-                .and_then(Value::as_str)
-                == Some("assistant")
-        {
-            last_response = Some(
-                entry
-                    .get("message")
-                    .and_then(|message| message.get("stopReason"))
-                    .and_then(Value::as_str),
-            );
-        }
-        if continuations == 0 && is_progress(entry) {
-            progressed = true;
-        }
-        if is_restart_continuation(entry) {
-            continuations += 1;
-        } else if is_user_message(entry)
-            || (entry.get("type").and_then(Value::as_str) == Some("custom_message")
-                && entry
-                    .get("customType")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_user_directed_turn))
-            || is_person_delivery(entry)
-        {
-            // A person's own turn, whichever entry carries it: the restart leaves it for them.
-            engine_started = Some(false);
-        } else if entry.get("type").and_then(Value::as_str) == Some("custom")
+        let entry_type = entry.get("type").and_then(Value::as_str);
+        if let Some(input) = new_input(entry) {
+            saw_input = true;
+            if input == NewInput::Person && origin.is_none() {
+                origin = Some(RunOrigin::Person);
+            }
+        } else if is_restart_continuation(entry) {
+            // A directive has no engine-turn marker. Count it once for work before the next directive or independent
+            // engine turn, even when other attempts died during admission (senpi#8959).
+            if latest_progress.is_none() {
+                latest_progress = Some(progressed);
+            }
+            if !saw_input && progressed {
+                since_input += 1;
+            }
+            progressed = false;
+        } else if entry_type == Some("custom")
             && entry.get("customType").and_then(Value::as_str) == Some(ENGINE_TURN_START_ENTRY_TYPE)
         {
-            engine_started = Some(true);
+            origin = Some(RunOrigin::Engine);
+            progressed = false;
+        } else if entry_type == Some("message") {
+            if origin.is_none()
+                && last_response.is_none()
+                && entry
+                    .get("message")
+                    .and_then(|message| message.get("role"))
+                    .and_then(Value::as_str)
+                    == Some("assistant")
+            {
+                last_response = Some(
+                    entry
+                        .get("message")
+                        .and_then(|message| message.get("stopReason"))
+                        .and_then(Value::as_str),
+                );
+            }
+            progressed |= is_progress(entry);
+        }
+        // Only the budget can require looking behind the run's own start.
+        if origin.is_some()
+            && (latest_progress != Some(true)
+                || saw_input
+                || since_input >= RESTART_CONTINUATION_LIMIT)
+        {
+            break;
         }
     }
-    if engine_started.is_none() || (engine_started == Some(false) && !planned) {
+    if origin.is_none() || (origin == Some(RunOrigin::Person) && !planned) {
         return RestartVerdict {
             should_continue: false,
             reason: None,
@@ -219,26 +245,11 @@ fn restart_verdict(branch: &[Value], planned: bool) -> RestartVerdict {
             reason: Some(RestartHoldReason::EndedOnProviderError),
         };
     }
-    if continuations == 0 {
-        return RestartVerdict {
-            should_continue: true,
-            reason: None,
-        };
-    }
-    if !progressed {
+    if latest_progress == Some(false) {
         return RestartVerdict {
             should_continue: false,
             reason: Some(RestartHoldReason::RepeatedRestartNoProgress),
         };
-    }
-    let mut since_input = 0usize;
-    for entry in branch.iter().rev() {
-        if is_new_input(entry) {
-            break;
-        }
-        if is_restart_continuation(entry) {
-            since_input += 1;
-        }
     }
     if since_input >= RESTART_CONTINUATION_LIMIT {
         RestartVerdict {
