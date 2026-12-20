@@ -30,7 +30,9 @@ fn status_wire(status: MoveStatus) -> Value {
         MoveStatus::AcceptedRevoked => json!({"state":"accepted","revoked":true}),
         MoveStatus::Accepted => json!({"state":"accepted"}),
         MoveStatus::Declined { reason } => json!({"state":"declined","reason":reason.as_str()}),
-        MoveStatus::Failed { reason } => json!({"state":"failed","reason":reason.as_str()}),
+        MoveStatus::Failed { reason } => {
+            json!({"state":"failed","reason":reason.as_str(),"final":true})
+        }
     }
 }
 
@@ -1008,6 +1010,17 @@ async fn load_entries(path: &Path) -> Vec<Value> {
 mod tests {
     use super::*;
     use maho_core::session_move::session_lock::HELD_HERE_STILL_STOPPING;
+
+    #[test]
+    fn a_failed_move_record_is_answered_final_on_the_wire() {
+        let failed = MoveStatus::Failed {
+            reason: maho_core::session_move::move_ledger::FailReason::ImportFailed,
+        };
+        let expected = json!({"state": "failed", "reason": "import_failed", "final": true});
+        assert_eq!(status_wire(failed.clone()), expected);
+        assert_eq!(wire(MoveRecord::Status(failed)), expected);
+        assert!(status_wire(MoveStatus::Receiving).get("final").is_none());
+    }
 
     #[test]
     fn a_session_this_host_still_holds_is_refused_session_held_with_the_still_stopping_detail() {
