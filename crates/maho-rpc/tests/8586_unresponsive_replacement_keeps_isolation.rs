@@ -159,6 +159,7 @@ async fn the_successor_argv_carries_only_the_recorded_extensions_and_no_extensio
         launch_profile_id: String::new(),
         readiness_ms: 200,
         launch: Some(launch),
+        allow_downgrade: false,
     };
     let registered = read_host_registration(&paths).expect("read").expect("one");
     let replaced = tokio::time::timeout(
@@ -175,7 +176,9 @@ async fn the_successor_argv_carries_only_the_recorded_extensions_and_no_extensio
     .expect("the replacement settles");
     assert!(matches!(
         replaced,
-        maho_rpc::host_ensure::EnsuredHost::Refused("host_unresponsive")
+        Ok(maho_rpc::host_ensure::EnsuredHost::Refused(
+            "host_unresponsive"
+        ))
     ));
     let args: Vec<String> = std::fs::read_to_string(&recorded_args)
         .expect("the successor was launched")
@@ -232,6 +235,7 @@ async fn replacing_a_generation_that_recorded_no_launch_profile_launches_no_succ
                 launch_profile_id: String::new(),
                 readiness_ms: 200,
                 launch: Some(launch),
+                allow_downgrade: false,
             },
             &protocol_with("dead", None),
             Some(&registered),
