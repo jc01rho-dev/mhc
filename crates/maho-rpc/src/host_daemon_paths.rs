@@ -4,7 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 pub const HOST_DAEMON_LAYOUT: u32 = 2;
-pub const HOST_DAEMON_DIR_ENV: &str = "SENPI_RPC_HOST_DAEMON_DIR";
+/// Re-exported from `protocol_identity` so the import-time bootstrap can read it without the daemon-path graph (senpi#8515).
+pub use crate::protocol_identity::HOST_DAEMON_DIR_ENV;
 pub const HOST_STATE_FILE_MODE: u32 = 0o600;
 /// Version of the `endpoint.json` registry record.
 pub const ENDPOINT_REGISTRY_VERSION: u32 = 1;

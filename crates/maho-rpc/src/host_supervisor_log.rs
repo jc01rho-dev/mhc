@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::protocol_identity::{HOST_DAEMON_DIR_ENV, HOST_INSTANCE_ID_ENV, present_instance_id};
 
+use crate::protocol_identity::{HOST_DAEMON_DIR_ENV, HOST_INSTANCE_ID_ENV, present_instance_id};
+
 /// senpi `LineState`: whether the previous write ended its line, so a mid-line write carries across calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineState {
@@ -102,7 +104,16 @@ pub fn prefix_host_log(text: &str) -> String {
         None => return text.to_owned(),
     };
     let prefix_fn = move || prefix();
-    prefix_lines(text, &prefix_fn, &mut guard.line)
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        prefix_lines(text, &prefix_fn, &mut guard.line)
+    }));
+    match result {
+        Ok(out) => out,
+        Err(_) => {
+            guard.line.at_line_start = text.ends_with('\n');
+            text.to_owned()
+        }
+    }
 }
 
 /// senpi `installHostLogPrefix`: names the generation this process writes the shared log for and prefixes
@@ -113,6 +124,26 @@ pub fn install_host_log_prefix(instance_id: &str, pid: u32) {
     let id = instance_id.to_owned();
     guard.prefix = Some(Arc::new(move || host_log_prefix(&id, pid)));
     let _ = installed;
+}
+
+/// senpi `installSupervisedHostLogPrefix`: installs the prefix when this process is a supervised host child.
+pub fn install_supervised_host_log_prefix() {
+    install_supervised_host_log_prefix_with(&std::env::vars().collect());
+}
+
+/// As above, with an explicit environment map (for tests).
+pub fn install_supervised_host_log_prefix_with(env: &std::collections::HashMap<String, String>) {
+    let instance_id = present_instance_id(env.get(HOST_INSTANCE_ID_ENV).map(String::as_str));
+    if instance_id.is_some() && env.get(HOST_DAEMON_DIR_ENV).is_some() {
+        install_host_log_prefix(instance_id.as_deref().unwrap(), std::process::id());
+    }
+}
+
+/// Alias for `install_supervised_host_log_prefix_with`, matching upstream's `installSupervisedHostLogPrefix(env)`.
+pub fn install_supervised_host_log_prefix_with_env(
+    env: &std::collections::HashMap<String, String>,
+) {
+    install_supervised_host_log_prefix_with(env);
 }
 
 /// senpi `writeStderrLine`: one line on fd 2; an unavailable fd 2 leaves nothing more to do. Prefixed through the

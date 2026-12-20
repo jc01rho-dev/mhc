@@ -3,6 +3,10 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::OnceLock};
 pub const HOST_GENERATION_ENV: &str = "SENPI_RPC_HOST_GENERATION";
 pub const HOST_INSTANCE_ID_ENV: &str = "SENPI_RPC_HOST_INSTANCE_ID";
+
+/// Absolute daemon directory handed to a spawned host (senpi `HOST_DAEMON_DIR_ENV`). Owned here so the import-time
+/// bootstrap can tell a supervised host child without loading the daemon-path graph (senpi#8515).
+pub const HOST_DAEMON_DIR_ENV: &str = "SENPI_RPC_HOST_DAEMON_DIR";
 static INSTANCE_ID: OnceLock<String> = OnceLock::new();
 pub fn resolve_instance_id(value: Option<&str>) -> String {
     value

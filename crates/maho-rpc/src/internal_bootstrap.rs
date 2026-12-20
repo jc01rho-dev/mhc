@@ -8,6 +8,10 @@
 //! It must run before anything can spawn a descendant that would inherit the key descriptor. The CLI entry calls
 //! `init_internal_host_bootstrap` and removes `SENPI_RPC_INTERNAL_KEY_FD` from the process environment (descendants
 //! must never bootstrap again); this crate cannot write the process environment.
+#[cfg(unix)]
+use crate::host_supervisor_log::install_supervised_host_log_prefix;
+#[cfg(unix)]
+use crate::host_supervisor_log::write_stderr_line;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -31,9 +35,9 @@ fn arm_key_deadline() -> impl FnOnce() {
     arm_key_deadline_after(
         std::time::Duration::from_millis(INTERNAL_KEY_DEADLINE_MS),
         || {
-            eprintln!(
+            write_stderr_line(&format!(
                 "senpi rpc host: internal_key_unavailable: no key within {INTERNAL_KEY_DEADLINE_MS}ms"
-            );
+            ));
             let _ = rustix::process::kill_process(
                 rustix::process::getpid(),
                 rustix::process::Signal::KILL,
@@ -97,6 +101,8 @@ fn bootstrap(
     let Some(named) = env.get(INTERNAL_KEY_FD_ENV) else {
         return Ok(None);
     };
+    // senpi#8515: this process's first stderr lines are written here, into its generation's shared log.
+    install_supervised_host_log_prefix();
     // The descriptor the supervisor named: an inherited non-stdio fd, never 0, 1 or 2.
     let fd = named
         .parse::<i32>()
@@ -122,8 +128,8 @@ fn bootstrap(
         match std::fs::File::open(format!("/dev/fd/{}", fd)) {
             Ok(file) => lifetime_fd = Some(file.into_raw_fd()),
             // A Linux socketpair returns ENXIO. Every reopen failure has the same safe fallback.
-            Err(_) => eprintln!(
-                "senpi rpc host: key pipe lifetime reopen unavailable; using supervisor identity poll"
+            Err(_) => write_stderr_line(
+                "senpi rpc host: key pipe lifetime reopen unavailable; using supervisor identity poll",
             ),
         }
     }
