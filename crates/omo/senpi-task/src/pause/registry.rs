@@ -81,6 +81,14 @@ pub struct ResumeIntent {
     #[serde(default)]
     pub failure_noticed: bool,
 }
+/// A Resume-failure warning queued for the owning parent until it returns (#10864).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeFailureNotice {
+    pub pause_seq: u64,
+    pub resume_id: String,
+    pub text: String,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PauseRegistryRecord {
@@ -89,6 +97,9 @@ pub struct PauseRegistryRecord {
     pub phase: PausePhase,
     pub barrier: AdmissionState,
     pub participants: BTreeMap<String, PauseParticipant>,
+    /// Resume-failure warnings queued for the parent until it returns; shown once each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_resume_failure_notices: Vec<ResumeFailureNotice>,
     pub resume: Option<ResumeIntent>,
 }
 #[derive(Debug, thiserror::Error)]
@@ -190,6 +201,11 @@ impl PauseRegistry {
                 .into_iter()
                 .map(|p| (p.key.clone(), p))
                 .collect(),
+            // Warnings queued by an earlier Stop/Resume stay until the parent returns for them.
+            pending_resume_failure_notices: self
+                .load(id)?
+                .map(|prior| prior.pending_resume_failure_notices)
+                .unwrap_or_default(),
             resume: None,
         };
         self.write(&record)?;
@@ -321,27 +337,56 @@ impl PauseRegistry {
         Ok(true)
     }
     /// Claims the one Resume-failure warning a Resume may show its parent (#10864).
-    pub fn claim_resume_failure_notice(
+    /// Queues the one Resume-failure warning a Resume may show its parent (#10864): it stays on
+    /// the record until the parent returns and reads it (`pendingResumeFailureNotices`).
+    pub fn queue_resume_failure_notice(
+        &self,
+        id: &str,
+        notice: &ResumeFailureNotice,
+    ) -> Result<bool, PauseError> {
+        let mut record = self.require(id)?;
+        let claimable = record.pause_seq == notice.pause_seq
+            && record.phase == PausePhase::Resumed
+            && record.resume.as_ref().is_some_and(|resume| {
+                resume.resume_id == notice.resume_id && !resume.failure_noticed
+            })
+            && !record.pending_resume_failure_notices.iter().any(|entry| {
+                entry.pause_seq == notice.pause_seq && entry.resume_id == notice.resume_id
+            });
+        if !claimable {
+            return Ok(false);
+        }
+        record.pending_resume_failure_notices.push(notice.clone());
+        self.write(&record)?;
+        Ok(true)
+    }
+    /// Marks a queued notice delivered for its Resume: drops it from the pending list and, when
+    /// it is still the record's own Resume, records that the Resume was noticed.
+    pub fn mark_resume_failure_noticed(
         &self,
         id: &str,
         pause_seq: u64,
         resume_id: &str,
-    ) -> Result<bool, PauseError> {
+    ) -> Result<(), PauseError> {
         let mut record = self.require(id)?;
-        let claimable = record.pause_seq == pause_seq
-            && record.phase == PausePhase::Resumed
+        let before = record.pending_resume_failure_notices.len();
+        record
+            .pending_resume_failure_notices
+            .retain(|notice| !(notice.pause_seq == pause_seq && notice.resume_id == resume_id));
+        if record.pending_resume_failure_notices.len() == before {
+            return Ok(());
+        }
+        if record.pause_seq == pause_seq
             && record
                 .resume
                 .as_ref()
-                .is_some_and(|resume| resume.resume_id == resume_id && !resume.failure_noticed);
-        if !claimable {
-            return Ok(false);
-        }
-        if let Some(resume) = record.resume.as_mut() {
+                .is_some_and(|resume| resume.resume_id == resume_id)
+            && let Some(resume) = record.resume.as_mut()
+        {
             resume.failure_noticed = true;
         }
         self.write(&record)?;
-        Ok(true)
+        Ok(())
     }
     pub fn authorize_resume(
         &self,

@@ -48,10 +48,17 @@ impl TaskRuntimeContext {
             self.cwd = ctx.cwd.clone();
         }
         self.model_registry = Some(ctx.model_registry.clone());
+        // A context of another session must not keep the previous session's UI and mode: the
+        // warning of a Resume reaches only the session that owns it (omo 225dc01053).
+        let session_id = ctx.session_manager.session_id();
+        if self.session_id.as_deref() != Some(session_id) {
+            self.ui = None;
+            self.mode = None;
+        }
+        self.session_id = Some(session_id.into());
+        self.session_file = ctx.session_manager.session_file().map(ToOwned::to_owned);
         self.ui = Some(ctx.ui.clone());
         self.mode = Some(ctx.mode);
-        self.session_id = Some(ctx.session_manager.session_id().into());
-        self.session_file = ctx.session_manager.session_file().map(ToOwned::to_owned);
         self.idle = (ctx.is_idle_fn)();
     }
     pub fn get_pause_state(&self) -> Result<serde_json::Value, maho_ext_api::ExtensionFailure> {
@@ -110,15 +117,23 @@ impl TaskRuntimeContext {
     pub fn mode(&self) -> Option<ExtensionMode> {
         self.mode
     }
-    /// `notifyResumeFailure`: a Resume warning is only ever shown for the session that owns it.
+    /// `notifyResumeFailure`: a Resume warning is only ever shown for the session that owns it,
+    /// while it is not switching or shutting down and has a surface to show it on (omo 225dc01053).
     pub fn notify_resume_failure(&self, parent_session_id: &str, text: &str) -> bool {
-        if self.session_id.as_deref() != Some(parent_session_id) {
+        if self.session_id.as_deref() != Some(parent_session_id)
+            || matches!(
+                self.transition,
+                Some(TransitionReason::SessionSwitching | TransitionReason::SessionShutdown)
+            )
+        {
             return false;
         }
         if matches!(self.mode, Some(ExtensionMode::Print | ExtensionMode::Json)) {
             maho_ext_api::diagnostic(text);
         } else if let Some(ui) = &self.ui {
             ui.notify(text, NotificationType::Warning);
+        } else {
+            return false;
         }
         true
     }

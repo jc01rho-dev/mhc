@@ -279,6 +279,13 @@ impl EngineRunPauseBridge {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return BridgeOutcome::Ignored,
         };
+        if let Some(native) = &self.native {
+            deliver_pending_resume_failures(
+                &self.engine.registry,
+                native.as_ref(),
+                parent_session_id,
+            );
+        }
         let Some(record) = self.engine.restore(parent_session_id) else {
             return BridgeOutcome::Ignored;
         };
@@ -382,6 +389,13 @@ impl EngineRunPauseBridge {
 
     /// Startup restoration: custody is rebuilt BEFORE the lifecycle reconcile reads the store.
     pub fn restore(&self, parent_session_id: &str) -> Option<u64> {
+        if let Some(native) = &self.native {
+            deliver_pending_resume_failures(
+                &self.engine.registry,
+                native.as_ref(),
+                parent_session_id,
+            );
+        }
         self.engine
             .restore(parent_session_id)
             .map(|record| record.pause_seq)
@@ -393,9 +407,9 @@ impl EngineRunPauseBridge {
     }
 }
 
-/// Tells the parent, once per Resume, that a Resume could not restore some participants: a UI
-/// warning naming only the failures' codes (`native.notifyResumeFailure`). Not shown while a hold
-/// is stopped, nor without a host warning channel.
+/// Tells the parent, once per Resume, that a Resume could not restore some participants: the
+/// warning is queued on the custody record until the parent returns (`pendingResumeFailureNotices`,
+/// omo 225dc01053) and then shown naming only the failures' codes (`native.notifyResumeFailure`).
 fn notify_resume_failures(
     registry: &senpi_task::pause::registry::PauseRegistry,
     native: &dyn crate::engine_run_pause::ResumeFailureNotifier,
@@ -407,31 +421,61 @@ fn notify_resume_failures(
     if failures.is_empty() {
         return;
     }
+    let mut codes: Vec<&str> = failures.iter().map(|failure| failure.code).collect();
+    codes.sort_unstable();
+    codes.dedup();
+    let count = failures.len();
+    let notice = senpi_task::pause::registry::ResumeFailureNotice {
+        pause_seq,
+        resume_id: resume_id.to_owned(),
+        text: format!(
+            "Resume could not restore {count} participant{} ({}). Check /tasks for their status.",
+            if count == 1 { "" } else { "s" },
+            codes.join(", ")
+        ),
+    };
+    if let Err(error) = registry.queue_resume_failure_notice(parent_session_id, &notice) {
+        maho_ext_api::diagnostic(&format!(
+            "run resume failure notice could not be queued: {error}"
+        ));
+        return;
+    }
+    deliver_pending_resume_failures(registry, native, parent_session_id);
+}
+
+/// Shows the Resume-failure warnings queued on the parent's custody record, once each, now that
+/// the parent is back; a hold that is still stopped says nothing (the session is held).
+fn deliver_pending_resume_failures(
+    registry: &senpi_task::pause::registry::PauseRegistry,
+    native: &dyn crate::engine_run_pause::ResumeFailureNotifier,
+    parent_session_id: &str,
+) {
+    let Ok(Some(record)) = registry.load(parent_session_id) else {
+        return;
+    };
+    if record.pending_resume_failure_notices.is_empty() {
+        return;
+    }
     if let Some(state) = native.pause_state()
         && read_engine_run_hold(&state).stopped
     {
         return;
     }
-    match registry.claim_resume_failure_notice(parent_session_id, pause_seq, resume_id) {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(error) => {
+    for notice in record.pending_resume_failure_notices {
+        if !native.notify_resume_failure(parent_session_id, &notice.text) {
+            break;
+        }
+        if let Err(error) = registry.mark_resume_failure_noticed(
+            parent_session_id,
+            notice.pause_seq,
+            &notice.resume_id,
+        ) {
             maho_ext_api::diagnostic(&format!(
-                "run resume failure notice could not be claimed: {error}"
+                "run resume failure notice could not be marked: {error}"
             ));
-            return;
+            break;
         }
     }
-    let mut codes: Vec<&str> = failures.iter().map(|failure| failure.code).collect();
-    codes.sort_unstable();
-    codes.dedup();
-    let count = failures.len();
-    let text = format!(
-        "Resume could not restore {count} participant{} ({}). Check /tasks for their status.",
-        if count == 1 { "" } else { "s" },
-        codes.join(", ")
-    );
-    let _ = native.notify_resume_failure(parent_session_id, &text);
 }
 
 fn resume_request(hold: &EngineRunHold) -> Option<ResumeRequest> {
