@@ -1623,8 +1623,8 @@
       },
       {
         "path": "references/perfection/detect.md",
-        "bytes": 4013,
-        "sha256": "525aa16cbedbf466282fd46df8dc8b649be09b5cb674edc9680d94f276f9212b",
+        "bytes": 4154,
+        "sha256": "d0c25ff35f641581ace9bb80c70fa9f8f9ec52229b795daf062c6cc335ccf9d9",
         "source": "omo@354bcf9fc4 (v5.1.52):packages/shared-skills/skills/frontend/references/perfection/detect.md (SUL-1.0)"
       },
       {
@@ -2336,9 +2336,15 @@
         "source": "omo@354bcf9fc4 (v5.1.52):packages/shared-skills/skills/frontend/scripts/detect/rules/layout/heading-rhythm.ts (SUL-1.0)"
       },
       {
+        "path": "scripts/detect/rules/layout/hover-layout-shift.ts",
+        "bytes": 14348,
+        "sha256": "a9560a349abee782b05e93b0e49ce526cca7178d8d376a36cd16fef6b425eee0",
+        "source": "omo@d6cd0295df82c4a7fa3b4c444c38058002aa6806 (v5.1.152):packages/shared-skills/skills/frontend/scripts/detect/rules/layout/hover-layout-shift.ts (SUL-1.0)"
+      },
+      {
         "path": "scripts/detect/rules/layout/index.ts",
-        "bytes": 1121,
-        "sha256": "24c425a8dd36bf0027f4fdd9ab537af1c7dbd854c337ee80782f98af95b14ac2",
+        "bytes": 1195,
+        "sha256": "01f16ea092623417cee73d1ff1a11911036b8bd9882f27650c63d3e7ebe9c892",
         "source": "omo@354bcf9fc4 (v5.1.52):packages/shared-skills/skills/frontend/scripts/detect/rules/layout/index.ts (SUL-1.0)"
       },
       {
@@ -2504,9 +2510,15 @@
         "source": "omo@354bcf9fc4 (v5.1.52):packages/shared-skills/skills/frontend/scripts/detect/rules/source/gray-on-color.ts (SUL-1.0)"
       },
       {
+        "path": "scripts/detect/rules/source/hover-layout-shift.ts",
+        "bytes": 4537,
+        "sha256": "f4e6b7f6f9b0ae08a21c317ad8bb073477a33800285063fc082c2f376bea7372",
+        "source": "omo@d6cd0295df82c4a7fa3b4c444c38058002aa6806 (v5.1.152):packages/shared-skills/skills/frontend/scripts/detect/rules/source/hover-layout-shift.ts (SUL-1.0)"
+      },
+      {
         "path": "scripts/detect/rules/source/index.ts",
-        "bytes": 1127,
-        "sha256": "9ed3b306405fbffd10e0b4ae3130bfd4653cce7b1cd965d9d0a73e2f6a9887fa",
+        "bytes": 1201,
+        "sha256": "fea1bc3e857b0d67e87cb6bb353f899ee0e75329ce1e8c5b33f770a7ece24a03",
         "source": "omo@354bcf9fc4 (v5.1.52):packages/shared-skills/skills/frontend/scripts/detect/rules/source/index.ts (SUL-1.0)"
       },
       {
@@ -9001,8 +9013,8 @@
     "invocation": "bun tools/package-native.mjs --binary <mhc> --output <install> --skill-source latest --git-bash-binary <omo-git-bash> --omowright-runtime <materialized runtime dir>; the installed tree is then exercised through the native app-server: `mhc app-server --listen stdio://` with MAHO_CODING_AGENT_DIR=<install> and JSON-RPC `skills/list` (crates/maho-server/src/app_server/skills.rs). The OMO packaged root itself (OMO_SENPI_SKILLS_ROOT -> builtin_skills_root()) is consumed by the onboarding, init-deep-advisor and skill-pointers components and by the telemetry skill_loaded event (crates/omo/components/maho-omo-telemetry/src/omo_native_tools.rs::builtin_skill_name); it has no CLI/RPC list surface of its own."
   },
   "contentBinding": {
-    "files": 969,
-    "declaredSha256": 969,
+    "files": 971,
+    "declaredSha256": 971,
     "unbound": 0,
     "mechanism": "The skills map declares each selected skill's complete file set; staging refuses a set that differs (a missing or extra file is `latest overlay is incomplete`). Every staged file is hashed into the package manifest at stage time, and every declared sha256 is checked against the overlay bytes before staging."
   }
