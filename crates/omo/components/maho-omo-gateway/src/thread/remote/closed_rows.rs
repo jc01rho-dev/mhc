@@ -2,7 +2,7 @@
 //! (`thread/remote/closed-rows.ts`; omo #14170, #14273, #14280).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use serde_json::Value;
 
@@ -322,9 +322,45 @@ impl RemoteSessionsPort for ClosedRowsPort {
     }
 }
 
+struct WrappedEntry {
+    sessions: Weak<dyn RemoteSessionsPort>,
+    wrapped: Weak<ClosedRowsPort>,
+}
+
+/// Cached [`with_closed_rows`] wrappers keyed by the wrapped sessions port, so every tool surface built
+/// over the same port shares one ledger instead of double-wrapping it.
+static WRAPPED: OnceLock<Mutex<Vec<WrappedEntry>>> = OnceLock::new();
+
 /// Wraps a [`RemoteThreadSurface`] with a [`ClosedRowsPort`] while sharing its client, aliases and `last_listed`.
 pub fn with_closed_rows(remote: Arc<RemoteThreadSurface>) -> Arc<RemoteThreadSurface> {
-    with_closed_rows_options(remote, ClosedRowsOptions::default())
+    let cache = WRAPPED.get_or_init(|| Mutex::new(Vec::new()));
+    let mut entries = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    entries.retain(|entry| entry.sessions.strong_count() > 0 && entry.wrapped.strong_count() > 0);
+    let existing = entries.iter().find_map(|entry| {
+        let sessions = entry.sessions.upgrade()?;
+        Arc::ptr_eq(&sessions, &remote.sessions).then(|| entry.wrapped.upgrade())?
+    });
+    let wrapped = match existing {
+        Some(wrapped) => wrapped,
+        None => {
+            let created = Arc::new(ClosedRowsPort::new(
+                Arc::clone(&remote.sessions),
+                ClosedRowsOptions::default(),
+            ));
+            entries.push(WrappedEntry {
+                sessions: Arc::downgrade(&remote.sessions),
+                wrapped: Arc::downgrade(&created),
+            });
+            created
+        }
+    };
+    let sessions: Arc<dyn RemoteSessionsPort> = wrapped;
+    Arc::new(RemoteThreadSurface {
+        sessions,
+        client: Arc::clone(&remote.client),
+        aliases: remote.aliases.clone(),
+        last_listed: remote.last_listed.clone(),
+    })
 }
 
 /// [`with_closed_rows`] with an explicit clock and mark bounds.
@@ -606,5 +642,35 @@ mod tests {
             states,
             vec!["ended", "idle", "idle", "idle", "idle", "ended"]
         );
+    }
+
+    #[test]
+    fn wrappers_over_the_same_sessions_port_share_closed_marks() {
+        let sessions: Arc<dyn RemoteSessionsPort> = Arc::new(StubSessions {
+            listed: Mutex::new(RemoteListing {
+                rows: vec![base_row(1000, "rk-share", "idle")],
+                incomplete: Vec::new(),
+                devices: None,
+            }),
+        });
+        let first = with_closed_rows(Arc::new(RemoteThreadSurface::new(
+            Arc::clone(&sessions),
+            Arc::new(StubClient),
+            None,
+        )));
+        let second = with_closed_rows(Arc::new(RemoteThreadSurface::new(
+            Arc::clone(&sessions),
+            Arc::new(StubClient),
+            None,
+        )));
+
+        assert!(Arc::ptr_eq(&first.sessions, &second.sessions));
+
+        let row = base_row(1000, "rk-share", "idle");
+        first.sessions.closed(&row, Some("/b/dur-1.jsonl"), None);
+
+        let rows = block_on(second.sessions.sessions(None)).expect("sessions");
+        assert_eq!(rows[0].state, "ended");
+        assert_eq!(rows[0].session_file.as_deref(), Some("/b/dur-1.jsonl"));
     }
 }
