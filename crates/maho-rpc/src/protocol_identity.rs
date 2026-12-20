@@ -251,6 +251,7 @@ mod tests {
         let profile = launch_profile_from_core(RpcLaunchProfileCore {
             extensions: vec!["b".into(), "a".into(), "a".into()],
             multi_session: true,
+            no_extensions: false,
             session_runtime: SessionRuntimeKind::Worker,
         })
         .unwrap();

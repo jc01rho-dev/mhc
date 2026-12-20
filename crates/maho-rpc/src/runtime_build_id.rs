@@ -280,6 +280,7 @@ mod tests {
         RuntimeBuildIdInput {
             extensions,
             multi_session: true,
+            no_extensions: false,
             session_runtime: Some(SessionRuntimeKind::Worker),
             source: Some(RuntimeSource {
                 flavour: RuntimeFlavour::Packaged,

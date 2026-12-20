@@ -20,6 +20,7 @@ pub struct HostDecisionClient {
     pub required_capabilities: Vec<String>,
     pub identity: EngineBuildIdentity,
     pub launch_profile: Option<RpcLaunchProfile>,
+    pub requires_no_extensions: bool,
     pub started_by_us: bool,
     pub platform: String,
 }
