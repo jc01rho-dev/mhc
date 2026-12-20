@@ -37,6 +37,8 @@ pub const RPC_ERROR_SESSION_OPEN_HERE: &str = "session_open_here";
 #[serde(rename_all = "camelCase")]
 pub struct RpcMoveOpenHereData {
     pub holders: RpcMoveOpenHereHolders,
+    /// The hosted session's id, which `release_attachment` takes: the caller names its file, so it learns nothing new.
+    pub session_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

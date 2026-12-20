@@ -530,7 +530,6 @@ impl From<&str> for MoveError {
 /// (`self` = the asking client's attachments, `other` = anyone else's).
 #[derive(Clone, Debug)]
 pub struct HostedOpenSession {
-    /// The sessions this host has open: each one's file and registry id (senpi#8900).
     pub path: String,
     pub session_id: String,
     pub self_count: u64,
@@ -1048,6 +1047,7 @@ fn closed_with_data(hosted: &[HostedOpenSession], session_path: &str) -> Result<
                     self_count: entry.self_count,
                     other: entry.other_count,
                 },
+                session_id: entry.session_id.clone(),
             };
             return Err(MoveError {
                 message: "session_open_here: session is open on this host".into(),
@@ -1091,6 +1091,7 @@ mod tests {
         assert_eq!(resp["error"], "session_open_here");
         assert_eq!(resp["errorData"]["holders"]["self"], 1);
         assert_eq!(resp["errorData"]["holders"]["other"], 0);
+        assert_eq!(resp["errorData"]["sessionId"], "sid-1");
     }
 
     #[test]
