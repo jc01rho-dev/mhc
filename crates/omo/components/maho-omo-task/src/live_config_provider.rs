@@ -35,6 +35,7 @@ pub struct LiveConfigLoad {
 pub type LoadLiveConfig = Arc<dyn Fn() -> Result<LiveConfigLoad, String> + Send + Sync>;
 pub type LiveConfigWarn = Arc<dyn Fn(&str, Value) + Send + Sync>;
 pub type LiveConfigClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+pub type OnRejectedReload = Arc<dyn Fn(&Value, &Value) -> Value + Send + Sync>;
 
 pub struct LiveConfigProviderOptions {
     pub load_config: LoadLiveConfig,
@@ -113,6 +114,16 @@ impl LiveConfigState {
 }
 
 pub fn create_live_config_provider(options: LiveConfigProviderOptions) -> ResolveOmoConfig {
+    create_live_config_provider_with_rejected_reload(
+        options,
+        Some(Arc::new(stricter_allowed_providers)),
+    )
+}
+
+pub fn create_live_config_provider_with_rejected_reload(
+    options: LiveConfigProviderOptions,
+    on_rejected_reload: Option<OnRejectedReload>,
+) -> ResolveOmoConfig {
     let LiveConfigProviderOptions {
         load_config,
         initial,
@@ -159,7 +170,10 @@ pub fn create_live_config_provider(options: LiveConfigProviderOptions) -> Resolv
                             .collect();
                         causes.sort();
                         let meta = json!({ "diagnostics": introduced });
-                        state.cached = state.last_good.clone();
+                        state.cached = match &on_rejected_reload {
+                            Some(combine) => combine(&state.last_good, &reloaded.config),
+                            None => state.last_good.clone(),
+                        };
                         state.warning_once(
                             format!("errors\u{1}{}", causes.join("\u{1}")),
                             "omo-senpi task: live config reload encountered errors; retaining last good configuration",
@@ -184,4 +198,31 @@ pub fn create_live_config_provider(options: LiveConfigProviderOptions) -> Resolv
         }
         config
     })
+}
+
+pub fn stricter_allowed_providers(last_good: &Value, rejected: &Value) -> Value {
+    let Some(reloaded) = senpi_task::allowed_providers_from_config(rejected) else {
+        return last_good.clone();
+    };
+    let allowed_providers = match senpi_task::allowed_providers_from_config(last_good) {
+        None => reloaded,
+        Some(kept) => kept
+            .into_iter()
+            .filter(|provider| reloaded.iter().any(|entry| entry == provider))
+            .collect(),
+    };
+    let Some(mut next) = last_good.as_object().cloned() else {
+        return last_good.clone();
+    };
+    let mut task = last_good
+        .get("task")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    task.insert(
+        "allowedProviders".to_string(),
+        Value::Array(allowed_providers.into_iter().map(Value::String).collect()),
+    );
+    next.insert("task".to_string(), Value::Object(task));
+    Value::Object(next)
 }

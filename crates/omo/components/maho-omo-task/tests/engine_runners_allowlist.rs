@@ -41,6 +41,14 @@ fn start_both(
     allowed_providers: Option<Vec<String>>,
     engine_refuses: bool,
 ) -> Vec<(&'static str, ManagedRunnerError, Vec<RpcRunnerSpec>)> {
+    start_both_with_model(allowed_providers, engine_refuses, None)
+}
+
+fn start_both_with_model(
+    allowed_providers: Option<Vec<String>>,
+    engine_refuses: bool,
+    model: Option<&str>,
+) -> Vec<(&'static str, ManagedRunnerError, Vec<RpcRunnerSpec>)> {
     let seen_respawn: Arc<Mutex<Vec<RpcRunnerSpec>>> = Arc::default();
     let respawn_err = build_rpc_respawn_runner(capture_options(
         allowed_providers.clone(),
@@ -54,6 +62,7 @@ fn start_both(
         prompt: "characterize".to_string(),
         parent_session_id: Some("parent".to_string()),
         root_session_id: Some("parent".to_string()),
+        model: model.map(str::to_string),
         ..RpcRunnerSpec::default()
     })
     .err()
@@ -73,6 +82,7 @@ fn start_both(
         depth: 1,
         parent_session_id: "parent".to_string(),
         root_session_id: "parent".to_string(),
+        model: model.map(str::to_string),
         ..ManagedStartSpec::default()
     })
     .err()
@@ -142,6 +152,60 @@ fn given_allowlist_on_enforcing_engine_when_process_child_starts_or_respawns_the
                 .map(|spec| spec.require_ancestry)
                 .collect::<Vec<_>>(),
             vec![true],
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn given_a_model_outside_the_list_when_a_process_child_is_spawned_or_respawned_then_it_is_refused_before_anything_spawns()
+ {
+    let unlisted = "opengateway/deepseek/deepseek-v4-pro";
+    for (path, err, seen) in
+        start_both_with_model(Some(vec!["opencodex".to_string()]), true, Some(unlisted))
+    {
+        match err {
+            ManagedRunnerError::Runner(failure) => {
+                assert_eq!(failure.kind, RunnerFailureKind::ModelUnavailable, "{path}");
+                assert!(
+                    failure.message.contains("\"opengateway\""),
+                    "{path}: {}",
+                    failure.message
+                );
+                assert!(
+                    failure.message.contains(unlisted),
+                    "{path}: {}",
+                    failure.message
+                );
+                assert!(
+                    failure.message.contains("task.allowedProviders"),
+                    "{path}: {}",
+                    failure.message
+                );
+            }
+            other => panic!("{path}: unexpected error {other:?}"),
+        }
+        assert!(seen.is_empty(), "{path}: must not reach spawn");
+    }
+}
+
+#[test]
+fn given_a_model_on_the_list_when_a_process_child_is_spawned_or_respawned_then_it_reaches_the_spawn()
+ {
+    for (path, err, seen) in start_both_with_model(
+        Some(vec!["opencodex".to_string()]),
+        true,
+        Some("opencodex/gpt-6"),
+    ) {
+        assert!(
+            err.to_string().contains("stop before spawning"),
+            "{path}: {err}"
+        );
+        assert_eq!(
+            seen.iter()
+                .map(|spec| spec.model.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("opencodex/gpt-6")],
             "{path}"
         );
     }

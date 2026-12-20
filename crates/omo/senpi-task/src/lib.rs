@@ -70,11 +70,12 @@ pub use pause::admission_barrier::{
 };
 pub use pause::ports::{RunPauseOwner, RunRef, RunRefKind};
 pub use provider_request_gate::{
-    CompactionCancellation, DELEGATION_REFUSED_ANCESTRY_UNRECORDED_ERROR,
-    DELEGATION_REFUSED_ENGINE_CANNOT_ENFORCE_ERROR, DelegationRefusedEngineCannotEnforce,
-    EngineRefusalProbe, PROVIDER_REQUEST_REFUSED_ERROR, ProviderRequestGateError,
-    ProviderRequestModel, ProviderRequestRefusedError, ancestry_unrecorded_refusal,
-    default_engine_refuses_provider_requests, refuse_child_when_engine_cannot_enforce,
-    refuse_compaction_when_engine_cannot_enforce, refuse_unlisted_provider_request,
-    refuse_unlisted_provider_request_with_probe,
+    CompactionCancellation, DAG_CHILD_UNGATED_ERROR, DELEGATION_REFUSED_ANCESTRY_UNRECORDED_ERROR,
+    DELEGATION_REFUSED_ENGINE_CANNOT_ENFORCE_ERROR, DagChildUngated,
+    DelegationRefusedEngineCannotEnforce, EngineRefusalProbe, PROVIDER_REQUEST_REFUSED_ERROR,
+    ProviderRequestGateError, ProviderRequestModel, ProviderRequestRefusedError,
+    ancestry_unrecorded_refusal, default_engine_refuses_provider_requests,
+    refuse_child_when_engine_cannot_enforce, refuse_compaction_when_engine_cannot_enforce,
+    refuse_launch_outside_allowed_providers, refuse_ungated_dag_child,
+    refuse_unlisted_provider_request, refuse_unlisted_provider_request_with_probe,
 };

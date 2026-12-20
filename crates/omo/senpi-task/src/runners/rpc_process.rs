@@ -180,6 +180,16 @@ impl RpcProcessRunner {
         if allowed.is_some() {
             spec.require_ancestry = true;
         }
+        crate::provider_request_gate::refuse_launch_outside_allowed_providers(
+            spec.model.as_deref(),
+            allowed.as_deref(),
+        )
+        .map_err(|error| RunnerFailure::new(error.failure.kind, error.failure.message))?;
+        crate::provider_request_gate::refuse_ungated_dag_child(
+            allowed.is_some() && crate::runners::rpc::spawn::is_dag_owned_child(&spec),
+            allowed.as_deref(),
+        )
+        .map_err(|error| RunnerFailure::new(error.failure.kind, error.failure.message))?;
         crate::child_model_scope::scope_rpc_spec(&mut spec, allowed.as_deref(), || {
             self.model_scope_source
                 .as_ref()

@@ -13,6 +13,7 @@ pub const DELEGATION_REFUSED_ENGINE_CANNOT_ENFORCE_ERROR: &str =
     "DelegationRefusedEngineCannotEnforce";
 pub const DELEGATION_REFUSED_ANCESTRY_UNRECORDED_ERROR: &str =
     "DelegationRefusedAncestryUnrecorded";
+pub const DAG_CHILD_UNGATED_ERROR: &str = "DagChildUngated";
 
 pub type EngineRefusalProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 
@@ -59,6 +60,20 @@ pub struct DelegationRefusedEngineCannotEnforce;
 
 impl DelegationRefusedEngineCannotEnforce {
     pub const NAME: &'static str = DELEGATION_REFUSED_ENGINE_CANNOT_ENFORCE_ERROR;
+
+    pub fn name(&self) -> &'static str {
+        Self::NAME
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "task.allowedProviders is set in omo.json, and this DAG node would run as its own process without the omo extension, so nothing could hold its provider requests to the list. It is refused; run it on the task host (task.process_runner: \"host\") or remove task.allowedProviders."
+)]
+pub struct DagChildUngated;
+
+impl DagChildUngated {
+    pub const NAME: &'static str = DAG_CHILD_UNGATED_ERROR;
 
     pub fn name(&self) -> &'static str {
         Self::NAME
@@ -170,4 +185,41 @@ pub fn refuse_compaction_when_engine_cannot_enforce(
         return None;
     }
     Some(CompactionCancellation { cancel: true })
+}
+
+pub fn refuse_launch_outside_allowed_providers(
+    model: Option<&str>,
+    allowed: Option<&[String]>,
+) -> Result<(), RunnerError> {
+    let (Some(allowed), Some(model)) = (allowed, model) else {
+        return Ok(());
+    };
+    if model.is_empty() || disallowed_provider(model, Some(allowed)).is_none() {
+        return Ok(());
+    }
+    let message = allowed_providers_refusal(model, allowed);
+    Err(RunnerError::caused_by(
+        RunnerFailureKind::ModelUnavailable,
+        message.clone(),
+        HostError {
+            message: format!("{PROVIDER_REQUEST_REFUSED_ERROR}: {message}"),
+        },
+    ))
+}
+
+pub fn refuse_ungated_dag_child(
+    dag_owned: bool,
+    allowed: Option<&[String]>,
+) -> Result<(), RunnerError> {
+    if allowed.is_none() || !dag_owned {
+        return Ok(());
+    }
+    let message = DagChildUngated.to_string();
+    Err(RunnerError::caused_by(
+        RunnerFailureKind::ModelUnavailable,
+        message.clone(),
+        HostError {
+            message: format!("{DAG_CHILD_UNGATED_ERROR}: {message}"),
+        },
+    ))
 }
