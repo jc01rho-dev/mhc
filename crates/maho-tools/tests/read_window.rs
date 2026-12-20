@@ -1,42 +1,70 @@
-use maho_tools::{definition::*, read::*, truncate::*};
+use maho_tools::{definition::*, model_only_text::model_only_text, read::*, truncate::*};
 use serde_json::json;
 use std::sync::Arc;
 
-struct FullTextFolder;
+async fn read_bytes(
+    bytes: &[u8],
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<ToolResult, ToolError> {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    std::fs::write(dir.path().join("example.txt"), bytes).expect("fixture file");
+    let tool = create_read_tool_definition(dir.path().into(), ReadToolOptions::default());
+    let mut params = json!({"path": "example.txt"});
+    if let Some(offset) = offset {
+        params["offset"] = json!(offset);
+    }
+    if let Some(limit) = limit {
+        params["limit"] = json!(limit);
+    }
+    (tool.execute)(ToolCall {
+        id: "bytes",
+        params,
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: None,
+    })
+    .await
+}
 
-impl ReadFolder for FullTextFolder {
+struct SelectedTextFolder;
+
+impl ReadFolder for SelectedTextFolder {
     fn summarize<'a>(&'a self, input: ReadSummaryInput<'a>) -> ToolFuture<'a, Option<String>> {
         Box::pin(async move {
             assert_eq!(input.offset, Some(2));
-            assert_eq!(input.limit, Some(1));
+            assert_eq!(input.limit, Some(2));
             assert!(input.truncated);
+            assert_eq!(input.text, "a".repeat(30_000));
             Ok(Some(input.text.to_owned()))
         })
     }
 }
 
 #[tokio::test]
-async fn custom_folder_can_recover_full_lossy_text_from_truncated_window() {
-    // Given invalid UTF-8 outside an oversized requested line and a trailing empty line.
+async fn custom_folder_summarizes_the_truncated_selected_text() {
+    // Given invalid UTF-8 outside a selected range whose second line overflows the byte budget.
     let dir = tempfile::tempdir().expect("fixture directory");
     let bytes = [
         b"\xff\r\n".as_slice(),
-        &vec![b'a'; DEFAULT_MAX_BYTES + 1],
-        b"\nend\n",
+        &vec![b'a'; 30_000],
+        b"\n",
+        &vec![b'b'; 30_000],
+        b"\n",
     ]
     .concat();
     std::fs::write(dir.path().join("fixture"), &bytes).expect("fixture file");
     let tool = create_read_tool_definition(
         dir.path().into(),
         ReadToolOptions {
-            folder: Some(Arc::new(FullTextFolder)),
+            folder: Some(Arc::new(SelectedTextFolder)),
             ..Default::default()
         },
     );
-    // When the custom folder chooses to return the original file as its summary.
+    // When the custom folder chooses to return the selected truncated text as its summary.
     let result = (tool.execute)(ToolCall {
         id: "folder",
-        params: json!({"path":"fixture","offset":2,"limit":1}),
+        params: json!({"path":"fixture","offset":2,"limit":2}),
         signal: AbortSignal::default(),
         on_update: None,
         context: None,
@@ -53,7 +81,7 @@ async fn custom_folder_can_recover_full_lossy_text_from_truncated_window() {
     else {
         panic!("expected a single visible summary");
     };
-    assert_eq!(text.as_str(), String::from_utf8_lossy(&bytes));
+    assert_eq!(text.as_str(), "a".repeat(30_000));
     eprintln!(
         "RP2_OWNER {}",
         serde_json::json!({"tag": "folder", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"length":text.len(),"prefix":text.get(..5),"suffix":text.get(text.len()-5..),"aCount":text.bytes().filter(|b| *b == b'a').count(),"detailsAbsent":result.details.is_none()}})
@@ -201,4 +229,191 @@ fn truncation_priority_when_partial_tail_reaches_line_cap() {
         serde_json::json!({"tag": "cap", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": result})
     );
     assert_eq!(result.content, "");
+}
+
+#[tokio::test]
+async fn selects_utf8_range_preserving_bom_crlf_and_malformed_bytes() {
+    let mut body = b"ignored\n".repeat(40_000);
+    body.extend_from_slice("\u{FEFF}한글 🚲\r\n".as_bytes());
+    body.push(0xc2);
+    body.extend_from_slice(b"\nnot selected\n");
+    let result = read_bytes(&body, Some(40_001), Some(2))
+        .await
+        .expect("range read");
+    assert_eq!(
+        result.content,
+        vec![
+            ToolContent::text("\u{FEFF}한글 🚲\r\n\u{FFFD}\n"),
+            model_only_text("[1 more lines in file. Use offset=40003 to continue.]"),
+        ]
+    );
+    assert!(result.details.is_none());
+}
+
+#[tokio::test]
+async fn preserves_empty_rows_and_multibyte_line_numbers() {
+    let bytes = "한글\n\nx\n".as_bytes();
+    let middle = read_bytes(bytes, Some(2), Some(1))
+        .await
+        .expect("empty middle line");
+    assert_eq!(
+        middle.content,
+        vec![model_only_text(
+            "[1 more lines in file. Use offset=3 to continue.]"
+        )]
+    );
+    let last = read_bytes(bytes, Some(3), None).await.expect("last line");
+    assert_eq!(last.content, vec![ToolContent::text("x\n")]);
+    let err = read_bytes(bytes, Some(4), None)
+        .await
+        .expect_err("past EOF");
+    assert!(
+        err.to_string()
+            .contains("Offset 4 is beyond end of file (3 lines total)"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn reports_first_selected_line_size_and_counts_only_selected_bytes_on_overflow() {
+    let bytes = format!("ignored\n{}\nend\nignored", "🚲".repeat(13_312));
+    let result = read_bytes(bytes.as_bytes(), Some(2), Some(2))
+        .await
+        .expect("overflow read");
+    assert_eq!(
+        result.content,
+        vec![model_only_text(
+            "[Line 2 is 52.0KB, exceeds 50.0KB limit. Use bash: sed -n '2p' example.txt | head -c 51200]"
+        )]
+    );
+    let truncation = &result.details.expect("details")["truncation"];
+    assert_eq!(truncation["totalLines"], 2);
+    assert_eq!(truncation["totalBytes"], 53_252);
+    assert_eq!(truncation["outputLines"], 0);
+    assert_eq!(truncation["outputBytes"], 0);
+    assert_eq!(truncation["truncatedBy"], "bytes");
+    assert_eq!(truncation["firstLineExceedsLimit"], true);
+}
+
+#[tokio::test]
+async fn measures_oversized_first_line_after_replacement_decoding() {
+    let mut bytes = b"skip\n".to_vec();
+    bytes.extend(std::iter::repeat_n(b'x', 51_199));
+    bytes.extend_from_slice(&[0xff, b'\n']);
+    bytes.extend_from_slice(b"last");
+    let result = read_bytes(&bytes, Some(2), None)
+        .await
+        .expect("replacement overflow");
+    let truncation = &result.details.expect("details")["truncation"];
+    assert_eq!(truncation["totalBytes"], 51_207);
+    assert_eq!(truncation["firstLineExceedsLimit"], true);
+    assert_eq!(
+        result.content,
+        vec![model_only_text(
+            "[Line 2 is 50.0KB, exceeds 50.0KB limit. Use bash: sed -n '2p' example.txt | head -c 51200]"
+        )]
+    );
+}
+
+#[tokio::test]
+async fn uses_whole_file_line_count_in_truncated_selection_and_excludes_trailing_lf_in_details() {
+    let bytes = b"x\n".repeat(2_004);
+    let whole = read_bytes(&bytes, None, None).await.expect("whole read");
+    assert_eq!(
+        whole.content.last(),
+        Some(&model_only_text(
+            "[Showing lines 1-2000 of 2004. Use offset=2001 to continue.]"
+        ))
+    );
+    let whole_trunc = &whole.details.expect("whole details")["truncation"];
+    assert_eq!(whole_trunc["totalLines"], 2_004);
+    assert_eq!(whole_trunc["totalBytes"], 4_008);
+
+    let selected = read_bytes(&bytes, Some(2), Some(2_002))
+        .await
+        .expect("selected read");
+    assert_eq!(
+        selected.content.last(),
+        Some(&model_only_text(
+            "[Showing lines 2-2001 of 2004. Use offset=2002 to continue.]"
+        ))
+    );
+    let selected_trunc = &selected.details.expect("selected details")["truncation"];
+    assert_eq!(selected_trunc["totalLines"], 2_002);
+    assert_eq!(selected_trunc["totalBytes"], 4_003);
+}
+
+#[tokio::test]
+async fn counts_decoded_replacement_bytes_at_exact_limit_and_on_single_line_clip() {
+    let start = "x".repeat(51_197);
+    let mut malformed = start.as_bytes().to_vec();
+    malformed.extend_from_slice(&[0xe2, 0x82]);
+    let literal = format!("{start}\u{FFFD}").into_bytes();
+    for line in [malformed, literal] {
+        let exact = read_bytes(&line, None, None).await.expect("exact limit");
+        assert!(exact.details.is_none());
+        assert_eq!(
+            exact.content,
+            vec![ToolContent::text(format!("{start}\u{FFFD}"))]
+        );
+
+        let mut overflow_bytes = line;
+        overflow_bytes.extend_from_slice(b"\na\nb");
+        let overflow = read_bytes(&overflow_bytes, None, None)
+            .await
+            .expect("overflow");
+        let truncation = &overflow.details.expect("details")["truncation"];
+        assert_eq!(truncation["content"], format!("{start}\u{FFFD}"));
+        assert_eq!(truncation["totalBytes"], 51_204);
+        assert_eq!(truncation["outputBytes"], 51_200);
+        assert_eq!(truncation["outputLines"], 1);
+        assert_eq!(truncation["truncatedBy"], "bytes");
+        assert_eq!(
+            overflow.content.first(),
+            Some(&ToolContent::text(format!("{start}\u{FFFD}\n")))
+        );
+    }
+}
+
+#[tokio::test]
+async fn finds_row_boundaries_across_chunk_widths_without_neighbor_leak() {
+    for width in [0usize, 1, 2, 3, 4, 63, 64, 65, 4097] {
+        let visible = "\u{000b}汉🌐\r";
+        let encoded = format!("{}\n{visible}\n\nend", "a".repeat(width));
+        let mut backing = vec![b'\n'; encoded.len() + 6];
+        backing[3..3 + encoded.len()].copy_from_slice(encoded.as_bytes());
+        let result = read_bytes(&backing[3..backing.len() - 3], Some(2), Some(1))
+            .await
+            .expect("row boundary read");
+        assert_eq!(
+            result.content,
+            vec![
+                ToolContent::text(format!("{visible}\n")),
+                model_only_text("[2 more lines in file. Use offset=3 to continue.]"),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn keeps_selected_lines_intact_when_invalid_bytes_straddle_clipping_boundary() {
+    let mut bytes = b"skip\n".to_vec();
+    bytes.extend_from_slice(&[0x80, b'\n', 0xe2, 0x82, b'\n']);
+    bytes.extend(std::iter::repeat_n(b'x', 51_200));
+    bytes.extend_from_slice(&[0xff, b'\n']);
+    bytes.extend_from_slice(b"ignore");
+    let result = read_bytes(&bytes, Some(2), Some(3))
+        .await
+        .expect("straddling invalid bytes");
+    let truncation = &result.details.expect("details")["truncation"];
+    assert_eq!(truncation["content"], "\u{FFFD}\n\u{FFFD}");
+    assert_eq!(truncation["totalLines"], 3);
+    assert_eq!(truncation["totalBytes"], 51_211);
+    assert_eq!(truncation["outputLines"], 2);
+    assert_eq!(truncation["outputBytes"], 7);
+    assert_eq!(truncation["truncatedBy"], "bytes");
+    assert_eq!(
+        result.content.first(),
+        Some(&ToolContent::text("\u{FFFD}\n\u{FFFD}\n"))
+    );
 }

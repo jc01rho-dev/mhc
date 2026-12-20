@@ -11,6 +11,59 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+struct SelectedLines<'a> {
+    selected: &'a [u8],
+    total_lines: usize,
+}
+/// Avoid a native search call per tiny row. Scan the first 64 bytes before handing long rows to the rest.
+fn next_line_feed(bytes: &[u8], start: usize) -> Option<usize> {
+    if start >= bytes.len() {
+        return None;
+    }
+    let end = start.saturating_add(64).min(bytes.len());
+    if let Some(offset) = bytes[start..end].iter().position(|&byte| byte == b'\n') {
+        return Some(start + offset);
+    }
+    if end == bytes.len() {
+        return None;
+    }
+    bytes[end..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map(|offset| end + offset)
+}
+/// Count all file lines with terminator semantics (PR #240), selecting only the requested byte range.
+/// LF cannot be part of a multibyte UTF-8 sequence.
+fn select_lines(bytes: &[u8], start_line: usize, limit: Option<usize>) -> SelectedLines<'_> {
+    let end = limit.map(|limit| start_line.saturating_add(limit));
+    let mut from = 0usize;
+    let mut to = match end {
+        Some(0) => 0,
+        _ => bytes.len(),
+    };
+    // A trailing LF terminates the last line instead of starting a phantom empty row; an empty
+    // file still has one addressable empty line.
+    let mut total_lines = 1usize;
+    let mut line_feed = next_line_feed(bytes, 0);
+    while let Some(index) = line_feed {
+        if index + 1 == bytes.len() {
+            break;
+        }
+        if total_lines == start_line {
+            from = index + 1;
+        }
+        if end == Some(total_lines) {
+            to = index;
+        }
+        total_lines += 1;
+        line_feed = next_line_feed(bytes, index + 1);
+    }
+    let selected = if from < to { &bytes[from..to] } else { &[] };
+    SelectedLines {
+        selected,
+        total_lines,
+    }
+}
 pub trait ReadOperations: Send + Sync {
     fn read_file<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, Vec<u8>>;
     fn access<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, ()>;
@@ -525,29 +578,36 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
                         is_error: None,
                     });
                 }
-                let text = String::from_utf8_lossy(&buffer);
-                // A trailing newline ends the last line instead of starting a phantom one, so
-                // "a\n" is one line and an offset at the phantom line is no longer accepted; an
-                // empty file still has the single empty line that offset 1 addresses.
-                let total_lines = text.split_terminator('\n').count().max(1);
                 let start = input.offset.unwrap_or(1).saturating_sub(1);
-                if start >= total_lines {
+                let range = (start > 0 || input.limit.is_some())
+                    .then(|| select_lines(&buffer, start, input.limit));
+                if let Some(range) = &range
+                    && start >= range.total_lines
+                {
                     return Err(ToolError::Message(format!(
-                        "Offset {} is beyond end of file ({total_lines} lines total)",
-                        input.offset.unwrap_or(1)
+                        "Offset {} is beyond end of file ({} lines total)",
+                        input.offset.unwrap_or(1),
+                        range.total_lines
                     )));
                 }
-                let end = input
-                    .limit
-                    .map_or(total_lines, |n| start.saturating_add(n).min(total_lines));
-                let count = (end < total_lines).then_some(end - start);
-                let selected = select_lines(&text, start, count);
-                let truncation = truncate_head(selected, TruncationOptions::default());
+                let selected = range.as_ref().map_or(&buffer[..], |range| range.selected);
+                let HeadResult {
+                    truncation,
+                    oversized_line_bytes,
+                } = truncate_utf8_head(selected);
+                // Both the range scan and truncation count complete lines with terminator semantics
+                // (an empty file still exposes one addressable empty line).
+                let total_file_lines = range
+                    .as_ref()
+                    .map_or_else(|| truncation.total_lines.max(1), |range| range.total_lines);
+                let end = input.limit.map_or(total_file_lines, |limit| {
+                    start.saturating_add(limit).min(total_file_lines)
+                });
                 let summary = if let Some(folder) = &options.folder {
                     folder
                         .summarize(ReadSummaryInput {
                             path: &path,
-                            text: &text,
+                            text: &truncation.content,
                             offset: input.offset,
                             limit: input.limit,
                             truncated: truncation.truncated,
@@ -560,11 +620,11 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
                 let mut notice = None;
                 let output = if let Some(summary) = summary {
                     summary
-                } else if truncation.first_line_exceeds_limit {
+                } else if let Some(oversized_line_bytes) = oversized_line_bytes {
                     notice = Some(format!(
                         "[Line {} is {}, exceeds {} limit. Use bash: sed -n '{}p' {} | head -c {}]",
                         start + 1,
-                        format_size(selected.find('\n').unwrap_or(selected.len())),
+                        format_size(oversized_line_bytes),
                         format_size(DEFAULT_MAX_BYTES),
                         start + 1,
                         input.path,
@@ -577,7 +637,7 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
                     notice = Some(format!(
                         "[Showing lines {}-{display_end} of {}{}. Use offset={} to continue.]",
                         start + 1,
-                        total_lines,
+                        total_file_lines,
                         if truncation.truncated_by.as_deref() == Some("lines") {
                             String::new()
                         } else {
@@ -588,10 +648,10 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
                     details = Some(json!({"truncation":truncation}));
                     truncation.content
                 } else {
-                    if input.limit.is_some() && end < total_lines {
+                    if input.limit.is_some() && end < total_file_lines {
                         notice = Some(format!(
                             "[{} more lines in file. Use offset={} to continue.]",
-                            total_lines - end,
+                            total_file_lines - end,
                             end + 1
                         ));
                     }
