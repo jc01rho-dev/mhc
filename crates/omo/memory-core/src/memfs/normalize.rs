@@ -267,7 +267,8 @@ fn changed_since(repo: &GitMemoryRepo, from: &str, to: &str) -> Option<Vec<Strin
         "--",
     ])
     .current_dir(&repo.dir)
-    .env("GIT_TERMINAL_PROMPT", "0");
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GIT_OPTIONAL_LOCKS", "0");
     let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;

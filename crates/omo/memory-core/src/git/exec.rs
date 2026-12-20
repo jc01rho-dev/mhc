@@ -198,6 +198,28 @@ fn with_no_fsmonitor(caller_argv: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Pins `GIT_OPTIONAL_LOCKS=0` so read-only git commands (`status`, `diff`, `diff-files`) skip
+/// opportunistic `.git/index` refreshes and cannot leave a stranded 0-byte `.git/index.lock` if
+/// killed mid-read (omo #17213); mutating commands still take required locks.
+pub fn with_no_optional_locks(
+    environment: &BTreeMap<String, String>,
+    platform: GitPlatform,
+) -> BTreeMap<String, String> {
+    let mut result = BTreeMap::new();
+    for (name, value) in environment {
+        let is_optional_locks = match platform {
+            GitPlatform::Windows => name.eq_ignore_ascii_case("GIT_OPTIONAL_LOCKS"),
+            GitPlatform::Other => name == "GIT_OPTIONAL_LOCKS",
+        };
+        if is_optional_locks {
+            continue;
+        }
+        result.insert(name.clone(), value.clone());
+    }
+    result.insert("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string());
+    result
+}
+
 impl GitExec for RuntimeGitExec {
     fn run(
         &self,
@@ -205,7 +227,11 @@ impl GitExec for RuntimeGitExec {
         options: &GitExecOptions,
     ) -> std::io::Result<GitExecResult> {
         let argv = &with_no_fsmonitor(caller_argv);
-        let err = match (self.run_command)("git", argv, options) {
+        let effective_options = GitExecOptions {
+            env: with_no_optional_locks(&options.env, self.platform),
+            ..options.clone()
+        };
+        let err = match (self.run_command)("git", argv, &effective_options) {
             Ok(result) => return Ok(result),
             Err(err) => err,
         };
@@ -214,7 +240,7 @@ impl GitExec for RuntimeGitExec {
             return Err(err);
         }
         for candidate in windows_git_candidates(options) {
-            match (self.run_command)(&candidate, argv, options) {
+            match (self.run_command)(&candidate, argv, &effective_options) {
                 Ok(result) => return Ok(result),
                 Err(fallback) if fallback.kind() == std::io::ErrorKind::NotFound => {}
                 Err(fallback) => return Err(fallback),
@@ -232,7 +258,11 @@ impl GitExec for RuntimeGitExec {
         options: &GitExecOptions,
     ) -> std::io::Result<GitExecBytesResult> {
         let argv = &with_no_fsmonitor(caller_argv);
-        let err = match run_git_command_bytes("git", argv, options) {
+        let effective_options = GitExecOptions {
+            env: with_no_optional_locks(&options.env, self.platform),
+            ..options.clone()
+        };
+        let err = match run_git_command_bytes("git", argv, &effective_options) {
             Ok(result) => return Ok(result),
             Err(err) => err,
         };
@@ -240,7 +270,7 @@ impl GitExec for RuntimeGitExec {
             return Err(err);
         }
         for candidate in windows_git_candidates(options) {
-            match run_git_command_bytes(&candidate, argv, options) {
+            match run_git_command_bytes(&candidate, argv, &effective_options) {
                 Ok(result) => return Ok(result),
                 Err(fallback) if fallback.kind() == std::io::ErrorKind::NotFound => {}
                 Err(fallback) => return Err(fallback),
@@ -323,7 +353,8 @@ fn run_git_command_raw(
 }
 
 fn environment_value(options: &GitExecOptions, name: &str) -> Option<String> {
-    let value = if options.env.is_empty() {
+    let has_caller_env = options.env.keys().any(|key| key != "GIT_OPTIONAL_LOCKS");
+    let value = if !has_caller_env {
         std::env::vars()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v)
@@ -465,7 +496,14 @@ fn spawn_and_capture(
 
     if !options.env.is_empty() {
         for (key, val) in &options.env {
-            cmd.env(key, val);
+            let is_optional_locks = if cfg!(windows) {
+                key.eq_ignore_ascii_case("GIT_OPTIONAL_LOCKS")
+            } else {
+                key == "GIT_OPTIONAL_LOCKS"
+            };
+            if !is_optional_locks {
+                cmd.env(key, val);
+            }
         }
     }
     #[cfg(windows)]
@@ -474,6 +512,7 @@ fn spawn_and_capture(
         cmd.env("Path", path_var);
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
 
     if options.stdin.is_some() {
         cmd.stdin(Stdio::piped());
