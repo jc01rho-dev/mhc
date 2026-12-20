@@ -482,11 +482,12 @@ impl GooglePerUserQuotaFlow {
         }
         let identity = self.check_id_token(body_str(&result.body, "id_token"), &session.nonce)?;
         let keyring_id = random_token(16)?;
+        // Google asks clients to cache the exchange's DPoP nonce for the next token request.
         let secrets = KeyringSecrets {
             access: access_token.unwrap_or_default().to_owned(),
             refresh: refresh_token.unwrap_or_default().to_owned(),
             dpop_key: session.dpop_key.clone(),
-            dpop_nonce: None,
+            dpop_nonce: result.nonce.clone(),
         };
         self.write_secrets(&keyring_id, &secrets).await?;
         let signed_in_at = self.now();
@@ -973,5 +974,536 @@ impl OAuthAuth for GooglePerUserQuotaOAuth {
 
     async fn to_auth(&self, credential: &OAuthCredential) -> anyhow::Result<ModelAuth> {
         self.flow.to_auth(credential).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::types::{AuthInteraction, AuthPrompt};
+    use crate::utils::abort::AbortController;
+    use async_trait::async_trait;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::watch;
+
+    const START_MS: f64 = 1_796_870_400_000.0;
+    const CLIENT_ID: &str = "fake-client-id.example.invalid";
+    const CLIENT_SECRET: &str = "fake-client-secret";
+
+    #[derive(Default)]
+    struct FakeKeyring {
+        entries: Mutex<HashMap<String, String>>,
+    }
+
+    #[async_trait]
+    impl SecretStore for FakeKeyring {
+        async fn get(&self, name: &str) -> anyhow::Result<Option<String>> {
+            Ok(self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(name)
+                .cloned())
+        }
+
+        async fn set(&self, name: &str, value: &str) -> anyhow::Result<()> {
+            self.entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(name.to_owned(), value.to_owned());
+            Ok(())
+        }
+
+        async fn delete(&self, name: &str) -> anyhow::Result<()> {
+            self.entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(name);
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct TokenReply {
+        status: u16,
+        body: Value,
+        headers: Vec<(String, String)>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedRequest {
+        params: HashMap<String, String>,
+        proof_header: Value,
+        proof_payload: Value,
+    }
+
+    enum QueuedReply {
+        Fixed(TokenReply),
+        Default { headers: Vec<(String, String)> },
+    }
+
+    struct EndpointState {
+        requests: Mutex<Vec<RecordedRequest>>,
+        replies: Mutex<VecDeque<QueuedReply>>,
+        nonce: Mutex<String>,
+        scope: Mutex<String>,
+        issued: AtomicUsize,
+    }
+
+    struct MockTokenEndpoint {
+        url: String,
+        state: Arc<EndpointState>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockTokenEndpoint {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn id_token(claims: &Value) -> String {
+        let header = base64url(br#"{"alg":"none"}"#);
+        let payload = base64url(&serde_json::to_vec(claims).expect("claims"));
+        format!("{header}.{payload}.x")
+    }
+
+    fn default_reply(state: &EndpointState, request: &RecordedRequest) -> TokenReply {
+        let issued = state.issued.fetch_add(1, Ordering::SeqCst) + 1;
+        let access = format!("access-token-{issued}");
+        if request.params.get("grant_type").map(String::as_str) == Some("refresh_token") {
+            return TokenReply {
+                status: 200,
+                body: json!({
+                    "access_token": access,
+                    "expires_in": 3599,
+                    "token_type": "Bearer",
+                }),
+                headers: Vec::new(),
+            };
+        }
+        let nonce = state
+            .nonce
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let scope = state
+            .scope
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let id_token = id_token(&json!({
+            "iss": "https://accounts.google.com",
+            "aud": CLIENT_ID,
+            "sub": "subject-1",
+            "email": "user@example.com",
+            "nonce": nonce,
+            "exp": (START_MS / 1000.0) as i64 + 3600,
+        }));
+        TokenReply {
+            status: 200,
+            body: json!({
+                "access_token": access,
+                "refresh_token": "refresh-token-secret",
+                "expires_in": 3599,
+                "scope": scope,
+                "token_type": "DPoP",
+                "id_token": id_token,
+            }),
+            headers: Vec::new(),
+        }
+    }
+
+    fn decode_json_part(part: &str) -> Option<Value> {
+        let bytes = base64url_decode(part)?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn find_header_end(buffer: &[u8]) -> Option<usize> {
+        buffer.windows(4).position(|window| window == b"\r\n\r\n")
+    }
+
+    async fn read_http_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> Option<(String, HashMap<String, String>, Vec<u8>)> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(position) = find_header_end(&buffer) {
+                break position;
+            }
+        };
+        let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+        let mut lines = head.split("\r\n");
+        let method = lines
+            .next()
+            .and_then(|line| line.split(' ').next())
+            .unwrap_or("")
+            .to_owned();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+            }
+        }
+        let length: usize = headers
+            .get("content-length")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let mut body = buffer[header_end + 4..].to_vec();
+        while body.len() < length {
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..read]);
+        }
+        Some((method, headers, body))
+    }
+
+    async fn serve_token_request(
+        mut stream: tokio::net::TcpStream,
+        state: Arc<EndpointState>,
+    ) -> std::io::Result<()> {
+        let Some((method, headers, body)) = read_http_request(&mut stream).await else {
+            return Ok(());
+        };
+        if method != "POST" {
+            return Ok(());
+        }
+        let params: HashMap<String, String> = url::form_urlencoded::parse(&body)
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        let dpop = headers.get("dpop").cloned().unwrap_or_default();
+        let parts: Vec<&str> = dpop.split('.').collect();
+        let proof_header = parts
+            .first()
+            .and_then(|part| decode_json_part(part))
+            .unwrap_or(Value::Null);
+        let proof_payload = parts
+            .get(1)
+            .and_then(|part| decode_json_part(part))
+            .unwrap_or(Value::Null);
+        let record = RecordedRequest {
+            params,
+            proof_header,
+            proof_payload,
+        };
+        state
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(record.clone());
+        let queued = state
+            .replies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front();
+        let reply = match queued {
+            Some(QueuedReply::Fixed(reply)) => reply,
+            Some(QueuedReply::Default { headers }) => {
+                let mut reply = default_reply(&state, &record);
+                reply.headers.extend(headers);
+                reply
+            }
+            None => default_reply(&state, &record),
+        };
+        let body = reply.body.to_string();
+        let mut response = format!(
+            "HTTP/1.1 {} Token endpoint\r\ncontent-type: application/json\r\n",
+            reply.status
+        );
+        for (name, value) in &reply.headers {
+            response.push_str(&format!("{name}: {value}\r\n"));
+        }
+        response.push_str(&format!(
+            "content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        stream.write_all(response.as_bytes()).await?;
+        let _ = stream.shutdown().await;
+        Ok(())
+    }
+
+    impl MockTokenEndpoint {
+        async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind token endpoint");
+            let port = listener.local_addr().expect("address").port();
+            let state = Arc::new(EndpointState {
+                requests: Mutex::new(Vec::new()),
+                replies: Mutex::new(VecDeque::new()),
+                nonce: Mutex::new(String::new()),
+                scope: Mutex::new(GOOGLE_PER_USER_QUOTA_SCOPES.to_owned()),
+                issued: AtomicUsize::new(0),
+            });
+            let driver = state.clone();
+            let task = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let state = driver.clone();
+                    tokio::spawn(async move {
+                        let _ = serve_token_request(stream, state).await;
+                    });
+                }
+            });
+            Self {
+                url: format!("http://127.0.0.1:{port}/token"),
+                state,
+                task,
+            }
+        }
+
+        fn push_fixed(&self, status: u16, body: Value, headers: &[(&str, &str)]) {
+            self.state
+                .replies
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push_back(QueuedReply::Fixed(TokenReply {
+                    status,
+                    body,
+                    headers: headers
+                        .iter()
+                        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                        .collect(),
+                }));
+        }
+
+        fn push_default(&self, headers: &[(&str, &str)]) {
+            self.state
+                .replies
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push_back(QueuedReply::Default {
+                    headers: headers
+                        .iter()
+                        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                        .collect(),
+                });
+        }
+
+        fn set_nonce(&self, nonce: &str) {
+            *self
+                .state
+                .nonce
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = nonce.to_owned();
+        }
+
+        fn requests(&self) -> Vec<RecordedRequest> {
+            self.state
+                .requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    struct DriveInteraction {
+        signal: AbortSignal,
+        events: Mutex<Vec<AuthEvent>>,
+        auth_url_changed: watch::Sender<Option<String>>,
+    }
+
+    impl DriveInteraction {
+        fn new() -> Arc<Self> {
+            let (auth_url_changed, _) = watch::channel::<Option<String>>(None);
+            Arc::new(Self {
+                signal: AbortController::new().signal(),
+                events: Mutex::new(Vec::new()),
+                auth_url_changed,
+            })
+        }
+
+        fn auth_url_signal(&self) -> watch::Receiver<Option<String>> {
+            self.auth_url_changed.subscribe()
+        }
+    }
+
+    #[async_trait]
+    impl AuthInteraction for DriveInteraction {
+        fn signal(&self) -> Option<AbortSignal> {
+            Some(self.signal.clone())
+        }
+
+        async fn prompt(&self, prompt: AuthPrompt) -> anyhow::Result<String> {
+            if let Some(signal) = prompt.signal {
+                signal.cancelled().await;
+            }
+            anyhow::bail!("closed")
+        }
+
+        fn notify(&self, event: AuthEvent) {
+            if let AuthEvent::AuthUrl { url, .. } = &event {
+                let _ = self.auth_url_changed.send_replace(Some(url.clone()));
+            }
+            self.events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(event);
+        }
+    }
+
+    struct TestFlow {
+        token: MockTokenEndpoint,
+        oauth: Arc<dyn OAuthAuth>,
+    }
+
+    async fn test_flow() -> TestFlow {
+        let token = MockTokenEndpoint::start().await;
+        let keyring = Arc::new(FakeKeyring::default());
+        let clock = Arc::new(AtomicU64::new(START_MS as u64));
+        let clock_for_now = clock.clone();
+        let oauth = create_google_per_user_quota_oauth(GooglePerUserQuotaOAuthOptions {
+            client: GooglePerUserQuotaClient {
+                client_id: CLIENT_ID.to_owned(),
+                client_secret: CLIENT_SECRET.to_owned(),
+            },
+            secret_store: keyring,
+            endpoints: GooglePerUserQuotaEndpoints {
+                authorize_url: "https://accounts.example.invalid/auth".to_owned(),
+                token_url: token.url.clone(),
+            },
+            now: Some(Arc::new(move || {
+                clock_for_now.load(Ordering::SeqCst) as f64
+            })),
+        });
+        TestFlow { token, oauth }
+    }
+
+    async fn callback_get(authorize: &url::Url, params: &[(&str, &str)]) -> u16 {
+        let redirect_uri = authorize
+            .query_pairs()
+            .find(|(key, _)| key.as_ref() == "redirect_uri")
+            .map(|(_, value)| value.into_owned())
+            .expect("redirect_uri");
+        let mut url = url::Url::parse(&redirect_uri).expect("redirect url");
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (key, value) in params {
+                pairs.append_pair(key, value);
+            }
+        }
+        let host = url.host_str().unwrap_or("127.0.0.1").to_owned();
+        let port = url.port().unwrap_or(80);
+        let mut stream = tokio::net::TcpStream::connect((host.as_str(), port))
+            .await
+            .expect("connect callback");
+        let target = format!("{}?{}", url.path(), url.query().unwrap_or_default());
+        let request =
+            format!("GET {target} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write callback request");
+        let mut response = Vec::new();
+        let _ = stream.read_to_end(&mut response).await;
+        String::from_utf8_lossy(&response)
+            .lines()
+            .next()
+            .and_then(|line| line.split(' ').nth(1))
+            .and_then(|status| status.parse().ok())
+            .unwrap_or(0)
+    }
+
+    async fn sign_in(flow: &TestFlow) -> OAuthCredential {
+        let interaction = DriveInteraction::new();
+        let provider_interaction =
+            ProviderAuthInteraction::new(interaction.signal.clone(), interaction.clone());
+        let mut auth_url_signal = interaction.auth_url_signal();
+        let login = flow.oauth.login(&provider_interaction);
+        tokio::pin!(login);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let raw_url = tokio::select! {
+                changed = auth_url_signal.changed() => {
+                    changed.expect("auth url watch");
+                    auth_url_signal.borrow().clone().expect("auth url")
+                }
+                result = &mut login => {
+                    match result {
+                        Ok(_) => panic!("sign-in completed before the auth URL"),
+                        Err(error) => panic!("sign-in failed before the auth URL: {error}"),
+                    }
+                }
+            };
+            let authorize = url::Url::parse(&raw_url).expect("authorize url");
+            let nonce = authorize
+                .query_pairs()
+                .find(|(key, _)| key.as_ref() == "nonce")
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_default();
+            flow.token.set_nonce(&nonce);
+            let state = authorize
+                .query_pairs()
+                .find(|(key, _)| key.as_ref() == "state")
+                .map(|(_, value)| value.into_owned())
+                .expect("state");
+            let status =
+                callback_get(&authorize, &[("code", "auth-code-1"), ("state", &state)]).await;
+            assert_eq!(status, 200);
+            login.await.expect("sign in")
+        })
+        .await
+        .expect("bounded sign in")
+    }
+
+    #[tokio::test]
+    async fn sends_the_nonce_from_a_successful_exchange_with_the_first_refresh() {
+        let flow = test_flow().await;
+        flow.token.push_default(&[("DPoP-Nonce", "exchange-nonce")]);
+        let credential = sign_in(&flow).await;
+        flow.oauth
+            .refresh(&credential, &AbortController::new().signal())
+            .await
+            .expect("refresh");
+        let requests = flow.token.requests();
+        assert_eq!(requests.len(), 2);
+        let refresh = requests.last().expect("refresh request");
+        assert_eq!(
+            refresh.params.get("grant_type").map(String::as_str),
+            Some("refresh_token")
+        );
+        assert_eq!(
+            refresh.proof_header.get("alg").and_then(Value::as_str),
+            Some("ES256")
+        );
+        assert_eq!(
+            refresh.proof_payload.get("nonce").and_then(Value::as_str),
+            Some("exchange-nonce")
+        );
+    }
+
+    #[tokio::test]
+    async fn sends_the_exchange_challenge_nonce_with_the_first_refresh() {
+        let flow = test_flow().await;
+        flow.token.push_fixed(
+            400,
+            json!({ "error": "use_dpop_nonce" }),
+            &[("DPoP-Nonce", "challenge-nonce")],
+        );
+        flow.token.push_default(&[("DPoP-Nonce", "exchange-nonce")]);
+        let credential = sign_in(&flow).await;
+        flow.oauth
+            .refresh(&credential, &AbortController::new().signal())
+            .await
+            .expect("refresh");
+        let requests = flow.token.requests();
+        assert_eq!(requests.len(), 3);
+        let refresh = requests.last().expect("refresh request");
+        assert_eq!(
+            refresh.params.get("grant_type").map(String::as_str),
+            Some("refresh_token")
+        );
+        assert_eq!(
+            refresh.proof_payload.get("nonce").and_then(Value::as_str),
+            Some("exchange-nonce")
+        );
     }
 }
