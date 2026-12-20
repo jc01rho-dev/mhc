@@ -12124,6 +12124,32 @@ fn stream_request_settings_fill_unpinned_timeouts_retries_and_service_tier() {
     assert_eq!(pinned.stream.request.timeout_ms, Some(5));
 }
 
+// senpi#8850 sdk.ts streamFn: an in-memory session (one that keeps no transcript) asks
+// subprocess-backed providers to keep no session record either; a persisted session does not.
+#[test]
+fn an_in_memory_session_marks_every_request_ephemeral_and_a_persisted_one_does_not() {
+    let model = test_model();
+    let transient = test_session();
+    let mut options = maho_ai::types::SimpleStreamOptions::default();
+    transient
+        .apply_stream_request_settings(&model, &mut options)
+        .expect("valid settings");
+    assert_eq!(
+        options.stream.extra.get("ephemeralSession"),
+        Some(&serde_json::json!(true))
+    );
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let persisted =
+        test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
+    let mut durable = maho_ai::types::SimpleStreamOptions::default();
+    persisted
+        .apply_stream_request_settings(&model, &mut durable)
+        .expect("valid settings");
+    assert_eq!(durable.stream.extra.get("ephemeralSession"), None);
+}
+
 #[test]
 fn declared_provider_request_policy_owns_the_transport_retry_budget() {
     let session = test_session();

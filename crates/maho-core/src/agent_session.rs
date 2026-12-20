@@ -21534,6 +21534,14 @@ impl AgentSession {
         if options.stream.session_id.is_none() {
             options.stream.session_id = Some(self.session_id());
         }
+        // senpi#8850 sdk.ts streamFn: a session that keeps no transcript asks subprocess-backed
+        // providers to keep none either.
+        if !self.with_session_manager(|manager| manager.is_persisted()) {
+            options
+                .stream
+                .extra
+                .insert("ephemeralSession".into(), serde_json::json!(true));
+        }
         // senpi sdk.ts streamFn: every model request runs in the session cwd, overriding the
         // caller's, so subprocess-backed lanes start there.
         options.stream.request.cwd = Some(self.cwd());

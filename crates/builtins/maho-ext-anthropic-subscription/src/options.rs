@@ -127,7 +127,19 @@ pub fn build_query_configuration(input: QueryOptionsInput<'_>) -> anyhow::Result
     };
     let tool_less = input.stream_options["toolChoice"] == "none";
     let empty_tools = input.context["tools"].as_array().is_none_or(Vec::is_empty);
-    let mut options = tool_options(input.settings, tool_less, empty_tools, input.tools);
+    // senpi#8850: a session that keeps no transcript leaves no Claude Code session record either.
+    let ephemeral = input
+        .stream_options
+        .get("ephemeralSession")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut options = tool_options(
+        input.settings,
+        tool_less,
+        empty_tools,
+        input.tools,
+        ephemeral,
+    );
     options.extend(thinking_options(
         input.model,
         input.stream_options["reasoning"].as_str(),
@@ -218,6 +230,7 @@ pub fn tool_options(
     tool_less: bool,
     empty_tools: bool,
     tools: Option<&[String]>,
+    ephemeral: bool,
 ) -> Map<String, Value> {
     let mut options = Map::new();
     let selected = if tool_less || empty_tools {
@@ -240,12 +253,6 @@ pub fn tool_options(
     if tool_less {
         options.insert("maxTurns".into(), json!(1));
     }
-    // senpi#8850: a session that keeps no transcript leaves no Claude Code session record either.
-    let ephemeral = input
-        .stream_options
-        .get("ephemeralSession")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
     if ephemeral {
         options.insert("persistSession".into(), json!(false));
     }
@@ -573,14 +580,27 @@ mod tests {
             &Value::Null,
             &Default::default(),
         );
-        let options = tool_options(&settings, true, false, None);
+        let options = tool_options(&settings, true, false, None, false);
         assert_eq!(options["tools"], json!([]));
         assert_eq!(options["maxTurns"], 1);
         assert_eq!(options["extraArgs"], json!({"strict-mcp-config":null}));
-        let options = tool_options(&settings, false, true, None);
+        let options = tool_options(&settings, false, true, None, false);
         assert_eq!(options["tools"], json!([]));
         assert!(!options.contains_key("maxTurns"));
         assert!(!options.contains_key("extraArgs"));
+    }
+    #[test]
+    fn ephemeral_sessions_persist_no_claude_code_session_record() {
+        let settings = crate::settings::load(&json!({}), &Value::Null, &Default::default());
+        let options = tool_options(&settings, true, false, None, true);
+        assert_eq!(options["persistSession"], json!(false));
+        assert_eq!(
+            options["extraArgs"],
+            json!({"strict-mcp-config":null,"no-session-persistence":null})
+        );
+        let durable = tool_options(&settings, true, false, None, false);
+        assert!(!durable.contains_key("persistSession"));
+        assert_eq!(durable["extraArgs"], json!({"strict-mcp-config":null}));
     }
     #[test]
     fn lifts_claude_code_mcp_description_cap_and_respects_host_override() {
