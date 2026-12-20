@@ -5,8 +5,7 @@
 //! claimants yield one winner and a live claim is never moved or removed.
 
 use std::{
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -18,7 +17,8 @@ use memory_core::support::sha256::sha256_hex;
 use serde_json::{Value, json};
 
 use crate::state::{
-    ONBOARDING_MARKER, is_onboarding_completion_recorded, read_onboarding_completed_at,
+    ONBOARDING_MARKER, create_exclusive, is_onboarding_completion_recorded, publish_exclusive,
+    read_onboarding_completed_at,
 };
 
 /// A claim written before claims recorded their owner cannot be probed; past this age it is abandoned.
@@ -98,11 +98,11 @@ pub fn claim_onboarding_owned(state_dir: &Path, seams: &ClaimOwnerSeams) -> bool
         "nonce": uuid::Uuid::new_v4().to_string(),
     })
     .to_string();
-    if write_exclusive(&marker, &record) {
+    if publish_exclusive(&marker, record.as_bytes()).is_ok() {
         return true;
     }
     let Some(held) = read_raw(&marker) else {
-        return write_exclusive(&marker, &record);
+        return publish_exclusive(&marker, record.as_bytes()).is_ok();
     };
     if claim_holder_live(&held, seams) {
         return false;
@@ -111,17 +111,7 @@ pub fn claim_onboarding_owned(state_dir: &Path, seams: &ClaimOwnerSeams) -> bool
 }
 
 fn write_exclusive(path: &Path, content: &str) -> bool {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-        .open(path)
-        .and_then(|mut file| file.write_all(content.as_bytes()))
-        .is_ok()
+    create_exclusive(path, content.as_bytes()).is_ok()
 }
 
 fn sibling(marker: &Path, suffix: &str) -> PathBuf {
@@ -343,5 +333,69 @@ mod tests {
             Some("2026-01-01T00:00:00.000Z")
         );
         assert!(!claim_onboarding_owned(dir.path(), &seams(1, &[1])));
+    }
+
+    #[test]
+    fn a_claimant_dying_mid_write_leaves_no_marker() {
+        // given a write that dies after the file was created but before its content landed
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(ONBOARDING_MARKER);
+        fn die(_: &mut fs::File, _: &[u8]) -> std::io::Result<()> {
+            panic!("process died mid-write");
+        }
+        let crashed = std::panic::catch_unwind(|| {
+            crate::state::publish_exclusive_with(
+                &path,
+                br#"{"claimedAt":"2026-01-01T00:00:00.000Z","version":2}"#,
+                die,
+            )
+        });
+        assert!(crashed.is_err());
+        // then no marker exists, so onboarding neither reads as completed nor blocks a new claim
+        assert!(!path.exists());
+        let seams = seams(2, &[2]);
+        let before = read_onboarding_state(dir.path(), &seams);
+        assert!(before.completed_at.is_none() && !before.in_progress);
+        // and a later claim writes a complete marker
+        assert!(claim_onboarding_owned(dir.path(), &seams));
+        let after = read_onboarding_state(dir.path(), &seams);
+        assert!(after.completed_at.is_none() && after.in_progress);
+    }
+
+    #[test]
+    fn a_lock_left_by_a_dead_claimant_does_not_block_takeover() {
+        // The fork reclaims a dead claimant's takeover lock through the owner record chain instead
+        // of expiring it by mtime: a live holder still blocks, a dead holder is stepped over.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker_path = dir.path().join(ONBOARDING_MARKER);
+        let marker = json!({
+            "claimedAt": "2026-01-01T00:00:00.000Z",
+            "version": 2,
+            "owner": {"pid": 1, "processStart": null},
+            "nonce": "gone",
+        })
+        .to_string();
+        fs::write(&marker_path, &marker).expect("marker");
+        let digest = sha256_hex(marker.as_bytes());
+        let lock = sibling(&marker_path, &format!(".takeover.{}", &digest[..32]));
+        let holder = |pid: u32| {
+            json!({
+                "claimedAt": "2026-01-01T00:00:00.000Z",
+                "version": 2,
+                "owner": {"pid": pid, "processStart": null},
+                "nonce": "stale",
+            })
+            .to_string()
+        };
+        // when the lock's claimant is live, the takeover waits for its holder
+        fs::write(&lock, holder(10)).expect("live lock");
+        assert!(!claim_onboarding_owned(dir.path(), &seams(11, &[10, 11])));
+        // when the lock's claimant is dead, the takeover steps over it and wins
+        fs::write(&lock, holder(5)).expect("dead lock");
+        let mine = seams(11, &[11]);
+        assert!(claim_onboarding_owned(dir.path(), &mine));
+        assert!(read_onboarding_state(dir.path(), &mine).in_progress);
+        let raw = read_raw(&marker_path).expect("marker");
+        assert!(raw.contains("\"pid\":11"));
     }
 }
