@@ -13,7 +13,13 @@ pub enum SessionRuntimeKind {
 pub struct RpcLaunchProfileCore {
     pub extensions: Vec<String>,
     pub multi_session: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_extensions: bool,
     pub session_runtime: SessionRuntimeKind,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -84,11 +90,16 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
             "worker" => SessionRuntimeKind::Worker,
             _ => return None,
         };
+        let no_extensions = core
+            .get("no_extensions")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         Some(RpcLaunchProfile {
             profile_id,
             core: RpcLaunchProfileCore {
                 extensions,
                 multi_session,
+                no_extensions,
                 session_runtime,
             },
         })

@@ -25,6 +25,7 @@ pub struct HostLifecyclePolicyInput {
 pub struct HostLaunchSpec {
     pub session_runtime: String,
     pub extensions: Vec<String>,
+    pub no_extensions: bool,
     pub tunables: HostLifecyclePolicyInput,
     pub env: BTreeMap<String, String>,
 }
@@ -41,6 +42,7 @@ pub struct HostLaunchSpecCore {
     pub session_runtime: String,
     pub multi_session: bool,
     pub extensions: Vec<String>,
+    pub no_extensions: bool,
 }
 impl HostLaunchSpec {
     pub fn core(&self) -> HostLaunchSpecCore {
@@ -48,6 +50,7 @@ impl HostLaunchSpec {
             session_runtime: self.session_runtime.clone(),
             multi_session: true,
             extensions: self.extensions.clone(),
+            no_extensions: self.no_extensions,
         }
     }
 }
@@ -108,6 +111,16 @@ pub fn parse_host_launch_spec(text: &str) -> Result<HostLaunchSpec, HostLaunchSp
                 "core.extensions must be an array of strings",
             )
         })?;
+    let no_extensions = match core.get("no_extensions") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(refusal(
+                "launch_spec_invalid",
+                "core.no_extensions must be a boolean",
+            ));
+        }
+    };
     let mut tunables = HostLifecyclePolicyInput::default();
     if let Some(fields) = object.get("tunables").and_then(Value::as_object) {
         tunables.idle_exit_ms = fields
@@ -135,6 +148,7 @@ pub fn parse_host_launch_spec(text: &str) -> Result<HostLaunchSpec, HostLaunchSp
     Ok(HostLaunchSpec {
         session_runtime: runtime.into(),
         extensions,
+        no_extensions,
         tunables,
         env,
     })
@@ -244,6 +258,9 @@ pub fn load_host_launch_spec(
         }
         host_args.push("--extension".into());
         host_args.push(real.to_string_lossy().into_owned());
+    }
+    if spec.no_extensions {
+        host_args.push("--no-extensions".into());
     }
     Ok(ResolvedHostLaunchSpec {
         host_args,
@@ -379,7 +396,8 @@ mod core_tests {
             HostLaunchSpecCore {
                 session_runtime: "worker".into(),
                 multi_session: true,
-                extensions: vec!["a".into()]
+                extensions: vec!["a".into()],
+                no_extensions: false
             }
         );
         assert_eq!(

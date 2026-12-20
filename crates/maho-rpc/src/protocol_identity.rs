@@ -38,6 +38,7 @@ pub fn host_launch_profile(
     cwd: &str,
 ) -> Result<RpcLaunchProfile, serde_json::Error> {
     let mut extensions = Vec::new();
+    let mut no_extensions = false;
     let mut multi_session = false;
     let mut session_runtime = None;
     let mut listen: Option<&str> = None;
@@ -80,6 +81,9 @@ pub fn host_launch_profile(
                 index += 2;
                 continue;
             }
+            "--no-extensions" => {
+                no_extensions = true;
+            }
             _ => {}
         }
         index += 1;
@@ -95,6 +99,7 @@ pub fn host_launch_profile(
     launch_profile_from_core(RpcLaunchProfileCore {
         extensions,
         multi_session,
+        no_extensions,
         session_runtime,
     })
 }

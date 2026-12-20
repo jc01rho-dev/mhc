@@ -168,11 +168,17 @@ impl HostEnsureRefusedError {
 
 fn covers(candidate: Option<&RpcLaunchProfile>, running: Option<&RpcLaunchProfile>) -> bool {
     match (candidate, running) {
-        (Some(candidate), Some(running)) => running
-            .core
-            .extensions
-            .iter()
-            .all(|extension| candidate.core.extensions.contains(extension)),
+        (Some(candidate), Some(running)) => {
+            // A candidate without discovery loads less than a running host with it, whatever their lists say.
+            if candidate.core.no_extensions && !running.core.no_extensions {
+                return false;
+            }
+            running
+                .core
+                .extensions
+                .iter()
+                .all(|extension| candidate.core.extensions.contains(extension))
+        }
         _ => false,
     }
 }
@@ -346,6 +352,7 @@ mod tests {
             core: RpcLaunchProfileCore {
                 extensions: extensions.iter().map(|v| (*v).into()).collect(),
                 multi_session: true,
+                no_extensions: false,
                 session_runtime: SessionRuntimeKind::InProcess,
             },
         }

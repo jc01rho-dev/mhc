@@ -40,6 +40,7 @@ pub struct RuntimeBuildIdInput {
     pub extensions: Vec<String>,
     pub multi_session: bool,
     pub session_runtime: Option<SessionRuntimeKind>,
+    pub no_extensions: bool,
     /// Defaults to the runtime this process was loaded from.
     pub source: Option<RuntimeSource>,
     pub platform: Option<String>,
@@ -56,6 +57,7 @@ impl RuntimeBuildIdInput {
             extensions: profile.extensions.clone(),
             multi_session: profile.multi_session,
             session_runtime: Some(profile.session_runtime),
+            no_extensions: profile.no_extensions,
             ..Self::default()
         }
     }
@@ -113,6 +115,8 @@ struct ManifestProfile {
     multi_session: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_runtime: Option<SessionRuntimeKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    no_extensions: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -169,6 +173,7 @@ fn compute_runtime_build_id_with_clock(
         plugins,
         profile: ManifestProfile {
             multi_session: input.multi_session,
+            no_extensions: input.no_extensions.then_some(true),
             session_runtime: input.session_runtime,
         },
     };
