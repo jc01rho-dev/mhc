@@ -1102,6 +1102,17 @@ pub struct RetirementAdmission {
     consuming: bool,
 }
 
+impl std::fmt::Debug for RetirementAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RetirementAdmission")
+            .field("has_lock", &self.lock.is_some())
+            .field("has_turn", &self.turn.is_some())
+            .field("has_recorded", &self.recorded.is_some())
+            .field("consuming", &self.consuming)
+            .finish()
+    }
+}
+
 impl RetirementAdmission {
     /// `explicit` (an `open_session` with `reopenRetired: true`) admits a retired session and consumes the marker
     /// on success; ordinary opens of a retired session are refused `session_retired`.
