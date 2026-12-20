@@ -797,7 +797,8 @@ pub fn mark_openai_remote_replay_boundary(
             ..replay_boundary_conversion_options(model)
         },
         &provenance,
-    );
+    )
+    .expect("convert sealed responses replay messages");
     let mut expected_ordinals = Vec::new();
     let mut expected_items = Vec::new();
     let mut integrity = std::collections::BTreeMap::new();
@@ -1222,7 +1223,8 @@ mod replay_boundary_tests {
                     .map(|provider| (*provider).to_owned())
                     .collect(),
                 &ConvertResponsesMessagesOptions::default(),
-            ),
+            )
+            .expect("convert responses messages"),
         );
         assert!(input.iter().any(|item| item["type"] == "custom_tool_call"));
         let payload = json!({"model":"m","input":input,"stream":true});

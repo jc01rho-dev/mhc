@@ -3576,6 +3576,31 @@ async fn held_input_is_prepared_but_not_consumed_before_settlement() {
 }
 
 #[tokio::test]
+async fn held_input_restores_audio_and_video_blocks() {
+    let session = test_session();
+    let media = json!([
+        {"type":"audio","data":"AQID","mimeType":"audio/wav"},
+        {"type":"video","data":"BAUG","mimeType":"video/mp4"}
+    ]);
+    session
+        .hold_input(json!({"inputId":"held-media","revision":0,"text":"inspect","media":media}))
+        .expect("hold");
+    let (messages, ids) = session.take_held_input_messages().await.expect("prepare");
+    assert_eq!(ids, ["held-media"]);
+    assert_eq!(messages.len(), 1);
+    let message = session_message_to_value(&messages[0]).expect("message");
+    assert_eq!(message["content"][0]["text"], "inspect");
+    assert_eq!(
+        message["content"][1],
+        json!({"type":"audio","data":"AQID","mimeType":"audio/wav"})
+    );
+    assert_eq!(
+        message["content"][2],
+        json!({"type":"video","data":"BAUG","mimeType":"video/mp4"})
+    );
+}
+
+#[tokio::test]
 async fn before_prompt_messages_land_before_the_prompt_and_others_append() {
     let session = test_session();
     let custom = |custom_type: &str| {
@@ -6504,6 +6529,57 @@ async fn extension_user_message_details_are_delivered_on_the_user_message() {
         .expect("bounded delivery")
         .expect("delivered message");
     assert_eq!(delivered, Some(details));
+}
+
+#[tokio::test]
+async fn extension_user_message_delivers_audio_and_video() {
+    use maho_ext_api::ExtensionActions;
+    let session = test_session();
+    let provider =
+        maho_ai::providers::faux::faux_provider(Default::default()).expect("valid faux provider");
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::Agent(maho_agent::types::AgentEvent::MessageStart {
+            message, ..
+        }) = event
+            && message.role() == "user"
+        {
+            let _ = sender.send(serde_json::to_value(message).expect("user message"));
+        }
+    }));
+    SessionExtensionActions(Arc::downgrade(&session.inner))
+        .send_user_message(
+            maho_ext_api::UserMessageContent::Blocks(vec![
+                maho_ext_api::ToolContent::text("inspect"),
+                maho_ext_api::ToolContent::Audio {
+                    data: "AQID".into(),
+                    mime_type: "audio/wav".into(),
+                },
+                maho_ext_api::ToolContent::Video {
+                    data: "BAUG".into(),
+                    mime_type: "video/mp4".into(),
+                },
+            ]),
+            Default::default(),
+        )
+        .unwrap();
+    let message = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("user message arrives")
+        .expect("event channel");
+    assert_eq!(
+        message["content"],
+        serde_json::json!([
+            {"type":"text","text":"inspect"},
+            {"type":"audio","data":"AQID","mimeType":"audio/wav"},
+            {"type":"video","data":"BAUG","mimeType":"video/mp4"}
+        ])
+    );
 }
 
 #[test]
@@ -10972,6 +11048,14 @@ async fn rejected_startup_images_survive_one_later_provider_turn() {
                         data: "aW1hZ2Uy".into(),
                         mime_type: "image/jpeg".into(),
                     },
+                    maho_ext_api::ToolContent::Audio {
+                        data: "AQID".into(),
+                        mime_type: "audio/wav".into(),
+                    },
+                    maho_ext_api::ToolContent::Video {
+                        data: "BAUG".into(),
+                        mime_type: "video/mp4".into(),
+                    },
                 ]),
                 Default::default(),
             )
@@ -11019,6 +11103,14 @@ async fn rejected_startup_images_survive_one_later_provider_turn() {
     assert_eq!(value["content"][2]["data"], "aW1hZ2Uy");
     assert_eq!(value["content"][1]["mimeType"], "image/png");
     assert_eq!(value["content"][2]["mimeType"], "image/jpeg");
+    assert_eq!(
+        value["content"][3],
+        serde_json::json!({"type":"audio","data":"AQID","mimeType":"audio/wav"})
+    );
+    assert_eq!(
+        value["content"][4],
+        serde_json::json!({"type":"video","data":"BAUG","mimeType":"video/mp4"})
+    );
     assert!(!session.agent.has_queued_messages());
     assert_eq!(
         session.get_last_assistant_text().as_deref(),
@@ -20689,7 +20781,8 @@ async fn equal_window_switch_accounts_for_smaller_usable_context() {
     session.agent.set_messages(vec![make_user_message(
         &"x".repeat((available * 4 - 8_000) as usize),
         None,
-        None,, None
+        None,
+        None,
     )]);
     let mut model = test_model();
     model.id = "same-window-larger-output".to_owned();
@@ -23286,6 +23379,7 @@ async fn a_queued_prompt_keeps_its_client_message_id() {
     session.queue_expanded_input(
         "hello".to_string(),
         None,
+        Vec::new(),
         StreamingBehavior::FollowUp,
         None,
         Some(InputSource::Interactive),
@@ -23346,6 +23440,7 @@ fn an_out_of_order_image_only_input_removes_its_own_queue_record() {
         session.queue_expanded_input(
             String::new(),
             Some(vec![image(data)]),
+            Vec::new(),
             StreamingBehavior::Steer,
             None,
             Some(InputSource::Interactive),
@@ -23389,6 +23484,7 @@ fn a_text_input_still_leaves_by_text_without_a_client_id() {
         session.queue_expanded_input(
             text.to_string(),
             None,
+            Vec::new(),
             StreamingBehavior::FollowUp,
             None,
             Some(InputSource::Interactive),
@@ -23430,6 +23526,7 @@ async fn an_image_only_input_leaves_by_client_message_id_when_the_message_was_re
     session.queue_expanded_input(
         String::new(),
         Some(vec![image.clone()]),
+        Vec::new(),
         StreamingBehavior::Steer,
         None,
         Some(InputSource::Interactive),
@@ -23476,6 +23573,7 @@ fn a_client_message_id_the_session_never_queued_removes_nothing() {
     session.queue_expanded_input(
         "queued".to_string(),
         None,
+        Vec::new(),
         StreamingBehavior::Steer,
         None,
         Some(InputSource::Interactive),
@@ -23503,6 +23601,7 @@ async fn an_image_only_removal_keeps_the_text_mirror_consistent() {
                 data: data.to_owned(),
                 mime_type: "image/png".to_owned(),
             }]),
+            Vec::new(),
             StreamingBehavior::Steer,
             None,
             Some(InputSource::Interactive),
@@ -23541,6 +23640,7 @@ fn a_client_message_id_removes_the_matching_record_not_the_first_same_text() {
         session.queue_expanded_input(
             text.to_string(),
             None,
+            Vec::new(),
             StreamingBehavior::FollowUp,
             None,
             Some(InputSource::Interactive),
@@ -23590,6 +23690,7 @@ fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
         session.queue_expanded_input(
             text.to_string(),
             None,
+            Vec::new(),
             StreamingBehavior::FollowUp,
             None,
             Some(InputSource::Extension),
@@ -23600,6 +23701,7 @@ fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
     session.queue_expanded_input(
         "answer".to_string(),
         None,
+        Vec::new(),
         StreamingBehavior::FollowUp,
         None,
         Some(InputSource::Extension),
@@ -23642,6 +23744,7 @@ fn consecutive_ahead_inputs_keep_distinct_sortable_orders() {
         session.queue_expanded_input(
             text.to_string(),
             None,
+            Vec::new(),
             StreamingBehavior::FollowUp,
             None,
             Some(InputSource::Extension),
@@ -23674,6 +23777,7 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
         session.queue_expanded_input(
             "same".to_string(),
             None,
+            Vec::new(),
             StreamingBehavior::FollowUp,
             None,
             Some(InputSource::Interactive),
@@ -23689,6 +23793,7 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
     session.queue_expanded_input(
         "only".to_string(),
         None,
+        Vec::new(),
         StreamingBehavior::FollowUp,
         None,
         Some(InputSource::Interactive),

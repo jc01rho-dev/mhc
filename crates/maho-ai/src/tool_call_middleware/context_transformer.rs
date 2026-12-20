@@ -226,7 +226,10 @@ fn transform_assistant_message(
                 let text = protocol.format_tool_call(&tool_call.name, &tool_call.arguments);
                 ContentBlock::text(text)
             }
-            ContentBlock::Image(_) | ContentBlock::ProviderNative(_) => block.clone(),
+            ContentBlock::Image(_)
+            | ContentBlock::Audio(_)
+            | ContentBlock::Video(_)
+            | ContentBlock::ProviderNative(_) => block.clone(),
         })
         .collect();
 
@@ -240,9 +243,9 @@ fn tool_result_contents(message: &ToolResultMessage) -> Vec<ToolResultContent> {
     message
         .content
         .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text(text) => Some(ToolResultContent::Text(text.clone())),
-            ContentBlock::Image(image) => Some(ToolResultContent::Image(image.clone())),
+        .filter_map(|block| match crate::utils::text::text_or_image(block) {
+            ContentBlock::Text(text) => Some(ToolResultContent::Text(text)),
+            ContentBlock::Image(image) => Some(ToolResultContent::Image(image)),
             _ => None,
         })
         .collect()

@@ -281,6 +281,14 @@ pub fn mapped_guarded_result(
                 data: block["data"].as_str().unwrap_or("").into(),
                 mime_type: block["mimeType"].as_str().unwrap_or("").into(),
             },
+            Some("audio") => ToolContent::Audio {
+                data: block["data"].as_str().unwrap_or("").into(),
+                mime_type: block["mimeType"].as_str().unwrap_or("").into(),
+            },
+            Some("video") => ToolContent::Video {
+                data: block["data"].as_str().unwrap_or("").into(),
+                mime_type: block["mimeType"].as_str().unwrap_or("").into(),
+            },
             _ => ToolContent::text(block.to_string()),
         })
         .collect::<Vec<_>>();
@@ -289,6 +297,8 @@ pub fn mapped_guarded_result(
         .map(|block| match block {
             ToolContent::Text { text, .. } => text.clone(),
             ToolContent::Image { mime_type, .. } => format!("[{mime_type} image]"),
+            ToolContent::Audio { mime_type, .. } => format!("[{mime_type} audio]"),
+            ToolContent::Video { mime_type, .. } => format!("[{mime_type} video]"),
         })
         .collect::<Vec<_>>()
         .join(" ");

@@ -10,71 +10,22 @@ use crate::utils::replay_header::describe_replay_text;
 const NON_VISION_USER_IMAGE_PLACEHOLDER: &str = "(image omitted: model does not support images)";
 const NON_VISION_TOOL_IMAGE_PLACEHOLDER: &str =
     "(tool image omitted: model does not support images)";
-const NO_VIDEO_USER_PLACEHOLDER: &str = "(video omitted: model does not support video input)";
-const NO_VIDEO_TOOL_PLACEHOLDER: &str = "(tool video omitted: model does not support video input)";
-
-fn replace_media_with_placeholder(
-    content: &[ContentBlock],
-    placeholder: &str,
-    matches: impl Fn(&ContentBlock) -> bool,
-) -> Vec<ContentBlock> {
-    if !content
-        .iter()
-        .any(|block| block.type_name() == "image" && matches(block))
-    {
-        return content.to_vec();
-    }
-    let mut result: Vec<ContentBlock> = Vec::with_capacity(content.len());
-    let mut previous_was_placeholder = false;
-
-    for block in content {
-        if block.type_name() == "image" && matches(block) {
-            if !previous_was_placeholder {
-                result.push(ContentBlock::text(placeholder));
-            }
-            previous_was_placeholder = true;
-            continue;
-        }
-
-        result.push(block.clone());
-        previous_was_placeholder =
-            matches!(block, ContentBlock::Text(text) if text.text == placeholder);
-    }
-
-    result
-}
-
-fn replace_images_with_placeholder(
-    content: &[ContentBlock],
-    placeholder: &str,
-) -> Vec<ContentBlock> {
-    let mut result: Vec<ContentBlock> = Vec::with_capacity(content.len());
-    let mut previous_was_placeholder = false;
-
-    for block in content {
-        if block.type_name() == "image" {
-            if !previous_was_placeholder {
-                result.push(ContentBlock::text(placeholder));
-            }
-            previous_was_placeholder = true;
-            continue;
-        }
-
-        result.push(block.clone());
-        previous_was_placeholder =
-            matches!(block, ContentBlock::Text(text) if text.text == placeholder);
-    }
-
-    result
-}
-
-fn is_video_block(block: &ContentBlock) -> bool {
-    matches!(block, ContentBlock::Image(image) if is_video_mime_type(&image.mime_type))
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImageDowngradeOptions {
     pub image_description_tool: Option<String>,
+}
+
+/// The media kind a block carries on the wire. Older transcripts stored video bytes in image
+/// blocks (`video/*` mime type), so those still count as video.
+fn media_kind(block: &ContentBlock) -> Option<&'static str> {
+    match block {
+        ContentBlock::Image(image) if is_video_mime_type(&image.mime_type) => Some("video"),
+        ContentBlock::Image(_) => Some("image"),
+        ContentBlock::Audio(_) => Some("audio"),
+        ContentBlock::Video(_) => Some("video"),
+        _ => None,
+    }
 }
 
 pub fn downgrade_unsupported_images(
@@ -83,11 +34,6 @@ pub fn downgrade_unsupported_images(
     options: &ImageDowngradeOptions,
 ) -> Vec<Message> {
     use crate::types::InputModality;
-    let supports_images = model.input.contains(&InputModality::Image);
-    let supports_video = model.input.contains(&InputModality::Video);
-    if supports_images && supports_video {
-        return messages.to_vec();
-    }
     let tool = options
         .image_description_tool
         .as_deref()
@@ -105,6 +51,39 @@ pub fn downgrade_unsupported_images(
         None => std::borrow::Cow::Borrowed(NON_VISION_TOOL_IMAGE_PLACEHOLDER),
     };
 
+    let downgrade = |content: &[ContentBlock], is_tool: bool| -> Vec<ContentBlock> {
+        let mut result: Vec<ContentBlock> = Vec::with_capacity(content.len());
+        for block in content {
+            let kind = media_kind(block);
+            let supported = match kind {
+                None => true,
+                Some("image") => model.input.contains(&InputModality::Image),
+                Some("audio") => model.input.contains(&InputModality::Audio),
+                Some("video") => model.input.contains(&InputModality::Video),
+                Some(_) => true,
+            };
+            if supported {
+                result.push(block.clone());
+                continue;
+            }
+            let placeholder = match kind {
+                Some("image") if is_tool => tool_image_placeholder.to_string(),
+                Some("image") => user_image_placeholder.to_string(),
+                Some(kind) => format!(
+                    "({}{kind} omitted: model does not support {kind} input)",
+                    if is_tool { "tool " } else { "" }
+                ),
+                None => unreachable!("unsupported media always has a kind"),
+            };
+            let is_duplicate =
+                matches!(result.last(), Some(ContentBlock::Text(text)) if text.text == placeholder);
+            if !is_duplicate {
+                result.push(ContentBlock::text(placeholder));
+            }
+        }
+        result
+    };
+
     messages
         .iter()
         .map(|msg| match msg {
@@ -112,35 +91,13 @@ pub fn downgrade_unsupported_images(
                 let UserContent::Blocks(blocks) = &user.content else {
                     return msg.clone();
                 };
-                let mut content = blocks.clone();
-                if !supports_video {
-                    content = replace_media_with_placeholder(
-                        &content,
-                        NO_VIDEO_USER_PLACEHOLDER,
-                        is_video_block,
-                    );
-                }
-                if !supports_images {
-                    content = replace_images_with_placeholder(&content, &user_image_placeholder);
-                }
                 let mut user = user.clone();
-                user.content = UserContent::Blocks(content);
+                user.content = UserContent::Blocks(downgrade(blocks, false));
                 Message::User(user)
             }
             Message::ToolResult(result) => {
-                let mut content = result.content.clone();
-                if !supports_video {
-                    content = replace_media_with_placeholder(
-                        &content,
-                        NO_VIDEO_TOOL_PLACEHOLDER,
-                        is_video_block,
-                    );
-                }
-                if !supports_images {
-                    content = replace_images_with_placeholder(&content, &tool_image_placeholder);
-                }
                 let mut result = result.clone();
-                result.content = content;
+                result.content = downgrade(&result.content, true);
                 Message::ToolResult(result)
             }
             other => other.clone(),
@@ -648,13 +605,31 @@ mod tests {
         assert_eq!(blocks[1], ContentBlock::text("after"));
     }
 
+    fn video_block() -> ContentBlock {
+        ContentBlock::Image(ImageContent {
+            data: "AAAA".into(),
+            mime_type: "video/mp4".into(),
+        })
+    }
+
+    fn first_class_video_block() -> ContentBlock {
+        ContentBlock::Video(crate::types::VideoContent {
+            data: "AAAA".into(),
+            mime_type: "video/mp4".into(),
+        })
+    }
+
+    fn audio_block() -> ContentBlock {
+        ContentBlock::Audio(crate::types::AudioContent {
+            data: "CCCC".into(),
+            mime_type: "audio/wav".into(),
+        })
+    }
+
     #[test]
     fn video_placeholder_precedes_the_image_placeholder() {
         let messages = vec![Message::User(crate::types::UserMessage {
-            content: UserContent::Blocks(vec![ContentBlock::Image(ImageContent {
-                data: "AA==".into(),
-                mime_type: "video/mp4".into(),
-            })]),
+            content: UserContent::Blocks(vec![video_block()]),
             timestamp: 0,
             client_message_id: None,
             details: None,
@@ -672,7 +647,117 @@ mod tests {
             panic!("blocks")
         };
         assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0], ContentBlock::text(NO_VIDEO_USER_PLACEHOLDER));
+        assert_eq!(
+            blocks[0],
+            ContentBlock::text("(video omitted: model does not support video input)")
+        );
+    }
+
+    #[test]
+    fn keeps_only_supported_media_in_mixed_user_and_tool_content() {
+        // senpi #8834: each modality is independent, including tool-result replay.
+        let content = || {
+            vec![
+                audio_block(),
+                first_class_video_block(),
+                ContentBlock::Image(ImageContent {
+                    data: "BBBB".into(),
+                    mime_type: "image/png".into(),
+                }),
+            ]
+        };
+        let messages = vec![
+            Message::User(crate::types::UserMessage {
+                content: UserContent::Blocks(content()),
+                timestamp: 1,
+                client_message_id: None,
+                details: None,
+            }),
+            Message::ToolResult(ToolResultMessage {
+                nested_calls: None,
+                tool_call_id: "a".into(),
+                tool_name: "read".into(),
+                content: content(),
+                details: None,
+                usage: None,
+                added_tool_names: None,
+                is_error: false,
+                timestamp: 2,
+            }),
+        ];
+
+        let audio_only = transform_messages(
+            &messages,
+            &model_with_input(vec![InputModality::Text, InputModality::Audio]),
+            None,
+            &TransformMessagesOptions::default(),
+        );
+        let Message::User(user) = &audio_only[0] else {
+            panic!("user")
+        };
+        let UserContent::Blocks(blocks) = &user.content else {
+            panic!("blocks")
+        };
+        assert_eq!(
+            blocks,
+            &[
+                audio_block(),
+                ContentBlock::text("(video omitted: model does not support video input)"),
+                ContentBlock::text("(image omitted: model does not support images)"),
+            ]
+        );
+
+        let video_image = transform_messages(
+            &messages,
+            &model_with_input(vec![
+                InputModality::Text,
+                InputModality::Video,
+                InputModality::Image,
+            ]),
+            None,
+            &TransformMessagesOptions::default(),
+        );
+        let Message::ToolResult(tool) = &video_image[1] else {
+            panic!("tool result")
+        };
+        assert_eq!(
+            tool.content,
+            vec![
+                ContentBlock::text("(tool audio omitted: model does not support audio input)"),
+                first_class_video_block(),
+                ContentBlock::Image(ImageContent {
+                    data: "BBBB".into(),
+                    mime_type: "image/png".into(),
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn preserves_first_class_video_blocks_for_video_models() {
+        let messages = vec![Message::User(crate::types::UserMessage {
+            content: UserContent::Blocks(vec![first_class_video_block()]),
+            timestamp: 1,
+            client_message_id: None,
+            details: None,
+        })];
+        let transformed = transform_messages(
+            &messages,
+            &model_with_input(vec![
+                InputModality::Text,
+                InputModality::Image,
+                InputModality::Video,
+            ]),
+            None,
+            &TransformMessagesOptions::default(),
+        );
+        let Message::User(user) = &transformed[0] else {
+            panic!("user")
+        };
+        let UserContent::Blocks(blocks) = &user.content else {
+            panic!("blocks")
+        };
+        assert_eq!(blocks, &[first_class_video_block()]);
     }
 
     #[test]

@@ -70,6 +70,20 @@ fn read_cursor_blob(store: &BlobStore, blob_id: &[u8]) -> Vec<u8> {
         .unwrap_or_else(|| panic!("Cursor blob not found"))
 }
 
+/// Upstream maps user and tool-result blocks through `textOrImage` before every Cursor
+/// conversion, so audio and video become their omitted placeholder text.
+fn text_or_image_content(content: &crate::types::UserContent) -> crate::types::UserContent {
+    match content {
+        crate::types::UserContent::Text(text) => crate::types::UserContent::Text(text.clone()),
+        crate::types::UserContent::Blocks(blocks) => crate::types::UserContent::Blocks(
+            blocks
+                .iter()
+                .map(crate::utils::text::text_or_image)
+                .collect(),
+        ),
+    }
+}
+
 pub fn tool_result_to_text(result: &ToolResultMessage) -> String {
     result
         .content
@@ -77,6 +91,8 @@ pub fn tool_result_to_text(result: &ToolResultMessage) -> String {
         .map(|item| match item {
             ContentBlock::Text(text) => text.text.clone(),
             ContentBlock::Image(image) => format!("[{} image]", image.mime_type),
+            ContentBlock::Audio(audio) => format!("[{} image]", audio.mime_type),
+            ContentBlock::Video(video) => format!("[{} image]", video.mime_type),
             ContentBlock::Thinking(_)
             | ContentBlock::ToolCall(_)
             | ContentBlock::ProviderNative(_) => "[undefined image]".to_owned(),
@@ -93,8 +109,9 @@ fn extract_user_message_text(message: &Message) -> String {
         crate::types::UserContent::Text(text) => text.trim().to_owned(),
         crate::types::UserContent::Blocks(blocks) => blocks
             .iter()
+            .map(crate::utils::text::text_or_image)
             .filter_map(|block| match block {
-                ContentBlock::Text(text) => Some(text.text.as_str()),
+                ContentBlock::Text(text) => Some(text.text),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -120,7 +137,7 @@ fn build_cursor_root_prompt_content(content: &crate::types::UserContent) -> Vec<
         }
         crate::types::UserContent::Blocks(blocks) => {
             let mut parts = Vec::new();
-            for block in blocks {
+            for block in blocks.iter().map(crate::utils::text::text_or_image) {
                 match block {
                     ContentBlock::Text(text) => {
                         let text = text.text.trim();
@@ -133,9 +150,7 @@ fn build_cursor_root_prompt_content(content: &crate::types::UserContent) -> Vec<
                         "image": format!("data:{};base64,{}", image.mime_type, image.data),
                         "mediaType": image.mime_type,
                     })),
-                    ContentBlock::Thinking(_)
-                    | ContentBlock::ToolCall(_)
-                    | ContentBlock::ProviderNative(_) => {
+                    _ => {
                         parts.push(json!({
                             "type": "image",
                             "image": "data:undefined;base64,undefined",
@@ -163,8 +178,8 @@ fn cursor_user_content_key(content: &crate::types::UserContent) -> String {
                     index += 1;
                 }
             };
-            for block in blocks {
-                match block {
+            for block in blocks.iter().map(crate::utils::text::text_or_image) {
+                match &block {
                     ContentBlock::Text(text) => {
                         feed("text");
                         feed(&text.text);
@@ -174,9 +189,7 @@ fn cursor_user_content_key(content: &crate::types::UserContent) -> String {
                         feed(&image.mime_type);
                         feed(&image.data);
                     }
-                    ContentBlock::Thinking(_)
-                    | ContentBlock::ToolCall(_)
-                    | ContentBlock::ProviderNative(_) => {
+                    _ => {
                         feed("imageundefinedundefined");
                     }
                 }
@@ -201,9 +214,7 @@ fn build_cursor_assistant_content(message: &AssistantMessage) -> Vec<Value> {
                 "toolName": call.name,
                 "args": call.arguments,
             })),
-            ContentBlock::Thinking(_)
-            | ContentBlock::Image(_)
-            | ContentBlock::ProviderNative(_) => {}
+            _ => {}
         }
     }
     content
@@ -326,7 +337,8 @@ fn create_cursor_mcp_result(result: &ToolResultMessage) -> McpToolResult {
     let content = result
         .content
         .iter()
-        .map(|item| match item {
+        .map(crate::utils::text::text_or_image)
+        .map(|item| match &item {
             ContentBlock::Image(image) => McpToolResultContentItem {
                 content: Some(
                     super::r#gen::agent_pb::mcp_tool_result_content_item::Content::Image(
@@ -348,6 +360,8 @@ fn create_cursor_mcp_result(result: &ToolResultMessage) -> McpToolResult {
                 ),
             },
             ContentBlock::Thinking(_)
+            | ContentBlock::Audio(_)
+            | ContentBlock::Video(_)
             | ContentBlock::ToolCall(_)
             | ContentBlock::ProviderNative(_) => McpToolResultContentItem {
                 content: Some(
@@ -443,13 +457,14 @@ fn build_conversation_turns(
             continue;
         }
 
+        let user_content = text_or_image_content(&user.content);
         let user_message = create_cursor_user_message(
-            &user.content,
+            &user_content,
             &user_text,
             deterministic_uuid(&format!(
                 "u:{}:{}",
                 turns.len(),
-                cursor_user_content_key(&user.content)
+                cursor_user_content_key(&user_content)
             )),
         );
         let user_message_blob_id = store_cursor_blob(store, user_message.encode_to_vec());
@@ -478,7 +493,10 @@ fn build_conversation_turns(
                                 call,
                                 tool_results.get(&call.id).copied(),
                             )?,
-                            ContentBlock::Image(_) | ContentBlock::ProviderNative(_) => continue,
+                            ContentBlock::Image(_)
+                            | ContentBlock::Audio(_)
+                            | ContentBlock::Video(_)
+                            | ContentBlock::ProviderNative(_) => continue,
                         };
                         step_blob_ids.push(store_cursor_blob(store, step.encode_to_vec()));
                     }

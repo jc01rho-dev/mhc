@@ -32,7 +32,9 @@ fn texts(content: &[ToolContent]) -> Vec<&str> {
         .iter()
         .filter_map(|item| match item {
             ToolContent::Text { text, .. } => Some(text.as_str()),
-            ToolContent::Image { .. } => None,
+            ToolContent::Image { .. } | ToolContent::Audio { .. } | ToolContent::Video { .. } => {
+                None
+            }
         })
         .collect()
 }

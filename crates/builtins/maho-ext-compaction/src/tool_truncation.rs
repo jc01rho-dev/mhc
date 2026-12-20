@@ -28,7 +28,9 @@ fn total_tokens(results: &[ToolResult]) -> usize {
         .flat_map(|result| &result.content)
         .map(|block| match block {
             ToolContent::Text { text, .. } => approximate_tokens(text),
-            ToolContent::Image { data, .. } => approximate_tokens(data),
+            ToolContent::Image { data, .. }
+            | ToolContent::Audio { data, .. }
+            | ToolContent::Video { data, .. } => approximate_tokens(data),
         })
         .sum()
 }

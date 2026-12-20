@@ -57,6 +57,8 @@ pub mod model_switch_legacy_replay;
 pub mod openai_completions;
 #[path = "openai_responses.rs"]
 pub mod openai_responses;
+#[path = "openai_responses_media.rs"]
+pub mod openai_responses_media;
 #[path = "provider_async_hooks.rs"]
 pub mod provider_async_hooks;
 #[path = "quoted_replay_transcript.rs"]
