@@ -407,6 +407,7 @@ mod tests {
             updated_at: Some("2026-11-02T00:00:00.000Z".into()),
             thread_id: "d-1".into(),
             error_note: None,
+            host_unanswered: false,
             endpoint: None,
             surface: None,
             alive: true,

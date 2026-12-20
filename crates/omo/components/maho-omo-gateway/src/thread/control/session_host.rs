@@ -81,6 +81,7 @@ mod tests {
             kind: Some("worker".into()),
             archived: true,
             dormant: false,
+            busy_turn: false,
             activity: Some("running".into()),
             error_code: Some("auth".into()),
             turn_id: Some("t-1".into()),

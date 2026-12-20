@@ -326,6 +326,7 @@ where
         kind: Some("interactive".into()),
         archived: false,
         dormant: false,
+        busy_turn: true,
         activity: Some("running".into()),
         error_code: None,
         turn_id: None,
@@ -514,6 +515,7 @@ mod tests {
         assert_eq!(session.kind.as_deref(), Some("interactive"));
         assert!(!session.archived);
         assert!(!session.dormant);
+        assert!(session.busy_turn);
         assert_eq!(session.activity.as_deref(), Some("running"));
         assert_eq!(session.error_code, None);
         assert_eq!(session.turn_id, None);

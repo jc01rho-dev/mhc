@@ -206,6 +206,16 @@ pub enum ThreadReadSource {
     SessionJsonl,
 }
 
+/// Why a read fell back to the file: the host's turn is busy, its host stopped answering, or the caller asked for a
+/// file cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadFileReadReason {
+    HostBusy,
+    HostNotAnswering,
+    FileCursor,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadTranscriptItem {
     pub seq: i64,
@@ -290,6 +300,9 @@ pub struct ThreadReadOk {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
     pub source: ThreadReadSource,
+    /// Why this read came from the file rather than the live host, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ThreadFileReadReason>,
     /// The approval mode the live session runs in (FAP's preset in use, #15931), for a thread on this device; absent
     /// on a file read, a read of another device's thread, or when the engine says none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -649,5 +662,40 @@ mod tests {
             serde_json::to_value(ThreadInterruptBackground::NotSupported).unwrap_or_default(),
             serde_json::json!({ "status": "not_supported" })
         );
+    }
+
+    #[test]
+    fn a_file_read_reason_names_why_and_is_omitted_when_none() {
+        let cases = [
+            (ThreadFileReadReason::HostBusy, "host_busy"),
+            (ThreadFileReadReason::HostNotAnswering, "host_not_answering"),
+            (ThreadFileReadReason::FileCursor, "file_cursor"),
+        ];
+        for (reason, expected) in cases {
+            assert_eq!(
+                serde_json::to_value(reason).unwrap_or_default(),
+                serde_json::json!(expected)
+            );
+        }
+        let read = ThreadReadOk {
+            thread: "t-1".into(),
+            link: thread_link("t-1", "Build"),
+            items: Vec::new(),
+            truncated: false,
+            next_cursor: None,
+            source: ThreadReadSource::SessionJsonl,
+            reason: None,
+            permission_preset: None,
+            source_incomplete: None,
+            error_note: None,
+            device: None,
+            queued_turns: None,
+            queued_turns_error: None,
+            created_by: None,
+            metadata: None,
+            parentage_error: None,
+        };
+        let json = serde_json::to_value(&read).unwrap_or_default();
+        assert!(json.get("reason").is_none());
     }
 }
