@@ -161,6 +161,14 @@ pub trait SessionControl: Send + Sync {
     /// level the active model cannot run.
     fn set_thinking_level(&self, level: String) -> BoxFuture<ControlResult<()>>;
     fn get_messages(&self) -> BoxFuture<ControlResult<Vec<Value>>>;
+    /// One page of the session's newest entries, sent by its holder (`paged_reader.rs`, #14047).
+    /// `Unsupported`: the holder pages nothing, and the read takes the whole transcript (`get_messages`).
+    fn read_entry_page(
+        &self,
+        _read: crate::thread::paged_reader::EntryRead,
+    ) -> BoxFuture<ControlResult<crate::thread::local_entry_page::LocalEntryPageOutcome>> {
+        Box::pin(async { Ok(crate::thread::local_entry_page::LocalEntryPageOutcome::Unsupported) })
+    }
     /// Whether a turn is in flight: the listing's activity, else the engine's own `get_state`.
     fn running(&self) -> BoxFuture<ControlResult<bool>>;
     /// senpi `set_session_archived`: the archived flag in the session file, nothing else; refuses `unsupported` when
