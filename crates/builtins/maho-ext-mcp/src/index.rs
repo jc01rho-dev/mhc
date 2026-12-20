@@ -472,122 +472,144 @@ pub fn register_mcp_lifecycle_with_tool_search(
             let instructions = before_instructions.clone();
             let latest = before_latest.clone();
             Box::pin(async move {
-                let ExtensionEvent::BeforeAgentStart(event) = event else {
-                    return Ok(EventResult::None);
-                };
-                // Like upstream, prompt preparation does not wait for connects the startup race
-                // backgrounded: their deferred registration publishes the tools for the next provider
-                // request and their instructions join the next turn's prompt.
-                let session_id = ctx.session_manager.session_id().to_owned();
-                // The session_start attach runs in the background; wait for its outcome. The wait is
-                // bounded like the fork's deferred waits. A timeout or failure is propagated here; the
-                // detached attach task keeps running (only session shutdown aborts it), so a later turn
-                // awaits the same outcome instead of the turn re-attaching.
-                let attach_rx = latest
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                if let Some(rx) = attach_rx {
-                    let outcome: Result<(), String> = match tokio::time::timeout(
-                        std::time::Duration::from_millis(
-                            crate::startup_race::MCP_ATTACH_SETTLE_TIMEOUT_MS,
-                        ),
-                        wait_for_attach(rx),
-                    )
-                    .await
-                    {
-                        Ok(inner) => inner,
-                        Err(_) => Err("MCP attach timed out".to_string()),
+                // The error fallback logs after the attach/turn future consumes ctx; keep the log dir.
+                let agent_dir = ctx.agent_dir.clone();
+                // index.ts `onBeforeAgentStart`: an error (a failed attach or skill attach included)
+                // is reported to the MCP log and the turn goes on without the MCP block; a failed
+                // attach is not retried, every later turn re-awaits the same rejected outcome.
+                let prepared: Result<EventResult, ExtensionFailure> = async move {
+                    let ExtensionEvent::BeforeAgentStart(event) = event else {
+                        return Ok(EventResult::None);
                     };
-                    outcome.map_err(ExtensionFailure::new)?;
-                }
-                if !event.preview && !event.system_prompt_options.skills.is_empty() {
-                    let skills = event
-                        .system_prompt_options
-                        .skills
-                        .iter()
-                        .map(|skill| crate::skills::SkillLike {
-                            name: skill.name.clone(),
-                            file_path: skill.file_path.clone().into(),
-                            base_dir: skill.base_dir.clone().into(),
-                            scope: Some(
-                                match skill.source_info.scope {
-                                    maho_ext_api::SourceScope::Project => "project",
-                                    _ => "user",
-                                }
-                                .into(),
+                    // Like upstream, prompt preparation does not wait for connects the startup race
+                    // backgrounded: their deferred registration publishes the tools for the next provider
+                    // request and their instructions join the next turn's prompt.
+                    let session_id = ctx.session_manager.session_id().to_owned();
+                    // The session_start attach runs in the background; wait for its outcome. The wait is
+                    // bounded like the fork's deferred waits. A timeout or failure is propagated here; the
+                    // detached attach task keeps running (only session shutdown aborts it), so a later turn
+                    // awaits the same outcome instead of the turn re-attaching.
+                    let attach_rx = latest
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if let Some(rx) = attach_rx {
+                        let outcome: Result<(), String> = match tokio::time::timeout(
+                            std::time::Duration::from_millis(
+                                crate::startup_race::MCP_ATTACH_SETTLE_TIMEOUT_MS,
                             ),
-                            provenance: skill.provenance.as_ref().map(|provenance| {
-                                crate::skills::SkillProvenance {
-                                    kind: provenance.kind.clone(),
-                                    selected_root: provenance.selected_root.clone().into(),
-                                    project_root: provenance.project_root.clone().map(Into::into),
-                                }
-                            }),
-                            allowed_set: skill.allowed_set.as_ref().map(|allowed| {
-                                crate::skills::SkillAllowedSet {
-                                    roots: allowed
-                                        .roots
-                                        .iter()
-                                        .map(|path| std::path::PathBuf::from(path.as_str()))
-                                        .collect(),
-                                    files: allowed
-                                        .files
-                                        .iter()
-                                        .map(|path| std::path::PathBuf::from(path.as_str()))
-                                        .collect(),
-                                    digest: allowed.digest.clone(),
-                                }
-                            }),
-                        })
-                        .collect::<Vec<_>>();
-                    // Upstream `skillReveal.startTurn(contextKey(ctx), skills)`: this scope's turn now lists
-                    // these skills, so a later read of one of their files can recognize it.
-                    let declarations = reveal.start_turn(ctx.session_manager.session_id(), &skills);
-                    let mut warnings = declarations.warnings.clone();
-                    if !declarations.servers.is_empty() {
-                        warnings.extend(
+                            wait_for_attach(rx),
+                        )
+                        .await
+                        {
+                            Ok(inner) => inner,
+                            Err(_) => Err("MCP attach timed out".to_string()),
+                        };
+                        outcome.map_err(ExtensionFailure::new)?;
+                    }
+                    if !event.preview && !event.system_prompt_options.skills.is_empty() {
+                        let skills = event
+                            .system_prompt_options
+                            .skills
+                            .iter()
+                            .map(|skill| crate::skills::SkillLike {
+                                name: skill.name.clone(),
+                                file_path: skill.file_path.clone().into(),
+                                base_dir: skill.base_dir.clone().into(),
+                                scope: Some(
+                                    match skill.source_info.scope {
+                                        maho_ext_api::SourceScope::Project => "project",
+                                        _ => "user",
+                                    }
+                                    .into(),
+                                ),
+                                provenance: skill.provenance.as_ref().map(|provenance| {
+                                    crate::skills::SkillProvenance {
+                                        kind: provenance.kind.clone(),
+                                        selected_root: provenance.selected_root.clone().into(),
+                                        project_root: provenance
+                                            .project_root
+                                            .clone()
+                                            .map(Into::into),
+                                    }
+                                }),
+                                allowed_set: skill.allowed_set.as_ref().map(|allowed| {
+                                    crate::skills::SkillAllowedSet {
+                                        roots: allowed
+                                            .roots
+                                            .iter()
+                                            .map(|path| std::path::PathBuf::from(path.as_str()))
+                                            .collect(),
+                                        files: allowed
+                                            .files
+                                            .iter()
+                                            .map(|path| std::path::PathBuf::from(path.as_str()))
+                                            .collect(),
+                                        digest: allowed.digest.clone(),
+                                    }
+                                }),
+                            })
+                            .collect::<Vec<_>>();
+                        // Upstream `skillReveal.startTurn(contextKey(ctx), skills)`: this scope's turn now lists
+                        // these skills, so a later read of one of their files can recognize it.
+                        let declarations =
+                            reveal.start_turn(ctx.session_manager.session_id(), &skills);
+                        let mut warnings = declarations.warnings.clone();
+                        if !declarations.servers.is_empty() {
+                            warnings.extend(
+                                service
+                                    .lock()
+                                    .await
+                                    .attach_skill_mcp_servers(&declarations)
+                                    .await
+                                    .map_err(|error| ExtensionFailure::new(error.to_string()))?,
+                            );
+                        }
+                        publish_skill_warnings(&events, &warnings);
+                    }
+                    // Upstream `injectMcpInstructions(service, event.systemPrompt, ctx.sessionManager?.getSessionId?.())`
+                    // (senpi#8251): only this session's servers contribute. Upstream composes the known instructions:
+                    // a registration or tools-changed refresh holding the service lock updates the block for the next
+                    // turn instead of gating this request.
+                    // PERF-DIVERGENCE(senpi mcp index.ts): upstream always injects the kept block; the port rebuilds it
+                    // per turn, so it still does when the lock is free and reads the kept block whenever anything else
+                    // holds the lock, once the first rebuild has set it. Before that rebuild the turn waits for the lock.
+                    let known = match service.try_lock() {
+                        Ok(service) => {
+                            Some(service.refresh_mcp_instructions(Some(&session_id)).await)
+                        }
+                        Err(_) => instructions
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .current(Some(&session_id)),
+                    };
+                    let block = match known {
+                        Some(block) => block,
+                        None => {
                             service
                                 .lock()
                                 .await
-                                .attach_skill_mcp_servers(&declarations)
+                                .refresh_mcp_instructions(Some(&session_id))
                                 .await
-                                .map_err(|error| ExtensionFailure::new(error.to_string()))?,
-                        );
-                    }
-                    publish_skill_warnings(&events, &warnings);
+                        }
+                    };
+                    Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
+                        system_prompt_parts: None,
+                        message: None,
+                        system_prompt: crate::instructions::inject_mcp_instructions(
+                            &block,
+                            &event.system_prompt,
+                        ),
+                    }))
                 }
-                // Upstream `injectMcpInstructions(service, event.systemPrompt, ctx.sessionManager?.getSessionId?.())`
-                // (senpi#8251): only this session's servers contribute. Upstream composes the known instructions:
-                // a registration or tools-changed refresh holding the service lock updates the block for the next
-                // turn instead of gating this request.
-                // PERF-DIVERGENCE(senpi mcp index.ts): upstream always injects the kept block; the port rebuilds it
-                // per turn, so it still does when the lock is free and reads the kept block whenever anything else
-                // holds the lock, once the first rebuild has set it. Before that rebuild the turn waits for the lock.
-                let known = match service.try_lock() {
-                    Ok(service) => Some(service.refresh_mcp_instructions(Some(&session_id)).await),
-                    Err(_) => instructions
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .current(Some(&session_id)),
-                };
-                let block = match known {
-                    Some(block) => block,
-                    None => {
-                        service
-                            .lock()
-                            .await
-                            .refresh_mcp_instructions(Some(&session_id))
-                            .await
-                    }
-                };
-                Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
-                    system_prompt_parts: None,
-                    message: None,
-                    system_prompt: crate::instructions::inject_mcp_instructions(
-                        &block,
-                        &event.system_prompt,
-                    ),
+                .await;
+                Ok(prepared.unwrap_or_else(|error| {
+                    report_mcp_lifecycle_error(
+                        &agent_dir,
+                        "mcp.before_agent_start",
+                        &error.message,
+                    );
+                    EventResult::None
                 }))
             })
         }),

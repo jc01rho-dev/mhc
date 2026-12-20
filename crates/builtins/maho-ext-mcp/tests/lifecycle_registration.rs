@@ -138,6 +138,11 @@ impl Extension for McpExtension {
     }
 }
 
+/// The MCP service log, where the lifecycle reports its async errors (upstream `wrapAsync` sink).
+fn service_log(agent_dir: &Path) -> String {
+    std::fs::read_to_string(agent_dir.join("service.log")).unwrap_or_default()
+}
+
 fn seed_direct_server(agent_dir: &Path) {
     let declaration = json!({"type":"stdio","command":support::node(),"args":[support::senpi("packages/coding-agent/test/mcp/fixtures/stdio-server.ts"),"--tools","2"],"exposure":"direct"});
     std::fs::write(
@@ -1085,17 +1090,40 @@ async fn session_start_returns_before_its_attach_and_the_turn_reports_the_attach
     .expect("session_start does not wait for the attach")
     .expect("session_start succeeds");
     drop(guard);
-    let mut before = turn_event();
     let before_handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
-    let error = tokio::time::timeout(
+    let mut before = turn_event();
+    let result = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         before_handler(&mut before, &ctx),
     )
     .await
-    .expect("attach settles")
-    .err()
-    .expect("the attach failure reaches the turn");
-    assert!(error.message.contains("Invalid MCP config"), "{error:?}");
+    .expect("attach settles");
+    // index.ts onBeforeAgentStart: the attach failure is logged and the turn goes on without the
+    // MCP block, instead of failing the turn.
+    assert!(
+        matches!(result, Ok(EventResult::None)),
+        "the turn goes on: {result:?}"
+    );
+    let log = service_log(root.path());
+    assert!(log.contains("mcp.session_start"), "{log}");
+    assert!(log.contains("mcp.before_agent_start"), "{log}");
+    assert!(log.contains("Invalid MCP config"), "{log}");
+
+    // The failed session attach is not retried: a later turn re-awaits the same rejected outcome,
+    // logs it again, and the service never attached (upstream re-awaits the rejected promise).
+    let mut before_again = turn_event();
+    let result = before_handler(&mut before_again, &ctx).await;
+    assert!(
+        matches!(result, Ok(EventResult::None)),
+        "the later turn goes on: {result:?}"
+    );
+    assert!(service.lock().await.config.is_none(), "no second attach");
+    let log = service_log(root.path());
+    assert_eq!(
+        log.matches("mcp.before_agent_start").count(),
+        2,
+        "the later turn reports the same failure again: {log}"
+    );
 }
 
 #[tokio::test]
@@ -1126,13 +1154,16 @@ async fn shutdown_cancels_a_session_start_attach_waiting_for_the_service() {
         .expect("shutdown succeeds");
     let mut before = turn_event();
     let before_handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
-    let error = tokio::time::timeout(
+    let result = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         before_handler(&mut before, &ctx),
     )
     .await
-    .expect("cancelled attach settles")
-    .err()
-    .expect("cancelled attach must not succeed");
-    assert!(error.message.contains("without a result"), "{error:?}");
+    .expect("cancelled attach settles");
+    assert!(
+        matches!(result, Ok(EventResult::None)),
+        "the turn goes on: {result:?}"
+    );
+    let log = service_log(root.path());
+    assert!(log.contains("without a result"), "{log}");
 }
