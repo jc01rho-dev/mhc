@@ -387,3 +387,47 @@ fn payload_exchanges_keep_queue_lead_and_break_on_image_only_user_or_tools() {
     assert_eq!(exchanges.len(), 1);
     assert_eq!(exchanges[0].proposal, "Delete X?");
 }
+
+#[test]
+fn given_a_rejected_call_when_the_model_resends_it_with_its_keys_reordered_then_it_counts_as_the_same_call_and_the_run_ends()
+ {
+    let root = tempdir().unwrap();
+    let path = root.path().join("extraction.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let tool = create_facts_record_tool(FactsRecordToolInput {
+        exchanges: Vec::new(),
+        extraction_path: path.clone(),
+        max_records: None,
+        max_bytes: None,
+        on_failure: None,
+        max_calls: None,
+        on_call: None,
+        state: None,
+    });
+    let first = tool.execute(
+        "first",
+        &serde_json::json!({
+            "scope": "project",
+            "person": { "name": "Mina", "aliases": [] },
+            "text": "Mina reviews releases.",
+            "date": "2026-10-22"
+        }),
+    );
+
+    // the same arguments, every object's keys in another order
+    let resend = tool.execute(
+        "resend",
+        &serde_json::json!({
+            "date": "2026-10-22",
+            "text": "Mina reviews releases.",
+            "person": { "aliases": [], "name": "Mina" },
+            "scope": "project"
+        }),
+    );
+
+    assert!(first.is_error);
+    assert!(!tool.ended.load(Ordering::Acquire));
+    assert!(resend.is_error);
+    assert!(tool.ended.load(Ordering::Acquire));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+}
