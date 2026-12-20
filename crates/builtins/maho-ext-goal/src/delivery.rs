@@ -3191,6 +3191,12 @@ mod tests {
         #[tokio::test]
         async fn stops_a_varied_narration_loop_with_no_tool_use_at_the_idle_reply_guard() {
             let harness = Harness::start().await;
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+            let captured = seen.clone();
+            let _subscription = harness.owner.api.events.on(
+                "goal_continuation_guard_tripped",
+                std::sync::Arc::new(move |data| captured.lock().unwrap().push(data.clone())),
+            );
             for index in 1..=LIMIT + 1 {
                 harness
                     .turn(narration(&format!("still thinking about it, take {index}")))
@@ -3201,6 +3207,12 @@ mod tests {
             assert_eq!(goal.status, GoalStatus::Active);
             assert!(goal.continuation_stopped_at.is_some());
             assert_eq!(goal.blocked_reason, None);
+            assert!(
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|data| data["reason"] == "idle")
+            );
             harness.finish().await;
         }
         #[tokio::test]

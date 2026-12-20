@@ -440,11 +440,14 @@ mod tests {
         );
         // senpi a451f43b48 (#5160): an awaiting-input pause trips the guard event with its own machine reason.
         report_denied_continuation(&api, &ctx, &goal, &input, DenyReason::AwaitingInput, 1);
+        // senpi 4b18d1b071 (#5160): an idle-reply pause also trips the guard event with reason "idle".
+        report_denied_continuation(&api, &ctx, &goal, &input, DenyReason::Idle, 1);
         assert_eq!(
             *seen.lock().unwrap(),
             vec![
                 serde_json::json!({"goalId":"g","reason":"cap","count":0,"unattendedContinuations":0,"noProgressContinuations":0}),
-                serde_json::json!({"goalId":"g","reason":"awaiting-input","count":0,"unattendedContinuations":0,"noProgressContinuations":0})
+                serde_json::json!({"goalId":"g","reason":"awaiting-input","count":0,"unattendedContinuations":0,"noProgressContinuations":0}),
+                serde_json::json!({"goalId":"g","reason":"idle","count":0,"unattendedContinuations":0,"noProgressContinuations":0})
             ]
         );
     }

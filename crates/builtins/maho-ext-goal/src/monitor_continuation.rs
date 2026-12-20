@@ -1481,4 +1481,51 @@ mod tests {
         monitor.reset_continuation_state();
         assert!(!monitor.record_tool_effect(&turn("c")).progress);
     }
+    /// senpi 4b18d1b071 (#5160): replying to a monitor event holds the idle count, wake-source drain and
+    /// resume reset it, and a grace timer armed before a wake source appeared re-parks on the monitor wait.
+    #[test]
+    fn idle_reply_count_holds_on_monitor_reply_resets_on_drain_and_resume_and_reparks_late_grace() {
+        let goal: crate::types::Goal = serde_json::from_value(serde_json::json!({
+            "id": "g", "threadId": "s", "objective": "work", "status": "active",
+            "tokensUsed": 0, "timeUsedSeconds": 0, "createdAt": 0, "updatedAt": 0
+        }))
+        .unwrap();
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.sync_goal(Some(&goal));
+        for _ in 0..7 {
+            monitor.record_idle_reply(&[], false, false, false);
+        }
+        assert_eq!(monitor.idle_reply_streak(), 7);
+        monitor.record_idle_reply(&[], false, false, true);
+        assert_eq!(monitor.idle_reply_streak(), 7);
+        monitor.record_idle_reply(&[], false, false, false);
+        assert_eq!(monitor.idle_reply_streak(), 8);
+        monitor.note_wake_drain();
+        assert_eq!(monitor.idle_reply_streak(), 0);
+
+        monitor.record_idle_reply(&[], false, false, false);
+        assert_eq!(monitor.idle_reply_streak(), 1);
+        let stopped = crate::types::Goal {
+            continuation_stopped_at: Some(1),
+            ..goal.clone()
+        };
+        monitor.sync_goal(Some(&stopped));
+        assert_eq!(monitor.idle_reply_streak(), 1);
+        monitor.sync_goal(Some(&goal));
+        assert_eq!(monitor.idle_reply_streak(), 0);
+
+        monitor
+            .wake_sources
+            .insert("terminal-background-sessions".into(), 1.0);
+        monitor.arm_timer(GoalWaitKind::UserGrace, 10_000.0, 10_000.0, false, 0.0);
+        assert!(
+            monitor
+                .take_due_continuation(10_000.0, true, false)
+                .is_none()
+        );
+        assert_eq!(
+            monitor.scheduled_continuation(),
+            Some(GoalWaitKind::Monitor)
+        );
+    }
 }
