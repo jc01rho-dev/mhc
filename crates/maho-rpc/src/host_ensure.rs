@@ -370,20 +370,12 @@ pub fn start_host(
             .transpose()?;
         #[cfg(not(unix))]
         let owner_pipe = None::<crate::host_lifecycle_activity::OwnerPipe>;
-        let mut stderr_options = std::fs::OpenOptions::new();
-        // senpi#8515: always O_APPEND; a fresh start's offset-based writes would overwrite what a later
-        // generation appended.
-        stderr_options
-            .create(true)
-            .write(true)
-            .truncate(settings.generation == 0.)
-            .append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            stderr_options.mode(0o600);
-        }
-        let stderr = stderr_options.open(&paths.stderr_log)?;
+        // senpi#8515: always O_APPEND; a fresh start truncates the log it starts over, but its offset-based
+        // writes still land at the end and cannot overwrite what a later generation appended.
+        let stderr = crate::host_daemon_paths::open_generation_stderr_log(
+            &paths.stderr_log,
+            settings.generation == 0.,
+        )?;
         // senpi `startHost`: the presenter channel enrolls this initial launch, and enforcement is the deployment opt-in.
         let bootstrap = crate::mcp_presenter_bootstrap::take_presenter_bootstrap();
         let args: Vec<String> = launch

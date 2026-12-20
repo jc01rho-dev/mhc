@@ -286,10 +286,214 @@ mod tests {
     }
 
     #[test]
-    fn prefix_host_log_uninstalled_returns_text() {
-        // reset not needed; just check no panic
+    fn prefix_host_log_without_an_installed_generation_returns_the_line_unchanged() {
+        let _guard = ProcessPrefixGuard::reset();
         let text = "hello\n";
-        // process prefix may be set by other tests; check function runs
-        let _ = prefix_host_log(text);
+        // No generation installed (bare/stdio host): the line is returned exactly as written.
+        assert_eq!(prefix_host_log(text), text);
+        let state = PROCESS_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(state.line.at_line_start);
+    }
+
+    /// senpi#8515 (upstream 27f35bb51f): once the supervisor names its generation, every complete line written
+    /// through fd 2 starts with `<ISO-8601 UTC> gen=<id[:8]> pid=<pid> ` and keeps its body. Two lines in one write
+    /// are each prefixed; carrying a mid-line write across calls is covered by
+    /// `prefix_lines_prefixes_each_line_and_carries_state`.
+    #[test]
+    fn installed_supervisor_prefix_names_time_generation_and_pid_on_every_line() {
+        let _guard = ProcessPrefixGuard::reset();
+        // Mirrors run_host_supervisor's install_host_log_prefix(&instance_id, process::id()).
+        install_host_log_prefix("1234567890abcdef", 4242);
+
+        // The upstream probe extension splits its writes mid-line: one write ends after "first " with no newline,
+        // the next completes that line and emits the second. The prefix is written once per complete line, never
+        // at the chunk boundary; the carried line state lives in the process-global log (senpi#8515).
+        let mut out = String::new();
+        out.push_str(&prefix_host_log("8515 probe first "));
+        out.push_str(&prefix_host_log("line\n8515 probe second line\n"));
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "expected two prefixed lines: {out:?}");
+
+        let first = parse_prefixed_line(lines[0]);
+        assert_eq!(first.body, "8515 probe first line");
+        assert_eq!(first.generation, "12345678");
+        assert_eq!(first.pid, 4242);
+        assert!(first.timestamp.ends_with('Z'));
+        chrono::DateTime::parse_from_rfc3339(first.timestamp).expect("prefix timestamp is rfc3339");
+
+        let second = parse_prefixed_line(lines[1]);
+        assert_eq!(second.body, "8515 probe second line");
+        assert_eq!(second.generation, "12345678");
+        assert_eq!(second.pid, 4242);
+        assert!(second.timestamp.ends_with('Z'));
+        chrono::DateTime::parse_from_rfc3339(second.timestamp)
+            .expect("prefix timestamp is rfc3339");
+
+        // The generation/pid prefix appears once per line, not once per write.
+        assert_eq!(out.matches("gen=12345678 pid=4242").count(), 2);
+    }
+
+    /// senpi#8515 / 90f816268a: the import-time bootstrap and the supervised host child install the prefix only
+    /// when the supervisor handed over both the instance id and the daemon directory; the installed prefix then
+    /// names this writing process's own pid.
+    #[test]
+    fn supervised_child_env_installs_the_prefix_with_generation_and_daemon_dir() {
+        let _guard = ProcessPrefixGuard::reset();
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            crate::protocol_identity::HOST_INSTANCE_ID_ENV.to_owned(),
+            "abcdef1234567890".to_owned(),
+        );
+        env.insert(
+            crate::protocol_identity::HOST_DAEMON_DIR_ENV.to_owned(),
+            "/tmp/rpc-host-daemon/endpoint".to_owned(),
+        );
+
+        // Mirrors internal_bootstrap's / multi_session_host's install_supervised_host_log_prefix().
+        install_supervised_host_log_prefix_with(&env);
+
+        let out = prefix_host_log("bootstrap ready\n");
+        let line = out.lines().next().expect("one prefixed line");
+        let parsed = parse_prefixed_line(line);
+        assert_eq!(parsed.body, "bootstrap ready");
+        assert_eq!(parsed.generation, "abcdef12");
+        assert_eq!(parsed.pid, std::process::id());
+        assert!(parsed.timestamp.ends_with('Z'));
+    }
+
+    /// senpi#8515 / 90f816268a: a bare or stdio host (no daemon directory), a missing or blank instance id, or no
+    /// supervised environment at all installs nothing, so its lines stay unprefixed.
+    #[test]
+    fn supervised_child_env_without_both_hands_installs_no_prefix() {
+        let _guard = ProcessPrefixGuard::reset();
+        let instance_env = crate::protocol_identity::HOST_INSTANCE_ID_ENV;
+        let daemon_env = crate::protocol_identity::HOST_DAEMON_DIR_ENV;
+
+        let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+            ("no supervised environment", vec![]),
+            (
+                "instance id without daemon dir (bare/stdio host)",
+                vec![(instance_env, "abcdef1234567890")],
+            ),
+            (
+                "daemon dir without instance id",
+                vec![(daemon_env, "/tmp/rpc-host-daemon/endpoint")],
+            ),
+            (
+                "blank instance id",
+                vec![
+                    (instance_env, "   "),
+                    (daemon_env, "/tmp/rpc-host-daemon/endpoint"),
+                ],
+            ),
+            (
+                "empty instance id",
+                vec![
+                    (instance_env, ""),
+                    (daemon_env, "/tmp/rpc-host-daemon/endpoint"),
+                ],
+            ),
+        ];
+
+        for (name, pairs) in cases {
+            let mut env = std::collections::HashMap::new();
+            for (key, value) in pairs {
+                env.insert(key.to_owned(), value.to_owned());
+            }
+            install_supervised_host_log_prefix_with(&env);
+            assert_eq!(
+                prefix_host_log("bare line\n"),
+                "bare line\n",
+                "case {name:?} must leave the log unprefixed"
+            );
+        }
+    }
+
+    /// senpi 90f816268a: a diagnostic outranks its decoration. If building the prefix panics (a failing clock),
+    /// the line is still returned bare instead of being dropped. The injected panic is caught inside
+    /// `prefix_host_log`; the process-global prefix is restored by the guard on drop.
+    #[test]
+    fn a_line_whose_prefix_cannot_be_built_is_still_written_bare() {
+        let guard = ProcessPrefixGuard::reset();
+        let failing: std::sync::Arc<dyn Fn() -> String + Send + Sync> =
+            std::sync::Arc::new(|| -> String {
+                panic!("simulated prefix clock failure");
+            });
+        guard.set_prefix(Some(failing));
+
+        assert_eq!(
+            prefix_host_log("still written bare\n"),
+            "still written bare\n"
+        );
+        assert_eq!(prefix_host_log("partial fragment"), "partial fragment");
+        // Guard drop restores prefix=None and the line state; a poisoned lock is recovered on the next lock.
+    }
+
+    /// The installed prefix is process-global; serialize the tests that reset, install or inject it and always
+    /// restore the uninstalled state on drop, so a panicking assertion cannot leak a prefix into a parallel test.
+    static PROCESS_PREFIX_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ProcessPrefixGuard {
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ProcessPrefixGuard {
+        /// Takes the serial lock and resets the global prefix to uninstalled with line state at line start.
+        fn reset() -> Self {
+            let serial = PROCESS_PREFIX_SERIAL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            {
+                let mut state = PROCESS_LOG.lock().unwrap_or_else(|e| e.into_inner());
+                state.prefix = None;
+                state.line = LineState::at_line_start();
+            }
+            Self { _serial: serial }
+        }
+
+        /// Replaces the installed prefix closure (white-box injection for the cannot-build-a-prefix case).
+        fn set_prefix(&self, prefix: Option<std::sync::Arc<dyn Fn() -> String + Send + Sync>>) {
+            let mut state = PROCESS_LOG.lock().unwrap_or_else(|e| e.into_inner());
+            state.prefix = prefix;
+            state.line = LineState::at_line_start();
+        }
+    }
+
+    impl Drop for ProcessPrefixGuard {
+        fn drop(&mut self) {
+            // Recover even if a caught panic poisoned the mutex, and always restore the uninstalled state.
+            let mut state = PROCESS_LOG.lock().unwrap_or_else(|e| e.into_inner());
+            state.prefix = None;
+            state.line = LineState::at_line_start();
+        }
+    }
+
+    /// The structured fields of one prefixed log line: `<timestamp> gen=<gen> pid=<pid> <body>`.
+    struct PrefixedLine<'a> {
+        timestamp: &'a str,
+        generation: &'a str,
+        pid: u32,
+        body: &'a str,
+    }
+
+    /// Parses the fork's `hostLogPrefix` format out of a complete line.
+    fn parse_prefixed_line(line: &str) -> PrefixedLine<'_> {
+        let mut parts = line.splitn(4, ' ');
+        let timestamp = parts.next().expect("timestamp token");
+        let gen_field = parts.next().expect("gen= token");
+        let pid_field = parts.next().expect("pid= token");
+        let body = parts.next().unwrap_or("");
+        let generation = gen_field.strip_prefix("gen=").expect("gen= prefix");
+        let pid: u32 = pid_field
+            .strip_prefix("pid=")
+            .expect("pid= prefix")
+            .parse()
+            .expect("pid is a number");
+        PrefixedLine {
+            timestamp,
+            generation,
+            pid,
+            body,
+        }
     }
 }
