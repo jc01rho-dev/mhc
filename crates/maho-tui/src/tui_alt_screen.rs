@@ -719,6 +719,8 @@ impl TuiAltScreen {
         } else {
             buffer.push_str("\x1b[?25l");
         }
+        let reports = self.base.frame_reports(&buffer);
+        buffer.push_str(&reports);
         buffer.push_str(END_SYNCHRONIZED_OUTPUT);
         terminal.write(&buffer);
 

@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use maho_tui::components::text::Text;
 use maho_tui::process_env::with_overrides;
+use maho_tui::program_status::{ProgramStatus, ProgramStatusState, encode_program_status};
 use maho_tui::terminal::{InputHandler, ResizeHandler, Terminal, TerminalError};
 use maho_tui::terminal_colors::{RgbColor, TerminalColorScheme};
 use maho_tui::tui::{Component, TuiBase, frame_line_bytes};
@@ -307,4 +308,89 @@ fn unchanged_prefix_reuses_the_held_total() {
         .map(|line| frame_line_bytes(line))
         .sum();
     assert_eq!(base.previous_lines_bytes(), expected);
+}
+
+fn working_status() -> ProgramStatus {
+    ProgramStatus {
+        state: ProgramStatusState::Working,
+        kind: None,
+        message: None,
+    }
+}
+
+#[test]
+fn program_status_writes_each_change_once_and_restores_a_transient_status_after_a_prompt() {
+    let mut base = TuiBase::new();
+    let mut terminal = RecordingTerminal::default();
+    let working = working_status();
+    let working_sequence = encode_program_status(Some(&working), Some("omo"));
+
+    base.set_program_status(Some(&working), Some("omo"), &mut terminal);
+    assert_eq!(terminal.out, working_sequence);
+    // The same report is not published twice.
+    base.set_program_status(Some(&working), Some("omo"), &mut terminal);
+    assert_eq!(terminal.out, working_sequence);
+
+    let lines = Rc::new(RefCell::new(vec!["\x1b]133;A\x07> prompt".to_owned()]));
+    base.add_child(Rc::new(RefCell::new(LinesComponent(Rc::clone(&lines)))));
+    base.prepare_start();
+    base.after_terminal_start(&mut terminal);
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(
+        terminal
+            .out
+            .contains(&format!("{working_sequence}\x1b[?7h\x1b[?2026l")),
+        "a frame that writes a prompt restores the transient working report: {:?}",
+        terminal.out
+    );
+    // A non-transient report is not restored by a prompt start.
+    let idle = ProgramStatus {
+        state: ProgramStatusState::Idle,
+        kind: None,
+        message: None,
+    };
+    let idle_sequence = encode_program_status(Some(&idle), Some("omo"));
+    base.set_program_status(Some(&idle), Some("omo"), &mut terminal);
+    lines.borrow_mut().push("\x1b]133;A\x07> next".to_owned());
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(
+        !terminal.out.contains(&idle_sequence),
+        "only working and blocked records are transient: {:?}",
+        terminal.out
+    );
+
+    // Clearing writes once and is a no-op when nothing is active.
+    let clear = encode_program_status(None, Some("omo"));
+    terminal.out.clear();
+    base.set_program_status(None, Some("omo"), &mut terminal);
+    assert_eq!(terminal.out, clear);
+    terminal.out.clear();
+    base.set_program_status(None, Some("omo"), &mut terminal);
+    assert!(terminal.out.is_empty());
+}
+
+#[test]
+fn take_program_status_from_keeps_the_report_without_rewriting_it() {
+    let mut previous = TuiBase::new();
+    let mut previous_terminal = RecordingTerminal::default();
+    let working = working_status();
+    let working_sequence = encode_program_status(Some(&working), Some("omo"));
+    previous.set_program_status(Some(&working), Some("omo"), &mut previous_terminal);
+    assert_eq!(previous_terminal.out, working_sequence);
+
+    let mut next = TuiBase::new();
+    let mut next_terminal = RecordingTerminal::default();
+    next.take_program_status_from(&mut previous);
+    next.set_program_status(Some(&working), Some("omo"), &mut next_terminal);
+    assert!(
+        next_terminal.out.is_empty(),
+        "the new renderer already holds the same report: {:?}",
+        next_terminal.out
+    );
+
+    // The previous renderer gave its record away, so setting the same status there writes again.
+    previous.set_program_status(Some(&working), Some("omo"), &mut previous_terminal);
+    assert_eq!(previous_terminal.out, working_sequence);
 }

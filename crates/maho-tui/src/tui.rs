@@ -19,6 +19,7 @@ use crate::image_stub::{
     delete_kitty_image, extract_kitty_image_ids, extract_kitty_image_rows, get_capabilities,
     is_image_line,
 };
+use crate::program_status::{ProgramStatus, ProgramStatusState, encode_program_status};
 use crate::terminal::Terminal;
 use crate::terminal_colors::{
     TerminalColorScheme, is_terminal_color_da1, parse_osc_color_response,
@@ -1463,11 +1464,35 @@ pub struct TuiBase {
     /// senpi `logDirectory`: directory for debug/crash logs (`PI_DEBUG_REDRAW`, render errors),
     /// defaulting to `~/.senpi/agent`.
     log_directory: std::path::PathBuf,
+    program_status: Option<ProgramStatusRecord>,
 }
 
 struct PendingKittyGraphicsProbe {
     image_id: u32,
     started: std::time::Instant,
+}
+
+/// senpi `#programStatus`: the OSC 7501 report last written while a status is active; `None`
+/// once cleared. Only the sanitized sequence and whether a new prompt clears it (`working` /
+/// `blocked`) are kept.
+struct ProgramStatusRecord {
+    sequence: String,
+    transient: bool,
+}
+
+const OSC133_PROMPT_START: &str = "\x1b]133;A";
+
+/// senpi's `/\x1b\]133;A(?:\x07|\x1b\\)/`: a written frame starts a prompt on any row.
+fn has_osc133_prompt_start(buffer: &str) -> bool {
+    let mut rest = buffer;
+    while let Some(index) = rest.find(OSC133_PROMPT_START) {
+        let tail = &rest[index + OSC133_PROMPT_START.len()..];
+        if tail.starts_with('\x07') || tail.starts_with("\x1b\\") {
+            return true;
+        }
+        rest = tail;
+    }
+    false
 }
 
 /// senpi's `onLateReply`: receives the replies when the query completes after its timeout.
@@ -1560,6 +1585,7 @@ impl TuiBase {
             cell_size_query_pending: false,
             mux_detector: Box::new(crate::mux::is_multiplexer_session),
             log_directory: default_diagnostic_log_directory(),
+            program_status: None,
         }
     }
 
@@ -1591,6 +1617,56 @@ impl TuiBase {
     /// scrollback-preserving render policy.
     pub fn set_mux_detector(&mut self, detector: Box<dyn Fn() -> bool>) {
         self.mux_detector = detector;
+    }
+
+    /// senpi `setProgramStatus`: write an OSC 7501 state change immediately and retain only the
+    /// sanitized report, so a transcript frame or a renderer switch can restore it without
+    /// publishing an unchanged status twice.
+    pub fn set_program_status(
+        &mut self,
+        status: Option<&ProgramStatus>,
+        app: Option<&str>,
+        terminal: &mut dyn Terminal,
+    ) {
+        if status.is_none() && self.program_status.is_none() {
+            return;
+        }
+        let sequence = encode_program_status(status, app);
+        if self
+            .program_status
+            .as_ref()
+            .is_some_and(|record| record.sequence == sequence)
+        {
+            return;
+        }
+        terminal.write(&sequence);
+        self.program_status = status.map(|status| ProgramStatusRecord {
+            sequence,
+            transient: matches!(
+                status.state,
+                ProgramStatusState::Working | ProgramStatusState::Blocked
+            ),
+        });
+    }
+
+    /// A renderer switch in the same session keeps the terminal's status without publishing it
+    /// again (senpi `nextUi.takeProgramStatusFrom(previousUi)`).
+    pub fn take_program_status_from(&mut self, previous: &mut TuiBase) {
+        if std::ptr::eq(self, previous) {
+            return;
+        }
+        self.program_status = previous.program_status.take();
+    }
+
+    /// senpi `frameReports`: OSC 133 A clears working and blocked, so a frame that writes a
+    /// prompt start restores the transient status once after the last row.
+    pub(crate) fn frame_reports(&self, buffer: &str) -> String {
+        match &self.program_status {
+            Some(record) if record.transient && has_osc133_prompt_start(buffer) => {
+                record.sequence.clone()
+            }
+            _ => String::new(),
+        }
     }
 
     /// The renderer-state half of senpi's `start()` that precedes `beforeTerminalStart`.
@@ -4906,10 +4982,12 @@ impl TuiBase {
         hardware_cursor_row: usize,
     ) -> String {
         self.state.borrow_mut().hardware_cursor_row = hardware_cursor_row;
+        let reports = self.frame_reports(&buffer);
         format!(
-            "{}{}{}",
+            "{}{}{}{}",
             buffer,
             self.build_hardware_cursor_sequence(cursor_pos, total_lines),
+            reports,
             FRAME_END
         )
     }
