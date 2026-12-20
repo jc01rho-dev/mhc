@@ -15,7 +15,7 @@ use crate::store::WorkflowStore;
 use crate::tool::{self, Caller, TOOL_NAME};
 use maho_ext_api::{ToolContent, ToolResult};
 use maho_task::{
-    AddonCommand, AddonTool, TaskAddon, TaskManager, TaskRecord, TaskScope, TaskStatus,
+    AddonCommand, AddonTool, HoldChange, TaskAddon, TaskManager, TaskRecord, TaskScope, TaskStatus,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -281,6 +281,30 @@ fn caller(scope: &TaskScope) -> Caller {
 }
 
 impl TaskAddon for WorkflowAddon {
+    /// A held session holds its active runs; the release continues the runs the hold held. Without
+    /// a scheduler this process drives no run of the session.
+    fn session_hold(&self, scope: &TaskScope, change: HoldChange) {
+        let key = (
+            scope.manager().state().root.clone(),
+            scope.session_id().to_owned(),
+        );
+        let Some(scheduler) = lock(&SCHEDULERS)
+            .as_ref()
+            .and_then(|map| map.get(&key).cloned())
+        else {
+            return;
+        };
+        let caller = caller(scope);
+        match change {
+            HoldChange::Paused => {
+                scheduler.hold_pause(&caller);
+            }
+            HoldChange::Released => {
+                scheduler.hold_release(&caller);
+            }
+        }
+    }
+
     fn tools(&self) -> Vec<AddonTool> {
         let addon = self.clone();
         let handler: maho_task::AddonHandler =
