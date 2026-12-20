@@ -357,6 +357,7 @@ fn a_repeat_the_session_already_took_an_earlier_one_for_is_absorbed_into_it() {
         .claim(&ClaimRequest {
             now: 1_001,
             delivery_id: "d-1".into(),
+            incarnation: None,
             self_identity: store.identity().expect("identity"),
             lane: EffectiveLane::FollowUp,
         })
@@ -468,6 +469,7 @@ fn a_row_taken_in_from_another_device_settles_and_is_continued_by_its_ledger_key
         .claim(&ClaimRequest {
             now: 1_001,
             delivery_id: "d-claimed".into(),
+            incarnation: None,
             self_identity: me.clone(),
             lane: EffectiveLane::FollowUp,
         })

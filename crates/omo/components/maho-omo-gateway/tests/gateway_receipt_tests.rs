@@ -666,6 +666,7 @@ fn a_claimed_row_has_no_outcome_until_the_session_file_proves_it_was_written() {
         .claim(&ClaimRequest {
             now: 1_001,
             delivery_id: "d-1".to_owned(),
+            incarnation: None,
             self_identity: store.identity().expect("identity"),
             lane: EffectiveLane::FollowUp,
         })

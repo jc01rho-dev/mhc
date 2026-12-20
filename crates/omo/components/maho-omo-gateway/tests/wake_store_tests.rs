@@ -318,6 +318,7 @@ fn given_queued_and_claimed_rows_when_the_session_work_is_read_then_each_open_st
         .claim(&ClaimRequest {
             now: h.now(),
             delivery_id: "d-1".into(),
+            incarnation: None,
             self_identity: h.store.identity().expect("identity"),
             lane: EffectiveLane::FollowUp,
         })

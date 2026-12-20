@@ -753,6 +753,7 @@ mod tests {
             .claim(&crate::thread::types::ClaimRequest {
                 now: 1_000_000,
                 delivery_id: first.clone(),
+                incarnation: None,
                 self_identity: store.identity().expect("identity"),
                 lane: crate::thread::types::EffectiveLane::FollowUp,
             })

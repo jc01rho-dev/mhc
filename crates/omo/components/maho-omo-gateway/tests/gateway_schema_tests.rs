@@ -365,6 +365,7 @@ fn a_v10_store_migrates_to_the_current_schema_and_keeps_every_row() {
         .claim(&ClaimRequest {
             now: 20,
             delivery_id: "d-queued".into(),
+            incarnation: None,
             self_identity: store.identity().expect("identity"),
             lane: EffectiveLane::Start,
         })
@@ -547,6 +548,7 @@ fn a_v14_store_with_binding_era_rows_keeps_them_untouched_through_a_send_a_claim
         .claim(&ClaimRequest {
             now: 41,
             delivery_id: "d-new".into(),
+            incarnation: None,
             self_identity: store.identity().expect("identity"),
             lane: EffectiveLane::FollowUp,
         })
