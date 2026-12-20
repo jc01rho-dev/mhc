@@ -65,6 +65,7 @@ pub mod spawn_supervisor;
 pub mod spawn_supervisor_support;
 pub mod spawn_types;
 pub mod supervisor_admission;
+pub mod supervisor_deadline;
 pub mod supervisor_group_guard;
 pub mod supervisor_process_identity;
 pub mod supervisor_test_signals;
