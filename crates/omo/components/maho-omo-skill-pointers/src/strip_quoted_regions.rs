@@ -82,7 +82,7 @@ const PROHIBITED_ITEM: &str =
 
 static PROHIBITED_KEYWORD: LazyLock<FancyRegex> = LazyLock::new(|| {
     let pattern = [
-        "(?i)(?<![A-Za-z0-9_])(?:avoid(?:ing)?|skip(?:ping)?|without|no|never|do\\s+not|don['\u{2019}]t|dont)\\s+(?:(?:using|use\\s+of|the)\\s+)?",
+        "(?i)(?<![A-Za-z0-9_])(?:avoid(?:ing)?|skip(?:ping)?|without|instead\\s+of|no|not|never|do\\s+not|don['\u{2019}]t|dont)\\s+(?:(?:using|use\\s+of|the|an?)\\s+)?",
         PROHIBITED_ITEM,
         "(?:(?:\\s*,\\s*",
         PROHIBITED_ITEM,

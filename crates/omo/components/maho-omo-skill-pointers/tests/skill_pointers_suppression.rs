@@ -352,6 +352,9 @@ fn forbidding_advice_without_an_invocation_verb_is_masked_in_strip_quoted_region
         "no ulw-research for docs",
         "skip ulw, ulw-loop and ultrawork here",
         "Rules from the guide:\n- avoid ulw on tiny tasks\n- no ultrawork for docs\n- skip ulw-loop when unsure",
+        "this is not an ulw-loop task",
+        "not a ulw-plan run, just answer",
+        "answer directly instead of ulw-research",
     ] {
         assert_eq!(
             matched_skill_pointer_names(text),
@@ -366,6 +369,18 @@ fn forbidding_advice_without_an_invocation_verb_is_masked_in_strip_quoted_region
     );
     assert_eq!(
         matched_skill_pointer_names("skip ulw-plan, ulw-loop the fix"),
+        vec!["ulw-loop"]
+    );
+    assert_eq!(
+        matched_skill_pointer_names("no tmux, ulw-loop this"),
+        vec!["ulw-loop"]
+    );
+    assert_eq!(
+        matched_skill_pointer_names("not that one. ulw-plan the fix"),
+        vec!["ulw-plan"]
+    );
+    assert_eq!(
+        matched_skill_pointer_names("it is not hard, ulw-loop this"),
         vec!["ulw-loop"]
     );
 }
