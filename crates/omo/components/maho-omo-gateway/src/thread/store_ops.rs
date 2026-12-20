@@ -2376,9 +2376,9 @@ fn intake_refused(code: &str, message: &str, details: Option<Value>) -> IntakeOu
     }
 }
 
-/// What a retained delivery receipt reports of its row, as application evidence (omo#14623). The caller holds the write
-/// lock: a queued row past its lifetime that no claim ever touched is settled `expired` here, and an unresolved claim
-/// never expires by time alone.
+/// What a retained delivery receipt reports of its row, as application evidence (omo#14623). A queued row needs the
+/// write lock to expire it: one past its lifetime that no claim ever touched is settled `expired` here. An unresolved
+/// claim never expires by time alone.
 fn current_receipt_outcome(
     ctx: &StoreContext,
     row: &DeliveryRow,
@@ -2543,7 +2543,7 @@ pub fn claim_refusal_notice(
     })
 }
 
-/// Query-only. It writes no receipt, admission, marker, or wake, even after retention.
+/// A read can reconcile a pending delivery and refresh an existing session receipt. It never creates a delivery.
 pub fn receipt_outcome(
     ctx: &StoreContext,
     request: &ReceiptOutcomeRequest,
@@ -2581,10 +2581,11 @@ pub fn receipt_outcome(
         }
         return Ok(ReceiptOutcome::OutcomeUnavailable);
     };
+    let session = request.principal.starts_with("session:");
     let remember = |row: &DeliveryRow,
                     outcome: ReceiptOutcome|
      -> Result<ReceiptOutcome, StoreError> {
-        if !request.principal.starts_with("session:") {
+        if !session {
             return Ok(outcome);
         }
         let encoded = serde_json::to_string(&outcome).unwrap_or_default();
@@ -2601,11 +2602,14 @@ pub fn receipt_outcome(
         )?;
         Ok(outcome)
     };
-    // A terminal fact needs no filesystem observation and is immutable.
+    // Terminal facts are immutable. Only a session needs the writer to refresh its saved receipt.
     if matches!(
         before.state,
         DeliveryState::Applied | DeliveryState::Refused
     ) {
+        if !session {
+            return current_receipt_outcome(ctx, &before, request.now);
+        }
         return transaction(ctx, "receipt_outcome", || {
             let Some(row) = find()? else {
                 return Ok(ReceiptOutcome::OutcomeUnavailable);

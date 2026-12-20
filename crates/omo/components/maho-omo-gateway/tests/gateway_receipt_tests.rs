@@ -777,6 +777,58 @@ fn device_refusal(
 }
 
 #[test]
+fn a_settled_outcome_is_read_without_the_writer_lock_unless_a_session_receipt_needs_refreshing() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let clock = clock(1_000_000);
+    let store = instance(&dir, "instance-a", &clock);
+    let connection =
+        rusqlite::Connection::open(gateway_database_path(dir.path())).expect("another connection");
+    let now = clock.load(Ordering::Relaxed);
+    device_refusal(&store, &connection, 0, now);
+    let before = store.stats().transactions;
+    assert_eq!(
+        store
+            .receipt_outcome(&ReceiptOutcomeRequest {
+                now,
+                principal: "device:peer".to_owned(),
+                delivery_id: "d-0".to_owned(),
+                target_durable_id: "target-0".to_owned(),
+                session_path: None,
+            })
+            .expect("outcome"),
+        ReceiptOutcome::Refused {
+            reason: ReceiptRefusalReason::Expired
+        }
+    );
+    assert_eq!(
+        store.stats().transactions,
+        before,
+        "a peer's terminal outcome comes from the read snapshot"
+    );
+
+    store
+        .enqueue(&send("d-session", "target", now))
+        .expect("enqueue");
+    assert!(
+        store
+            .refuse_queued(now, "d-session", RefusalReason::Expired)
+            .expect("refuse")
+    );
+    let before = store.stats().transactions;
+    assert_eq!(
+        outcome_of(&store, "d-session", now, None),
+        ReceiptOutcome::Refused {
+            reason: ReceiptRefusalReason::Expired
+        }
+    );
+    assert_eq!(
+        store.stats().transactions,
+        before + 1,
+        "a session takes the writer to refresh its saved receipt"
+    );
+}
+
+#[test]
 fn refusal_notice_claims_are_durable_bounded_and_rate_limited_per_original_peer() {
     let dir = tempfile::tempdir().expect("temp dir");
     let clock = clock(1_000_000);
