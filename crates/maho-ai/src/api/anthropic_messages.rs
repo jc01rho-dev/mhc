@@ -80,7 +80,7 @@ use crate::utils::server_fallback_receipt::{
 };
 use crate::utils::tool_call_id::normalize_tool_call_id;
 use crate::utils::tool_choice_fallback::{
-    HttpFailure, send_with_forced_tool_choice_fallback_classified,
+    ForcedToolChoiceFailure, HttpFailure, send_with_forced_tool_choice_fallback_classified,
 };
 use crate::utils::tool_schema_compat::resolve_root_object_schema;
 use anthropic_web_search_expiry::{
@@ -2725,6 +2725,91 @@ fn decode_anthropic_event(sse: &ServerSentEvent) -> Result<Option<Value>, Anthro
     Ok(Some(parse_anthropic_event(sse)?))
 }
 
+/// A failed attempt at a Messages request: the error, and whether it arrived in-band after a 200
+/// but before any content (`primeAnthropicResponse`, senpi#8636).
+enum ForcedChoiceAttemptError {
+    Stream(AnthropicStreamError),
+    InBand(AnthropicStreamError),
+}
+
+impl ForcedChoiceAttemptError {
+    fn stream_error(&self) -> &AnthropicStreamError {
+        match self {
+            Self::Stream(error) | Self::InBand(error) => error,
+        }
+    }
+
+    fn into_stream_error(self) -> AnthropicStreamError {
+        match self {
+            Self::Stream(error) | Self::InBand(error) => error,
+        }
+    }
+}
+
+/// Reads a forced request's stream up to its first content event, so an `event: error` refusal a
+/// keepalive gateway sends after answering 200 is raised while the request can still be retried
+/// without `tool_choice` (senpi#8636, `primeAnthropicResponse`). The bytes read are decoded by the
+/// decoder the turn itself uses and replayed ahead of the rest of the body.
+async fn prime_anthropic_response(
+    response: reqwest::Response,
+    signal: Option<&AbortSignal>,
+) -> Result<reqwest::Response, ForcedChoiceAttemptError> {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let version = response.version();
+    let mut body = response.bytes_stream();
+    let mut decoder = SseDecoder::default();
+    let mut read: Vec<bytes::Bytes> = Vec::new();
+    let mut committed = false;
+    while !committed {
+        if signal.is_some_and(AbortSignal::aborted) {
+            return Err(ForcedChoiceAttemptError::Stream(
+                AnthropicStreamError::Message("Request was aborted".into()),
+            ));
+        }
+        let Some(chunk) = body.next().await else {
+            break;
+        };
+        let chunk = chunk.map_err(|error| {
+            ForcedChoiceAttemptError::InBand(AnthropicStreamError::Network {
+                message: error.to_string(),
+                timeout: false,
+            })
+        })?;
+        read.push(chunk.clone());
+        for sse in decoder.push_bytes(&chunk) {
+            // Frames after the first content belong to the turn, not to the probe.
+            if anthropic_event_commits_stream(&sse)? {
+                committed = true;
+                break;
+            }
+        }
+    }
+    if !committed {
+        for sse in decoder.finish() {
+            if anthropic_event_commits_stream(&sse)? {
+                break;
+            }
+        }
+    }
+    let replay = futures::stream::iter(read.into_iter().map(Ok::<bytes::Bytes, reqwest::Error>));
+    let mut restored = http::Response::new(reqwest::Body::wrap_stream(replay.chain(body)));
+    *restored.status_mut() = status;
+    *restored.headers_mut() = headers;
+    *restored.version_mut() = version;
+    Ok(reqwest::Response::from(restored))
+}
+
+/// Whether one decoded frame is model output (any event but `message_start`; a `ping` decodes to
+/// nothing). An `error` frame raises its failure as one that arrived before any content.
+fn anthropic_event_commits_stream(sse: &ServerSentEvent) -> Result<bool, ForcedChoiceAttemptError> {
+    match decode_anthropic_event(sse) {
+        Err(error) => Err(ForcedChoiceAttemptError::InBand(error)),
+        Ok(Some(event)) => Ok(!is_anthropic_message_start(&event)),
+        Ok(None) => Ok(false),
+    }
+}
+
 struct StreamState {
     output: AssistantMessage,
     indices: Vec<Option<usize>>,
@@ -3389,6 +3474,7 @@ async fn attempt_request(
                     headers: prepared.headers.clone(),
                     sent_model: prepared.sent_model.clone(),
                 };
+                let forced = is_forced_anthropic_tool_choice(request.params.get("tool_choice"));
                 async move {
                     anthropic_request_shape_log::log_anthropic_request_shape(
                         &model.provider,
@@ -3397,20 +3483,27 @@ async fn attempt_request(
                         options.request.env.as_ref(),
                         None,
                     );
-                    let response = send_request(model, client, options, api_key, &request).await?;
-                    if response.status().is_success() {
-                        Ok(response)
+                    let response = send_request(model, client, options, api_key, &request)
+                        .await
+                        .map_err(ForcedChoiceAttemptError::Stream)?;
+                    if !response.status().is_success() {
+                        return Err(ForcedChoiceAttemptError::Stream(
+                            classify_response_failure(response).await,
+                        ));
+                    }
+                    if forced {
+                        prime_anthropic_response(response, options.request.signal.as_ref()).await
                     } else {
-                        Err(classify_response_failure(response).await)
+                        Ok(response)
                     }
                 }
             },
-            |error: &AnthropicStreamError| {
-                HttpFailure {
-                    status: error.status(),
-                    message: error.to_string(),
-                }
-                .into()
+            |error: &ForcedChoiceAttemptError| ForcedToolChoiceFailure {
+                failure: HttpFailure {
+                    status: error.stream_error().status(),
+                    message: error.stream_error().to_string(),
+                },
+                in_band_before_content: matches!(error, ForcedChoiceAttemptError::InBand(_)),
             },
         )
         .await;
@@ -3419,7 +3512,7 @@ async fn attempt_request(
                 prepared.params = params;
                 return Ok((prepared, response));
             }
-            Err(error) => error,
+            Err(error) => error.into_stream_error(),
         };
         if !federation_retried && response.status() == Some(401) {
             let headers = provider_headers_to_record(options.request.headers.as_ref());
@@ -4194,6 +4287,237 @@ mod forced_choice_tests {
                 remembered
             );
         }
+        Ok(())
+    }
+
+    // senpi test/anthropic-tool-choice-compat.test.ts, senpi#8636.
+    fn sse_frame(event: &str, data: Value) -> String {
+        format!("event: {event}\ndata: {data}\n\n")
+    }
+
+    fn message_start_frame() -> String {
+        sse_frame(
+            "message_start",
+            json!({"type":"message_start","message":{"id":"msg_keepalive","usage":{"input_tokens":10,"output_tokens":0}}}),
+        )
+    }
+
+    fn ping_frame() -> String {
+        sse_frame("ping", json!({"type":"ping"}))
+    }
+
+    /// The refusal opencode-go relays from an auto-only upstream (senpi#8636).
+    fn refusal_frame() -> String {
+        sse_frame(
+            "error",
+            json!({
+                "type":"error",
+                "error":{
+                    "type":"invalid_request_error",
+                    "message":"only `\"auto\"` is supported for `tool_choice`. `\"none\"`, `\"required\"`, and named function choices are not currently supported"
+                }
+            }),
+        )
+    }
+
+    fn text_start_frame() -> String {
+        sse_frame(
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        )
+    }
+
+    fn completed_stream_frames() -> String {
+        [
+            message_start_frame(),
+            sse_frame(
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            ),
+            sse_frame(
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"planned"}}),
+            ),
+            sse_frame(
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":0}),
+            ),
+            sse_frame(
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
+            ),
+            sse_frame("message_stop", json!({"type":"message_stop"})),
+        ]
+        .concat()
+    }
+
+    struct ScriptedGateway {
+        address: std::net::SocketAddr,
+        requests: Arc<Mutex<Vec<Value>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl ScriptedGateway {
+        async fn start(scripts: Vec<String>) -> anyhow::Result<Self> {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let captured = requests.clone();
+            let scripts = Arc::new(Mutex::new(scripts.into_iter()));
+            let app = axum::Router::new().route(
+                "/v1/messages",
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                    let requests = captured.clone();
+                    let scripts = scripts.clone();
+                    async move {
+                        requests
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .push(body);
+                        let script = scripts
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .next()
+                            .unwrap_or_else(completed_stream_frames);
+                        ([("content-type", "text/event-stream")], script)
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            Ok(Self {
+                address,
+                requests,
+                server,
+            })
+        }
+
+        fn model(&self, id: &str) -> Model {
+            let mut model = crate::models_generated::get_builtin_provider_models("anthropic")
+                .expect("models")[0]
+                .clone();
+            model.base_url = format!("http://{}", self.address);
+            model.id = id.to_owned();
+            model.compat = Some(crate::model::ModelCompat(
+                serde_json::from_value(json!({"supportsForcedToolChoice":true})).expect("compat"),
+            ));
+            model
+        }
+
+        fn tool_choices(&self) -> Vec<Option<Value>> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .map(|body| body.get("tool_choice").cloned())
+                .collect()
+        }
+    }
+
+    impl Drop for ScriptedGateway {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    fn tool_choice_context() -> Context {
+        Context {
+            tools: Some(vec![Tool {
+                name: "get_weather".into(),
+                description: "Get the weather".into(),
+                parameters: json!({"type":"object","properties":{}}),
+                output_schema: None,
+                freeform: None,
+                constrained_sampling: None,
+            }]),
+            ..Context::default()
+        }
+    }
+
+    async fn run_forced_choice_turn(
+        model: &Model,
+        tool_choice: Value,
+    ) -> anyhow::Result<crate::types::AssistantMessage> {
+        let mut options = StreamOptions::default();
+        options.request.api_key = Some("fake-key".into());
+        options.request.max_retries = Some(0);
+        options.extra.insert("toolChoice".into(), tool_choice);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream(model, &tool_choice_context(), Some(options)).result(),
+        )
+        .await?
+        .map_err(|error| anyhow::anyhow!("{error:?}"))
+    }
+
+    #[tokio::test]
+    async fn ping_and_in_band_refusal_of_forced_choice_retries_without_tool_choice()
+    -> anyhow::Result<()> {
+        // Given
+        let gateway = ScriptedGateway::start(vec![
+            [message_start_frame(), ping_frame(), refusal_frame()].concat(),
+        ])
+        .await?;
+        let model = gateway.model("forced-choice-in-band-gateway");
+        let forced = json!({"type":"tool","name":"get_weather"});
+
+        // When
+        let first = run_forced_choice_turn(&model, forced.clone()).await?;
+        let second = run_forced_choice_turn(&model, forced).await?;
+
+        // Then
+        assert_eq!(first.stop_reason, StopReason::Stop);
+        assert_eq!(second.stop_reason, StopReason::Stop);
+        assert_eq!(
+            gateway.tool_choices(),
+            vec![
+                Some(json!({"type":"tool","name":"get_weather"})),
+                None,
+                None,
+            ]
+        );
+        assert!(crate::utils::tool_choice_fallback::has_refused_forced_tool_choice(&model));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn in_band_refusal_after_content_block_start_fails_without_retry() -> anyhow::Result<()> {
+        // Given
+        let gateway = ScriptedGateway::start(vec![
+            [message_start_frame(), text_start_frame(), refusal_frame()].concat(),
+        ])
+        .await?;
+        let model = gateway.model("forced-choice-in-band-after-content");
+
+        // When
+        let response =
+            run_forced_choice_turn(&model, json!({"type":"tool","name":"get_weather"})).await?;
+
+        // Then
+        assert_eq!(response.stop_reason, StopReason::Error);
+        assert_eq!(
+            gateway.tool_choices(),
+            vec![Some(json!({"type":"tool","name":"get_weather"}))]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn in_band_refusal_without_forced_choice_fails_without_retry() -> anyhow::Result<()> {
+        // Given
+        let gateway = ScriptedGateway::start(vec![
+            [message_start_frame(), ping_frame(), refusal_frame()].concat(),
+        ])
+        .await?;
+        let model = gateway.model("forced-choice-in-band-auto");
+
+        // When
+        let response = run_forced_choice_turn(&model, json!("auto")).await?;
+
+        // Then
+        assert_eq!(response.stop_reason, StopReason::Error);
+        assert_eq!(gateway.tool_choices(), vec![Some(json!({"type":"auto"}))]);
         Ok(())
     }
 }

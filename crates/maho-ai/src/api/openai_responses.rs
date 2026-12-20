@@ -236,6 +236,16 @@ async fn prime_responses_body(
     prime_responses_body_with_provenance(body, &Arc::default(), "", false).await
 }
 
+/// Model output or a terminal event. The lifecycle events a stream sends before any output and a
+/// gateway's own keepalive frames (any type outside the `response.` namespace) carry neither
+/// (senpi#8636, `responsesEventHasContent`).
+fn responses_event_has_content(kind: &str) -> bool {
+    match kind {
+        "response.created" | "response.queued" | "response.in_progress" => false,
+        _ => kind.starts_with("response."),
+    }
+}
+
 async fn prime_responses_body_with_provenance(
     mut body: ResponsesBody,
     provenance: &ResponsesFailureSlot,
@@ -311,12 +321,7 @@ async fn prime_responses_body_with_provenance(
                         },
                     );
                 }
-                if kind.starts_with("response.output_")
-                    || kind.starts_with("response.content_")
-                    || kind.starts_with("response.reasoning")
-                    || kind.starts_with("response.function_call")
-                    || kind.starts_with("response.custom_tool_call")
-                {
+                if responses_event_has_content(kind) {
                     return Ok(
                         Box::pin(futures::stream::iter(buffered).chain(body)) as ResponsesBody
                     );
@@ -2886,5 +2891,21 @@ mod audit_resp2_tests {
             panic!("content must commit stream");
         };
         assert_eq!(replay.next().await.expect("chunk").expect("bytes"), bytes);
+    }
+
+    #[test]
+    fn lifecycle_and_keepalive_events_do_not_commit_the_prime() {
+        for (kind, content) in [
+            ("response.created", false),
+            ("response.queued", false),
+            ("response.in_progress", false),
+            ("gateway_ping", false),
+            ("error", false),
+            ("response.output_text.delta", true),
+            ("response.completed", true),
+            ("response.incomplete", true),
+        ] {
+            assert_eq!(responses_event_has_content(kind), content, "{kind}");
+        }
     }
 }
