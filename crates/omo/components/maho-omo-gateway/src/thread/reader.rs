@@ -18,7 +18,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::contracts_results::ThreadReadSource;
-use super::errors::{ThreadToolFailure, thread_tool_failure};
+use super::errors::ThreadToolFailure;
 use super::operation_errors::thread_operation_failure;
 pub use super::read_cursor::{
     CursorDirection, THREAD_TAIL_MAX_ITEMS, cursor_direction, decode_transcript_cursor,
@@ -139,7 +139,7 @@ pub fn revision_of(entries: &[Value]) -> String {
 
 /// The failure a reader returns for a cursor it did not issue.
 pub fn invalid_read_cursor() -> ThreadToolFailure {
-    thread_tool_failure(
+    thread_operation_failure(
         "cursor_invalid",
         "The cursor is not a cursor this reader issued.",
         "Re-read the thread without a cursor to get a fresh next_cursor, or call thread_list (tool.thread_list() in an eval cell) to confirm the thread address.",
@@ -583,7 +583,7 @@ pub fn read_transcript_window(
                 .any(|entry| durable_message(entry).is_some())
         };
         if tail.size > THREAD_READ_MAX_BYTES as u64 && !has_message {
-            return Err(Box::new(thread_tool_failure(
+            return Err(Box::new(thread_operation_failure(
                 "message_too_large",
                 "No complete transcript message was found in the 1 MiB tail scan window.",
                 "In an eval cell, call tool.thread_read({ thread: thread, cursor: error.details.next_cursor }) with the same thread, then follow next_cursor until absent.",
