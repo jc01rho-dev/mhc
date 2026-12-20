@@ -266,6 +266,15 @@ pub struct AddonCommand {
     pub handler: Arc<dyn Fn(TaskScope, String) -> String + Send + Sync>,
 }
 
+/// A change of the owning session's hold, told to the addons by [`TaskAddon::session_hold`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldChange {
+    /// The user stopped the session: make no progress they did not ask for.
+    Paused,
+    /// The hold ended (a resume at least as new as the pause): continue.
+    Released,
+}
+
 /// Tools and commands built on the task machinery.
 pub trait TaskAddon: Send + Sync {
     fn tools(&self) -> Vec<AddonTool>;
@@ -282,9 +291,16 @@ pub trait TaskAddon: Send + Sync {
     ) -> Option<Result<ToolResult, String>> {
         None
     }
+    /// The owning session was held or released. A hold lasts until a resume at least as new as the
+    /// pause that began it; an older resume does not reach the addons.
+    fn session_hold(&self, _scope: &TaskScope, _change: HoldChange) {}
 }
 
 static MANAGERS: Mutex<Option<HashMap<PathBuf, Arc<TaskManager>>>> = Mutex::new(None);
+
+/// The stop sequence each held session was last stopped at; a session that is not in it is not
+/// held.
+static HOLDS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -1014,6 +1030,66 @@ fn register_delegated_inbox(api: &mut ExtensionApi) {
     );
 }
 
+/// Tells the addons when the owning session is held or released (`session_hold_changed`).
+fn register_session_hold(api: &mut ExtensionApi, shared: &Arc<Shared>) {
+    let hold_shared = Arc::clone(shared);
+    api.on(
+        maho_ext_api::EventKind::SessionHoldChanged,
+        Arc::new(move |event, ctx| {
+            let session_id = ctx.session_manager.session_id().to_owned();
+            let change = match event {
+                maho_ext_api::ExtensionEvent::SessionHoldChanged {
+                    change, pause_seq, ..
+                } => Some((change.clone(), *pause_seq)),
+                _ => None,
+            };
+            let shared = Arc::clone(&hold_shared);
+            Box::pin(async move {
+                if let Some((change, sequence)) = change {
+                    apply_hold(&shared, &session_id, &change, sequence);
+                }
+                Ok(maho_ext_api::EventResult::None)
+            })
+        }),
+    );
+}
+
+/// Applies a `session_hold_changed` event (`paused` or `resumed` at `sequence`) to the session's
+/// hold and, when it changed the hold, tells the addons. A resume older than the pause that began
+/// the hold is ignored, and so is a resume of a session that is not held.
+fn apply_hold(shared: &Arc<Shared>, session_id: &str, change: &str, sequence: u64) {
+    let change = {
+        let mut holds = lock(&HOLDS);
+        let holds = holds.get_or_insert_with(HashMap::new);
+        match change {
+            "paused" => {
+                let held = holds.entry(session_id.to_owned()).or_insert(sequence);
+                *held = (*held).max(sequence);
+                HoldChange::Paused
+            }
+            "resumed" => match holds.get(session_id) {
+                Some(held) if sequence >= *held => {
+                    holds.remove(session_id);
+                    HoldChange::Released
+                }
+                _ => return,
+            },
+            _ => return,
+        }
+    };
+    let scope = TaskScope {
+        shared: Arc::clone(shared),
+        info: Arc::new(CallInfo {
+            cwd: shared.cwd.clone(),
+            session_id: session_id.to_owned(),
+            parent_model: None,
+        }),
+    };
+    for addon in &shared.config.addons {
+        addon.session_hold(&scope, change);
+    }
+}
+
 impl Extension for TaskExtension {
     fn register(&self, api: &mut ExtensionApi) {
         register_delegated_inbox(api);
@@ -1030,6 +1106,7 @@ impl Extension for TaskExtension {
                 Box::pin(async { Ok(maho_ext_api::EventResult::None) })
             }),
         );
+        register_session_hold(api, &shared);
         for definition in definitions(&shared) {
             if let Err(error) = api.try_register_tool(definition) {
                 maho_ext_api::diagnostic(&format!("task: {error}"));
@@ -1308,6 +1385,50 @@ mod tests {
 
         trusted.store(false, Ordering::SeqCst);
         assert!(!starts_project_agent(&scope));
+    }
+
+    /// The addons hear of a hold and of its release, each once; a resume older than the pause that
+    /// began the hold leaves the session held.
+    #[test]
+    fn an_older_resume_does_not_release_a_hold() {
+        struct HoldLog(Mutex<Vec<HoldChange>>);
+
+        impl TaskAddon for HoldLog {
+            fn tools(&self) -> Vec<AddonTool> {
+                Vec::new()
+            }
+
+            fn session_hold(&self, _scope: &TaskScope, change: HoldChange) {
+                lock(&self.0).push(change);
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tmp");
+        let log = Arc::new(HoldLog(Mutex::default()));
+        let scope = TaskScope::detached(
+            TaskExtension {
+                agent_dir: None,
+                runner: Arc::new(IdleRunner),
+                available_models: Arc::new(Vec::<String>::new),
+                isolation: None,
+                observers: Vec::new(),
+                hooks: HookChain::default(),
+                addons: vec![Arc::clone(&log) as Arc<dyn TaskAddon>],
+                project_trusted: true,
+            },
+            dir.path().to_path_buf(),
+            "hold-session",
+            json!({}),
+        );
+        // Given a session held at sequence 3.
+        apply_hold(&scope.shared, "hold-session", "paused", 3);
+        // When a resume for an older pause arrives, then the session stays held.
+        apply_hold(&scope.shared, "hold-session", "resumed", 2);
+        assert_eq!(*lock(&log.0), [HoldChange::Paused]);
+        // When the matching resume arrives, then the hold ends once; a later resume is ignored.
+        apply_hold(&scope.shared, "hold-session", "resumed", 3);
+        apply_hold(&scope.shared, "hold-session", "resumed", 4);
+        assert_eq!(*lock(&log.0), [HoldChange::Paused, HoldChange::Released]);
     }
 }
 
