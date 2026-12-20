@@ -14,7 +14,7 @@ use crate::messages::{
     create_branch_summary_message, create_compaction_summary_message, create_custom_message,
     is_context_excluded_custom_message,
 };
-use crate::session_manager::SessionManager;
+use crate::session_manager::{SessionManager, refused_turn_indexes};
 
 /// senpi BranchSummaryResult.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -177,8 +177,15 @@ pub fn prepare_branch_entries(entries: &[Value], token_budget: i64) -> BranchPre
     let mut file_ops = create_file_ops();
     let mut total_tokens: i64 = 0;
 
-    for entry in entries {
-        if entry.get("type").and_then(Value::as_str) == Some("branch_summary")
+    // Refusal detection and built-in summaries' file history both span the entire branch, including
+    // entries outside the token budget: collect message-entry indexes in the same forward pass (#8917).
+    let mut message_entry_indices: Vec<usize> = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let entry_type = entry.get("type").and_then(Value::as_str);
+        if entry_type == Some("message") {
+            message_entry_indices.push(index);
+        }
+        if entry_type == Some("branch_summary")
             && !entry
                 .get("fromHook")
                 .and_then(Value::as_bool)
@@ -198,9 +205,32 @@ pub fn prepare_branch_entries(entries: &[Value], token_budget: i64) -> BranchPre
         }
     }
 
+    // A policy-refused turn is never summarized: the summary would replay what was refused (senpi#7989).
+    let refused_entry_indices: HashSet<usize> = {
+        let refused_messages: Vec<Value> = message_entry_indices
+            .iter()
+            .map(|&index| {
+                entries[index]
+                    .get("message")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            })
+            .collect();
+        refused_turn_indexes(&refused_messages)
+            .into_iter()
+            .filter_map(|message_index| message_entry_indices.get(message_index).copied())
+            .collect()
+    };
+
     // Walk newest to oldest and append, then reverse once: inserting at the front was quadratic in the
     // branch length (senpi#8917).
-    for entry in entries.iter().rev() {
+    for index in (0..entries.len()).rev() {
+        let entry = &entries[index];
+        if entry.get("type").and_then(Value::as_str) == Some("message")
+            && refused_entry_indices.contains(&index)
+        {
+            continue;
+        }
         let Some(message) = get_message_from_entry(entry) else {
             continue;
         };
@@ -299,6 +329,87 @@ pub fn create_branch_compaction_preparation(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // senpi#8917: the discarded prefix still contributes its file history, and a summary crossing the
+    // budget stays out at exactly 90% of it.
+    #[test]
+    fn discarded_prefix_history_is_kept_when_a_summary_crosses_the_budget() {
+        let timestamp = "2026-01-01T00:00:00.000Z";
+        let entries = vec![
+            json!({"id":"old","parentId":null,"timestamp":timestamp,"type":"branch_summary",
+                "fromId":"other","summary":"older history",
+                "details":{"readFiles":["a.ts"],"modifiedFiles":["b.ts"]}}),
+            json!({"id":"cut","parentId":"old","timestamp":timestamp,"type":"compaction",
+                "firstKeptEntryId":"cut","tokensBefore":200,"summary":"more than one token"}),
+            json!({"id":"note","parentId":"cut","timestamp":timestamp,"type":"custom_message",
+                "customType":"note","content":"note","display":true}),
+            json!({"id":"end","parentId":"note","timestamp":timestamp,"type":"message",
+                "message":{"role":"user","content":"word".repeat(8),"timestamp":1}}),
+        ];
+        let at_boundary = prepare_branch_entries(&entries, 10);
+        let roles: Vec<&str> = at_boundary
+            .messages
+            .iter()
+            .filter_map(|message| message.get("role").and_then(Value::as_str))
+            .collect();
+        assert_eq!(roles, ["custom", "user"]);
+        assert_eq!(at_boundary.total_tokens, 9);
+        assert!(at_boundary.file_ops.read.contains("a.ts"));
+        assert!(at_boundary.file_ops.edited.contains("b.ts"));
+
+        let below_boundary = prepare_branch_entries(&entries, 11);
+        let roles: Vec<&str> = below_boundary
+            .messages
+            .iter()
+            .filter_map(|message| message.get("role").and_then(Value::as_str))
+            .collect();
+        assert_eq!(roles, ["compactionSummary", "custom", "user"]);
+        assert_eq!(below_boundary.total_tokens, 14);
+    }
+
+    // senpi#8917: the refusal indexes count messages only, even with other entries between them.
+    #[test]
+    fn keeps_a_long_branch_chronological_across_a_refused_turn_and_a_non_message_entry() {
+        let timestamp = "2026-01-01T00:00:00.000Z";
+        let mut entries: Vec<Value> = (0..1024)
+            .map(|index| {
+                let parent_id = if index == 512 {
+                    json!("refusal")
+                } else if index == 0 {
+                    Value::Null
+                } else {
+                    json!((index - 1).to_string())
+                };
+                json!({
+                    "id": index.to_string(), "parentId": parent_id, "timestamp": timestamp,
+                    "type": "message",
+                    "message": { "role": "user", "content": "word", "timestamp": index }
+                })
+            })
+            .collect();
+        entries.splice(
+            512..512,
+            [
+                json!({"id":"meta","parentId":"511","timestamp":timestamp,
+                    "type":"session_info","name":"midpoint"}),
+                json!({"id":"refusal","parentId":"meta","timestamp":timestamp,"type":"message",
+                    "message":{"role":"assistant","content":[{"type":"text","text":""}],
+                        "stopReason":"error","stopDetails":{"type":"refusal"},"timestamp":512}}),
+            ],
+        );
+
+        let result = prepare_branch_entries(&entries, 0);
+        assert_eq!(result.total_tokens, 1023);
+        let timestamps: Vec<i64> = result
+            .messages
+            .iter()
+            .filter_map(|message| message.get("timestamp").and_then(Value::as_i64))
+            .collect();
+        let expected: Vec<i64> = (0..1023)
+            .map(|index| if index < 511 { index } else { index + 1 })
+            .collect();
+        assert_eq!(timestamps, expected);
+    }
 
     fn message_entry(id: &str, parent: Option<&str>, message: Value) -> Value {
         json!({ "id": id, "parentId": parent, "type": "message", "message": message })
