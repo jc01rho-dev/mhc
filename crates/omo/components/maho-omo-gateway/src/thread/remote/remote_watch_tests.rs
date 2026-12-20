@@ -10,7 +10,7 @@ use tokio::sync::Notify;
 
 use super::*;
 use crate::thread::remote::lookup_gate::{LookupGate, LookupStart};
-use crate::thread::remote::ports::RemoteLookupOutcome;
+use crate::thread::remote::ports::{RemoteLookupOutcome, WatchRecordHandler, WatchStatusHandler};
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -79,6 +79,9 @@ impl LiveAttach {
     }
 }
 
+type HoldHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+type StateReadHook = Arc<dyn Fn(&FakeDevice) -> Result<(), String> + Send + Sync>;
+
 struct FakeDevice {
     state: Mutex<Value>,
     failures: Mutex<usize>,
@@ -89,6 +92,9 @@ struct FakeDevice {
     missing: Mutex<HashSet<String>>,
     connects: Mutex<usize>,
     delays: Mutex<Vec<u64>>,
+    get_states: Mutex<usize>,
+    on_hold: Mutex<Option<HoldHook>>,
+    on_state_read: Mutex<Option<StateReadHook>>,
     lookup_gate: LookupGate,
 }
 
@@ -123,6 +129,9 @@ impl FakeDevice {
             missing: Mutex::new(HashSet::new()),
             connects: Mutex::new(1),
             delays: Mutex::new(Vec::new()),
+            get_states: Mutex::new(0),
+            on_hold: Mutex::new(None),
+            on_state_read: Mutex::new(None),
             lookup_gate,
         })
     }
@@ -162,6 +171,10 @@ impl FakeDevice {
                 let me = Arc::clone(&dev_hold);
                 Box::pin(async move {
                     lock(&me.attaches).push(session_id.clone());
+                    let hook = lock(&me.on_hold).clone();
+                    if let Some(hook) = hook {
+                        hook(&session_id)?;
+                    }
                     if lock(&me.missing).contains(&session_id) {
                         return Err("session_not_found".to_owned());
                     }
@@ -197,6 +210,16 @@ impl FakeDevice {
             get_state: Arc::new(move |_device, _session_id| {
                 let me = Arc::clone(&dev_state);
                 Box::pin(async move {
+                    *lock(&me.get_states) += 1;
+                    let hook = lock(&me.on_state_read).clone();
+                    if let Some(hook) = hook
+                        && let Err(reason) = hook(&me)
+                    {
+                        return RemoteCommandOutcome::Refused {
+                            reason,
+                            detail: None,
+                        };
+                    }
                     let mut failures = lock(&me.failures);
                     if *failures > 0 {
                         *failures -= 1;
@@ -608,4 +631,291 @@ async fn backlog_past_queue_bound_compacts_content_and_forces_one_resync() {
     seen.until(1).await;
     watch.stop();
     assert_eq!(seen.entries(), vec!["resync running -> idle settled=[7]"]);
+}
+
+type StopSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
+async fn batch_ends_when_handler_stops_watch(stop_at: &str) {
+    let device = FakeDevice::new(idle_state(), false, 5_000);
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let stop_slot: StopSlot = Arc::new(Mutex::new(None));
+    let seen_record = Arc::clone(&seen);
+    let stop_record = Arc::clone(&stop_slot);
+    let record_stops = stop_at == "record";
+    let record: WatchRecordHandler = Arc::new(move |value| {
+        lock(&seen_record).push(
+            value
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        if record_stops {
+            let stop = lock(&stop_record).clone();
+            if let Some(stop) = stop {
+                stop();
+            }
+        }
+        Ok(())
+    });
+    let seen_status = Arc::clone(&seen);
+    let stop_status = Arc::clone(&stop_slot);
+    let status_stops = stop_at == "status";
+    let status: WatchStatusHandler = Arc::new(move |change| {
+        lock(&seen_status).push(change.to.clone());
+        if status_stops {
+            let stop = lock(&stop_status).clone();
+            if let Some(stop) = stop {
+                stop();
+            }
+        }
+        Ok(())
+    });
+    let handlers = RemoteWatchHandlers {
+        record,
+        status: Some(status),
+        resynced: None,
+        lost: None,
+    };
+    let watch = watching(&device, handlers, false).await;
+    *lock(&stop_slot) = Some(Arc::clone(&watch.stop));
+    device.records(
+        1,
+        vec![
+            json!({ "type": "agent_start" }),
+            json!({ "type": "message_update" }),
+        ],
+        None,
+    );
+    assert_eq!(watch.ended.await, "stopped");
+    let expected: Vec<String> = if record_stops {
+        vec!["agent_start".to_owned()]
+    } else {
+        vec!["agent_start".to_owned(), "running".to_owned()]
+    };
+    assert_eq!(*lock(&seen), expected);
+}
+
+#[tokio::test]
+async fn record_handler_stopping_watch_ends_batch_at_that_callback() {
+    batch_ends_when_handler_stops_watch("record").await;
+}
+
+#[tokio::test]
+async fn status_handler_stopping_watch_ends_batch_at_that_callback() {
+    batch_ends_when_handler_stops_watch("status").await;
+}
+
+#[tokio::test]
+async fn one_of_two_watches_stopping_before_a_replacement_attach_leaves_only_live_recovering() {
+    for fails in [false, true] {
+        let device = FakeDevice::new(idle_state(), false, 5_000);
+        let stop_slot: StopSlot = Arc::new(Mutex::new(None));
+        let first_replacement = Arc::new(Mutex::new(true));
+        let hook: HoldHook = {
+            let stop_slot = Arc::clone(&stop_slot);
+            let first_replacement = Arc::clone(&first_replacement);
+            Arc::new(move |key: &str| -> Result<(), String> {
+                if key != "replacement" {
+                    return Ok(());
+                }
+                {
+                    let mut pending = lock(&first_replacement);
+                    if !*pending {
+                        return Ok(());
+                    }
+                    *pending = false;
+                }
+                let stop = lock(&stop_slot).clone();
+                if let Some(stop) = stop {
+                    stop();
+                }
+                if fails {
+                    return Err(String::new());
+                }
+                Ok(())
+            })
+        };
+        *lock(&device.on_hold) = Some(hook);
+        let stopped = Recorder::new();
+        let live = Recorder::new();
+        let first = watching(&device, stopped.handlers(), false).await;
+        *lock(&stop_slot) = Some(Arc::clone(&first.stop));
+        let second = watching(&device, live.handlers(), false).await;
+        *lock(&device.locate_key) = Some("replacement".to_owned());
+
+        let attaches: Vec<Arc<LiveAttach>> = lock(&device.live).clone();
+        for attach in attaches {
+            attach.end("session_replaced");
+        }
+        let resync_line = "resync - -> idle settled=[] restarted";
+        let mut waited = 1;
+        loop {
+            live.until(waited).await;
+            if live.entries().last().map(String::as_str) == Some(resync_line) {
+                break;
+            }
+            waited += 1;
+        }
+        second.stop();
+        assert_eq!(first.ended.await, "stopped");
+        assert!(stopped.entries().is_empty());
+        assert_eq!(live.entries().last().map(String::as_str), Some(resync_line));
+        assert_eq!(*lock(&device.get_states), 1);
+    }
+}
+
+#[tokio::test]
+async fn two_overflows_drain_one_resync_before_next_live_record() {
+    let device = FakeDevice::new(idle_state(), false, 5_000);
+    let seen = Recorder::new();
+    let watch = watching(&device, seen.handlers(), true).await;
+    let backlog: Vec<Value> = (0..300)
+        .map(|_| json!({ "type": "message_update" }))
+        .collect();
+    device.records(1, backlog.clone(), None);
+    device.records(1, backlog, None);
+    device.records(
+        1,
+        vec![json!({ "type": "agent_start", "turnId": "8" })],
+        None,
+    );
+    seen.until(2).await;
+    watch.stop();
+    assert_eq!(
+        seen.entries(),
+        vec!["resync idle -> idle settled=[]", "record agent_start 8"]
+    );
+}
+
+#[tokio::test]
+async fn relocated_first_read_failing_during_a_detach_keeps_the_restart() {
+    for gone in [false, true] {
+        let device = FakeDevice::new(idle_state(), false, 5_000);
+        *lock(&device.failures) = 1;
+        let reads = Arc::new(Mutex::new(0usize));
+        let hook: StateReadHook = {
+            let reads = Arc::clone(&reads);
+            Arc::new(move |dev: &FakeDevice| -> Result<(), String> {
+                let read = {
+                    let mut n = lock(&reads);
+                    *n += 1;
+                    *n
+                };
+                if read == 1 {
+                    dev.current().end("peer_detached");
+                }
+                if read == 2 && gone {
+                    *lock(&dev.locate_key) = None;
+                    return Err("session_not_found".to_owned());
+                }
+                Ok(())
+            })
+        };
+        *lock(&device.on_state_read) = Some(hook);
+        *lock(&device.locate_key) = Some("s1-after".to_owned());
+        let seen = Recorder::new();
+        let watch = watching(&device, seen.handlers(), false).await;
+
+        device.current().end("session_replaced");
+        if gone {
+            assert_eq!(watch.ended.await, "session_replaced");
+            assert_eq!(seen.entries(), vec!["lost peer_detached"]);
+        } else {
+            seen.until(2).await;
+            device.snapshot(2);
+            seen.until(3).await;
+            watch.stop();
+            assert_eq!(
+                seen.entries(),
+                vec![
+                    "lost peer_detached",
+                    "resync - -> idle settled=[] restarted",
+                    "resync idle -> idle settled=[]",
+                ]
+            );
+        }
+        assert_eq!(*lock(&device.attaches), vec!["s1", "s1-after", "s1-after"]);
+        assert_eq!(*lock(&device.delays), vec![1_000]);
+    }
+}
+
+async fn recovery_state_read_racing_its_failure(reason: &str, retry: bool, loss: Option<&str>) {
+    let device = FakeDevice::new(idle_state(), false, 5_000);
+    *lock(&device.failures) = 1;
+    let reads = Arc::new(Mutex::new(0usize));
+    let hook: StateReadHook = {
+        let reads = Arc::clone(&reads);
+        let reason = reason.to_owned();
+        Arc::new(move |dev: &FakeDevice| -> Result<(), String> {
+            let read = {
+                let mut n = lock(&reads);
+                *n += 1;
+                *n
+            };
+            if read == 1 {
+                dev.current().end(&reason);
+            }
+            if read == 2 {
+                dev.records(
+                    1,
+                    vec![json!({ "type": "agent_start", "turnId": "8" })],
+                    Some(vec![1]),
+                );
+                dev.records(1, vec![json!({ "type": "marker" })], None);
+            }
+            Ok(())
+        })
+    };
+    *lock(&device.on_state_read) = Some(hook);
+    *lock(&device.locate_key) = Some("s1-after".to_owned());
+    let seen = Recorder::new();
+    let watch = watching(&device, seen.handlers(), false).await;
+
+    if retry {
+        device.current().end("closed");
+    } else {
+        device.snapshot(2);
+    }
+    seen.until(if loss.is_none() { 3 } else { 4 }).await;
+    watch.stop();
+
+    let mut expected = Vec::new();
+    if let Some(loss) = loss {
+        expected.push(format!("lost {loss}"));
+    }
+    expected.push(format!(
+        "resync - -> idle settled=[]{}",
+        if loss.is_none() { " restarted" } else { "" }
+    ));
+    expected.push("record agent_start 8".to_owned());
+    expected.push("record marker".to_owned());
+    assert_eq!(seen.entries(), expected);
+    let expected_attaches = if retry {
+        vec!["s1", "s1", "s1"]
+    } else if loss.is_none() {
+        vec!["s1", "s1-after"]
+    } else {
+        vec!["s1", "s1"]
+    };
+    assert_eq!(*lock(&device.attaches), expected_attaches);
+    assert_eq!(*lock(&reads), 2);
+    let expected_delays: Vec<u64> = if loss.is_none() {
+        Vec::new()
+    } else {
+        vec![1_000]
+    };
+    assert_eq!(*lock(&device.delays), expected_delays);
+}
+
+#[tokio::test]
+async fn recovery_state_read_racing_failure_delivers_first_replacement_record() {
+    for (reason, retry, loss) in [
+        ("peer_detached", false, Some("peer_detached")),
+        ("peer_detached", true, Some("closed")),
+        ("session_replaced", false, None),
+        ("session_closed", false, None),
+    ] {
+        recovery_state_read_racing_its_failure(reason, retry, loss).await;
+    }
 }
