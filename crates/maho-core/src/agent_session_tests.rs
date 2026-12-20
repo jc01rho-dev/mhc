@@ -27309,6 +27309,29 @@ async fn a_notice_is_written_without_a_turn_when_its_run_ends_without_a_tool_bou
     session.dispose().await;
 }
 
+// senpi#4670: a replacement disposes the old session while its command still unwinds; settling that command's
+// input must not restore the released hold through the retired session.
+#[tokio::test]
+async fn a_disposed_session_never_restores_a_released_hold_at_input_settlement() {
+    let session = test_session();
+    lock(&session.engine_turn_hold).add_hold(
+        crate::engine_turn_hold::HoldKind::SessionHold,
+        Some("session_hold:1"),
+        Some(serde_json::json!({"localSeq": 1})),
+    );
+    session.begin_person_input();
+    assert!(lock(&session.engine_turn_input).has_pending());
+    assert!(!lock(&session.engine_turn_hold).held());
+
+    session.dispose().await;
+    session.settle_input_release().await;
+
+    assert!(
+        !lock(&session.engine_turn_hold).held(),
+        "the retired session restored the released hold"
+    );
+}
+
 #[tokio::test]
 async fn a_notice_is_taken_by_a_session_a_persons_stop_holds_starting_nothing() {
     let (session, _provider) = ledger_session(vec![]);

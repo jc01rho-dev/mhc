@@ -8845,7 +8845,10 @@ impl AgentSession {
     /// Every input release settles here, once nothing could still admit it: no prompt in flight and no run
     /// active. Called from every prompt's end, from run settlement, and after an answer is dispatched.
     pub(crate) async fn settle_input_release(&self) {
-        if !lock(&self.engine_turn_input).has_pending() {
+        // A replacement can dispose this session while its command still unwinds: a released hold is never
+        // restored through the retired session (senpi#4670).
+        let disposed = self.state().disposed;
+        if disposed || !lock(&self.engine_turn_input).has_pending() {
             return;
         }
         if self.prompts_in_flight.load(Ordering::SeqCst) > 0
