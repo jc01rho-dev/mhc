@@ -1,6 +1,9 @@
 //! Model choice for a delegated task: an explicit model, a configured category or the agent's own
 //! models, resolved with `maho_model_select::resolve_delegate_model` (spec model-selection §5.4).
 use crate::agents::AgentDefinition;
+use maho_config::allowed_providers::{
+    allowed_providers, allowed_providers_refusal, is_provider_allowed,
+};
 use maho_model_select::{
     DelegateChoice, DelegateInput, normalize_reasoning, resolve_delegate_model,
 };
@@ -229,23 +232,63 @@ fn usable(models: &[String]) -> Vec<String> {
 
 /// Chooses the model, thinking level and category extras for one task.
 ///
+/// Models matching `exclude_models` are never chosen. Under `task.allowedProviders` (omo #16403)
+/// the chosen model and every fallback candidate are on a listed provider; an unlisted explicit
+/// model, a chain with no listed model and an empty list are refused.
+///
 /// # Errors
-/// An unknown or disabled category (the message lists the configured ones).
+/// An unknown or disabled category (the message lists the configured ones), or no model allowed
+/// by `task.allowedProviders`.
 pub fn choose_model(
     agent: &AgentDefinition,
     request: &ModelRequest<'_>,
     context: &ModelContext<'_>,
 ) -> Result<ModelChoice, String> {
+    let Some(allowed) = allowed_providers(context.view) else {
+        return choose_within(agent, request, context, None);
+    };
+    let listed = Some(allowed.as_slice());
+    let choice = choose_within(agent, request, context, listed)?;
+    match choice.model.as_deref() {
+        Some(model) if is_provider_allowed(model, listed) => Ok(choice),
+        Some(model) => Err(allowed_providers_refusal(model, &allowed)),
+        None => {
+            // Nothing listed is left: name the route the child would otherwise have taken.
+            let route = choose_within(agent, request, context, None)
+                .ok()
+                .and_then(|choice| choice.model)
+                .filter(|model| !is_provider_allowed(model, listed))
+                .unwrap_or_default();
+            Err(allowed_providers_refusal(&route, &allowed))
+        }
+    }
+}
+
+/// [`choose_model`] with the candidates held to `allowed` (`task.allowedProviders`): an unlisted
+/// provider is skipped like one without a login, and an unlisted explicit model is refused.
+fn choose_within(
+    agent: &AgentDefinition,
+    request: &ModelRequest<'_>,
+    context: &ModelContext<'_>,
+    allowed: Option<&[String]>,
+) -> Result<ModelChoice, String> {
+    let requested_parent = context.parent_model.filter(|p| !p.trim().is_empty());
+    let parent = requested_parent.filter(|p| is_provider_allowed(p, allowed));
     let mut choice = ModelChoice::default();
     let mut input = DelegateInput {
         available: context.available.to_vec(),
-        system_default: context.parent_model.map(str::to_owned),
+        system_default: parent.map(str::to_owned),
         has_model_cache: !context.available.is_empty(),
         ..DelegateInput::default()
     };
     let mut reasoning = None;
     let mut rung_reasoning: Vec<(String, String)> = Vec::new();
     if let Some(model) = request.explicit_model.filter(|m| !m.trim().is_empty()) {
+        if let Some(list) = allowed
+            && !is_provider_allowed(model, allowed)
+        {
+            return Err(allowed_providers_refusal(model, list));
+        }
         input.user_model = Some(model.trim().to_owned());
         choice.source = "explicit".into();
     } else if let Some(category) = request.category.filter(|c| !c.trim().is_empty()) {
@@ -269,9 +312,12 @@ pub fn choose_model(
             });
         };
         let (user_model, fallbacks) = category_input(fields);
+        let mut models: Vec<String> = user_model.into_iter().chain(fallbacks).collect();
+        models.retain(|model| is_provider_allowed(model, allowed));
+        let mut models = models.into_iter();
         rung_reasoning = entry_reasonings(fields);
-        input.user_model = user_model;
-        input.user_fallbacks = fallbacks;
+        input.user_model = models.next();
+        input.user_fallbacks = models.collect();
         reasoning = fields
             .get("reasoning")
             .and_then(Value::as_str)
@@ -295,7 +341,9 @@ pub fn choose_model(
         }
         choice.source = format!("category:{category}");
     } else {
-        let mut models = usable(&agent.models).into_iter();
+        let mut models = usable(&agent.models)
+            .into_iter()
+            .filter(|model| is_provider_allowed(model, allowed));
         input.user_model = models.next();
         input.user_fallbacks = models.collect();
         choice.source = if input.user_model.is_some() {
@@ -319,7 +367,7 @@ pub fn choose_model(
             .cloned()
             .collect();
         // The parent session's model is the last candidate of a category or agent choice.
-        if let Some(parent) = context.parent_model.filter(|p| !p.trim().is_empty())
+        if let Some(parent) = parent
             && input.user_model.as_deref() != Some(parent)
             && !input.user_fallbacks.iter().any(|m| m == parent)
         {
@@ -327,7 +375,7 @@ pub fn choose_model(
         }
         choice.fallback = Some(FallbackPlan {
             models,
-            parent_model: context.parent_model.map(str::to_owned),
+            parent_model: parent.map(str::to_owned),
             available: context.available.to_vec(),
             reasoning: reasoning.clone(),
             rung_reasoning: rung_reasoning.clone(),
@@ -345,7 +393,11 @@ pub fn choose_model(
             choice.model = Some(resolved.model);
         }
         DelegateChoice::Deferred | DelegateChoice::None => {
-            choice.model = context.parent_model.map(str::to_owned);
+            choice.model = parent.map(str::to_owned);
+            if choice.model.is_none() && allowed.is_some() {
+                // Never fall back to an unlisted parent: the first remaining candidate runs.
+                choice.model = input.user_model.clone();
+            }
             choice.thinking = thinking_of(reasoning.as_deref());
             choice.source = "parent".into();
             choice.fallback = None;
@@ -659,5 +711,76 @@ mod tests {
         assert_eq!(choice.model.as_deref(), Some("m/agent"));
         assert_eq!(choice.thinking.as_deref(), Some("high"));
         assert_eq!(choice.source, "agent");
+    }
+
+    /// omo #16403: an unlisted provider is skipped and kept out of the fallback plan.
+    #[test]
+    fn allowed_providers_filter_the_model_and_every_fallback() {
+        let view = json!({
+            "categories": {"c": {"models": ["x/a", "y/b", "z/c"]}},
+            "task": {"allowedProviders": ["y", "z"]}
+        });
+        let available: Vec<String> = ["x/a", "y/b", "z/c", "p/main"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let choice = choose_model(
+            &task_agent(),
+            &category_request(),
+            &by_category(&view, &available, Some("p/main")),
+        )
+        .expect("choice");
+        assert_eq!(choice.model.as_deref(), Some("y/b"));
+        let plan = choice.fallback.expect("plan");
+        assert_eq!(plan.models, ["y/b", "z/c"]);
+        assert_eq!(
+            plan.parent_model, None,
+            "the unlisted parent is no candidate"
+        );
+    }
+
+    /// omo #16403: an unlisted explicit model, a chain with nothing listed and an empty list are
+    /// refused with the provider, the model and the setting named.
+    #[test]
+    fn allowed_providers_refuse_what_they_do_not_list() {
+        let view = json!({"task": {"allowedProviders": ["y"]}});
+        let error = choose_model(
+            &task_agent(),
+            &ModelRequest {
+                explicit_model: Some("x/b"),
+                ..ModelRequest::default()
+            },
+            &ModelContext {
+                view: Some(&view),
+                ..ModelContext::default()
+            },
+        )
+        .expect_err("unlisted explicit model");
+        assert_eq!(
+            error,
+            allowed_providers_refusal("x/b", &["y".to_owned()]),
+            "{error}"
+        );
+        let mut view = json!({
+            "categories": {"c": {"models": ["x/a"]}},
+            "task": {"allowedProviders": ["y"]}
+        });
+        let available = vec!["x/a".to_owned(), "p/main".to_owned()];
+        let error = choose_model(
+            &task_agent(),
+            &category_request(),
+            &by_category(&view, &available, Some("p/main")),
+        )
+        .expect_err("nothing listed");
+        assert!(error.contains("task.allowedProviders"), "{error}");
+        assert!(error.contains("\"x/a\""), "{error}");
+        view["task"] = json!({"allowedProviders": []});
+        let error = choose_model(
+            &task_agent(),
+            &category_request(),
+            &by_category(&view, &available, Some("p/main")),
+        )
+        .expect_err("an empty list allows none");
+        assert!(error.contains("no provider"), "{error}");
     }
 }

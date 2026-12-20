@@ -3,6 +3,7 @@
 //! its own session. Design ported from the oh-my-pi task model (executor + async job delivery +
 //! `parallel.ts` semaphore + `restore.ts` follow-up turns), adapted to process children.
 use crate::agents::AgentDefinition;
+use crate::child_model_scope::{ChildModelScopeUnknownError, child_model_scope};
 use crate::credentials::{
     CredentialFailure, annotate, classify, describe_exhausted_chain, refusal_detail, refusal_of,
     split_model, tail_chars,
@@ -18,6 +19,7 @@ use crate::runner::{CancelToken, ChildPermissions, RunOutcome, RunSpec, TaskRunn
 use crate::settings::TaskSettings;
 use crate::steering::{ACT_ON_RECEIVED, Admission, Transcript, read_transcript};
 use crate::summary::format_result;
+use maho_config::allowed_providers::{allowed_providers_refusal, is_provider_allowed};
 use maho_lsp::hooks::{HookChain, Mutation};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -40,6 +42,14 @@ pub type SettledAckCallback = Arc<dyn Fn(&TaskRecord, &str) -> SettledAck + Send
 
 /// Reads a session's current permission mode and tool exclusions for the children it starts.
 pub type PermissionSource = Arc<dyn Fn() -> ChildPermissions + Send + Sync>;
+
+/// Reads the `task.allowedProviders` a session holds its launches to (`None` = every provider).
+pub type AllowedProvidersSource = Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>;
+
+/// Reads the `provider/id` models with usable credentials of a session that starts tasks. Under a
+/// `task.allowedProviders` list it is read at each launch, resume and run, so it must report the
+/// credentials as they are then (a login made since the session started included).
+pub type AvailableModelsSource = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 pub struct TaskManagerOptions {
     pub state: StateDir,
@@ -115,6 +125,12 @@ pub struct TaskManager {
     /// The permission mode of each session that starts tasks here, by session id; a run takes
     /// its owner's mode when it starts.
     permissions: Mutex<HashMap<String, PermissionSource>>,
+    /// The `task.allowedProviders` each session that starts tasks here reads now, by session id; a
+    /// launch, resume and run are held to what its owner reads then.
+    allowed_providers: Mutex<HashMap<String, AllowedProvidersSource>>,
+    /// Where each session that starts tasks here reads its available models, by session id; a
+    /// child under `task.allowedProviders` is scoped to the listed ones (omo #16712).
+    available_models: Mutex<HashMap<String, AvailableModelsSource>>,
 }
 
 /// Waiting `task_output` calls of one task, and the settled background result handed to them
@@ -305,6 +321,8 @@ impl TaskManager {
             on_settled_ack: Mutex::default(),
             readers: Mutex::default(),
             permissions: Mutex::default(),
+            allowed_providers: Mutex::default(),
+            available_models: Mutex::default(),
         })
     }
 
@@ -317,6 +335,80 @@ impl TaskManager {
     fn child_permissions(&self, owner: Option<&str>) -> ChildPermissions {
         let source = owner.and_then(|owner| lock(&self.permissions).get(owner).cloned());
         source.map(|read| read()).unwrap_or_default()
+    }
+
+    /// Sets where `session` reads the `task.allowedProviders` its launches are held to.
+    pub fn set_allowed_providers_source(&self, session: &str, source: AllowedProvidersSource) {
+        lock(&self.allowed_providers).insert(session.to_owned(), source);
+    }
+
+    /// Sets where `session`'s available models are read when a task it owns is launched, resumed
+    /// or run, to scope the child under `task.allowedProviders` (omo #16712).
+    pub fn set_available_models_source(&self, session: &str, source: AvailableModelsSource) {
+        lock(&self.available_models).insert(session.to_owned(), source);
+    }
+
+    /// `task.allowedProviders` at launch (omo #16403): a child whose `model` is unlisted, names no
+    /// provider or is unset cannot be proven to stay on the list, so it is refused. The list is the
+    /// one the `owner` session reads now, else the one this manager started with. A list that
+    /// matches none of the owner's available models is refused too (omo #16712): the child's scope
+    /// would be empty, which means every model. So is an owner that has no source of available
+    /// models, which is no fault of the list.
+    fn refuse_unlisted_model(
+        &self,
+        owner: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(allowed) = self.allowed_providers_for(owner) else {
+            return Ok(());
+        };
+        let model = model.unwrap_or_default();
+        if !is_provider_allowed(model, Some(allowed.as_slice())) {
+            return Err(allowed_providers_refusal(model, &allowed));
+        }
+        self.scope_under(owner, &allowed).map(|_| ())
+    }
+
+    /// The `task.allowedProviders` the `owner` session reads now, else the one this manager started
+    /// with (`None` = every provider).
+    fn allowed_providers_for(&self, owner: Option<&str>) -> Option<Vec<String>> {
+        let source = owner.and_then(|owner| lock(&self.allowed_providers).get(owner).cloned());
+        match source {
+            Some(read) => read(),
+            None => self.options.settings.allowed_providers.clone(),
+        }
+    }
+
+    /// The `owner` session's available models, read now; `None` when no source reports them for it.
+    fn available_models_for(&self, owner: Option<&str>) -> Option<Vec<String>> {
+        let source = owner.and_then(|owner| lock(&self.available_models).get(owner).cloned())?;
+        Some(source())
+    }
+
+    /// The model scope a run of a task owned by `owner` starts with (omo #16712). The models are
+    /// read only under a list: without one the child keeps its own scope.
+    fn child_scope(&self, owner: Option<&str>) -> Result<Option<Vec<String>>, String> {
+        match self.allowed_providers_for(owner) {
+            Some(allowed) => self.scope_under(owner, &allowed),
+            None => Ok(None),
+        }
+    }
+
+    /// The scope of a child of `owner` under the list `allowed`: the listed models among those
+    /// `owner` can use now. Refused when the list matches none, and when `owner` has no source of
+    /// available models (no scope can be computed, which is not the list's doing).
+    fn scope_under(
+        &self,
+        owner: Option<&str>,
+        allowed: &[String],
+    ) -> Result<Option<Vec<String>>, String> {
+        let Some(available) = self.available_models_for(owner) else {
+            return Err(ChildModelScopeUnknownError {
+                allowed_providers: allowed.to_vec(),
+            }
+            .to_string());
+        };
+        child_model_scope(&available, Some(allowed)).map_err(|error| error.to_string())
     }
 
     /// Sets the channel that steers running children (`None` = sends to a running task are
@@ -457,6 +549,10 @@ impl TaskManager {
     /// # Errors
     /// Isolation requested without a backend, or the state directory cannot be written.
     pub fn start(self: &Arc<Self>, request: SpawnRequest) -> Result<TaskRecord, String> {
+        self.refuse_unlisted_model(
+            request.owner_session.as_deref(),
+            request.choice.model.as_deref(),
+        )?;
         if request.isolated && self.options.isolation.is_none() {
             return Err(
                 "isolated tasks need a workspace isolation backend, which this build does not provide"
@@ -579,6 +675,8 @@ impl TaskManager {
                 "Task \"{id}\" ran isolated and cannot be resumed here"
             ));
         }
+        // A record kept from before the allowlist narrowed is held to it like a new task.
+        self.refuse_unlisted_model(record.owner_session.as_deref(), record.model.as_deref())?;
         let prompt = prompt
             .map(str::trim)
             .filter(|p| !p.is_empty())
@@ -907,6 +1005,18 @@ impl TaskManager {
         for observer in &self.options.observers {
             observer.started_in(&record, state);
         }
+        // Read at every run, so a list a reload narrowed scopes a queued or resumed run too.
+        let scoped_models = match self.child_scope(record.owner_session.as_deref()) {
+            Ok(scope) => scope,
+            Err(error) => {
+                let outcome = RunOutcome {
+                    error: Some(error),
+                    ..RunOutcome::default()
+                };
+                drop(permit);
+                return (self.finish(record, &outcome, notes), prompt);
+            }
+        };
         let mut cwd = record.cwd.clone();
         let mut workspace = None;
         if record.isolated
@@ -942,6 +1052,7 @@ impl TaskManager {
             system_prompt_file: prompt_file.is_file().then_some(prompt_file),
             model: record.model.clone(),
             thinking: record.thinking.clone(),
+            scoped_models,
             tools: record.tools.clone(),
             exclude_tools: record.exclude_tools.clone(),
             depth: self.options.depth + 1,

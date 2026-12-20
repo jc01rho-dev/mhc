@@ -353,10 +353,25 @@ impl Shared {
         }
     }
 
-    fn available(&self) -> &[String] {
-        self.available.get_or_init(|| {
-            maho_model_select::without_gate_blocked((self.config.available_models)())
-        })
+    /// `provider/id` of the models with usable credentials. Reading them builds a model runtime, so
+    /// they are read once and kept, except while `task.allowedProviders` holds this session's
+    /// launches to a list: that list scopes every child to the listed models available to the
+    /// session, so each read asks the host again and a login made since the session started puts
+    /// its models in scope. The manager reads them the same way, at each launch and run.
+    fn available(&self) -> Vec<String> {
+        if self.allowed_providers().is_some() {
+            return maho_model_select::without_gate_blocked((self.config.available_models)());
+        }
+        self.available
+            .get_or_init(|| {
+                maho_model_select::without_gate_blocked((self.config.available_models)())
+            })
+            .clone()
+    }
+
+    /// The `task.allowedProviders` this session holds launches to (`None` = every provider).
+    fn allowed_providers(&self) -> Option<Vec<String>> {
+        self.settings.allowed_providers.clone()
     }
 
     fn state_root(&self, session_id: &str) -> PathBuf {
@@ -403,6 +418,10 @@ impl Shared {
         if let Some(source) = self.runtime.clone().and_then(permission_source) {
             manager.set_permission_source(session_id, source);
         }
+        // Read at each launch and run under a list, so a login made mid-session counts.
+        manager.set_available_models_source(session_id, Arc::clone(&self.config.available_models));
+        let kept = self.settings.allowed_providers.clone();
+        manager.set_allowed_providers_source(session_id, Arc::new(move || kept.clone()));
         if let Some(sender) = &self.sender {
             crate::transport::bind_settled_batcher(
                 &manager,
@@ -518,6 +537,7 @@ fn spawn_request(
             shared.agents().names().join(", ")
         ));
     };
+    let available = shared.available();
     let choice = choose_model(
         agent,
         &ModelRequest {
@@ -526,7 +546,7 @@ fn spawn_request(
         },
         &ModelContext {
             view: Some(&shared.view),
-            available: shared.available(),
+            available: &available,
             parent_model: info.parent_model.as_deref(),
         },
     )?;

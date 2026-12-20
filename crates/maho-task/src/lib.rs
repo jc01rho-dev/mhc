@@ -12,6 +12,7 @@
 //! checks plug in through `maho_lsp::hooks`. [`control`] adds `task_send`, the full
 //! `task_cancel` contract and `/task-kill` (`docs/cleanroom/specs/task-control.md`).
 pub mod agents;
+pub mod child_model_scope;
 pub mod control;
 pub mod credentials;
 pub mod extension;
@@ -27,6 +28,9 @@ pub mod summary;
 pub mod transport;
 
 pub use agents::{AgentDefinition, AgentSource, Discovery, bundled_agents, discover};
+pub use child_model_scope::{
+    ChildModelScopeEmptyError, ChildModelScopeUnknownError, child_model_scope,
+};
 pub use control::{Caller, GatewaySteer, Outcome, SteerChannel};
 pub use credentials::CredentialFailure;
 pub use extension::{
@@ -34,7 +38,10 @@ pub use extension::{
     TaskAddon, TaskExtension, TaskScope, TrustSource, session_trust,
 };
 pub use isolation::{IsolatedWorkspace, TaskObserver, WorkspaceIsolation};
-pub use manager::{PermissionSource, SpawnRequest, TaskManager, TaskManagerOptions};
+pub use manager::{
+    AllowedProvidersSource, AvailableModelsSource, PermissionSource, SpawnRequest, TaskManager,
+    TaskManagerOptions,
+};
 pub use models::{FallbackPlan, ModelChoice, ModelContext, ModelRequest, choose_model};
 pub use record::{PendingMessage, StateDir, TaskRecord, TaskStatus};
 pub use runner::{CancelToken, ChildPermissions, ProcessRunner, RunOutcome, RunSpec, TaskRunner};
