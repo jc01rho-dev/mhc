@@ -188,6 +188,8 @@ fn lone_queue_written_days_ago(now: i64) -> Fixture {
 struct Machine {
     alive: Vec<u32>,
     hostname: &'static str,
+    /// `None` keeps the port's default (the real machine-id reader); `Some(None)` is a machine without an id.
+    machine_id: Option<Option<&'static str>>,
 }
 
 impl Machine {
@@ -195,6 +197,15 @@ impl Machine {
         Self {
             alive: alive.to_vec(),
             hostname: "fixture-host",
+            machine_id: None,
+        }
+    }
+
+    fn on(hostname: &'static str, machine_id: Option<&'static str>) -> Self {
+        Self {
+            alive: Vec::new(),
+            hostname,
+            machine_id: Some(machine_id),
         }
     }
 }
@@ -202,6 +213,12 @@ impl Machine {
 impl ReflectionRecoveryPort for Machine {
     fn hostname(&self) -> String {
         self.hostname.to_owned()
+    }
+    fn machine_id(&self) -> Option<String> {
+        match self.machine_id {
+            Some(machine_id) => machine_id.map(str::to_owned),
+            None => memory_core::reflection::current_launcher_machine_id(),
+        }
     }
     fn pid_liveness(&self, pid: u32) -> ProcessLiveness {
         if self.alive.contains(&pid) {
@@ -456,4 +473,79 @@ fn given_a_lone_queued_run_over_a_day_old_while_a_run_dir_still_holds_an_unfinis
     );
 
     assert!(fixture.set_aside().is_empty());
+}
+
+// The stale-queue check uses the machine-aware launcher ownership rule (omo #11818, #11822). The reservation's
+// launcher is dead by PID and its lease ended 19 days ago; only who owns the launcher differs.
+fn stale_pending_with_machine_id(launcher_machine_id: &str) -> Fixture {
+    let fixture = stale_dream_with_queued_run(reserved_at() + 15 * MINUTE);
+    std::fs::remove_dir_all(fixture.reflection().join("runs").join(ACTIVE_RUN_ID)).unwrap();
+    rewrite_active(
+        &fixture,
+        "launcherMachineId",
+        serde_json::json!(launcher_machine_id),
+    );
+    fixture
+}
+
+fn assert_reservation_and_queue_kept(fixture: &Fixture) {
+    let state = fixture.state();
+    assert_eq!(
+        state.active.map(|run| run.run_id).as_deref(),
+        Some(ACTIVE_RUN_ID)
+    );
+    assert_eq!(
+        state.pending.map(|run| run.run_id).as_deref(),
+        Some("run-pending")
+    );
+    assert!(fixture.set_aside().is_empty());
+}
+
+#[test]
+fn given_the_same_hostname_but_a_different_machine_id_when_the_session_reconciles_then_the_foreign_reservation_and_its_queued_run_are_kept()
+ {
+    let fixture = stale_pending_with_machine_id("machine-a");
+
+    let launched = reconcile_at(
+        &fixture,
+        reserved_at() + 19 * DAY,
+        &Machine::on("fixture-host", Some("machine-b")),
+        false,
+    );
+
+    assert!(launched.is_empty());
+    assert_reservation_and_queue_kept(&fixture);
+}
+
+#[test]
+fn given_a_reservation_with_a_machine_id_while_this_machines_id_is_unavailable_when_the_session_reconciles_then_the_reservation_and_its_queued_run_are_kept()
+ {
+    let fixture = stale_pending_with_machine_id("machine-a");
+
+    let launched = reconcile_at(
+        &fixture,
+        reserved_at() + 19 * DAY,
+        &Machine::on("fixture-host", None),
+        false,
+    );
+
+    assert!(launched.is_empty());
+    assert_reservation_and_queue_kept(&fixture);
+}
+
+#[test]
+fn given_the_same_machine_id_under_a_changed_hostname_when_the_session_reconciles_then_the_stale_queued_run_is_set_aside_and_nothing_launches()
+ {
+    let fixture = stale_pending_with_machine_id("machine-a");
+
+    let launched = reconcile_at(
+        &fixture,
+        reserved_at() + 19 * DAY,
+        &Machine::on("renamed-host", Some("machine-a")),
+        false,
+    );
+
+    assert!(launched.is_empty());
+    assert!(!fixture.reflection().join("pending.json").exists());
+    assert_eq!(fixture.set_aside().len(), 1);
 }
