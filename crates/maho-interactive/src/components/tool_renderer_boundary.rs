@@ -7,21 +7,25 @@ use maho_tui::tui::Component;
 pub struct ToolRendererBoundary {
     component: Rc<RefCell<dyn Component>>,
     component_disposed: bool,
+    create_fallback: Box<dyn FnMut() -> Option<Rc<RefCell<dyn Component>>>>,
     fallback: Option<Rc<RefCell<dyn Component>>>,
     failed: bool,
     on_failure: Box<dyn FnMut()>,
 }
 
 impl ToolRendererBoundary {
+    /// `create_fallback` runs only once the renderer fails: building a fallback can cost a pass
+    /// over the whole tool input.
     pub fn new(
         component: Rc<RefCell<dyn Component>>,
-        fallback: Option<Rc<RefCell<dyn Component>>>,
+        create_fallback: Box<dyn FnMut() -> Option<Rc<RefCell<dyn Component>>>>,
         on_failure: Box<dyn FnMut()>,
     ) -> Self {
         Self {
             component,
             component_disposed: false,
-            fallback,
+            create_fallback,
+            fallback: None,
             failed: false,
             on_failure,
         }
@@ -45,6 +49,10 @@ impl ToolRendererBoundary {
     }
 
     fn render_fallback(&mut self, width: usize) -> Vec<String> {
+        if self.fallback.is_none() {
+            let created = (self.create_fallback)();
+            self.fallback = created;
+        }
         match &self.fallback {
             Some(fallback) => fallback.borrow_mut().render(width),
             None => Vec::new(),

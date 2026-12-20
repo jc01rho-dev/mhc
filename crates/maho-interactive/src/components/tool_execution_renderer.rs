@@ -273,14 +273,19 @@ impl ToolExecutionRenderer {
     }
 
     fn render_call(&mut self) -> Option<Rc<RefCell<dyn Component>>> {
-        let fallback = create_tool_call_fallback_with_args(
-            &self.identity.tool_name,
-            &self.state.args,
-            self.state.expanded,
-            &self.theme,
-        );
+        let tool_name = self.identity.tool_name.clone();
+        let args = self.state.args.clone();
+        let expanded = self.state.expanded;
+        let theme = self.theme.clone();
+        // Built only when shown: it serializes the whole arguments, which a streaming call grows on every delta.
+        let mut fallback = move || -> Option<Rc<RefCell<dyn Component>>> {
+            note_call_fallback();
+            Some(create_tool_call_fallback_with_args(
+                &tool_name, &args, expanded, &theme,
+            ))
+        };
         let Some(renderer) = self.get_call_renderer() else {
-            return Some(fallback);
+            return fallback();
         };
         let component = {
             let last = self.call_component.clone();
@@ -292,14 +297,14 @@ impl ToolExecutionRenderer {
                 self.call_component = Some(Rc::clone(&component));
                 let boundary = Rc::new(RefCell::new(ToolRendererBoundary::new(
                     component,
-                    Some(fallback),
+                    Box::new(fallback),
                     Box::new(|| {}),
                 ))) as Rc<RefCell<dyn Component>>;
                 Some(boundary)
             }
             None => {
                 self.call_component = None;
-                Some(fallback)
+                fallback()
             }
         }
     }
@@ -307,10 +312,13 @@ impl ToolExecutionRenderer {
     fn render_result(&mut self) -> Option<Rc<RefCell<dyn Component>>> {
         let result = Rc::clone(self.state.result.as_ref()?);
         let tool_result = result.as_tool_result();
-        let fallback =
-            create_tool_result_fallback(Some(&tool_result), self.state.show_images, &self.theme);
+        let show_images = self.state.show_images;
+        let theme = self.theme.clone();
+        let mut fallback = move || -> Option<Rc<RefCell<dyn Component>>> {
+            create_tool_result_fallback(Some(&result.as_tool_result()), show_images, &theme)
+        };
         let Some(renderer) = self.get_call_renderer() else {
-            return fallback;
+            return fallback();
         };
         let options = crate::tools::renderers::ToolRenderResultOptions {
             expanded: self.state.expanded,
@@ -328,14 +336,14 @@ impl ToolExecutionRenderer {
                 self.result_component = Some(Rc::clone(&component));
                 let boundary = Rc::new(RefCell::new(ToolRendererBoundary::new(
                     component,
-                    fallback,
+                    Box::new(fallback),
                     Box::new(|| {}),
                 ))) as Rc<RefCell<dyn Component>>;
                 Some(boundary)
             }
             None => {
                 self.result_component = None;
-                fallback
+                fallback()
             }
         }
     }
@@ -374,4 +382,150 @@ pub fn is_error_result(result: &ToolResult) -> bool {
 
 pub fn title_color(theme: &Theme) -> String {
     theme.fg(ThemeColor::ToolTitle, "")
+}
+
+#[cfg(test)]
+fn note_call_fallback() {
+    fallback_meter::record_call_fallback();
+}
+
+#[cfg(not(test))]
+fn note_call_fallback() {}
+
+#[cfg(test)]
+mod fallback_meter {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALL_FALLBACKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_call_fallback() {
+        CALL_FALLBACKS.with(|cell| cell.set(cell.get() + 1));
+    }
+
+    pub(super) fn take_call_fallbacks() -> usize {
+        CALL_FALLBACKS.with(|cell| cell.take())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use maho_tools::definition::ToolResult;
+    use maho_tui::components::text::Text;
+    use maho_tui::tui::Component;
+    use maho_tui::utils::strip_terminal_sequences;
+    use serde_json::{Value, json};
+
+    use super::fallback_meter;
+    use crate::components::tool_execution::{
+        ToolExecutionComponent, ToolExecutionOptions, ToolExecutionPresentation,
+    };
+    use crate::theme::{ColorMode, Theme};
+    use crate::tools::renderers::{
+        RenderedComponent, ToolRenderContext, ToolRenderResultOptions, ToolRenderers,
+    };
+
+    struct WorkingCallRenderers;
+
+    impl ToolRenderers for WorkingCallRenderers {
+        fn render_call(
+            &mut self,
+            _theme: &Theme,
+            _context: &ToolRenderContext<'_>,
+        ) -> Option<RenderedComponent> {
+            Some(Rc::new(RefCell::new(Text::with_padding(
+                "custom call",
+                0,
+                0,
+            ))))
+        }
+        fn render_result(
+            &mut self,
+            _result: &ToolResult,
+            _options: ToolRenderResultOptions,
+            _theme: &Theme,
+            _context: &ToolRenderContext<'_>,
+        ) -> Option<RenderedComponent> {
+            None
+        }
+    }
+
+    struct ThrowingCall;
+
+    impl Component for ThrowingCall {
+        fn render(&mut self, _width: usize) -> Vec<String> {
+            panic!("broken");
+        }
+        fn invalidate(&mut self) {}
+    }
+
+    struct ThrowingCallRenderers;
+
+    impl ToolRenderers for ThrowingCallRenderers {
+        fn render_call(
+            &mut self,
+            _theme: &Theme,
+            _context: &ToolRenderContext<'_>,
+        ) -> Option<RenderedComponent> {
+            Some(Rc::new(RefCell::new(ThrowingCall)))
+        }
+        fn render_result(
+            &mut self,
+            _result: &ToolResult,
+            _options: ToolRenderResultOptions,
+            _theme: &Theme,
+            _context: &ToolRenderContext<'_>,
+        ) -> Option<RenderedComponent> {
+            None
+        }
+    }
+
+    fn card(renderers: Rc<RefCell<dyn ToolRenderers>>, args: Value) -> ToolExecutionComponent {
+        ToolExecutionComponent::new(
+            "custom_tool",
+            "call-16922",
+            args,
+            ToolExecutionOptions {
+                show_images: Some(false),
+                image_width_cells: None,
+            },
+            Some(renderers),
+            "/tmp/project",
+            ToolExecutionPresentation::Classic,
+            None,
+            Theme::builtin("dark", ColorMode::Color256).expect("builtin theme"),
+        )
+    }
+
+    #[test]
+    fn streamed_argument_updates_do_not_build_the_call_fallback() {
+        let _ = fallback_meter::take_call_fallbacks();
+        let mut component = card(
+            Rc::new(RefCell::new(WorkingCallRenderers)),
+            json!({ "input": "a" }),
+        );
+        let mut rendered = String::new();
+        for input in ["ab", "abc", "abcd"] {
+            component.update_args(json!({ "input": input }));
+            rendered = strip_terminal_sequences(&component.render(120).join("\n"));
+        }
+        assert_eq!(fallback_meter::take_call_fallbacks(), 0);
+        assert!(rendered.contains("custom call"), "{rendered}");
+    }
+
+    #[test]
+    fn a_renderer_that_fails_while_rendering_still_shows_the_arguments() {
+        let _ = fallback_meter::take_call_fallbacks();
+        let mut component = card(
+            Rc::new(RefCell::new(ThrowingCallRenderers)),
+            json!({ "input": "visible-arg" }),
+        );
+        let rendered = strip_terminal_sequences(&component.render(120).join("\n"));
+        assert_eq!(fallback_meter::take_call_fallbacks(), 1);
+        assert!(rendered.contains("visible-arg"), "{rendered}");
+    }
 }

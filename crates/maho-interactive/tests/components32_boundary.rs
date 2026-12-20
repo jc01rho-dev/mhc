@@ -53,6 +53,14 @@ fn trim(lines: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+fn text_fallback() -> Option<Rc<RefCell<dyn Component>>> {
+    Some(Rc::new(RefCell::new(Text::with_padding("fallback", 0, 0))))
+}
+
+fn no_fallback() -> Option<Rc<RefCell<dyn Component>>> {
+    None
+}
+
 #[test]
 fn tool_renderer_boundary_matches_pinned_senpi_failure_and_recovery_paths() {
     for case in fixtures()["boundary"].as_array().expect("boundary") {
@@ -65,13 +73,13 @@ fn tool_renderer_boundary_matches_pinned_senpi_failure_and_recovery_paths() {
                 Rc::new(RefCell::new(Counting {
                     renders: Rc::new(RefCell::new(0)),
                 })),
-                None,
+                Box::new(no_fallback),
                 Box::new(move || *counter.borrow_mut() += 1),
             )
         } else {
             ToolRendererBoundary::new(
                 Rc::new(RefCell::new(Throwing)),
-                Some(Rc::new(RefCell::new(Text::with_padding("fallback", 0, 0)))),
+                Box::new(text_fallback),
                 Box::new(move || *counter.borrow_mut() += 1),
             )
         };
@@ -91,13 +99,53 @@ fn tool_renderer_boundary_keeps_failing_after_the_first_failure() {
     let counter = Rc::clone(&failures);
     let mut boundary = ToolRendererBoundary::new(
         Rc::new(RefCell::new(Throwing)),
-        Some(Rc::new(RefCell::new(Text::with_padding("fallback", 0, 0)))),
+        Box::new(text_fallback),
         Box::new(move || *counter.borrow_mut() += 1),
     );
     let first = trim(boundary.render(40));
     let second = trim(boundary.render(40));
     assert_eq!(first, second);
     assert_eq!(*failures.borrow(), 1, "the failure callback must fire once");
+}
+
+#[test]
+fn tool_renderer_boundary_builds_the_fallback_only_after_the_renderer_fails() {
+    let healthy_builds = Rc::new(RefCell::new(0usize));
+    let healthy_counter = Rc::clone(&healthy_builds);
+    let mut healthy = ToolRendererBoundary::new(
+        Rc::new(RefCell::new(Counting {
+            renders: Rc::new(RefCell::new(0)),
+        })),
+        Box::new(move || {
+            *healthy_counter.borrow_mut() += 1;
+            text_fallback()
+        }),
+        Box::new(|| {}),
+    );
+    assert_eq!(trim(healthy.render(40)), vec!["healthy".to_owned()]);
+    assert_eq!(
+        *healthy_builds.borrow(),
+        0,
+        "a working renderer must never build the fallback"
+    );
+
+    let failing_builds = Rc::new(RefCell::new(0usize));
+    let failing_counter = Rc::clone(&failing_builds);
+    let mut failing = ToolRendererBoundary::new(
+        Rc::new(RefCell::new(Throwing)),
+        Box::new(move || {
+            *failing_counter.borrow_mut() += 1;
+            text_fallback()
+        }),
+        Box::new(|| {}),
+    );
+    assert!(trim(failing.render(40)).join("\n").contains("fallback"));
+    assert!(trim(failing.render(40)).join("\n").contains("fallback"));
+    assert_eq!(
+        *failing_builds.borrow(),
+        1,
+        "the fallback is built once and kept"
+    );
 }
 
 #[test]
