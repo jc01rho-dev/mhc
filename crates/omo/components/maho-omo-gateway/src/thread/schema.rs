@@ -418,6 +418,14 @@ pub static GATEWAY_MIGRATIONS: &[&[&str]] = &[
     &[
         "CREATE TABLE IF NOT EXISTS subsession_notices (\n      durable_id TEXT NOT NULL,\n      notice_id TEXT NOT NULL,\n      seen_at INTEGER NOT NULL,\n      PRIMARY KEY (durable_id, notice_id)\n    )",
     ],
+    // v21: partial indexes for hot sweep and receipt-reconciliation queries so historical applied/refused deliveries and
+    // unrelated receipts are never full-scanned (including under write locks).
+    &[
+        "CREATE INDEX IF NOT EXISTS deliveries_claimed_state ON deliveries (state, expires_at, target_durable_id) WHERE state IN ('admitting', 'admitted')",
+        "CREATE INDEX IF NOT EXISTS deliveries_queued_expiry ON deliveries (expires_at, target_durable_id) WHERE state = 'queued' AND ledger_id IS NULL",
+        "CREATE INDEX IF NOT EXISTS receipts_delivery_id ON receipts (delivery_id, operation, principal) WHERE delivery_id IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS receipts_remote_delivery_id ON receipts (principal, operation, json_extract(result, '$.delivery_id')) WHERE operation = 'thread_send:remote' AND status = 'completed' AND json_valid(result)",
+    ],
 ];
 
 /// Migration indexes (0-based) that rebuild a table to widen a CHECK, with the table they rebuild: `migrate` runs them
@@ -436,10 +444,11 @@ pub fn gateway_table_rebuild(index: usize) -> Option<&'static str> {
 /// a store this step has reached (omo#14382). Steps up to v14 predate the floor and claim nothing beyond their own
 /// version; v15 widens `mode_effective` with `start`, which a v14 reader reports as the lane name it is, and v16 adds the
 /// nullable `collapse_key`, which v14 writers leave NULL. v18 adds nullable creation columns and a table older code never
-/// reads, and v19 a table only the notice walk reads. Only a binary that reads the floor relies on it: binaries
-/// released before it refuse every store newer than their own schema whatever floor it carries.
-const GATEWAY_READER_FLOORS: [i64; 19] = [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14, 14,
+/// reads, v19 a table only the notice walk reads, and v21 only indexes older code never reads. Only a binary that reads
+/// the floor relies on it: binaries released before it refuse every store newer than their own schema whatever floor it
+/// carries.
+const GATEWAY_READER_FLOORS: [i64; 20] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14, 14, 14,
 ];
 
 /// The `gateway_meta` key the reader floor is stored under.
@@ -488,7 +497,7 @@ mod tests {
 
     #[test]
     fn every_step_is_non_empty_and_the_count_is_the_supported_version() {
-        assert_eq!(GATEWAY_MIGRATIONS.len(), 19);
+        assert_eq!(GATEWAY_MIGRATIONS.len(), 20);
         for (index, step) in GATEWAY_MIGRATIONS.iter().enumerate() {
             assert!(!step.is_empty(), "step {index} is empty");
         }
@@ -498,6 +507,7 @@ mod tests {
         assert_eq!(gateway_table_rebuild(16), None);
         assert_eq!(gateway_table_rebuild(17), None);
         assert_eq!(gateway_table_rebuild(18), None);
+        assert_eq!(gateway_table_rebuild(19), None);
     }
 
     #[test]
@@ -509,7 +519,7 @@ mod tests {
         assert_eq!(
             floors,
             vec![
-                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14, 14
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14, 14, 14
             ]
         );
     }

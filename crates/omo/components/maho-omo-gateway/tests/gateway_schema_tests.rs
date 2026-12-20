@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use maho_omo_gateway::gateway_database_path;
-use maho_omo_gateway::thread::schema::GATEWAY_MIGRATIONS;
+use maho_omo_gateway::thread::schema::{GATEWAY_MIGRATIONS, gateway_reader_floor};
 use maho_omo_gateway::thread::store::{
     GatewayStoreOptions, SqliteGatewayStore, create_gateway_store,
 };
@@ -17,8 +17,8 @@ use maho_omo_gateway::thread::types::{
     ClaimOutcome, ClaimRequest, DeliveryState, EffectiveLane, EnqueueOutcome, EnqueueRequest,
     EnvelopeOrigin, GatewayDeliveryMode, Provenance, ReceiptRef,
 };
-use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, params_from_iter};
 
 type Rows = Vec<Vec<SqlValue>>;
 
@@ -281,8 +281,10 @@ fn a_v10_store_migrates_to_the_current_schema_and_keeps_every_row() {
     assert_eq!(delivery_columns(&db), expected_columns);
     let mut expected_objects = objects_before;
     expected_objects.extend([
+        "index:deliveries_claimed_state".to_owned(),
         "index:deliveries_collapse".to_owned(),
         "index:deliveries_ledger".to_owned(),
+        "index:deliveries_queued_expiry".to_owned(),
     ]);
     expected_objects.sort();
     assert_eq!(delivery_objects(&db), expected_objects);
@@ -591,5 +593,113 @@ fn a_store_whose_wal_files_a_foreign_close_removed_writes_where_other_connection
             "SELECT delivery_id FROM deliveries ORDER BY seq"
         ),
         vec!["d-before".to_owned(), "d-after".to_owned()]
+    );
+}
+
+/// The plan SQLite picks for `sql` with `params`, one line per step, joined so a test can name the index it expects.
+fn explain(db: &Connection, sql: &str, params: &[SqlValue]) -> String {
+    let mut statement = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .expect("prepare the query plan");
+    let details = statement
+        .query_map(params_from_iter(params), |row| row.get::<_, String>(3))
+        .expect("explain the query")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("query plan rows");
+    details.join(" | ")
+}
+
+/// The step is found by the index it creates: the fork's step count is not upstream's schema number.
+fn v21_step() -> usize {
+    GATEWAY_MIGRATIONS
+        .iter()
+        .position(|step| {
+            step.iter()
+                .any(|statement| statement.contains("deliveries_claimed_state"))
+        })
+        .expect("the v21 partial-index step")
+}
+
+#[test]
+fn a_v20_store_migrates_to_the_current_schema_keeps_reader_floor_at_14_and_plans_hot_lookups_with_partial_indexes()
+ {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let step = v21_step();
+    let db = store_at(&dir, step);
+    // A malformed non-JSON receipt row must survive the migration and the index build without crashing json_extract.
+    db.execute(
+        "INSERT INTO receipts (principal, operation, idempotency_key, args_hash, status, delivery_id, owner_instance, result, created_at, updated_at, expires_at) VALUES ('session:A', 'thread_send:remote', ?1, 'hash', 'completed', NULL, 'inst', 'not-json', 1, 1, 9999999999999)",
+        rusqlite::params!["k-malformed"],
+    )
+    .expect("a malformed receipt row");
+    drop(db);
+
+    let store = open(&dir).expect("the current build opens the v20 store");
+    let listed = store.list(Some("B"), None).expect("list");
+    assert!(listed.is_empty(), "the v20 store holds no deliveries");
+
+    let check = connect(&dir);
+    assert_eq!(user_version(&check), GATEWAY_MIGRATIONS.len() as i64);
+    assert_eq!(gateway_reader_floor(step as i64 + 1), 14);
+
+    let now = SqlValue::Integer(42);
+    assert!(
+        explain(
+            &check,
+            "SELECT 1 AS n FROM deliveries WHERE state IN ('admitting', 'admitted') LIMIT 1",
+            &[]
+        )
+        .contains("deliveries_claimed_state")
+    );
+    assert!(
+        explain(
+            &check,
+            "SELECT DISTINCT target_durable_id FROM deliveries WHERE state IN ('admitting', 'admitted') AND admitted_by IS NOT NULL AND expires_at <= ? LIMIT 100",
+            std::slice::from_ref(&now)
+        )
+        .contains("deliveries_claimed_state")
+    );
+    assert!(
+        explain(
+            &check,
+            "SELECT delivery_id, target_durable_id FROM deliveries WHERE state = 'queued' AND ledger_id IS NULL AND expires_at <= ? LIMIT 100",
+            std::slice::from_ref(&now)
+        )
+        .contains("deliveries_queued_expiry")
+    );
+    assert!(
+        explain(
+            &check,
+            "SELECT rowid FROM receipts WHERE operation = 'deliver' AND delivery_id = ?",
+            &[SqlValue::Text(
+                "00000000-0000-4000-8000-000000000001".to_owned()
+            )]
+        )
+        .contains("receipts_delivery_id")
+    );
+    assert!(
+        explain(
+            &check,
+            "SELECT rowid FROM receipts WHERE principal = ? AND operation = 'deliver' AND delivery_id = ? AND status = 'completed' AND expires_at > ?",
+            &[
+                SqlValue::Text("session:A".to_owned()),
+                SqlValue::Text("00000000-0000-4000-8000-000000000001".to_owned()),
+                now.clone(),
+            ]
+        )
+        .contains("receipts_delivery_id")
+    );
+    assert!(
+        explain(
+            &check,
+            "SELECT idempotency_key, result FROM receipts WHERE principal = ? AND operation = ? AND status = 'completed' AND expires_at > ? AND json_valid(result) AND json_extract(result, '$.delivery_id') = ?",
+            &[
+                SqlValue::Text("session:A".to_owned()),
+                SqlValue::Text("thread_send:remote".to_owned()),
+                now,
+                SqlValue::Text("00000000-0000-4000-8000-000000000001".to_owned()),
+            ]
+        )
+        .contains("receipts_remote_delivery_id")
     );
 }

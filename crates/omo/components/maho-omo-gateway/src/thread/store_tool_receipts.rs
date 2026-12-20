@@ -306,7 +306,7 @@ pub fn remote_receipt(
     delivery_id: &str,
 ) -> Result<Option<RemoteReceipt>, StoreError> {
     let found = ctx.one(
-        "SELECT idempotency_key, result FROM receipts WHERE principal = ? AND operation = ? AND status = 'completed' AND expires_at > ? AND json_extract(result, '$.delivery_id') = ?",
+        "SELECT idempotency_key, result FROM receipts WHERE principal = ? AND operation = ? AND status = 'completed' AND expires_at > ? AND json_valid(result) AND json_extract(result, '$.delivery_id') = ?",
         &[
             v_str(principal),
             v_str(REMOTE_SEND_OPERATION),
