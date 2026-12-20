@@ -39,6 +39,9 @@ pub struct ReflectionExecutionInput<'a> {
     pub finalization: &'a RunFinalizationContext<'a>,
     /// The explicit machine-wide memory root the runner was configured with; omitted means the layout's own.
     pub memory_root: Option<&'a Path>,
+    /// Called right before the supervisor is spawned: from then on it may outlive this launch, so
+    /// only finalization or recovery may release its reservation (omo #16886).
+    pub on_dispatch: &'a dyn Fn(),
 }
 
 pub async fn execute_reflection_run(
@@ -178,6 +181,7 @@ pub async fn execute_reflection_run(
                 };
                 let result = match sandboxed {
                     Ok(args) => {
+                        (input_ref.on_dispatch)();
                         super::spawn_supervisor::run_reflection_child(
                             &args,
                             ReflectionChildOptions {
@@ -412,6 +416,7 @@ mod tests {
                 },
                 finalization: &context,
                 memory_root: None,
+                on_dispatch: &|| {},
             },
             |repo, run| {
                 let exec = memory_core::git::exec::create_git_exec(Default::default());

@@ -441,6 +441,13 @@ impl crate::worker::runner_types::ReflectionReservationPort for ReflectionReserv
         ReflectionReservationStore::promote_pending(self, wait_timeout_ms)
             .map_err(|error| error.to_string())
     }
+    fn release_failed_launch(
+        &self,
+        run: &memory_core::reflection::ReservedRun,
+    ) -> Result<(), String> {
+        ReflectionReservationStore::release_failed_launch(self, run)
+            .map_err(|error| error.to_string())
+    }
 }
 #[cfg(test)]
 mod tests {

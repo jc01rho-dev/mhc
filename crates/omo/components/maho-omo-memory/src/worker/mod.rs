@@ -55,6 +55,8 @@ pub mod runner;
 pub mod runner_completion_publication;
 pub mod runner_execution;
 pub mod runner_finalization_result;
+#[cfg(test)]
+mod runner_launch_failure_tests;
 pub mod runner_results;
 pub mod runner_types;
 pub mod senpi_command;
