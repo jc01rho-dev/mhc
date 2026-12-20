@@ -99,13 +99,15 @@ impl TokenClient {
         for _ in 0..=2 {
             signal.throw_if_aborted().map_err(anyhow::Error::new)?;
             let proof = self.proof(key, code, nonce.as_deref(), iat)?;
-            let mut form = url::form_urlencoded::Serializer::new(String::new());
-            for (name, value) in params {
-                form.append_pair(name, value);
-            }
-            form.append_pair("client_id", &self.client_id);
-            form.append_pair("client_secret", &self.client_secret);
-            let body = form.finish();
+            let body = {
+                let mut form = url::form_urlencoded::Serializer::new(String::new());
+                for (name, value) in params {
+                    form.append_pair(name, value);
+                }
+                form.append_pair("client_id", &self.client_id);
+                form.append_pair("client_secret", &self.client_secret);
+                form.finish()
+            };
             let response = tokio::select! {
                 biased;
                 () = signal.cancelled() => anyhow::bail!("Google token request cancelled"),
