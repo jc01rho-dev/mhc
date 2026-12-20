@@ -1,4 +1,5 @@
-use maho_cli::migrations::run_migrations;
+use maho_cli::migrations::{migrate_brand_dir_state, run_migrations};
+use std::collections::HashMap;
 use std::fs;
 fn fixture() -> (
     tempfile::TempDir,
@@ -513,4 +514,30 @@ fn failed_session_migration_is_not_marked_complete_and_can_retry() {
     run_migrations(&cwd, &home, &agent).expect("retry migration");
     assert!(agent.join("sessions/--tmp-retry--/planted.jsonl").is_file());
     assert!(!session.exists());
+}
+
+#[test]
+fn brand_dir_copy_runs_for_the_flat_layout_and_skips_a_relocated_brand_home() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let home = root.path().join("home");
+    let legacy = home.join(".senpi/agent");
+    fs::create_dir_all(&legacy).expect("legacy");
+    fs::write(legacy.join("settings.json"), "{}").expect("settings");
+    // A relocated brand home owns its own state: the user's legacy copy is not made.
+    let relocated = HashMap::from([(
+        maho_core::config::env_home_var(),
+        root.path().join("app-home").to_string_lossy().into_owned(),
+    )]);
+    migrate_brand_dir_state(&home, true, &relocated).expect("skip");
+    assert!(!home.join(maho_core::config::config_dir_name()).exists());
+    // With no relocation the flat-layout copy-forward still runs.
+    migrate_brand_dir_state(&home, true, &HashMap::new()).expect("migrate");
+    assert_eq!(
+        fs::read(
+            home.join(maho_core::config::config_dir_name())
+                .join("settings.json")
+        )
+        .expect("copied"),
+        b"{}"
+    );
 }

@@ -315,15 +315,29 @@ pub async fn load_websearch_config_for(
     home: &Path,
     project_trusted: bool,
 ) -> Result<ConfigLoadResult, std::io::Error> {
+    load_websearch_config_with(
+        cwd,
+        home,
+        project_trusted,
+        &maho_core::config::current_env(),
+    )
+    .await
+}
+
+/// `loadWebsearchConfig` with an explicit environment: the brand home `<ENV_PREFIX>_HOME`
+/// relocates comes from `env`, never from the process environment.
+pub async fn load_websearch_config_with(
+    cwd: &Path,
+    home: &Path,
+    project_trusted: bool,
+    env: &HashMap<String, String>,
+) -> Result<ConfigLoadResult, std::io::Error> {
     let mut paths: Vec<PathBuf> = if project_trusted {
         project_websearch_config_paths(cwd).to_vec()
     } else {
         Vec::new()
     };
-    paths.extend(home_websearch_config_paths(
-        home,
-        &maho_core::config::current_env(),
-    ));
+    paths.extend(home_websearch_config_paths(home, env));
     let mut seen = Vec::new();
     for path in paths {
         if seen.contains(&path) {
@@ -446,6 +460,53 @@ mod tests {
         assert!(!paths.contains(&home.path().join(".senpi/websearch.json")));
         let baseline = websearch_config_paths_in(cwd.path(), home.path(), &HashMap::new());
         assert!(baseline.contains(&home.path().join(".senpi/websearch.json")));
+    }
+    #[tokio::test]
+    async fn a_relocated_brand_home_loads_the_user_websearch_file_from_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        let home = dir.path().join("home");
+        let brand = dir.path().join("app-home");
+        tokio::fs::create_dir_all(&cwd).await.unwrap();
+        tokio::fs::create_dir_all(home.join(".senpi"))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(&brand).await.unwrap();
+        tokio::fs::write(
+            home.join(".senpi/websearch.json"),
+            b"{\"provider\":\"duckduckgo-html\",\"auto\":false,\"id\":\"user\"}",
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            brand.join("websearch.json"),
+            b"{\"provider\":\"duckduckgo-html\",\"auto\":false,\"id\":\"brand\"}",
+        )
+        .await
+        .unwrap();
+        let env = HashMap::from([(
+            maho_core::config::env_home_var(),
+            brand.to_string_lossy().into_owned(),
+        )]);
+        let ConfigLoadResult::Ok { config, source } =
+            load_websearch_config_with(&cwd, &home, false, &env)
+                .await
+                .unwrap()
+        else {
+            panic!("expected relocated brand config");
+        };
+        assert_eq!(source, brand.join("websearch.json").to_string_lossy());
+        assert_eq!(config.providers[0].config.id.as_deref(), Some("brand"));
+        // Without a relocation the user's `~/.senpi/websearch.json` is still what the loader reads.
+        let ConfigLoadResult::Ok { config, source } =
+            load_websearch_config_with(&cwd, &home, false, &HashMap::new())
+                .await
+                .unwrap()
+        else {
+            panic!("expected user config");
+        };
+        assert_eq!(source, home.join(".senpi/websearch.json").to_string_lossy());
+        assert_eq!(config.providers[0].config.id.as_deref(), Some("user"));
     }
     #[test]
     fn backend_alias_and_false_auto_are_preserved() {

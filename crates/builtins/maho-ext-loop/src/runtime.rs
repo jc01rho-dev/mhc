@@ -4,6 +4,7 @@ use crate::{
     scheduler::{DueResult, LoopScheduler, LoopTick, TickOutcome},
     types::*,
 };
+use maho_ext_api::ToolContext;
 use std::collections::{BTreeMap, BTreeSet};
 pub struct LoopRuntime {
     pub scheduler: LoopScheduler,
@@ -129,11 +130,12 @@ impl LoopRuntime {
             Some(CronEntry::Fixed { fields, .. } | CronEntry::Dynamic { fields, .. })
                 if matches!(fields.payload, LoopPayload::Sentinel { .. }) =>
             {
-                match crate::loopfile::resolve_loop_file(
+                match crate::loopfile::resolve_loop_file_with(
                     &ctx.cwd.to_string_lossy(),
                     home,
                     ctx.is_project_trusted(),
                     &crate::loopfile::NodeFs,
+                    ctx.session_env().as_ref(),
                 )
                 .ok()
                 .flatten()

@@ -4,7 +4,9 @@ use crate::{
     scheduler::{DueResult, ScheduleWakeupInput, ScheduleWakeupResult},
     types::*,
 };
-use maho_ext_api::{ExtensionApi, ExtensionContext, ExtensionFailure, ExtensionFuture};
+use maho_ext_api::{
+    ExtensionApi, ExtensionContext, ExtensionFailure, ExtensionFuture, ToolContext,
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -542,11 +544,12 @@ impl LoopController for NativeLoopController {
         Box::pin(async move {
             let mut owner = self.session.lock().await;
             let session = owner.as_mut().ok_or_else(no_session)?;
-            let file = crate::loopfile::resolve_loop_file(
+            let file = crate::loopfile::resolve_loop_file_with(
                 &session.context.cwd.to_string_lossy(),
                 &self.home,
                 session.context.is_project_trusted(),
                 &crate::loopfile::NodeFs,
+                session.context.session_env().as_ref(),
             )
             .ok()
             .flatten()

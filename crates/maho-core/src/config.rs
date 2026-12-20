@@ -98,6 +98,17 @@ pub fn resolve_agent_dir(cwd: &str, home_dir: &str, env_dir: Option<&str>) -> St
     resolve_agent_dir_in(cwd, home_dir, env_dir, &brand_home_dir(home_dir))
 }
 
+/// `resolveAgentDir` against an explicit environment: the agent-dir override and the brand home
+/// both come from `env`, never from the process environment.
+pub fn resolve_agent_dir_with(
+    cwd: &str,
+    home_dir: &str,
+    env_dir: Option<&str>,
+    env: &HashMap<String, String>,
+) -> String {
+    resolve_agent_dir_in(cwd, home_dir, env_dir, &brand_home_dir_with(home_dir, env))
+}
+
 fn resolve_agent_dir_in(
     cwd: &str,
     home_dir: &str,
@@ -289,12 +300,7 @@ pub fn get_bin_dir() -> String {
 
 pub fn get_agent_dir_with(cwd: &str, home_dir: &str, env: &HashMap<String, String>) -> String {
     let env_dir = env_value("CODING_AGENT_DIR", env);
-    resolve_agent_dir_in(
-        cwd,
-        home_dir,
-        env_dir.as_deref(),
-        &brand_home_dir_with(home_dir, env),
-    )
+    resolve_agent_dir_with(cwd, home_dir, env_dir.as_deref(), env)
 }
 
 /// The parent of the claude CLI account dirs (senpi `accountDirFor`: `<agentDir>/anthropic-subscription-claude`).
@@ -698,17 +704,16 @@ mod tests {
 
     #[test]
     fn without_a_relocation_the_brand_home_is_the_config_dir_under_home() {
-        let home = "/home/qa-user";
-        let unrelocated = Path::new(home).join(config_dir_name());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("qa-user");
+        let home_text = home.to_string_lossy().into_owned();
+        let unrelocated = home.join(config_dir_name()).to_string_lossy().into_owned();
         assert_eq!(
-            brand_home_dir_with(home, &HashMap::new()),
-            unrelocated.to_string_lossy().into_owned()
+            brand_home_dir_with(&home_text, &HashMap::new()),
+            unrelocated
         );
         let blank = HashMap::from([(env_home_var(), "   ".to_owned())]);
-        assert_eq!(
-            brand_home_dir_with(home, &blank),
-            unrelocated.to_string_lossy().into_owned()
-        );
+        assert_eq!(brand_home_dir_with(&home_text, &blank), unrelocated);
         assert!(!has_relocated_brand_home_with(&HashMap::new()));
         assert!(!has_relocated_brand_home_with(&blank));
     }
@@ -729,6 +734,36 @@ mod tests {
             get_agent_dir_with(&cwd.to_string_lossy(), &home.to_string_lossy(), &env),
             brand.join("agent").to_string_lossy().into_owned()
         );
+    }
+
+    #[test]
+    fn only_the_active_prefix_home_relocates_the_brand_home() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let home_text = home.to_string_lossy().into_owned();
+        let unrelocated = home.join(config_dir_name()).to_string_lossy().into_owned();
+        // Ambient legacy prefixes are not the active brand's own `_HOME` and must not relocate it.
+        for legacy in ["SENPI_HOME", "PI_HOME", "OMO_HOME"]
+            .into_iter()
+            .filter(|name| *name != env_home_var())
+        {
+            let env = HashMap::from([(
+                legacy.to_owned(),
+                tmp.path().join("legacy").to_string_lossy().into_owned(),
+            )]);
+            assert_eq!(
+                brand_home_dir_with(&home_text, &env),
+                unrelocated,
+                "{legacy}"
+            );
+            assert!(!has_relocated_brand_home_with(&env), "{legacy}");
+        }
+        // The active prefix is the one the brand profile names.
+        let active = HashMap::from([(
+            env_home_var(),
+            tmp.path().join("active").to_string_lossy().into_owned(),
+        )]);
+        assert!(has_relocated_brand_home_with(&active));
     }
 
     #[test]

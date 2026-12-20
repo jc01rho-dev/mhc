@@ -3,6 +3,7 @@ use crate::legacy_dir_copy::{
     paths_point_to_same_location,
 };
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -76,11 +77,25 @@ fn move_legacy_dir(old: &Path, new: &Path, label: &str) -> io::Result<()> {
     Ok(())
 }
 pub fn migrate_legacy_senpi_dirs(cwd: &Path, home: &Path, agent: &Path) -> io::Result<()> {
+    migrate_legacy_senpi_dirs_with(cwd, home, agent, &maho_core::config::current_env())
+}
+
+/// `migrateLegacySenpiDirs` with the environment the caller already holds: the brand home and the
+/// relocation guard come from `env`, never from the process environment.
+pub fn migrate_legacy_senpi_dirs_with(
+    cwd: &Path,
+    home: &Path,
+    agent: &Path,
+    env: &HashMap<String, String>,
+) -> io::Result<()> {
     let config_dir = maho_core::config::config_dir_name();
     if config_dir == ".pi" {
         return Ok(());
     }
-    let config = PathBuf::from(maho_core::config::brand_home_dir(&home.to_string_lossy()));
+    let config = PathBuf::from(maho_core::config::brand_home_dir_with(
+        &home.to_string_lossy(),
+        env,
+    ));
     let project = cwd.join(&config_dir);
     // (from, to, label, move): official `.pi` dirs are copied, `.pi` leftovers nested in our config dir are moved.
     let mut dirs = vec![
@@ -97,7 +112,9 @@ pub fn migrate_legacy_senpi_dirs(cwd: &Path, home: &Path, agent: &Path) -> io::R
             true,
         ),
     ];
-    if !maho_core::config::has_relocated_brand_home() && is_within_or_same_path(agent, &config)? {
+    if !maho_core::config::has_relocated_brand_home_with(env)
+        && is_within_or_same_path(agent, &config)?
+    {
         let mut globals = vec![
             (
                 home.join(".pi/agent"),
@@ -138,4 +155,62 @@ pub fn migrate_legacy_senpi_dirs(cwd: &Path, home: &Path, agent: &Path) -> io::R
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn legacy_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let root = tempfile::tempdir().expect("tempdir");
+        let home = root.path().join("home");
+        let cwd = root.path().join("project");
+        let agent = home
+            .join(maho_core::config::config_dir_name())
+            .join("agent");
+        fs::create_dir_all(&agent).expect("agent");
+        fs::create_dir_all(&cwd).expect("cwd");
+        (root, home, cwd)
+    }
+
+    #[test]
+    fn a_relocated_brand_home_skips_the_home_legacy_dirs() {
+        let (root, home, cwd) = legacy_home();
+        let brand = root.path().join("app-home");
+        let agent = brand.join("agent");
+        fs::create_dir_all(&agent).expect("brand agent");
+        let legacy_agent = home.join(".pi/agent");
+        fs::create_dir_all(&legacy_agent).expect("legacy agent");
+        fs::write(legacy_agent.join("settings.json"), "legacy").expect("write");
+        let legacy_mom = home.join(".pi/mom");
+        fs::create_dir_all(&legacy_mom).expect("legacy mom");
+        fs::write(legacy_mom.join("state.json"), "legacy").expect("write");
+        let env = HashMap::from([(
+            maho_core::config::env_home_var(),
+            brand.to_string_lossy().into_owned(),
+        )]);
+        // When
+        migrate_legacy_senpi_dirs_with(&cwd, &home, &agent, &env).expect("migrate");
+        // Then the user's home `.pi` dirs are not copied into the relocated brand home.
+        assert!(!agent.join("settings.json").exists());
+        assert!(!brand.join("mom").exists());
+    }
+
+    #[test]
+    fn an_unrelocated_home_still_migrates_the_home_legacy_dirs() {
+        let (_root, home, cwd) = legacy_home();
+        let agent = home
+            .join(maho_core::config::config_dir_name())
+            .join("agent");
+        let legacy_agent = home.join(".pi/agent");
+        fs::create_dir_all(&legacy_agent).expect("legacy agent");
+        fs::write(legacy_agent.join("settings.json"), "legacy").expect("write");
+        // When the injected env has no `_HOME`, the home part of the migration still runs.
+        migrate_legacy_senpi_dirs_with(&cwd, &home, &agent, &HashMap::new()).expect("migrate");
+        // Then
+        assert_eq!(
+            fs::read(agent.join("settings.json")).expect("copied"),
+            b"legacy"
+        );
+    }
 }

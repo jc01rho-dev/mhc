@@ -2,6 +2,7 @@ use crate::websearch::{
     search::provider_entry_label,
     types::{ConfigLoadFailureReason, ConfigLoadResult, RoutingStrategy},
 };
+use maho_ext_api::ToolContext;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusLevel {
     Info,
@@ -84,9 +85,14 @@ impl maho_ext_api::Extension for WebsearchExtension {
                             native.failed(ctx.model.as_ref())
                         };
                         let state = if bypass || failed {
-                            let mut loaded =
-                                refresh_state(&ctx.cwd, &home, false, ctx.is_project_trusted())
-                                    .await?;
+                            let mut loaded = refresh_state(
+                                &ctx.cwd,
+                                &home,
+                                false,
+                                ctx.is_project_trusted(),
+                                ctx.session_env().as_ref(),
+                            )
+                            .await?;
                             if let ConfigLoadResult::Ok { config, .. } = &mut loaded {
                                 config.auto = false;
                             }
@@ -215,7 +221,7 @@ impl maho_ext_api::Extension for WebsearchExtension {
                     if session_start {*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=None;}
                     let model=match event {maho_ext_api::ExtensionEvent::ModelSelect(event)=>Some(&event.model),_=>ctx.model.as_ref()};
                     let failed={let mut native=native.lock().unwrap_or_else(std::sync::PoisonError::into_inner);if session_start{*native=Default::default();}else{native.new_turn();}native.failed(model)};
-                    let mut next=refresh_state(&ctx.cwd,&home,!failed && bypass(model),ctx.is_project_trusted()).await?;
+                    let mut next=refresh_state(&ctx.cwd,&home,!failed && bypass(model),ctx.is_project_trusted(),ctx.session_env().as_ref()).await?;
                     let moonshot=!failed && crate::server_search::additional_server_search(model)==Some(crate::server_search::AdditionalServerSearch::Moonshot);
                     if let Ok(actions)=runtime.session_actions() && let Some(next)=moonshot_active_tools(actions.get_active_tools()?,moonshot) {actions.set_active_tools(next)?;}
                     if failed && let ConfigLoadResult::Ok{config,..}=&mut next {config.auto=false;}
@@ -328,8 +334,14 @@ fn register_fallback(
                         && current.id == model.id
                         && current.base_url == model.base_url
                 }) {
-                    let mut loaded =
-                        refresh_state(&ctx.cwd, &home, false, ctx.is_project_trusted()).await?;
+                    let mut loaded = refresh_state(
+                        &ctx.cwd,
+                        &home,
+                        false,
+                        ctx.is_project_trusted(),
+                        ctx.session_env().as_ref(),
+                    )
+                    .await?;
                     if let ConfigLoadResult::Ok { config, .. } = &mut loaded {
                         config.auto = false;
                     }
@@ -442,6 +454,7 @@ async fn refresh_state(
     home: &std::path::Path,
     bypass: bool,
     project_trusted: bool,
+    session_env: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<ConfigLoadResult, maho_ext_api::ExtensionFailure> {
     if bypass {
         Ok(ConfigLoadResult::Err {
@@ -451,7 +464,12 @@ async fn refresh_state(
             source: None,
         })
     } else {
-        crate::websearch::config::load_websearch_config_for(cwd, home, project_trusted)
+        // The brand home `<ENV_PREFIX>_HOME` relocates comes from the session's own environment, so a
+        // bundled app's copy reads its own `websearch.json` and never the user's.
+        let env: std::collections::HashMap<String, String> = session_env
+            .map(|env| env.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_else(maho_core::config::current_env);
+        crate::websearch::config::load_websearch_config_with(cwd, home, project_trusted, &env)
             .await
             .map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))
     }
@@ -636,14 +654,14 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            refresh_state(&cwd, &home, true, true).await.unwrap(),
+            refresh_state(&cwd, &home, true, true, None).await.unwrap(),
             ConfigLoadResult::Err {
                 reason: ConfigLoadFailureReason::ProviderNativeBypass,
                 ..
             }
         ));
         assert!(matches!(
-            refresh_state(&cwd, &home, false, true).await.unwrap(),
+            refresh_state(&cwd, &home, false, true, None).await.unwrap(),
             ConfigLoadResult::Err {
                 reason: ConfigLoadFailureReason::InvalidConfig,
                 ..
@@ -679,6 +697,43 @@ mod tests {
         ] {
             assert_eq!(api.registered.handlers[&event].len(), 1);
         }
+    }
+    #[tokio::test]
+    async fn the_lifecycle_refresh_reads_the_brand_home_from_the_session_env() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("project");
+        let home = temp.path().join("home");
+        let brand = temp.path().join("app-home");
+        tokio::fs::create_dir_all(cwd.join(".senpi")).await.unwrap();
+        tokio::fs::create_dir_all(home.join(".senpi"))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(&brand).await.unwrap();
+        tokio::fs::write(
+            home.join(".senpi/websearch.json"),
+            r#"{"provider":"duckduckgo-html","id":"user"}"#,
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            brand.join("websearch.json"),
+            r#"{"provider":"duckduckgo-html","id":"brand"}"#,
+        )
+        .await
+        .unwrap();
+        let session_env = std::collections::BTreeMap::from([(
+            maho_core::config::env_home_var(),
+            brand.to_string_lossy().into_owned(),
+        )]);
+        let ConfigLoadResult::Ok { config, source } =
+            refresh_state(&cwd, &home, false, false, Some(&session_env))
+                .await
+                .unwrap()
+        else {
+            panic!("expected the brand home's config");
+        };
+        assert_eq!(source, brand.join("websearch.json").to_string_lossy());
+        assert_eq!(config.providers[0].config.id.as_deref(), Some("brand"));
     }
     fn proxy_model(
         provider: &str,

@@ -2,6 +2,7 @@ use super::{
     search::{SearchRoutingState, create_search_routing_state},
     types::{RoutingStrategy, SearchRequest, WebsearchConfig},
 };
+use maho_tools::definition::ToolContext;
 use serde_json::{Value, json};
 pub fn search_details_value(details: &super::types::SearchDetails) -> Value {
     let mut value = json!({"provider":details.provider.as_str(),"query":details.query,"results":details.results.iter().map(|result| {
@@ -125,7 +126,7 @@ pub fn sync_routing_state(
 fn with_free_chain_guidance(
     text: String,
     details: &super::types::SearchDetails,
-    context: Option<&dyn maho_tools::definition::ToolContext>,
+    context: Option<&dyn ToolContext>,
 ) -> String {
     let blocked: Vec<&super::types::SearchAttempt> = details
         .attempts
@@ -143,7 +144,13 @@ fn with_free_chain_guidance(
         })
         .unwrap_or_default();
     let home = maho_core::config::home_dir_path();
-    let paths = super::config::websearch_config_paths(&cwd, &home);
+    // The guidance names the files this session actually reads, so a relocated brand home comes from
+    // the session's own environment rather than the process environment.
+    let env: std::collections::HashMap<String, String> = context
+        .and_then(|context| context.session_env())
+        .map(|env| env.into_iter().collect())
+        .unwrap_or_else(maho_core::config::current_env);
+    let paths = super::config::websearch_config_paths_in(&cwd, &home, &env);
     let labels = blocked
         .iter()
         .map(|attempt| {
@@ -579,6 +586,74 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result.details.unwrap()["phase"], "error");
+    }
+    #[test]
+    fn the_free_chain_guidance_names_the_brand_home_from_the_session_env() {
+        struct Context {
+            cwd: std::path::PathBuf,
+            session_env: std::collections::BTreeMap<String, String>,
+        }
+        impl maho_tools::definition::ToolSessionManager for Context {
+            fn session_id(&self) -> &str {
+                "test"
+            }
+            fn session_file(&self) -> Option<&std::path::Path> {
+                None
+            }
+        }
+        impl ToolContext for Context {
+            fn cwd(&self) -> &std::path::Path {
+                &self.cwd
+            }
+            fn model(&self) -> Option<&maho_ext_api::Model> {
+                None
+            }
+            fn thinking_level(&self) -> Option<maho_ext_api::ThinkingLevel> {
+                None
+            }
+            fn session_manager(&self) -> &dyn maho_tools::definition::ToolSessionManager {
+                self
+            }
+            fn goal_store_file(&self) -> Option<&std::path::Path> {
+                None
+            }
+            fn session_env(&self) -> Option<std::collections::BTreeMap<String, String>> {
+                Some(self.session_env.clone())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let brand = dir.path().join("app-home");
+        let context = Context {
+            cwd: dir.path().join("project"),
+            session_env: std::collections::BTreeMap::from([(
+                maho_core::config::env_home_var(),
+                brand.to_string_lossy().into_owned(),
+            )]),
+        };
+        let details = super::super::types::SearchDetails {
+            provider: SearchProvider::DuckduckgoHtml,
+            attempts: Some(vec![super::super::types::SearchAttempt {
+                provider: SearchProvider::DuckduckgoHtml,
+                entry_id: None,
+                model: None,
+                duration_ms: 1.,
+                results_count: 0,
+                error: Some("blocked".into()),
+                blocked: None,
+                skipped: true,
+            }]),
+            error: Some("all routes failed".into()),
+            ..Default::default()
+        };
+        let text = with_free_chain_guidance(
+            "failed".into(),
+            &details,
+            Some(&context as &dyn ToolContext),
+        );
+        assert!(
+            text.contains(&brand.join("websearch.json").display().to_string()),
+            "{text}"
+        );
     }
     #[tokio::test]
     async fn native_executor_does_not_shim_unbound_auto_discovery() {

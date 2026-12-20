@@ -4,7 +4,7 @@ use crate::legacy_dir_copy::{
 };
 use crate::migrations_state::{MIGRATIONS_STATE_FILENAME, record_legacy_pi_agent_dir_copy};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -84,11 +84,25 @@ pub fn restore_drained_pi_dirs(
     home: &Path,
     agent: &Path,
 ) -> io::Result<()> {
+    restore_drained_pi_dirs_with(completed, home, agent, &maho_core::config::current_env())
+}
+
+/// `restoreDrainedPiDirs` with the environment the caller already holds: the brand home and the
+/// relocation guard come from `env`, never from the process environment.
+pub fn restore_drained_pi_dirs_with(
+    completed: &BTreeSet<String>,
+    home: &Path,
+    agent: &Path,
+    env: &HashMap<String, String>,
+) -> io::Result<()> {
     let config = maho_core::config::config_dir_name();
-    let brand = PathBuf::from(maho_core::config::brand_home_dir(&home.to_string_lossy()));
+    let brand = PathBuf::from(maho_core::config::brand_home_dir_with(
+        &home.to_string_lossy(),
+        env,
+    ));
     let pi = home.join(".pi");
     if config == ".pi"
-        || maho_core::config::has_relocated_brand_home()
+        || maho_core::config::has_relocated_brand_home_with(env)
         || !is_within_or_same_path(agent, &brand)?
         || !pi.is_dir()
     {
@@ -182,5 +196,58 @@ mod tests {
         // Then
         assert!(!pi.join("settings.json").exists());
         assert_eq!(fs::read(pi.join("auth.json")).expect("auth"), b"user state");
+    }
+
+    #[test]
+    fn a_relocated_brand_home_skips_the_pi_restore() {
+        // Given
+        let root = tempfile::tempdir().expect("tempdir");
+        let home = root.path().join("home");
+        let brand = root.path().join("app-home");
+        let agent = brand.join("agent");
+        let pi = home.join(".pi/agent");
+        fs::create_dir_all(&agent).expect("agent");
+        fs::create_dir_all(&pi).expect("pi");
+        fs::write(agent.join("settings.json"), "user settings").expect("settings");
+        fs::write(pi.join("settings.json"), "{}").expect("stub");
+        let env = HashMap::from([(
+            maho_core::config::env_home_var(),
+            brand.to_string_lossy().into_owned(),
+        )]);
+        // When
+        restore_drained_pi_dirs_with(
+            &BTreeSet::from(["migrateLegacySenpiDirs".to_owned()]),
+            &home,
+            &agent,
+            &env,
+        )
+        .expect("restore");
+        // Then the user's drained `.pi` is not restored into a relocated brand home.
+        assert_eq!(fs::read(pi.join("settings.json")).expect("stub"), b"{}");
+    }
+
+    #[test]
+    fn an_unrelocated_brand_home_still_restores_from_the_pi_dir() {
+        // Given
+        let root = tempfile::tempdir().expect("tempdir");
+        let agent = root.path().join(".omo/agent");
+        let pi = root.path().join(".pi/agent");
+        fs::create_dir_all(&agent).expect("agent");
+        fs::create_dir_all(&pi).expect("pi");
+        fs::write(agent.join("settings.json"), "user settings").expect("settings");
+        fs::write(pi.join("settings.json"), "{}").expect("stub");
+        // When the injected env has no `_HOME`, the brand home is `<home>/<config dir>` as before.
+        restore_drained_pi_dirs_with(
+            &BTreeSet::from(["migrateLegacySenpiDirs".to_owned()]),
+            root.path(),
+            &agent,
+            &HashMap::new(),
+        )
+        .expect("restore");
+        // Then
+        assert_eq!(
+            fs::read(pi.join("settings.json")).expect("restored"),
+            b"user settings"
+        );
     }
 }
