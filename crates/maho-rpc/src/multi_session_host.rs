@@ -14710,4 +14710,123 @@ mod dormant_tests {
         assert_eq!(found[0]["createdAt"], created_at);
         assert_eq!(found[0]["updatedAt"], updated_at);
     }
+
+    /// Writes a transcript beside `path` with the header `timestamp` and a fixed modification time, then renames it
+    /// over `path`: a replacement whose size and mtime match the file it replaces (#8730).
+    fn replace_transcript(
+        path: &str,
+        id: &str,
+        timestamp: &str,
+        cwd: &str,
+        modified_unix_secs: u64,
+    ) {
+        let next = format!("{path}.next");
+        let header = serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": id,
+            "timestamp": timestamp,
+            "cwd": cwd,
+        });
+        std::fs::write(next.as_str(), format!("{header}\n")).expect("replacement transcript");
+        std::fs::File::options()
+            .write(true)
+            .open(next.as_str())
+            .expect("open replacement")
+            .set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified_unix_secs),
+            )
+            .expect("replacement modification time");
+        std::fs::rename(next.as_str(), path).expect("replace transcript");
+    }
+
+    fn header_reads(core: &HostCore) -> usize {
+        core.listed_headers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .header_reads()
+    }
+
+    // #8730: an unchanged listing should not reopen each transcript to recover its creation time.
+    #[tokio::test]
+    async fn reuses_a_dormant_header_but_notices_a_replacement_with_identical_size_and_modification_time()
+     {
+        let mut scene = scene();
+        let id = "87300000-0000-4000-8000-000000000001";
+        let before = "2026-11-02T00:00:00.000Z";
+        let after = "2026-11-03T00:00:00.000Z";
+        let updated_at = "2026-11-04T00:00:00.000Z";
+        // `new Date("2026-11-04T00:00:00.000Z")` as whole seconds since the epoch, the mtime both writes keep.
+        let modified_unix_secs = 1_793_750_400;
+        let cwd = scene.cwd.clone();
+        let session = scene.session.clone();
+        replace_transcript(&session, id, before, cwd.as_str(), modified_unix_secs);
+        crate::host_handover_parked::record_handover_parked_session(
+            &scene.daemon,
+            &crate::host_handover_parked::HandoverParkedEntry {
+                session_path: session.clone(),
+                durable_session_id: Some(id.to_owned()),
+                retain_on_disconnect: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("park recorded");
+
+        // The host lists the session from its park record; the counters count the headers its listing read.
+        let rows = list(&mut scene).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["dormant"], true, "{rows:?}");
+        assert_eq!(rows[0]["createdAt"], before, "{rows:?}");
+        assert_eq!(rows[0]["updatedAt"], updated_at, "{rows:?}");
+        let rows = list(&mut scene).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["dormant"], true, "{rows:?}");
+        assert_eq!(rows[0]["createdAt"], before, "{rows:?}");
+        assert_eq!(rows[0]["updatedAt"], updated_at, "{rows:?}");
+        assert_eq!(
+            header_reads(&scene.core),
+            1,
+            "the unchanged transcript is not reopened"
+        );
+
+        replace_transcript(&session, id, after, cwd.as_str(), modified_unix_secs);
+        let rows = list(&mut scene).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["dormant"], true, "{rows:?}");
+        assert_eq!(rows[0]["createdAt"], after, "{rows:?}");
+        assert_eq!(rows[0]["updatedAt"], updated_at, "{rows:?}");
+        assert_eq!(
+            header_reads(&scene.core),
+            2,
+            "the replacement is read again"
+        );
+
+        std::fs::remove_file(session.as_str()).expect("remove transcript");
+        assert!(
+            list(&mut scene).await.is_empty(),
+            "a park without a transcript"
+        );
+        replace_transcript(&session, id, before, cwd.as_str(), modified_unix_secs);
+        let rows = list(&mut scene).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["dormant"], true, "{rows:?}");
+        assert_eq!(rows[0]["createdAt"], before, "{rows:?}");
+        assert_eq!(rows[0]["updatedAt"], updated_at, "{rows:?}");
+
+        retire(&scene).await;
+        assert!(
+            list(&mut scene).await.is_empty(),
+            "a retired park is not listed"
+        );
+        assert!(
+            scene
+                .core
+                .registry
+                .lock()
+                .await
+                .list_sessions(true)
+                .is_empty()
+        );
+    }
 }
