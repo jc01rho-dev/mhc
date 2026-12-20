@@ -1,6 +1,7 @@
 //! Port of omo-senpi `components/github-cli-reminder/index.ts` at omo
 //! `f266518aa656bc0cd2ba5bf1bcfa2a673f36d94e` (v5.1.101): appends one short reminder to the result
-//! of a bash or eval call that ran the `gh` CLI, at most once per agent run.
+//! of a bash or eval call that ran the `gh` CLI, at most once per agent run, and only when the
+//! session's skill listing holds `github` (omo #16602).
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -91,6 +92,19 @@ impl GithubCliReminderComponent {
     }
 }
 
+/// Upstream `sessionListsGithubSkill` (#16602): whether the session's skill listing holds `github`.
+///
+/// The listing is the one the prompt index, `/skill` and the `skill` tool read: skills only, minus
+/// `disabled_skills`, minus anything an allow-list or grant withholds and minus a skill no bundled
+/// root produced. A session without `github` in it is never pointed at a skill it cannot load; a
+/// host whose listing is empty (no `getCommands` upstream) reads as not listing it.
+fn session_lists_github_skill(ctx: &maho_ext_api::ExtensionContext) -> bool {
+    ctx.get_system_prompt_options()
+        .skills
+        .iter()
+        .any(|skill| skill.name == "github")
+}
+
 /// Upstream `asShellToolResult`: a `tool_result` of a checked tool whose command or code carries a
 /// `gh` word. The tool-name check, the object check and the cheap word prefilter all happen before
 /// the shell parser runs.
@@ -172,6 +186,9 @@ impl Extension for GithubCliReminderComponent {
                         return Ok(EventResult::None);
                     };
                     if !tool_call_runs_gh(tool_name, input) {
+                        return Ok(EventResult::None);
+                    }
+                    if !session_lists_github_skill(ctx) {
                         return Ok(EventResult::None);
                     }
                     if !load_enabled(&ctx.cwd) {

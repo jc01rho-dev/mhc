@@ -91,7 +91,29 @@ impl ExtensionUi for TestUi {
     }
 }
 
-pub fn context_with_cwd_and_session(cwd: &str, session_id: &str) -> ExtensionContext {
+/// One skill as the session's listing carries it (upstream `getCommands()`'s `skill:<name>`
+/// entry): name, SKILL.md path and the directory its relative paths resolve against.
+pub fn listed_skill(name: &str) -> Skill {
+    Skill {
+        provenance: None,
+        allowed_set: None,
+        name: name.to_owned(),
+        description: format!("{name} skill"),
+        file_path: format!("/skills/{name}/SKILL.md"),
+        base_dir: format!("/skills/{name}"),
+        source_info: SourceInfo::default(),
+        disable_model_invocation: false,
+    }
+}
+
+/// A context whose session lists the skills `skills` and nothing else; an empty list models a host
+/// that offers no skill listing at all (upstream `getCommands === undefined`).
+pub fn context_with_skills(cwd: &str, session_id: &str, skills: Vec<Skill>) -> ExtensionContext {
+    let options = BuildSystemPromptOptions {
+        cwd: cwd.into(),
+        skills,
+        ..Default::default()
+    };
     ExtensionContext {
         ui: Arc::new(TestUi),
         mode: ExtensionMode::Print,
@@ -116,10 +138,7 @@ pub fn context_with_cwd_and_session(cwd: &str, session_id: &str) -> ExtensionCon
         is_project_trusted_fn: Arc::new(|| true),
         is_compacting_fn: Arc::new(|| false),
         get_system_prompt_fn: Arc::new(|| "base".into()),
-        get_system_prompt_options_fn: Arc::new(|| BuildSystemPromptOptions {
-            cwd: "/tmp".into(),
-            ..Default::default()
-        }),
+        get_system_prompt_options_fn: Arc::new(move || options.clone()),
         registered_mcp_servers: Vec::new(),
         update_tool_hook_status: None,
         idle_coordinator: None,
@@ -127,6 +146,11 @@ pub fn context_with_cwd_and_session(cwd: &str, session_id: &str) -> ExtensionCon
         defer_macrotask: None,
         compaction_signal: Default::default(),
     }
+}
+
+/// Upstream `setup()` lists `github` by default, so a session that can load the skill is reminded.
+pub fn context_with_cwd_and_session(cwd: &str, session_id: &str) -> ExtensionContext {
+    context_with_skills(cwd, session_id, vec![listed_skill("github")])
 }
 
 pub fn context() -> ExtensionContext {
