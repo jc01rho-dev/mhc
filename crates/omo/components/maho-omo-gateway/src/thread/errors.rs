@@ -134,6 +134,24 @@ pub fn gateway_schema_refusal(found: i64, supported: i64) -> ThreadToolFailure {
     )
 }
 
+/// Host admission's refusal of a draining or unserved host, as the wire names it (senpi-task `host-refusal.ts`
+/// `RPC_HOST_UNAVAILABLE`). The thread tools' public name for it is `device_unavailable`; this code is never a thread
+/// tool code (#16510).
+pub const RPC_HOST_UNAVAILABLE: &str = "host_unavailable";
+
+/// The host's admission refused the handshake as `host_unavailable` (a draining or unserved host): the wire code of
+/// what the thread tools name `device_unavailable` (#16510, `hostUnavailableRefusal`). A transport failure reaches the
+/// tools as text, so the refusal is read by its code at the start: answers what the refusal says after its code (the
+/// endpoint and why), the whole text when it is the bare code, or none for any other failure.
+pub fn host_unavailable_refusal(error: &str) -> Option<&str> {
+    if error == RPC_HOST_UNAVAILABLE {
+        return Some(error);
+    }
+    error
+        .strip_prefix(RPC_HOST_UNAVAILABLE)
+        .and_then(|rest| rest.strip_prefix(':'))
+}
+
 /// The pair loop guard (`store_ops.rs` `take_pair_token`): one sender spent its burst to one target within the
 /// bucket's refill window, which only a send loop between two sessions does. The message names both ends and the
 /// burst; the next action names when the next send to that target is accepted.
@@ -184,6 +202,28 @@ mod tests {
         assert!(!THREAD_ERROR_CODES.contains(&"host_unavailable"));
         assert!(ThreadErrorCode::parse("device_unavailable").is_some());
         assert!(ThreadErrorCode::parse("host_unavailable").is_none());
+    }
+
+    #[test]
+    fn the_hosts_wire_host_unavailable_refusal_is_read_by_its_code() {
+        // #16510: the handshake refusal names the endpoint and why after its code; any other failure is not one.
+        assert_eq!(
+            host_unavailable_refusal("host_unavailable:/run/h.sock: draining"),
+            Some("/run/h.sock: draining")
+        );
+        assert_eq!(
+            host_unavailable_refusal("host_unavailable"),
+            Some("host_unavailable")
+        );
+        assert_eq!(
+            host_unavailable_refusal("device_unavailable:/run/h.sock"),
+            None
+        );
+        assert_eq!(host_unavailable_refusal("host_unavailable_soon"), None);
+        assert_eq!(
+            host_unavailable_refusal("thread RPC request timed out"),
+            None
+        );
     }
 
     #[test]
