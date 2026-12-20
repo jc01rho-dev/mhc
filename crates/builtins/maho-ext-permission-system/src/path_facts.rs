@@ -11,7 +11,14 @@
 //! dies, the wedged generation is retired so subsequent probes spawn a fresh worker, and the failed probe
 //! returns a typed worker-unavailable error (distinct from `ErrorKind::Unsupported`) so every caller fails
 //! closed rather than deciding by spelling alone (senpi#7796).
+//!
+//! senpi dcb20941b3: one permission decision walks the same paths over and over (the read target once per
+//! shipped root, the working directory once per request). The walker answers every component check from the
+//! filesystem, so [`decide_with_path_facts`] keeps the walks of one decision: a path walked again within that
+//! decision is answered from its first walk, and the next decision walks afresh.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -524,6 +531,59 @@ pub fn kind(path: &str) -> TargetKind {
     }
 }
 
+thread_local! {
+    /// The walks the decision running on this thread already made, by absolute path. `None` outside a
+    /// decision. Only the walker of [`crate::external_dir::resolve_without_open`] reads it.
+    static DECISION_WALKS: RefCell<Option<HashMap<PathBuf, PathBuf>>> = const { RefCell::new(None) };
+}
+
+/// Clears a decision's walks, keeping them for an enclosing decision when this one was nested.
+struct DecisionEnd {
+    outermost: bool,
+}
+
+impl Drop for DecisionEnd {
+    fn drop(&mut self) {
+        if self.outermost {
+            DECISION_WALKS.with_borrow_mut(|walks| *walks = None);
+        }
+    }
+}
+
+/// Runs `decide` as one permission decision: paths its path walks check again are answered from the
+/// decision's first walk, and the next decision walks afresh (senpi dcb20941b3). A nested decision shares
+/// the enclosing decision's walks. Nothing is kept once `decide` returns or unwinds.
+pub fn decide_with_path_facts<T>(decide: impl FnOnce() -> T) -> T {
+    let outermost = DECISION_WALKS.with_borrow_mut(|walks| {
+        let starting = walks.is_none();
+        if starting {
+            *walks = Some(HashMap::new());
+        }
+        starting
+    });
+    let _end = DecisionEnd { outermost };
+    decide()
+}
+
+/// The walk of `absolute_path`, answered from the walk of an earlier call within the same decision when
+/// there was one, and remembered for the decision's later calls (senpi dcb20941b3).
+pub(crate) fn remember_walk(absolute_path: &Path, walk: impl FnOnce() -> PathBuf) -> PathBuf {
+    if let Some(resolution) = DECISION_WALKS.with_borrow(|walks| {
+        walks
+            .as_ref()
+            .and_then(|walks| walks.get(absolute_path).cloned())
+    }) {
+        return resolution;
+    }
+    let resolution = walk();
+    DECISION_WALKS.with_borrow_mut(|walks| {
+        if let Some(walks) = walks {
+            walks.insert(absolute_path.to_path_buf(), resolution.clone());
+        }
+    });
+    resolution
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -871,4 +931,85 @@ mod tests {
             ["present.txt"]
         );
     }
+
+    /// A scratch tree with `real/file.txt` and the link `link -> real`; the root is canonical so answers
+    /// compare directly on every platform (a macOS temp dir sits behind `/var -> /private/var`).
+    #[cfg(unix)]
+    fn tree() -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("tree");
+        let base = root.path().canonicalize().expect("canonical tree");
+        std::fs::create_dir_all(base.join("real")).expect("real");
+        std::fs::write(base.join("real/file.txt"), "x").expect("file");
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).expect("link");
+        root
+    }
+
+    /// senpi dcb20941b3: a repeated walk within one decision answers from the decision's first walk, while
+    /// the next decision walks the link anew. Ported from the TS `PathFacts across one decision's rounds`
+    /// case "walks again in the next decision, so a link re-pointed between decisions is followed"; the fork
+    /// runs one round per decision, so the walk looks the link up where TS reads it from fetched facts.
+    #[cfg(unix)]
+    #[test]
+    fn walks_again_in_the_next_decision_so_a_link_re_pointed_between_decisions_is_followed() {
+        use crate::external_dir::resolve_without_open;
+
+        // Given a decision that followed a link
+        let root = tree();
+        let base = root.path().canonicalize().expect("canonical tree");
+        std::fs::create_dir_all(base.join("other")).expect("other");
+        let through_link = base.join("link/file.txt");
+        let walk = || resolve_without_open(&through_link);
+        let first = decide_with_path_facts(walk);
+
+        // When the link is re-pointed and the next decision walks it
+        std::fs::remove_file(base.join("link")).expect("unlink");
+        std::os::unix::fs::symlink(base.join("other"), base.join("link")).expect("relink");
+        let next = decide_with_path_facts(walk);
+
+        // Then that decision follows the new target
+        assert_eq!(
+            [first, next],
+            [base.join("real/file.txt"), base.join("other/file.txt")]
+        );
+    }
+
+    /// senpi dcb20941b3: within one decision the same path is not walked again, so every walk of the
+    /// decision answers the same target. Re-pointing the link between two walks of one decision makes the
+    /// reuse visible, since a second walk of the filesystem would answer the new target.
+    #[cfg(unix)]
+    #[test]
+    fn reuses_a_walk_within_one_decision_and_drops_it_afterwards() {
+        use crate::external_dir::resolve_without_open;
+
+        let root = tree();
+        let base = root.path().canonicalize().expect("canonical tree");
+        std::fs::create_dir_all(base.join("other")).expect("other");
+        let through_link = base.join("link/file.txt");
+        let walk = || resolve_without_open(&through_link);
+
+        let (first, second) = decide_with_path_facts(|| {
+            let first = walk();
+            std::fs::remove_file(base.join("link")).expect("unlink");
+            std::os::unix::fs::symlink(base.join("other"), base.join("link")).expect("relink");
+            (first, walk())
+        });
+        let after = decide_with_path_facts(walk);
+
+        assert_eq!(
+            [first, second, after],
+            [
+                base.join("real/file.txt"),
+                base.join("real/file.txt"),
+                base.join("other/file.txt"),
+            ]
+        );
+    }
+
+    // Not ported from `PathFacts across one decision's rounds`: "never repeats a walk that read a fact not
+    // fetched yet" (no walk ends on a guess: the fork probes the filesystem in one bounded call per path),
+    // "walks again when the automount view refuses a component" and "never answers from a walk whose fact was
+    // fetched again since" (the fork's permission walk consults no automount view and fetches no facts),
+    // "computes a value once per decision" (`bundled_resource_roots` runs once per read parse already).
+    // Not ported from `realpathWithoutOpen`: "asks the io to refuse each component before probing it" (the
+    // fork's permission walk has no injectable io and no automount refusal).
 }

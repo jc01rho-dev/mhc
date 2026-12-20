@@ -2,13 +2,14 @@
 //! ask, a deny still decides it, and other files keep the read/external_directory requests.
 use maho_ext_permission_system::{
     events::PermissionEventEmitter,
+    path_facts::decide_with_path_facts,
     read_permission::{bundled_resource_roots, parse_read_permission},
     service::{AskOptions, PermissionService},
     types::{Action, PermissionError, Request, Rule},
 };
 use std::{
     future::Future,
-    path::Path,
+    path::{Path, PathBuf},
     task::{Context, Poll, Waker},
 };
 
@@ -94,6 +95,48 @@ fn bundled_resource_reads_are_auto_approved_but_still_deniable() {
         rule("read", &bundled.join("*").to_string_lossy(), Action::Deny),
     ]);
     assert!(matches!(denied, Err(PermissionError::Denied(_))));
+}
+
+#[test]
+fn builds_the_shipped_roots_for_each_decision_so_a_decision_after_the_install_moved_does_not_reuse_them()
+ {
+    // Given a decision that reads the shipped skill as a bundled resource
+    let root = tempfile::tempdir().expect("root");
+    let base = root.path().canonicalize().expect("real root");
+    let (cwd, shipped_skills, moved_skills, home) = (
+        base.join("project"),
+        base.join("shipped").join("skills"),
+        base.join("moved").join("skills"),
+        base.join("home"),
+    );
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    std::fs::create_dir_all(&shipped_skills).expect("shipped skills");
+    std::fs::create_dir_all(&moved_skills).expect("moved skills");
+    let skill = shipped_skills.join("SKILL.md");
+    std::fs::write(&skill, "skill").expect("skill");
+    let path = skill.to_string_lossy().into_owned();
+    let shipped = std::slice::from_ref(&shipped_skills);
+    let decide_read = |roots: &[PathBuf]| {
+        decide_with_path_facts(|| parse_read_permission(&path, (&cwd, &home), roots))
+    };
+    let shipped_decision = decide_read(shipped);
+
+    // When the install moves before the next decision
+    let moved_decision = decide_read(std::slice::from_ref(&moved_skills));
+
+    // Then only the decision made while the skill was shipped auto-approves it
+    assert_eq!(
+        shipped_decision
+            .iter()
+            .map(|request| request.auto_approve_ask)
+            .collect::<Vec<_>>(),
+        vec![true]
+    );
+    assert!(
+        !moved_decision
+            .iter()
+            .any(|request| request.auto_approve_ask)
+    );
 }
 
 #[test]

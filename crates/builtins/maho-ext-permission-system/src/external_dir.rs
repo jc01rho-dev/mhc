@@ -129,6 +129,8 @@ pub fn split_link_target(link: &Path) -> (Option<PathBuf>, Vec<String>) {
     };
     (root, parts.into())
 }
+/// Resolve symlinks for the permission decision (senpi `external-dir.ts`), answering a walk of a path
+/// already walked by the same decision from its first answer (senpi dcb20941b3).
 pub fn resolve_without_open(path: &Path) -> PathBuf {
     // `path.isAbsolute` is `has_root` on Windows too: `/etc` is rooted on the current drive.
     let absolute = if path.has_root() {
@@ -138,7 +140,12 @@ pub fn resolve_without_open(path: &Path) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(path)
     };
-    let (mut root, mut separator, parts) = split_root(&absolute);
+    crate::path_facts::remember_walk(&absolute, || walk_without_open(&absolute))
+}
+
+/// One walk of `absolute`: every component is probed with `lstat`/`readlink`, never `open(2)`.
+fn walk_without_open(absolute: &Path) -> PathBuf {
+    let (mut root, mut separator, parts) = split_root(absolute);
     let mut pending: VecDeque<String> = parts.into();
     let mut resolved: Vec<String> = Vec::new();
     let mut hops = 0;
