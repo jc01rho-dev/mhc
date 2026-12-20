@@ -24,6 +24,7 @@ use crate::thread::remote::remote_ops::reply_data;
 use crate::thread::store_ops::parse_rfc3339_millis;
 
 use super::close_ladder::{REMOTE_GRACEFUL_MAX_WAIT_MS, RecordAnswer, SESSION_GONE, close_ladder};
+use super::in_use::{ThreadInUse, in_use_of};
 use super::interrupt::{InterruptOutcome, interrupt_over};
 use super::locate::{LocatedControl, RemoteControlLocator};
 use super::port::{
@@ -153,60 +154,14 @@ async fn run_answer(
     }
 }
 
-impl SessionControl for RelayControl {
-    fn thread_id(&self) -> &str {
-        &self.thread_id
-    }
-
-    fn device(&self) -> Option<&str> {
-        Some(&self.row.device)
-    }
-
-    fn title(&self) -> &str {
-        &self.title
-    }
-
-    fn visible(&self) -> BoxFuture<ControlResult<Vec<ThreadAddressEntry>>> {
-        let remote = Arc::clone(&self.remote);
-        let device = self.row.device.clone();
-        Box::pin(async move {
-            match remote.sessions.sessions(None).await {
-                Ok(rows) => Ok(rows
-                    .iter()
-                    .filter(|entry| entry.device == device)
-                    .map(|entry| relay_address_entry(entry, &[]))
-                    .collect()),
-                Err(error) => Err(refuse(
-                    "device_unavailable",
-                    "The target device's thread names could not be listed.",
-                    "Retry when the device service is reachable.",
-                    Some(json!({ "device": device, "reason": error })),
-                )),
-            }
-        })
-    }
-
-    fn interrupt(&self, turn_id: Option<String>) -> BoxFuture<ControlResult<InterruptOutcome>> {
-        let remote = Arc::clone(&self.remote);
-        let row = self.row.clone();
-        Box::pin(async move {
-            interrupt_over(
-                |mut request| {
-                    Box::pin(async move {
-                        request.insert("type".into(), json!("interrupt"));
-                        let data =
-                            run_command(&remote, &row, request, SessionCommandOptions::default())
-                                .await?;
-                        Ok(Value::Object(data))
-                    })
-                },
-                turn_id.as_deref(),
-            )
-            .await
-        })
-    }
-
-    fn close(&self, options: CloseOptions) -> BoxFuture<ControlResult<CloseAnswer>> {
+impl RelayControl {
+    /// The close ladder over this device's relay; `record` false drops the unload's `effectId` (omo#14648), so senpi
+    /// writes no `rpc_effect` unload entry (`thread_restart`, #15901).
+    fn close_with(
+        &self,
+        options: CloseOptions,
+        record: bool,
+    ) -> BoxFuture<ControlResult<CloseAnswer>> {
         let remote = Arc::clone(&self.remote);
         let row = self.row.clone();
         Box::pin(async move {
@@ -214,11 +169,17 @@ impl SessionControl for RelayControl {
             let closed_at: Arc<Mutex<Option<i64>>> = Arc::new(Mutex::new(None));
             let result = close_ladder(
                 &row.session_id,
-                |rpc, wait_ms| {
+                |mut rpc, wait_ms| {
                     let remote = Arc::clone(&remote);
                     let row = row.clone();
                     let unloaded = Arc::clone(&unloaded);
                     let closed_at = Arc::clone(&closed_at);
+                    if !record
+                        && rpc.get("type").and_then(Value::as_str) == Some("unload_session")
+                        && let Some(fields) = rpc.as_object_mut()
+                    {
+                        fields.remove("effectId");
+                    }
                     async move {
                         let answered = run_answer(&remote, &row, rpc, wait_ms).await?;
                         if let RecordAnswer::Ok(ref data) = answered {
@@ -274,6 +235,68 @@ impl SessionControl for RelayControl {
                 Err(other) => Err(other),
             }
         })
+    }
+}
+
+impl SessionControl for RelayControl {
+    fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    fn device(&self) -> Option<&str> {
+        Some(&self.row.device)
+    }
+
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn visible(&self) -> BoxFuture<ControlResult<Vec<ThreadAddressEntry>>> {
+        let remote = Arc::clone(&self.remote);
+        let device = self.row.device.clone();
+        Box::pin(async move {
+            match remote.sessions.sessions(None).await {
+                Ok(rows) => Ok(rows
+                    .iter()
+                    .filter(|entry| entry.device == device)
+                    .map(|entry| relay_address_entry(entry, &[]))
+                    .collect()),
+                Err(error) => Err(refuse(
+                    "device_unavailable",
+                    "The target device's thread names could not be listed.",
+                    "Retry when the device service is reachable.",
+                    Some(json!({ "device": device, "reason": error })),
+                )),
+            }
+        })
+    }
+
+    fn interrupt(&self, turn_id: Option<String>) -> BoxFuture<ControlResult<InterruptOutcome>> {
+        let remote = Arc::clone(&self.remote);
+        let row = self.row.clone();
+        Box::pin(async move {
+            interrupt_over(
+                |mut request| {
+                    Box::pin(async move {
+                        request.insert("type".into(), json!("interrupt"));
+                        let data =
+                            run_command(&remote, &row, request, SessionCommandOptions::default())
+                                .await?;
+                        Ok(Value::Object(data))
+                    })
+                },
+                turn_id.as_deref(),
+            )
+            .await
+        })
+    }
+
+    fn close(&self, options: CloseOptions) -> BoxFuture<ControlResult<CloseAnswer>> {
+        self.close_with(options, true)
+    }
+
+    fn close_for_restart(&self) -> BoxFuture<ControlResult<CloseAnswer>> {
+        self.close_with(CloseOptions::default(), false)
     }
 
     fn set_name(&self, name: String) -> BoxFuture<ControlResult<()>> {
@@ -436,6 +459,32 @@ impl SessionControl for RelayControl {
             let data = run_command(&remote, &row, rpc, SessionCommandOptions::default()).await?;
             Ok(data.get("isStreaming").and_then(Value::as_bool) == Some(true))
         })
+    }
+
+    fn in_use(&self, engine_only: bool) -> BoxFuture<ControlResult<Option<ThreadInUse>>> {
+        let remote = Arc::clone(&self.remote);
+        let row = self.row.clone();
+        Box::pin(async move {
+            // A read after an interrupt (`engineOnly`) is fresh, and must not trust the listing row taken before it.
+            let listed_running = !engine_only && row.state == "running";
+            let mut rpc = Map::new();
+            rpc.insert("type".into(), json!("get_state"));
+            let data = run_command(
+                &remote,
+                &row,
+                rpc,
+                SessionCommandOptions {
+                    fresh: engine_only,
+                    ..SessionCommandOptions::default()
+                },
+            )
+            .await?;
+            Ok(in_use_of(&Value::Object(data), listed_running))
+        })
+    }
+
+    fn engine_version(&self) -> Option<String> {
+        self.row.engine_version.clone()
     }
 
     fn set_archived(&self, archived: bool) -> BoxFuture<ControlResult<()>> {
@@ -825,6 +874,89 @@ mod tests {
             err.refusal().expect("refusal").code.as_str(),
             "not_resumable"
         );
+        let listed = block_on(surface.sessions.sessions(None)).expect("sessions");
+        assert_eq!(listed[0].state, "ended");
+    }
+
+    #[test]
+    fn in_use_reads_the_engine_and_asks_it_fresh_only_after_an_interrupt() {
+        let mut row = remote_row();
+        row.engine_version = Some("2026.12.9".to_owned());
+        let remote = ScriptedRemote::new(
+            vec![row.clone()],
+            vec![
+                RemoteCommandOutcome::Ok {
+                    response: json!({ "success": true, "data": { "isCompacting": true } }),
+                    local: false,
+                    located: None,
+                },
+                RemoteCommandOutcome::Ok {
+                    response: json!({ "success": true, "data": { "isStreaming": false } }),
+                    local: false,
+                    located: None,
+                },
+                RemoteCommandOutcome::Ok {
+                    response: json!({ "success": true, "data": { "isStreaming": false } }),
+                    local: false,
+                    located: None,
+                },
+            ],
+        );
+        let surface = with_closed_rows(Arc::new(RemoteThreadSurface::new(
+            remote.clone(),
+            remote.clone(),
+            None,
+        )));
+        let control = create_relay_control(surface, row);
+        assert_eq!(control.engine_version().as_deref(), Some("2026.12.9"));
+        assert_eq!(
+            block_on(control.in_use(false)).expect("in use"),
+            Some(ThreadInUse::Compacting)
+        );
+        // After the abort the listing row taken before it is not read: only the engine's own answer counts.
+        assert_eq!(block_on(control.in_use(true)).expect("after abort"), None);
+        // Still listed as running, and the engine says idle: the listing's turn stands when the engine alone was not
+        // asked for.
+        assert_eq!(
+            block_on(control.in_use(false)).expect("listed turn"),
+            Some(ThreadInUse::Turn)
+        );
+        let sent = remote.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(sent.iter().all(|entry| entry.2["type"] == "get_state"));
+        assert!(!sent[0].3.fresh);
+        assert!(sent[1].3.fresh);
+        assert!(!sent[2].3.fresh);
+    }
+
+    #[test]
+    fn a_restart_close_unloads_without_recording_a_close_on_request() {
+        let remote = ScriptedRemote::new(
+            vec![remote_row()],
+            vec![RemoteCommandOutcome::Ok {
+                response: json!({
+                    "success": true,
+                    "data": { "outcome": "unloaded", "sessionPath": "/b/dur-b.jsonl" }
+                }),
+                local: false,
+                located: None,
+            }],
+        );
+        let surface = with_closed_rows(Arc::new(RemoteThreadSurface::new(
+            remote.clone(),
+            remote.clone(),
+            None,
+        )));
+        let control = create_relay_control(surface.clone(), remote_row());
+        let closed = block_on(control.close_for_restart()).expect("restart close");
+        assert_eq!(closed.outcome, CloseOutcome::Closed);
+        let sent = remote.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        let unload = &sent[0].2;
+        assert_eq!(unload["type"], "unload_session");
+        // No `effectId`: senpi writes no `rpc_effect` unload entry, so the wake sweep keeps what was queued for it.
+        assert!(unload.get("effectId").is_none(), "{unload}");
+        drop(sent);
+        // The row is stamped ended for the reopen placement, with no close instant recorded.
         let listed = block_on(surface.sessions.sessions(None)).expect("sessions");
         assert_eq!(listed[0].state, "ended");
     }
