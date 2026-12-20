@@ -20,11 +20,12 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use maho_ai::api::google_interactions::stream;
+use maho_ai::api::google_interactions::{stream, stream_simple};
 use maho_ai::types::{
     AssistantMessage, AssistantMessageEvent, ContentBlock, Context, ErrorReason, Message, Model,
-    ProviderHeaders, ProviderRequestOptions, StopReason, StreamOptions, TextContent,
-    ThinkingContent, ToolCall, UserContent, UserMessage,
+    ModelThinkingLevel, ProviderHeaders, ProviderRequestOptions, SimpleStreamOptions, StopReason,
+    StreamOptions, TextContent, ThinkingContent, ThinkingLevel, ThinkingLevelMap, ToolCall,
+    ToolResultMessage, UserContent, UserMessage,
 };
 use maho_ai::utils::abort::{AbortController, AbortReason};
 use maho_ai::utils::event_stream::AssistantMessageEventStream;
@@ -291,6 +292,68 @@ async fn result(stream: AssistantMessageEventStream) -> AssistantMessage {
     bounded(stream.result()).await.expect("stream result")
 }
 
+fn claude_tool_history() -> Context {
+    let mut history = context();
+    history
+        .messages
+        .push(Message::Assistant(Arc::new(AssistantMessage {
+            failure_source: None,
+            credential_served_recently: None,
+            timing: None,
+            thinking_level: None,
+            provider_diagnostic: None,
+            prompt_cache_breakpoint: None,
+            prompt_cache_diagnostics: None,
+            error_cause: None,
+            content: vec![
+                ContentBlock::Thinking(ThinkingContent {
+                    thinking: "private plan".into(),
+                    thinking_signature: Some("foreign".into()),
+                    ..Default::default()
+                }),
+                ContentBlock::ToolCall(ToolCall {
+                    id: "t1".into(),
+                    name: "read".into(),
+                    thought_signature: Some("foreign".into()),
+                    ..Default::default()
+                }),
+            ],
+            api: "anthropic-messages".into(),
+            provider: "anthropic".into(),
+            model: "claude".into(),
+            response_model: None,
+            response_id: None,
+            provider_thinking_level: None,
+            diagnostics: None,
+            usage: Default::default(),
+            stop_reason: StopReason::ToolUse,
+            stop_details: None,
+            deferred: None,
+            error_message: None,
+            abort_source: None,
+            raw_stop_reason: None,
+            end_turn: None,
+            timestamp: 2,
+        })));
+    history
+        .messages
+        .push(Message::ToolResult(ToolResultMessage {
+            tool_call_id: "t1".into(),
+            tool_name: "read".into(),
+            content: vec![ContentBlock::Text(TextContent {
+                text: "file contents".into(),
+                ..Default::default()
+            })],
+            details: None,
+            usage: None,
+            nested_calls: None,
+            added_tool_names: None,
+            is_error: false,
+            timestamp: 3,
+        }));
+    history
+}
+
 fn step_events() -> Vec<Value> {
     vec![
         json!({ "event_type": "step.start", "index": 0, "step": { "type": "thought" } }),
@@ -452,6 +515,58 @@ async fn thinking_level_is_sent_and_missing_credentials_never_reach_the_server()
         "a request without credentials must not reach the server"
     );
     server.stop();
+}
+
+/// `google-interactions.test.ts` "replays a Claude tool turn with target effort $expected"
+/// (senpi#8812): switching mid tool loop clamps the effort to the target model and never exposes
+/// Claude's reasoning as model output.
+#[tokio::test]
+async fn replays_a_claude_tool_turn_with_the_target_effort() {
+    let mut levels = ThinkingLevelMap::new();
+    levels.insert(ModelThinkingLevel::Off, None);
+    levels.insert(ModelThinkingLevel::Minimal, None);
+    levels.insert(ModelThinkingLevel::Low, Some("LOW".into()));
+    levels.insert(ModelThinkingLevel::Xhigh, Some("XHIGH".into()));
+    levels.insert(ModelThinkingLevel::Max, None);
+    for (reasoning, expected) in [(None, "low"), (Some(ThinkingLevel::Max), "xhigh")] {
+        let server = Server::start(Reply::Sse(vec![json!({
+            "event_type": "interaction.completed",
+            "interaction": { "id": "i-1", "status": "completed" },
+        })]))
+        .await;
+        let mut plan_model = model(&server.base_url());
+        plan_model.reasoning = true;
+        plan_model.thinking_level_map = Some(levels.clone());
+        let simple = SimpleStreamOptions {
+            stream: options(Some(AUTH_HEADER)),
+            reasoning,
+            ..Default::default()
+        };
+        let message = result(stream_simple(
+            &plan_model,
+            &claude_tool_history(),
+            Some(simple),
+        ))
+        .await;
+        assert_eq!(message.stop_reason, StopReason::Stop);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].body["generation_config"]["thinking_level"], expected,
+            "{reasoning:?}"
+        );
+        assert_eq!(
+            requests[0].body["input"],
+            json!([
+                {"type": "user_input", "content": [{"type": "text", "text": "Read a.txt"}]},
+                {"type": "thought", "signature": "skip_thought_signature_validator"},
+                {"type": "function_call", "id": "t1", "name": "read", "arguments": {}},
+                {"type": "function_result", "call_id": "t1", "name": "read", "result": "file contents"},
+            ]),
+            "{reasoning:?}"
+        );
+        server.stop();
+    }
 }
 
 /// `google-interactions.test.ts` "fails a stream that closes before interaction.completed".
