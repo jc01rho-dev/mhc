@@ -822,6 +822,7 @@ mod tests {
             "thread_list",
             "thread_read",
             "thread_interrupt",
+            "thread_restart",
             "thread_close",
             "thread_rename",
             "thread_set_model",

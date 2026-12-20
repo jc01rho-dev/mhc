@@ -164,6 +164,17 @@ fn component_in(
     cwd: String,
     sessions_directory: Option<std::path::PathBuf>,
 ) -> GatewayThreadComponent {
+    component_with_installed(dir, host, cwd, sessions_directory, None)
+}
+
+/// A component whose installed engine version is `installed`, else this build's own engine identity.
+fn component_with_installed(
+    dir: &tempfile::TempDir,
+    host: Option<Arc<dyn ThreadHost>>,
+    cwd: String,
+    sessions_directory: Option<std::path::PathBuf>,
+    installed: Option<&'static str>,
+) -> GatewayThreadComponent {
     create_gateway_thread_component(Arc::new(GatewayThreadComponentOptions {
         store: store(dir),
         runtime: runtime(RuntimePhase::Idle, Arc::new(Mutex::new(Vec::new()))),
@@ -192,8 +203,15 @@ fn component_in(
         caller_reply_targets: Arc::new(Vec::new),
         caller_reply_senders: Arc::new(Vec::new),
 
-        installed_engine_version: Some(Arc::new(|| {
-            Some(maho_core::engine_build_identity::engine_version().to_owned())
+        installed_engine_version: Some(Arc::new(move || {
+            Some(
+                installed
+                    .map_or_else(
+                        || maho_core::engine_build_identity::engine_version(),
+                        |version| version,
+                    )
+                    .to_owned(),
+            )
         })),
         remote_thread_port: None,
         admit_intake: None,
@@ -415,6 +433,7 @@ fn without_a_host_every_control_answers_device_unavailable_as_data() {
         ("thread_list", json!({})),
         ("thread_close", json!({})),
         ("thread_interrupt", json!({ "thread": REVIEWER })),
+        ("thread_restart", json!({ "thread": REVIEWER })),
     ] {
         let answer = run(&component, tool, args);
         assert_eq!(
@@ -472,6 +491,7 @@ fn a_control_on_a_thread_still_opening_answers_device_unavailable_naming_the_thr
     assert_eq!(row["state"], "opening", "{listed}");
     for (tool, args) in [
         ("thread_interrupt", json!({ "thread": OPENER })),
+        ("thread_restart", json!({ "thread": OPENER })),
         ("thread_close", json!({ "thread": OPENER })),
     ] {
         let refused = run(&component, tool, args);
@@ -1667,4 +1687,516 @@ fn the_sdks_port_receives_an_unreadable_store_and_the_answer_names_only_its_file
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert!(!seen[0].is_empty(), "{seen:?}");
     assert!(!handed.to_string().contains(&seen[0]), "{handed}");
+}
+
+// #15901 `thread_restart`: moves a thread onto the newest engine installed on the device that holds it, keeping its
+// id, its transcript and the messages its gateway holds. A thread in use is refused unless `interrupt` aborts that
+// work first, and a thread an interactive terminal holds is refused naming that terminal.
+
+const OLD_ENGINE: &str = "2026.11.19-3";
+const INSTALLED_ENGINE: &str = "2026.12.9";
+const RESTARTED: &str = "0aa00001-0000-4000-8000-000000000011";
+const RESTART_ROUTE: &str = "rpc-restarted";
+
+/// A faux host endpoint holding one restartable thread: what its engine reports for `get_state`, what `interrupt`
+/// answers, the engine version its protocol names, and the engine it reopens onto once the thread is unloaded.
+struct RestartHost {
+    cwd: String,
+    terminal: bool,
+    records: Mutex<Vec<Value>>,
+    loaded: Mutex<bool>,
+    activity: Option<String>,
+    engine: Mutex<String>,
+    reopened_engine: String,
+    state_before: Value,
+    state_after_interrupt: Value,
+    interrupt_reply: Value,
+    interrupted: Mutex<bool>,
+}
+
+impl RestartHost {
+    fn answer(&self, command: &Value) -> Value {
+        let kind = command["type"].as_str().unwrap_or_default().to_owned();
+        let ok = |data: Value| json!({ "type": "response", "command": kind, "success": true, "data": data });
+        match kind.as_str() {
+            "list_sessions" => {
+                if !*self.loaded.lock().expect("loaded") {
+                    return ok(json!({ "sessions": [] }));
+                }
+                let mut row = json!({
+                    "sessionId": RESTART_ROUTE,
+                    "durableSessionId": RESTARTED,
+                    "cwd": self.cwd,
+                    "name": "local peer",
+                    "status": "open",
+                });
+                if let Some(activity) = &self.activity
+                    && let Some(fields) = row.as_object_mut()
+                {
+                    fields.insert("activity".into(), json!(activity));
+                }
+                ok(json!({ "sessions": [row] }))
+            }
+            "get_protocol_info" => ok(json!({
+                "engineVersion": self.engine.lock().expect("engine").clone(),
+                "capabilities": ["unload_session", "unload_refuse_deliveries", "unload_graceful"],
+            })),
+            "attach_session" | "release_attachment" | "set_session_name" => {
+                json!({ "type": "response", "command": kind, "success": true })
+            }
+            "get_state" => ok(if *self.interrupted.lock().expect("interrupted") {
+                self.state_after_interrupt.clone()
+            } else {
+                self.state_before.clone()
+            }),
+            "interrupt" => {
+                *self.interrupted.lock().expect("interrupted") = true;
+                ok(self.interrupt_reply.clone())
+            }
+            "unload_session" => {
+                *self.loaded.lock().expect("loaded") = false;
+                *self.engine.lock().expect("engine") = self.reopened_engine.clone();
+                ok(
+                    json!({ "outcome": "unloaded", "dropped": { "deliveries": [], "user_messages": [] } }),
+                )
+            }
+            "open_session" => {
+                *self.loaded.lock().expect("loaded") = true;
+                ok(json!({
+                    "sessionId": RESTART_ROUTE,
+                    "durableSessionId": RESTARTED,
+                    "cwd": self.cwd,
+                    "name": "local peer",
+                    "status": "open",
+                }))
+            }
+            _ => {
+                json!({ "type": "response", "command": kind, "success": false, "error": "unsupported" })
+            }
+        }
+    }
+
+    fn sent(&self, kind: &str) -> Vec<Value> {
+        self.records
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|record| record["type"] == kind)
+            .cloned()
+            .collect()
+    }
+}
+
+impl RpcTransport for RestartHost {
+    fn request(
+        &self,
+        _socket: &str,
+        command: Value,
+        _durable_session_id: Option<String>,
+    ) -> BoxFuture<Result<Value, String>> {
+        let frame = self.answer(&command);
+        self.records.lock().expect("lock").push(command);
+        Box::pin(async move { Ok(frame) })
+    }
+}
+
+struct Restartable {
+    host: Arc<RestartHost>,
+    component: GatewayThreadComponent,
+    session_path: String,
+    cwd: String,
+    /// Held last so the store and the session file outlive the component that reads them.
+    _dir: tempfile::TempDir,
+}
+
+/// One restartable thread on this device: `RESTARTED` on `OLD_ENGINE`, held by a faux host endpoint, with its session
+/// file where the address book finds it after the unload, and `INSTALLED_ENGINE` installed here.
+fn restartable(configure: impl FnOnce(&mut RestartHost)) -> Restartable {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let sessions_dir = dir.path().join("sessions");
+    let project_dir = sessions_dir.join(format!("{}-", session_directory_prefix(&cwd)));
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    let session_path = project_dir.join(format!("2026-12-10T00-00-00-000Z_{RESTARTED}.jsonl"));
+    std::fs::write(
+        &session_path,
+        format!(
+            "{}\n",
+            json!({
+                "type": "session",
+                "version": 3,
+                "id": RESTARTED,
+                "cwd": cwd,
+                "timestamp": "2026-12-10T00:00:00.000Z",
+            })
+        ),
+    )
+    .expect("session file");
+    let mut host = RestartHost {
+        cwd: cwd.clone(),
+        terminal: false,
+        records: Mutex::new(Vec::new()),
+        loaded: Mutex::new(true),
+        activity: None,
+        engine: Mutex::new(OLD_ENGINE.to_owned()),
+        reopened_engine: INSTALLED_ENGINE.to_owned(),
+        state_before: json!({ "isStreaming": false }),
+        state_after_interrupt: json!({ "isStreaming": false }),
+        interrupt_reply: json!({
+            "interrupted": true,
+            "turnId": "t-1",
+            "background": { "stopped": [], "failed": [] },
+        }),
+        interrupted: Mutex::new(false),
+    };
+    configure(&mut host);
+    let host = Arc::new(host);
+    let socket = if host.terminal {
+        "/run/maho-test/tui.sock"
+    } else {
+        "/run/maho-test/rpc.sock"
+    }
+    .to_owned();
+    let kind = if host.terminal {
+        GatewayEndpointKind::Tui
+    } else {
+        GatewayEndpointKind::RpcHost
+    };
+    let reports = vec![HostEndpointReport {
+        socket: Some(socket.clone()),
+        reachable: true,
+        session_paths: Vec::new(),
+        endpoint_kind: Some(kind),
+        alive: Some(true),
+        reason: None,
+    }];
+    let surface: Arc<dyn ThreadHost> = Arc::new(LiveThreadSurface::new(LiveThreadSurfaceOptions {
+        socket,
+        transport: host.clone(),
+        status_all: Some(Arc::new(move || Some(reports.clone()))),
+        now: None,
+        enumerations: None,
+        registry: None,
+    }));
+    let component = component_with_installed(
+        &dir,
+        Some(surface),
+        cwd.clone(),
+        Some(sessions_dir),
+        Some(INSTALLED_ENGINE),
+    );
+    Restartable {
+        host,
+        component,
+        session_path: session_path.to_string_lossy().into_owned(),
+        cwd,
+        _dir: dir,
+    }
+}
+
+#[test]
+fn a_restart_reopens_the_thread_under_the_same_id_from_its_own_transcript_and_lists_the_installed_engine()
+ {
+    let restartable = restartable(|_| {});
+    let answered = run(
+        &restartable.component,
+        "thread_restart",
+        json!({ "thread": RESTARTED }),
+    );
+    assert_eq!(
+        answered,
+        json!({
+            "kind": "ok",
+            "thread": RESTARTED,
+            "restarted": true,
+            "previous_engine_version": OLD_ENGINE,
+            "engine_version": INSTALLED_ENGINE,
+            "installed_version": INSTALLED_ENGINE,
+        })
+    );
+    // Unloaded without a close recorded on request (no `effectId`, omo#14648): the wake sweep settles nothing queued
+    // before the restart, and the reopened session drains it once, as any start-up does (#16079).
+    let unloaded = restartable.host.sent("unload_session");
+    assert_eq!(unloaded.len(), 1, "{unloaded:?}");
+    assert!(unloaded[0].get("effectId").is_none(), "{unloaded:?}");
+    assert_eq!(unloaded[0]["sessionId"], RESTART_ROUTE);
+    let opened = restartable.host.sent("open_session");
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert_eq!(opened[0]["sessionPath"], restartable.session_path);
+    assert_eq!(opened[0]["cwd"], restartable.cwd);
+    let listed = run(&restartable.component, "thread_list", json!({}));
+    let row = listed["threads"]
+        .as_array()
+        .expect("threads")
+        .iter()
+        .find(|row| row["thread"] == RESTARTED)
+        .cloned()
+        .expect("the restarted thread is listed");
+    assert_eq!(row["engine_version"], INSTALLED_ENGINE, "{listed}");
+    assert!(row.get("engine_outdated").is_none(), "{listed}");
+}
+
+#[test]
+fn a_thread_running_a_turn_is_refused_busy_naming_the_turn_and_nothing_is_unloaded() {
+    let restartable = restartable(|host| host.activity = Some("running".to_owned()));
+    let refused = run(
+        &restartable.component,
+        "thread_restart",
+        json!({ "thread": RESTARTED }),
+    );
+    assert_eq!(refused["kind"], "error", "{refused}");
+    assert_eq!(refused["error"]["code"], "turn_active", "{refused}");
+    assert_eq!(
+        refused["error"]["details"],
+        json!({
+            "thread": RESTARTED,
+            "reason": "busy",
+            "in_use": "turn",
+            "retry_with": { "interrupt": true },
+        })
+    );
+    assert_eq!(
+        refused["error"]["message"],
+        format!("Thread {RESTARTED} is running a turn, so it was not restarted.")
+    );
+    assert!(restartable.host.sent("unload_session").is_empty());
+    assert!(restartable.host.sent("interrupt").is_empty());
+}
+
+#[test]
+fn an_idle_listed_thread_whose_engine_reports_work_is_refused_busy_naming_that_work() {
+    // Unloading a thread in use loses the work in flight: a compaction, the messages queued in its engine (they live in
+    // the engine's memory, not in the gateway), or background jobs and children its last turn left running.
+    for (in_use, before) in [
+        ("compacting", json!({ "isCompacting": true })),
+        ("queued_messages", json!({ "pendingMessageCount": 2 })),
+        (
+            "background_work",
+            json!({ "lifecycle": { "state": "waiting_background", "waitingOn": { "background": [{ "kind": "bash" }] } } }),
+        ),
+        (
+            "background_work",
+            json!({ "lifecycle": { "state": "waiting_children", "waitingOn": { "children": 1 } } }),
+        ),
+        ("turn", json!({ "isStreaming": true })),
+    ] {
+        let restartable = restartable(|host| host.state_before = before.clone());
+        let refused = run(
+            &restartable.component,
+            "thread_restart",
+            json!({ "thread": RESTARTED }),
+        );
+        assert_eq!(
+            refused["error"]["code"], "turn_active",
+            "{in_use}: {refused}"
+        );
+        assert_eq!(
+            refused["error"]["details"],
+            json!({
+                "thread": RESTARTED,
+                "reason": "busy",
+                "in_use": in_use,
+                "retry_with": { "interrupt": true },
+            }),
+            "{in_use}: {refused}"
+        );
+        assert!(
+            restartable.host.sent("unload_session").is_empty(),
+            "{in_use}: {refused}"
+        );
+        assert!(
+            restartable.host.sent("interrupt").is_empty(),
+            "{in_use}: {refused}"
+        );
+    }
+}
+
+#[test]
+fn a_compacting_thread_aborted_first_restarts() {
+    let restartable = restartable(|host| host.state_before = json!({ "isCompacting": true }));
+    let answered = run(
+        &restartable.component,
+        "thread_restart",
+        json!({ "thread": RESTARTED, "interrupt": true }),
+    );
+    assert_eq!(answered["kind"], "ok", "{answered}");
+    assert_eq!(answered["restarted"], json!(true));
+    let interrupts = restartable.host.sent("interrupt");
+    assert_eq!(interrupts.len(), 1, "{interrupts:?}");
+    assert_eq!(interrupts[0]["background"], "stop");
+    assert_eq!(restartable.host.sent("unload_session").len(), 1);
+}
+
+#[test]
+fn a_thread_still_compacting_after_the_abort_is_refused_abort_incomplete_and_nothing_is_unloaded() {
+    let restartable = restartable(|host| {
+        host.state_before = json!({ "isCompacting": true });
+        host.state_after_interrupt = json!({ "isCompacting": true });
+    });
+    let refused = run(
+        &restartable.component,
+        "thread_restart",
+        json!({ "thread": RESTARTED, "interrupt": true }),
+    );
+    assert_eq!(refused["kind"], "error", "{refused}");
+    assert_eq!(refused["error"]["code"], "turn_active", "{refused}");
+    assert_eq!(
+        refused["error"]["details"],
+        json!({
+            "thread": RESTARTED,
+            "reason": "abort_incomplete",
+            "in_use": "compacting",
+        })
+    );
+    assert_eq!(restartable.host.sent("interrupt").len(), 1);
+    assert!(restartable.host.sent("unload_session").is_empty());
+}
+
+#[test]
+fn a_background_job_the_abort_could_not_stop_is_refused_abort_incomplete_naming_the_job() {
+    let failed = json!({ "kind": "bash", "id": "job-7", "reason": "kill_failed" });
+    let restartable = restartable(|host| {
+        host.activity = Some("running".to_owned());
+        host.interrupt_reply = json!({
+            "interrupted": true,
+            "turnId": "t-1",
+            "background": { "stopped": [], "failed": [failed.clone()] },
+        });
+    });
+    let refused = run(
+        &restartable.component,
+        "thread_restart",
+        json!({ "thread": RESTARTED, "interrupt": true }),
+    );
+    assert_eq!(refused["kind"], "error", "{refused}");
+    assert_eq!(refused["error"]["code"], "turn_active", "{refused}");
+    assert_eq!(
+        refused["error"]["details"],
+        json!({
+            "thread": RESTARTED,
+            "reason": "abort_incomplete",
+            "in_use": "background_work",
+            "background_failed": [{ "kind": "bash", "id": "job-7", "reason": "kill_failed" }],
+        }),
+        "{refused}"
+    );
+    assert!(restartable.host.sent("unload_session").is_empty());
+}
+
+#[test]
+fn a_thread_running_a_turn_aborted_first_restarts() {
+    let restartable = restartable(|host| host.activity = Some("running".to_owned()));
+    let answered = run(
+        &restartable.component,
+        "thread_restart",
+        json!({ "thread": RESTARTED, "interrupt": true }),
+    );
+    assert_eq!(answered["kind"], "ok", "{answered}");
+    assert_eq!(answered["restarted"], json!(true));
+    assert_eq!(answered["engine_version"], INSTALLED_ENGINE);
+    assert_eq!(restartable.host.sent("interrupt").len(), 1);
+    assert_eq!(restartable.host.sent("unload_session").len(), 1);
+}
+
+#[test]
+fn a_thread_an_interactive_terminal_holds_is_refused_terminal_held_naming_the_terminal() {
+    let restartable = restartable(|host| host.terminal = true);
+    let refused = run(
+        &restartable.component,
+        "thread_restart",
+        json!({ "thread": RESTARTED }),
+    );
+    assert_eq!(refused["kind"], "error", "{refused}");
+    assert_eq!(refused["error"]["code"], "unsupported", "{refused}");
+    assert_eq!(
+        refused["error"]["details"],
+        json!({ "thread": RESTARTED, "reason": "terminal_held", "terminal": "local peer" })
+    );
+    assert!(
+        refused["error"]["next_action"]
+            .as_str()
+            .expect("next_action")
+            .contains("Quit omo in the terminal running \"local peer\"")
+    );
+    assert!(restartable.host.sent("unload_session").is_empty());
+}
+
+#[test]
+fn a_thread_already_on_the_installed_engine_answers_restarted_false_and_nothing_is_unloaded() {
+    let restartable =
+        restartable(|host| *host.engine.lock().expect("engine") = INSTALLED_ENGINE.to_owned());
+    let answered = run(
+        &restartable.component,
+        "thread_restart",
+        json!({ "thread": RESTARTED }),
+    );
+    assert_eq!(
+        answered,
+        json!({
+            "kind": "ok",
+            "thread": RESTARTED,
+            "restarted": false,
+            "reason": "already_current",
+            "engine_version": INSTALLED_ENGINE,
+            "installed_version": INSTALLED_ENGINE,
+        })
+    );
+    assert!(restartable.host.sent("unload_session").is_empty());
+}
+
+#[test]
+fn a_host_that_reopens_the_thread_on_the_old_engine_answers_not_applied_with_both_versions() {
+    let restartable = restartable(|host| host.reopened_engine = OLD_ENGINE.to_owned());
+    let refused = run(
+        &restartable.component,
+        "thread_restart",
+        json!({ "thread": RESTARTED }),
+    );
+    assert_eq!(refused["kind"], "error", "{refused}");
+    assert_eq!(refused["error"]["code"], "not_applied", "{refused}");
+    assert_eq!(
+        refused["error"]["message"],
+        format!(
+            "Thread {RESTARTED} was reopened, but its host still runs engine {OLD_ENGINE}, older than the {INSTALLED_ENGINE} installed here."
+        )
+    );
+    let details = refused["error"]["details"].as_object().expect("details");
+    assert_eq!(details.get("thread"), Some(&json!(RESTARTED)));
+    assert_eq!(details.get("reason"), Some(&json!("host_not_handed_over")));
+    assert_eq!(details.get("engine_version"), Some(&json!(OLD_ENGINE)));
+    assert_eq!(
+        details.get("previous_engine_version"),
+        Some(&json!(OLD_ENGINE))
+    );
+    assert_eq!(
+        details.get("installed_version"),
+        Some(&json!(INSTALLED_ENGINE))
+    );
+    assert_eq!(details.get("restarted"), Some(&json!(true)));
+}
+
+#[test]
+fn a_restart_of_a_thread_whose_reopen_fails_answers_the_reopen_failure_naming_the_unload() {
+    // The session file is gone, so the reopen has nothing to open under the same id.
+    let restartable = restartable(|_| {});
+    std::fs::remove_file(&restartable.session_path).expect("remove session file");
+    let refused = run(
+        &restartable.component,
+        "thread_restart",
+        json!({ "thread": RESTARTED }),
+    );
+    assert_eq!(refused["kind"], "error", "{refused}");
+    let message = refused["error"]["message"].as_str().expect("message");
+    assert!(
+        message.starts_with(&format!(
+            "Thread {RESTARTED} was unloaded for the restart, but reopening it failed: "
+        )),
+        "{refused}"
+    );
+    let details = refused["error"]["details"].as_object().expect("details");
+    assert_eq!(details.get("thread"), Some(&json!(RESTARTED)));
+    assert_eq!(details.get("unloaded"), Some(&json!(true)));
+    assert_eq!(details.get("reopened"), Some(&json!(false)));
+    assert_eq!(restartable.host.sent("unload_session").len(), 1);
+    assert!(restartable.host.sent("open_session").is_empty());
 }

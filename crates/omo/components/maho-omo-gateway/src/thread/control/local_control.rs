@@ -20,6 +20,7 @@ use crate::thread::thread_state::thread_state;
 use crate::thread::types::GatewayEndpointKind;
 
 use super::close_ladder::{RecordAnswer, close_ladder, session_gone_reason};
+use super::in_use::{ThreadInUse, in_use_of};
 use super::interrupt::{InterruptOutcome, interrupt_outcome, interrupt_request};
 use super::port::{
     CloseAnswer, CloseOptions, ControlError, ControlResult, ModelCatalog,
@@ -109,6 +110,61 @@ impl LocalControl {
     fn routed(&self) -> (Arc<dyn SessionCommandPort>, String) {
         (self.port.clone(), self.session.session_id.clone())
     }
+
+    /// The close ladder on this session (`close_ladder.rs`); `record` false drops the unload's `effectId` (omo#14648),
+    /// so senpi writes no `rpc_effect` unload entry (`thread_restart`, #15901).
+    fn close_with(
+        &self,
+        options: CloseOptions,
+        record: bool,
+    ) -> BoxFuture<ControlResult<CloseAnswer>> {
+        // A terminal closes its own session only gracefully and exits by itself afterwards (#14313).
+        if self.session.endpoint_kind == GatewayEndpointKind::Tui && !options.graceful {
+            let thread_id = self.thread_id.clone();
+            return Box::pin(async move {
+                Err(refuse(
+                    "unsupported",
+                    format!(
+                        "Thread {thread_id} belongs to an interactive terminal, which closes only gracefully."
+                    ),
+                    "Close it with graceful: true (the terminal exits once its turn ends), or use thread_interrupt (tool.thread_interrupt() in an eval cell) to stop its turn.",
+                    Some(json!({ "command": "close_session", "retry_with": { "graceful": true } })),
+                ))
+            });
+        }
+        let (port, session_id) = self.routed();
+        Box::pin(async move {
+            let send = move |frame: Value, _wait_ms: Option<i64>| {
+                let port = port.clone();
+                let frame = if record {
+                    frame
+                } else {
+                    without_close_effect(frame)
+                };
+                async move {
+                    match port.send(frame).await {
+                        Ok(frame) => ladder_answer(&frame),
+                        Err(error) => match session_gone_reason(&error) {
+                            Some(reason) => Ok(RecordAnswer::Gone(reason.to_owned())),
+                            None => Err(ControlError::Transport(error)),
+                        },
+                    }
+                }
+            };
+            close_ladder(&session_id, send, options, None).await
+        })
+    }
+}
+
+/// An unload with no `effectId` on it: a close on request is not recorded for a session the caller did not ask to
+/// close (`thread_restart`'s unload, #15901), so senpi writes no `rpc_effect` unload entry.
+fn without_close_effect(mut frame: Value) -> Value {
+    if frame.get("type").and_then(Value::as_str) == Some("unload_session")
+        && let Some(fields) = frame.as_object_mut()
+    {
+        fields.remove("effectId");
+    }
+    frame
 }
 
 impl SessionControl for LocalControl {
@@ -144,36 +200,11 @@ impl SessionControl for LocalControl {
     }
 
     fn close(&self, options: CloseOptions) -> BoxFuture<ControlResult<CloseAnswer>> {
-        // A terminal closes its own session only gracefully and exits by itself afterwards (#14313).
-        if self.session.endpoint_kind == GatewayEndpointKind::Tui && !options.graceful {
-            let thread_id = self.thread_id.clone();
-            return Box::pin(async move {
-                Err(refuse(
-                    "unsupported",
-                    format!(
-                        "Thread {thread_id} belongs to an interactive terminal, which closes only gracefully."
-                    ),
-                    "Close it with graceful: true (the terminal exits once its turn ends), or use thread_interrupt (tool.thread_interrupt() in an eval cell) to stop its turn.",
-                    Some(json!({ "command": "close_session", "retry_with": { "graceful": true } })),
-                ))
-            });
-        }
-        let (port, session_id) = self.routed();
-        Box::pin(async move {
-            let send = move |record: Value, _wait_ms: Option<i64>| {
-                let port = port.clone();
-                async move {
-                    match port.send(record).await {
-                        Ok(frame) => ladder_answer(&frame),
-                        Err(error) => match session_gone_reason(&error) {
-                            Some(reason) => Ok(RecordAnswer::Gone(reason.to_owned())),
-                            None => Err(ControlError::Transport(error)),
-                        },
-                    }
-                }
-            };
-            close_ladder(&session_id, send, options, None).await
-        })
+        self.close_with(options, true)
+    }
+
+    fn close_for_restart(&self) -> BoxFuture<ControlResult<CloseAnswer>> {
+        self.close_with(CloseOptions::default(), false)
     }
 
     fn set_name(&self, name: String) -> BoxFuture<ControlResult<()>> {
@@ -325,6 +356,27 @@ impl SessionControl for LocalControl {
             let state = command(port, "get_state", session_id, Map::new()).await?;
             Ok(state.get("isStreaming").and_then(Value::as_bool) == Some(true))
         })
+    }
+
+    fn in_use(&self, engine_only: bool) -> BoxFuture<ControlResult<Option<ThreadInUse>>> {
+        // The same rule `running` applies, read only when the caller did not ask for the engine alone: a read after an
+        // interrupt must not trust the listing taken before it.
+        let listed_running = !engine_only
+            && thread_state(
+                self.session.archived,
+                true,
+                false,
+                self.session.activity.as_deref(),
+            ) == ThreadState::Running;
+        let (port, session_id) = self.routed();
+        Box::pin(async move {
+            let data = command(port, "get_state", session_id, Map::new()).await?;
+            Ok(in_use_of(&Value::Object(data), listed_running))
+        })
+    }
+
+    fn engine_version(&self) -> Option<String> {
+        self.session.engine_version.clone()
     }
 
     fn set_archived(&self, archived: bool) -> BoxFuture<ControlResult<()>> {
