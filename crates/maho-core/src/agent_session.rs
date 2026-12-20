@@ -17488,10 +17488,37 @@ impl AgentSession {
         exclude_from_context: bool,
         id: Option<String>,
     ) -> Result<maho_tools::bash_executor::BashResult, String> {
+        self.run_user_bash(command, on_chunk, exclude_from_context, id, false)
+            .await
+            .map_err(|failure| failure.message)
+    }
+
+    /// senpi connection-handler `bash` (senpi#8554): [`Self::execute_user_bash`] for an RPC client. A retained
+    /// session can outlive its worktree, so its cwd is checked first and refused typed (`missing_cwd` or
+    /// `not_directory`); operations an extension supplied may run remotely and skip the check.
+    pub async fn execute_user_bash_in_session_cwd(
+        &self,
+        command: &str,
+        on_chunk: Option<maho_tools::bash_executor::BashChunkCallback>,
+        exclude_from_context: bool,
+        id: Option<String>,
+    ) -> Result<maho_tools::bash_executor::BashResult, SessionSwitchFailure> {
+        self.run_user_bash(command, on_chunk, exclude_from_context, id, true)
+            .await
+    }
+
+    async fn run_user_bash(
+        &self,
+        command: &str,
+        on_chunk: Option<maho_tools::bash_executor::BashChunkCallback>,
+        exclude_from_context: bool,
+        id: Option<String>,
+        check_cwd: bool,
+    ) -> Result<maho_tools::bash_executor::BashResult, SessionSwitchFailure> {
         // A session the host marked restrictive (a role policy that withholds bash) runs no terminal
         // command, client-submitted user bash included. Plain tool exclusions restrict only the model.
         if self.state().user_bash_denied {
-            return Err("bash_excluded: this session's role policy withholds bash, so user bash commands are refused".to_owned());
+            return Err("bash_excluded: this session's role policy withholds bash, so user bash commands are refused".into());
         }
         match self.user_bash_hook(command, exclude_from_context).await? {
             maho_ext_api::EventResult::UserBash {
@@ -17502,15 +17529,36 @@ impl AgentSession {
                 Ok(result)
             }
             maho_ext_api::EventResult::UserBash {
-                operations,
+                operations: Some(operations),
                 result: None,
-            } => {
-                self.execute_bash(command, on_chunk, exclude_from_context, id, operations)
-                    .await
-            }
+            } => self
+                .execute_bash(
+                    command,
+                    on_chunk,
+                    exclude_from_context,
+                    id,
+                    Some(operations),
+                )
+                .await
+                .map_err(SessionSwitchFailure::from),
             _ => {
+                if check_cwd {
+                    let (session_cwd, session_file) = self.with_session_manager(|manager| {
+                        (
+                            manager.cwd().to_owned(),
+                            manager.session_file().map(str::to_owned),
+                        )
+                    });
+                    crate::session_cwd::assert_session_cwd_exists_async(
+                        &session_cwd,
+                        session_file.as_deref(),
+                        &self.cwd(),
+                    )
+                    .await?;
+                }
                 self.execute_bash(command, on_chunk, exclude_from_context, id, None)
                     .await
+                    .map_err(SessionSwitchFailure::from)
             }
         }
     }

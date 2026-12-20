@@ -357,8 +357,12 @@ pub async fn restore_handover_parked_claim(daemon_dir: &Path, session_path: &str
 
 /// `clearParkedSessionIfUnchanged`: clears the park `read` only while the entry on disk is still exactly `read`, so an
 /// open that re-recorded the session in between (an explicit reopen of a retired session) keeps its new record
-/// (senpi#8094 review). The mutations of one host run one at a time, as every other write here does.
-pub async fn clear_parked_session_if_unchanged(daemon_dir: &Path, read: &HandoverParkedEntry) {
+/// (senpi#8094 review). The mutations of one host run one at a time, as every other write here does. `true` when this
+/// call removed the park (senpi#8554: a dormant close answers only once its park is gone).
+pub async fn clear_parked_session_if_unchanged(
+    daemon_dir: &Path,
+    read: &HandoverParkedEntry,
+) -> bool {
     let _guard = MUTATIONS.lock().await;
     let file = entry_file(daemon_dir, &read.session_path);
     let recorded = std::fs::read_to_string(&file)
@@ -371,8 +375,12 @@ pub async fn clear_parked_session_if_unchanged(daemon_dir: &Path, read: &Handove
             Some(recorded == read)
         })
         .unwrap_or(false);
-    if unchanged {
-        let _ = std::fs::remove_file(&file);
+    if !unchanged {
+        return false;
+    }
+    match std::fs::remove_file(&file) {
+        Ok(()) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
 }
 

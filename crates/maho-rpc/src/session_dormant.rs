@@ -139,12 +139,100 @@ pub struct DormantHandles {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Bound {
     handle: String,
+    /// Opening and removing a park are mutually exclusive (senpi#8554).
+    state: BoundState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundState {
+    Listed,
+    Opening,
+    Closing,
+}
+
+/// What [`DormantHandles::claim_close`] answered for a listed handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DormantCloseClaim {
+    /// This close holds the listing until [`DormantHandles::finish_close`].
+    Claimed,
+    /// An open of the park is in flight: `session_busy`.
+    Busy,
+    /// Another close holds it, or the handle no longer names this park: `session_closing`.
+    Closing,
+}
+
+/// An unloaded park a `close_session` / `unload_session` names by its listed handle, and the registry rows read with
+/// it (senpi `DormantEnd`): the command ends the park without starting its runtime.
+#[derive(Clone, Debug)]
+pub struct DormantEnd {
+    pub path: PathBuf,
+    pub park: HandoverParkedEntry,
+    pub rows: Vec<Value>,
 }
 
 impl DormantHandles {
     fn bind(&mut self, key: PathBuf, handle: String) {
         self.by_handle.insert(handle.clone(), key.clone());
-        self.by_path.insert(key, Bound { handle });
+        self.by_path.insert(
+            key,
+            Bound {
+                handle,
+                state: BoundState::Listed,
+            },
+        );
+    }
+
+    /// An open of `session_path` starts (senpi `openUnderDormantHandle`): `false` when a close holds its listing,
+    /// which refuses the open `session_closing`.
+    pub fn begin_open(&mut self, session_path: &str) -> bool {
+        match self.by_path.get_mut(&path_key(session_path)) {
+            Some(bound) if bound.state == BoundState::Closing => false,
+            Some(bound) => {
+                bound.state = BoundState::Opening;
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// senpi `dormantClosing`: a close holds the listing of `session_path`.
+    pub fn closing(&self, session_path: &str) -> bool {
+        self.by_path
+            .get(&path_key(session_path))
+            .is_some_and(|bound| bound.state == BoundState::Closing)
+    }
+
+    /// senpi `claimDormantClose`: reserve the listing of `session_path` under `handle` against a concurrent open or a
+    /// second close. Only a completed close consumes the handle.
+    pub fn claim_close(&mut self, session_path: &str, handle: &str) -> DormantCloseClaim {
+        match self.by_path.get_mut(&path_key(session_path)) {
+            Some(bound) if bound.handle == handle && bound.state == BoundState::Listed => {
+                bound.state = BoundState::Closing;
+                DormantCloseClaim::Claimed
+            }
+            Some(bound) if bound.handle == handle && bound.state == BoundState::Opening => {
+                DormantCloseClaim::Busy
+            }
+            _ => DormantCloseClaim::Closing,
+        }
+    }
+
+    /// The close [`Self::claim_close`] admitted ended: a cleared park forgets its handle, any other outcome lists it
+    /// again under the same handle.
+    pub fn finish_close(&mut self, session_path: &str, handle: &str, cleared: bool) {
+        let key = path_key(session_path);
+        let Some(bound) = self.by_path.get_mut(&key) else {
+            return;
+        };
+        if bound.handle != handle {
+            return;
+        }
+        if cleared {
+            self.by_path.remove(&key);
+            self.by_handle.remove(handle);
+        } else {
+            bound.state = BoundState::Listed;
+        }
     }
 
     /// The handle `session_path` is listed under, when the listing bound one; a wake an open under it keeps. Public

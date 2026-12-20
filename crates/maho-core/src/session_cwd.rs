@@ -127,6 +127,44 @@ pub async fn session_cwd_not_directory(
     })
 }
 
+/// senpi `assertSessionCwdExists` after senpi#8554: one asynchronous probe. A cwd the probe cannot reach is missing
+/// when the session has a file (a session with no file keeps today's behaviour); one that exists must be a folder.
+///
+/// ADAPTATION: senpi first answers an unmounted automount path as missing without touching it; maho-core does not
+/// depend on maho-machine-ops, so the probe here is a plain metadata read.
+pub async fn assert_session_cwd_exists_async(
+    session_cwd: &str,
+    session_file: Option<&str>,
+    fallback_cwd: &str,
+) -> Result<(), crate::agent_session::SessionSwitchFailure> {
+    if session_cwd.is_empty() {
+        return Ok(());
+    }
+    let Ok(metadata) = tokio::fs::metadata(session_cwd).await else {
+        return match session_file {
+            Some(file) => Err(MissingSessionCwdError {
+                issue: SessionCwdIssue {
+                    session_file: Some(file.to_owned()),
+                    session_cwd: session_cwd.to_owned(),
+                    fallback_cwd: fallback_cwd.to_owned(),
+                },
+            }
+            .into()),
+            None => Ok(()),
+        };
+    };
+    if metadata.is_dir() {
+        return Ok(());
+    }
+    Err(SessionCwdNotDirectoryError {
+        issue: SessionCwdNotDirectoryIssue {
+            session_file: session_file.map(str::to_owned),
+            session_cwd: session_cwd.to_owned(),
+        },
+    }
+    .into())
+}
+
 pub fn assert_session_cwd_exists(
     session_manager: &dyn SessionCwdSource,
     fallback_cwd: &str,

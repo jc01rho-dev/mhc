@@ -222,6 +222,55 @@ pub async fn unload_session(port: &dyn SessionUnloadPort, command: &Value) -> Va
     claim_and_unload(port, command, handed_back, None).await
 }
 
+/// senpi `dormantUnloadAnswer` (senpi#8554): a dormant session has no runtime work or attachments, but its children
+/// can still be open on this host. `children` are the open rows naming it as parent or root; the answer is the whole
+/// `unload_session` response, and only an `outcome: "unloaded"` one may remove the park.
+pub fn dormant_unload_answer(command: &Value, children: &[String], session_path: &str) -> Value {
+    let standing = if command["graceful"] == true && command["interrupt"] == true {
+        Some(Refusal {
+            reason: "unsupported",
+            detail: "graceful and interrupt exclude each other".into(),
+            action: Some("send one of them"),
+            ..Default::default()
+        })
+    } else if command["children"] == "detach" || children.is_empty() {
+        None
+    } else {
+        Some(Refusal {
+            reason: "children_live",
+            detail: format!("{} child session(s) open on this host", children.len()),
+            action: Some(ACTION_CHILDREN_LIVE),
+            ..Default::default()
+        })
+    };
+    if command["dryRun"] == true {
+        let mut data = match &standing {
+            Some(refusal) => refused(refusal),
+            None => {
+                let mut ready = Map::new();
+                ready.insert("outcome".into(), "ready".into());
+                ready
+            }
+        };
+        data.insert(
+            "blockers".into(),
+            json!(standing.iter().map(blocker).collect::<Vec<_>>()),
+        );
+        data.insert("interruptible".into(), json!([]));
+        return answer(command, data);
+    }
+    if let Some(refusal) = &standing {
+        return answer(command, refused(refusal));
+    }
+    let mut data = Map::new();
+    data.insert("outcome".into(), "unloaded".into());
+    data.insert("sessionPath".into(), json!(session_path));
+    if command["children"] == "detach" {
+        data.insert("detached".into(), json!(children));
+    }
+    answer(command, data)
+}
+
 fn no_effect_ledger() -> Refusal {
     Refusal {
         reason: "unsupported",
