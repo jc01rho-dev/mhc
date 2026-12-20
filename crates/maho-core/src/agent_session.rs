@@ -8826,15 +8826,15 @@ impl AgentSession {
             self.human_input_admitted_pending(prompt_kind(&options), outcome.as_deref());
         }
         if let Some(signal) = options.preflight_abort.as_ref() {
-            let withdrawn = outcome.clone();
-            let abort_hold = Arc::clone(&input_hold);
+            let withdrawn = outcome.as_ref().map(Arc::downgrade);
+            let abort_hold = Arc::downgrade(&input_hold);
             let abort_state = Arc::clone(&preflight_abort_state);
             let weak = Arc::downgrade(&self.inner);
             let _ = signal.add_abort_listener(move |_| {
-                if let Some(outcome) = &withdrawn {
+                if let Some(outcome) = withdrawn.as_ref().and_then(std::sync::Weak::upgrade) {
                     outcome.settle(false);
                 }
-                let inputs_settled = abort_hold.end_quietly();
+                let inputs_settled = abort_hold.upgrade().is_some_and(|hold| hold.end_quietly());
                 let work = {
                     let mut state = lock(&abort_state);
                     state.aborted = true;

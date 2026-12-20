@@ -702,7 +702,6 @@ async fn reclaim_retirement_directory(path: &Path) -> io::Result<bool> {
         ));
         match std::fs::rename(&sidecar, &record_aside) {
             Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return Ok(false),
         }
         let moved = std::fs::read_to_string(&record_aside).unwrap_or_default();
