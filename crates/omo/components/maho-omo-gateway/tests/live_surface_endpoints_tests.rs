@@ -14,7 +14,7 @@ use maho_omo_gateway::thread::attachment_fence::RpcTransport;
 use maho_omo_gateway::thread::endpoint_registry::{
     EndpointIdentitySource, EndpointKind, RegistryEndpoint,
 };
-use maho_omo_gateway::thread::host_view::ThreadHost;
+use maho_omo_gateway::thread::host_view::{ThreadHost, ThreadHostView};
 use maho_omo_gateway::thread::live_surface::{
     HOST_ENDPOINTS_CACHE_TTL_MS, HostEndpointReport, LiveThreadSurface, LiveThreadSurfaceOptions,
     SharedEnumeration,
@@ -118,6 +118,31 @@ fn surface(
         enumerations: None,
         registry: Some(registry_of(registry)),
     })
+}
+
+/// A surface over `socket` whose clock and status-all answer the test controls directly.
+fn clocked_surface(
+    socket: &str,
+    transport: Arc<dyn RpcTransport>,
+    status_all: StatusAll,
+    clock: &Arc<Mutex<i64>>,
+) -> LiveThreadSurface {
+    let now = clock.clone();
+    LiveThreadSurface::new(LiveThreadSurfaceOptions {
+        socket: socket.to_owned(),
+        transport,
+        status_all: Some(status_all),
+        now: Some(Arc::new(move || *now.lock().unwrap())),
+        enumerations: None,
+        registry: Some(registry_of(Vec::new())),
+    })
+}
+
+fn host_kind(view: &ThreadHostView, socket: &str) -> Option<GatewayEndpointKind> {
+    view.hosts
+        .iter()
+        .find(|host| host.socket == socket)
+        .and_then(|host| host.endpoint_kind)
 }
 
 fn registry_endpoint(socket: &str, dir: &str, kind: GatewayEndpointKind) -> RegistryEndpoint {
@@ -344,4 +369,96 @@ fn parse_host_status_all_keeps_reported_sessions_and_kind() {
     assert_eq!(reports[0].socket.as_deref(), Some("/run/i-1.sock"));
     assert_eq!(reports[0].session_paths, ["/s/a.jsonl".to_owned()]);
     assert_eq!(reports[0].endpoint_kind, Some(GatewayEndpointKind::Tui));
+}
+
+#[test]
+fn expired_agent_dir_enumerations_in_a_shared_map_are_swept_instead_of_accumulating() {
+    let enumerations: Arc<Mutex<BTreeMap<String, SharedEnumeration>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let clock = Arc::new(Mutex::new(1_000_i64));
+    let list_dir = |agent_dir: &str| {
+        let now = clock.clone();
+        let surface = LiveThreadSurface::new(LiveThreadSurfaceOptions {
+            socket: format!("{agent_dir}/rpc.sock"),
+            transport: Arc::new(FakeHost::default()),
+            status_all: Some(Arc::new(|| Some(Vec::<HostEndpointReport>::new()))),
+            now: Some(Arc::new(move || *now.lock().unwrap())),
+            enumerations: Some(enumerations.clone()),
+            registry: Some(registry_of(Vec::new())),
+        });
+        block_on(surface.list_view()).expect("list_view");
+    };
+
+    for index in 0..40 {
+        list_dir(&format!("/tmp/omo-enum-expired-{index}"));
+    }
+    assert_eq!(enumerations.lock().unwrap().len(), 40);
+
+    *clock.lock().unwrap() += HOST_ENDPOINTS_CACHE_TTL_MS + 1;
+    list_dir("/tmp/omo-enum-fresh");
+    assert_eq!(enumerations.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_retired_socket_is_pruned_from_kinds_while_the_legacy_socket_keeps_its_kind() {
+    let clock = Arc::new(Mutex::new(1_000_i64));
+    let reports = Arc::new(Mutex::new(vec![
+        HostEndpointReport {
+            socket: Some(LEGACY.to_owned()),
+            reachable: true,
+            session_paths: Vec::new(),
+            endpoint_kind: Some(GatewayEndpointKind::Tui),
+            alive: Some(true),
+            reason: None,
+        },
+        HostEndpointReport {
+            socket: Some(TUI.to_owned()),
+            reachable: true,
+            session_paths: Vec::new(),
+            endpoint_kind: Some(GatewayEndpointKind::Tui),
+            alive: Some(true),
+            reason: None,
+        },
+    ]));
+    let listed = reports.clone();
+    let surface = clocked_surface(
+        LEGACY,
+        Arc::new(FakeHost::default()),
+        Arc::new(move || Some(listed.lock().unwrap().clone())),
+        &clock,
+    );
+
+    let first = block_on(surface.list_view()).expect("first listing");
+    assert_eq!(host_kind(&first, LEGACY), Some(GatewayEndpointKind::Tui));
+    assert_eq!(host_kind(&first, TUI), Some(GatewayEndpointKind::Tui));
+
+    // The TUI socket retires and disappears from the enumeration; the legacy socket is still
+    // reported without a kind. The retired socket's remembered kind is dropped; the legacy
+    // socket keeps its own.
+    *reports.lock().unwrap() = vec![HostEndpointReport {
+        socket: Some(LEGACY.to_owned()),
+        reachable: true,
+        session_paths: Vec::new(),
+        endpoint_kind: None,
+        alive: Some(true),
+        reason: None,
+    }];
+    *clock.lock().unwrap() += HOST_ENDPOINTS_CACHE_TTL_MS + 1;
+    let retired = block_on(surface.list_view()).expect("listing after retirement");
+    assert!(!retired.hosts.iter().any(|host| host.socket == TUI));
+    assert_eq!(host_kind(&retired, LEGACY), Some(GatewayEndpointKind::Tui));
+
+    // The retired path is reused by a socket that reports no kind: the pruned entry is gone, so it
+    // falls back to the host default instead of keeping the stale terminal kind.
+    *reports.lock().unwrap() = vec![HostEndpointReport {
+        socket: Some(TUI.to_owned()),
+        reachable: true,
+        session_paths: Vec::new(),
+        endpoint_kind: None,
+        alive: Some(true),
+        reason: None,
+    }];
+    *clock.lock().unwrap() += HOST_ENDPOINTS_CACHE_TTL_MS + 1;
+    let reused = block_on(surface.list_view()).expect("listing after reuse");
+    assert_eq!(host_kind(&reused, TUI), Some(GatewayEndpointKind::RpcHost));
 }

@@ -4,7 +4,7 @@
 //! module owns the surface logic (which endpoint is dialed, which session a command names, which
 //! refusal a reply means), and the transport owns the socket.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
@@ -355,6 +355,9 @@ impl LiveThreadSurface {
         let recorded = (self.registry)();
         let found = self.enumerate_endpoints(reports, recorded);
         {
+            // A socket this enumeration no longer reports has retired: its remembered kind is dropped
+            // so a later socket on the same path is classified by what it is now (#17223). The legacy
+            // socket keeps its kind whether or not this enumeration named it.
             let mut kinds = self
                 .kinds
                 .lock()
@@ -364,18 +367,28 @@ impl LiveThreadSurface {
                     kinds.insert(endpoint.socket.clone(), *kind);
                 }
             }
+            let active: BTreeSet<String> = found
+                .iter()
+                .map(|endpoint| endpoint.socket.clone())
+                .collect();
+            kinds.retain(|socket, _| socket == &self.legacy || active.contains(socket));
         }
-        let _ = self
-            .enumerations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
+        {
+            // The enumeration map is shared process-wide, one key per agent dir: expired keys are swept
+            // before the refreshed one is written so the map does not grow with every dir ever listed (#17223).
+            let mut enumerations = self
+                .enumerations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            enumerations.retain(|candidate, entry| candidate == &key || entry.expires_at > current);
+            enumerations.insert(
                 key,
                 SharedEnumeration {
                     expires_at: current + HOST_ENDPOINTS_CACHE_TTL_MS,
                     result: found.clone(),
                 },
             );
+        }
         found
     }
 
