@@ -44,7 +44,7 @@ fn session_user_entries(session: &AgentSession, prefix: &str) -> Vec<Value> {
         .into_iter()
         .filter(|entry| entry["type"] == "message")
         .filter(|entry| user_entry_text(entry).is_some_and(|text| text.starts_with(prefix)))
-        .collect();
+        .collect()
 }
 
 #[tokio::test]

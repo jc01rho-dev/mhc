@@ -3591,7 +3591,7 @@ async fn before_prompt_messages_land_before_the_prompt_and_others_append() {
     // Layout built by `prompt`: held inputs, then the prompt, then consumed next-turn messages.
     let mut messages = vec![
         custom("held"),
-        make_user_message("prompt", None, None),
+        make_user_message("prompt", None, None, None),
         custom("consumed"),
     ];
     session
@@ -4336,7 +4336,7 @@ fn idle_release_tokenizes_spilled_runtime_strings_and_the_next_read_rehydrates_t
     let large = "x".repeat(40 * 1024);
     session
         .agent
-        .set_messages(vec![make_user_message(&large, None, None)]);
+        .set_messages(vec![make_user_message(&large, None, None, None)]);
     let store = session.with_session_manager(|manager| manager.resident_store().clone());
     store.externalize_string(&large);
     store.spill_resident();
@@ -4371,7 +4371,7 @@ fn idle_release_keeps_runtime_strings_when_nothing_was_spilled() {
     let large = "y".repeat(40 * 1024);
     session
         .agent
-        .set_messages(vec![make_user_message(&large, None, None)]);
+        .set_messages(vec![make_user_message(&large, None, None, None)]);
     session.release_idle_runtime_messages();
     assert_eq!(raw_first_user_text(&session), large);
 }
@@ -4381,7 +4381,7 @@ fn session_with_a_spilled_transcript(dir: &str, large: &str) -> AgentSession {
     session.agent.set_model(test_model());
     session
         .agent
-        .set_messages(vec![make_user_message(large, None, None)]);
+        .set_messages(vec![make_user_message(large, None, None, None)]);
     let store = session.with_session_manager(|manager| manager.resident_store().clone());
     store.externalize_string(large);
     store.spill_resident();
@@ -4494,9 +4494,12 @@ fn a_downswitch_subtracts_the_prompt_and_tools_prefix_of_the_cloned_state() {
     session
         .agent
         .set_tools(vec![test_tool("read"), test_tool("write")]);
-    session
-        .agent
-        .set_messages(vec![make_user_message(&"d".repeat(40 * 1024), None, None)]);
+    session.agent.set_messages(vec![make_user_message(
+        &"d".repeat(40 * 1024),
+        None,
+        None,
+        None,
+    )]);
     let mut target = test_model();
     target.id = "half".to_owned();
     target.context_window = 64_000;
@@ -4647,7 +4650,7 @@ fn context_estimate_transcript(large: &str) -> Vec<AgentMessage> {
     }))
     .expect("image user");
     vec![
-        make_user_message("start", None, None),
+        make_user_message("start", None, None, None),
         excluded_bash(1),
         usage_assistant("toolUse", 900, Some("kept")),
         tool_result("kept", "kept output"),
@@ -4657,11 +4660,11 @@ fn context_estimate_transcript(large: &str) -> Vec<AgentMessage> {
         usage_assistant("stop", 0, None),
         usage_assistant("aborted", 7_000, Some("kept")),
         tool_result("kept", "second kept output"),
-        make_user_message(large, None, None),
+        make_user_message(large, None, None, None),
         usage_assistant("stop", 1_200, None),
         tool_result("orphan", "no call declared this"),
         excluded_bash(4),
-        make_user_message(large, None, None),
+        make_user_message(large, None, None, None),
     ]
 }
 
@@ -4749,16 +4752,16 @@ fn last_runtime_assistant_matches_the_messages_scan() {
     let session = test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
     session
         .agent
-        .set_messages(vec![make_user_message("only", None, None)]);
+        .set_messages(vec![make_user_message("only", None, None, None)]);
     assert_eq!(session.last_runtime_assistant(), None);
     assert_eq!(scan(&session), None);
 
     for stop_reason in ["stop", "aborted", "error"] {
         session.agent.set_messages(vec![
-            make_user_message("q", None, None),
+            make_user_message("q", None, None, None),
             assistant("first", "stop", 1),
             assistant("last", stop_reason, 2),
-            make_user_message("tail", None, None),
+            make_user_message("tail", None, None, None),
         ]);
         let latest = session.last_runtime_assistant().expect("an assistant");
         assert_eq!(Some(&latest), scan(&session).as_ref(), "{stop_reason}");
@@ -4768,9 +4771,9 @@ fn last_runtime_assistant_matches_the_messages_scan() {
     let large = "r".repeat(40 * 1024);
     let spilled = assistant(&large, "error", 3);
     session.agent.set_messages(vec![
-        make_user_message("q", None, None),
+        make_user_message("q", None, None, None),
         spilled.clone(),
-        make_user_message("tail", None, None),
+        make_user_message("tail", None, None, None),
     ]);
     let store = session.with_session_manager(|manager| manager.resident_store().clone());
     store.externalize_string(&large);
@@ -4880,7 +4883,7 @@ async fn offloaded_idle_release_never_overwrites_a_transcript_that_changed_meanw
         *slot.borrow_mut() = Some(Box::new(move || {
             writer
                 .agent
-                .set_messages(vec![make_user_message("moved on", None, None)]);
+                .set_messages(vec![make_user_message("moved on", None, None, None)]);
         }));
     });
 
@@ -4956,8 +4959,8 @@ fn idle_release_installs_nothing_once_a_run_started_or_a_park_moved_the_generati
         let session = session_with_a_spilled_transcript(&dir, &large);
         // A string only the tokenized copy carries into the store.
         session.agent.set_messages(vec![
-            make_user_message(&large, None, None),
-            make_user_message(&"j".repeat(40 * 1024), None, None),
+            make_user_message(&large, None, None, None),
+            make_user_message(&"j".repeat(40 * 1024), None, None, None),
         ]);
         let store = session.with_session_manager(|manager| manager.resident_store().clone());
         let at_install = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -6638,8 +6641,8 @@ async fn compaction_preparation_details_are_scoped_to_the_hook() {
             first_kept_entry_id: "kept".into(),
             previous_summary: None,
         },
-        source_messages: Some(vec![make_user_message("prefix", None, None)]),
-        turn_prefix_source_messages: Some(vec![make_user_message("turn prefix", None, None)]),
+        source_messages: Some(vec![make_user_message("prefix", None, None, None)]),
+        turn_prefix_source_messages: Some(vec![make_user_message("turn prefix", None, None, None)]),
         is_split_turn: true,
         file_ops: maho_ext_api::CompactionFileOperations {
             read: vec!["file".into()],
@@ -7864,7 +7867,7 @@ async fn queued_user_start_updates_queue_before_message_event() {
     session
         .process_agent_event(
             maho_agent::types::AgentEvent::MessageStart {
-                message: make_user_message("queued", None, None),
+                message: make_user_message("queued", None, None, None),
                 streaming: None,
             },
             maho_ai::utils::abort::AbortController::new().signal(),
@@ -9213,6 +9216,7 @@ async fn next_turn_asides_stay_out_of_history_until_admitted() {
         session
             .enforce_final_provider_admission(&[make_user_message(
                 &"x".repeat(600_000),
+                None,
                 None,
                 None
             )])
@@ -12648,7 +12652,7 @@ async fn nontriggering_custom_messages_flush_at_turn_end() {
     session
         .process_agent_event(
             maho_agent::types::AgentEvent::TurnEnd {
-                message: make_user_message("turn", None, None),
+                message: make_user_message("turn", None, None, None),
                 tool_results: Vec::new(),
             },
             maho_ai::utils::abort::AbortController::new().signal(),
@@ -12668,8 +12672,8 @@ async fn nontriggering_custom_messages_flush_at_turn_end() {
 async fn replacement_is_retained_in_later_turn_events() {
     // Given an earlier message_end replacement and a later turn_end carrying the original.
     let session = test_session();
-    let original = make_user_message("original", None, None);
-    let replacement = make_user_message("replacement", None, None);
+    let original = make_user_message("original", None, None, None);
+    let replacement = make_user_message("replacement", None, None, None);
     session
         .state()
         .message_replacements
@@ -16180,7 +16184,7 @@ async fn late_queued_input_requires_final_admission_without_consuming_queue() {
             serde_json::json!({"reserveTokens":0,"reserveScalingEnabled":false}),
         )]))
     });
-    let additions = [make_user_message("small prompt", None, None)];
+    let additions = [make_user_message("small prompt", None, None, None)];
     session
         .enforce_final_provider_admission(&additions)
         .await
@@ -16626,7 +16630,8 @@ async fn compaction_preserves_only_its_matching_hook_diagnostic() {
                 .expect("diagnostic");
                 if replace_prefix {
                     let mut messages = captured.messages();
-                    messages[0] = make_user_message("revision-neutral replacement", None, None);
+                    messages[0] =
+                        make_user_message("revision-neutral replacement", None, None, None);
                     captured.agent.set_messages(messages);
                 }
                 let result = maho_ext_api::CompactionResult {
@@ -20649,9 +20654,12 @@ async fn oversized_transcript_holds_repairable_switch_without_durable_change() {
             serde_json::json!({"keepRecentTokens": 8000}),
         )]))
     });
-    session
-        .agent
-        .set_messages(vec![make_user_message(&"x".repeat(200_000), None, None)]);
+    session.agent.set_messages(vec![make_user_message(
+        &"x".repeat(200_000),
+        None,
+        None,
+        None,
+    )]);
     let mut model = test_model();
     model.id = "smaller".to_owned();
     model.context_window = 64_000;
@@ -20681,7 +20689,7 @@ async fn equal_window_switch_accounts_for_smaller_usable_context() {
     session.agent.set_messages(vec![make_user_message(
         &"x".repeat((available * 4 - 8_000) as usize),
         None,
-        None,
+        None,, None
     )]);
     let mut model = test_model();
     model.id = "same-window-larger-output".to_owned();
@@ -20971,7 +20979,7 @@ async fn new_session_clears_context_and_changes_identity() {
     let id = session.session_id();
     session
         .agent
-        .set_messages(vec![make_user_message("old", None, None)]);
+        .set_messages(vec![make_user_message("old", None, None, None)]);
     assert!(session.new_session(None).await.expect("new"));
     assert_ne!(session.session_id(), id);
     assert!(session.messages().is_empty());
@@ -23475,7 +23483,7 @@ fn a_client_message_id_the_session_never_queued_removes_nothing() {
         false,
     );
     let before = session.get_queued_inputs();
-    let stray = make_user_message("queued", None, Some("never-queued".to_string()));
+    let stray = make_user_message("queued", None, Some("never-queued".to_string()), None);
 
     let mode = session.remove_delivered_queued_input(&stray, "queued");
 
@@ -23545,7 +23553,7 @@ fn a_client_message_id_removes_the_matching_record_not_the_first_same_text() {
         .iter()
         .map(|input| input.queued_id.clone())
         .collect();
-    let delivered = make_user_message("same", None, Some("late-1".to_string()));
+    let delivered = make_user_message("same", None, Some("late-1".to_string()), None);
 
     let mode = session.remove_delivered_queued_input(&delivered, "same");
 
@@ -27963,7 +27971,7 @@ fn queue_once_on_agent_start(
             AgentSessionEvent::Agent(maho_agent::types::AgentEvent::AgentStart)
         ) && !queued.swap(true, Ordering::SeqCst)
         {
-            agent.follow_up(make_user_message(text, None, None));
+            agent.follow_up(make_user_message(text, None, None, None));
         }
     }))
 }
