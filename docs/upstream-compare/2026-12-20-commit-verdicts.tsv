@@ -3157,7 +3157,7 @@ mhc	8684db3fe5	2026-12-19	ported	maho-ext-rules	fix(rules): inject path rules af
 mhc	bcbed460ef	2026-12-19	n/a	-	fix(launcher): keep mhc TCC identity stable across payload updates	macOS TCC 코드 아이덴티티 유지(posix_spawn disclaim)는 서명·공증 계열 결정 범위이고 포크 런처(mhc_launcher.rs)는 단순 exec 래퍼다.
 mhc	fe2a696b36	2026-12-18	port	maho-interactive	perf(interactive): stop idle frame spin and double repaints for static selectors	is_animating 기반 프레임 게이트·is_release_only 키 릴리스 무시·set_ui_request_wake가 포크에 없어 유휴 60Hz 스핀과 이중 리페인트가 남는다.
 mhc	9760cfd451	2026-12-18	port	maho-ext-ask-user	review(ask-user): mark UX-11 divergence sites and cover option type errors	포크에 UX-11 옵션 필수화·SAFETY-DIVERGENCE 표기와 옵션 타입 오류 테스트 없음
-mhc	dca398853c	2026-12-18	ported	maho-ext-ask-user	fix(ask-user): require options so every card shows its choices	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
+mhc	dca398853c	2026-12-18	port	maho-ext-ask-user	fix(ask-user): require options so every card shows its choices	인테이크 large: 선택지 필수화가 이전 세션의 선택지 없는 대기 질문 복구를 깨뜨림(리뷰 MEDIUM), 복구 경로와 함께 재구현 대상
 mhc	67e343f563	2026-12-18	port	maho-ext-config-reload,maho-ext-api,maho-ext-host	perf(config-reload): reload only the model catalog for a models.json edit	포크에 request_models_reload·reload_models 경로가 전혀 없어 models.json 편집도 전체 세션 리로드로 처리함
 mhc	3eb3a4b1a6	2026-12-18	port	maho-interactive	perf(interactive): cache lowercased and normalized session search text	SessionSearchCache만 있고 SessionSearchText(소문자·정규화 캐시)·fuzzy_match_lower 캐시 없음
 mhc	69a1c1a771	2026-12-17	n/a	-	test(mcp): match merge_flag_mcp_servers return type in session_config helper	업스트림 테스트 전용(merge_flag_mcp_servers 반환형 맞춤); 포크에 --mcp-config 기능과 tests/session_config.rs가 없어 해당 없음.
