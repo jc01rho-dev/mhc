@@ -970,7 +970,7 @@ impl RetirementOpenQueue {
                     handed: false,
                 })
             }
-            Ok(Err(_closed)) | Err(_elapsed) => {
+            Ok(Err(_)) | Err(_) => {
                 guard.cleanup();
                 Err(RetirementFault::LockUnavailable { store })
             }

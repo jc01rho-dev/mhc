@@ -1330,8 +1330,8 @@ mod redaction_tests {
         ) -> ToolFuture<'a, BashExit> {
             Box::pin(async move {
                 assert!(!options.redact_secrets_in_output);
-                (options.on_data)(self.0[..15].as_bytes(), BashStream::Stdout)?;
-                (options.on_data)(self.0[15..].as_bytes(), BashStream::Stdout)?;
+                (options.on_data)(&self.0.as_bytes()[..15], BashStream::Stdout)?;
+                (options.on_data)(&self.0.as_bytes()[15..], BashStream::Stdout)?;
                 Ok(BashExit { exit_code: Some(0) })
             })
         }
