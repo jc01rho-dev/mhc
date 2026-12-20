@@ -47,6 +47,8 @@ mod foundation;
 mod grok_mermaid_edges;
 #[path = "idle_escape.rs"]
 mod idle_escape;
+#[path = "issue_16798_short_thoughts.rs"]
+mod issue_16798_short_thoughts;
 #[path = "issue_5983_footer_serving_account.rs"]
 mod issue_5983_footer_serving_account;
 #[path = "mermaid_golden.rs"]
