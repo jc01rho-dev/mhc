@@ -1240,6 +1240,7 @@ pub fn sanitize_provider_diagnostic(value: &ProviderDiagnostic) -> Option<Provid
                 "invalid_request_error" => {
                     (Category::InvalidRequest, status.is_none_or(|s| s == 400))
                 }
+                "API_KEY_INVALID" => (Category::Auth, status.is_none_or(|s| s == 400)),
                 "overloaded_error" | "api_error" | "timeout_error" => (
                     Category::ProviderUnavailable,
                     status.is_none_or(|s| (500..=599).contains(&s)),

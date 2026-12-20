@@ -1,6 +1,7 @@
 //! Port of senpi packages/ai/src/utils/provider-diagnostic-sources.ts
-//! (`anthropicProviderDiagnosticFromError`). The Rust SDK error carries no JS `Error`, so the
-//! caller passes the HTTP status, the parsed body and a lookup over the response headers.
+//! (`anthropicProviderDiagnosticFromError`, `googleKeyRejectionDiagnostic`). The Rust SDK error
+//! carries no JS `Error`, so the caller passes the HTTP status, the parsed body and a lookup over
+//! the response headers.
 
 use serde_json::Value;
 
@@ -8,6 +9,9 @@ use crate::types::{ProviderDiagnostic, ProviderDiagnosticCategory};
 use crate::utils::provider_diagnostic_vocabulary::{
     ProviderFailureFacts, classify_provider_failure,
 };
+
+/// Largest serialized error envelope parsed for classification.
+const ERROR_ENVELOPE_MAX_BYTES: usize = 8_192;
 
 fn header_number(headers: &dyn Fn(&str) -> Option<String>, name: &str) -> f64 {
     // JS `Number(null)` is 0 and `Number("")` is 0; an unparsable value is NaN.
@@ -88,6 +92,42 @@ pub fn anthropic_provider_diagnostic_from_error(
         diagnostic.resets_at = Some(latest as i64);
     }
     Some(diagnostic)
+}
+
+/// @google/genai serializes the HTTP 400 JSON body into ApiError.message. Only ErrorInfo proves a
+/// bad key.
+pub fn google_key_rejection_diagnostic(body: &str) -> Option<ProviderDiagnostic> {
+    // JS string length counts UTF-16 code units, which never exceed the UTF-8 byte length checked here.
+    if body.len() > ERROR_ENVELOPE_MAX_BYTES {
+        return None;
+    }
+    let envelope = serde_json::from_str::<Value>(body).ok()?;
+    let error = envelope.as_object()?.get("error")?.as_object()?;
+    if error.get("code").and_then(Value::as_f64) != Some(400.0)
+        || error.get("status").and_then(Value::as_str) != Some("INVALID_ARGUMENT")
+    {
+        return None;
+    }
+    let details = error.get("details")?.as_array()?;
+    for detail in details {
+        if detail.get("@type").and_then(Value::as_str)
+            != Some("type.googleapis.com/google.rpc.ErrorInfo")
+        {
+            continue;
+        }
+        let Some(reason) = detail.get("reason").and_then(Value::as_str) else {
+            continue;
+        };
+        if reason != "API_KEY_INVALID" {
+            continue;
+        }
+        let status = Value::from(400u16);
+        return classify_provider_failure(ProviderFailureFacts {
+            status: Some(&status),
+            code: Some(reason),
+        });
+    }
+    None
 }
 
 #[cfg(test)]
