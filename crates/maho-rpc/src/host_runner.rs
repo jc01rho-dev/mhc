@@ -49,6 +49,8 @@ pub enum HostRequest {
         instance_id: Option<String>,
         /// With `drain`: wait up to this long for that generation to exit.
         wait_ms: Option<u64>,
+        /// Every live generation of the endpoint, not only the current one (senpi#8511).
+        all: bool,
     },
     Handoff {
         target: HostTarget,
@@ -143,6 +145,7 @@ pub async fn run_host_request(request: HostRequest) -> std::io::Result<HostOutco
             expected_generation,
             instance_id,
             wait_ms,
+            all,
         } => {
             stop_outcome_with(
                 &target.socket,
@@ -155,6 +158,7 @@ pub async fn run_host_request(request: HostRequest) -> std::io::Result<HostOutco
                     expected_generation,
                     instance_id,
                     wait_ms,
+                    all,
                 },
             )
             .await
@@ -651,6 +655,54 @@ pub struct StopOptions {
     pub expected_generation: Option<HostStopGeneration>,
     pub instance_id: Option<String>,
     pub wait_ms: Option<u64>,
+    /// Every live generation of the endpoint (senpi#8511); never with `drain` or `expected_generation`.
+    pub all: bool,
+}
+/// `stop --all` (senpi#8511): every proven generation is signalled and named. A generation left running because its
+/// identity could not be proven makes the answer a refusal, so a caller never reads "done" while one is still alive.
+async fn stop_all_outcome(
+    socket: &str,
+    agent_dir: &std::path::Path,
+    force: bool,
+    immediate: bool,
+) -> std::io::Result<HostOutcome> {
+    let outcome = crate::host_stop::stop_all_hosts(crate::host_stop::StopHostOptions {
+        socket: socket.into(),
+        agent_dir: Some(agent_dir.into()),
+        force,
+        immediate,
+        ..Default::default()
+    })
+    .await?;
+    let result = match outcome {
+        crate::host_stop::StopAllHostsOutcome::Refuse { reason } => {
+            return Ok(refusal(
+                false,
+                None,
+                serde_json::Map::from_iter([
+                    ("reason".into(), reason.into()),
+                    ("socket".into(), socket.into()),
+                ]),
+            ));
+        }
+        crate::host_stop::StopAllHostsOutcome::StoppedAll(result) => result,
+    };
+    let unproven = !result.unproven.is_empty();
+    let mut payload: serde_json::Map<String, serde_json::Value> = serde_json::Map::from_iter([
+        ("action".into(), "stopped_all".into()),
+        ("stopped".into(), serde_json::to_value(result.stopped)?),
+        ("unproven".into(), serde_json::to_value(result.unproven)?),
+        ("socket".into(), socket.into()),
+    ]);
+    if !unproven {
+        return Ok(HostOutcome {
+            exit_code: HOST_EXIT_OK,
+            payload: payload.into(),
+        });
+    }
+    // senpi `refusal("refuse", undefined, { ...payload, reason })`: the body's `action` stays `stopped_all`.
+    payload.insert("reason".into(), "unknown_owner".into());
+    Ok(refusal(false, None, payload))
 }
 pub async fn stop_outcome_with(
     socket: &str,
@@ -665,6 +717,7 @@ pub async fn stop_outcome_with(
         expected_generation,
         instance_id,
         wait_ms,
+        all,
     } = options;
     // `immediate` is a hard stop, never a drain (senpi#7811): refused here too, not only in the CLI parser, so a
     // caller that skips the parser cannot drain an owner's stop into a stall wait.
@@ -678,6 +731,21 @@ pub async fn stop_outcome_with(
                 (
                     "detail".into(),
                     "immediate is for a hard stop, not drain".into(),
+                ),
+            ]),
+        ));
+    }
+    if all && (drain || expected_generation.is_some()) {
+        return Ok(refusal(
+            false,
+            None,
+            serde_json::Map::from_iter([
+                ("reason".into(), "invalid_argument".into()),
+                ("socket".into(), socket.into()),
+                (
+                    "detail".into(),
+                    "all stops every generation; it takes neither drain nor expected_generation"
+                        .into(),
                 ),
             ]),
         ));
@@ -697,6 +765,9 @@ pub async fn stop_outcome_with(
                 ),
             ]),
         ));
+    }
+    if all {
+        return stop_all_outcome(socket, agent_dir, force, immediate).await;
     }
     if let Some(expected) = &expected_generation
         && let Some(reason) = stale_stop_generation(socket, agent_dir, expected)?

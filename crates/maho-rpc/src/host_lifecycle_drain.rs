@@ -1,7 +1,8 @@
 //! HOW a supervisor leaves without ending work (senpi `host-lifecycle-drain.ts`): the handoff drain (SIGUSR1 to its
 //! child, a soft grace that never kills busy sessions), the watch that turns a lost public entry into a drain, and the
 //! win32 identity watchdog that notices a child gone without an exit event. Split out of `host_lifecycle`, which keeps
-//! the supervisor's orchestration. Nothing here sends a terminating signal.
+//! the supervisor's orchestration. Nothing here sends a terminating signal: a drain past its retirement deadline hands
+//! the generation to the supervisor's ordinary shutdown (senpi#8511).
 use crate::host_supervisor_log::supervisor_log;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,6 +86,9 @@ pub struct SupervisorDrain {
     grace: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Hears every grace period the child is still draining (senpi#7098).
     overdue: std::sync::Mutex<Option<OverdueCallback>>,
+    retire_timer: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Hears the retirement deadline pass while the child still drains, once (senpi#8511).
+    retire: std::sync::Mutex<Option<OverdueCallback>>,
 }
 
 impl SupervisorDrain {
@@ -108,7 +112,18 @@ impl SupervisorDrain {
             windows,
             grace: std::sync::Mutex::new(None),
             overdue: std::sync::Mutex::new(None),
+            retire_timer: std::sync::Mutex::new(None),
+            retire: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Hears the retirement deadline pass while the child still drains (senpi#8511): the supervisor then retires this
+    /// generation through its ordinary shutdown. Without it a drain only ever re-asks.
+    pub fn set_retire(&self, retire: impl Fn(f64) + Send + Sync + 'static) {
+        *self
+            .retire
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(retire));
     }
 
     /// Reports every grace period that expired while the child still drains (senpi#7098, senpi#8061): the same
@@ -132,9 +147,49 @@ impl SupervisorDrain {
         }
         (self.begin_stopping)();
         supervisor_log("draining into the next generation");
-        let grace_ms = crate::host_lifecycle::resolve_handoff_grace_ms(&std::env::vars().collect());
+        let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        let grace_ms = crate::host_lifecycle::resolve_handoff_grace_ms(&env);
         self.arm_grace(grace_ms, grace_ms);
+        self.arm_retirement(crate::host_lifecycle::resolve_handoff_retire_ms(&env));
         self.request_child_drain();
+    }
+
+    /// An overdue drain is not a resting state: a predecessor whose child cannot settle (stalled, wedged, or never
+    /// told) would otherwise hold every session beside its successor indefinitely (21 h measured, senpi#8511).
+    fn arm_retirement(self: &Arc<Self>, retire_ms: f64) {
+        if self
+            .retire
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+        {
+            return;
+        }
+        let this = Arc::clone(self);
+        *self
+            .retire_timer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs_f64(retire_ms / 1000.)).await;
+            if (this.shutting_down)() || !this.child_running.load(Ordering::SeqCst) {
+                return;
+            }
+            supervisor_log(
+                &serde_json::json!({
+                    "event": "handoff_retire_deadline",
+                    "drainingForMs": retire_ms,
+                })
+                .to_string(),
+            );
+            if let Some(retire) = this
+                .retire
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                retire(retire_ms);
+            }
+        }));
     }
 
     /// Every expiry while the child still runs is reported and re-asks for a drain (senpi#7098). The expiry itself
@@ -171,7 +226,7 @@ impl SupervisorDrain {
         }));
     }
 
-    /// senpi `stop`: cancels the grace.
+    /// senpi `stop`: cancels the grace and the retirement deadline.
     pub fn stop(&self) {
         if let Some(grace) = self
             .grace
@@ -180,6 +235,14 @@ impl SupervisorDrain {
             .take()
         {
             grace.abort();
+        }
+        if let Some(retire) = self
+            .retire_timer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            retire.abort();
         }
     }
 
