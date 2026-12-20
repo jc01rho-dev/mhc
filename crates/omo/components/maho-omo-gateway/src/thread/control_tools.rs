@@ -1,6 +1,6 @@
 //! The thread tools that read and control sessions on this device: `thread_list`, `thread_read`, `thread_interrupt`,
-//! `thread_close`, `thread_rename`, `thread_set_model`, `thread_set_reasoning`, `thread_retract`, `thread_archive`,
-//! and the FAP `harnesses`/`devices` reads.
+//! `thread_restart`, `thread_close`, `thread_rename`, `thread_set_model`, `thread_set_reasoning`, `thread_retract`,
+//! `thread_archive`, and the FAP `harnesses`/`devices` reads.
 //!
 //! Upstream counterpart: the control half of `thread/tools.ts` (v5.1.79). Each tool takes one host view, resolves its
 //! thread through `control::locate`, and runs the one body in `control::operations`. A control's typed refusal is the
@@ -23,10 +23,11 @@ use super::control::operations::{
 use super::control::port::SessionHost as _;
 use super::control::port::{ControlError, ControlResult};
 use super::control::rename::rename_thread;
+use super::control::restart::{ThreadRestartInput, restart_thread};
 use super::control::retract::retract_queued_turn;
 use super::control::set_model::set_model_on;
 use super::devices_tool::omo_devices;
-use super::errors::thread_tool_failure;
+use super::errors::{ThrownWording, UnexpectedPort, thread_tool_failure, thrown_failure};
 use super::harnesses::harnesses_result;
 use super::read_ops::{
     ScannedSessions, list_threads, read_thread, scan_listed_sessions, with_backlog,
@@ -47,51 +48,57 @@ const ROUTE_TO_TASK: &str = "; to spawn a child task instead, use task.";
 const DELIVERY_ID_MAX_CHARS: usize = 128;
 const IDEMPOTENCY_KEY: &str = "Caller-chosen key that makes a retried call return the earlier result instead of repeating the side effect; reusing the key with different arguments returns idempotency_conflict.";
 
+fn tool_unsupported(command: &str) -> String {
+    format!(
+        "The target's endpoint does not accept {command}: that terminal runs an engine from before terminal session controls."
+    )
+}
+
+/// How the agent's thread tools word the refusals a thrown failure maps to (B8's one mapping, `errors::thrown_failure`).
+const TOOL_WORDING: ThrownWording = ThrownWording {
+    host_unavailable: "Retry when the session host is running.",
+    unsupported: tool_unsupported,
+    unsupported_next: "Update the engine where that terminal runs and restart it, or use thread_send and thread_read (tool.thread_send() and tool.thread_read() in an eval cell); thread_list (tool.thread_list() in an eval cell) shows each thread's controls.",
+    unexpected_next: "Call thread_list (tool.thread_list() in an eval cell) and retry after checking the target.",
+};
+
 /// A transport failure as the call's answer, carrying the message it was thrown with so the call's receipt settles
-/// uncertain under it, as a throw's does upstream.
-pub fn transport_failure(message: &str) -> Value {
-    let answer = mapped_transport_failure(message);
+/// uncertain under it, as a throw's does upstream. A failure no rule expected answers fixed text, and its message
+/// reaches only `on_unexpected` (B8, #14951).
+pub fn transport_failure(message: &str, on_unexpected: Option<&UnexpectedPort>) -> Value {
+    let answer = error_json(thrown_failure(message, on_unexpected, &TOOL_WORDING));
     super::tool_receipts::thrown(answer, message)
 }
 
-fn mapped_transport_failure(message: &str) -> Value {
-    if let Some(socket) = message.strip_prefix("device_unavailable:") {
-        return error_json(thread_tool_failure(
-            "device_unavailable",
-            format!("The thread host is unavailable at {socket}."),
-            "Retry when the session host is running.",
-            None,
-        ));
-    }
-    if let Some(command) = message.strip_prefix("unsupported:") {
-        return error_json(thread_tool_failure(
-            "unsupported",
-            format!(
-                "The target's endpoint does not accept {command}: that terminal runs an engine from before terminal session controls."
-            ),
-            "Update the engine where that terminal runs and restart it, or use thread_send and thread_read (tool.thread_send() and tool.thread_read() in an eval cell); thread_list (tool.thread_list() in an eval cell) shows each thread's controls.",
-            Some(json!({ "command": command })),
-        ));
-    }
-    error_json(thread_tool_failure(
-        "internal_error",
-        format!("Thread operation failed: {message}"),
-        "Call thread_list (tool.thread_list() in an eval cell) and retry after checking the target.",
-        None,
-    ))
+/// A control body's answer: its result, its typed refusal as data, or its transport failure mapped. A surface with no
+/// logger port records an unexpected failure nowhere; [`finish_in`] hands it to the tools' port.
+pub fn finish(result: ControlResult<Value>) -> Value {
+    finish_reported(result, None)
 }
 
-/// A control body's answer: its result, its typed refusal as data, or its transport failure mapped.
-pub fn finish(result: ControlResult<Value>) -> Value {
+/// [`finish`], an unexpected failure reaching `options.on_unexpected` (the engine's local log).
+pub fn finish_in(options: &ThreadToolsOptions, result: ControlResult<Value>) -> Value {
+    finish_reported(result, options.on_unexpected.as_ref())
+}
+
+fn finish_reported(result: ControlResult<Value>, on_unexpected: Option<&UnexpectedPort>) -> Value {
     match result {
         Ok(value) => value,
         Err(ControlError::Refused(failure)) => error_json(*failure),
-        Err(ControlError::Transport(message)) => transport_failure(&message),
+        Err(ControlError::Transport(message)) => transport_failure(&message, on_unexpected),
     }
 }
 
 /// One call's reading of the host, or the failure the call answers when no host is connected or none answered.
 pub async fn thread_call(options: &ThreadToolsOptions) -> Result<ThreadCall, Value> {
+    thread_call_with_port(options, options.on_unexpected.as_ref()).await
+}
+
+/// [`thread_call`], routing an unexpected host failure to `on_unexpected` (B8, #14951).
+pub async fn thread_call_with_port(
+    options: &ThreadToolsOptions,
+    on_unexpected: Option<&UnexpectedPort>,
+) -> Result<ThreadCall, Value> {
     let Some(host) = options.host.clone() else {
         return Err(error_json(thread_tool_failure(
             "device_unavailable",
@@ -103,7 +110,7 @@ pub async fn thread_call(options: &ThreadToolsOptions) -> Result<ThreadCall, Val
     let view = host
         .list_view()
         .await
-        .map_err(|error| transport_failure(&error))?;
+        .map_err(|error| transport_failure(&error, on_unexpected))?;
     let now = rfc3339(options.store.now());
     let book = book_of(&view, &[], &now);
     Ok(ThreadCall {
@@ -136,6 +143,7 @@ fn flag(args: &Value, key: &str) -> Option<bool> {
 }
 
 type ControlBody = fn(Arc<ThreadToolsOptions>, Value) -> BoxFuture<Value>;
+type ControlCallBody = fn(Arc<ThreadToolsOptions>, &str, Value) -> BoxFuture<Value>;
 
 fn tool(
     options: &Arc<ThreadToolsOptions>,
@@ -150,6 +158,22 @@ fn tool(
         description,
         parameters,
         execute: Arc::new(move |_call_id: &str, args: Value| body(options.clone(), args)),
+    }
+}
+
+fn tool_with_call_id(
+    options: &Arc<ThreadToolsOptions>,
+    name: &str,
+    description: String,
+    parameters: Value,
+    body: ControlCallBody,
+) -> ThreadTool {
+    let options = options.clone();
+    ThreadTool {
+        name: name.to_owned(),
+        description,
+        parameters,
+        execute: Arc::new(move |call_id: &str, args: Value| body(options.clone(), call_id, args)),
     }
 }
 
@@ -266,7 +290,8 @@ fn read_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value> 
             Ok(call) => call,
             Err(result) => return result,
         };
-        let answer = finish(
+        let answer = finish_in(
+            &options,
             read_thread(
                 &call,
                 options.store.as_ref(),
@@ -293,10 +318,44 @@ fn interrupt_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Va
         match locate_control(&call, thread, flag(&args, "all_scope").unwrap_or(false)).await {
             LocatedControl::Error(failure) => error_json(failure),
             LocatedControl::NotLive { .. } => error_json(not_live()),
-            LocatedControl::Control(control) => finish(
+            LocatedControl::Control(control) => finish_in(
+                &options,
                 interrupt_thread(control.as_ref(), text(&args, "turn_id").map(str::to_owned)).await,
             ),
         }
+    })
+}
+
+fn restart_operation_id(idempotency_key: Option<&str>, call_id: &str) -> String {
+    idempotency_key
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map_or_else(|| format!("call:{call_id}"), str::to_owned)
+}
+
+/// `thread_restart` (#15901): moves a thread onto the engine installed on its device, keeping its id, transcript and
+/// held messages.
+fn restart_body(options: Arc<ThreadToolsOptions>, call_id: &str, args: Value) -> BoxFuture<Value> {
+    let call_id = call_id.to_owned();
+    Box::pin(async move {
+        let Some(thread) = text(&args, "thread") else {
+            return invalid("thread must be a thread address.");
+        };
+        let call = match thread_call(&options).await {
+            Ok(call) => call,
+            Err(result) => return result,
+        };
+        let input = ThreadRestartInput {
+            thread: thread.to_owned(),
+            interrupt: flag(&args, "interrupt").unwrap_or(false),
+            all_scope: flag(&args, "all_scope").unwrap_or(false),
+            idempotency_key: text(&args, "idempotency_key").map(str::to_owned),
+        };
+        let operation_id = restart_operation_id(input.idempotency_key.as_deref(), &call_id);
+        finish_in(
+            &options,
+            restart_thread(&options, &call, &input, &operation_id).await,
+        )
     })
 }
 
@@ -344,7 +403,10 @@ fn close_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value>
                         return refused;
                     }
                 }
-                finish(close_thread_with_options(control.as_ref(), opts).await)
+                finish_in(
+                    &options,
+                    close_thread_with_options(control.as_ref(), opts).await,
+                )
             }
         }
     })
@@ -408,7 +470,8 @@ fn rename_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value
             Ok(call) => call,
             Err(result) => return result,
         };
-        finish(
+        finish_in(
+            &options,
             rename_thread(
                 &call,
                 text(&args, "thread"),
@@ -433,9 +496,10 @@ fn set_model_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Va
         match locate_control(&call, thread, flag(&args, "all_scope").unwrap_or(false)).await {
             LocatedControl::Error(failure) => error_json(failure),
             LocatedControl::NotLive { .. } => error_json(not_live()),
-            LocatedControl::Control(control) => {
-                finish(set_model_on(control.as_ref(), model, text(&args, "provider")).await)
-            }
+            LocatedControl::Control(control) => finish_in(
+                &options,
+                set_model_on(control.as_ref(), model, text(&args, "provider")).await,
+            ),
         }
     })
 }
@@ -462,9 +526,10 @@ fn set_reasoning_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFutur
         match locate_control(&call, thread, flag(&args, "all_scope").unwrap_or(false)).await {
             LocatedControl::Error(failure) => error_json(failure),
             LocatedControl::NotLive { .. } => error_json(not_live()),
-            LocatedControl::Control(control) => {
-                finish(set_thinking_level_on(control.as_ref(), level, scope).await)
-            }
+            LocatedControl::Control(control) => finish_in(
+                &options,
+                set_thinking_level_on(control.as_ref(), level, scope).await,
+            ),
         }
     })
 }
@@ -482,9 +547,10 @@ fn archive_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Valu
         match locate_control(&call, thread, flag(&args, "all_scope").unwrap_or(false)).await {
             LocatedControl::Error(failure) => error_json(failure),
             LocatedControl::NotLive { thread_id, .. } => archive_not_live(&thread_id, archived),
-            LocatedControl::Control(control) => {
-                finish(archive_on(control.as_ref(), archived, &call.caller_id).await)
-            }
+            LocatedControl::Control(control) => finish_in(
+                &options,
+                archive_on(control.as_ref(), archived, &call.caller_id).await,
+            ),
         }
     })
 }
@@ -555,7 +621,7 @@ fn retract_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Valu
             &format!("session:{caller_id}"),
         ) {
             Ok(answer) => answer,
-            Err(error) => transport_failure(&error.to_string()),
+            Err(error) => transport_failure(&error.to_string(), options.on_unexpected.as_ref()),
         }
     })
 }
@@ -648,6 +714,21 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
                 &["thread"],
             ),
             interrupt_body,
+        ),
+        tool_with_call_id(
+            options,
+            "thread_restart",
+            format!("Restarts another session onto the newest omo engine installed on its device, keeping its id, transcript and held messages, for when tool.thread_list() in an eval cell or a send names engine_outdated; a session mid-turn is refused unless interrupt: true, and one in an interactive terminal is refused naming it{ROUTE_TO_TASK}"),
+            object(
+                json!({
+                    "thread": { "type": "string", "description": ADDRESS },
+                    "interrupt": { "type": "boolean", "description": "Stop a running turn first and restart then; without it a thread mid-turn is refused turn_active (reason busy) and nothing changes." },
+                    "all_scope": { "type": "boolean", "description": ALL_SCOPE },
+                    "idempotency_key": { "type": "string", "description": IDEMPOTENCY_KEY },
+                }),
+                &["thread"],
+            ),
+            restart_body,
         ),
         tool(
             options,
@@ -762,4 +843,21 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
             archive_body,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unkeyed_restart_calls_derive_distinct_operation_ids_from_call_id() {
+        assert_eq!(restart_operation_id(None, "call-1"), "call:call-1");
+        assert_eq!(restart_operation_id(None, "call-2"), "call:call-2");
+        assert_ne!(
+            restart_operation_id(None, "call-1"),
+            restart_operation_id(None, "call-2")
+        );
+        assert_eq!(restart_operation_id(Some("  "), "call-3"), "call:call-3");
+        assert_eq!(restart_operation_id(Some(" k-1 "), "call-3"), "k-1");
+    }
 }
