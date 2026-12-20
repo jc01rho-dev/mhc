@@ -99,16 +99,18 @@ pub fn detect_discovery_run(records: &[ToolCallRecord]) -> Option<LoopGuardDetec
         if record.args_json == "{}" {
             unscoped_count += 1;
         } else {
-            if named.is_none() {
+            if let Some(existing) = named.as_ref() {
+                if existing.signature != record.signature {
+                    break;
+                }
+            } else {
                 // validate named server args: object with exactly one key "server" string
                 let parsed: serde_json::Value = serde_json::from_str(&record.args_json).ok()?;
                 let obj = parsed.as_object()?;
-                if obj.len() != 1 || !obj.get("server").and_then(|v| v.as_str()).is_some() {
+                if obj.len() != 1 || obj.get("server").and_then(|v| v.as_str()).is_none() {
                     break;
                 }
                 named = Some(record.clone());
-            } else if named.as_ref().unwrap().signature != record.signature {
-                break;
             }
             named_count += 1;
         }

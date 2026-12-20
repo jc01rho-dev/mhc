@@ -24,7 +24,6 @@ enum EscalatingKind {
 }
 #[derive(Clone, Debug)]
 struct LoopEpisode {
-    kind: EscalatingKind,
     fingerprint: String,
     tool_name: String,
     admitted_notice_count: usize,
@@ -43,7 +42,9 @@ impl LoopEscalation {
         let mut pattern_changed = false;
         let kinds: Vec<EscalatingKind> = self.episodes.keys().cloned().collect();
         for kind in kinds {
-            let episode = self.episodes.get(&kind).unwrap();
+            let Some(episode) = self.episodes.get(&kind) else {
+                continue;
+            };
             let matches = episode.fingerprint == record.signature
                 || (kind == EscalatingKind::Discovery
                     && episode.tool_name == record.tool_name
@@ -94,7 +95,6 @@ impl LoopEscalation {
             self.episodes.insert(
                 kind.clone(),
                 LoopEpisode {
-                    kind: kind.clone(),
                     fingerprint: fingerprint.clone(),
                     tool_name,
                     admitted_notice_count: 0,

@@ -188,11 +188,10 @@ mod tests {
             },
         )
         .await;
-        let done = reports
+        reports
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        done
+            .clone()
     }
 
     #[tokio::test]
