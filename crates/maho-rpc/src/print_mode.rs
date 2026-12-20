@@ -202,6 +202,7 @@ pub async fn run_print_session(
         // assistant is copied (and hydrated) here. It is the same message.
         Ok(()) if !json_mode => {
             let assistant = session.last_runtime_assistant();
+            write_usage_limit_reset_marker(&mut diagnostics, assistant.as_ref()).await?;
             let rendered =
                 format_print_result(assistant.as_ref()).map_err(std::io::Error::other)?;
             output.write_all(rendered.stdout.as_bytes()).await?;
@@ -210,7 +211,11 @@ pub async fn run_print_session(
         }
         // senpi v2026.10.27-2: JSON mode shares text mode's exit status, so a parent that only checks
         // the code never takes an errored or aborted run for success.
-        Ok(()) => i32::from(json_run_failed(session.last_runtime_assistant().as_ref())),
+        Ok(()) => {
+            let assistant = session.last_runtime_assistant();
+            write_usage_limit_reset_marker(&mut diagnostics, assistant.as_ref()).await?;
+            i32::from(json_run_failed(assistant.as_ref()))
+        }
     };
     output.flush().await?;
     diagnostics.flush().await?;
@@ -332,6 +337,29 @@ pub fn json_run_failed(message: Option<&AssistantMessage>) -> bool {
     message.is_some_and(|message| {
         matches!(message.stop_reason, StopReason::Error | StopReason::Aborted)
     })
+}
+/// senpi#8793: a parent schedule runner pauses a recurring job until a usage limit this turn hit
+/// resets, so a failed print-mode run names that reset on stderr in a machine-written line.
+async fn write_usage_limit_reset_marker<W: tokio::io::AsyncWrite + Unpin>(
+    diagnostics: &mut W,
+    message: Option<&AssistantMessage>,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let Some(message) = message else {
+        return Ok(());
+    };
+    if !json_run_failed(Some(message)) {
+        return Ok(());
+    }
+    let now = u64::try_from(maho_ai::utils::diagnostics::now_ms()).unwrap_or(0);
+    let Some(resets_at) = maho_core::usage_limit_reset_marker::usage_limit_resets_at(message, now)
+    else {
+        return Ok(());
+    };
+    let marker = maho_core::usage_limit_reset_marker::format_usage_limit_reset_marker(resets_at);
+    diagnostics
+        .write_all(format!("{marker}\n").as_bytes())
+        .await
 }
 pub fn format_print_result(
     message: Option<&AssistantMessage>,
@@ -707,5 +735,31 @@ mod tests {
     #[test]
     fn absent_assistant_outputs_nothing() {
         assert_eq!(format_print_result(None).unwrap(), PrintOutput::default());
+    }
+    /// senpi#8793: a failed print-mode turn that hit a quota names its reset on stderr so the
+    /// schedule runner pauses the recurring job until then.
+    #[tokio::test]
+    async fn a_failed_quota_turn_writes_the_usage_limit_reset_marker() {
+        let resets_at = maho_ai::utils::diagnostics::now_ms() + 3_600_000;
+        let quota = serde_json::from_value(json!({
+            "role":"assistant","content":[],"api":"openai-completions","provider":"faux","model":"faux-1",
+            "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},
+            "stopReason":"error","errorMessage":"usage limit","timestamp":0,
+            "providerDiagnostic":{"category":"quota","evidence":"structured_code","resetsAt":resets_at}
+        }))
+        .unwrap();
+        let mut diagnostics = Vec::new();
+        write_usage_limit_reset_marker(&mut diagnostics, Some(&quota))
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(diagnostics).unwrap(),
+            format!(
+                "{}\n",
+                maho_core::usage_limit_reset_marker::format_usage_limit_reset_marker(
+                    u64::try_from(resets_at).unwrap()
+                )
+            )
+        );
     }
 }
