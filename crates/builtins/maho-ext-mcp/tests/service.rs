@@ -574,10 +574,39 @@ async fn disposal_waits_for_a_pending_startup_continuation() {
     );
 }
 
-/// senpi#7498: reconnecting an OAuth server whose saved sign-in is gone reports needs_auth with the way back, never a
-/// generic failure.
+/// senpi#7498 (upstream 14a2011f09): a reconnecting OAuth server with no saved sign-in sends its request
+/// unauthenticated, so the server's 401 challenge is what reports needs_auth with the way back, never a generic
+/// failure.
 #[tokio::test]
 async fn reconnect_of_a_server_without_a_saved_sign_in_reports_needs_auth() {
+    use axum::{
+        Router,
+        http::{HeaderValue, StatusCode, header},
+        routing::post,
+    };
+    let app = Router::new().route(
+        "/mcp",
+        post(|| async {
+            (
+                StatusCode::UNAUTHORIZED,
+                [(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("Bearer realm=\"mcp\""),
+                )],
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let registry = Arc::new(HostMcpRegistry::default());
@@ -586,7 +615,7 @@ async fn reconnect_of_a_server_without_a_saved_sign_in_reports_needs_auth() {
         name: "oauth-gone".into(),
         config: maho_ext_api::McpServerDeclaration {
             transport: Some(maho_ext_api::McpTransport::Http),
-            url: Some("http://127.0.0.1:9/mcp".into()),
+            url: Some(format!("http://{address}/mcp")),
             oauth: Some(maho_ext_api::McpOAuth {
                 client_id: Some("fixture-client".into()),
                 callback_port: None,
@@ -623,6 +652,11 @@ async fn reconnect_of_a_server_without_a_saved_sign_in_reports_needs_auth() {
     );
     service.dispose().await.unwrap();
     registry.dispose().await.unwrap();
+    stop.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 /// service.ts `reconnectServer`: a reconnect for a server that is not configured names it instead of resolving
