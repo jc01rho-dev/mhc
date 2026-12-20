@@ -456,19 +456,35 @@ pub async fn compute_edits_diff(
     cwd: &std::path::Path,
 ) -> Result<EditDiffResult, ToolError> {
     let absolute = crate::path_utils::resolve_to_cwd(path, cwd);
-    // Check if file exists and is readable.
-    if let Err(error) = tokio::fs::File::open(&absolute).await {
-        let code = match error.kind() {
-            std::io::ErrorKind::NotFound => "ENOENT",
-            std::io::ErrorKind::PermissionDenied => "EACCES",
-            std::io::ErrorKind::NotADirectory => "ENOTDIR",
-            _ => "UNKNOWN",
+    crate::path_utils::refuse_identity_file(&absolute).await?;
+    crate::path_utils::refuse_special_file(&absolute, path, "edit").await?;
+    let mut file =
+        match maho_machine_ops::open_tool_file(&absolute, maho_machine_ops::ToolFileOpen::read())
+            .await
+        {
+            Ok(file) => file,
+            Err(error)
+                if error.is_filesystem_not_answering()
+                    || error.code == maho_machine_ops::OpErrorCode::PolicyDenied =>
+            {
+                return Err(ToolError::Message(error.message));
+            }
+            Err(error) => {
+                let code = match error.code {
+                    maho_machine_ops::OpErrorCode::NotFound => "ENOENT",
+                    maho_machine_ops::OpErrorCode::PermissionDenied => "EACCES",
+                    _ => "UNKNOWN",
+                };
+                return Err(ToolError::Message(format!(
+                    "Could not edit file: {path}. Error code: {code}."
+                )));
+            }
         };
-        return Err(ToolError::Message(format!(
-            "Could not edit file: {path}. Error code: {code}."
-        )));
+    let mut bytes = Vec::new();
+    {
+        use tokio::io::AsyncReadExt;
+        file.read_to_end(&mut bytes).await?;
     }
-    let bytes = tokio::fs::read(&absolute).await?;
     let text = String::from_utf8_lossy(&bytes);
     // Strip BOM before matching (LLM won't include invisible BOM in oldText).
     let normalized = normalize_to_lf(text.strip_prefix('\u{feff}').unwrap_or(&text));

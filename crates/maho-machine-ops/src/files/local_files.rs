@@ -11,12 +11,15 @@ use std::path::{Component, Path, PathBuf};
 
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
+use crate::cancel::CancellationToken;
 use crate::errors::{MachineOpError, OpErrorCode};
+use crate::files::filesystem_answer::{FILESYSTEM_ANSWER_DEADLINE_MS, filesystem_answer_ms};
 use crate::files::glob::local_glob_guarded;
 use crate::files::grep::local_grep;
 use crate::files::identity_access::{
     FileIdentity, IdentitySnapshot, ToolFileOpen, check_identity_access,
-    check_identity_access_with_identity, is_symlink_loop_error, open_tool_file, write_whole,
+    check_identity_access_with_identity, is_symlink_loop_error, open_tool_file,
+    open_tool_file_with_signal, write_whole, write_whole_with_signal,
 };
 use crate::files::identity_walk::identity_walk;
 use crate::files::path_lock::acquire_file_mutation_lock;
@@ -67,11 +70,17 @@ async fn with_path_lock<T>(
     effect.await
 }
 
-async fn read_within_limit(path: &Path, limit: u64) -> Result<Vec<u8>, MachineOpError> {
-    let mut file = open_tool_file(path, ToolFileOpen::read()).await?;
+async fn read_within_limit(
+    path: &Path,
+    limit: u64,
+    signal: &CancellationToken,
+    deadline_ms: u64,
+) -> Result<Vec<u8>, MachineOpError> {
+    let mut file =
+        open_tool_file_with_signal(path, ToolFileOpen::read(), Some(signal), deadline_ms).await?;
     // An unbounded limit (the tool path) reads exactly as `fs::read` always has, with no extra stat.
     if limit != u64::MAX {
-        let info = file.metadata().await?;
+        let info = filesystem_answer_ms(file.metadata(), path, Some(signal), deadline_ms).await?;
         if info.len() > limit {
             return Err(read_limit_error(path, info.len(), limit));
         }
@@ -85,9 +94,14 @@ async fn read_range(
     path: &Path,
     req: &ReadRequest,
     limit: u64,
+    signal: &CancellationToken,
+    deadline_ms: u64,
 ) -> Result<ReadResult, MachineOpError> {
-    let mut file = open_tool_file(path, ToolFileOpen::read()).await?;
-    let size = file.metadata().await?.len();
+    let mut file =
+        open_tool_file_with_signal(path, ToolFileOpen::read(), Some(signal), deadline_ms).await?;
+    let size = filesystem_answer_ms(file.metadata(), path, Some(signal), deadline_ms)
+        .await?
+        .len();
     let offset = req.offset.unwrap_or(0);
     let available = size.saturating_sub(offset);
     if req.limit_bytes.is_none() && available > limit {
@@ -107,7 +121,13 @@ async fn read_range(
     })
 }
 
-async fn write_range(path: &Path, req: &WriteRequest, offset: u64) -> Result<(), MachineOpError> {
+async fn write_range(
+    path: &Path,
+    req: &WriteRequest,
+    offset: u64,
+    signal: &CancellationToken,
+    deadline_ms: u64,
+) -> Result<(), MachineOpError> {
     let length = req.bytes.len() as u64;
     if req.total.is_some_and(|total| total < offset + length) {
         return Err(MachineOpError::new(
@@ -116,7 +136,9 @@ async fn write_range(path: &Path, req: &WriteRequest, offset: u64) -> Result<(),
         ));
     }
     // A ranged write keeps the bytes outside its range: the file is created when missing but never truncated.
-    let mut file = open_tool_file(path, ToolFileOpen::read_write()).await?;
+    let mut file =
+        open_tool_file_with_signal(path, ToolFileOpen::read_write(), Some(signal), deadline_ms)
+            .await?;
     file.seek(SeekFrom::Start(offset)).await?;
     file.write_all(&req.bytes).await?;
     file.flush().await?;
@@ -128,24 +150,32 @@ async fn write_range(path: &Path, req: &WriteRequest, offset: u64) -> Result<(),
 
 /// `access(2)` is approximated by opening: a file is opened for the requested mode without creating or
 /// truncating it, a directory is listed for read and judged by its read-only flag for write.
-async fn check_access(path: &Path, mode: AccessMode, info: &Metadata) -> io::Result<()> {
+async fn check_access(
+    path: &Path,
+    mode: AccessMode,
+    info: &Metadata,
+    signal: &CancellationToken,
+    deadline_ms: u64,
+) -> Result<(), MachineOpError> {
     let wants_read = matches!(mode, AccessMode::Read | AccessMode::ReadWrite);
     let wants_write = matches!(mode, AccessMode::Write | AccessMode::ReadWrite);
     if info.is_dir() {
         if wants_read {
             // Listing it is the read check; a directory this process may not read fails here.
-            let _ = tokio::fs::read_dir(path).await?;
+            let _ =
+                filesystem_answer_ms(tokio::fs::read_dir(path), path, Some(signal), deadline_ms)
+                    .await?;
         }
         if wants_write && info.permissions().readonly() {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            return Err(MachineOpError::from(io::Error::from(
+                io::ErrorKind::PermissionDenied,
+            )));
         }
         return Ok(());
     }
-    tokio::fs::OpenOptions::new()
-        .read(wants_read)
-        .write(wants_write)
-        .open(path)
-        .await?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(wants_read).write(wants_write);
+    filesystem_answer_ms(options.open(path), path, Some(signal), deadline_ms).await?;
     Ok(())
 }
 
@@ -178,12 +208,31 @@ fn mtime_ms(info: &Metadata) -> f64 {
 
 /// The local file operations. No state: ordering of one path's mutations lives in
 /// [`crate::acquire_file_mutation_lock`], shared by every instance.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct LocalFileOps;
+#[derive(Debug, Clone, Copy)]
+pub struct LocalFileOps {
+    answer_deadline_ms: u64,
+}
+
+impl Default for LocalFileOps {
+    fn default() -> Self {
+        Self {
+            answer_deadline_ms: FILESYSTEM_ANSWER_DEADLINE_MS,
+        }
+    }
+}
+
+impl LocalFileOps {
+    /// Override the filesystem answer deadline, for deterministic tests (a held lookup fails after
+    /// `deadline_ms` instead of [`FILESYSTEM_ANSWER_DEADLINE_MS`]).
+    pub fn with_answer_deadline_ms(mut self, deadline_ms: u64) -> Self {
+        self.answer_deadline_ms = deadline_ms;
+        self
+    }
+}
 
 /// Create the local file operations (senpi `createLocalFileOps`).
 pub fn create_local_file_ops() -> LocalFileOps {
-    LocalFileOps
+    LocalFileOps::default()
 }
 
 impl LocalFileOps {
@@ -194,6 +243,7 @@ impl LocalFileOps {
     ) -> Result<ReadResult, MachineOpError> {
         let path = resolve_op_path(&req.path, ctx);
         let limit = ctx.limits.read_max_bytes;
+        let deadline_ms = self.answer_deadline_ms;
         if let Some(limit_bytes) = req.limit_bytes.filter(|wanted| *wanted > limit) {
             return Err(MachineOpError::new(
                 OpErrorCode::LimitExceeded,
@@ -203,9 +253,9 @@ impl LocalFileOps {
         check_path(&path, FilesystemOperation::Read, OpName::FilesRead, ctx).await?;
         gated(OpName::FilesRead, OpArgs::Read(req), ctx, async {
             if req.offset.is_some() || req.limit_bytes.is_some() {
-                return read_range(&path, req, limit).await;
+                return read_range(&path, req, limit, &ctx.signal, deadline_ms).await;
             }
-            let bytes = read_within_limit(&path, limit).await?;
+            let bytes = read_within_limit(&path, limit, &ctx.signal, deadline_ms).await?;
             Ok(ReadResult {
                 path: path.clone(),
                 size: bytes.len() as u64,
@@ -222,6 +272,7 @@ impl LocalFileOps {
         ctx: &OpContext,
     ) -> Result<WriteResult, MachineOpError> {
         let path = resolve_op_path(&req.path, ctx);
+        let deadline_ms = self.answer_deadline_ms;
         check_path(&path, FilesystemOperation::Write, OpName::FilesWrite, ctx).await?;
         with_path_lock(
             &path,
@@ -231,11 +282,22 @@ impl LocalFileOps {
                 if req.create_parent_dirs
                     && let Some(parent) = path.parent()
                 {
-                    tokio::fs::create_dir_all(parent).await?;
+                    filesystem_answer_ms(
+                        tokio::fs::create_dir_all(parent),
+                        parent,
+                        Some(&ctx.signal),
+                        deadline_ms,
+                    )
+                    .await?;
                 }
                 match req.offset {
-                    None => write_whole(&path, &req.bytes).await?,
-                    Some(offset) => write_range(&path, req, offset).await?,
+                    None => {
+                        write_whole_with_signal(&path, &req.bytes, Some(&ctx.signal), deadline_ms)
+                            .await?
+                    }
+                    Some(offset) => {
+                        write_range(&path, req, offset, &ctx.signal, deadline_ms).await?
+                    }
                 }
                 Ok(WriteResult {
                     path: path.clone(),
@@ -252,6 +314,7 @@ impl LocalFileOps {
         ctx: &OpContext,
     ) -> Result<EditResult, MachineOpError> {
         let path = resolve_op_path(&req.path, ctx);
+        let deadline_ms = self.answer_deadline_ms;
         if req.exact.is_empty() {
             return Err(MachineOpError::new(
                 OpErrorCode::InvalidPattern,
@@ -263,7 +326,9 @@ impl LocalFileOps {
             &path,
             ctx,
             gated(OpName::FilesEdit, OpArgs::Edit(req), ctx, async {
-                let raw = read_within_limit(&path, ctx.limits.read_max_bytes).await?;
+                let raw =
+                    read_within_limit(&path, ctx.limits.read_max_bytes, &ctx.signal, deadline_ms)
+                        .await?;
                 let content = String::from_utf8_lossy(&raw);
                 let replacements = content.matches(req.exact.as_str()).count();
                 if replacements == 0 {
@@ -273,7 +338,8 @@ impl LocalFileOps {
                     ));
                 }
                 let next = content.replace(req.exact.as_str(), &req.replacement);
-                write_whole(&path, next.as_bytes()).await?;
+                write_whole_with_signal(&path, next.as_bytes(), Some(&ctx.signal), deadline_ms)
+                    .await?;
                 let write_result = WriteResult {
                     path: path.clone(),
                     written_bytes: next.len() as u64,
@@ -365,13 +431,20 @@ impl LocalFileOps {
         ctx: &OpContext,
     ) -> Result<StatResult, MachineOpError> {
         let path = resolve_op_path(&req.path, ctx);
+        let deadline_ms = self.answer_deadline_ms;
         check_path(&path, FilesystemOperation::Read, OpName::FilesStat, ctx).await?;
         gated(OpName::FilesStat, OpArgs::Stat(req), ctx, async {
             check_identity_access(&path).await?;
-            let info = tokio::fs::metadata(&path).await?;
+            let info = filesystem_answer_ms(
+                tokio::fs::metadata(&path),
+                &path,
+                Some(&ctx.signal),
+                deadline_ms,
+            )
+            .await?;
             check_identity_access_with_identity(&path, FileIdentity::from_metadata(&info)).await?;
             if let Some(mode) = req.access {
-                check_access(&path, mode, &info).await?;
+                check_access(&path, mode, &info, &ctx.signal, deadline_ms).await?;
             }
             Ok(StatResult {
                 path: path.clone(),
@@ -390,6 +463,7 @@ impl LocalFileOps {
         ctx: &OpContext,
     ) -> Result<ListResult, MachineOpError> {
         let path = resolve_op_path(&req.path, ctx);
+        let deadline_ms = self.answer_deadline_ms;
         check_path(
             &path,
             FilesystemOperation::Enumerate,
@@ -401,10 +475,29 @@ impl LocalFileOps {
             let snapshot = IdentitySnapshot::load().await?;
             snapshot.check_path(&path).await?;
             let walk = identity_walk(&path).await?;
-            let mut read_dir = tokio::fs::read_dir(&walk.start).await?;
+            let mut read_dir = filesystem_answer_ms(
+                tokio::fs::read_dir(&walk.start),
+                &walk.start,
+                Some(&ctx.signal),
+                deadline_ms,
+            )
+            .await?;
             let mut entries = Vec::new();
-            while let Some(dirent) = read_dir.next_entry().await? {
-                let kind = dirent.file_type().await?;
+            while let Some(dirent) = filesystem_answer_ms(
+                read_dir.next_entry(),
+                &walk.start,
+                Some(&ctx.signal),
+                deadline_ms,
+            )
+            .await?
+            {
+                let kind = filesystem_answer_ms(
+                    dirent.file_type(),
+                    &dirent.path(),
+                    Some(&ctx.signal),
+                    deadline_ms,
+                )
+                .await?;
                 let name = dirent.file_name();
                 let file = resolve(&walk.start, Path::new(&name));
                 if walk.hidden(&file) {
@@ -415,6 +508,7 @@ impl LocalFileOps {
                     match canonicalize_filesystem_path(&file).await {
                         Ok(target) if walk.hidden(&target) => continue,
                         Ok(_) => {}
+                        Err(error) if error.is_filesystem_not_answering() => return Err(error),
                         Err(error) if is_symlink_loop_error(&error) => {
                             symlink_loop = true;
                         }
@@ -425,6 +519,7 @@ impl LocalFileOps {
                     match snapshot.check_path(&file).await {
                         Ok(()) => {}
                         Err(error) if error.code == OpErrorCode::PolicyDenied => return Err(error),
+                        Err(error) if error.is_filesystem_not_answering() => return Err(error),
                         Err(error) if is_symlink_loop_error(&error) => {}
                         Err(_) => continue,
                     }

@@ -32,17 +32,29 @@ impl ReadOperations for LocalReadOperations {
     fn read_file<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, Vec<u8>> {
         Box::pin(async move {
             reject_dataless(path).await?;
-            Ok(tokio::fs::read(path)
+            let mut file = maho_machine_ops::files::identity_access::open_tool_file(
+                path,
+                maho_machine_ops::files::identity_access::ToolFileOpen::read(),
+            )
+            .await
+            .map_err(crate::path_utils::machine_op_error_to_tool_error)?;
+            let mut buffer = Vec::new();
+            use tokio::io::AsyncReadExt;
+            file.read_to_end(&mut buffer)
                 .await
-                .map_err(|e| node_fs_error(e, "open", path))?)
+                .map_err(|e| crate::definition::node_fs_error(e, "read", path))?;
+            Ok(buffer)
         })
     }
     fn access<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, ()> {
         Box::pin(async move {
             reject_dataless(path).await?;
-            tokio::fs::File::open(path)
-                .await
-                .map_err(|e| node_fs_error(e, "access", path))?;
+            let _file = maho_machine_ops::files::identity_access::open_tool_file(
+                path,
+                maho_machine_ops::files::identity_access::ToolFileOpen::read(),
+            )
+            .await
+            .map_err(crate::path_utils::machine_op_error_to_tool_error)?;
             Ok(())
         })
     }
@@ -50,11 +62,17 @@ impl ReadOperations for LocalReadOperations {
         Box::pin(async move {
             use tokio::io::AsyncReadExt;
             reject_dataless(path).await?;
-            let mut file = tokio::fs::File::open(path)
-                .await
-                .map_err(|e| node_fs_error(e, "open", path))?;
+            let mut file = maho_machine_ops::files::identity_access::open_tool_file(
+                path,
+                maho_machine_ops::files::identity_access::ToolFileOpen::read(),
+            )
+            .await
+            .map_err(crate::path_utils::machine_op_error_to_tool_error)?;
             let mut bytes = vec![0; 4100];
-            let count = file.read(&mut bytes).await?;
+            let count = file
+                .read(&mut bytes)
+                .await
+                .map_err(|e| node_fs_error(e, "read", path))?;
             bytes.truncate(count);
             Ok(detect_supported_image_mime_type(&bytes).map(str::to_owned))
         })
@@ -62,9 +80,17 @@ impl ReadOperations for LocalReadOperations {
     fn read_checked<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, (Option<String>, Vec<u8>)> {
         Box::pin(async move {
             reject_dataless(path).await?;
-            let buffer = tokio::fs::read(path)
+            let mut file = maho_machine_ops::files::identity_access::open_tool_file(
+                path,
+                maho_machine_ops::files::identity_access::ToolFileOpen::read(),
+            )
+            .await
+            .map_err(crate::path_utils::machine_op_error_to_tool_error)?;
+            let mut buffer = Vec::new();
+            use tokio::io::AsyncReadExt;
+            file.read_to_end(&mut buffer)
                 .await
-                .map_err(|e| node_fs_error(e, "open", path))?;
+                .map_err(|e| node_fs_error(e, "read", path))?;
             let mime = detect_supported_image_mime_type(&buffer[..buffer.len().min(4100)])
                 .map(str::to_owned);
             Ok((mime, buffer))
@@ -472,7 +498,7 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
                     &input.path,
                     call.context.map_or(cwd.as_path(), ToolContext::cwd),
                 )
-                .await;
+                .await?;
                 check_filesystem_policy(
                     options.filesystem_policy.as_ref(),
                     &path,
@@ -482,6 +508,7 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
                 .await?;
                 if local {
                     crate::path_utils::refuse_special_file(&path, &input.path, "read").await?;
+                    crate::path_utils::refuse_identity_file(&path).await?;
                 }
                 let (mime, buffer) = execution_policy
                     .run(&call.signal, {

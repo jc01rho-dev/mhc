@@ -18,10 +18,12 @@ use regex::Regex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task_local;
 
+use crate::cancel::CancellationToken;
 use crate::errors::{MachineOpError, OpErrorCode};
 use crate::files::bounded_realpath::is_missing_path_error;
 #[cfg(windows)]
-use crate::files::filesystem_answer::{FILESYSTEM_ANSWER_DEADLINE_MS, lookup_answered};
+use crate::files::filesystem_answer::lookup_answered;
+use crate::files::filesystem_answer::{FILESYSTEM_ANSWER_DEADLINE_MS, filesystem_answer_ms};
 use crate::files::identity_walk::{mounted_directory_aliases, path_equals};
 use crate::policy::filesystem::canonicalize_filesystem_path;
 
@@ -297,22 +299,33 @@ impl FileIdentity {
 
 #[cfg(unix)]
 async fn file_identity_of_path(path: &Path) -> Result<Option<FileIdentity>, MachineOpError> {
-    match tokio::fs::metadata(path).await {
+    match filesystem_answer_ms(
+        tokio::fs::metadata(path),
+        path,
+        None,
+        FILESYSTEM_ANSWER_DEADLINE_MS,
+    )
+    .await
+    {
         Ok(info) => Ok(FileIdentity::from_metadata(&info)),
+        Err(error) if error.is_filesystem_not_answering() => Err(error),
         Err(error)
-            if is_missing_path_error(&error) || error.kind() == io::ErrorKind::PermissionDenied =>
+            if error.code == OpErrorCode::NotFound
+                || error.code == OpErrorCode::PermissionDenied =>
         {
             Ok(None)
         }
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error),
     }
 }
-
 #[cfg(unix)]
 async fn file_identity_of_open(
     file: &tokio::fs::File,
+    path: &Path,
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
 ) -> Result<Option<FileIdentity>, MachineOpError> {
-    let info = file.metadata().await?;
+    let info = filesystem_answer_ms(file.metadata(), path, signal, deadline_ms).await?;
     Ok(FileIdentity::from_metadata(&info))
 }
 
@@ -367,17 +380,29 @@ async fn file_identity_of_path(path: &Path) -> Result<Option<FileIdentity>, Mach
 #[cfg(windows)]
 async fn file_identity_of_open(
     file: &tokio::fs::File,
+    path: &Path,
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
 ) -> Result<Option<FileIdentity>, MachineOpError> {
-    let std_file = file.try_clone().await?.into_std().await;
-    let identity = tokio::task::spawn_blocking(move || windows_identity_for_file(&std_file))
-        .await
-        .map_err(|error| {
-            MachineOpError::new(
-                OpErrorCode::IoError,
+    let std_file = filesystem_answer_ms(file.try_clone(), path, signal, deadline_ms)
+        .await?
+        .into_std()
+        .await;
+    let join = tokio::task::spawn_blocking(move || windows_identity_for_file(&std_file));
+    let lookup = async move {
+        match join.await {
+            Ok(result) => result,
+            Err(error) => Err(io::Error::new(
+                io::ErrorKind::Other,
                 format!("file identity lookup failed: {error}"),
-            )
-        })??;
-    Ok(Some(identity))
+            )),
+        }
+    };
+    match lookup_answered(lookup, path, signal, deadline_ms).await {
+        Ok(Ok(identity)) => Ok(Some(identity)),
+        Ok(Err(error)) => Err(error.into()),
+        Err(machine_error) => Err(machine_error),
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -388,6 +413,9 @@ async fn file_identity_of_path(_path: &Path) -> Result<Option<FileIdentity>, Mac
 #[cfg(not(any(unix, windows)))]
 async fn file_identity_of_open(
     _file: &tokio::fs::File,
+    _path: &Path,
+    _signal: Option<&CancellationToken>,
+    _deadline_ms: u64,
 ) -> Result<Option<FileIdentity>, MachineOpError> {
     Ok(None)
 }
@@ -651,15 +679,27 @@ pub async fn open_tool_file(
     path: &Path,
     options: ToolFileOpen,
 ) -> Result<tokio::fs::File, MachineOpError> {
+    open_tool_file_with_signal(path, options, None, FILESYSTEM_ANSWER_DEADLINE_MS).await
+}
+
+/// Signal- and deadline-aware variant of [`open_tool_file`]. The open itself is bounded by `deadline_ms` and
+/// released when `signal` is cancelled; a handle the filesystem hands over after the call gave up is dropped
+/// (closed) on the blocking pool. The public [`open_tool_file`] keeps its signature and uses the default
+/// deadline with no signal.
+pub async fn open_tool_file_with_signal(
+    path: &Path,
+    options: ToolFileOpen,
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
+) -> Result<tokio::fs::File, MachineOpError> {
     check_identity_access(path).await?;
-    let file = tokio::fs::OpenOptions::new()
-        .read(options.read)
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(options.read)
         .write(options.write)
         .create(options.create)
-        .truncate(false)
-        .open(path)
-        .await?;
-    let identity = file_identity_of_open(&file).await?;
+        .truncate(false);
+    let file = filesystem_answer_ms(opts.open(path), path, signal, deadline_ms).await?;
+    let identity = file_identity_of_open(&file, path, signal, deadline_ms).await?;
     match check_identity_access_with_identity(path, identity).await {
         Ok(()) => Ok(file),
         Err(error) => {
@@ -675,14 +715,14 @@ pub(crate) async fn open_tool_file_with_snapshot(
     snapshot: &IdentitySnapshot,
 ) -> Result<tokio::fs::File, MachineOpError> {
     snapshot.check_path(path).await?;
-    let file = tokio::fs::OpenOptions::new()
-        .read(options.read)
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(options.read)
         .write(options.write)
         .create(options.create)
-        .truncate(false)
-        .open(path)
-        .await?;
-    let identity = file_identity_of_open(&file).await?;
+        .truncate(false);
+    let file =
+        filesystem_answer_ms(opts.open(path), path, None, FILESYSTEM_ANSWER_DEADLINE_MS).await?;
+    let identity = file_identity_of_open(&file, path, None, FILESYSTEM_ANSWER_DEADLINE_MS).await?;
     match snapshot.check_path_with_identity(path, identity).await {
         Ok(()) => Ok(file),
         Err(error) => {
@@ -696,7 +736,21 @@ pub(crate) async fn open_tool_file_with_snapshot(
 /// is authorized first, so a write whose open the filesystem answers only after the call gave up cannot
 /// empty the file (senpi `writeWhole`).
 pub async fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), MachineOpError> {
-    let mut file = open_tool_file(path, ToolFileOpen::write()).await?;
+    write_whole_with_signal(path, bytes, None, FILESYSTEM_ANSWER_DEADLINE_MS).await
+}
+
+/// Signal- and deadline-aware variant of [`write_whole`]. The open does not truncate: a write whose open the
+/// filesystem answers only after the call gave up cannot empty the file, since truncation waits for the
+/// authorized handle. The public [`write_whole`] keeps its signature and uses the default deadline with no
+/// signal.
+pub async fn write_whole_with_signal(
+    path: &Path,
+    bytes: &[u8],
+    signal: Option<&CancellationToken>,
+    deadline_ms: u64,
+) -> Result<(), MachineOpError> {
+    let mut file =
+        open_tool_file_with_signal(path, ToolFileOpen::write(), signal, deadline_ms).await?;
     file.set_len(0).await?;
     file.write_all(bytes).await?;
     file.flush().await?;
