@@ -69,6 +69,9 @@ struct PendingRun {
 pub struct UlwLoopComponent {
     pub read_status: Option<StatusReader>,
     pub logger: Option<Arc<dyn ComponentLogger>>,
+    /// The environment the session-start evidence retention reads its config and home directory
+    /// from; `None` reads the process environment (upstream `loadSenpiOmoConfig({ cwd }).config`).
+    pub evidence_env: Option<omo_config_core::OmoConfigEnv>,
 }
 
 fn log_info(logger: &Option<Arc<dyn ComponentLogger>>, message: &str, details: Option<JsonValue>) {
@@ -163,6 +166,7 @@ impl Extension for UlwLoopComponent {
         let start_completion = Arc::clone(&completion);
         let start_lifecycle = lifecycle.clone();
         let start_mtime_cache = Arc::clone(&mtime_cache);
+        let start_evidence_env = self.evidence_env.clone();
 
         api.on(
             EventKind::SessionStart,
@@ -173,7 +177,26 @@ impl Extension for UlwLoopComponent {
                 let completion = Arc::clone(&start_completion);
                 let lifecycle = start_lifecycle.clone();
                 let mtime_cache = Arc::clone(&start_mtime_cache);
+                let evidence_env = start_evidence_env.clone();
                 Box::pin(async move {
+                    let retention_cwd = ctx.cwd.clone();
+                    let retention_logger = ctx.logger.clone().or_else(|| logger.clone());
+                    let retention_env = evidence_env;
+                    // Upstream `deferUntilAfterFirstPaint`: the sweep runs once the host's deferred
+                    // tick fires, inline on a host without one (isolated component tests).
+                    let run_retention = move || {
+                        let env = retention_env.unwrap_or_else(omo_config_core::process_env);
+                        crate::evidence_retention::sweep_session_evidence(
+                            &retention_cwd,
+                            &env,
+                            SystemTime::now(),
+                            retention_logger.as_deref(),
+                        );
+                    };
+                    match ctx.defer_macrotask.clone() {
+                        Some(defer) => defer(Box::new(run_retention)),
+                        None => run_retention(),
+                    }
                     let active = status(
                         &ctx.cwd,
                         ctx.session_manager.session_id(),
