@@ -7,6 +7,7 @@
 use async_trait::async_trait;
 use maho_ai::auth::secret_store::SecretStore;
 use std::sync::Arc;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use tokio::process::Command;
 
 /// The OS keyring surface this store uses.
