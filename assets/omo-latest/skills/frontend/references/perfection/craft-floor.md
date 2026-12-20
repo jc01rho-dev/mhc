@@ -1,6 +1,6 @@
 # Craft floor
 
-> Provenance: the ideas behind this page come from Impeccable (pbakaus/impeccable), Apache-2.0, (c) 2025 Paul Bakaus. The text here is rewritten for this skill. `ATTRIBUTION.md` section 6 holds the licence and the list of what changed.
+> Provenance: the ideas behind this page come from Impeccable (pbakaus/impeccable), Apache-2.0, (c) 2025 Paul Bakaus. The text here is rewritten for this skill. `ATTRIBUTION.md` section 5 holds the licence and the list of what changed.
 
 ## How to use this page
 
@@ -52,8 +52,10 @@ Exempt: a surface type the page does not contain (no inputs means no caret rule)
 | Heading spacing | default | A heading belongs to what follows it: its top spacing is 1.5x its bottom spacing or larger. | computed margin and padding plus the parent's `gap` |
 | Grouping | default | Separation between groups is 2x or more the separation among items of one group. | computed `gap` and sibling margins |
 | Measure | floor | Body lines run 65-75 characters on desktop and no fewer than 45 on a phone. | rendered lines at 1440 px and 390 px |
+| Korean (Hangul) copy | floor | Give body lines at least 1.35 times the font size. Keep words together in headings and labels (`word-break: keep-all`) and set `lang` to Korean on the page or passage. | computed `line-height` / `font-size` on body copy, computed `word-break` on headings and labels, and `:lang(ko)` on each sample |
 | Display size | default | Display heading at most 6rem, unless the chosen route defines a larger display scale. | computed `font-size` |
 | Tracking | default | `letter-spacing` no tighter than -0.04em, unless the route sets tighter display tracking. Large type usually reads best between -0.02em and -0.03em; body text stays at 0. | computed `letter-spacing` divided by `font-size` |
+| State stability | floor | Hovering or focusing a control never changes its layout box or shifts neighbours (`hover-layout-shift`): reserve border width at rest (`transparent`) and change only color, shadow, outline, or `transform`; never change padding, margin, font-weight, font-size, or letter-spacing on hover/focus. | `:hover` / `:focus` / `:focus-visible` computed geometry vs. rest |
 
 Check these with real production copy at every width you capture. Fix any overflow, and fix any heading that wraps onto 4 lines.
 
