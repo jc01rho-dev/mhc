@@ -4,6 +4,8 @@ use maho_ext_api::{
     ExtensionFailure, ExtensionHandlerOptions,
 };
 use std::sync::Arc;
+/// One background attach's outcome, published once it settles (`None` while still running).
+type AttachRx = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
 pub fn register_mcp_lifecycle(
     api: &mut ExtensionApi,
     registry: Arc<HostMcpRegistry>,
@@ -43,6 +45,10 @@ pub fn register_mcp_lifecycle_with_tool_search(
     );
     let command_events = publish_events.clone();
     let pending_service = service.clone();
+    // upstream `registerMcpCommands(pi, service, () => attachPromise)`: the `/mcp` commands wait for
+    // the session_start attach, which runs in the background.
+    let latest_attach: Arc<std::sync::Mutex<Option<AttachRx>>> = Arc::default();
+    let pending_latest = latest_attach.clone();
     let entry_api = Arc::new(ExtensionApi::new(
         api.registered.clone(),
         api.profile.clone(),
@@ -59,7 +65,15 @@ pub fn register_mcp_lifecycle_with_tool_search(
             service: service.clone(),
             pending_attach: Arc::new(move || {
                 let service = pending_service.clone();
+                let attach = pending_latest
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 Box::pin(async move {
+                    if let Some(rx) = attach {
+                        // A failed attach is reported by session_start and the next turn.
+                        let _settled = wait_for_attach(rx).await;
+                    }
                     let (deferred, deferred_reg) = {
                         let service = service.lock().await;
                         (service.deferred_attach(), service.deferred_registration())
@@ -100,6 +114,10 @@ pub fn register_mcp_lifecycle_with_tool_search(
     // or replacement invalidation) aborts it so the old runtime's work stops with the runtime.
     let attach_publisher: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>> = Arc::default();
     let start_publisher = attach_publisher.clone();
+    // The detached session_start attach task. Only session shutdown aborts it: a turn's bounded
+    // wait timing out, or a dropped/aborted turn, never ends the attach (upstream's unawaited work).
+    let attach_task: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>> = Arc::default();
+    let start_tasks = attach_task.clone();
     // The prompt re-registration watcher outlives `session_start` too; shutdown aborts it the same way.
     let prompt_watcher: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>> = Arc::default();
     let start_prompt_watcher = prompt_watcher.clone();
@@ -199,6 +217,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
             ..Default::default()
         },
     );
+    let start_latest = latest_attach.clone();
     api.on(
         EventKind::SessionStart,
         Arc::new(move |event, ctx| {
@@ -217,87 +236,71 @@ pub fn register_mcp_lifecycle_with_tool_search(
             // than moved out of the `Fn` closure (which could only be consumed once).
             let start_prompt_api = start_prompt_api.clone();
             let start_prompt_registered = start_prompt_registered.clone();
-            Box::pin(async move {
-                let env = std::env::vars().collect();
-                let mut service = service_handle.lock().await;
-                service.set_elicitation_ui(if ctx.has_ui {
-                    Some(ctx.ui.clone())
-                } else {
-                    None
-                });
-                service.set_session_mode(ctx.mode);
-                // Upstream `sessionManager: binding.context.sessionManager`: tools registered for
-                // this binding serve only calls from this session.
-                service
-                    .session_binding()
-                    .bind_session(ctx.session_manager.session_id());
-                // Bind the registration seam once; `attach_session` registers through it
-                // (upstream `attachSession`) and the deferred startup connects re-use it.
-                service.set_policy_notice_event(Arc::new({
-                    let events = events.clone();
-                    move |notice| {
-                        // Notices from a connect that outlived a reload are dropped with the runtime.
-                        let _stale = events.try_emit("security_notice", &notice);
-                    }
-                }));
-                service.bind_self(Arc::downgrade(&service_handle));
-                service.bind_registration(registrar, tool_search);
-                service
-                    .attach_session(
-                        &ctx.cwd,
-                        &ctx.agent_dir,
-                        &env,
-                        ctx.is_project_trusted(),
-                        &ctx.registered_mcp_servers,
-                    )
-                    .await
-                    .map_err(|error| ExtensionFailure::new(error.to_string()))?;
-                // Upstream `bindMcpMrtrPresentation(pi, ctx.ui)` after attach: the binding's MRTR presentation.
-                service.bind_mcp_mrtr_presentation(&ctx.ui);
-                *start_binding
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(service.session_binding());
-                // index.ts `attach`: `refreshMcpInstructionsForSession(service)` once the attach settles.
-                service
-                    .refresh_mcp_instructions(Some(ctx.session_manager.session_id()))
-                    .await;
-                // Upstream `promptCommands.register()` after attach, then a re-register on every later catalog
-                // generation (`onMcpRegistrationChanged`): a prompt that arrives in a later generation still
-                // becomes a command (senpi#7249). The commands read the service's published prompt snapshot at
-                // invocation time, so they always use the prompt the server offers now.
-                let prompt_live = service.prompt_servers_access();
-                let mut prompt_changes = service.on_registration_changed();
-                let session_prompt_api = start_prompt_api.clone();
-                let session_prompt_registered = start_prompt_registered.clone();
-                drop(service);
-                if let Ok(mut prompt_api) = session_prompt_api.lock() {
-                    let mut registered = session_prompt_registered
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let servers = prompt_live
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
-                    let _ = crate::prompts::register_mcp_prompt_commands(
-                        &mut prompt_api,
-                        &servers,
-                        &mut registered,
-                        &prompt_live,
-                    );
-                }
-                let prompt_watcher_task = tokio::spawn(async move {
-                    // `subscribe()` marks the generation this attach published as seen, so this fires only for a
-                    // catalog generation that completed later (startup race, list_changed).
-                    while prompt_changes.changed().await.is_ok() {
-                        // A reload invalidates this runtime while a registration may still fire: `register_command`
-                        // panics on a stale runtime, so a generation that arrives after invalidation is dropped.
-                        let Ok(mut prompt_api) = session_prompt_api.lock() else {
-                            return;
-                        };
-                        if prompt_api.runtime.assert_active().is_err() {
-                            return;
+            let latest = start_latest.clone();
+            let attach_tasks = start_tasks.clone();
+            // index.ts `void work`: first paint does not wait for the attach; prompt preparation
+            // (BeforeAgentStart) and the `/mcp` commands wait for its outcome instead.
+            let (attach_tx, attach_rx) = tokio::sync::watch::channel(None);
+            *latest
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(attach_rx);
+            let task_ctx = ctx.clone();
+            let attach_task_handle = tokio::spawn(async move {
+                let outcome: Result<(), ExtensionFailure> = async move {
+                    let env = std::env::vars().collect();
+                    let mut service = service_handle.lock().await;
+                    service.set_elicitation_ui(if ctx.has_ui {
+                        Some(ctx.ui.clone())
+                    } else {
+                        None
+                    });
+                    service.set_session_mode(ctx.mode);
+                    // Upstream `sessionManager: binding.context.sessionManager`: tools registered for
+                    // this binding serve only calls from this session.
+                    service
+                        .session_binding()
+                        .bind_session(ctx.session_manager.session_id());
+                    // Bind the registration seam once; `attach_session` registers through it
+                    // (upstream `attachSession`) and the deferred startup connects re-use it.
+                    service.set_policy_notice_event(Arc::new({
+                        let events = events.clone();
+                        move |notice| {
+                            // Notices from a connect that outlived a reload are dropped with the runtime.
+                            let _stale = events.try_emit("security_notice", &notice);
                         }
+                    }));
+                    service.bind_self(Arc::downgrade(&service_handle));
+                    service.bind_registration(registrar, tool_search);
+                    service
+                        .attach_session(
+                            &ctx.cwd,
+                            &ctx.agent_dir,
+                            &env,
+                            ctx.is_project_trusted(),
+                            &ctx.registered_mcp_servers,
+                        )
+                        .await
+                        .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                    // Upstream `bindMcpMrtrPresentation(pi, ctx.ui)` after attach: the binding's MRTR presentation.
+                    service.bind_mcp_mrtr_presentation(&ctx.ui);
+                    *start_binding
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(service.session_binding());
+                    // index.ts `attach`: `refreshMcpInstructionsForSession(service)` once the attach settles.
+                    service
+                        .refresh_mcp_instructions(Some(ctx.session_manager.session_id()))
+                        .await;
+                    // Upstream `promptCommands.register()` after attach, then a re-register on every later catalog
+                    // generation (`onMcpRegistrationChanged`): a prompt that arrives in a later generation still
+                    // becomes a command (senpi#7249). The commands read the service's published prompt snapshot at
+                    // invocation time, so they always use the prompt the server offers now.
+                    let prompt_live = service.prompt_servers_access();
+                    let mut prompt_changes = service.on_registration_changed();
+                    let session_prompt_api = start_prompt_api.clone();
+                    let session_prompt_registered = start_prompt_registered.clone();
+                    drop(service);
+                    if let Ok(mut prompt_api) = session_prompt_api.lock() {
                         let mut registered = session_prompt_registered
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -312,46 +315,95 @@ pub fn register_mcp_lifecycle_with_tool_search(
                             &prompt_live,
                         );
                     }
-                });
-                // Attach no longer completes inside session_start, so publish the session-owned snapshot on
-                // the bound runner bus once the deferred startup connect settles (pinned
-                // `onWireStatusChanged`); later changes publish via the reconnect/command paths.
-                let publish_service = service_handle.clone();
-                let publisher = tokio::spawn(async move {
-                    // PERF-DIVERGENCE(senpi mcp index.ts): upstream awaits attach settle without any lock; this port wrapped the wait in the service Mutex guard, blocking other lockers up to 5s. Now the guard is dropped before awaiting. Output is identical.
-                    let (deferred, deferred_reg) = {
+                    let prompt_watcher_task = tokio::spawn(async move {
+                        // `subscribe()` marks the generation this attach published as seen, so this fires only for a
+                        // catalog generation that completed later (startup race, list_changed).
+                        while prompt_changes.changed().await.is_ok() {
+                            // A reload invalidates this runtime while a registration may still fire: `register_command`
+                            // panics on a stale runtime, so a generation that arrives after invalidation is dropped.
+                            let Ok(mut prompt_api) = session_prompt_api.lock() else {
+                                return;
+                            };
+                            if prompt_api.runtime.assert_active().is_err() {
+                                return;
+                            }
+                            let mut registered = session_prompt_registered
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let servers = prompt_live
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone();
+                            let _ = crate::prompts::register_mcp_prompt_commands(
+                                &mut prompt_api,
+                                &servers,
+                                &mut registered,
+                                &prompt_live,
+                            );
+                        }
+                    });
+                    // Attach no longer completes inside session_start, so publish the session-owned snapshot on
+                    // the bound runner bus once the deferred startup connect settles (pinned
+                    // `onWireStatusChanged`); later changes publish via the reconnect/command paths.
+                    let publish_service = service_handle.clone();
+                    let publisher = tokio::spawn(async move {
+                        // PERF-DIVERGENCE(senpi mcp index.ts): upstream awaits attach settle without any lock; this port wrapped the wait in the service Mutex guard, blocking other lockers up to 5s. Now the guard is dropped before awaiting. Output is identical.
+                        let (deferred, deferred_reg) = {
+                            let service = publish_service.lock().await;
+                            (service.deferred_attach(), service.deferred_registration())
+                        };
+                        let timeout = std::time::Duration::from_millis(
+                            crate::startup_race::MCP_ATTACH_SETTLE_TIMEOUT_MS,
+                        );
+                        deferred.wait(timeout).await;
+                        deferred_reg.wait(timeout).await;
                         let service = publish_service.lock().await;
-                        (service.deferred_attach(), service.deferred_registration())
-                    };
-                    let timeout = std::time::Duration::from_millis(
-                        crate::startup_race::MCP_ATTACH_SETTLE_TIMEOUT_MS,
-                    );
-                    deferred.wait(timeout).await;
-                    deferred_reg.wait(timeout).await;
-                    let service = publish_service.lock().await;
-                    let snapshot = service.wire_status_snapshot().await;
-                    // Dropped by design when the runtime went stale before the attach settled.
-                    let _stale = publish_wire_status(&events, &snapshot);
-                });
-                if let Some(previous) = attach_publisher
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .replace(publisher.abort_handle())
-                {
-                    previous.abort();
+                        let snapshot = service.wire_status_snapshot().await;
+                        // Dropped by design when the runtime went stale before the attach settled.
+                        let _stale = publish_wire_status(&events, &snapshot);
+                    });
+                    if let Some(previous) = attach_publisher
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .replace(publisher.abort_handle())
+                    {
+                        previous.abort();
+                    }
+                    if let Some(previous) = prompt_watcher_handle
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .replace(prompt_watcher_task.abort_handle())
+                    {
+                        previous.abort();
+                    }
+                    Ok(())
                 }
-                if let Some(previous) = prompt_watcher_handle
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .replace(prompt_watcher_task.abort_handle())
-                {
-                    previous.abort();
-                }
-                Ok(EventResult::None)
-            })
+                .await;
+                let result = match outcome {
+                    Ok(()) => Ok(()),
+                    Err(failure) => {
+                        report_mcp_lifecycle_error(
+                            &task_ctx.agent_dir,
+                            "mcp.session_start",
+                            &failure.message,
+                        );
+                        Err(failure.message)
+                    }
+                };
+                attach_tx.send_replace(Some(result));
+            });
+            if let Some(previous) = attach_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(attach_task_handle.abort_handle())
+            {
+                previous.abort();
+            }
+            Box::pin(async { Ok(EventResult::None) })
         }),
     );
     let shutdown = service.clone();
+    let shutdown_attach_tasks = attach_task.clone();
     // A finished session's reveal state goes with it (upstream's `WeakMap<object, state>` entry dies with the
     // session object); otherwise a long-lived runtime keeps every session's skills, and a reused id would
     // inherit a loaded mark whose tools this session's registration hid again.
@@ -377,6 +429,15 @@ pub fn register_mcp_lifecycle_with_tool_search(
             {
                 watcher.abort();
             }
+            // The detached session_start attach is aborted only by shutdown; a turn wait timing out
+            // or a dropped turn never aborts it.
+            if let Some(task) = shutdown_attach_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                task.abort();
+            }
             // A late connect's catalog refresh or registration holds the service lock across a
             // server round trip; the dispose below would otherwise queue behind it.
             background_cancel.cancel_all();
@@ -401,6 +462,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
     let before_events = publish_events.clone();
     let before_reveal = skill_reveal.clone();
     let before_instructions = mcp_instructions;
+    let before_latest = latest_attach.clone();
     api.on(
         EventKind::BeforeAgentStart,
         Arc::new(move |event, ctx| {
@@ -408,6 +470,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
             let events = before_events.clone();
             let reveal = before_reveal.clone();
             let instructions = before_instructions.clone();
+            let latest = before_latest.clone();
             Box::pin(async move {
                 let ExtensionEvent::BeforeAgentStart(event) = event else {
                     return Ok(EventResult::None);
@@ -416,6 +479,28 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 // backgrounded: their deferred registration publishes the tools for the next provider
                 // request and their instructions join the next turn's prompt.
                 let session_id = ctx.session_manager.session_id().to_owned();
+                // The session_start attach runs in the background; wait for its outcome. The wait is
+                // bounded like the fork's deferred waits. A timeout or failure is propagated here; the
+                // detached attach task keeps running (only session shutdown aborts it), so a later turn
+                // awaits the same outcome instead of the turn re-attaching.
+                let attach_rx = latest
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(rx) = attach_rx {
+                    let outcome: Result<(), String> = match tokio::time::timeout(
+                        std::time::Duration::from_millis(
+                            crate::startup_race::MCP_ATTACH_SETTLE_TIMEOUT_MS,
+                        ),
+                        wait_for_attach(rx),
+                    )
+                    .await
+                    {
+                        Ok(inner) => inner,
+                        Err(_) => Err("MCP attach timed out".to_string()),
+                    };
+                    outcome.map_err(ExtensionFailure::new)?;
+                }
                 if !event.preview && !event.system_prompt_options.skills.is_empty() {
                     let skills = event
                         .system_prompt_options
@@ -508,6 +593,27 @@ pub fn register_mcp_lifecycle_with_tool_search(
         }),
     );
     service
+}
+/// The outcome of one background attach, once it settles. An attach task aborted by shutdown (its
+/// sender dropped) reports that it ended without a result.
+async fn wait_for_attach(mut attach: AttachRx) -> Result<(), String> {
+    loop {
+        if let Some(result) = attach.borrow().clone() {
+            return result;
+        }
+        if attach.changed().await.is_err() {
+            return Err("MCP attach task ended without a result".to_string());
+        }
+    }
+}
+/// upstream `wrapAsync("mcp.session_start", ...)` / `reportMcpAsyncError`: a lifecycle failure is
+/// written to the MCP service log and a diagnostic, never returned to fail the session dispatch.
+fn report_mcp_lifecycle_error(agent_dir: &std::path::Path, scope: &str, message: &str) {
+    let data = serde_json::json!({ "name": "Error", "message": message });
+    if let Ok(mut logger) = crate::log::McpLogger::new("service", agent_dir, None) {
+        let _ = logger.log("error", scope, Some(&data), None);
+    }
+    maho_ext_api::diagnostic(&format!("MCP {scope}: {message}"));
 }
 fn publish_skill_warnings(events: &maho_ext_api::EventBus, warnings: &[String]) {
     for warning in warnings {
