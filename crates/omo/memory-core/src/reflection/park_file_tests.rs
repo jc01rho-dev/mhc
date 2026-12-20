@@ -151,8 +151,8 @@ fn all_entries_dropped_no_changes_leaves_prior_park_state_unchanged() {
             "run-2",
             ReflectionOutcome::NoChanges,
             None,
-            "2026-09-15T06:01:00.000Z",
             true,
+            "2026-09-15T06:01:00.000Z",
         )
         .unwrap();
     assert_eq!(kept.state, before);
@@ -163,8 +163,8 @@ fn all_entries_dropped_no_changes_leaves_prior_park_state_unchanged() {
             "run-3",
             ReflectionOutcome::NoChanges,
             None,
-            "2026-09-15T06:02:00.000Z",
             false,
+            "2026-09-15T06:02:00.000Z",
         )
         .unwrap();
     assert_eq!(cleared.state, ReflectionParkState::default());

@@ -398,12 +398,11 @@ mod tests {
                 &self,
                 run_id: &str,
                 outcome: memory_core::reflection::ReflectionOutcome,
-                all_entries_dropped: bool,
             ) -> Result<memory_core::reflection::CompletionResult, String> {
                 self.all_dropped
                     .lock()
                     .unwrap()
-                    .push((run_id.to_owned(), all_entries_dropped));
+                    .push((run_id.to_owned(), true));
                 Ok(memory_core::reflection::CompletionResult {
                     outcome,
                     launch: None,
@@ -416,29 +415,25 @@ mod tests {
             safe_slug: "agent".into(),
             paths: memory_core::identity::layout::build_identity_paths(root.path(), "agent"),
         };
-        // Seed prior failure streak of 2.
-        let _ = record_reflection_health_outcome(
-            &identity.paths.reflection,
-            &crate::worker::health::ReflectionHealthOutcomeInput {
-                run_id: "prior-1".into(),
-                outcome: "failed".into(),
-                reason: Some("spawn_failed".into()),
-                detail: None,
-                dropped_count: None,
-                finished_at: "2026-01-15T09:00:00.000Z".into(),
-            },
-        );
-        let _ = record_reflection_health_outcome(
-            &identity.paths.reflection,
-            &crate::worker::health::ReflectionHealthOutcomeInput {
-                run_id: "prior-2".into(),
-                outcome: "failed".into(),
-                reason: Some("spawn_failed".into()),
-                detail: None,
-                dropped_count: None,
-                finished_at: "2026-01-15T09:30:00.000Z".into(),
-            },
-        );
+        // Seed prior failure streak of 2 in completions.
+        let completions = identity.paths.reflection.join("completions");
+        std::fs::create_dir_all(&completions).unwrap();
+        for (id, at) in [
+            ("prior-1", "2026-01-15T09:00:00.000Z"),
+            ("prior-2", "2026-01-15T09:30:00.000Z"),
+        ] {
+            std::fs::write(
+                completions.join(format!("{id}.json")),
+                serde_json::to_vec(&serde_json::json!({
+                    "runId": id,
+                    "outcome": "failed",
+                    "reason": "spawn_failed",
+                    "finishedAt": at,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
         let value = serde_json::json!({"version":1,"runId":"run","kind":"reflection","trigger":"step-count","startedAt":"2026-01-15T10:00:00.000Z","hardDeadlineAt":100,"terminationGraceMs":5,"deadlineAt":105,"mergePolicy":"auto","worktreeDir":"/unused","worktreeBranch":"memory/run","baseSha":"sha","gitFilePath":"/unused/.git","gitFileSnapshot":"gitdir: unused","commonConfigPath":"/unused/config","commonConfigSnapshot":null,"category":"quick","conversationIds":["conversation"],"validatedChangedPaths":[]});
         write_run_json_atomic(&root.path().join("ledger.json"), &value, 0o600).unwrap();
         let ledger = parse_reservation_run_ledger(value).unwrap();
@@ -463,7 +458,7 @@ mod tests {
                 detail: Some("dropped 2 entries".into()),
                 integration_sha: None,
                 dropped_count: Some(2),
-                drop_reason: Some("secret_detected".into()),
+                drop_reason: Some("secret_like_content".into()),
                 recovered_from_worktree: false,
             },
         )
@@ -474,12 +469,13 @@ mod tests {
         );
         let completion = result.completion.unwrap();
         assert_eq!(completion.dropped_count, Some(2));
-        assert_eq!(completion.drop_reason.as_deref(), Some("secret_detected"));
-        assert_eq!(completion.consecutive_failures, Some(2.0));
-        let health =
-            crate::worker::health::read_reflection_health_state(&identity.paths.reflection)
-                .unwrap();
-        assert_eq!(health.streak, 2.0);
-        assert_eq!(health.all_dropped_streak, 1.0);
+        assert_eq!(
+            completion.drop_reason.as_deref(),
+            Some("secret_like_content")
+        );
+        assert_eq!(completion.consecutive_failures, Some(2));
+        let health = read_reflection_health(&completions, 100, 1768471201000);
+        assert_eq!(health.streak, 2);
+        assert_eq!(health.all_dropped_streak, 1);
     }
 }
