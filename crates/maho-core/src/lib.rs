@@ -300,6 +300,7 @@ pub mod settings_retired_keys;
 pub mod skills_prompt;
 pub mod stale_extension_containment;
 pub mod startup_model_pick;
+pub mod todo_model_result;
 pub mod tool_result_user_words;
 pub mod turn_deadline;
 pub mod unknown_command;

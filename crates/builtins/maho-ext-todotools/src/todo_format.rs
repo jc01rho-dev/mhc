@@ -195,16 +195,45 @@ pub fn format_ask_now_next_header(phases: &[TodoPhase], ask: Option<&TodoAsk>) -
     let (ask, now, next) = describe_ask_now_next(phases, ask);
     format!("Ask: {ask}\nNow: {now}\nNext: {next}\n\n")
 }
+/// senpi `formatTodoSummaries`: the full summary, and the receipt a mutation sends the model in its
+/// place (the Ask/Now/Next header, the progress lines and a pointer to `todo view`).
+pub struct TodoSummaries {
+    pub full: String,
+    pub receipt: String,
+}
+pub fn format_todo_summaries(
+    phases: &[TodoPhase],
+    errors: &[String],
+    read_only: bool,
+    ask: Option<&TodoAsk>,
+) -> TodoSummaries {
+    let header = format_ask_now_next_header(phases, ask);
+    let (list, progress) = list_summary(phases, errors, read_only);
+    let full = format!("{header}{list}");
+    let receipt = match progress {
+        Some(progress) => format!("{header}{progress}\nUse todo view for the full list."),
+        None => full.clone(),
+    };
+    TodoSummaries { full, receipt }
+}
 pub fn format_summary(phases: &[TodoPhase], errors: &[String], read_only: bool) -> String {
+    list_summary(phases, errors, read_only).0
+}
+fn list_summary(
+    phases: &[TodoPhase],
+    errors: &[String],
+    read_only: bool,
+) -> (String, Option<String>) {
     let total = phases.iter().map(|p| p.tasks.len()).sum::<usize>();
     if total == 0 {
-        return if !errors.is_empty() {
+        let text = if !errors.is_empty() {
             format!("Errors: {}", errors.join("; "))
         } else if read_only {
             "Todo list is empty.".into()
         } else {
             "Todo list cleared.".into()
         };
+        return (text, None);
     }
     let remaining: Vec<_> = phases
         .iter()
@@ -235,6 +264,7 @@ pub fn format_summary(phases: &[TodoPhase], errors: &[String], read_only: bool) 
             }),
         );
     }
+    let progress_start = lines.len();
     lines.push(format!(
         "Overall: {}/{} done, {} open.",
         phases.iter().map(closed).sum::<usize>(),
@@ -255,6 +285,7 @@ pub fn format_summary(phases: &[TodoPhase], errors: &[String], read_only: bool) 
         current.tasks.len(),
         suffix
     ));
+    let progress = lines[progress_start..].join("\n");
     for p in phases {
         lines.push(format!("  {}:", p.name));
         for t in &p.tasks {
@@ -271,7 +302,7 @@ pub fn format_summary(phases: &[TodoPhase], errors: &[String], read_only: bool) 
             lines.push(format!("    - {checkbox} {}{tag}", t.content));
         }
     }
-    lines.join("\n")
+    (lines.join("\n"), Some(progress))
 }
 
 #[cfg(test)]

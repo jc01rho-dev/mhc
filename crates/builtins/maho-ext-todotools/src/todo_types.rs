@@ -67,6 +67,8 @@ pub struct TodoToolDetails {
     pub corrections: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed_tasks: Option<Vec<TodoCompletionTransition>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub todo_receipt: Option<maho_core::todo_model_result::TodoReceipt>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TodoStateSchema {

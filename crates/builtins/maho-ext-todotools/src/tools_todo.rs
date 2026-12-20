@@ -347,11 +347,7 @@ fn summary_with_header(
     read_only: bool,
     ask: Option<&crate::todo_types::TodoAsk>,
 ) -> String {
-    format!(
-        "{}{}",
-        crate::todo_format::format_ask_now_next_header(phases, ask),
-        crate::todo_format::format_summary(phases, errors, read_only)
-    )
+    crate::todo_format::format_todo_summaries(phases, errors, read_only, ask).full
 }
 pub fn plan_execution_with_ask(
     raw: &serde_json::Value,
@@ -420,16 +416,21 @@ pub fn plan_execution_with_ask_and_kind(
     let moment = (!read_only && handoff_cue)
         .then(|| crate::todo_format::handoff_moment_of(previous, &applied.phases, creates_list))
         .flatten();
-    let summary = format!(
-        "{}{}",
-        summary_with_header(&applied.phases, &[], read_only, ask),
-        crate::todo_format::format_handoff_cue_with_kind(moment, handoff_cue_kind)
-    );
-    let text = if corrections.is_empty() {
-        summary
+    let summaries = crate::todo_format::format_todo_summaries(&applied.phases, &[], read_only, ask);
+    let cue = crate::todo_format::format_handoff_cue_with_kind(moment, handoff_cue_kind);
+    let prefix = if corrections.is_empty() {
+        String::new()
     } else {
-        format!("{}\n\n{summary}", corrections.join("\n"))
+        format!("{}\n\n", corrections.join("\n"))
     };
+    let text = format!("{prefix}{}{cue}", summaries.full);
+    // History and rendering keep the full list; the model gets the receipt while `text` is intact.
+    let todo_receipt = (!read_only && summaries.full != summaries.receipt).then(|| {
+        maho_core::todo_model_result::todo_receipt(
+            &text,
+            format!("{prefix}{}{cue}", summaries.receipt),
+        )
+    });
     let next_ask = ask.cloned();
     Ok((
         text,
@@ -448,6 +449,7 @@ pub fn plan_execution_with_ask_and_kind(
             } else {
                 Some(completed)
             },
+            todo_receipt,
         },
     ))
 }
@@ -1361,6 +1363,101 @@ mod tests {
             previous[0].tasks[0].status,
             crate::todo_types::TodoStatus::InProgress
         );
+    }
+    /// senpi a7333a1bbd (todo-ask-now-next.test.ts): the provider request carries mutation receipts
+    /// while the history, a session replay and `todo view` keep the full list.
+    #[test]
+    fn sends_mutation_receipts_to_the_provider_while_keeping_full_todo_history_and_view() {
+        fn todo_texts(messages: &[serde_json::Value]) -> Vec<String> {
+            messages
+                .iter()
+                .filter(|message| message["role"] == "toolResult" && message["toolName"] == "todo")
+                .map(|message| {
+                    message["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect()
+        }
+        let items: Vec<String> = (0..64)
+            .map(|i| format!("Check fixture {i} with a distinct task label"))
+            .collect();
+        let mut calls = vec![serde_json::json!({"op": "init", "items": items})];
+        calls.extend(
+            items[..13]
+                .iter()
+                .map(|task| serde_json::json!({"op": "done", "task": task})),
+        );
+        calls.push(serde_json::json!({"op": "view"}));
+        let mut phases = Vec::new();
+        let mut history = Vec::new();
+        let mut messages =
+            vec![serde_json::json!({"role": "user", "content": "check fixtures", "timestamp": 0})];
+        for (index, call) in calls.iter().enumerate() {
+            let (text, details) =
+                plan_execution(call, &phases, crate::todo_types::TodoStorage::Session).unwrap();
+            phases = details.phases.clone();
+            let id = format!("call-{index}");
+            messages.push(serde_json::json!({
+                "role": "assistant",
+                "content": [{"type": "toolCall", "id": id, "name": "todo", "arguments": call}],
+                "stopReason": "toolUse",
+                "timestamp": index,
+            }));
+            messages.push(serde_json::json!({
+                "role": "toolResult",
+                "toolCallId": id,
+                "toolName": "todo",
+                "content": [{"type": "text", "text": text}],
+                "details": details,
+                "isError": false,
+                "timestamp": index,
+            }));
+            history.push(text);
+        }
+        let request = todo_texts(&maho_core::messages::convert_to_llm(&messages));
+        assert_eq!(history.len(), 15);
+        assert_eq!(request.len(), 15);
+        assert!(history.iter().all(|text| text.contains(&items[63])));
+        assert_eq!(request[14], history[14]);
+
+        let mut session = maho_core::session_manager::SessionManager::in_memory("/tmp", None, None);
+        for message in &messages {
+            session.append_message(message.clone());
+        }
+        let replay = maho_core::session_manager::build_session_context(
+            &session.entries(),
+            session.leaf_id(),
+        )
+        .messages;
+        assert_eq!(todo_texts(&replay), history);
+        assert_eq!(
+            todo_texts(&maho_core::messages::convert_to_llm(&replay)),
+            request
+        );
+
+        let last = replay
+            .iter()
+            .filter(|message| message["role"] == "toolResult")
+            .nth(13)
+            .unwrap()
+            .clone();
+        let mut edited = last.clone();
+        edited["content"] = serde_json::json!([{"type": "text", "text": "replacement"}]);
+        assert_eq!(
+            todo_texts(&maho_core::messages::convert_to_llm(&[edited])),
+            ["replacement"]
+        );
+        let mut failed = last;
+        failed["isError"] = serde_json::json!(true);
+        assert_eq!(
+            todo_texts(&maho_core::messages::convert_to_llm(&[failed])),
+            [history[13].clone()]
+        );
+        assert!(request[..14].iter().all(|text| !text.contains(&items[63])));
+        assert!(request[13].contains(&format!("Now: {}", items[13])));
+        assert!(request[13].contains("Overall: 13/64 done"));
     }
     #[test]
     fn planned_view_keeps_current_state() {

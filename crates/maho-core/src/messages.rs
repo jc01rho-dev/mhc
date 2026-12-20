@@ -248,6 +248,9 @@ pub fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
                     user_message(vec![text_block(text)], timestamp),
                 ));
             }
+            "toolResult" => {
+                converted.push(crate::todo_model_result::project_todo_result(message));
+            }
             _ => converted.push(message.clone()),
         }
     }
