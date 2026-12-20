@@ -209,8 +209,8 @@ pub fn follow_running_session(
                 claims.claim(key, entry.attachments > 0);
             }
         }
-        *entry.reservation_key = current_key;
-        *entry.session_path = current_path;
+        *entry.reservation_key = current_key.clone();
+        *entry.session_path = current_path.clone();
     }
     if let (Some(path), Some(key)) = (&current_path, &current_key) {
         *entry.session_file_key = Some(SessionFileKey {

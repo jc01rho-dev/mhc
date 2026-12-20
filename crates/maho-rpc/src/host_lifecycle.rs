@@ -398,7 +398,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         _ => None,
     };
     #[cfg(unix)]
-    let mut child = {
+    let child = {
         // The presenter channel rides the shell's stdout slot: the target's stdout is /dev/null either way.
         let mut command = match &presenter {
             Some((_, channel)) => {

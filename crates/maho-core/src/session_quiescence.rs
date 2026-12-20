@@ -206,7 +206,6 @@ pub fn session_quiescence(
         SessionLifecycleState::Done
         | SessionLifecycleState::Failed
         | SessionLifecycleState::Cancelled => {}
-        _ => add("session_work".to_owned()),
     }
 
     let quiet = blockers.is_empty();

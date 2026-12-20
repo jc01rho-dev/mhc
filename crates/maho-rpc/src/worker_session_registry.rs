@@ -654,6 +654,28 @@ impl WorkerSessionRegistry {
             .await
             .map_err(|error| self.open_error(handle, &error))?;
         let mut state = lock(&self.state);
+        let snapshot_id = snapshot.state["sessionId"].as_str().map(str::to_owned);
+        let conflict = match state.entries.get(handle) {
+            Some(entry) if entry.close.state == RpcSessionState::Opening => {
+                snapshot_id.as_deref().is_some_and(|id| {
+                    entry.durable_session_id.as_deref() != Some(id)
+                        && state.entries.iter().any(|(other_handle, other)| {
+                            other_handle != handle
+                                && other.close.state
+                                    != crate::session_registry::RpcSessionState::Closed
+                                && other.durable_session_id.as_deref() == Some(id)
+                        })
+                })
+            }
+            _ => false,
+        };
+        if conflict {
+            return Err(crate::session_registry::RpcSessionRegistryError::new(
+                "session_id_in_use",
+                None,
+                None,
+            ));
+        }
         let entry = state
             .entries
             .get_mut(handle)
@@ -668,23 +690,6 @@ impl WorkerSessionRegistry {
                 |failure| RpcSessionRegistryError::new("open_failed", Some(&failure), None),
             ));
         };
-        let snapshot_id = snapshot.state["sessionId"].as_str().map(str::to_owned);
-        if let Some(id) = &snapshot_id
-            && entry.durable_session_id.as_deref() != Some(id.as_str())
-        {
-            let conflict = state.entries.iter().any(|(other_handle, other)| {
-                other_handle != handle
-                    && other.close.state != crate::session_registry::RpcSessionState::Closed
-                    && other.durable_session_id.as_deref() == Some(id.as_str())
-            });
-            if conflict {
-                return Err(crate::session_registry::RpcSessionRegistryError::new(
-                    "session_id_in_use",
-                    None,
-                    None,
-                ));
-            }
-        }
         entry.durable_session_id = snapshot_id;
         if let Some(cwd) = snapshot.state["cwd"].as_str() {
             entry.cwd = cwd.to_owned();

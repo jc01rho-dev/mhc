@@ -4816,6 +4816,7 @@ impl HostCore {
                     .status
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let hub = &mut *hub;
                 hub.stream.prepare_open(&hub.source, &handle);
             }
             self.publish_status(&handle, "open", "client", false).await;
@@ -5080,6 +5081,7 @@ impl HostCore {
                         .status
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let hub = &mut *hub;
                     hub.stream.prepare_open(&hub.source, &handle);
                 }
                 self.publish_status(&handle, "open", "client", false).await;

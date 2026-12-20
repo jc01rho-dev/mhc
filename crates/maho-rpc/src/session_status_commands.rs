@@ -71,7 +71,9 @@ pub fn answer_subscribe_sessions(
             },
         );
     };
-    let full = || stream.connection_size(connection_id) >= MAX_SUBSCRIPTIONS_PER_CONNECTION;
+    let full = |stream: &crate::session_status_stream::SessionStatusStream| {
+        stream.connection_size(connection_id) >= MAX_SUBSCRIPTIONS_PER_CONNECTION
+    };
     let limit = || {
         refused(
             RPC_ERROR_SUBSCRIPTION_LIMIT,
@@ -83,7 +85,7 @@ pub fn answer_subscribe_sessions(
             },
         )
     };
-    if full() {
+    if full(&stream) {
         return limit();
     }
     let options = match crate::session_status_subscriptions::parse_subscription(command) {
@@ -99,7 +101,7 @@ pub fn answer_subscribe_sessions(
         }
     };
     stream.prepare_snapshot(source, &options);
-    if full() {
+    if full(&stream) {
         return limit();
     }
     let subscribed = stream.subscribe(source, delivery, connection_id, options);

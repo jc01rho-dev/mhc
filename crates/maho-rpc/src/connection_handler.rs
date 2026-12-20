@@ -795,11 +795,25 @@ pub fn build_rpc_session_state_with_dialogs(
         .get("lifecycle")
         .cloned()
         .unwrap_or(serde_json::Value::Null);
-    let Ok(lifecycle) = serde_json::from_value::<
-        maho_core::session_lifecycle_types::SessionLifecycle,
-    >(lifecycle_value) else {
-        return state;
-    };
+    if let Some(quiescence) =
+        session_quiescence_value(session, &lifecycle_value, 0, pending_dialogs.len())
+    {
+        state["quiescence"] = quiescence;
+    }
+    state
+}
+/// senpi `sessionQuiescence(state, live)` over the live session: the snapshot's quiescence facts with the
+/// question and dialog counts the state carries (senpi#8849, 3124d9ba5c).
+pub(crate) fn session_quiescence_value(
+    session: &AgentSession,
+    lifecycle_value: &serde_json::Value,
+    pending_questions: usize,
+    pending_dialogs: usize,
+) -> Option<serde_json::Value> {
+    let lifecycle = serde_json::from_value::<maho_core::session_lifecycle_types::SessionLifecycle>(
+        lifecycle_value.clone(),
+    )
+    .ok()?;
     let holds: Vec<String> = session
         .holds()
         .iter()
@@ -816,8 +830,8 @@ pub fn build_rpc_session_state_with_dialogs(
         run_paused: session.run_paused(),
         pending_message_count: session.pending_message_count(),
         paused_held_input_count: session.paused_held_input_count(),
-        pending_questions: 0,
-        pending_dialogs: pending_dialogs.len(),
+        pending_questions,
+        pending_dialogs,
         retry_wait_until: session.retry_wait().map(|wait| wait.until.clone()),
         engine_turn_cap: session.engine_turn_cap().is_some(),
         blocked_by_history: session.blocked_by_history().is_some(),
@@ -829,10 +843,7 @@ pub fn build_rpc_session_state_with_dialogs(
         retrying: session.is_retrying(),
     };
     let quiescence = maho_core::session_quiescence::session_quiescence(&facts, &live);
-    if let Ok(value) = serde_json::to_value(quiescence) {
-        state["quiescence"] = value;
-    }
-    state
+    serde_json::to_value(quiescence).ok()
 }
 /// The classic `get_protocol_info` capabilities that precede the tool-runtime and negotiated ones (senpi
 /// connection-handler.ts), `entries_tail` last.
@@ -3720,17 +3731,29 @@ impl RpcConnectionHandler {
         {
             // senpi `pendingDialogs`: every binding of this session still holds its dialogs open here, so a
             // dialog raised before this connection attached (senpi#6535) is listed too.
-            record["data"]["pendingDialogs"] =
-                crate::session_extension_ui_requests::session_pending_dialogs(
-                    &self.session.session_id(),
-                )
-                .into();
-            record["data"]["pendingQuestions"] = self
+            let pending_dialogs = crate::session_extension_ui_requests::session_pending_dialogs(
+                &self.session.session_id(),
+            );
+            let pending_questions = self
                 .questions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pending_questions(now_ms() as u64)
-                .into();
+                .pending_questions(now_ms() as u64);
+            // senpi 3124d9ba5c builds quiescence from a state that already carries these live counts.
+            let lifecycle_value = record["data"]
+                .get("lifecycle")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            if let Some(quiescence) = session_quiescence_value(
+                &self.session,
+                &lifecycle_value,
+                pending_questions.len(),
+                pending_dialogs.len(),
+            ) {
+                record["data"]["quiescence"] = quiescence;
+            }
+            record["data"]["pendingDialogs"] = pending_dialogs.into();
+            record["data"]["pendingQuestions"] = pending_questions.into();
             return crate::jsonl::serialize_json_line(&record).map(Some);
         }
         if kind == Some("get_protocol_info")

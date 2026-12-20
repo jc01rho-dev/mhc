@@ -17,10 +17,11 @@ const MIN_AGE_MS: u64 = 60_000;
 /// be removed.
 pub fn reap_orphaned_internal_host_dirs(host_dirs: &[&Path]) {
     let mut served: Option<Vec<String>> = None;
+    let base_roots = internal_host_dir_roots();
     let roots = host_dirs
         .iter()
         .copied()
-        .chain(internal_host_dir_roots().iter().map(PathBuf::as_path));
+        .chain(base_roots.iter().map(PathBuf::as_path));
     for root in roots {
         reap_orphaned_internal_host_dirs_in_served(root, now_ms(), &owner_is_gone, &mut served);
     }
