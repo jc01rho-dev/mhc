@@ -155,6 +155,46 @@ pub fn downgrade_unsupported_images(
         .collect()
 }
 
+/// Tool results can carry an already-prefixed `data:<mime>;base64,...` payload even though
+/// `ImageContent.data` is raw base64. Strip only the canonical prefix for the declared MIME
+/// type so serializers never add a second prefix; leave raw and arbitrary payloads untouched.
+/// Port of senpi `normalizeToolResultImageData` (a6309f70e8).
+fn normalize_tool_result_image_data(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .map(|message| {
+            let Message::ToolResult(result) = message else {
+                return message.clone();
+            };
+            let mut changed = false;
+            let content = result
+                .content
+                .iter()
+                .map(|block| {
+                    let ContentBlock::Image(image) = block else {
+                        return block.clone();
+                    };
+                    let prefix = format!("data:{};base64,", image.mime_type);
+                    let Some(data) = image.data.strip_prefix(&prefix) else {
+                        return block.clone();
+                    };
+                    changed = true;
+                    ContentBlock::Image(crate::types::ImageContent {
+                        data: data.to_owned(),
+                        ..image.clone()
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !changed {
+                return message.clone();
+            }
+            let mut result = result.clone();
+            result.content = content;
+            Message::ToolResult(result)
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TransformMessagesOptions {
     pub preserve_thinking: Option<bool>,
@@ -171,10 +211,14 @@ pub fn transform_messages(
     normalize_tool_call_id: Option<ToolCallIdNormalizer<'_>>,
     options: &TransformMessagesOptions,
 ) -> Vec<Message> {
+    let normalized_messages = normalize_tool_result_image_data(messages);
     let mut tool_call_id_map: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
-    let image_aware_messages =
-        downgrade_unsupported_images(messages, model, &ImageDowngradeOptions::default());
+    let image_aware_messages = downgrade_unsupported_images(
+        &normalized_messages,
+        model,
+        &ImageDowngradeOptions::default(),
+    );
     let preserve_thinking = options.preserve_thinking.unwrap_or(true);
     let preserve_text_signatures = options.preserve_text_signatures.unwrap_or(false);
     let preserve_unsigned_thinking = options.preserve_unsigned_thinking.unwrap_or(false);
