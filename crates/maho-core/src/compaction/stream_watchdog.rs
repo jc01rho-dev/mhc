@@ -57,8 +57,9 @@ impl std::error::Error for StreamDurationBudgetError {}
 /// senpi DEFAULT_SUMMARIZATION_IDLE_TIMEOUT_MS.
 pub const DEFAULT_SUMMARIZATION_IDLE_TIMEOUT_MS: i64 = 300_000;
 
-/// senpi DEFAULT_SUMMARIZATION_MAX_DURATION_MS.
-pub const DEFAULT_SUMMARIZATION_MAX_DURATION_MS: i64 = 300_000;
+/// Deliberately above senpi's 120s and above the 300s idle timeout, so a stalled stream reports
+/// idle, not duration budget (owner, 2026-12-20: default 330s, at most 10 min).
+pub const DEFAULT_SUMMARIZATION_MAX_DURATION_MS: i64 = 330_000;
 
 /// senpi SUMMARIZATION_MAX_DURATION_PER_TOKEN_MS.
 pub const SUMMARIZATION_MAX_DURATION_PER_TOKEN_MS: f64 = 2.0;
@@ -355,9 +356,9 @@ mod tests {
 
     #[test]
     fn the_attempt_budget_keeps_the_five_minute_floor_and_the_ten_minute_cap() {
-        assert_eq!(summarization_max_duration_ms(0.0, None), 300_000.0);
-        assert_eq!(summarization_max_duration_ms(50_000.0, None), 300_000.0);
-        assert_eq!(summarization_max_duration_ms(100_000.0, None), 300_000.0);
+        assert_eq!(summarization_max_duration_ms(0.0, None), 330_000.0);
+        assert_eq!(summarization_max_duration_ms(50_000.0, None), 330_000.0);
+        assert_eq!(summarization_max_duration_ms(100_000.0, None), 330_000.0);
         assert_eq!(summarization_max_duration_ms(200_000.0, None), 400_000.0);
         assert_eq!(summarization_max_duration_ms(2_000_000.0, None), 600_000.0);
     }
@@ -376,10 +377,10 @@ mod tests {
             summarization_max_duration_ms(0.0, Some(9_000_000.0)),
             600_000.0
         );
-        assert_eq!(summarization_max_duration_ms(0.0, Some(0.0)), 300_000.0);
+        assert_eq!(summarization_max_duration_ms(0.0, Some(0.0)), 330_000.0);
         assert_eq!(
             summarization_max_duration_ms(0.0, Some(f64::INFINITY)),
-            300_000.0
+            330_000.0
         );
     }
 
