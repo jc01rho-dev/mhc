@@ -181,18 +181,14 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
 }
 
 /// Mapping of one category definition (§5.4): `models` first entry + rest, else `model` +
-/// `fallback_models`; reasoning from the selected entry, then `reasoning`, then legacy
-/// `reasoningEffort`/`variant`.
-fn category_input(fields: &Value) -> (Option<String>, Vec<String>, Option<String>) {
+/// `fallback_models`. Reasoning comes from the selected entry ([`entry_reasonings`]), then the
+/// category's `reasoning`, then legacy `reasoningEffort`/`variant`.
+fn category_input(fields: &Value) -> (Option<String>, Vec<String>) {
     let entries = fields.get("models").and_then(Value::as_array);
     if let Some(entries) = entries.filter(|entries| !entries.is_empty()) {
         let models = string_list(Some(&Value::Array(entries.clone())));
-        let first_reasoning = entries[0]
-            .get("reasoning")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
         let mut models = models.into_iter();
-        return (models.next(), models.collect(), first_reasoning);
+        return (models.next(), models.collect());
     }
     (
         fields
@@ -200,7 +196,6 @@ fn category_input(fields: &Value) -> (Option<String>, Vec<String>, Option<String
             .and_then(Value::as_str)
             .map(str::to_owned),
         string_list(fields.get("fallback_models")),
-        None,
     )
 }
 
@@ -273,17 +268,14 @@ pub fn choose_model(
                 )
             });
         };
-        let (user_model, fallbacks, entry_reasoning) = category_input(fields);
+        let (user_model, fallbacks) = category_input(fields);
         rung_reasoning = entry_reasonings(fields);
         input.user_model = user_model;
         input.user_fallbacks = fallbacks;
-        reasoning = entry_reasoning
-            .or_else(|| {
-                fields
-                    .get("reasoning")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
+        reasoning = fields
+            .get("reasoning")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
             .or_else(|| {
                 ["reasoningEffort", "variant"]
                     .iter()
@@ -312,8 +304,11 @@ pub fn choose_model(
             "parent".into()
         };
     }
-    if reasoning.is_none() {
+    // The agent's own level outranks the category's default and every entry's own level: the gate
+    // reviewer runs at high (omo e08804d330 gate-reviewer `variant`).
+    if agent.thinking_level.is_some() {
         reasoning.clone_from(&agent.thinking_level);
+        rung_reasoning.clear();
     }
     let rerouted = choice.source != "explicit" && input.user_model.is_some();
     if rerouted {
@@ -421,7 +416,10 @@ mod tests {
         )
         .expect("choice");
         assert_eq!(choice.model.as_deref(), Some("b/two"));
-        assert_eq!(choice.thinking.as_deref(), Some("low"));
+        assert_eq!(
+            choice.thinking, None,
+            "b/two carries no level, and the first entry's is not the category's"
+        );
         assert_eq!(choice.prompt_append.as_deref(), Some("Be quick."));
         assert_eq!(choice.disabled_tools, ["bash"]);
         assert_eq!(choice.source, "category:fast (fallback)");
@@ -529,10 +527,6 @@ mod tests {
         );
     }
 
-    fn category_view(models: Value) -> Value {
-        json!({"categories": {"c": {"models": models}}})
-    }
-
     fn by_category<'a>(
         view: &'a Value,
         available: &'a [String],
@@ -556,11 +550,14 @@ mod tests {
     /// sibling takes over, and the next rung runs at its own configured reasoning.
     #[test]
     fn fallback_moves_to_the_next_rung_with_its_own_reasoning() {
-        let view = category_view(json!([
-            {"model": "a/one", "reasoning": "high"},
-            {"model": "a/two", "reasoning": "low"},
-            "b/three"
-        ]));
+        let view = json!({"categories": {"c": {
+            "models": [
+                {"model": "a/one", "reasoning": "high"},
+                {"model": "a/two", "reasoning": "low"},
+                "b/three"
+            ],
+            "reasoning": "medium"
+        }}});
         let available: Vec<String> = ["a/one", "a/two", "b/three"]
             .into_iter()
             .map(str::to_owned)
@@ -578,10 +575,10 @@ mod tests {
             resolve_without(&plan, &[], &["a/one".into()], false),
             Some(("a/two".into(), Some("low".into())))
         );
-        // A rung without its own level keeps the category's.
+        // A rung without its own level keeps the category's default, not the first rung's.
         assert_eq!(
             resolve_without(&plan, &[], &["a/one".into(), "a/two".into()], false),
-            Some(("b/three".into(), Some("high".into())))
+            Some(("b/three".into(), Some("medium".into())))
         );
         assert_eq!(
             resolve_without(
@@ -602,6 +599,54 @@ mod tests {
         .expect("choice");
         assert_eq!(choice.model.as_deref(), Some("a/two"));
         assert_eq!(choice.thinking.as_deref(), Some("low"));
+    }
+
+    fn agent(name: &str) -> AgentDefinition {
+        bundled_agents()
+            .into_iter()
+            .find(|agent| agent.name == name)
+            .expect("bundled agent")
+    }
+
+    fn category(name: &str) -> ModelRequest<'_> {
+        ModelRequest {
+            category: Some(name),
+            ..ModelRequest::default()
+        }
+    }
+
+    /// omo e08804d330: the gate reviewer runs `deep` at its own high level, on the first choice
+    /// and on every fallback rung, over the category's and the rungs' own levels. This crate has
+    /// no built-in categories, so the configured `deep` category carries upstream's built-in
+    /// default level (`medium`) itself.
+    #[test]
+    fn the_gate_reviewer_runs_deep_at_its_own_level() {
+        let view = json!({"categories": {"deep": {
+            "models": [{"model": "u/m", "reasoning": "low"}, "v/n"],
+            "reasoning": "medium"
+        }}});
+        let context = ModelContext {
+            view: Some(&view),
+            available: &[],
+            parent_model: Some("p/main"),
+        };
+        let reviewer = agent("gate-reviewer");
+        assert!(!reviewer.read_only);
+        let choice = choose_model(&reviewer, &category("deep"), &context).expect("choice");
+        assert_eq!(choice.model.as_deref(), Some("u/m"));
+        assert_eq!(choice.thinking.as_deref(), Some("high"));
+        let plan = choice.fallback.expect("plan");
+        assert_eq!(
+            resolve_without(&plan, &[], &["u/m".into()], false),
+            Some(("v/n".into(), Some("high".into())))
+        );
+        let worker = choose_model(&task_agent(), &category("deep"), &context).expect("choice");
+        assert_eq!(worker.thinking.as_deref(), Some("low"));
+        let plan = worker.fallback.expect("plan");
+        assert_eq!(
+            resolve_without(&plan, &[], &["u/m".into()], false),
+            Some(("v/n".into(), Some("medium".into())))
+        );
     }
 
     #[test]
