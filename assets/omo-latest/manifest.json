@@ -3369,14 +3369,14 @@
     "omo-relay": [
       {
         "path": "SKILL.md",
-        "bytes": 2650,
-        "sha256": "be40a2c4bf9311abf9a5ee9e10e41d6be17c80f3bb6a501731be94da62d396fe",
+        "bytes": 2668,
+        "sha256": "1bc5cb205b33a0a1f136241dece8a81571a08fb35a984a168794be33298101c7",
         "source": "packages/omo-senpi/skills/omo-relay/SKILL.md"
       },
       {
         "path": "references/errors.md",
-        "bytes": 1470,
-        "sha256": "571924ad12d56c721a60a06e489e1c8f0f17d05639431f63759ef58159586d0e",
+        "bytes": 1718,
+        "sha256": "34632e0c327ae40cc85c06bdbeeebd2fe7ea11c401ab3628f1dc06d358a6ad55",
         "source": "packages/omo-senpi/skills/omo-relay/references/errors.md"
       },
       {
@@ -3393,8 +3393,8 @@
       },
       {
         "path": "scripts/sdk/bind-eval.ts",
-        "bytes": 5880,
-        "sha256": "b1afd97b3ef755ac5826e412754c3add8eafeba51fe14eccf6ffa901bc47f891",
+        "bytes": 5958,
+        "sha256": "444d343a83b0c074755f36e408205c7054041b50f9bb9c94477755fc41bb0d70",
         "source": "packages/omo-senpi/skills/omo-relay/scripts/sdk/bind-eval.ts"
       },
       {
@@ -3417,8 +3417,8 @@
       },
       {
         "path": "scripts/sdk/ports.ts",
-        "bytes": 3027,
-        "sha256": "063c130ec180cbdb4c563b7ea04f68367ee1bb9ed7ea116d0feda76655854c9c",
+        "bytes": 3054,
+        "sha256": "20073168874a3becedb2bef43bada2d563d4e268e6ddd2dc3845df2687aef9e4",
         "source": "packages/omo-senpi/skills/omo-relay/scripts/sdk/ports.ts"
       },
       {
