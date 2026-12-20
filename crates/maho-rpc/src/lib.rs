@@ -239,6 +239,7 @@ pub mod run_hold_commands;
 pub mod runtime_build_id;
 pub mod runtime_digest_cache;
 pub mod security_presentations;
+pub mod served_deadline;
 pub mod session_acceptance_lane;
 pub mod session_attach_order;
 pub mod session_attachment_commands;

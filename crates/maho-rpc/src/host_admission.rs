@@ -123,6 +123,37 @@ pub fn host_stopping_response(
     Value::Object(response)
 }
 
+/// Why a connection has no hop to the host; `retry_after_ms` when the host answered that it is busy (senpi#7168).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HopFailure {
+    pub detail: String,
+    pub retry_after_ms: Option<u64>,
+}
+
+/// senpi `hostBusyResponse` (senpi#7168): the host is alive but could not take this connection in its pre-auth budget,
+/// so the request was never delivered and the same request may be retried after `retry_after_ms`.
+pub fn host_busy_response(
+    id: Option<&Value>,
+    command: &str,
+    detail: &str,
+    retry_after_ms: u64,
+) -> Value {
+    let mut response = Map::new();
+    if let Some(id) = id.filter(|id| id.is_string()) {
+        response.insert("id".into(), id.clone());
+    }
+    response.insert("type".into(), "response".into());
+    response.insert("command".into(), command.into());
+    response.insert("success".into(), false.into());
+    response.insert("error".into(), format!("host_busy: {detail}").into());
+    response.insert("errorCode".into(), "host_busy".into());
+    response.insert(
+        "errorData".into(),
+        json!({"reason": "internal_connection_busy", "detail": detail, "retry_after_ms": retry_after_ms}),
+    );
+    Value::Object(response)
+}
+
 /// senpi `hostUnavailableResponse` (senpi#7388): the supervisor could not reach its host for this connection, so the
 /// request was never delivered.
 pub fn host_unavailable_response(id: Option<&Value>, command: &str, detail: &str) -> Value {
