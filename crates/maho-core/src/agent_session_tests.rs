@@ -18760,6 +18760,7 @@ async fn a_model_config_error_is_emitted_once_and_never_retried() {
     );
     failed.error_cause = Some(maho_ai::types::AssistantErrorCause::ModelConfig {
         model: failed.model.clone(),
+        pool_empty: None,
     });
     let session = retry_session(Vec::new(), 3);
     session.with_session_manager_mut(|manager| {

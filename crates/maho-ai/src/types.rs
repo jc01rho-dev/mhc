@@ -1310,15 +1310,21 @@ impl UsageLimitScope {
     }
 }
 
-/// Redaction-safe cause: a provider limit projected as user-facing advice, or a model id its route
-/// does not serve (`model_config`, never retried or fallen back).
+/// Redaction-safe cause: a provider limit projected as user-facing advice, a model id its route
+/// does not serve (`model_config`, never retried or fallen back), or local account labels requiring
+/// sign-in. `poolEmpty` marks a proxy's "unknown provider for model": the route lists the model but
+/// its credential pool was momentarily empty (omo#17080).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum AssistantErrorCause {
     #[serde(rename = "usage_limit")]
     UsageLimit { scope: UsageLimitScope },
     #[serde(rename = "model_config")]
-    ModelConfig { model: String },
+    ModelConfig {
+        model: String,
+        #[serde(rename = "poolEmpty", default, skip_serializing_if = "Option::is_none")]
+        pool_empty: Option<bool>,
+    },
     /// The provider needs a new sign-in from these local account labels; distinct from credentials it rejected
     /// (senpi#7214).
     #[serde(rename = "sign_in_required")]
