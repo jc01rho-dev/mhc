@@ -7,6 +7,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+/// Wire vocabulary for receiving and replaying failures. Use `ThreadOperationErrorCode` /
+/// `THREAD_OPERATION_ERROR_CODES` for new refusals.
+///
 /// `THREAD_ERROR_CODES`, in upstream order.
 pub const THREAD_ERROR_CODES: &[&str] = &[
     "invalid_arguments",
@@ -184,6 +187,40 @@ mod tests {
         assert!(!THREAD_ERROR_CODES.contains(&"host_unavailable"));
         assert!(ThreadErrorCode::parse("device_unavailable").is_some());
         assert!(ThreadErrorCode::parse("host_unavailable").is_none());
+    }
+
+    #[test]
+    fn transport_closed_stays_a_wire_code() {
+        // A dropped device connection carries `transport_closed` on the wire; a thread operation
+        // reports `device_unavailable` before dispatch or an uncertain outcome after it.
+        use super::super::operation_errors::{
+            THREAD_OPERATION_ERROR_CODES, ThreadOperationErrorCode, is_thread_operation_error_code,
+        };
+
+        assert!(THREAD_ERROR_CODES.contains(&"transport_closed"));
+        assert_eq!(
+            ThreadErrorCode::parse("transport_closed").map(|parsed| parsed.to_string()),
+            Some("transport_closed".to_owned())
+        );
+        assert!(!is_thread_operation_error_code("transport_closed"));
+        assert!(ThreadOperationErrorCode::parse("transport_closed").is_none());
+        assert!(!THREAD_OPERATION_ERROR_CODES.contains(&"transport_closed"));
+    }
+
+    #[test]
+    fn operation_codes_preserve_wire_order() {
+        use super::super::operation_errors::THREAD_OPERATION_ERROR_CODES;
+
+        let positions: Vec<usize> = THREAD_OPERATION_ERROR_CODES
+            .iter()
+            .map(|code| {
+                THREAD_ERROR_CODES
+                    .iter()
+                    .position(|wire| wire == code)
+                    .unwrap_or_else(|| panic!("operation code not in the wire list: {code}"))
+            })
+            .collect();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]
