@@ -5227,8 +5227,8 @@
     "github": [
       {
         "path": "SKILL.md",
-        "bytes": 16421,
-        "sha256": "610f1cd96c556e69c1d7fc525fdcddc711f80af60b24d5ed30d4ca800703feb4",
+        "bytes": 16848,
+        "sha256": "213abf1eb24096fee90fcb002639938d67178c165e0444b9372b087a979a8acf",
         "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/SKILL.md (SUL-1.0; local edit: line 3 names the git-master skill)"
       },
       {
@@ -5239,8 +5239,8 @@
       },
       {
         "path": "references/evidence-attachments.md",
-        "bytes": 1461,
-        "sha256": "c59d711c5a6ab8eb3e474c5b54382717473235b43c8c7bea4f0b757380640c6c",
+        "bytes": 3095,
+        "sha256": "000ab62afb9740d338691e6c1de9ae20b217f655976f6357dd649fff7cf063d3",
         "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/references/evidence-attachments.md (SUL-1.0)"
       },
       {
