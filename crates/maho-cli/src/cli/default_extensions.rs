@@ -1315,6 +1315,9 @@ impl ExtensionActions for TaskActions {
     fn get_all_tools(&self) -> Result<Vec<maho_ext_api::ToolInfo>, ExtensionFailure> {
         self.actions()?.get_all_tools()
     }
+    fn excluded_tool_names(&self) -> Result<Vec<String>, ExtensionFailure> {
+        self.actions()?.excluded_tool_names()
+    }
 }
 struct Codemode {
     parent: TaskParent,
@@ -1444,6 +1447,9 @@ impl ExtensionActions for RuntimeActions {
     }
     fn get_all_tools(&self) -> Result<Vec<maho_ext_api::ToolInfo>, ExtensionFailure> {
         self.actions()?.get_all_tools()
+    }
+    fn excluded_tool_names(&self) -> Result<Vec<String>, ExtensionFailure> {
+        self.actions()?.excluded_tool_names()
     }
 }
 struct ToolSearch {
