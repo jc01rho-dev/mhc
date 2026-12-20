@@ -35,6 +35,17 @@ impl CancelToken {
     }
 }
 
+/// The permission mode a child inherits from the session that started it: that session's
+/// `--permission-preset` and `--permission` values (`None` = not set there) and its
+/// `--exclude-tools` entries, added to the child's own exclusions. A child never runs with less
+/// restriction than its parent; with no UI to ask, the child's "ask" answers are denials.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChildPermissions {
+    pub preset: Option<String>,
+    pub rules: Option<String>,
+    pub exclude_tools: Vec<String>,
+}
+
 /// Everything one run needs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunSpec {
@@ -60,6 +71,8 @@ pub struct RunSpec {
     pub root_session: Option<String>,
     /// Session that spawned the task (passed to the child as `MAHO_TASK_PARENT_SESSION`).
     pub parent_session: Option<String>,
+    /// The spawning session's permission mode, read when the run starts.
+    pub permissions: ChildPermissions,
 }
 
 impl RunSpec {
@@ -159,9 +172,23 @@ impl ProcessRunner {
             args.push("--tools".into());
             args.push(tools.join(",").into());
         }
-        if !spec.exclude_tools.is_empty() {
+        let mut exclude = spec.exclude_tools.clone();
+        for tool in &spec.permissions.exclude_tools {
+            if !exclude.contains(tool) {
+                exclude.push(tool.clone());
+            }
+        }
+        if !exclude.is_empty() {
             args.push("--exclude-tools".into());
-            args.push(spec.exclude_tools.join(",").into());
+            args.push(exclude.join(",").into());
+        }
+        if let Some(preset) = &spec.permissions.preset {
+            args.push("--permission-preset".into());
+            args.push(preset.into());
+        }
+        if let Some(rules) = &spec.permissions.rules {
+            args.push("--permission".into());
+            args.push(rules.into());
         }
         args.push("--".into());
         args.push(spec.prompt.clone().into());
@@ -255,6 +282,7 @@ mod tests {
             sessions_dir: dir.join("sessions"),
             root_session: None,
             parent_session: None,
+            permissions: ChildPermissions::default(),
         }
     }
 
@@ -316,6 +344,53 @@ mod tests {
                 "-starts with a dash"
             ]
         );
+    }
+
+    /// F4: a child gets the parent's preset and rules, so it cannot run with more access than
+    /// the session that started it.
+    #[test]
+    fn carries_the_parent_permission_mode() {
+        let dir = std::path::Path::new("/s");
+        let mut run = spec(dir);
+        run.permissions = ChildPermissions {
+            preset: Some("read-only".into()),
+            rules: Some("bash=deny,edit:src/*=ask".into()),
+            ..ChildPermissions::default()
+        };
+        let args: Vec<String> = ProcessRunner::args(&run)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let end = args.iter().position(|a| a == "--").expect("--");
+        assert_eq!(
+            &args[end - 4..],
+            [
+                "--permission-preset",
+                "read-only",
+                "--permission",
+                "bash=deny,edit:src/*=ask",
+                "--",
+                "-starts with a dash"
+            ]
+        );
+    }
+
+    /// The parent's `--exclude-tools` entries reach the child, added once to its own exclusions.
+    #[test]
+    fn adds_the_parent_exclusions_to_the_child_exclusions() {
+        let dir = std::path::Path::new("/s");
+        let mut run = spec(dir);
+        run.permissions.exclude_tools = vec!["computer".into(), "bash".into(), "computer_*".into()];
+        let args: Vec<String> = ProcessRunner::args(&run)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let at = args
+            .iter()
+            .position(|a| a == "--exclude-tools")
+            .expect("--exclude-tools");
+        assert_eq!(args[at + 1], "bash,computer,computer_*");
+        assert_eq!(args.iter().filter(|a| *a == "--exclude-tools").count(), 1);
     }
 
     #[cfg(unix)]

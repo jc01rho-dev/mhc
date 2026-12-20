@@ -14,8 +14,9 @@ use crate::runner::{CancelToken, TaskRunner};
 use crate::settings::{Lineage, TASK_ID_ENV, TaskSettings, can_spawn_at_depth};
 use crate::summary::status_line;
 use maho_ext_api::{
-    CustomMessage, DeliverAs, Extension, ExtensionApi, NotificationType, SendMessageOptions,
-    ToolCall, ToolContent, ToolContext, ToolDefinition, ToolError, ToolResult,
+    CustomMessage, DeliverAs, Extension, ExtensionApi, ExtensionRuntime, FlagValue,
+    NotificationType, SendMessageOptions, ToolCall, ToolContent, ToolContext, ToolDefinition,
+    ToolError, ToolResult,
 };
 use maho_lsp::hooks::HookChain;
 use serde_json::{Value, json};
@@ -147,6 +148,7 @@ impl TaskScope {
             available: OnceLock::new(),
             sender: None,
             steer,
+            runtime: None,
         });
         Self {
             shared,
@@ -310,6 +312,9 @@ struct Shared {
     sender: Option<Arc<ExtensionApi>>,
     /// Steering channel into running children (task-control.md §1.1).
     steer: Option<Arc<dyn SteerChannel>>,
+    /// The session's extension runtime: its flags give the permission mode of the children it
+    /// starts. `None` outside a live session (embedding, tests).
+    runtime: Option<ExtensionRuntime>,
 }
 
 impl Shared {
@@ -372,6 +377,16 @@ impl Shared {
             }))
         };
         manager.set_steer_channel(self.steer.clone());
+        // An instance whose runtime a reload retired (the process-wide workflow scheduler still
+        // holds it) leaves the live session's permission source and settled batcher alone: its
+        // sender could only fail as stale.
+        let active = self.runtime.as_ref().map(ExtensionRuntime::assert_active);
+        if matches!(active, Some(Err(_))) {
+            return manager;
+        }
+        if let Some(source) = self.runtime.clone().and_then(permission_source) {
+            manager.set_permission_source(session_id, source);
+        }
         if let Some(sender) = &self.sender {
             crate::transport::bind_settled_batcher(
                 &manager,
@@ -382,6 +397,40 @@ impl Shared {
         }
         manager
     }
+}
+
+/// The permission system's flags (`maho-ext-permission-system`), passed on to every child.
+const PERMISSION_PRESET_FLAG: &str = "permission-preset";
+const PERMISSION_RULES_FLAG: &str = "permission";
+
+/// The session's permission mode and tool exclusions for its children, read live so a run that
+/// starts later (queued, resumed) gets what the session has then. Once the session's runtime is
+/// gone, the last values read while it was active are kept rather than none. `None` when the
+/// runtime is already retired: such a source could only ever report no mode.
+fn permission_source(runtime: ExtensionRuntime) -> Option<crate::manager::PermissionSource> {
+    let read = move || {
+        // Fails once the runtime is retired; the flag snapshot below never panics on a retired one.
+        let exclude_tools = runtime.excluded_tool_names().ok()?;
+        let flags = runtime.flag_values();
+        let text = |name: &str| match flags.get(name) {
+            Some(FlagValue::String(value)) if !value.trim().is_empty() => Some(value.clone()),
+            _ => None,
+        };
+        Some(crate::runner::ChildPermissions {
+            preset: text(PERMISSION_PRESET_FLAG),
+            rules: text(PERMISSION_RULES_FLAG),
+            exclude_tools,
+        })
+    };
+    let last = Mutex::new(read()?);
+    let source: crate::manager::PermissionSource = Arc::new(move || {
+        let mut last = lock(&last);
+        if let Some(current) = read() {
+            *last = current;
+        }
+        last.clone()
+    });
+    Some(source)
 }
 
 fn text_result(text: String, details: Value) -> ToolResult {
@@ -795,6 +844,7 @@ impl TaskExtension {
                 api.events.clone(),
                 api.runtime.clone(),
             ))),
+            runtime: Some(api.runtime.clone()),
         }))
     }
 
@@ -1260,3 +1310,7 @@ mod tests {
         assert!(!starts_project_agent(&scope));
     }
 }
+
+#[cfg(test)]
+#[path = "extension_child_tests.rs"]
+mod child_tests;

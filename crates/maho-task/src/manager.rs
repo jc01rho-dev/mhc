@@ -10,7 +10,7 @@ use crate::models::{FallbackPlan, ModelChoice, resolve_without};
 use crate::record::{
     PendingMessage, StateDir, TaskRecord, TaskStatus, is_task_child, now_ms, reconcile,
 };
-use crate::runner::{CancelToken, RunOutcome, RunSpec, TaskRunner};
+use crate::runner::{CancelToken, ChildPermissions, RunOutcome, RunSpec, TaskRunner};
 use crate::settings::TaskSettings;
 use crate::steering::{ACT_ON_RECEIVED, Admission, Transcript, read_transcript};
 use crate::summary::format_result;
@@ -33,6 +33,9 @@ pub type SettledAck = tokio::sync::oneshot::Receiver<()>;
 /// Like [`SettledCallback`], but hands back the [`SettledAck`] the settle waits for before waking
 /// its waiters, so a transport can batch results without blocking a runtime thread.
 pub type SettledAckCallback = Arc<dyn Fn(&TaskRecord, &str) -> SettledAck + Send + Sync>;
+
+/// Reads a session's current permission mode and tool exclusions for the children it starts.
+pub type PermissionSource = Arc<dyn Fn() -> ChildPermissions + Send + Sync>;
 
 pub struct TaskManagerOptions {
     pub state: StateDir,
@@ -105,6 +108,9 @@ pub struct TaskManager {
     /// Tool calls waiting to return a task's result themselves (`task_output` with `wait`), by the
     /// launch generation they wait on: a resumed run of the same id gets its own slot.
     readers: Mutex<HashMap<u64, ReaderSlot>>,
+    /// The permission mode of each session that starts tasks here, by session id; a run takes
+    /// its owner's mode when it starts.
+    permissions: Mutex<HashMap<String, PermissionSource>>,
 }
 
 /// Waiting `task_output` calls of one task, and the settled background result handed to them
@@ -294,7 +300,19 @@ impl TaskManager {
             on_settled: Mutex::default(),
             on_settled_ack: Mutex::default(),
             readers: Mutex::default(),
+            permissions: Mutex::default(),
         })
+    }
+
+    /// Sets where `session`'s permission mode is read for the tasks it owns.
+    pub fn set_permission_source(&self, session: &str, source: PermissionSource) {
+        lock(&self.permissions).insert(session.to_owned(), source);
+    }
+
+    /// The permission mode a run of a task owned by `owner` inherits.
+    fn child_permissions(&self, owner: Option<&str>) -> ChildPermissions {
+        let source = owner.and_then(|owner| lock(&self.permissions).get(owner).cloned());
+        source.map(|read| read()).unwrap_or_default()
     }
 
     /// Sets the channel that steers running children (`None` = sends to a running task are
@@ -861,6 +879,7 @@ impl TaskManager {
             sessions_dir: state.sessions_dir(),
             root_session: record.root_session.clone(),
             parent_session: record.owner_session.clone(),
+            permissions: self.child_permissions(record.owner_session.as_deref()),
         };
         let pid_slot: Arc<Mutex<Option<(u32, u64)>>> = Arc::default();
         let pid_writer = Arc::clone(&pid_slot);
