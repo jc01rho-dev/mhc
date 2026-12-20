@@ -13,6 +13,23 @@ use super::errors::ThreadToolFailure;
 use super::types::{DeliveryWait, ReceiptOutcome};
 use super::worktree::thread_worktree::ThreadWorktree;
 
+/// The field a call made under the caller's own `idempotency_key` carries its receipt's expiry in (ISO time, #14951):
+/// until then a repeat under that key answers this result again and acts no second time (`tool_receipts::RECEIPT_HORIZON_MS`).
+/// Absent when the caller named no key.
+pub const RECEIPT_EXPIRES_AT_FIELD: &str = "receipt_expires_at";
+
+/// `result` with when its receipt expires (`expires_at`, epoch milliseconds) as the ISO time
+/// [`RECEIPT_EXPIRES_AT_FIELD`] carries: the answer to a call that named its key.
+pub fn with_receipt_expiry(mut result: serde_json::Value, expires_at: i64) -> serde_json::Value {
+    if let Some(object) = result.as_object_mut() {
+        object.insert(
+            RECEIPT_EXPIRES_AT_FIELD.to_owned(),
+            serde_json::Value::String(super::remote::ports::iso_from_ms(expires_at)),
+        );
+    }
+    result
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ThreadDataError {

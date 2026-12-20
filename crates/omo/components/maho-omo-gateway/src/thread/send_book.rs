@@ -13,7 +13,7 @@
 //! The book rides the gateway store's tool receipts under the principal `send:<class>:here/<thread>` and the
 //! operation `thread_send`; the stored key is a hash over the scope, so the store cannot list anyone's keys.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::engine::{GatewayDeliverRequest, GatewayEngine, GatewayResolution, sender_principal};
 use super::errors::{ThreadToolFailure, thread_tool_failure};
@@ -164,7 +164,7 @@ pub async fn through_send_book(
 ) -> GatewayDeliveryResult {
     let principal = format!("send:{}:here/{thread}", class.as_str());
     let scope = ToolReceiptScope {
-        idempotency_key: hash_args(&json!([principal, SEND_BOOK_OPERATION, key])),
+        idempotency_key: key.to_owned(),
         principal,
         operation: SEND_BOOK_OPERATION.to_owned(),
     };
