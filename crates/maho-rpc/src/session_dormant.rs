@@ -54,22 +54,154 @@ struct InspectedPark {
     created_at: Option<String>,
 }
 
+/// The two header fields a listing reads (senpi `ListedHeader`, senpi#8730): the file version they were read at,
+/// the durable id and the creation timestamp. Never a park, writer verdict or retirement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ListedHeader {
+    version: String,
+    id: String,
+    timestamp: Option<String>,
+}
+
+/// One host's listing headers across polls (senpi `listedHeaders`, senpi#8730), keyed by the park's session path.
+/// Each listing replaces the map so removed sessions do not accumulate on a long-lived host.
+#[derive(Clone, Debug, Default)]
+pub struct ListedHeaderCache {
+    headers: BTreeMap<String, ListedHeader>,
+    header_reads: usize,
+}
+
+impl ListedHeaderCache {
+    /// How many session headers this cache read from disk: a listing of unchanged files reads none.
+    pub fn header_reads(&self) -> usize {
+        self.header_reads
+    }
+}
+
+/// The session header a park's listing check uses (senpi `sessionHeaderFromFile`'s id and timestamp).
+struct ParkHeader {
+    id: String,
+    timestamp: Option<String>,
+}
+
+/// The headers one listing poll reads against: the previous poll's headers and the ones this poll keeps.
+struct ListingHeaders<'a> {
+    previous: &'a BTreeMap<String, ListedHeader>,
+    next: &'a mut BTreeMap<String, ListedHeader>,
+    reads: usize,
+}
+
+fn park_header_of(header: &serde_json::Value) -> Option<ParkHeader> {
+    Some(ParkHeader {
+        id: header["id"].as_str()?.to_owned(),
+        timestamp: header["timestamp"].as_str().map(str::to_owned),
+    })
+}
+
+/// The version a listing compares a session file by: a different inode, size, modification or change time is a
+/// different file, so its header is read again (senpi `listingHeader`'s dev:ino:size:mtimeNs:ctimeNs, senpi#8730).
+#[cfg(unix)]
+fn file_version(metadata: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec()
+    )
+}
+
+/// Windows exposes no file index through stable `std::fs::Metadata`, so the size and its creation and write
+/// times are the version here.
+#[cfg(windows)]
+fn file_version(metadata: &std::fs::Metadata) -> String {
+    use std::os::windows::fs::MetadataExt;
+    format!(
+        "{}:{}:{}",
+        metadata.file_size(),
+        metadata.last_write_time(),
+        metadata.creation_time()
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_version(metadata: &std::fs::Metadata) -> String {
+    metadata.len().to_string()
+}
+
+/// The header of `path` for a listing (senpi `listingHeader`, senpi#8730): a file whose version matches the
+/// previous listing's reuses that header once it is still readable, and anything else reads the transcript again.
+fn listing_header(
+    path: &str,
+    listing: &mut ListingHeaders<'_>,
+) -> std::io::Result<Option<ParkHeader>> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let version = file_version(&metadata);
+    if let Some(previous) = listing
+        .previous
+        .get(path)
+        .filter(|previous| previous.version == version)
+        .cloned()
+    {
+        // The cached header still stands only while the file stays readable (senpi `access(path, R_OK)`).
+        std::fs::File::open(path)?;
+        listing.next.insert(path.to_owned(), previous.clone());
+        return Ok(Some(ParkHeader {
+            id: previous.id,
+            timestamp: previous.timestamp,
+        }));
+    }
+    listing.reads += 1;
+    let Some(header) = maho_core::foreign_session_holders::session_header_from_file(path)?
+        .and_then(|header| park_header_of(&header))
+    else {
+        return Ok(None);
+    };
+    listing.next.insert(
+        path.to_owned(),
+        ListedHeader {
+            version,
+            id: header.id.clone(),
+            timestamp: header.timestamp.clone(),
+        },
+    );
+    Ok(Some(header))
+}
+
 /// senpi `inspectPark` (senpi#16767): the header read for retirement also supplies the creation time. A park whose
 /// file cannot be read is a fault of its own, never a silent "no id": the listing leaves that park out, logged, and
 /// never wakes it unproven (senpi#8102).
 fn inspect_park(
     agent_dir: Option<&Path>,
     park: &HandoverParkedEntry,
+    listing: Option<&mut ListingHeaders<'_>>,
 ) -> Result<InspectedPark, ParkFault> {
-    let header =
-        match maho_core::foreign_session_holders::session_header_from_file(&park.session_path) {
+    let header = match listing {
+        Some(listing) => match listing_header(&park.session_path, listing) {
             Ok(header) => header,
             Err(error) => return Err(ParkFault::Unreadable(error.to_string())),
-        };
+        },
+        None => {
+            match maho_core::foreign_session_holders::session_header_from_file(&park.session_path) {
+                Ok(header) => header.and_then(|header| park_header_of(&header)),
+                Err(error) => return Err(ParkFault::Unreadable(error.to_string())),
+            }
+        }
+    };
     let id = header
         .as_ref()
-        .and_then(|header| header["id"].as_str())
-        .map(str::to_owned)
+        .map(|header| header.id.clone())
         .or_else(|| park.durable_session_id.clone());
     if let (Some(agent_dir), Some(id)) = (agent_dir, id) {
         match read_session_retirement(agent_dir, &id) {
@@ -85,7 +217,7 @@ fn inspect_park(
     }
     let created_at = header
         .as_ref()
-        .and_then(|header| header["timestamp"].as_str())
+        .and_then(|header| header.timestamp.as_deref())
         .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
         .map(|created| {
             created
@@ -106,57 +238,98 @@ fn kept_closed(park: &HandoverParkedEntry, why: &str) {
 }
 
 /// Every park a listing may name as dormant, with its session file read. A retired session's park is stale, so it
-/// is cleared here, where the listing and both wake paths read parks (senpi#8094).
+/// is cleared here, where the listing and both wake paths read parks (senpi#8094). With `listing_headers`, the
+/// headers a listing read are kept for the next poll and reused while the session file's version holds (senpi#8730).
 pub async fn listable_parks(
     daemon_dir: Option<&Path>,
     agent_dir: Option<&Path>,
     draining: bool,
     faults: ParkFaults,
+    listing_headers: Option<&std::sync::Mutex<ListedHeaderCache>>,
 ) -> Result<Vec<ListablePark>, RetirementFault> {
+    let previous = listing_headers.map_or_else(BTreeMap::new, |cache| {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .headers
+            .clone()
+    });
     let Some(daemon_dir) = daemon_dir.filter(|_| !draining) else {
+        if let Some(cache) = listing_headers {
+            cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .headers
+                .clear();
+        }
         return Ok(Vec::new());
     };
     let mut listable = Vec::new();
-    for park in read_handover_parked_sessions(daemon_dir).await {
-        let created_at = match inspect_park(agent_dir, &park) {
-            Ok(InspectedPark {
-                retired_id: Some(_id),
-                ..
-            }) => {
-                // Only while the record on disk is still the one read: an explicit reopen that re-recorded the
-                // session in between keeps its new record (senpi#8094 review).
-                clear_parked_session_if_unchanged(daemon_dir, &park).await;
-                continue;
-            }
-            Ok(InspectedPark { created_at, .. }) => created_at,
-            Err(ParkFault::Retirement(fault)) if faults == ParkFaults::Throw => {
-                return Err(*fault);
-            }
-            Err(ParkFault::Retirement(fault)) => {
-                kept_closed(&park, &format!("{} {}", fault.code(), fault.detail()));
-                continue;
-            }
-            Err(ParkFault::Unreadable(why)) => {
-                kept_closed(&park, &why);
-                continue;
-            }
+    let mut next = BTreeMap::new();
+    let listing_reads = {
+        let mut listing = ListingHeaders {
+            previous: &previous,
+            next: &mut next,
+            reads: 0,
         };
-        let Ok(file) = std::fs::metadata(&park.session_path) else {
-            continue;
-        };
-        if !file.is_file() {
-            continue;
+        let cache_listing = listing_headers.is_some();
+        for park in read_handover_parked_sessions(daemon_dir).await {
+            let created_at = match inspect_park(
+                agent_dir,
+                &park,
+                if cache_listing {
+                    Some(&mut listing)
+                } else {
+                    None
+                },
+            ) {
+                Ok(InspectedPark {
+                    retired_id: Some(_id),
+                    ..
+                }) => {
+                    // Only while the record on disk is still the one read: an explicit reopen that re-recorded the
+                    // session in between keeps its new record (senpi#8094 review).
+                    clear_parked_session_if_unchanged(daemon_dir, &park).await;
+                    continue;
+                }
+                Ok(InspectedPark { created_at, .. }) => created_at,
+                Err(ParkFault::Retirement(fault)) if faults == ParkFaults::Throw => {
+                    return Err(*fault);
+                }
+                Err(ParkFault::Retirement(fault)) => {
+                    kept_closed(&park, &format!("{} {}", fault.code(), fault.detail()));
+                    continue;
+                }
+                Err(ParkFault::Unreadable(why)) => {
+                    kept_closed(&park, &why);
+                    continue;
+                }
+            };
+            let Ok(file) = std::fs::metadata(&park.session_path) else {
+                continue;
+            };
+            if !file.is_file() {
+                continue;
+            }
+            let mtime_ms = file
+                .modified()
+                .ok()
+                .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0.0, |since| since.as_secs_f64() * 1000.0);
+            listable.push(ListablePark {
+                park,
+                mtime_ms,
+                created_at,
+            });
         }
-        let mtime_ms = file
-            .modified()
-            .ok()
-            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0.0, |since| since.as_secs_f64() * 1000.0);
-        listable.push(ListablePark {
-            park,
-            mtime_ms,
-            created_at,
-        });
+        listing.reads
+    };
+    if let Some(cache) = listing_headers {
+        let mut stored = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        stored.headers = next;
+        stored.header_reads += listing_reads;
     }
     Ok(listable)
 }
@@ -290,7 +463,16 @@ impl DormantHandles {
         session_path: &str,
         reserve: impl FnOnce() -> Option<String>,
     ) -> Option<String> {
-        let key = path_key(session_path);
+        self.handle_for_key(path_key(session_path), reserve)
+    }
+
+    /// [`Self::handle_for`] under the canonical path a listing already resolved (senpi#8730), so the handle
+    /// reservation does not resolve it a second time.
+    pub fn handle_for_key(
+        &mut self,
+        key: PathBuf,
+        reserve: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
         if let Some(bound) = self.by_path.get(&key) {
             return Some(bound.handle.clone());
         }
@@ -327,7 +509,7 @@ pub async fn clear_retired_parks(
     for park in read_handover_parked_sessions(daemon_dir).await {
         // A park whose retirement cannot be read here is not this one's to clear; the listing reports it.
         if matches!(
-            inspect_park(Some(agent_dir), &park),
+            inspect_park(Some(agent_dir), &park, None),
             Ok(InspectedPark { retired_id: Some(id), .. }) if id == durable_session_id
         ) {
             clear_parked_session_if_unchanged(daemon_dir, &park).await;
@@ -414,10 +596,11 @@ pub fn dormant_rows(
         created_at,
     } in parks
     {
-        if loaded.contains(&path_key(&park.session_path)) {
+        let key = path_key(&park.session_path);
+        if loaded.contains(&key) {
             continue;
         }
-        let Some(handle) = handles.handle_for(&park.session_path, &mut reserve) else {
+        let Some(handle) = handles.handle_for_key(key, &mut reserve) else {
             continue;
         };
         let idle_ms = crate::connection_handler::now_ms() - mtime_ms;
@@ -528,6 +711,7 @@ mod tests {
             Some(&scene.agent),
             false,
             ParkFaults::Throw,
+            None,
         )
         .await
         .expect("a readable marker");
@@ -548,6 +732,7 @@ mod tests {
             Some(&scene.agent),
             false,
             ParkFaults::Throw,
+            None,
         )
         .await
         .expect("a readable marker");
@@ -588,9 +773,10 @@ mod tests {
         .await;
 
         for faults in [ParkFaults::Throw, ParkFaults::Skip] {
-            let listed = listable_parks(Some(&scene.daemon), Some(&scene.agent), false, faults)
-                .await
-                .expect("an unreadable park is not a retirement fault");
+            let listed =
+                listable_parks(Some(&scene.daemon), Some(&scene.agent), false, faults, None)
+                    .await
+                    .expect("an unreadable park is not a retirement fault");
             assert_eq!(listed.len(), 1, "{faults:?} keeps the readable park");
             assert_eq!(listed[0].park.session_path, scene.session);
         }
@@ -617,6 +803,7 @@ mod tests {
             Some(&scene.agent),
             false,
             ParkFaults::Throw,
+            None,
         )
         .await
         .expect_err("the listing answers the fault");
@@ -626,7 +813,8 @@ mod tests {
                 Some(&scene.daemon),
                 Some(&scene.agent),
                 false,
-                ParkFaults::Skip
+                ParkFaults::Skip,
+                None,
             )
             .await
             .expect("a wake skips an unreadable retirement")
@@ -692,6 +880,7 @@ mod tests {
             Some(&scene.agent),
             false,
             ParkFaults::Throw,
+            None,
         )
         .await
         .expect("a readable marker");
@@ -733,7 +922,8 @@ mod tests {
                 Some(&scene.daemon),
                 Some(&scene.agent),
                 true,
-                ParkFaults::Throw
+                ParkFaults::Throw,
+                None,
             )
             .await
             .expect("nothing read")

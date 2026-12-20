@@ -317,6 +317,9 @@ pub struct HostCore {
     /// The handles this generation gave the parked sessions it listed (senpi `dormantHandles`): a listed dormant
     /// row's handle is the one the open that loads it uses, so the session keeps the handle it was listed under.
     dormant_handles: std::sync::Mutex<crate::session_dormant::DormantHandles>,
+    /// The session headers this host's listings read (senpi `listedHeaders`, senpi#8730): each listing replaces the
+    /// map, and an unchanged session file version reuses the header it already read.
+    listed_headers: std::sync::Mutex<crate::session_dormant::ListedHeaderCache>,
     /// The one host reading a `list_sessions` reply is built from (senpi#8657); `ListingMemory::read` unless a
     /// test installs its own reader to count readings.
     listing_memory_reader:
@@ -519,6 +522,9 @@ impl HostCore {
             parks: std::sync::OnceLock::new(),
             dormant_handles: std::sync::Mutex::new(
                 crate::session_dormant::DormantHandles::default(),
+            ),
+            listed_headers: std::sync::Mutex::new(
+                crate::session_dormant::ListedHeaderCache::default(),
             ),
             listing_memory_reader: std::sync::Mutex::new(std::sync::Arc::new(
                 ListingMemory::read as fn() -> ListingMemory,
@@ -889,6 +895,7 @@ impl HostCore {
             Some(self.options.agent_dir.as_path()),
             false,
             crate::session_dormant::ParkFaults::Skip,
+            None,
         )
         .await
         .unwrap_or_default()
@@ -3067,6 +3074,7 @@ impl HostCore {
                     Some(&agent_dir),
                     self.is_draining(),
                     crate::session_dormant::ParkFaults::Throw,
+                    Some(&self.listed_headers),
                 )
                 .await
                 {
@@ -6767,6 +6775,7 @@ impl HostCore {
             Some(self.options.agent_dir.as_path()),
             false,
             crate::session_dormant::ParkFaults::Skip,
+            None,
         )
         .await
         .unwrap_or_default();
