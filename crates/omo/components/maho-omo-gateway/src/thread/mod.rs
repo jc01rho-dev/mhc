@@ -108,7 +108,7 @@ pub use engine::{
 pub use errors::{ThreadErrorCode, ThreadToolFailure, thread_tool_failure};
 pub use operation_errors::{
     THREAD_OPERATION_ERROR_CODES, THREAD_WIRE_ONLY_CODES, ThreadOperationErrorCode,
-    is_thread_operation_error_code,
+    is_thread_operation_error_code, thread_operation_failure,
 };
 pub use provenance::{delivery_provenance_line, delivery_sender, render_delivery_text};
 pub use provenance_record::{PROVENANCE_MIGRATION, is_provenance};

@@ -5,8 +5,9 @@
 //! them; a scenario test checks the two surfaces agree.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use super::errors::THREAD_ERROR_CODES;
+use super::errors::{ThreadErrorCode, ThreadToolFailure};
 
 /// The thread codes a peer or a stored receipt can carry that a new thread operation does not choose.
 pub const THREAD_WIRE_ONLY_CODES: [&str; 5] = [
@@ -27,6 +28,7 @@ pub const THREAD_OPERATION_ERROR_CODES: &[&str] = &[
     "scope_denied",
     "name_conflict",
     "not_resumable",
+    "target_retired",
     "foreign_live_owner",
     "turn_conflict",
     "turn_active",
@@ -87,8 +89,34 @@ pub fn is_thread_operation_error_code(value: &str) -> bool {
     THREAD_OPERATION_ERROR_CODES.contains(&value)
 }
 
+impl From<ThreadOperationErrorCode> for ThreadErrorCode {
+    fn from(code: ThreadOperationErrorCode) -> Self {
+        ThreadErrorCode::parse(code.as_str())
+            .unwrap_or_else(|| panic!("operation code is not a wire code: {}", code.as_str()))
+    }
+}
+
+/// Builds a failure for a code an operation may emit (never wire-only); panics on unknown or wire-only codes.
+pub fn thread_operation_failure(
+    code: &str,
+    message: impl Into<String>,
+    next_action: impl Into<String>,
+    details: Option<Value>,
+) -> ThreadToolFailure {
+    let parsed = ThreadOperationErrorCode::parse(code)
+        .unwrap_or_else(|| panic!("not a thread operation error code: {code}"));
+    ThreadToolFailure {
+        code: parsed.into(),
+        message: message.into(),
+        next_action: next_action.into(),
+        details,
+        uncertain: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::errors::THREAD_ERROR_CODES;
     use super::*;
 
     #[test]
@@ -103,6 +131,23 @@ mod tests {
             assert!(THREAD_ERROR_CODES.contains(&code));
             assert!(!is_thread_operation_error_code(code));
             assert!(ThreadOperationErrorCode::parse(code).is_none());
+        }
+    }
+
+    #[test]
+    fn thread_operation_failure_allows_operation_codes_and_rejects_wire_only_codes() {
+        let retired = thread_operation_failure(
+            "target_retired",
+            "Session retired.",
+            "Send to successor.",
+            None,
+        );
+        assert_eq!(retired.code.as_str(), "target_retired");
+
+        for wire_only in THREAD_WIRE_ONLY_CODES {
+            let rejected =
+                std::panic::catch_unwind(|| thread_operation_failure(wire_only, "m", "n", None));
+            assert!(rejected.is_err(), "{wire_only} must be refused");
         }
     }
 }

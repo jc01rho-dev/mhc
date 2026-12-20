@@ -5,7 +5,7 @@
 use maho_omo_gateway::thread::errors::THREAD_ERROR_CODES;
 use maho_omo_gateway::thread::operation_errors::{
     THREAD_OPERATION_ERROR_CODES, THREAD_WIRE_ONLY_CODES, ThreadOperationErrorCode,
-    is_thread_operation_error_code,
+    is_thread_operation_error_code, thread_operation_failure,
 };
 use omo_sdk_contract::HeldCode;
 use omo_sdk_contract::codes::held_code;
@@ -57,4 +57,13 @@ fn operation_codes_parse_and_keep_wire_order() {
         })
         .collect();
     assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(THREAD_OPERATION_ERROR_CODES.contains(&"target_retired"));
+
+    let ok = thread_operation_failure("target_retired", "retired", "use successor", None);
+    assert_eq!(ok.code.as_str(), "target_retired");
+    for code in THREAD_WIRE_ONLY_CODES {
+        let panicked =
+            std::panic::catch_unwind(|| thread_operation_failure(code, "wire", "only", None));
+        assert!(panicked.is_err(), "{code} must not be produced locally");
+    }
 }
