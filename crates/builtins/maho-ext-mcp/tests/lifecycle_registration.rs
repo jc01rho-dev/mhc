@@ -1072,10 +1072,10 @@ fn turn_event() -> ExtensionEvent {
     })
 }
 
-/// index.ts `void work`: session_start returns while its attach still waits for the service, and the
-/// next turn's prompt preparation waits for that attach and reports its failure.
+/// index.ts `void work`: session_start returns while its attach still waits for the service; the
+/// next turn's prompt preparation waits for that attach and logs its failure without failing the turn.
 #[tokio::test]
-async fn session_start_returns_before_its_attach_and_the_turn_reports_the_attach_result() {
+async fn session_start_returns_before_its_attach_and_its_failure_is_logged() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("mcp.json"), "{ invalid").unwrap();
     let (api, service, ctx) = session_start_setup(root.path());
@@ -1166,4 +1166,50 @@ async fn shutdown_cancels_a_session_start_attach_waiting_for_the_service() {
     );
     let log = service_log(root.path());
     assert!(log.contains("without a result"), "{log}");
+}
+
+// The fork attaches once at session_start on a detached task (it has no turn-triggered first-use
+// attach). A turn's bounded wait that runs out fails/logs that turn only: the detached attach is not
+// aborted, and a later turn awaits its outcome (upstream 646dfc1's first-use guarantee).
+#[tokio::test(start_paused = true)]
+async fn a_session_start_attach_slower_than_the_turn_bound_still_attaches() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("mcp.json"), "{}").unwrap();
+    let (api, service, ctx) = session_start_setup(root.path());
+    let guard = service.lock().await;
+    let mut start = session_start_event();
+    let start_handler = &api.registered.handlers[&EventKind::SessionStart][0];
+    start_handler(&mut start, &ctx)
+        .await
+        .expect("session_start returns immediately");
+    let before_handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    // The held service lock keeps the attach waiting past the bound; paused virtual time fires it.
+    let result = before_handler(&mut turn_event(), &ctx).await;
+    assert!(
+        matches!(result, Ok(EventResult::None)),
+        "the timed-out turn goes on: {result:?}"
+    );
+    let log = service_log(root.path());
+    assert!(log.contains("MCP attach timed out"), "{log}");
+    // Release the lock; the detached attach is still running and now settles for the next turn.
+    drop(guard);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        before_handler(&mut turn_event(), &ctx),
+    )
+    .await
+    .expect("the attach settles for the next turn");
+    assert!(
+        matches!(result, Ok(EventResult::BeforeAgentStart(_))),
+        "the later turn composes the MCP block: {result:?}"
+    );
+    assert!(
+        service.lock().await.config.is_some(),
+        "the background attach completed"
+    );
+    let log = service_log(root.path());
+    assert!(
+        !log.contains("without a result"),
+        "the timed-out wait did not abort the attach: {log}"
+    );
 }
