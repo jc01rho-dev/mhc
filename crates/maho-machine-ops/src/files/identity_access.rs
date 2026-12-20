@@ -866,4 +866,41 @@ mod tests {
             .await
             .expect("unrelated workspace file must not fail on another account's 0000 dir");
     }
+
+    #[tokio::test]
+    async fn a_hard_link_to_an_identity_file_is_refused_and_a_look_alike_is_not() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = tokio::fs::canonicalize(temp.path())
+            .await
+            .expect("canonicalize");
+        let service = root.join("svc");
+        tokio::fs::create_dir(&service).await.expect("mkdir svc");
+        let identity = service.join("device-identity.json");
+        tokio::fs::write(&identity, "{}\n")
+            .await
+            .expect("write identity");
+        let alias = root.join("alias.txt");
+        std::fs::hard_link(&identity, &alias).expect("hard link");
+        // The same size as the identity, but another file.
+        let look_alike = root.join("look-alike.txt");
+        tokio::fs::write(&look_alike, "{}\n")
+            .await
+            .expect("write look-alike");
+
+        with_device_identity_directory(Some(service), async {
+            let error = check_identity_access(&alias)
+                .await
+                .expect_err("a hard link to an identity is refused");
+            assert_eq!(error.code, OpErrorCode::PolicyDenied);
+            assert!(
+                error.message.starts_with("IDENTITY_FILE_REFUSED"),
+                "{}",
+                error.message
+            );
+            check_identity_access(&look_alike)
+                .await
+                .expect("a file of the same size is not an identity");
+        })
+        .await;
+    }
 }

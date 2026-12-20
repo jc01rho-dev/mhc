@@ -61,7 +61,9 @@ pub use files::identity_access::{
     identity_directories, identity_files_for_native_search, identity_names, open_tool_file,
     read_tool_text, with_device_identity_directory, write_whole,
 };
-pub use files::identity_walk::{IdentityWalk, identity_walk, mounted_identity_aliases};
+pub use files::identity_walk::{
+    IdentityWalk, identity_walk, mounted_identity_aliases, protected_directories,
+};
 pub use files::local_files::{LocalFileOps, create_local_file_ops};
 pub use files::mount_table::{
     MountEntry, MountView, parse_darwin_mount_table, parse_linux_mount_info, read_mount_table,

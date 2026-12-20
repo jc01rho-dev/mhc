@@ -84,6 +84,7 @@ pub async fn search_with_options(
         super::rg::process::check(deadline, signal)?;
         let roots = super::rg::enumerate::resolve_roots(&request, &mut result).await?;
         super::rg::process::check(deadline, signal)?;
+        let guard = super::roots::IdentityGuard::load().await?;
         let walk = super::rg::args::walker_flags(&request);
         let matcher = super::rg::args::matcher_flags(&request);
         ordered = super::rg::enumerate::enumerate_candidates(
@@ -94,8 +95,12 @@ pub async fn search_with_options(
             options.batch_budget,
             deadline,
             signal,
+            |canonical, info| guard.hides(canonical, info),
         )
         .await?;
+        // Identities are dropped while the candidates are collected (senpi#7528): before the ordinals, the binary scan
+        // and the search name any file, so rg is only ever handed files that survive. The `--files` listing still
+        // walks identity directories, reading directory entries and ignore files but no file contents.
         walked = true;
         skipped = request
             .resume_after
