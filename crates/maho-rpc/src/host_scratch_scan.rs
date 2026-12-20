@@ -57,7 +57,7 @@ where
 {
     let root = root.to_path_buf();
     let (slot, is_leader) = {
-        let mut guard = SCANNING.lock().unwrap();
+        let mut guard = SCANNING.lock().expect("scratch scan lock");
         let map = guard.get_or_insert_with(HashMap::new);
         if let Some(existing) = map.get(&root) {
             (existing.clone(), false)
@@ -78,21 +78,21 @@ where
             Err(error) => Err(error.to_string()),
         };
         {
-            let mut state = slot.state.lock().unwrap();
+            let mut state = slot.state.lock().expect("scratch slot lock");
             *state = SlotState::Done(mapped);
         }
         slot.cv.notify_all();
         {
-            let mut guard = SCANNING.lock().unwrap();
+            let mut guard = SCANNING.lock().expect("scratch scan lock");
             if let Some(map) = guard.as_mut() {
                 map.remove(&root);
             }
         }
         result
     } else {
-        let mut state = slot.state.lock().unwrap();
+        let mut state = slot.state.lock().expect("scratch slot lock");
         while matches!(*state, SlotState::Pending) {
-            state = slot.cv.wait(state).unwrap();
+            state = slot.cv.wait(state).expect("scratch slot wait");
         }
         match &*state {
             SlotState::Done(Ok(names)) => Ok(names.clone()),
