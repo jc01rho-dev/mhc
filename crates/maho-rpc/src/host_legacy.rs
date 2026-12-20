@@ -1,14 +1,19 @@
 //! A host from before layout 2: the process a FLAT `<agentDir>/rpc-host-daemon/host.pid` names (senpi
 //! `rpc/host-legacy.ts`). This build never writes and never removes that file. Two acts are allowed on its
 //! strength, both only while the record's identity guard (pid plus start time) still matches the live
-//! process: a DRAIN (SIGUSR1) of a host advertising `generation_handoff`, and an ensure's takeover of such a
+//! process: a DRAIN of a host that says it can be drained, and an ensure's takeover of such a
 //! host when it reports no session at all.
+//!
+//! A host that GRANTS its own handoffs (`handoff_admission`, senpi#7044) ignores SIGUSR1, so the flat record
+//! licenses asking it instead: the ensure requests the grant a handoff would, for this build's engine, and
+//! presents it back. Such a host refuses a build older than itself, and then the ensure refuses `legacy_host`.
 //!
 //! An unstamped record belongs to the agent directory's default socket, the only endpoint those writers
 //! kept in the flat directory.
 use crate::host_daemon_paths::HostDaemonPaths;
 use crate::host_daemon_state::{parse_json, read_file_or_undefined};
-use crate::host_decision::drains_on_signal;
+use crate::host_decision::{HandoffSupport, handoff_support};
+use crate::host_handoff_admission_request::{HandoffAdmissionOutcome, HandoffAdmissionTerms};
 use crate::host_probe::{probe_protocol_info, probe_session_count};
 use crate::host_reservations::process_is_live;
 use serde_json::Value;
@@ -28,7 +33,7 @@ pub struct LegacyHost {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LegacyHostVerdict {
     Absent,
-    Idle(LegacyHost),
+    Idle(LegacyHost, HandoffSupport),
     Held(String),
 }
 
@@ -46,12 +51,15 @@ pub async fn retire_idle_legacy_host<P>(
 where
     P: Fn(u32) -> Option<String>,
 {
-    let host = match judge_legacy_host(paths, &probe).await? {
+    let (host, support) = match judge_legacy_host(paths, &probe).await? {
         LegacyHostVerdict::Absent => return Ok(None),
         LegacyHostVerdict::Held(detail) => return Ok(Some(detail)),
-        LegacyHostVerdict::Idle(host) => host,
+        LegacyHostVerdict::Idle(host, support) => (host, support),
     };
-    if drain_and_wait(&host.record, &probe, drain_timeout_ms, send_drain).await? {
+    if let Some(refused) = ask_to_drain(&host, support).await? {
+        return Ok(Some(refused));
+    }
+    if wait_until_gone(&host.record, &probe, drain_timeout_ms).await? {
         return Ok(None);
     }
     Ok(Some(format!(
@@ -141,10 +149,10 @@ async fn judge_legacy_host(
         )));
     }
     let protocol = probe_protocol_info(&host.socket, LEGACY_PROBE_TIMEOUT_MS).await;
-    if !protocol
+    let support = protocol
         .as_ref()
-        .is_some_and(|protocol| drains_on_signal(&protocol.capabilities))
-    {
+        .and_then(|protocol| handoff_support(&protocol.capabilities));
+    let Some(support) = support else {
         let why = if protocol.is_some() {
             "cannot drain"
         } else {
@@ -153,10 +161,10 @@ async fn judge_legacy_host(
         return Ok(LegacyHostVerdict::Held(format!(
             "{place} {why}; it is never signalled - stop it by hand, then retry"
         )));
-    }
+    };
     let sessions = probe_session_count(&host.socket, LEGACY_PROBE_TIMEOUT_MS).await;
     if sessions == Some(0) {
-        return Ok(LegacyHostVerdict::Idle(host));
+        return Ok(LegacyHostVerdict::Idle(host, support));
     }
     Ok(LegacyHostVerdict::Held(busy_legacy_host_detail(
         pid,
@@ -195,14 +203,46 @@ fn send_drain(_pid: u32) -> std::io::Result<()> {
     ))
 }
 
-/// SIGUSR1, then wait for the proven process to leave. While waiting, an unreadable identity is NOT gone.
-async fn drain_and_wait(
+/// Asks the idle host to drain, the way it can be asked: SIGUSR1 for a host from before the grant (one that exits
+/// before the signal lands has already done what was asked, ESRCH), the grant it issues presented back for a host
+/// that grants its own handoffs. Returns why the host will not be drained, when it refuses this build.
+async fn ask_to_drain(
+    host: &LegacyHost,
+    support: HandoffSupport,
+) -> std::io::Result<Option<String>> {
+    if support == HandoffSupport::Legacy {
+        send_drain(host.record.pid)?;
+        return Ok(None);
+    }
+    let outcome = crate::host_handoff_admission_request::request_handoff_admission(
+        &host.socket,
+        HandoffAdmissionTerms {
+            successor_engine: Some(maho_core::engine_build_identity::engine_build_identity()),
+            allow_downgrade: false,
+        },
+        LEGACY_PROBE_TIMEOUT_MS,
+    )
+    .await;
+    let mut admission = match outcome {
+        HandoffAdmissionOutcome::Admitted { admission } => admission,
+        HandoffAdmissionOutcome::Refused { detail, .. } => {
+            return Ok(Some(format!(
+                "pid {} ({}) does not admit being replaced by this build ({detail}); it keeps serving",
+                host.record.pid, host.socket
+            )));
+        }
+    };
+    admission.drain(LEGACY_PROBE_TIMEOUT_MS).await;
+    admission.close();
+    Ok(None)
+}
+
+/// Waits for the proven process to leave. While waiting, an unreadable identity is NOT gone.
+async fn wait_until_gone(
     record: &LegacyHostRecord,
     probe: &impl Fn(u32) -> Option<String>,
     timeout_ms: u64,
-    signal: impl FnOnce(u32) -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
-    signal(record.pid)?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     // An unreadable identity is NOT gone, so only `Some(false)` (the probe proved the process is
     // not this record) ends the wait; the shared helper polls once more at the deadline.
@@ -293,18 +333,13 @@ mod tests {
             pid: std::process::id(),
             process_start_time: Some("1".into()),
         };
-        let signalled = std::cell::Cell::new(0);
-        let still = drain_and_wait(&record, &|_| Some("1".into()), 200, |pid| {
-            signalled.set(pid);
-            Ok(())
-        })
-        .await
-        .expect("drain");
-        assert!(!still);
-        assert_eq!(signalled.get(), std::process::id());
-        let gone = drain_and_wait(&record, &|_| Some("other".into()), 200, |_| Ok(()))
+        let still = wait_until_gone(&record, &|_| Some("1".into()), 200)
             .await
-            .expect("drain");
+            .expect("wait");
+        assert!(!still);
+        let gone = wait_until_gone(&record, &|_| Some("other".into()), 200)
+            .await
+            .expect("wait");
         assert!(gone);
     }
 

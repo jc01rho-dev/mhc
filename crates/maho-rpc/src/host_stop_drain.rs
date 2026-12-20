@@ -6,8 +6,10 @@
 //! Two channels exist, chosen on evidence, never on platform:
 //! - the drain REQUEST file, used whenever the generation advertises it reads one AND that advertisement
 //!   names the very pid just proven. It needs no signal, so it is the only channel a win32 generation has;
-//! - SIGUSR1, only where the signal has a handler: POSIX, a host advertising the handoff capability, and
-//!   the generation that host actually is. A named generation the endpoint does not answer as is never signalled.
+//! - SIGUSR1, kept for a generation from before the request existed, and only where the signal drains: POSIX, a
+//!   host advertising the legacy `generation_handoff`, and the generation that host actually is. A named generation
+//!   the endpoint does not answer as is never signalled, and neither is a host that grants its own handoffs
+//!   (senpi#7044): it ignores a bare SIGUSR1 and is asked through its request.
 //!
 //! Anything else is refused (`drain_unsupported`). `wait_ms` turns the request into "drained and gone": the
 //! answer then says whether the process exited within the bound, judged only on positive evidence (the pid
@@ -157,29 +159,16 @@ pub async fn drain_host(
     if options.if_idle {
         return conditional_drain(owner, options).await;
     }
-    if let Some(owner) = owner {
-        let generation = generation_paths(paths, &owner.instance_id);
-        if read_drain_watch(&generation.drain_watch_file) == Some(owner.pid) {
-            match write_drain_request(
-                &generation.drain_request_file,
-                std::process::id(),
-                "stop",
-                "operator_drain",
-            ) {
-                Ok(()) => {}
-                // The generation ended and released its directory between the ownership check and this write: it is
-                // already drained, and the exit check below reports it.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-            return Ok(drained(
-                owner.pid,
-                owner.process_start_time.as_deref(),
-                Some(&owner.instance_id),
-                options.wait_ms,
-            )
-            .await);
-        }
+    if let Some(owner) = owner
+        && ask_through_request(paths, &owner.instance_id, owner.pid).await?
+    {
+        return Ok(drained(
+            owner.pid,
+            owner.process_start_time.as_deref(),
+            Some(&owner.instance_id),
+            options.wait_ms,
+        )
+        .await);
     }
     if named.is_some() && owner.is_none() {
         return Ok(DrainHostResult::Refuse {
@@ -213,15 +202,22 @@ pub async fn drain_host(
             });
         }
     };
-    // SIGUSR1 terminates a process that installed no handler for it: only a POSIX host that advertises the drain,
-    // and that is the generation being asked, is signalled.
-    let answers_as_target = owner.is_none_or(|owner| {
-        host.as_ref().and_then(|host| host.instance_id.as_deref())
-            == Some(owner.instance_id.as_str())
+    // A generation only a flat record proves has no registration to name it: the endpoint's own answer does.
+    let answering = host.as_ref().and_then(|host| host.instance_id.clone());
+    if owner.is_none()
+        && let Some(answering) = &answering
+        && is_generation_id(answering)
+        && ask_through_request(paths, answering, pid).await?
+    {
+        return Ok(drained(pid, None, None, options.wait_ms).await);
+    }
+    // SIGUSR1 terminates a process that installed no handler for it, and a host that grants its own handoffs ignores
+    // it: only a POSIX host that advertises the legacy drain, and that is the generation being asked, is signalled.
+    let answers_as_target = named.is_none() || answering.as_deref() == named;
+    let capable = host.as_ref().is_some_and(|host| {
+        crate::host_decision::handoff_support(&host.capabilities)
+            == Some(crate::host_decision::HandoffSupport::Legacy)
     });
-    let capable = host
-        .as_ref()
-        .is_some_and(|host| crate::host_decision::drains_on_signal(&host.capabilities));
     if !capable || !answers_as_target || cfg!(windows) {
         return Ok(DrainHostResult::Refuse {
             reason: "drain_unsupported",
@@ -253,6 +249,30 @@ pub async fn drain_host(
         }
         None => drained(pid, None, None, options.wait_ms).await,
     })
+}
+/// Writes the drain request of the generation `instance_id` when its watch names the proven `pid`; false otherwise.
+async fn ask_through_request(
+    paths: &HostDaemonPaths,
+    instance_id: &str,
+    pid: u32,
+) -> io::Result<bool> {
+    let generation = generation_paths(paths, instance_id);
+    if read_drain_watch(&generation.drain_watch_file) != Some(pid) {
+        return Ok(false);
+    }
+    match write_drain_request(
+        &generation.drain_request_file,
+        std::process::id(),
+        "stop",
+        "operator_drain",
+    ) {
+        Ok(()) => {}
+        // The generation ended and released its directory between the ownership check and this write: it is
+        // already drained, and the caller's exit check reports it.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(true)
 }
 /// The conditional drain's socket ask (senpi#6819): no file or signal fallback - a host that does not answer, or
 /// answers anything but `drained`/a named refusal, cannot prove it was idle and refuses `drain_unsupported`.

@@ -500,6 +500,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
             kind: "supervisor".into(),
             generation: Some(instance_id.clone()),
         },
+        supervisor_dir: internal.dir.clone(),
     };
     let (drain_tx, mut drain_rx) = tokio::sync::watch::channel(false);
     let (draining_tx, draining_rx) = tokio::sync::watch::channel(false);
@@ -529,13 +530,14 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         public_endpoint: public_endpoint.clone(),
         admission: admission.clone(),
     };
-    // Drain (senpi `drainForHandoff`/`registerSupervisorSignals`): SIGUSR1 asks the child to park
-    // its sessions and leave; the supervisor keeps serving the public path until the child exits,
-    // which is what ends this generation. The grace timer only re-asks - it never kills a busy child.
+    // Drain (senpi `drainForHandoff`/`registerSupervisorSignals`): the child is asked to drain through its relay,
+    // and the supervisor keeps serving the public path until the child exits, which is what ends this generation. The
+    // grace timer only re-asks - it never kills a busy child. SIGUSR1 is no longer a drain request (senpi#7044): any
+    // process of the same user could send it, so a requester the host refused drained it anyway.
     // Registered before the startup handshake, not after it: the private internal directory already exists, so a
     // stop arriving during host startup must run the same cleanup instead of the default kill (senpi #4216).
     #[cfg(unix)]
-    let shutdown_rx = register_supervisor_signals(drain_tx.clone());
+    let shutdown_rx = register_supervisor_signals();
     #[cfg(windows)]
     let shutdown_rx = register_supervisor_signals();
     let mut shutdown_rx = match shutdown_rx {
@@ -1453,14 +1455,13 @@ pub fn resolve_handoff_grace_ms(env: &HashMap<String, String>) -> f64 {
     parse_idle_exit_ms(env.get(HANDOFF_GRACE_MS_ENV).map(String::as_str))
         .unwrap_or(DEFAULT_HANDOFF_GRACE_MS)
 }
-/// Installs the supervisor's process signals (senpi `registerSupervisorSignals`): SIGTERM/SIGHUP
-/// shut the supervisor down (143/129) and SIGUSR1 drains this generation into its successor. The
-/// returned receiver carries the shutdown code; the drain trigger is the caller's channel. POSIX
-/// only: win32 has no gentle signal, so it is never wired.
+/// Installs the supervisor's process signals (senpi `registerSupervisorSignals`): SIGTERM/SIGHUP shut the supervisor
+/// down (143/129). SIGUSR1 used to be the gentler drain request and any process of the same user could send it, so a
+/// requester the host had refused could drain it anyway (senpi#7044). It is no longer a drain request: a drain arrives
+/// as a drain request (host-stop-intent), written by `host stop --drain` or by this generation's own host for a handoff
+/// it admitted. The signal keeps a handler only because its default disposition would terminate the supervisor.
 #[cfg(unix)]
-fn register_supervisor_signals(
-    drain_tx: tokio::sync::watch::Sender<bool>,
-) -> std::io::Result<tokio::sync::watch::Receiver<Option<i32>>> {
+fn register_supervisor_signals() -> std::io::Result<tokio::sync::watch::Receiver<Option<i32>>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
@@ -1471,7 +1472,7 @@ fn register_supervisor_signals(
             tokio::select! {
                 _=terminate.recv()=>{if shutdown_tx.send(Some(143)).is_err(){break;}},
                 _=hangup.recv()=>{if shutdown_tx.send(Some(129)).is_err(){break;}},
-                _=user1.recv()=>{if drain_tx.send(true).is_err(){break;}},
+                _=user1.recv()=>{crate::host_supervisor_log::supervisor_log("ignored SIGUSR1: a drain is requested, not signalled (a handoff is admitted by the host); still serving");},
                 else=>break,
             }
         }

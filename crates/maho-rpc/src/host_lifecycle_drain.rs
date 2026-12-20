@@ -1,4 +1,4 @@
-//! HOW a supervisor leaves without ending work (senpi `host-lifecycle-drain.ts`): the handoff drain (SIGUSR1 to its
+//! HOW a supervisor leaves without ending work (senpi `host-lifecycle-drain.ts`): the handoff drain (the relay to its
 //! child, a soft grace that never kills busy sessions), the watch that turns a lost public entry into a drain, and the
 //! win32 identity watchdog that notices a child gone without an exit event. Split out of `host_lifecycle`, which keeps
 //! the supervisor's orchestration. Nothing here sends a terminating signal.
@@ -6,11 +6,36 @@ use crate::host_supervisor_log::supervisor_log;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The child's drain-request relay: the one way to reach a child on every platform (senpi `SupervisorDrain` relay).
+/// How a drain reaches the host child: `file` is its relay in the generation directory, `supervisor_dir` the
+/// supervisor's own private directory, where the relay goes when the generation directory cannot take it.
 #[derive(Debug, Clone)]
 pub struct DrainRelay {
     pub file: std::path::PathBuf,
     pub sender: crate::host_stop_intent::HostStopSender,
+    pub supervisor_dir: Option<std::path::PathBuf>,
+}
+/// Writes the relay where the child reads it. The signal that follows only wakes the child to read a relay, so a
+/// generation directory that cannot take it (removed, read-only, full) must not strand the drain: the same request
+/// then goes into the supervisor's own directory, which the child reads on that wake.
+#[cfg(any(unix, windows))]
+fn relay_drain(relay: &DrainRelay, windows: bool) {
+    if let Err(error) =
+        crate::host_stop_intent::write_drain_request(&relay.file, &relay.sender, "supervisor_drain")
+    {
+        supervisor_log(&format!("could not relay the drain to the host: {error}"));
+        if let Some(dir) = &relay.supervisor_dir
+            && !windows
+            && let Err(error) = crate::host_stop_intent::write_drain_request(
+                &crate::host_stop_intent::supervisor_drain_relay_file(dir),
+                &relay.sender,
+                "supervisor_drain",
+            )
+        {
+            supervisor_log(&format!(
+                "could not relay the drain through the supervisor's own directory either: {error}"
+            ));
+        }
+    }
 }
 /// Asks the child to drain: the relay file everywhere, plus SIGUSR1 as the immediate wake on POSIX (senpi
 /// `requestChildDrain`). A child that already exited is never asked.
@@ -24,14 +49,8 @@ pub fn request_child_drain(
     if !running.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    if let Some(relay) = relay
-        && let Err(error) = crate::host_stop_intent::write_drain_request(
-            &relay.file,
-            &relay.sender,
-            "supervisor_drain",
-        )
-    {
-        supervisor_log(&format!("could not relay the drain to the host: {error}"));
+    if let Some(relay) = relay {
+        relay_drain(relay, windows);
     }
     if windows {
         return;
@@ -402,6 +421,7 @@ mod tests {
                 kind: "supervisor".into(),
                 generation: None,
             },
+            supervisor_dir: None,
         };
         let gone = std::sync::atomic::AtomicBool::new(false);
         request_child_drain(0, &gone, Some(&relay), true);
@@ -424,6 +444,7 @@ mod tests {
                 kind: "supervisor".into(),
                 generation: None,
             },
+            supervisor_dir: None,
         }
     }
     #[cfg(unix)]

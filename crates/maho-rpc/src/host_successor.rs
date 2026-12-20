@@ -36,7 +36,7 @@ pub async fn start_successor(
     replaced: SocketFileIdentity,
     options: SuccessorLaunchOptions,
 ) -> std::io::Result<Result<RunningSuccessor, crate::host_handoff::HandoffRefusal>> {
-    start_successor_gated(context, socket, replaced, options, None, None).await
+    start_successor_gated(context, socket, replaced, options, None, None, None).await
 }
 pub async fn start_successor_gated(
     context: &crate::host_handoff::HandoffContext,
@@ -45,6 +45,7 @@ pub async fn start_successor_gated(
     options: SuccessorLaunchOptions,
     boot_settings: Option<Option<String>>,
     drain_gate: Option<DrainGate>,
+    admission: Option<&mut crate::host_handoff_admission_request::HeldAdmission>,
 ) -> std::io::Result<Result<RunningSuccessor, crate::host_handoff::HandoffRefusal>> {
     let mut stderr_options = std::fs::OpenOptions::new();
     stderr_options.create(true).append(true);
@@ -181,23 +182,24 @@ pub async fn start_successor_gated(
             if let Some(enrollment) = presenter_enrollment {
                 let _ = enrollment.await;
             }
-            // The successor owns the socket now: the predecessor may drain. SIGUSR1 goes only to a pid the record
-            // proved and a host that advertised it can survive the signal.
+            // The successor owns the socket now: the predecessor may drain. It is asked only here, and only when a
+            // record proved its pid: the grant it issued is presented back, or a host from before the grant is
+            // signalled because it advertised it can survive the signal (senpi#7044).
             let drain = match drain_gate {
                 Some(gate) => gate.await,
                 None => true,
             };
-            #[cfg(unix)]
+            if let Some(owner) = &context.owner
+                && drain
             {
-                if let Some(owner) = &context.owner
-                    && drain
-                {
-                    crate::host_stop::signal_generation(owner.pid, rustix::process::Signal::USR1)
-                        .map_err(std::io::Error::from)?;
-                }
+                crate::host_predecessor_drain::request_predecessor_drain(
+                    owner.pid,
+                    &context.host,
+                    admission,
+                    socket,
+                )
+                .await;
             }
-            #[cfg(not(unix))]
-            let _ = drain;
             Ok(Ok(RunningSuccessor {
                 child,
                 protocol,
