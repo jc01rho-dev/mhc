@@ -483,6 +483,24 @@ async fn cancel_after_slot_write_rolls_back_reconnect_without_touching_old_login
 }
 
 #[tokio::test]
+async fn reconnects_a_migrated_account_whose_previous_dir_was_never_created() {
+    let fixture = Fixture::new(true);
+    fixture.login("", false).await;
+    let before = fixture.auth();
+    let old_id = before[PROVIDER]["accounts"][0]["dirId"]
+        .as_str()
+        .expect("dir ID")
+        .to_owned();
+    std::fs::remove_dir_all(fixture.dir(&old_id)).expect("remove the never-created dir");
+    fixture.login("default", false).await;
+    let after = fixture.auth();
+    let reusable = &after[PROVIDER]["accounts"][0];
+    assert_eq!(reusable["store"], "claude-cli");
+    assert!(reusable.get("signInRequired").is_none());
+    assert_ne!(reusable["dirId"], old_id.as_str());
+}
+
+#[tokio::test]
 async fn a_cancelled_relogin_clears_the_rollback_marker_and_keeps_the_old_dir() {
     let fixture = Fixture::new(true);
     fixture.login("", false).await;

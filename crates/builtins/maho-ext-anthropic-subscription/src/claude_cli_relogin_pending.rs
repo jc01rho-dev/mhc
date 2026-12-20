@@ -21,11 +21,28 @@ async fn write_marker(path: &Path, body: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Written before the re-login publishes the slot that stops referencing `dir_id`.
+async fn dir_exists(path: &Path) -> std::io::Result<bool> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Written before the re-login publishes the slot that stops referencing `dir_id`. A slot can name a dir that
+/// was never created (a legacy sign-in retired by `anthropic-legacy-sign-out` mints a fresh `dir_id` without a
+/// dir): nothing on disk can then be retired, so no marker is needed and the re-login goes on. Only that case is
+/// tolerated; any other failure to write the marker fails the re-login, because the dir it protects exists.
 pub async fn mark_relogin_pending(agent_dir: &Path, dir_id: &str) -> anyhow::Result<()> {
-    let path = marker_path(agent_dir, dir_id)?;
+    let account_dir = crate::claude_cli_account_dir::account_dir_for(agent_dir, dir_id)?;
+    let path = account_dir.join(MARKER);
     let body = serde_json::json!({"pid": std::process::id()}).to_string();
-    write_marker(&path, &body).await?;
+    if let Err(error) = write_marker(&path, &body).await {
+        if error.kind() == std::io::ErrorKind::NotFound && !dir_exists(&account_dir).await? {
+            return Ok(());
+        }
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -130,5 +147,26 @@ mod tests {
             std::fs::write(account_dir(agent).join(MARKER), body).expect("marker");
             assert!(relogin_pending(agent, DIR_ID).await, "{body}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_never_created_dir_needs_no_marker_and_the_login_goes_on() {
+        let temp = tempfile::tempdir().expect("temp");
+        let agent = temp.path();
+        mark_relogin_pending(agent, DIR_ID)
+            .await
+            .expect("never-created dir tolerates the missing marker");
+        assert!(!account_dir(agent).exists());
+        assert!(!relogin_pending(agent, DIR_ID).await);
+    }
+
+    #[tokio::test]
+    async fn a_write_failure_on_an_existing_dir_fails_the_mark() {
+        let temp = tempfile::tempdir().expect("temp");
+        let agent = temp.path();
+        std::fs::create_dir_all(account_dir(agent)).expect("account dir");
+        std::fs::create_dir(account_dir(agent).join(MARKER)).expect("marker path blocked by a dir");
+        assert!(mark_relogin_pending(agent, DIR_ID).await.is_err());
+        assert!(relogin_pending(agent, DIR_ID).await);
     }
 }
