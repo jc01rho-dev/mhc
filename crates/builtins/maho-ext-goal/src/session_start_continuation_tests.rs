@@ -146,6 +146,16 @@ fn outage_that_ended_a_mixed_ladder_is_counted() {
     let trailing = read_trailing_goal_continuations(&mixed);
     assert_eq!(trailing.counted, 12);
     assert!(!trailing.waiting_out_limit);
+    // Only the answer that ended the fallback ladder decides: a limit refusal before an outage on the
+    // same turn is not a limit wait (senpi 83b8fc2bb9).
+    let ladder = wake(&[Answer::RateLimit, Answer::Outage]);
+    assert_eq!(
+        read_trailing_goal_continuations(&ladder),
+        TrailingGoalContinuations {
+            counted: 1,
+            waiting_out_limit: false,
+        }
+    );
 }
 
 #[test]
