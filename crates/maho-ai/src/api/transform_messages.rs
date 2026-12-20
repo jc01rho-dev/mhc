@@ -1,8 +1,8 @@
 //! Port of senpi packages/ai/src/api/transform-messages.ts.
 
 use crate::types::{
-    AssistantMessage, ContentBlock, Message, Model, TextContent, ToolResultMessage, UserContent,
-    is_video_mime_type,
+    AssistantMessage, ContentBlock, ImageContent, Message, Model, TextContent, ToolResultMessage,
+    UserContent, is_video_mime_type,
 };
 use crate::utils::diagnostics::now_ms;
 
@@ -147,6 +147,46 @@ pub fn downgrade_unsupported_images(
         .collect()
 }
 
+/// Tool results can carry an already-prefixed `data:<mime>;base64,...` payload even though
+/// `ImageContent.data` is raw base64. Strip only the canonical prefix for the declared MIME
+/// type so serializers never add a second prefix; leave raw and arbitrary payloads untouched.
+/// Port of senpi `normalizeToolResultImageData` (a6309f70e8).
+fn normalize_tool_result_image_data(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .map(|message| {
+            let Message::ToolResult(result) = message else {
+                return message.clone();
+            };
+            let mut changed = false;
+            let content = result
+                .content
+                .iter()
+                .map(|block| {
+                    let ContentBlock::Image(image) = block else {
+                        return block.clone();
+                    };
+                    let prefix = format!("data:{};base64,", image.mime_type);
+                    let Some(data) = image.data.strip_prefix(&prefix) else {
+                        return block.clone();
+                    };
+                    changed = true;
+                    ContentBlock::Image(ImageContent {
+                        data: data.to_owned(),
+                        ..image.clone()
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !changed {
+                return message.clone();
+            }
+            let mut result = result.clone();
+            result.content = content;
+            Message::ToolResult(result)
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TransformMessagesOptions {
     /// Preserve provider-native thinking/reasoning replay state for the current model. When false,
@@ -187,9 +227,13 @@ pub fn transform_messages_with_sources(
 ) -> Vec<(Message, Option<usize>)> {
     use std::collections::HashMap;
 
+    let normalized_messages = normalize_tool_result_image_data(messages);
     let mut tool_call_id_map: HashMap<String, String> = HashMap::new();
-    let image_aware_messages =
-        downgrade_unsupported_images(messages, model, &ImageDowngradeOptions::default());
+    let image_aware_messages = downgrade_unsupported_images(
+        &normalized_messages,
+        model,
+        &ImageDowngradeOptions::default(),
+    );
     let preserve_thinking = options.preserve_thinking.unwrap_or(true);
     let preserve_text_signatures = options.preserve_text_signatures.unwrap_or(false);
     let preserve_unsigned_thinking = options.preserve_unsigned_thinking.unwrap_or(false);
@@ -426,9 +470,24 @@ pub fn transform_messages_with_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{
-        ImageContent, InputModality, ProviderId, StopReason, ThinkingContent, ToolCall, Usage,
-    };
+    use crate::types::{InputModality, ProviderId, StopReason, ThinkingContent, ToolCall, Usage};
+
+    fn tool_result_image_message(data: &str, mime_type: &str) -> Message {
+        Message::ToolResult(ToolResultMessage {
+            nested_calls: None,
+            tool_call_id: "call_1".into(),
+            tool_name: "read".into(),
+            content: vec![ContentBlock::Image(ImageContent {
+                data: data.into(),
+                mime_type: mime_type.into(),
+            })],
+            details: None,
+            usage: None,
+            added_tool_names: None,
+            is_error: false,
+            timestamp: 0,
+        })
+    }
 
     fn any_model() -> Model {
         crate::models_generated::get_builtin_provider_models("anthropic").expect("models")[0]
@@ -487,6 +546,60 @@ mod tests {
             timestamp: 0,
             client_message_id: None,
         })
+    }
+
+    #[test]
+    fn strips_a_canonical_data_url_prefix_from_tool_result_images() {
+        let messages = vec![tool_result_image_message(
+            "data:image/png;base64,ZmFrZQ==",
+            "image/png",
+        )];
+        let transformed = transform_messages(
+            &messages,
+            &model_with_input(vec![InputModality::Text, InputModality::Image]),
+            None,
+            &TransformMessagesOptions::default(),
+        );
+        let Message::ToolResult(result) = &transformed[0] else {
+            panic!("tool result")
+        };
+        let ContentBlock::Image(image) = &result.content[0] else {
+            panic!("image block")
+        };
+        assert_eq!(image.data, "ZmFrZQ==");
+    }
+
+    #[test]
+    fn leaves_raw_and_noncanonical_image_payloads_untouched() {
+        let messages = vec![
+            tool_result_image_message("ZmFrZQ==", "image/png"),
+            tool_result_image_message("data:image/jpeg;base64,ZmFrZQ==", "image/png"),
+            tool_result_image_message("data:image/png,ZmFrZQ==", "image/png"),
+        ];
+        let transformed = transform_messages(
+            &messages,
+            &model_with_input(vec![InputModality::Text, InputModality::Image]),
+            None,
+            &TransformMessagesOptions::default(),
+        );
+        let payloads: Vec<&str> = transformed
+            .iter()
+            .filter_map(|message| match message {
+                Message::ToolResult(result) => match &result.content[0] {
+                    ContentBlock::Image(image) => Some(image.data.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            payloads,
+            vec![
+                "ZmFrZQ==",
+                "data:image/jpeg;base64,ZmFrZQ==",
+                "data:image/png,ZmFrZQ==",
+            ]
+        );
     }
 
     #[test]
