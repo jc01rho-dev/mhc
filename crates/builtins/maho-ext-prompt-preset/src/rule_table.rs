@@ -1,8 +1,9 @@
 // Port of `prompt-preset/rule-table.ts` (senpi 35b6f67742, senpi#8563): the renderer the rule-table presets
-// share. Each preset owns its rule data, and this file turns a table into the core.
-//
-// Upstream also returns `renderedRuleIds` for a host to ask whether a core states a rule; nothing in mhc reads
-// it, so the renderer returns only the prompt.
+// share (gpt-6.3, gpt-6.2, deepseek-v4-1-flash). Each preset owns its rule data, and this file turns a table
+// into the core and reports which rules it rendered, so a host can ask whether a preset's core states a rule
+// (for example `refusal-is-final`) without matching its text.
+
+use std::cell::RefCell;
 
 use maho_core::dynamic_prompt::{
     PromptSurface,
@@ -35,6 +36,12 @@ pub struct RuleTable<'a> {
     pub opening: fn(&str) -> String,
 }
 
+/// `RuleTablePrompt`.
+pub struct RuleTablePrompt {
+    pub prompt: String,
+    pub rendered_rule_ids: Vec<&'static str>,
+}
+
 fn active_rules<'a>(
     table: &RuleTable<'a>,
     tool_names: &[&str],
@@ -54,13 +61,11 @@ fn active_rules<'a>(
         .collect()
 }
 
-fn render_core(table: &RuleTable<'_>, context: &DynamicPromptCoreContext) -> String {
-    let tool_names: Vec<&str> = context
-        .tools
-        .iter()
-        .map(|tool| tool.name.as_str())
-        .collect();
-    let rules = active_rules(table, &tool_names, context.surface);
+fn render_core(
+    table: &RuleTable<'_>,
+    rules: &[&PromptRule],
+    context: &DynamicPromptCoreContext,
+) -> String {
     let mut sections: Vec<String> = table
         .sections
         .iter()
@@ -102,12 +107,25 @@ fn render_core(table: &RuleTable<'_>, context: &DynamicPromptCoreContext) -> Str
 pub fn build_rule_table_prompt(
     options: BuildDynamicSystemPromptOptions<'_>,
     table: &RuleTable<'_>,
-) -> String {
-    let core = |context: &DynamicPromptCoreContext| render_core(table, context);
-    let options = BuildDynamicSystemPromptOptions {
+) -> RuleTablePrompt {
+    let rendered_rule_ids: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+    let core = |context: &DynamicPromptCoreContext| {
+        let tool_names: Vec<&str> = context
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
+        let rules = active_rules(table, &tool_names, context.surface);
+        *rendered_rule_ids.borrow_mut() = rules.iter().map(|rule| rule.id).collect();
+        render_core(table, &rules, context)
+    };
+    let prompt = build_dynamic_system_prompt(&BuildDynamicSystemPromptOptions {
         core_prompt: Some(&core),
         workstation_dialect: Some(WorkstationDialect::Codex),
         ..options
-    };
-    build_dynamic_system_prompt(&options)
+    });
+    RuleTablePrompt {
+        prompt,
+        rendered_rule_ids: rendered_rule_ids.into_inner(),
+    }
 }

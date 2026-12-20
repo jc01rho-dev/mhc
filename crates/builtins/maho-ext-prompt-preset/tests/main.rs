@@ -13,6 +13,8 @@ mod faux_session;
 mod file_operations;
 #[path = "gpt_6_2_preset.rs"]
 mod gpt_6_2_preset;
+#[path = "gpt_6_3_preset.rs"]
+mod gpt_6_3_preset;
 #[path = "gpt_6_astra_read_wide.rs"]
 mod gpt_6_astra_read_wide;
 #[path = "hooks.rs"]

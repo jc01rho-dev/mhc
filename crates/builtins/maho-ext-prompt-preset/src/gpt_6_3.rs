@@ -19,7 +19,7 @@
 // handoff block and no stop-condition template, and spends no bold or capitalized emphasis.
 
 use crate::gpt_6_3_rules::{GPT63_SECTIONS, gpt63_rules};
-use crate::rule_table::{RuleTable, build_rule_table_prompt};
+use crate::rule_table::{RuleTable, RuleTablePrompt, build_rule_table_prompt};
 use maho_core::dynamic_prompt::build::BuildDynamicSystemPromptOptions;
 
 fn gpt63_opening(app_name: &str) -> String {
@@ -29,7 +29,7 @@ fn gpt63_opening(app_name: &str) -> String {
 }
 
 /// `buildGpt63Prompt`.
-pub fn build_gpt63_prompt(options: BuildDynamicSystemPromptOptions<'_>) -> String {
+pub fn build_gpt63_prompt(options: BuildDynamicSystemPromptOptions<'_>) -> RuleTablePrompt {
     let rules = gpt63_rules();
     let table = RuleTable {
         rules: &rules,

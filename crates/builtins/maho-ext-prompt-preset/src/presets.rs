@@ -3,6 +3,8 @@ use maho_core::dynamic_prompt::build::BuildDynamicSystemPromptOptions;
 pub struct ResolvedPromptPreset {
     pub name: PromptPresetName,
     pub prompt: String,
+    /// The ids of the rules a rule-table preset rendered, so a host can ask whether the core states a rule.
+    pub rendered_rule_ids: Option<Vec<&'static str>>,
     pub parts: Vec<maho_ext_api::DynamicSystemPromptPart>,
 }
 pub fn resolve_preset(
@@ -26,6 +28,11 @@ pub fn resolve_preset(
     let options = BuildDynamicSystemPromptOptions {
         on_parts: Some(&observer),
         ..options
+    };
+    let mut rendered_rule_ids = None;
+    let mut rule_table = |rendered: crate::rule_table::RuleTablePrompt| {
+        rendered_rule_ids = Some(rendered.rendered_rule_ids);
+        rendered.prompt
     };
     let prompt = match name {
         PromptPresetName::Auto => unreachable!("auto presets do not render"),
@@ -72,9 +79,9 @@ pub fn resolve_preset(
         PromptPresetName::DeepseekV4Flash0731 => {
             crate::deepseek_v4_flash_0731::build_deepseek_v4_flash_0731_prompt(options)
         }
-        PromptPresetName::DeepseekV41Flash => {
-            crate::deepseek_v4_1_flash::build_deepseek_v41_flash_prompt(options)
-        }
+        PromptPresetName::DeepseekV41Flash => rule_table(
+            crate::deepseek_v4_1_flash::build_deepseek_v41_flash_prompt(options),
+        ),
         PromptPresetName::DeepseekV4Pro => {
             crate::deepseek_v4_pro::build_deepseek_v4_pro_prompt(options)
         }
@@ -95,8 +102,8 @@ pub fn resolve_preset(
         PromptPresetName::Gpt55 => crate::gpt_5_5::build_gpt55_prompt(options),
         PromptPresetName::Gpt56 => crate::gpt_5_6::build_gpt56_prompt(options),
         PromptPresetName::Gpt6Astra => crate::gpt_6_astra::build_gpt6_astra_prompt(options),
-        PromptPresetName::Gpt62 => crate::gpt_6_2::build_gpt62_prompt(options),
-        PromptPresetName::Gpt63 => crate::gpt_6_3::build_gpt63_prompt(options),
+        PromptPresetName::Gpt62 => rule_table(crate::gpt_6_2::build_gpt62_prompt(options)),
+        PromptPresetName::Gpt63 => rule_table(crate::gpt_6_3::build_gpt63_prompt(options)),
     };
     let mut parts = captured.into_inner();
     for part in &mut parts {
@@ -112,6 +119,7 @@ pub fn resolve_preset(
     Some(ResolvedPromptPreset {
         name,
         prompt,
+        rendered_rule_ids,
         parts,
     })
 }
