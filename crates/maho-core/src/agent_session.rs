@@ -621,6 +621,8 @@ pub struct PendingModelSwitch {
     pub persist_default: bool,
     pub notice: String,
     pub switch_token_scale: f64,
+    /// The durable effect id of the RPC selection that admitted this held switch, if any (senpi#8714).
+    pub effect_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -4791,6 +4793,7 @@ impl crate::retry_fallback::controller::RetryFallbackDeps for SessionFallbackDep
                     },
                     false,
                     Some(thinking),
+                    None,
                     None,
                 )
                 .await?;
@@ -10024,6 +10027,7 @@ impl AgentSession {
             // A held switch the target still cannot fit is refused once, not retried on every prompt.
             self.state().pending_model_switch = None;
             self.assert_model_usable_for_switch(&pending.model, admitted)?;
+            let landing_effect_id = pending.effect_id.clone();
             let Some(switch_res) = race_prep_abort(
                 &prep_signal,
                 heap_future(|| {
@@ -10032,6 +10036,7 @@ impl AgentSession {
                         pending.persist_default,
                         maho_ext_api::ModelSelectSource::Set,
                         false,
+                        landing_effect_id.as_deref(),
                     )
                 }),
             )
@@ -14902,17 +14907,41 @@ impl AgentSession {
 
     pub async fn set_model(&self, model: Model) -> Result<Option<SystemPromptChangeEvent>, String> {
         self.cancel_probe_back();
-        self.set_model_internal(model, true, maho_ext_api::ModelSelectSource::Set, true)
-            .await
+        self.set_model_internal(
+            model,
+            true,
+            maho_ext_api::ModelSelectSource::Set,
+            true,
+            None,
+        )
+        .await
     }
 
     pub async fn set_session_model(
         &self,
         model: Model,
     ) -> Result<Option<SystemPromptChangeEvent>, String> {
+        self.set_session_model_tracked(model, None).await
+    }
+
+    /// Session-scoped RPC selection stamped with the durable `effect_id` (senpi#8714). Like
+    /// [`Self::set_session_model`], an RPC switch never rewrites the machine-wide default, but the
+    /// id rides along on the `model_changed` event and any compaction-held switch so the effect
+    /// ledger settles the matching receipt end to end.
+    pub async fn set_session_model_tracked(
+        &self,
+        model: Model,
+        effect_id: Option<&str>,
+    ) -> Result<Option<SystemPromptChangeEvent>, String> {
         self.cancel_probe_back();
-        self.set_model_internal(model, false, maho_ext_api::ModelSelectSource::Set, true)
-            .await
+        self.set_model_internal(
+            model,
+            false,
+            maho_ext_api::ModelSelectSource::Set,
+            true,
+            effect_id,
+        )
+        .await
     }
 
     fn reduce_for_switch_target(
@@ -15131,9 +15160,18 @@ impl AgentSession {
         persist_default: bool,
         source: maho_ext_api::ModelSelectSource,
         allow_deferral: bool,
+        effect_id: Option<&str>,
     ) -> Result<Option<SystemPromptChangeEvent>, String> {
-        self.switch_model_with_thinking(model, persist_default, source, allow_deferral, None, None)
-            .await
+        self.switch_model_with_thinking(
+            model,
+            persist_default,
+            source,
+            allow_deferral,
+            None,
+            None,
+            effect_id,
+        )
+        .await
     }
 
     /// `thinking` is the ephemeral (fallback) level; `favorite_thinking` is a favorite entry's own
@@ -15146,6 +15184,7 @@ impl AgentSession {
         allow_deferral: bool,
         thinking: Option<ModelThinkingLevel>,
         favorite_thinking: Option<(Option<ModelThinkingLevel>, Option<ThinkingSelection>)>,
+        effect_id: Option<&str>,
     ) -> Result<Option<SystemPromptChangeEvent>, String> {
         if let Some(refusal) =
             maho_ai::model_execution_gate::execution_refusal(&model.provider, &model.id)
@@ -15418,6 +15457,7 @@ impl AgentSession {
             thinking_level: thinking_level_from_model_level(self.thinking_level())
                 .unwrap_or(ThinkingLevel::Minimal),
             source,
+            effect_id: effect_id.map(str::to_owned),
         });
         if old_tier != self.service_tier() {
             self.emit(AgentSessionEvent::ServiceTierChanged {
@@ -15494,6 +15534,7 @@ impl AgentSession {
                     true,
                     None,
                     Some(favorite_thinking),
+                    None,
                 )
                 .await?;
             return Ok(Some(ModelCycleResult {

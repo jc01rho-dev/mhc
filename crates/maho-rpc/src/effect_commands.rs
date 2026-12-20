@@ -647,7 +647,9 @@ pub async fn run_set_model(ctx: &EffectCommandContext, command: &Value) -> Value
             );
         }
     };
-    // A switch held for compaction stays `accepted` until it lands; otherwise it is done.
+    // A switch held for compaction stays `accepted` until it lands. Otherwise the `model_changed`
+    // event carrying this effect id (senpi#8714) settles it done/applied through `ledger.observe`;
+    // only settle here when that did not happen, and never append a second terminal record.
     if ctx.session.has_pending_model_switch() {
         let _ = ledger.transition(
             effect_id,
@@ -657,7 +659,11 @@ pub async fn run_set_model(ctx: &EffectCommandContext, command: &Value) -> Value
                 ..Default::default()
             },
         );
-    } else {
+    } else if ledger
+        .status(effect_id, None)
+        .map(|status| status.state != EffectState::Done)
+        .unwrap_or(true)
+    {
         let _ = ledger.transition(
             effect_id,
             EffectState::Done,
@@ -909,6 +915,9 @@ mod tests {
             "context_budget"
         );
         *fake.set_model_error.lock().unwrap() = None;
+        // Script a switch that is held for compaction: the receipt stays accepted/compaction.
+        fake.pending_switch
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let held = run_set_model(
             &ctx,
             &json!({"type":"set_model","provider":"anthropic","modelId":"claude","effectId":"e3"}),

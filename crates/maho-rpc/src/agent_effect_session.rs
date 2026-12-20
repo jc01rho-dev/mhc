@@ -80,9 +80,9 @@ pub fn narrow(event: &AgentSessionEvent) -> Option<EffectSessionEvent> {
                 .map(|input| input.client_message_id.clone())
                 .collect(),
         },
-        AgentSessionEvent::ModelChanged { .. } => {
-            EffectSessionEvent::ModelChanged { effect_id: None }
-        }
+        AgentSessionEvent::ModelChanged { effect_id, .. } => EffectSessionEvent::ModelChanged {
+            effect_id: effect_id.clone(),
+        },
         _ => return None,
     })
 }
@@ -266,15 +266,16 @@ impl EffectSession for AgentEffectSession {
         &self,
         provider: &str,
         model_id: &str,
-        _effect_id: Option<String>,
+        effect_id: Option<String>,
     ) -> BoxFuture<'_, Result<Option<String>, SetModelError>> {
         let model = self.session.model_registry().find(provider, model_id);
         let missing = format!("Model not found: {provider}/{model_id}");
         Box::pin(async move {
             let model = model.ok_or(SetModelError::Other(missing))?;
-            // Session-scoped: an RPC switch never rewrites the machine-wide default model.
+            // Session-scoped: an RPC switch never rewrites the machine-wide default model. The
+            // effect id rides along on model_changed so the durable receipt settles (senpi#8714).
             self.session
-                .set_session_model(model)
+                .set_session_model_tracked(model, effect_id.as_deref())
                 .await
                 .map(|change| change.and_then(|change| change.system_prompt_name))
                 .map_err(SetModelError::Other)

@@ -812,6 +812,8 @@ pub(crate) mod test_session {
         pub durable: Mutex<String>,
         pub entries: Mutex<Vec<Value>>,
         pub streaming: std::sync::atomic::AtomicBool,
+        /// When true, `has_pending_model_switch` reports a switch held for compaction (scripted).
+        pub pending_switch: std::sync::atomic::AtomicBool,
         pub abort_source: Mutex<Option<String>>,
         pub streaming_id: Mutex<Option<String>>,
         pub restored: Mutex<Vec<PreparedAdmissionInput>>,
@@ -837,6 +839,7 @@ pub(crate) mod test_session {
                 durable: Mutex::new(format!("durable-{route}")),
                 entries: Mutex::default(),
                 streaming: false.into(),
+                pending_switch: false.into(),
                 abort_source: Mutex::default(),
                 streaming_id: Mutex::default(),
                 restored: Mutex::default(),
@@ -894,6 +897,10 @@ pub(crate) mod test_session {
         }
         fn is_streaming(&self) -> bool {
             self.streaming.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn has_pending_model_switch(&self) -> bool {
+            self.pending_switch
+                .load(std::sync::atomic::Ordering::SeqCst)
         }
         fn current_abort_source(&self) -> Option<String> {
             self.abort_source.lock().unwrap().clone()

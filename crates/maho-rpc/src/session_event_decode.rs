@@ -291,6 +291,10 @@ pub fn session_event_from_record(record: &Value) -> Option<AgentSessionEvent> {
             model: get(record, "model")?,
             thinking_level: get(record, "thinkingLevel")?,
             source: model_source(record.get("source")?.as_str()?)?,
+            effect_id: record
+                .get("effectId")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned),
         }),
         "model_change_pending" => Some(E::ModelChangePending {
             model: get(record, "model")?,
@@ -553,6 +557,7 @@ mod tests {
                 model: model(),
                 thinking_level: maho_ai::types::ThinkingLevel::Minimal,
                 source: ModelSelectSource::Cycle,
+                effect_id: None,
             },
             AgentSessionEvent::SessionInfoChanged {
                 name: Some("named".into()),

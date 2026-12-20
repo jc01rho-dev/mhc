@@ -8082,6 +8082,8 @@ pub enum AgentSessionEvent {
         model: Model,
         thinking_level: ThinkingLevel,
         source: ModelSelectSource,
+        /// The durable effect id of the RPC selection that caused this change, if any (senpi#8714).
+        effect_id: Option<String>,
     },
     ModelChangeRejected {
         model: Model,
