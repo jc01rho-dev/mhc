@@ -532,3 +532,31 @@ fn given_quarantined_json_beside_an_unreadable_ledger_when_reconciled_then_one_q
     );
     assert_eq!(list[0].input.reason(), Some("ledger_unreadable"));
 }
+
+// omo #16844 (`wiring-reflection-attempt.test.ts`): a legacy run id recurred, so an earlier failed
+// final without a generation sits beside a later, unfinished ledger.
+#[test]
+fn backfill_never_attributes_a_failed_final_without_a_generation_to_a_later_ledger() {
+    let root = tempfile::tempdir().unwrap();
+    let (identity, run_dir) = identity_with_run(root.path(), "run-1", true);
+    write_run_json_atomic(
+        &run_dir.join("final.json"),
+        &serde_json::json!({
+            "version": 1,
+            "runId": "run-1",
+            "outcome": "failed",
+            "finishedAt": "2026-08-10T10:00:00.000Z",
+        }),
+        0o600,
+    )
+    .unwrap();
+
+    crate::worker::run_receipt_backfill::backfill_run_receipt_sync(
+        &identity.paths.runtime,
+        &run_dir,
+        None,
+        None,
+    );
+
+    assert!(read_receipts(&identity.paths.runtime).is_empty());
+}

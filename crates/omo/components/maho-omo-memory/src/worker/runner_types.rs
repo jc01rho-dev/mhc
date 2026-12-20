@@ -42,6 +42,13 @@ pub trait ReflectionReservationPort {
         let _ = (is_stale, wait_timeout_ms);
         Ok(None)
     }
+    /// Releases the reservation of a launch that failed before any worker took ownership, leaving
+    /// journals and pending work for a healthy launcher (omo #16886). Ports without a store have
+    /// nothing to release.
+    fn release_failed_launch(&self, run: &ReservedRun) -> Result<(), String> {
+        let _ = run;
+        Ok(())
+    }
 }
 
 pub struct ReflectionRunResult {

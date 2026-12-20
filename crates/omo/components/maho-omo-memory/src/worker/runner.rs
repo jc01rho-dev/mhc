@@ -45,6 +45,9 @@ pub struct NativeReflectionCallbacks<'a> {
     pub warn: &'a dyn Fn(&str),
 }
 impl SenpiSubprocessRunner {
+    /// Launches a reserved run. An error before the supervisor is dispatched means no worker took
+    /// ownership, so the reservation is released at once instead of waiting for stale-lock recovery
+    /// (omo #16886); journals and pending work stay for a healthy launcher.
     pub async fn launch_native(
         &mut self,
         input: ReflectionRunnerInput<'_>,
@@ -60,6 +63,43 @@ impl SenpiSubprocessRunner {
             Option<super::run_finalization_types::ReservationRunResult>,
             String,
         >,
+    ) -> Result<ReflectionRunResult, String> {
+        let run = input.run;
+        let reservation = input.reservation;
+        let warn = options.callbacks.warn;
+        let dispatched = std::cell::Cell::new(false);
+        let on_dispatch = || dispatched.set(true);
+        let result = self
+            .launch_native_reserved(input, cache, options, live, terminal_gate, &on_dispatch)
+            .await;
+        // After dispatch the supervisor may outlive us. Only finalization or recovery can release it.
+        if result.is_err()
+            && !dispatched.get()
+            && let Err(error) = reservation.release_failed_launch(run)
+        {
+            warn(&format!(
+                "memory reflection launch cleanup failed for {}: {error}",
+                run.run_id
+            ));
+        }
+        result
+    }
+    async fn launch_native_reserved(
+        &mut self,
+        input: ReflectionRunnerInput<'_>,
+        cache: &mut super::model_preflight::ModelPreflight,
+        options: NativeReflectionExecutionOptions<'_>,
+        live: Option<&mut dyn ReflectionLiveSession>,
+        terminal_gate: impl FnOnce(
+            &mut dyn FnMut() -> Result<
+                Option<super::run_finalization_types::ReservationRunResult>,
+                String,
+            >,
+        ) -> Result<
+            Option<super::run_finalization_types::ReservationRunResult>,
+            String,
+        >,
+        on_dispatch: &dyn Fn(),
     ) -> Result<ReflectionRunResult, String> {
         let callbacks = options.callbacks;
         let settings = crate::reflection_settings::resolve_agent_reflection_settings(
@@ -111,6 +151,7 @@ impl SenpiSubprocessRunner {
             options: options.child,
             finalization: &context,
             memory_root: options.memory_root.or(admission_memory_root.as_deref()),
+            on_dispatch,
         };
         let identity = input.identity;
         self.launch(
