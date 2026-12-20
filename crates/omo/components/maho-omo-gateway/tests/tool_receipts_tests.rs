@@ -19,7 +19,6 @@ use maho_omo_gateway::thread::component::{
 };
 use maho_omo_gateway::thread::control::create::Retrying;
 use maho_omo_gateway::thread::control::prompt_guidance::queued_prompt_guidance;
-use maho_omo_gateway::thread::control::receipt_record::stored_key;
 use maho_omo_gateway::thread::control::refusal_texts::{strip_provenance, with_guidance};
 use maho_omo_gateway::thread::engine::GatewayResolution;
 use maho_omo_gateway::thread::errors::thread_tool_failure;
@@ -30,6 +29,7 @@ use maho_omo_gateway::thread::store_api::GatewayStoreApi;
 use maho_omo_gateway::thread::store_ops::StoreError;
 use maho_omo_gateway::thread::store_tool_receipts::{
     ToolReceiptBegin, ToolReceiptBeginRequest, ToolReceiptScope, ToolReceiptSettleRequest,
+    receipt_digest,
 };
 use maho_omo_gateway::thread::tool_receipts::{RECEIPT_HORIZON_MS, ToolReceiptStore, ToolReceipts};
 use maho_omo_gateway::thread::types::{AdmissionLedger, Provenance};
@@ -696,13 +696,18 @@ fn a_create_answer_with_queued_guidance_replays_byte_equal_and_the_record_stores
 
     let connection =
         rusqlite::Connection::open(gateway_database_path(dir.path())).expect("store file");
-    let stored: String = connection
+    let principal = format!("session:{CALLER}");
+    let (stored_key, stored): (Vec<u8>, String) = connection
         .query_row(
-            "SELECT result FROM receipts WHERE principal = ?1 AND operation = 'thread_create' AND idempotency_key = ?2",
-            rusqlite::params![format!("session:{CALLER}"), stored_key(&format!("session:{CALLER}"), "thread_create", "create-wake-1")],
-            |row| row.get(0),
+            "SELECT idempotency_key, result FROM receipts WHERE principal = ?1 AND operation = 'thread_create' AND typeof(idempotency_key) = 'blob'",
+            rusqlite::params![principal],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .expect("the stored receipt");
+    assert_eq!(
+        stored_key,
+        receipt_digest(&principal, "thread_create", "create-wake-1")
+    );
     assert!(!stored.contains("runs when"), "{stored}");
     assert!(!stored.contains("create-wake-1"), "{stored}");
 }

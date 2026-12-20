@@ -3,8 +3,10 @@
 //! Upstream counterpart: `thread/gateway/store-tool-receipts.ts`. Every operation is one `BEGIN IMMEDIATE`
 //! transaction. The tool-receipt wrapper that calls these around a tool's execution is not ported (`create_tool.rs`).
 
+use rusqlite::types::Value as SqliteValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::constants::GATEWAY_RECEIPT_RETENTION_MS;
 use super::store_ops::{
@@ -81,6 +83,46 @@ pub enum ToolReceiptBegin {
     },
 }
 
+/// The 32-byte SHA-256 digest of a receipt's scope (#16076): the key the `receipts` table stores, so the store cannot
+/// list anyone's keys.
+pub fn receipt_digest(principal: &str, operation: &str, key: &str) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(format!("{principal}\u{0}{operation}\u{0}{key}").as_bytes());
+    hasher.finalize().to_vec()
+}
+
+fn v_blob(bytes: Vec<u8>) -> SqliteValue {
+    SqliteValue::Blob(bytes)
+}
+
+/// Run under the caller's transaction/snapshot: a live legacy owner still completes its original TEXT slot. New and
+/// expired keys use the digest. `BLOB` and `TEXT` are distinct SQLite primary keys even when the caller supplies a hex
+/// digest as its own key, so a row written under the raw key before the store hashed keys (#16076) is found by the text
+/// arm and kept under it until it expires.
+pub fn receipt_storage_key(
+    ctx: &StoreContext,
+    principal: &str,
+    operation: &str,
+    key: &str,
+    now: i64,
+) -> Result<SqliteValue, StoreError> {
+    let digest = receipt_digest(principal, operation, key);
+    let held = ctx.one(
+        "SELECT typeof(idempotency_key) AS format FROM receipts WHERE principal = ? AND operation = ? AND idempotency_key IN (?,?) AND expires_at>? ORDER BY typeof(idempotency_key) LIMIT 1",
+        &[
+            v_str(principal),
+            v_str(operation),
+            v_str(key),
+            v_blob(digest.clone()),
+            v_i64(now),
+        ],
+    )?;
+    Ok(match held {
+        Some(row) if row_str(&row, "format") == "text" => v_str(key),
+        _ => v_blob(digest),
+    })
+}
+
 struct StoredReceipt {
     args_hash: String,
     status: String,
@@ -92,13 +134,14 @@ struct StoredReceipt {
 fn select_receipt(
     ctx: &StoreContext,
     scope: &ToolReceiptScope,
+    stored: &SqliteValue,
 ) -> Result<Option<StoredReceipt>, StoreError> {
     let found = ctx.one(
         "SELECT args_hash, status, owner_instance, result, error_note FROM receipts WHERE principal = ? AND operation = ? AND idempotency_key = ?",
         &[
             v_str(&scope.principal),
             v_str(&scope.operation),
-            v_str(&scope.idempotency_key),
+            stored.clone(),
         ],
     )?;
     Ok(found.map(|row| StoredReceipt {
@@ -121,31 +164,39 @@ pub fn tool_receipt_begin(
 ) -> Result<ToolReceiptBegin, StoreError> {
     transaction(ctx, "tool_receipt_begin", || {
         let scope = &request.scope;
+        let stored = receipt_storage_key(
+            ctx,
+            &scope.principal,
+            &scope.operation,
+            &scope.idempotency_key,
+            request.now,
+        )?;
         ctx.run(
             "DELETE FROM receipts WHERE principal = ? AND operation = ? AND idempotency_key = ? AND expires_at <= ?",
             &[
                 v_str(&scope.principal),
                 v_str(&scope.operation),
-                v_str(&scope.idempotency_key),
+                stored.clone(),
                 v_i64(request.now),
             ],
         )?;
-        admit_tool_receipt(ctx, request)
+        admit_tool_receipt(ctx, request, &stored)
     })
 }
 
 fn admit_tool_receipt(
     ctx: &StoreContext,
     request: &ToolReceiptBeginRequest,
+    stored: &SqliteValue,
 ) -> Result<ToolReceiptBegin, StoreError> {
     let scope = &request.scope;
-    let Some(receipt) = select_receipt(ctx, scope)? else {
+    let Some(receipt) = select_receipt(ctx, scope, stored)? else {
         ctx.run(
             "INSERT INTO receipts (principal, operation, idempotency_key, args_hash, status, delivery_id, owner_instance, created_at, updated_at, expires_at) VALUES (?, ?, ?, ?, 'prepared', NULL, ?, ?, ?, ?)",
             &[
                 v_str(&scope.principal),
                 v_str(&scope.operation),
-                v_str(&scope.idempotency_key),
+                stored.clone(),
                 v_str(&request.args_hash),
                 v_str(&ctx.config.instance_id),
                 v_i64(request.now),
@@ -179,7 +230,7 @@ fn admit_tool_receipt(
                 v_i64(request.now),
                 v_str(&scope.principal),
                 v_str(&scope.operation),
-                v_str(&scope.idempotency_key),
+                stored.clone(),
             ],
         )?;
     }
@@ -189,7 +240,7 @@ fn admit_tool_receipt(
             &[
                 v_str(&scope.principal),
                 v_str(&scope.operation),
-                v_str(&scope.idempotency_key),
+                stored.clone(),
             ],
         )?
         .and_then(|row| row_opt_str(&row, "error_note"));
@@ -203,7 +254,7 @@ fn admit_tool_receipt(
             v_i64(request.now),
             v_str(&scope.principal),
             v_str(&scope.operation),
-            v_str(&scope.idempotency_key),
+            stored.clone(),
         ],
     )?;
     Ok(ToolReceiptBegin::Retry { error_note })
@@ -217,6 +268,13 @@ pub fn tool_receipt_settle(
 ) -> Result<bool, StoreError> {
     transaction(ctx, "tool_receipt_settle", || {
         let scope = &request.scope;
+        let stored = receipt_storage_key(
+            ctx,
+            &scope.principal,
+            &scope.operation,
+            &scope.idempotency_key,
+            request.now,
+        )?;
         let changed = match &request.settlement {
             ToolReceiptSettlement::Completed { result } => ctx.run(
                 "UPDATE receipts SET status = 'completed', result = ?, updated_at = ? WHERE principal = ? AND operation = ? AND idempotency_key = ? AND status = 'prepared' AND owner_instance = ?",
@@ -225,7 +283,7 @@ pub fn tool_receipt_settle(
                     v_i64(request.now),
                     v_str(&scope.principal),
                     v_str(&scope.operation),
-                    v_str(&scope.idempotency_key),
+                    stored.clone(),
                     v_str(&ctx.config.instance_id),
                 ],
             )?,
@@ -236,7 +294,7 @@ pub fn tool_receipt_settle(
                     v_i64(request.now),
                     v_str(&scope.principal),
                     v_str(&scope.operation),
-                    v_str(&scope.idempotency_key),
+                    stored.clone(),
                     v_str(&ctx.config.instance_id),
                 ],
             )?,
@@ -254,6 +312,13 @@ pub fn tool_receipt_revise(
 ) -> Result<bool, StoreError> {
     transaction(ctx, "tool_receipt_revise", || {
         let scope = &request.scope;
+        let stored = receipt_storage_key(
+            ctx,
+            &scope.principal,
+            &scope.operation,
+            &scope.idempotency_key,
+            request.now,
+        )?;
         let changed = ctx.run(
             "UPDATE receipts SET result = ?, updated_at = ? WHERE principal = ? AND operation = ? AND idempotency_key = ? AND status = 'completed' AND owner_instance = ?",
             &[
@@ -261,7 +326,7 @@ pub fn tool_receipt_revise(
                 v_i64(request.now),
                 v_str(&scope.principal),
                 v_str(&scope.operation),
-                v_str(&scope.idempotency_key),
+                stored.clone(),
                 v_str(&ctx.config.instance_id),
             ],
         )?;
@@ -277,12 +342,19 @@ pub fn tool_receipt_release(
     scope: &ToolReceiptScope,
 ) -> Result<bool, StoreError> {
     transaction(ctx, "tool_receipt_release", || {
+        let stored = receipt_storage_key(
+            ctx,
+            &scope.principal,
+            &scope.operation,
+            &scope.idempotency_key,
+            0,
+        )?;
         let changed = ctx.run(
             "DELETE FROM receipts WHERE principal = ? AND operation = ? AND idempotency_key = ? AND status = 'prepared' AND owner_instance = ? AND error_note IS NULL",
             &[
                 v_str(&scope.principal),
                 v_str(&scope.operation),
-                v_str(&scope.idempotency_key),
+                stored,
                 v_str(&ctx.config.instance_id),
             ],
         )?;

@@ -339,12 +339,9 @@ impl ToolReceipts {
             operation: name.to_owned(),
             idempotency_key: explicit.map_or_else(|| format!("call:{call_id}"), str::to_owned),
         };
-        // The receipt book stores the key as its hash over the scope, so the store cannot list anyone's keys (#14951).
+        // The store keeps the key as its digest over the scope (#16076); this instance's own maps key by the same hash,
+        // so no caller key text is held here either (#14951).
         let key = stored_key(&scope.principal, &scope.operation, &scope.idempotency_key);
-        let stored = ToolReceiptScope {
-            idempotency_key: key.clone(),
-            ..scope
-        };
         let at = self.store.receipt_now();
         {
             // The slot is taken before the admission, so overlapping calls cannot all pass the check.
@@ -359,7 +356,7 @@ impl ToolReceipts {
             ledger.slots.take(&key);
         }
         let begun = self.store.begin(&ToolReceiptBeginRequest {
-            scope: stored.clone(),
+            scope: scope.clone(),
             now: at,
             args_hash: hash_args(args),
             retry_uncertain: name == "thread_create",
@@ -426,7 +423,7 @@ impl ToolReceipts {
                     // A keyed read records no content: a repeat with the same fingerprint runs the read again (#14951).
                     self.ledger().rerunning.insert(key.clone());
                     return Admission::Run(Run {
-                        scope: stored,
+                        scope,
                         key,
                         retrying: None,
                         rerunning: true,
@@ -458,7 +455,7 @@ impl ToolReceipts {
                 let decoded = decode_note(error_note.as_deref(), args);
                 self.ledger().first_notes.insert(key.clone(), error_note);
                 Admission::Run(Run {
-                    scope: stored,
+                    scope,
                     key,
                     retrying: Some(Retrying {
                         error_note: decoded,
@@ -467,7 +464,7 @@ impl ToolReceipts {
                 })
             }
             ToolReceiptBegin::Accepted => Admission::Run(Run {
-                scope: stored,
+                scope,
                 key,
                 retrying: None,
                 rerunning: false,
