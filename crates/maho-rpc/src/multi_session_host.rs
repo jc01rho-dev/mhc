@@ -6144,6 +6144,7 @@ impl HostCore {
             if let Err(error) = workers.close_marked(session_id).await {
                 eprintln!("senpi rpc close for session {session_id} failed: {error}");
             }
+            self.seal_last_detach(session_id);
             self.forget_session(session_id);
             return;
         }
@@ -6173,7 +6174,22 @@ impl HostCore {
         if let Err(error) = closed {
             eprintln!("senpi rpc close for session {session_id} failed: {error}");
         }
+        self.seal_last_detach(session_id);
         self.forget_session(session_id);
+    }
+    /// The last hold ended the handle, not the transcript (senpi#8721): sealed `session_closed { reason:
+    /// "last_detach" }` before the writer forgets the subscribers' last view. Neither a disconnect nor a release owes a
+    /// close reply.
+    fn seal_last_detach(&self, session_id: &str) {
+        if let Ok(value) =
+            serde_json::to_value(crate::rpc_types::RpcSessionLifecycleEvent::SessionClosed {
+                session_id: session_id.into(),
+                reason: Some(crate::session_status::LAST_DETACH_REASON.into()),
+                session_path: None,
+            })
+        {
+            self.route(session_id, None, value);
+        }
     }
     /// Idle eviction (senpi `evictIdleSession`): drains every attachment because eviction ends the
     /// shared session. A RETAINED session with a file is PARKED - `session_parked` names the path it
