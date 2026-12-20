@@ -441,6 +441,16 @@ impl crate::worker::runner_types::ReflectionReservationPort for ReflectionReserv
         ReflectionReservationStore::promote_pending(self, wait_timeout_ms)
             .map_err(|error| error.to_string())
     }
+    fn set_aside_pending(
+        &self,
+        is_stale: &crate::worker::run_finalization_types::StaleQueuePredicate<'_>,
+        wait_timeout_ms: Option<u64>,
+    ) -> Result<
+        Option<memory_core::reflection::ReservedRun>,
+        memory_core::reflection::ReservationError,
+    > {
+        ReflectionReservationStore::set_aside_pending(self, is_stale, wait_timeout_ms)
+    }
 }
 #[cfg(test)]
 mod tests {

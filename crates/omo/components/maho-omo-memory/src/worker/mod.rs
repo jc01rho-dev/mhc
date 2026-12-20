@@ -45,6 +45,7 @@ pub mod run_receipt_backfill;
 #[cfg(test)]
 mod run_receipts_tests;
 pub mod run_reconciliation;
+pub mod run_reconciliation_stale_queue;
 pub mod run_reconciliation_sweep;
 pub mod run_sentinel;
 pub mod run_temporaries;

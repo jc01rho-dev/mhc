@@ -371,6 +371,12 @@ pub async fn reconcile_reflection_runs_with_signal(
             Err(error) => return Err(error.to_string()),
         }
     }
+    super::run_reconciliation_stale_queue::set_aside_stale_queue(
+        context,
+        recovery,
+        defer_on_scheduler_contention,
+    )?;
+    throw_if_aborted(signal)?;
     let prelaunch = reconcile_prelaunch_with_signal(context, recovery, signal)?;
     throw_if_aborted(signal)?;
     if let Some(result) = prelaunch {
