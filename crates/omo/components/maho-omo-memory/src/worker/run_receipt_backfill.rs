@@ -17,26 +17,25 @@ use crate::worker::run_artifacts::read_run_json;
 
 type ReceiptWarning<'a> = dyn Fn(&str, &BTreeMap<String, String>) + 'a;
 
+/// `false` only when a receipt exists and its write failed; artifacts that yield no receipt never will.
 pub async fn backfill_run_receipt(
     runtime_dir: &Path,
     run_dir: &Path,
     port: Option<&dyn MemoryReceiptsPort>,
     warn: Option<&ReceiptWarning<'_>>,
-) {
-    if let Some(receipt) = terminal_receipt(run_dir) {
-        emit_memory_receipt(runtime_dir, &receipt, port, warn);
-    }
+) -> bool {
+    backfill_run_receipt_sync(runtime_dir, run_dir, port, warn)
 }
 
+/// [`backfill_run_receipt`] without the async wrapper.
 pub fn backfill_run_receipt_sync(
     runtime_dir: &Path,
     run_dir: &Path,
     port: Option<&dyn MemoryReceiptsPort>,
     warn: Option<&ReceiptWarning<'_>>,
-) {
-    if let Some(receipt) = terminal_receipt(run_dir) {
-        emit_memory_receipt(runtime_dir, &receipt, port, warn);
-    }
+) -> bool {
+    terminal_receipt(run_dir)
+        .is_none_or(|receipt| emit_memory_receipt(runtime_dir, &receipt, port, warn))
 }
 
 fn terminal_receipt(run_dir: &Path) -> Option<MemoryReceiptInput> {
