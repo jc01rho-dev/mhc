@@ -265,18 +265,170 @@ async fn lifecycle_ui_omits_prompt_title_for_secret_input() {
     ));
 }
 
+/// Records every fire-and-forget update that reaches the bound UI.
+#[derive(Default)]
+struct UpdateCountingUi(Mutex<Vec<&'static str>>);
+impl UpdateCountingUi {
+    fn record(&self, update: &'static str) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(update);
+    }
+    fn updates(&self) -> Vec<&'static str> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+impl ExtensionUi for UpdateCountingUi {
+    fn factories(&self) -> Option<&dyn ExtensionUiFactories> {
+        Some(self)
+    }
+    fn select<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [String],
+        _: ExtensionUiDialogOptions,
+    ) -> UiFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn confirm<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: ExtensionUiDialogOptions,
+    ) -> UiFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+    fn input<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: ExtensionUiDialogOptions,
+    ) -> UiFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn notify(&self, _: &str, _: NotificationType) {
+        self.record("notify");
+    }
+    fn set_status(&self, _: &str, _: Option<&str>) {
+        self.record("set_status");
+    }
+    fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {
+        self.record("set_widget");
+    }
+    fn set_header(&self, _: Option<ComponentFactory>) {}
+    fn set_footer(&self, _: Option<ComponentFactory>) {}
+    fn set_title(&self, _: &str) {
+        self.record("set_title");
+    }
+    fn paste_to_editor(&self, _: &str) {}
+    fn set_editor_text(&self, _: &str) {}
+    fn get_editor_text(&self) -> String {
+        String::new()
+    }
+    fn custom(&self, _: ComponentFactory, _: CustomUiOptions) -> ExtensionFuture<'_, JsonValue> {
+        Box::pin(async { Err("UI not available".into()) })
+    }
+    fn theme(&self) -> Theme {
+        Theme::default()
+    }
+}
+impl ExtensionUiFactories for UpdateCountingUi {
+    fn set_widget_factory(
+        &self,
+        _: &str,
+        _: Option<TuiComponentFactory>,
+        _: ExtensionWidgetOptions,
+    ) {
+    }
+    fn set_header_factory(&self, _: Option<TuiComponentFactory>) {
+        self.record("set_header_factory");
+    }
+    fn set_footer_factory(&self, _: Option<FooterComponentFactory>) {}
+    fn custom_factory(
+        &self,
+        _: CustomComponentFactory,
+        _: CustomUiFactoryOptions,
+    ) -> ExtensionFuture<'_, JsonValue> {
+        Box::pin(async { Err("UI not available".into()) })
+    }
+}
+
+// A factory interface retained past retirement cannot reach the bound UI; the stale update is
+// dropped rather than raised as a panic.
 #[test]
 fn retained_ui_factory_interface_cannot_bypass_stale_guard() {
+    let inner = Arc::new(UpdateCountingUi::default());
     let runtime = ExtensionRuntime::default();
-    let ui =
-        maho_ext_host::ui::LifecycleUi::new(Arc::new(TestUi), runtime.clone(), Arc::new(|_| {}));
+    let ui = maho_ext_host::ui::LifecycleUi::new(inner.clone(), runtime.clone(), Arc::new(|_| {}));
     let factories = ui.factories().unwrap();
     factories.set_header_factory(None);
     runtime.invalidate("replaced");
-    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        factories.set_header_factory(None)
-    }))
-    .unwrap_err();
+    factories.set_header_factory(None);
+    assert_eq!(inner.updates(), ["set_header_factory"]);
+}
+
+// Fire-and-forget updates reach the bound UI while live and are dropped once the runtime retires.
+#[test]
+fn lifecycle_ui_drops_fire_and_forget_updates_after_runtime_retires() {
+    let inner = Arc::new(UpdateCountingUi::default());
+    let runtime = ExtensionRuntime::default();
+    let ui = maho_ext_host::ui::LifecycleUi::new(inner.clone(), runtime.clone(), Arc::new(|_| {}));
+    let publish = |ui: &maho_ext_host::ui::LifecycleUi| {
+        ui.notify("message", NotificationType::Info);
+        ui.set_status("memory", Some("ok"));
+        ui.set_widget("widget", None, ExtensionWidgetOptions::default());
+        ui.set_title("title");
+    };
+    publish(&ui);
+    let live = ["notify", "set_status", "set_widget", "set_title"];
+    assert_eq!(inner.updates(), live);
+    runtime.invalidate("replaced");
+    publish(&ui);
+    assert_eq!(inner.updates(), live);
+}
+
+// The reported crash: a background blocking task publishing a footer status after session
+// replacement. The task must finish normally instead of unwinding with the stale failure.
+#[tokio::test]
+async fn stale_status_from_blocking_task_completes_without_panic() {
+    let inner = Arc::new(UpdateCountingUi::default());
+    let runtime = ExtensionRuntime::default();
+    let ui: Arc<dyn ExtensionUi> = Arc::new(maho_ext_host::ui::LifecycleUi::new(
+        inner.clone(),
+        runtime.clone(),
+        Arc::new(|_| {}),
+    ));
+    runtime.invalidate("replaced");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || ui.set_status("memory", Some("dirty"))),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(inner.updates().is_empty());
+}
+
+// Requests and getters still report the stale context to their caller.
+#[tokio::test]
+async fn lifecycle_ui_requests_and_getters_still_report_stale_context() {
+    let runtime = ExtensionRuntime::default();
+    let ui =
+        maho_ext_host::ui::LifecycleUi::new(Arc::new(TestUi), runtime.clone(), Arc::new(|_| {}));
+    runtime.invalidate("replaced");
+    assert_eq!(
+        ExtensionUi::editor(&ui, "late", None)
+            .await
+            .unwrap_err()
+            .message,
+        "replaced"
+    );
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ui.get_editor_text()))
+        .unwrap_err();
     assert_eq!(
         failure.downcast_ref::<ExtensionFailure>().unwrap().message,
         "replaced"
@@ -2270,6 +2422,112 @@ async fn lazy_context_entry_ids_match_eager_stamps_and_run_only_when_read() {
     .unwrap();
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(*seen.lock().unwrap(), vec![eager.clone(), eager]);
+}
+/// The old dispatch stamped the messages before the first handler, so a handler that edits them
+/// in place (no replacement) kept every stamp; the lazy source must see those dispatch-time
+/// messages, not the edited ones.
+#[tokio::test]
+async fn lazy_context_entry_ids_ignore_in_place_edits_like_the_eager_stamp() {
+    let user = |text: &str, timestamp: i64| {
+        AgentMessage::Llm(Message::User(UserMessage {
+            content: UserContent::Text(text.into()),
+            timestamp,
+            client_message_id: None,
+        }))
+    };
+    let original = vec![user("one", 1), user("two", 2), user("three", 3)];
+    let stamps = vec![
+        Some("e1".to_owned()),
+        Some("e2".to_owned()),
+        Some("e3".to_owned()),
+    ];
+    // Like the session stamp: a position is stamped only where its message is the session's.
+    let source = || {
+        let (original, stamps) = (original.clone(), stamps.clone());
+        ContextEntryIds::lazy(Arc::new(move |messages: &[AgentMessage]| {
+            stamps
+                .iter()
+                .enumerate()
+                .map(|(index, stamp)| {
+                    stamp
+                        .clone()
+                        .filter(|_| messages.get(index) == original.get(index))
+                })
+                .collect()
+        }))
+    };
+    let edit_in_place: ExtensionHandler = Arc::new(move |event, _| {
+        let ExtensionEvent::Context { messages, .. } = event else {
+            panic!()
+        };
+        messages[1] = user("edited", 2);
+        Box::pin(async { Ok(EventResult::None) })
+    });
+    let replaced = vec![user("one", 1), user("edited", 2), user("changed", 3)];
+    let replace: ExtensionHandler = {
+        let replaced = replaced.clone();
+        Arc::new(move |_, _| {
+            let next = replaced.clone();
+            Box::pin(async move {
+                Ok(EventResult::Context {
+                    messages: Some(next),
+                })
+            })
+        })
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    let observe: ExtensionHandler = Arc::new(move |event, _| {
+        let ExtensionEvent::Context {
+            messages,
+            entry_ids,
+            ..
+        } = event
+        else {
+            panic!()
+        };
+        captured
+            .lock()
+            .unwrap()
+            .push(entry_ids.get(messages).to_vec());
+        Box::pin(async { Ok(EventResult::None) })
+    });
+    // Eager: the dispatch stamps survive the in-place edit unchanged; the replacement then keeps
+    // the stamps of the positions equal in the edited list and the replacement.
+    let eager_after_edit = stamps.clone();
+    let edited = [user("one", 1), user("edited", 2), user("three", 3)];
+    let eager_after_replace: Vec<Option<String>> = replaced
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            eager_after_edit[index]
+                .clone()
+                .filter(|_| edited.get(index) == Some(message))
+        })
+        .collect();
+    assert_eq!(
+        eager_after_replace,
+        [Some("e1".to_owned()), Some("e2".to_owned()), None]
+    );
+    runner(vec![
+        extension("a", EventKind::Context, edit_in_place.clone()),
+        extension("b", EventKind::Context, observe.clone()),
+    ])
+    .emit_context(&original, source(), None)
+    .await
+    .unwrap();
+    runner(vec![
+        extension("a", EventKind::Context, edit_in_place),
+        extension("b", EventKind::Context, replace),
+        extension("c", EventKind::Context, observe),
+    ])
+    .emit_context(&original, source(), None)
+    .await
+    .unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![eager_after_edit, eager_after_replace]
+    );
 }
 #[tokio::test]
 async fn context_excludes_originating_extension() {

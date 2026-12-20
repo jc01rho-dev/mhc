@@ -9072,13 +9072,14 @@ impl AgentSession {
                 .as_ref()
                 .map_or_else(Vec::new, |runner| runner.third_party_session_start_paths());
             let tools = self.agent.with_state(|state| {
-                match &state.declared_tools {
+                let tools = match &state.declared_tools {
                     Some(declared) => declared.as_slice(),
                     None => state.tools(),
-                }
-                .iter()
-                .map(|tool| tool.tool.clone())
-                .collect::<Vec<_>>()
+                };
+                tools
+                    .iter()
+                    .map(|tool| tool.tool.clone())
+                    .collect::<Vec<_>>()
             });
             let report = accounting.map(|accounting| accounting.report(&tools));
             let options = serde_json::json!({"thinkingLevel":self.thinking_level(),"thinkingSelection":self.thinking_selection(),"sessionId":self.session_id(),"serviceTier":self.service_tier()});
@@ -14879,6 +14880,9 @@ impl AgentSession {
         model: &Model,
         charge: SwitchFitCharge,
     ) -> Result<SwitchFitCharge, String> {
+        if !self.auto_compaction_enabled() {
+            return Ok(charge);
+        }
         let charged = |tokens: u64| SwitchFitCharge {
             downswitch: charge.downswitch,
             token_scale: charge.token_scale,
@@ -15904,21 +15908,45 @@ impl AgentSession {
         }
         // senpi opens the target for its stored (or overridden) cwd and refuses one that is gone
         // before tearing anything down.
-        let session_dir = Path::new(path)
-            .parent()
-            .map(|parent| parent.to_string_lossy().into_owned());
-        let target = crate::session_manager::SessionManager::open(
-            path,
-            session_dir.as_deref(),
-            cwd_override,
-            None,
-        )?;
-        crate::session_cwd::assert_session_cwd_exists(&target, &self.cwd())?;
+        // PERF-DIVERGENCE(core/agent-session.ts): upstream `SessionManager.open` reads and parses the whole
+        // target file inline; the open and the stored-cwd check run on the blocking pool here, so the
+        // runtime that also draws the TUI keeps painting while a large session loads.
+        let open_path = path.to_owned();
+        let open_cwd_override = cwd_override.map(str::to_owned);
+        let fallback_cwd = self.cwd();
+        let opened =
+            // The failure is boxed across the thread hop: it is too large to return unboxed (clippy result_large_err).
+            tokio::task::spawn_blocking(move || -> Result<SessionManager, Box<SessionSwitchFailure>> {
+                let session_dir = Path::new(&open_path)
+                    .parent()
+                    .map(|parent| parent.to_string_lossy().into_owned());
+                let target = SessionManager::open(
+                    &open_path,
+                    session_dir.as_deref(),
+                    open_cwd_override.as_deref(),
+                    None,
+                )
+                .map_err(|error| Box::new(SessionSwitchFailure::from(error)))?;
+                crate::session_cwd::assert_session_cwd_exists(&target, &fallback_cwd)
+                    .map_err(|error| Box::new(SessionSwitchFailure::from(error)))?;
+                Ok(target)
+            })
+            .await;
+        let target = match opened {
+            Ok(opened) => opened.map_err(|failure| *failure)?,
+            // The inline open would have panicked on this thread; keep that. A cancelled task only
+            // happens while the runtime shuts down.
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(error) => return Err(error.to_string().into()),
+            },
+        };
         if let Some(not_directory) =
             crate::session_cwd::session_cwd_not_directory(target.cwd(), target.session_file()).await
         {
             return Err(not_directory.into());
         }
+
         self.ensure_extension_recreation().await?;
         self.abort().await;
         let previous = self.session_file();
@@ -17968,13 +17996,6 @@ impl AgentSession {
         }
         self.ensure_extension_recreation().await?;
         self.abort().await;
-        let previous_flag_values = self
-            .extension_runner
-            .lock()
-            .await
-            .as_ref()
-            .map(|runner| runner.runtime.flag_values())
-            .unwrap_or_default();
         let session_flag_values = self.state().flag_values.clone();
         self.emit_session_shutdown(maho_ext_api::SessionReason::Reload)
             .await;
@@ -18026,10 +18047,8 @@ impl AgentSession {
             .await;
         self.retire_session_control(retiring).await;
         renewed?;
+        // The renewal carried the retired runtime's flag values over (`recreate_with_context`).
         if let Some(runner) = self.extension_runner.lock().await.as_ref() {
-            for (name, value) in previous_flag_values {
-                runner.runtime.set_flag(&name, value);
-            }
             // A flag set while this reload ran (a permission preset change) reached only the session
             // and the retired runner; it carries over to the fresh one (senpi#2842, #3420).
             let current = self.state().flag_values.clone();

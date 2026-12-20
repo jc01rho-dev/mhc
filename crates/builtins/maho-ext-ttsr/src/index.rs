@@ -148,7 +148,12 @@ impl State {
             watcher.reset();
         }
     }
-    fn initialize(&mut self, api: &ExtensionApi, ctx: &ExtensionContext) {
+    fn initialize(
+        &mut self,
+        api: &ExtensionApi,
+        ctx: &ExtensionContext,
+        discovered: Vec<TtsrRule>,
+    ) {
         if self.watcher.is_some() {
             return;
         }
@@ -219,7 +224,7 @@ impl State {
         for rule in builtin_ttsr_rules() {
             manager.add_rule(rule);
         }
-        for rule in crate::discovery::discover_ttsr_rules_sync_default(&ctx.cwd).rules {
+        for rule in discovered {
             manager.add_rule(rule);
         }
         self.repetitive_turns
@@ -252,7 +257,6 @@ fn handle(
     ctx: &ExtensionContext,
 ) -> Result<EventResult, ExtensionFailure> {
     match event {
-        ExtensionEvent::SessionStart(_) => state.initialize(api, ctx),
         ExtensionEvent::SessionAbort | ExtensionEvent::Input(_) => state.cancel(),
         ExtensionEvent::AgentEnd {
             abort_source,
@@ -266,10 +270,7 @@ fn handle(
                 state.reset_generation();
             }
         }
-        ExtensionEvent::TurnStart { .. } => {
-            state.initialize(api, ctx);
-            state.reset_generation();
-        }
+        ExtensionEvent::TurnStart { .. } => state.reset_generation(),
         ExtensionEvent::TurnEnd { .. } => {
             if let Some(watcher) = &mut state.watcher {
                 watcher.manager.increment_message_count();
@@ -279,7 +280,6 @@ fn handle(
             assistant_message_event,
             ..
         } => {
-            state.initialize(api, ctx);
             if state.disabled {
                 return Ok(EventResult::None);
             }
@@ -566,6 +566,26 @@ impl Extension for TtsrExtension {
                             .map_err(|error| ExtensionFailure::new(error.to_string()))?
                             .watcher
                             .is_none();
+                        if initializing
+                            && matches!(
+                                event,
+                                ExtensionEvent::SessionStart(_)
+                                    | ExtensionEvent::TurnStart { .. }
+                                    | ExtensionEvent::MessageUpdate { .. }
+                            )
+                        {
+                            // PERF-DIVERGENCE(senpi ttsr index.ts): upstream reads the rule
+                            // directories synchronously inside the handler; this port reads them
+                            // asynchronously here, before the state lock is taken.
+                            let discovered =
+                                crate::discovery::discover_ttsr_rules_default(&ctx.cwd)
+                                    .await
+                                    .rules;
+                            state
+                                .lock()
+                                .map_err(|error| ExtensionFailure::new(error.to_string()))?
+                                .initialize(&actions, ctx, discovered);
+                        }
                         let result = {
                             let mut locked = state
                                 .lock()

@@ -366,6 +366,13 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         "user activity listener panicked".to_owned()
     }
 }
+/// The messages of a Context event; consuming the event releases its pinned original first.
+fn context_event_messages(event: ExtensionEvent) -> Vec<AgentMessage> {
+    match event {
+        ExtensionEvent::Context { messages, .. } => messages,
+        _ => Vec::new(),
+    }
+}
 /// Wrap a dispatch handler so its invocation carries the per-extension provider-exclusion path.
 /// Every dispatch site iterates `handlers()`, so this single wrapper keeps the path available
 /// without allocating a fresh `ctx.session_manager` per dispatch.
@@ -1356,6 +1363,11 @@ impl ExtensionRunner {
             .as_ref()
             .ok_or_else(|| ExtensionFailure::new("Extension runtime factory is not bound"))?;
         let mut runner = factory(context).await?;
+        // Launch flag values (`--mcp-config`, `--permission-preset`, ...) belong to the process, not
+        // to one runtime: every renewal (new session, fork, resume, reload) starts with them.
+        for (name, value) in self.runtime.flag_values() {
+            runner.runtime.set_flag(&name, value);
+        }
         runner.runtime_factory = self.runtime_factory.clone();
         runner.error_listeners = self.error_listeners.clone();
         runner.session_error_listener = self.session_error_listener.clone();
@@ -3274,7 +3286,13 @@ impl ExtensionRunner {
                 .and_then(|options| options.mutates_messages)
                 == Some(false)
         });
-        let mut fallback = (!read_only).then(|| messages.clone());
+        // The dispatch-time messages, kept when a handler may mutate them: the error fallback and
+        // the original the entry stamps are computed over, even after an in-place edit.
+        let mut fallback = (!read_only).then(|| Arc::new(messages.clone()));
+        let mut entry_ids = entry_ids;
+        if let Some(original) = &fallback {
+            entry_ids.set_original(Arc::clone(original));
+        }
         let mut event = ExtensionEvent::Context {
             messages,
             entry_ids,
@@ -3287,12 +3305,9 @@ impl ExtensionRunner {
             let context = match self.create_context_for_extension(Some(&path)) {
                 Ok(context) => context,
                 Err(error) => {
-                    let current = match event {
-                        ExtensionEvent::Context { messages, .. } => messages,
-                        _ => Vec::new(),
-                    };
+                    let current = context_event_messages(event);
                     return Err(OwnedContextDispatchError {
-                        messages: fallback.take().unwrap_or(current),
+                        messages: fallback.take().map_or(current, Arc::unwrap_or_clone),
                         error,
                     });
                 }
@@ -3315,12 +3330,9 @@ impl ExtensionRunner {
                 Err(error) => self.report(&path, EventKind::Context, error),
             }
             if let Err(error) = self.runtime.assert_active() {
-                let current = match event {
-                    ExtensionEvent::Context { messages, .. } => messages,
-                    _ => Vec::new(),
-                };
+                let current = context_event_messages(event);
                 return Err(OwnedContextDispatchError {
-                    messages: fallback.take().unwrap_or(current),
+                    messages: fallback.take().map_or(current, Arc::unwrap_or_clone),
                     error,
                 });
             }
@@ -3328,12 +3340,9 @@ impl ExtensionRunner {
         if let ExtensionEvent::Context { messages, .. } = event {
             return Ok(messages);
         }
-        let current = match event {
-            ExtensionEvent::Context { messages, .. } => messages,
-            _ => Vec::new(),
-        };
+        let current = context_event_messages(event);
         Err(OwnedContextDispatchError {
-            messages: fallback.unwrap_or(current),
+            messages: fallback.map_or(current, Arc::unwrap_or_clone),
             error: ExtensionFailure::new("context handler replaced event kind"),
         })
     }

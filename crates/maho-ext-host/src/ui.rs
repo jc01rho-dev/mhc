@@ -74,6 +74,15 @@ impl LifecycleUi {
             std::panic::panic_any(error);
         }
     }
+    /// Whether a fire-and-forget update may reach the bound UI. A retired runtime's update is
+    /// dropped instead of panicking: it is usually published from a background task (a blocking
+    /// status computation, a ticker) that outlives the session, where senpi's stale-ctx throw is
+    /// contained by `installStaleExtensionContainment` rather than surfacing. The live session's
+    /// UI is bound to the new runtime, so nothing it shows is lost. Requests and getters keep
+    /// reporting the stale context to their caller.
+    fn live(&self) -> bool {
+        self.runtime.assert_active().is_ok()
+    }
 }
 impl ExtensionUi for LifecycleUi {
     fn supports_secret_input(&self) -> bool {
@@ -241,11 +250,15 @@ impl ExtensionUi for LifecycleUi {
         })
     }
     fn notify(&self, message: &str, kind: NotificationType) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         self.inner.notify(message, kind);
     }
     fn set_status(&self, key: &str, text: Option<&str>) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         self.inner.set_status(key, text);
     }
     fn set_widget(
@@ -254,27 +267,39 @@ impl ExtensionUi for LifecycleUi {
         content: Option<WidgetContent>,
         options: ExtensionWidgetOptions,
     ) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         self.inner.set_widget(key, content, options);
     }
     fn set_header(&self, factory: Option<ComponentFactory>) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         self.inner.set_header(factory);
     }
     fn set_footer(&self, factory: Option<ComponentFactory>) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         self.inner.set_footer(factory);
     }
     fn set_title(&self, title: &str) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         self.inner.set_title(title);
     }
     fn paste_to_editor(&self, text: &str) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         self.inner.paste_to_editor(text);
     }
     fn set_editor_text(&self, text: &str) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         self.inner.set_editor_text(text);
     }
     fn get_editor_text(&self) -> String {
@@ -298,19 +323,25 @@ impl ExtensionUiFactories for LifecycleUi {
         factory: Option<TuiComponentFactory>,
         options: ExtensionWidgetOptions,
     ) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         if let Some(factories) = self.inner.factories() {
             factories.set_widget_factory(key, factory, options);
         }
     }
     fn set_header_factory(&self, factory: Option<TuiComponentFactory>) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         if let Some(factories) = self.inner.factories() {
             factories.set_header_factory(factory);
         }
     }
     fn set_footer_factory(&self, factory: Option<FooterComponentFactory>) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         if let Some(factories) = self.inner.factories() {
             factories.set_footer_factory(factory);
         }
@@ -357,42 +388,54 @@ impl ExtensionUiActions for LifecycleUi {
             .and_then(|actions| actions.on_idle_escape(handler))
     }
     fn set_working_message(&self, message: Option<&str>) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         self.inner
             .actions()
             .expect("bound UI actions")
             .set_working_message(message);
     }
     fn set_working_visible(&self, visible: bool) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         self.inner
             .actions()
             .expect("bound UI actions")
             .set_working_visible(visible);
     }
     fn set_working_indicator(&self, options: Option<WorkingIndicatorOptions>) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         self.inner
             .actions()
             .expect("bound UI actions")
             .set_working_indicator(options);
     }
     fn set_hidden_thinking_label(&self, label: Option<&str>) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         self.inner
             .actions()
             .expect("bound UI actions")
             .set_hidden_thinking_label(label);
     }
     fn add_autocomplete_provider(&self, factory: AutocompleteProviderFactory) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         self.inner
             .actions()
             .expect("bound UI actions")
             .add_autocomplete_provider(factory);
     }
     fn set_editor_component(&self, factory: Option<EditorFactory>) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         self.inner
             .actions()
             .expect("bound UI actions")
@@ -434,7 +477,9 @@ impl ExtensionUiActions for LifecycleUi {
             .get_tools_expanded()
     }
     fn set_tools_expanded(&self, expanded: bool) {
-        self.active();
+        if !self.live() {
+            return;
+        }
         self.inner
             .actions()
             .expect("bound UI actions")

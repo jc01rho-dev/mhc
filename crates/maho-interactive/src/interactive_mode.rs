@@ -5223,10 +5223,16 @@ impl InteractiveMode {
         match message {
             AgentMessage::Llm(maho_ai::types::Message::Assistant(message)) => {
                 crate::replay_assistant_tools::replay_assistant_tools(message, self);
-                if !matches!(
-                    message.stop_reason,
-                    maho_ai::types::StopReason::Aborted | maho_ai::types::StopReason::Error
-                ) && let Ok(value) = serde_json::to_value(message)
+                // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream looks the message
+                // up in its cache-miss map directly; the port keys that lookup on the serialized
+                // message, so it checks for an empty list (`showCacheMissNotices` off) before
+                // serializing every replayed assistant message.
+                if !self.history_cache_misses.is_empty()
+                    && !matches!(
+                        message.stop_reason,
+                        maho_ai::types::StopReason::Aborted | maho_ai::types::StopReason::Error
+                    )
+                    && let Ok(value) = serde_json::to_value(message)
                     && let Some(index) =
                         self.history_cache_misses
                             .iter()
@@ -7303,14 +7309,18 @@ impl InteractiveMode {
         if text.trim() == "/compact" || text.trim().starts_with("/compact ") {
             // senpi `handleCompactCommand`: fewer than two message entries is "no messages yet" - a
             // warning with no core call, not the core "session too small" error.
+            // PERF-DIVERGENCE(interactive-mode.ts): upstream filters `getEntries()` and counts every
+            // message; we visit the history unmaterialized and stop counting at two.
             let message_count = self.session.with_session_manager(|manager| {
-                manager
-                    .entries()
-                    .iter()
-                    .filter(|entry| {
-                        entry.get("type").and_then(serde_json::Value::as_str) == Some("message")
-                    })
-                    .count()
+                let mut count = 0_usize;
+                manager.visit_history_unmaterialized(&mut |entry| {
+                    if count < 2
+                        && entry.get("type").and_then(serde_json::Value::as_str) == Some("message")
+                    {
+                        count += 1;
+                    }
+                });
+                count
             });
             if message_count < 2 {
                 self.show_warning("Nothing to compact (no messages yet)");
@@ -8199,12 +8209,17 @@ impl InteractiveMode {
                     None => session.reload().await,
                 };
                 let followup = if matches!(&reload, Ok(decision) if !decision.cancelled) {
-                    let effective = maho_core::keybindings::KeybindingsManager::create(Some(
-                        &session.agent_dir(),
-                    ))
-                    .get_effective_config();
-                    let shortcuts = session.extension_shortcuts(&effective).await;
-                    Some((shortcuts, session.tool_renderers_snapshot().await))
+                    // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream collects the extension shortcuts and the tool renderers one after the other; both are read-only snapshots of the reloaded runner, so they are gathered concurrently.
+                    let shortcuts = async {
+                        let effective = maho_core::keybindings::KeybindingsManager::create(Some(
+                            &session.agent_dir(),
+                        ))
+                        .get_effective_config();
+                        session.extension_shortcuts(&effective).await
+                    };
+                    let (shortcuts, renderers) =
+                        tokio::join!(shortcuts, session.tool_renderers_snapshot());
+                    Some((shortcuts, renderers))
                 } else {
                     None
                 };
@@ -13441,17 +13456,27 @@ impl InteractiveMode {
                 self.add_history_message(&maho_agent::types::AgentMessage::Custom(
                     maho_agent::types::CustomAgentMessage::CompactionSummary(summary),
                 ));
-                let usage = self
-                    .session
-                    .with_session_manager(|manager| {
-                        maho_core::session_manager::build_context_entries(
+                // PERF-DIVERGENCE(interactive-mode.ts): upstream reads the first of
+                // `buildContextEntries()` (the latest compaction on the leaf path); we walk the branch
+                // unmaterialized and keep the usage of its last compaction, which is that entry.
+                let usage = self.session.with_session_manager(|manager| {
+                    if manager.leaf_id().is_none() {
+                        return maho_core::session_manager::build_context_entries(
                             &manager.entries(),
-                            manager.leaf_id(),
+                            None,
                         )
-                    })
-                    .first()
-                    .filter(|entry| entry["type"] == "compaction")
-                    .and_then(|entry| entry.get("usage").cloned());
+                        .first()
+                        .filter(|entry| entry["type"] == "compaction")
+                        .and_then(|entry| entry.get("usage").cloned());
+                    }
+                    let mut usage = None;
+                    manager.visit_branch_unmaterialized(&mut |entry| {
+                        if entry["type"] == "compaction" {
+                            usage = entry.get("usage").cloned();
+                        }
+                    });
+                    usage
+                });
                 if let Some(usage) = usage {
                     self.add_compaction_cost_notice(true, &usage);
                 }
@@ -15425,14 +15450,45 @@ impl InteractiveMode {
             }).clone())
         };
         if let Some(component) = component {
-            let mut segment = maho_ai::types::AssistantMessage {
+            // PERF-DIVERGENCE(senpi interactive-mode.ts): upstream spreads the whole message into each
+            // segment; we copy only the segment's blocks and the message's other fields instead of
+            // cloning every block (and every tool call's arguments) and then replacing the content.
+            let closed_by_tool_call = end < message.content.len();
+            let segment = maho_ai::types::AssistantMessage {
                 content: message.content[start..end].to_vec(),
-                ..message.clone()
+                prompt_cache_breakpoint: message.prompt_cache_breakpoint,
+                prompt_cache_diagnostics: message.prompt_cache_diagnostics.clone(),
+                api: message.api.clone(),
+                provider: message.provider.clone(),
+                model: message.model.clone(),
+                response_model: message.response_model.clone(),
+                response_id: message.response_id.clone(),
+                thinking_level: message.thinking_level,
+                provider_thinking_level: message.provider_thinking_level.clone(),
+                diagnostics: message.diagnostics.clone(),
+                usage: message.usage,
+                stop_reason: if closed_by_tool_call {
+                    maho_ai::types::StopReason::ToolUse
+                } else {
+                    message.stop_reason
+                },
+                stop_details: message.stop_details.clone(),
+                deferred: message.deferred.clone(),
+                error_message: if closed_by_tool_call {
+                    None
+                } else {
+                    message.error_message.clone()
+                },
+                error_cause: message.error_cause.clone(),
+                provider_diagnostic: message.provider_diagnostic.clone(),
+                abort_source: message.abort_source,
+                failure_source: message.failure_source,
+                credential_served_recently: message.credential_served_recently,
+                raw_stop_reason: message.raw_stop_reason.clone(),
+                end_turn: message.end_turn,
+                timing: message.timing.clone(),
+                timestamp: message.timestamp,
             };
-            if end < message.content.len() {
-                segment.error_message = None;
-                segment.stop_reason = maho_ai::types::StopReason::ToolUse;
-            }
             let value = serde_json::to_value(segment).expect("assistant segment");
             let value = if start == 0 && !final_message {
                 self.reveal

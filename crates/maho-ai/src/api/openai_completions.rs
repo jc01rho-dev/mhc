@@ -1833,7 +1833,9 @@ fn build_params(
         };
         params.insert(field.to_owned(), json!(max_tokens));
     }
-    if let Some(temperature) = options.and_then(|options| options.stream.temperature) {
+    if let Some(temperature) = options.and_then(|options| options.stream.temperature)
+        && compat.supports_sampling_params
+    {
         params.insert("temperature".to_owned(), json!(temperature));
     }
 
@@ -1857,6 +1859,7 @@ fn build_params(
             params.insert("tool_stream".to_owned(), Value::Bool(true));
         }
     } else if options.is_none_or(|options| options.omit_empty_tools != Some(true))
+        && !compat.omit_empty_tools
         && has_tool_history(&context.messages)
     {
         // Anthropic (via LiteLLM/proxy) requires the tools param when the conversation has
@@ -2115,6 +2118,11 @@ fn build_params(
     {
         for (key, value) in sampling_params {
             params.insert(key.clone(), value.clone());
+        }
+    }
+    if !compat.supports_sampling_params {
+        for key in ["temperature", "top_p", "top_k"] {
+            params.remove(key);
         }
     }
 
@@ -3920,5 +3928,110 @@ mod audit_compat_tests {
             Some(&encrypted),
         );
         assert!(!legacy.contains_key("provider_specific_fields"));
+    }
+
+    fn routed_model(provider: &str, base_url: &str, id: &str) -> Model {
+        let mut model = crate::models_generated::get_builtin_provider_models("openai")
+            .expect("models")[0]
+            .clone();
+        model.provider = provider.into();
+        model.base_url = base_url.into();
+        model.id = id.into();
+        model.compat = None;
+        model
+    }
+
+    fn tool_history_context() -> Context {
+        Context {
+            messages: vec![
+                Message::User(crate::types::UserMessage {
+                    content: UserContent::Text("go".into()),
+                    timestamp: 0,
+                    client_message_id: None,
+                }),
+                Message::ToolResult(crate::types::ToolResultMessage {
+                    tool_call_id: "call_1".into(),
+                    tool_name: "read".into(),
+                    content: vec![],
+                    details: None,
+                    usage: None,
+                    nested_calls: None,
+                    added_tool_names: None,
+                    is_error: false,
+                    timestamp: 0,
+                }),
+            ],
+            ..Default::default()
+        }
+    }
+
+    // oh-my-openagent#16137 (senpi#8462): custom endpoints reject `tools: []`.
+    #[test]
+    fn empty_tools_are_omitted_except_for_openai_and_anthropic_backed_models() {
+        let context = tool_history_context();
+        for (provider, base_url, id, keeps_empty_tools) in [
+            ("zai", "https://api.z.ai/api/paas/v4", "glm-5", false),
+            ("custom", "https://llm.example.com/v1", "qwen3-coder", false),
+            ("openai", "https://api.openai.com/v1", "gpt-5.5", true),
+            (
+                "custom",
+                "https://litellm.example.com/v1",
+                "claude-sonnet-4-6",
+                true,
+            ),
+            (
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                "anthropic/claude-sonnet-4.6",
+                true,
+            ),
+        ] {
+            let model = routed_model(provider, base_url, id);
+            let params = build_params(
+                &model,
+                &context,
+                None,
+                &get_compat(&model),
+                CacheRetention::None,
+                &HashMap::new(),
+            )
+            .expect("params");
+            assert_eq!(
+                params.get("tools").cloned(),
+                keeps_empty_tools.then(|| json!([])),
+                "{provider} {id}"
+            );
+        }
+    }
+
+    // senpi#2928: Opus 4.7+, Sonnet 5.5 and Haiku 5.5 reject sampling params on any route.
+    #[test]
+    fn claude_models_that_reject_sampling_params_drop_them_on_openai_compatible_routes() {
+        let mut options = OpenAiCompletionsOptions::default();
+        options.stream.temperature = Some(0.3);
+        options.stream.sampling_params = Some(
+            serde_json::from_value(json!({ "top_p": 0.9, "top_k": 40, "min_p": 0.1 }))
+                .expect("sampling params"),
+        );
+        for (id, accepts_sampling) in [
+            ("anthropic/claude-opus-4.7", false),
+            ("anthropic/claude-sonnet-5.5", false),
+            ("anthropic/claude-sonnet-4.6", true),
+        ] {
+            let model = routed_model("openrouter", "https://openrouter.ai/api/v1", id);
+            let params = build_params(
+                &model,
+                &Context::default(),
+                Some(&options),
+                &get_compat(&model),
+                CacheRetention::None,
+                &HashMap::new(),
+            )
+            .expect("params");
+            for key in ["temperature", "top_p", "top_k"] {
+                assert_eq!(params.contains_key(key), accepts_sampling, "{id} {key}");
+            }
+            assert_eq!(params["min_p"], json!(0.1), "{id}");
+        }
     }
 }

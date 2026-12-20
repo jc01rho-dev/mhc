@@ -2732,6 +2732,91 @@ async fn switch_rebinds_cwd_resources_and_refuses_a_missing_cwd() {
     session.dispose().await;
 }
 
+/// The switch target opened on the blocking pool matches the inline `SessionManager::open` plus
+/// stored-cwd check: the same typed missing-cwd failure, and the same session once switched.
+#[tokio::test]
+async fn switch_opens_the_target_like_the_inline_open() {
+    let dir = crate::test_support::isolated_tempdir();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let model = serde_json::from_value(serde_json::json!({
+        "id":"fixture","name":"fixture","api":"faux","provider":"faux","baseUrl":"",
+        "reasoning":false,"input":[],"contextWindow":128000,"maxTokens":4096,
+        "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}
+    }))
+    .expect("model");
+    let session = crate::sdk::create_agent_session(crate::sdk::CreateAgentSessionOptions {
+        cwd: Some(cwd.clone()),
+        agent_dir: Some(dir.path().join("agent").to_string_lossy().into_owned()),
+        model: Some(model),
+        session_manager: Some(SessionManager::in_memory(&cwd, None, None)),
+        tools: Some(Vec::new()),
+        ..Default::default()
+    })
+    .await
+    .expect("session")
+    .session;
+    let stored_session = |session_cwd: &str, name: &str| {
+        let mut stored = SessionManager::create(session_cwd, dir.path().join(name).to_str(), None);
+        stored.append_message(json!({"role":"user","content":"saved","timestamp":0}));
+        stored.append_message(
+            serde_json::to_value(maho_ai::providers::faux::faux_assistant_message(
+                "answer",
+                Default::default(),
+            ))
+            .expect("assistant"),
+        );
+        stored
+    };
+    let inline_open = |path: &str| {
+        let session_dir = Path::new(path)
+            .parent()
+            .map(|parent| parent.to_string_lossy().into_owned());
+        SessionManager::open(path, session_dir.as_deref(), None, None).expect("inline open")
+    };
+
+    let gone = dir.path().join("gone").to_string_lossy().into_owned();
+    let missing = stored_session(&gone, "missing");
+    let missing_path = missing.session_file().expect("file").to_owned();
+    let mut reference = inline_open(&missing_path);
+    let expected = crate::session_cwd::assert_session_cwd_exists(&reference, &session.cwd())
+        .expect_err("inline missing cwd");
+    reference.dispose();
+    let before = session.session_file();
+    let failure = session
+        .switch_session_with_cwd_coded(&missing_path, None)
+        .await
+        .expect_err("missing cwd");
+    assert_eq!(failure.message, expected.to_string());
+    assert_eq!(failure.missing_cwd, Some(expected));
+    assert_eq!(session.session_file(), before);
+
+    let kept = stored_session(&cwd, "kept");
+    let kept_path = kept.session_file().expect("file").to_owned();
+    let mut reference = inline_open(&kept_path);
+    let expected = (
+        reference.session_id().to_owned(),
+        reference.cwd().to_owned(),
+        reference.entries_of_types(&["message"]),
+    );
+    reference.dispose();
+    assert!(
+        session
+            .switch_session_with_cwd_coded(&kept_path, None)
+            .await
+            .expect("switch")
+    );
+    assert_eq!(session.session_file().as_deref(), Some(kept_path.as_str()));
+    assert_eq!(
+        session.with_session_manager(|manager| (
+            manager.session_id().to_owned(),
+            manager.cwd().to_owned(),
+            manager.entries_of_types(&["message"]),
+        )),
+        expected
+    );
+    session.dispose().await;
+}
+
 type AskedPrompts = Arc<Mutex<Vec<(String, Vec<String>)>>>;
 
 /// A UI whose `select` answers with a fixed label and records each prompt it was shown.
@@ -10045,6 +10130,61 @@ async fn a_failed_reload_restarts_the_surviving_runner_with_a_reload_session_sta
     assert!(
         runner.runtime.assert_active().is_ok(),
         "the surviving runtime must not be stale"
+    );
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn new_session_keeps_the_launch_flag_values() {
+    let session = test_session();
+    let extension = maho_ext_api::LoadedExtension::new(
+        "<inline:new-session-flags>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    let retained = extension.clone();
+    let runtime = maho_ext_api::ExtensionRuntime::default();
+    runtime.set_flag(
+        "mcp-config",
+        FlagValue::String("/tmp/session-mcp.json".into()),
+    );
+    runtime.set_flag("permission-preset", FlagValue::String("read-only".into()));
+    let mut runner = maho_ext_host::ExtensionRunner::new(
+        vec![extension],
+        runtime,
+        Default::default(),
+        test_extension_context(&session),
+    );
+    runner.set_runtime_factory(Arc::new(move |context| {
+        let extension = retained.clone();
+        Box::pin(async move {
+            Ok(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                context,
+            ))
+        })
+    }));
+    session.set_extension_runner(runner).await;
+    assert!(session.new_session(None).await.expect("new session"));
+    let flags = session
+        .extension_runner
+        .lock()
+        .await
+        .as_ref()
+        .map(|runner| {
+            (
+                runner.runtime.get_flag("mcp-config"),
+                runner.runtime.get_flag("permission-preset"),
+            )
+        });
+    assert_eq!(
+        flags,
+        Some((
+            Some(FlagValue::String("/tmp/session-mcp.json".into())),
+            Some(FlagValue::String("read-only".into())),
+        ))
     );
     session.dispose().await;
 }
