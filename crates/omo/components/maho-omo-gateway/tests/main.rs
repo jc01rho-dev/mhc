@@ -160,6 +160,8 @@ mod thread_create_tests;
 mod tool_receipts_tests;
 #[path = "wake_carrier_tests.rs"]
 mod wake_carrier_tests;
+#[path = "wake_expired_opening_tests.rs"]
+mod wake_expired_opening_tests;
 #[path = "wake_pending_sweep_tests.rs"]
 mod wake_pending_sweep_tests;
 #[path = "wake_runtime_tests.rs"]

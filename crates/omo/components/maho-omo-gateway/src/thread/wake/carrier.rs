@@ -839,8 +839,20 @@ impl CarrierInner {
                 return Ok(busy_in_progress());
             }
         };
-        let fence = WokenSessionFence::new(durable_id, row.generation);
-        let opened = match self.open(&session_path, &cwd) {
+        self.finish_opening(durable_id, row.generation, &session_path, &cwd)
+    }
+
+    /// Taking over an unfinished open changes its owner, not the gate the receiver is waiting on.
+    fn finish_opening(
+        self: &Arc<Self>,
+        durable_id: &str,
+        generation: i64,
+        session_path: &str,
+        cwd: &str,
+    ) -> Result<CarrierWakeOutcome, CarrierError> {
+        let store = &self.options.store;
+        let fence = WokenSessionFence::new(durable_id, generation);
+        let opened = match self.open(session_path, cwd) {
             OpenOutcome::Opened(opened) => opened,
             OpenOutcome::Refused { code }
                 if HELD_ELSEWHERE.contains(&code.as_str())
@@ -870,14 +882,20 @@ impl CarrierInner {
             attached,
             view,
         } = opened;
-        let entry = self.carry(durable_id, connection, session_id, row.generation);
+        let entry = self.carry(durable_id, connection, session_id, generation);
+        // The host call can outlast the lease. Check ownership before changing wait state or wake counts.
+        if store.woken().renew(&fence)?.is_err() {
+            self.release_own(&entry);
+            self.forget(&entry);
+            return Ok(busy_in_progress());
+        }
         if view.held {
             if attached {
                 self.release_own(&entry);
             } else {
                 self.quiet_release(&entry, true)?;
             }
-            self.record_held(durable_id, &session_path, &view)?;
+            self.record_held(durable_id, session_path, &view)?;
             let _ = store.woken().end(&fence)?;
             self.forget(&entry);
             return Ok(CarrierWakeOutcome::Held);
@@ -887,7 +905,7 @@ impl CarrierInner {
                 durable_id: durable_id.to_owned(),
                 wait: SessionWaitKind::Waiting,
                 hold_kinds: Vec::new(),
-                file_size: file_size(Path::new(&session_path)),
+                file_size: file_size(Path::new(session_path)),
             })?;
             self.release_own(&entry);
             let _ = store.woken().end(&fence)?;
@@ -939,6 +957,10 @@ impl CarrierInner {
             };
         if self.open_allowance(durable_id, &cwd, closed_at)? != Allowance::Open {
             let _ = store.woken().end(&fence)?;
+            return Ok(());
+        }
+        if row.state == WokenSessionState::Opening {
+            self.finish_opening(durable_id, row.generation, &session_path, &cwd)?;
             return Ok(());
         }
         let OpenOutcome::Opened(opened) = self.open(&session_path, &cwd) else {
