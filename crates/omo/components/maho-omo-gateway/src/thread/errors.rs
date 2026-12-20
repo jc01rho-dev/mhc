@@ -272,6 +272,14 @@ pub fn thrown_failure(
             None,
         );
     }
+    if let Some(refused) = host_unavailable_refusal(message) {
+        return thread_tool_failure(
+            "device_unavailable",
+            format!("The thread host is unavailable: {refused}."),
+            wording.host_unavailable,
+            None,
+        );
+    }
     if let Some(command) = message.strip_prefix("unsupported:") {
         return thread_tool_failure(
             "unsupported",
@@ -445,6 +453,29 @@ mod tests {
             host_unavailable_refusal("thread RPC request timed out"),
             None
         );
+    }
+
+    #[test]
+    fn a_wire_host_unavailable_refusal_translates_to_device_unavailable_without_logging() {
+        let (seen, port) = capturing();
+        let failure = thrown_failure(
+            "host_unavailable:/run/h.sock: draining",
+            Some(&port),
+            &WORDING,
+        );
+        assert_eq!(failure.code.as_str(), "device_unavailable");
+        assert_eq!(
+            failure.message,
+            "The thread host is unavailable: /run/h.sock: draining."
+        );
+        assert_eq!(failure.next_action, "retry");
+        let bare = thrown_failure("host_unavailable", Some(&port), &WORDING);
+        assert_eq!(bare.code.as_str(), "device_unavailable");
+        assert_eq!(
+            bare.message,
+            "The thread host is unavailable: host_unavailable."
+        );
+        assert!(seen.lock().expect("lock").is_empty());
     }
 
     #[test]
