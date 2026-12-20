@@ -275,6 +275,34 @@ async fn keyed_remote_send_answers_from_the_relay_receipt_once_per_sender() {
         3
     );
 
+    // A blank delivery_id is also treated as no usable id (6ca0716463).
+    *port.reply.lock().unwrap_or_else(PoisonError::into_inner) = json!({
+        "kind": "ok",
+        "delivery_id": "   ",
+        "deduplicated": false,
+    });
+    let blank_id_first = send_a(
+        "c5b",
+        json!({ "thread": "b/s1", "message": "blank-id", "idempotency_key": "k-blank-id" }),
+    )
+    .await;
+    assert_eq!(blank_id_first["kind"], "ok", "{blank_id_first}");
+    let blank_id_repeat = send_a(
+        "c6b",
+        json!({ "thread": "b/s1", "message": "blank-id", "idempotency_key": "k-blank-id" }),
+    )
+    .await;
+    assert_eq!(blank_id_repeat["kind"], "ok", "{blank_id_repeat}");
+    assert_eq!(blank_id_repeat["deduplicated"], true);
+    assert_eq!(
+        blank_id_repeat["outcome"],
+        json!({ "kind": "outcome_unavailable" })
+    );
+    assert_eq!(
+        *port.calls.lock().unwrap_or_else(PoisonError::into_inner),
+        4
+    );
+
     // A non-uncertain refusal releases the receipt so the same key runs again.
     *port.reply.lock().unwrap_or_else(PoisonError::into_inner) =
         remote_failure("device_offline", "offline", "Retry later.", None);
@@ -297,6 +325,6 @@ async fn keyed_remote_send_answers_from_the_relay_receipt_once_per_sender() {
     assert_eq!(retried["kind"], "ok", "{retried}");
     assert_eq!(
         *port.calls.lock().unwrap_or_else(PoisonError::into_inner),
-        5
+        6
     );
 }

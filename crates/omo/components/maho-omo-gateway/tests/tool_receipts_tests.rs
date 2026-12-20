@@ -907,3 +907,76 @@ fn a_thrown_transport_failure_settles_its_receipt_under_the_failure_code_never_t
     assert_eq!(note, r#"{"message":"device_unavailable"}"#);
     assert!(!note.contains("secret"), "{note}");
 }
+
+struct CountingReceiptStore {
+    real: Arc<dyn GatewayStoreApi>,
+    settles: AtomicUsize,
+}
+
+impl ToolReceiptStore for CountingReceiptStore {
+    fn receipt_now(&self) -> i64 {
+        self.real.now()
+    }
+
+    fn begin(&self, request: &ToolReceiptBeginRequest) -> Result<ToolReceiptBegin, StoreError> {
+        self.real.tool_receipt_begin(request)
+    }
+
+    fn settle(&self, request: &ToolReceiptSettleRequest) -> Result<bool, StoreError> {
+        self.settles.fetch_add(1, Ordering::SeqCst);
+        self.real.tool_receipt_settle(request)
+    }
+
+    fn release(&self, scope: &ToolReceiptScope) -> Result<bool, StoreError> {
+        self.real.tool_receipt_release(scope)
+    }
+}
+
+#[tokio::test]
+async fn overlapping_repeated_reads_never_settle_or_poison_unsettled() {
+    let (_dir, real) = store();
+    let counted = Arc::new(CountingReceiptStore {
+        real,
+        settles: AtomicUsize::new(0),
+    });
+    let receipts = ToolReceipts::new(counted.clone() as Arc<dyn ToolReceiptStore>);
+    let args = json!({ "thread": "peer", "idempotency_key": "read-overlap" });
+
+    let first = receipts
+        .execute("thread_read", "c0", CALLER, args.clone(), |_| {
+            Box::pin(async { json!({ "kind": "ok", "thread": "peer", "items": [0] }) })
+        })
+        .await;
+    assert_eq!(first["kind"], "ok", "{first}");
+    assert_eq!(counted.settles.load(Ordering::SeqCst), 1);
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let fut1 = receipts.execute("thread_read", "c1", CALLER, args.clone(), move |_| {
+        Box::pin(async move {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+            json!({ "kind": "ok", "thread": "peer", "items": [1] })
+        })
+    });
+    let fut2 = async {
+        let _ = entered_rx.await;
+        let res = receipts
+            .execute("thread_read", "c2", CALLER, args.clone(), |_| {
+                Box::pin(async { json!({ "kind": "ok", "thread": "peer", "items": [2] }) })
+            })
+            .await;
+        let _ = release_tx.send(());
+        res
+    };
+
+    let (r1, r2) = tokio::join!(fut1, fut2);
+    assert_eq!(r1["items"], json!([1]), "{r1}");
+    assert_eq!(r2["items"], json!([2]), "{r2}");
+    assert_eq!(
+        counted.settles.load(Ordering::SeqCst),
+        1,
+        "overlapping re-running reads must never call settle"
+    );
+}

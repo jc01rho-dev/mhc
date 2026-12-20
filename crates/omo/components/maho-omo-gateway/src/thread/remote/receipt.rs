@@ -77,7 +77,10 @@ pub fn reconcile_remote_receipt(
     let unavailable =
         || serde_json::to_value(ReceiptOutcome::OutcomeUnavailable).unwrap_or(Value::Null);
     let mut answer = first.clone();
-    let Some(delivery_id) = first["delivery_id"].as_str() else {
+    let Some(delivery_id) = first["delivery_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+    else {
         if let Some(object) = answer.as_object_mut() {
             object.insert("deduplicated".to_owned(), Value::Bool(true));
             object.insert("outcome".to_owned(), unavailable());

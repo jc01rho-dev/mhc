@@ -88,8 +88,6 @@ struct Ledger {
     unsettled: HashMap<String, String>,
     /// Keys a call of this instance runs: a committed reservation under such a key is that call's, not a lost one.
     running: HashSet<String>,
-    /// Keys whose repeat is a read that runs again instead of replaying its recorded answer (#14951).
-    rerunning: HashSet<String>,
     /// The stored note of each uncertain call this instance retries: the retry's own answer reads it with its references
     /// filled, and its receipt keeps it as stored (references, never the input).
     first_notes: HashMap<String, Option<String>>,
@@ -432,7 +430,6 @@ impl ToolReceipts {
             ToolReceiptBegin::Replay { result } => {
                 if reruns_on_repeat(name, &result) {
                     // A keyed read records no content: a repeat with the same fingerprint runs the read again (#14951).
-                    self.ledger().rerunning.insert(key.clone());
                     return Admission::Run(Run {
                         scope,
                         key,
@@ -492,6 +489,9 @@ impl ToolReceipts {
         thrown: Option<String>,
         input: &Value,
     ) {
+        if run.rerunning {
+            return;
+        }
         let key = &run.key;
         // A create that may have made its thread (its open's reply was lost) has no answer yet: its receipt stays
         // uncertain, so a retry under the key runs the create again, which finds that thread or answers uncertain again
@@ -510,9 +510,6 @@ impl ToolReceipts {
             first.unwrap_or_else(|| encode_note(result.get("error").unwrap_or(&Value::Null), input))
         });
         self.ledger().first_notes.remove(key);
-        if self.ledger().rerunning.remove(key) {
-            return;
-        }
         let record = encode_result(name, result, input);
         if thrown.is_none()
             && retrying.is_none()

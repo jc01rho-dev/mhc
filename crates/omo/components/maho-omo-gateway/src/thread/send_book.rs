@@ -16,13 +16,17 @@
 use serde_json::{Map, Value};
 
 use super::engine::{GatewayDeliverRequest, GatewayEngine, GatewayResolution, sender_principal};
-use super::errors::{ThreadToolFailure, thread_tool_failure};
+use super::errors::{
+    ThreadToolFailure, UNEXPECTED_FAILURE_MESSAGE, UnexpectedPort, report_unexpected,
+    thread_tool_failure, with_unexpected_log,
+};
 use super::store_api::GatewayStoreApi;
-use super::store_ops::{ReceiptOutcomeRequest, hash_args};
+use super::store_ops::{ReceiptOutcomeRequest, StoreError, hash_args};
 use super::store_tool_receipts::{
     ToolReceiptBegin, ToolReceiptBeginRequest, ToolReceiptScope, ToolReceiptSettleRequest,
     ToolReceiptSettlement,
 };
+use super::thread_row::current_result;
 use super::types::{GatewayDeliveryResult, GatewaySender};
 
 /// The operation every book receipt is stored under.
@@ -58,10 +62,38 @@ fn refusal(
     }
 }
 
-fn store_failure(what: &str, message: String) -> GatewayDeliveryResult {
+/// A gateway store failure mapped per B8 (#14951): a newer schema keeps its typed refusal, a lock-wait timeout answers
+/// `overloaded`, and any other error answers fixed text while its raw message reaches only `port`.
+fn store_error(
+    error: &StoreError,
+    port: Option<&UnexpectedPort>,
+    fallback: &str,
+) -> GatewayDeliveryResult {
+    if let Some(refusal) = super::tool_receipts::schema_refusal(error) {
+        return GatewayDeliveryResult::Error { error: refusal };
+    }
+    if error.is_lock_wait_exceeded() {
+        return refusal(
+            "overloaded",
+            "The gateway store is locked by another process; nothing ran.",
+            "Wait a few seconds, then retry the call.",
+            None,
+        );
+    }
+    let logged = report_unexpected(port, &error.message());
     refusal(
         "internal_error",
-        &format!("{what}: {message}"),
+        &with_unexpected_log(fallback, &logged),
+        "Retry the call; if it keeps failing, check the gateway store.",
+        None,
+    )
+}
+
+fn decode_error(error: &serde_json::Error, port: Option<&UnexpectedPort>) -> GatewayDeliveryResult {
+    let logged = report_unexpected(port, &error.to_string());
+    refusal(
+        "internal_error",
+        &with_unexpected_log("The recorded answer could not be read.", &logged),
         "Retry the call; if it keeps failing, check the gateway store.",
         None,
     )
@@ -92,11 +124,11 @@ fn replayed(
     store: &dyn GatewayStoreApi,
     sender: &GatewaySender,
     recorded: Value,
+    port: Option<&UnexpectedPort>,
 ) -> GatewayDeliveryResult {
     if recorded.get("kind").and_then(Value::as_str) != Some("ok") {
-        return serde_json::from_value(recorded).unwrap_or_else(|error| {
-            store_failure("The recorded answer could not be read", error.to_string())
-        });
+        return serde_json::from_value(current_result(recorded))
+            .unwrap_or_else(|error| decode_error(&error, port));
     }
     let mut kept = Map::new();
     for field in IDENTIFIERS {
@@ -128,7 +160,7 @@ fn replayed(
             }) {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    return store_failure("The gateway store could not answer", error.message());
+                    return store_error(&error, port, UNEXPECTED_FAILURE_MESSAGE);
                 }
             };
             GatewayDeliveryResult::Ok {
@@ -144,12 +176,22 @@ fn replayed(
             }
         }
         Ok(other) => other,
-        Err(error) => store_failure("The recorded answer could not be read", error.to_string()),
+        Err(error) => decode_error(&error, port),
     }
 }
 
 fn is_uncertain(error: &ThreadToolFailure) -> bool {
-    error.code.as_str().ends_with("_uncertain")
+    error.uncertain == Some(true) || error.code.as_str().ends_with("_uncertain")
+}
+
+struct BookTarget<'a> {
+    store: &'a dyn GatewayStoreApi,
+    sender: &'a GatewaySender,
+    thread: &'a str,
+    key: &'a str,
+    class: SendClass,
+    hashed: &'a Value,
+    port: Option<UnexpectedPort>,
 }
 
 /// Admits one keyed send to the local thread `thread` through the book, then runs `deliver` once and records its answer.
@@ -162,6 +204,34 @@ pub async fn through_send_book(
     hashed: &Value,
     deliver: super::adapter::BoxFuture<GatewayDeliveryResult>,
 ) -> GatewayDeliveryResult {
+    run_send_book(
+        BookTarget {
+            store,
+            sender,
+            thread,
+            key,
+            class,
+            hashed,
+            port: None,
+        },
+        deliver,
+    )
+    .await
+}
+
+async fn run_send_book(
+    target: BookTarget<'_>,
+    deliver: super::adapter::BoxFuture<GatewayDeliveryResult>,
+) -> GatewayDeliveryResult {
+    let BookTarget {
+        store,
+        sender,
+        thread,
+        key,
+        class,
+        hashed,
+        port,
+    } = target;
     let principal = format!("send:{}:here/{thread}", class.as_str());
     let scope = ToolReceiptScope {
         idempotency_key: key.to_owned(),
@@ -176,12 +246,15 @@ pub async fn through_send_book(
     });
     match begun {
         Err(error) => {
-            return store_failure(
-                "The gateway store could not record the call; nothing ran",
-                error.message(),
+            return store_error(
+                &error,
+                port.as_ref(),
+                "The gateway store could not record the call; nothing ran.",
             );
         }
-        Ok(ToolReceiptBegin::Replay { result }) => return replayed(store, sender, result),
+        Ok(ToolReceiptBegin::Replay { result }) => {
+            return replayed(store, sender, result, port.as_ref());
+        }
         Ok(ToolReceiptBegin::Conflict) => {
             return refusal(
                 "idempotency_conflict",
@@ -275,13 +348,16 @@ pub async fn deliver_through_book(
         );
     }
     let sender = request.sender.clone();
-    through_send_book(
-        options.store.as_ref(),
-        &sender,
-        &target.durable_id,
-        &key,
-        class,
-        &Value::Object(hashed),
+    run_send_book(
+        BookTarget {
+            store: options.store.as_ref(),
+            sender: &sender,
+            thread: &target.durable_id,
+            key: &key,
+            class,
+            hashed: &Value::Object(hashed),
+            port: engine.unexpected_port(),
+        },
         engine.deliver(request),
     )
     .await
@@ -290,7 +366,10 @@ pub async fn deliver_through_book(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::thread::errors::{UnexpectedLogged, gateway_schema_refusal};
+    use crate::thread::store::{GatewayStoreOptions, create_gateway_store};
     use serde_json::json;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn a_repeated_send_reads_its_delivery_kind_from_the_record() {
@@ -307,5 +386,78 @@ mod tests {
         assert_eq!(SendClass::Local.as_str(), "local");
         assert_eq!(SendClass::Connector.as_str(), "connector");
         assert_eq!(SendClass::Service.as_str(), "service");
+    }
+
+    #[test]
+    fn store_errors_hide_raw_text_and_map_lock_wait_and_schema() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let port: UnexpectedPort = Arc::new(move |error: &str| {
+            sink.lock().expect("lock").push(error.to_owned());
+            UnexpectedLogged::Nothing
+        });
+
+        let unexpected = store_error(
+            &StoreError::Message("sqlite /secret/gateway.db failed".into()),
+            Some(&port),
+            "The gateway store could not record the call; nothing ran.",
+        );
+        let GatewayDeliveryResult::Error { error } = unexpected else {
+            panic!("expected error");
+        };
+        assert_eq!(error.code.as_str(), "internal_error");
+        assert!(!error.message.contains("/secret"), "{}", error.message);
+        assert_eq!(
+            *seen.lock().expect("lock"),
+            vec!["sqlite /secret/gateway.db failed".to_owned()]
+        );
+
+        let locked = store_error(
+            &StoreError::lock_wait_exceeded("tool_receipt_begin", 5000, 5000),
+            Some(&port),
+            "fallback",
+        );
+        let GatewayDeliveryResult::Error { error } = locked else {
+            panic!("expected overloaded");
+        };
+        assert_eq!(error.code.as_str(), "overloaded");
+
+        let schema = store_error(
+            &StoreError::Schema(
+                "Gateway schema 99 is newer than this binary's supported version 16.".into(),
+            ),
+            Some(&port),
+            "fallback",
+        );
+        let GatewayDeliveryResult::Error { error } = schema else {
+            panic!("expected schema refusal");
+        };
+        assert_eq!(error.code, gateway_schema_refusal(99, 16).code);
+    }
+
+    #[test]
+    fn replayed_refusal_maps_retired_host_unavailable_to_device_unavailable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn GatewayStoreApi> = create_gateway_store(GatewayStoreOptions::new(
+            dir.path().to_string_lossy().into_owned(),
+        ))
+        .expect("store");
+        let sender = GatewaySender::Cli {
+            uid: 501,
+            user: "qa".into(),
+        };
+        let recorded = json!({
+            "kind": "error",
+            "error": {
+                "code": "host_unavailable",
+                "message": "The thread host is unavailable.",
+                "next_action": "Retry later.",
+            },
+        });
+        let out = replayed(store.as_ref(), &sender, recorded, None);
+        let GatewayDeliveryResult::Error { error } = out else {
+            panic!("expected error: {out:?}");
+        };
+        assert_eq!(error.code.as_str(), "device_unavailable");
     }
 }

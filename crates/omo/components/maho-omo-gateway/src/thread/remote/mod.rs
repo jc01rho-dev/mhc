@@ -199,6 +199,26 @@ fn is_uncertain_answer(answer: &Value) -> bool {
         .is_some_and(|code| code.ends_with("_uncertain") || code == "delivered_unconfirmed")
 }
 
+fn remote_store_error(error: &super::store_ops::StoreError) -> Value {
+    if let Some(refusal) = super::tool_receipts::schema_refusal(error) {
+        return json!({ "kind": "error", "error": refusal });
+    }
+    if error.is_lock_wait_exceeded() {
+        return remote_failure(
+            "overloaded",
+            "The gateway store is locked by another process; nothing ran.",
+            "Wait a few seconds, then retry the call.",
+            None,
+        );
+    }
+    remote_failure(
+        "internal_error",
+        UNEXPECTED_FAILURE_MESSAGE,
+        "Retry the call; if it keeps failing, check the gateway store.",
+        None,
+    )
+}
+
 /// Routes `<device>/<session>` (excluding `here/...`) on `thread_send` and `thread_handoff` to `port`, admitting a
 /// caller-named `idempotency_key` through the relay transport's own receipt (`REMOTE_SEND_OPERATION`, one hand-off per
 /// sender) so repeats answer from [`receipt::reconcile_remote_receipt`] (#15021, #14951, omo 033ea2e5fb).
@@ -280,19 +300,7 @@ pub fn with_remote_thread_tools_receipted(
                             args_hash,
                             retry_uncertain: false,
                         }) {
-                            Err(error) => {
-                                if let Some(refusal) =
-                                    super::tool_receipts::schema_refusal(&error)
-                                {
-                                    return json!({ "kind": "error", "error": refusal });
-                                }
-                                return remote_failure(
-                                    "internal_error",
-                                    UNEXPECTED_FAILURE_MESSAGE,
-                                    "Retry the call; if it keeps failing, check the gateway store.",
-                                    None,
-                                );
-                            }
+                            Err(error) => return remote_store_error(&error),
                             Ok(ToolReceiptBegin::Replay { result }) => {
                                 if result.get("kind").and_then(Value::as_str) == Some("ok") {
                                     return match receipt::reconcile_remote_receipt(
@@ -302,15 +310,10 @@ pub fn with_remote_thread_tools_receipted(
                                         &result,
                                     ) {
                                         Ok(answer) => answer,
-                                        Err(_) => remote_failure(
-                                            "internal_error",
-                                            UNEXPECTED_FAILURE_MESSAGE,
-                                            "Retry the call; if it keeps failing, check the gateway store.",
-                                            None,
-                                        ),
+                                        Err(error) => remote_store_error(&error),
                                     };
                                 }
-                                return result;
+                                return super::thread_row::current_result(result);
                             }
                             Ok(ToolReceiptBegin::Conflict) => {
                                 return remote_failure(
