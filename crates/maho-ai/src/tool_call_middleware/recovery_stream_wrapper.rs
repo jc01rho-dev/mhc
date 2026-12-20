@@ -673,6 +673,14 @@ pub fn wrap_stream_with_invoke_recovery(
                     }
                 }
                 Ok(None) => {
+                    // SDK providers can return a result without publishing any events. Only
+                    // that contract is transparent; a half-stream still fails on exhaustion.
+                    if projection.is_none()
+                        && let Some(result) = inner_stream.end_result()
+                    {
+                        outer_for_task.end(Some(result));
+                        return;
+                    }
                     let _ = finish_text!();
                     terminal.exhausted(projection.as_mut());
                     return;

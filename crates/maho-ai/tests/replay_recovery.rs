@@ -6,7 +6,7 @@
 
 use crate::google_fixtures;
 
-use google_fixtures::text_model;
+use google_fixtures::{assistant, text, text_model, tool_call};
 use maho_ai::types::{
     AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, ContentBlock, DoneReason,
     ErrorReason, Model, ProviderNativeContent, StopReason, TextContent, Tool, ToolCall, Usage,
@@ -23,6 +23,10 @@ fn model(api: &str) -> Model {
 
 fn claude_model() -> Model {
     text_model("anthropic-messages", "anthropic", "claude-sonnet-4-5")
+}
+
+fn fixture_message_model() -> Model {
+    text_model("anthropic-messages", "anthropic", "claude-test")
 }
 
 fn responses_model() -> Model {
@@ -305,7 +309,7 @@ async fn run(text: &str, options: RunOptions) -> Outcome {
         .unwrap_or_else(|| model("google-generative-ai"));
     let declared = options.declared.unwrap_or_else(default_tools);
     let mut source = NativeStreamHarness::new();
-    let stream = wrap_stream_with_model_recovery(source.inner.clone(), &target, &declared);
+    let stream = wrap_stream_with_model_recovery(source.inner.clone(), &target, &declared, None);
     source.start();
     let index = source.start_text();
     for character in text.chars() {
@@ -515,12 +519,55 @@ async fn does_not_promote_a_length_stop_an_opt_out_or_a_duplicate_beside_a_nativ
 }
 
 #[tokio::test]
+async fn keeps_the_native_stream_for_a_fresh_turn_or_a_model_switch_without_tool_history() {
+    let responses = responses_model();
+    let text_message = assistant(&responses, vec![text("ordinary answer")], StopReason::Stop);
+    let same = assistant(
+        &responses,
+        vec![tool_call("same", "read", json!({ "path": "x" }))],
+        StopReason::Stop,
+    );
+    for history in [vec![], vec![text_message], vec![same]] {
+        let source = NativeStreamHarness::new();
+        let stream = wrap_stream_with_model_recovery(
+            source.inner.clone(),
+            &responses,
+            &default_tools(),
+            Some(&history),
+        );
+        assert!(stream.ptr_eq(&source.inner));
+    }
+}
+
+#[tokio::test]
+async fn honors_an_sdk_end_result_without_synthesizing_a_transport_failure_after_a_switch() {
+    let responses = responses_model();
+    let previous = assistant(
+        &fixture_message_model(),
+        vec![tool_call("old", "read", json!({ "path": "x" }))],
+        StopReason::Stop,
+    );
+    let source = NativeStreamHarness::new();
+    let stream = wrap_stream_with_model_recovery(
+        source.inner.clone(),
+        &responses,
+        &default_tools(),
+        Some(&[previous]),
+    );
+    let answer = message(vec![text("completed")], StopReason::Stop);
+    source.inner.end(Some(answer.clone()));
+    assert_eq!(stream.result().await.expect("a result"), answer);
+    let events = collect_events(stream).await;
+    assert!(events.is_empty());
+}
+
+#[tokio::test]
 async fn does_not_turn_a_native_length_or_error_into_an_execution() {
     for reason in ["length", "error"] {
         let target = responses_model();
         let mut source = NativeStreamHarness::new();
         let stream =
-            wrap_stream_with_model_recovery(source.inner.clone(), &target, &default_tools());
+            wrap_stream_with_model_recovery(source.inner.clone(), &target, &default_tools(), None);
         let call = native_call("native", "partial");
         source.start();
         let index = source.start_native(&call);
@@ -563,7 +610,7 @@ async fn requires_all_survivors_to_close_even_if_the_error_omits_the_last() {
         let target = claude_model();
         let mut source = NativeStreamHarness::new();
         let stream =
-            wrap_stream_with_model_recovery(source.inner.clone(), &target, &default_tools());
+            wrap_stream_with_model_recovery(source.inner.clone(), &target, &default_tools(), None);
         source.start();
         source
             .partial
@@ -657,7 +704,7 @@ async fn keeps_text_supplied_only_at_text_end_after_prefix() {
         let target = responses_model();
         let mut source = NativeStreamHarness::new();
         let stream =
-            wrap_stream_with_model_recovery(source.inner.clone(), &target, &default_tools());
+            wrap_stream_with_model_recovery(source.inner.clone(), &target, &default_tools(), None);
         source.start();
         let index = source.start_text();
         if !prefix.is_empty() {
@@ -798,7 +845,8 @@ async fn recovers_a_call_on_the_first_line_outside_a_closed_fence() {
 async fn cannot_promote_a_valid_tail_after_the_batch_exceeded_its_bound() {
     let target = claude_model();
     let mut source = NativeStreamHarness::new();
-    let stream = wrap_stream_with_model_recovery(source.inner.clone(), &target, &default_tools());
+    let stream =
+        wrap_stream_with_model_recovery(source.inner.clone(), &target, &default_tools(), None);
     let text = format!("{}\n{READ}", READ.replace("a}b", &"x".repeat(65536)));
     source.start();
     let index = source.start_text();
@@ -813,8 +861,12 @@ async fn cannot_promote_a_valid_tail_after_the_batch_exceeded_its_bound() {
 #[tokio::test]
 async fn keeps_the_sources_pending_local_work_visible_to_the_idle_watchdog() {
     let source = NativeStreamHarness::new();
-    let stream =
-        wrap_stream_with_model_recovery(source.inner.clone(), &responses_model(), &default_tools());
+    let stream = wrap_stream_with_model_recovery(
+        source.inner.clone(),
+        &responses_model(),
+        &default_tools(),
+        None,
+    );
     {
         let inner = source.inner.clone();
         let work = inner.track_local_work(std::future::pending::<()>());

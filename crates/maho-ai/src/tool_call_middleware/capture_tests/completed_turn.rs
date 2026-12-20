@@ -94,10 +94,10 @@ fn wrap(wrapper: Wrapper, stream: AssistantMessageEventStream) -> AssistantMessa
         ),
         Wrapper::KimiThinkingRecovery => wrap_stream_with_kimi_thinking_recovery(stream),
         Wrapper::ModelRecoveryClaude => {
-            wrap_stream_with_model_recovery(stream, &claude_model(), &[bash_tool()])
+            wrap_stream_with_model_recovery(stream, &claude_model(), &[bash_tool()], None)
         }
         Wrapper::ModelRecoveryKimi => {
-            wrap_stream_with_model_recovery(stream, &kimi_model(), &[bash_tool()])
+            wrap_stream_with_model_recovery(stream, &kimi_model(), &[bash_tool()], None)
         }
         Wrapper::ToolCallMiddleware => wrap_stream_with_tool_call_middleware(
             stream,

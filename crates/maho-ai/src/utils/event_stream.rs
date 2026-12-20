@@ -85,6 +85,7 @@ struct State<T, R> {
     done: bool,
     error: Option<StreamError>,
     result: Option<Result<R, StreamError>>,
+    explicit_end_result: Option<R>,
 }
 
 /// Runs under the queue lock before an event is queued: sanitize it and build its capture
@@ -154,6 +155,7 @@ impl<T: Clone + Send + 'static, R: Clone + Send + 'static> EventStream<T, R> {
                     done: false,
                     error: None,
                     result: None,
+                    explicit_end_result: None,
                 }),
                 result_tx,
                 local_work_depth: AtomicUsize::new(0),
@@ -247,6 +249,16 @@ impl<T: Clone + Send + 'static, R: Clone + Send + 'static> EventStream<T, R> {
     /// Snapshot a settled result without waiting for an `end(None)` stream.
     pub fn result_if_ready(&self) -> Option<Result<R, StreamError>> {
         self.state().result.clone()
+    }
+
+    /// A result supplied by `end(result)`, distinct from exhaustion with no result (TS `endResult`).
+    pub fn end_result(&self) -> Option<R> {
+        self.state().explicit_end_result.clone()
+    }
+
+    /// Whether two handles refer to the same stream object (TS `===`).
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// Relay ownership, not just events: abandoning the target closes the source first.
@@ -395,6 +407,9 @@ impl<T: Clone + Send + 'static, R: Clone + Send + 'static> EventStream<T, R> {
 
     pub fn end(&self, result: Option<R>) {
         let mut state = self.state();
+        if !state.done {
+            state.explicit_end_result = result.clone();
+        }
         state.done = true;
         if let Some(mut result) = result {
             if let Some(hook) = self.inner.end_hook {

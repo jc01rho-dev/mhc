@@ -26,7 +26,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::model::Model;
-use crate::types::{AssistantMessageEventStream, Tool};
+use crate::types::{AssistantMessageEventStream, ContentBlock, Message, Tool};
 use protocols::antml::recovery_stream::create_antml_invoke_recovery_stream_parser;
 use protocols::kimi_xtml::recovery_stream::create_xtml_recovery_stream_parser;
 use protocols::kimi_xtml::thinking_recovery_stream::wrap_stream_with_kimi_thinking_recovery;
@@ -101,10 +101,26 @@ pub fn has_kimi_text_tool_call_recovery(model: &Model) -> bool {
     KIMI_MODEL_ID_PATTERN.is_match(&model.id)
 }
 
+fn has_foreign_tool_history(model: &Model, messages: &[Message]) -> bool {
+    messages.iter().any(|message| match message {
+        Message::Assistant(assistant) => {
+            (assistant.provider != model.provider
+                || assistant.api != model.api
+                || assistant.model != model.id)
+                && assistant
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+        }
+        _ => false,
+    })
+}
+
 pub fn wrap_stream_with_model_recovery(
     inner_stream: AssistantMessageEventStream,
     model: &Model,
     tools: &[Tool],
+    history: Option<&[Message]>,
 ) -> AssistantMessageEventStream {
     let recovered_stream = if has_kimi_text_tool_call_recovery(model) {
         wrap_stream_with_kimi_thinking_recovery(inner_stream)
@@ -121,6 +137,15 @@ pub fn wrap_stream_with_model_recovery(
         return recovered_stream;
     }
     if !enabled && (model.api == "google-generative-ai" || model.api == "google-vertex") {
+        return recovered_stream;
+    }
+    // A projection snapshots mutable partials and changes their timing. Native providers
+    // need no projection just because tools were declared. The low-level, history-less
+    // API remains an explicit request for recovery.
+    if !enabled
+        && let Some(history) = history
+        && !has_foreign_tool_history(model, history)
+    {
         return recovered_stream;
     }
     if !enabled || uses_unsigned_replay(model) {

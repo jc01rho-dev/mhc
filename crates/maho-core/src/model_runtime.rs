@@ -2756,7 +2756,12 @@ impl ModelRuntime {
             )
             .await
         });
-        maho_ai::wrap_stream_with_model_recovery(inner, model, &tools)
+        maho_ai::wrap_stream_with_model_recovery(
+            inner,
+            model,
+            &tools,
+            Some(transcript.messages.as_slice()),
+        )
     }
     pub fn stream_simple(
         &self,
@@ -2864,7 +2869,12 @@ impl ModelRuntime {
             )
             .await
         });
-        maho_ai::wrap_stream_with_model_recovery(inner, model, &tools)
+        maho_ai::wrap_stream_with_model_recovery(
+            inner,
+            model,
+            &tools,
+            Some(transcript.messages.as_slice()),
+        )
     }
     async fn apply_configured_headers(
         model: &Model,
