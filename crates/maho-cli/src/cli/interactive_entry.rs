@@ -58,6 +58,31 @@ impl std::task::Wake for ParkedWake {
     }
 }
 
+/// Whether the chunks carry key content. A terminal with `report_event_types` on sends the
+/// release of every key as its own read: those still reach the focused component, but they must
+/// not count as input, or a static screen rebuilds (and repaints) twice per keystroke.
+fn input_has_content(chunks: &[String]) -> bool {
+    chunks
+        .iter()
+        .any(|chunk| !maho_tui::keys::is_release_only(chunk))
+}
+
+/// Wait for the next widget request so a request queued off the render loop ends the host's
+/// input wait. A closed channel parks forever instead of resolving at once: the loop's own
+/// `try_recv` drain keeps whatever was queued before the close, and an always-ready arm would
+/// spin the loop.
+#[cfg(unix)]
+async fn recv_widget_request(
+    requests: &mut tokio::sync::mpsc::UnboundedReceiver<
+        maho_interactive::interactive_extension_ui::UiRequest,
+    >,
+) -> maho_interactive::interactive_extension_ui::UiRequest {
+    match requests.recv().await {
+        Some(request) => request,
+        None => std::future::pending().await,
+    }
+}
+
 /// The frame loop's stdin wait as a runtime await. A blocking `poll(2)` on stdin parks the
 /// current-thread runtime for the whole wait, so a turn's await on a blocking-pool job, a spawned
 /// task or a timer only resumed at the next frame, one frame (or one idle interval) per await.
@@ -215,6 +240,10 @@ pub async fn run(
             })),
         }
     });
+    // Declared before the mode: the extension UI's wake hook is installed right after it exists,
+    // so a request queued off the render loop ends the loop's input wait at once.
+    let parked_wake = std::sync::Arc::new(ParkedWake::default());
+    let parked_waker = std::task::Waker::from(parked_wake.clone());
     let mut mode = InteractiveMode::new_with_options(
         session.clone(),
         theme.clone(),
@@ -269,6 +298,10 @@ pub async fn run(
             })),
         },
     );
+    mode.set_ui_request_wake(Arc::new({
+        let parked_wake = parked_wake.clone();
+        move || std::task::Wake::wake_by_ref(&parked_wake)
+    }));
     *mode
         .extension_ui
         .registered_themes
@@ -399,7 +432,7 @@ pub async fn run(
             mode.drain_events();
             let now = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
             let chunks = std::mem::take(&mut *input.borrow_mut());
-            let had_input = !chunks.is_empty();
+            let had_input = input_has_content(&chunks);
             for chunk in chunks {
                 if let Some(data) = route_terminal_input(
                     &mut screen,
@@ -544,8 +577,6 @@ pub async fn run(
         let clock = std::time::Instant::now();
         // senpi#7494: initial report once the session is ready (refresh on resume).
         sync_resume(&mode, &mut resume_reporter, &mut last_resume_session_file, true);
-        let parked_wake = std::sync::Arc::new(ParkedWake::default());
-        let parked_waker = std::task::Waker::from(parked_wake.clone());
         let mut installed_native_renderers = Vec::new();
         let mut installed_renderer_revision: Option<(u64, u64)> = None;
         // senpi `applyTerminalTitle` / `setProgress`: written only when the value changes.
@@ -634,7 +665,7 @@ pub async fn run(
             host.rows.set(usize::from(terminal.rows()));
             let now = u64::try_from(clock.elapsed().as_millis()).map_err(|error| error.to_string())?;
             let chunks = std::mem::take(&mut *input.borrow_mut());
-            let had_input = !chunks.is_empty();
+            let had_input = input_has_content(&chunks);
             for chunk in chunks {
                 if let Some(data) = route_terminal_input(&mut screen, &mut terminal, &mut mode, &component, &chunk, now) {
                     mode.set_selection_copy_available(!screen.get_copy_on_select() && screen.has_active_selection());
@@ -817,6 +848,10 @@ pub async fn run(
             );
             let wait_now = u64::try_from(clock.elapsed().as_millis()).map_err(|error| error.to_string())?;
             let wait_ms = screen.base().render_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms));
+            // A widget request raised off the render loop ends the wait like the parked waker:
+            // the channel's other senders (a reloaded runtime's extension UI) carry no wake hook.
+            #[cfg(unix)]
+            let mut widget_request = None;
             #[cfg(unix)]
             let pumped = match &input_wait {
                 Some(input) => {
@@ -831,6 +866,10 @@ pub async fn run(
                             }
                         }) => signalled,
                         () = parked_wake.notify.notified() => false,
+                        request = recv_widget_request(&mut widget_requests) => {
+                            widget_request = Some(request);
+                            false
+                        }
                         () = input.wait(terminal.input_wait_ms(wait_ms)) => false,
                     };
                     if signalled {
@@ -843,8 +882,17 @@ pub async fn run(
                 }
                 None => terminal.pump(wait_ms),
             };
+            // Non-unix hosts have no stdin reactor to select on: this blocking wait cannot be
+            // cut short by the parked waker or a widget request. While something animates, parks
+            // work, or has a pending autocomplete the wait is one frame, so the wake lands on the
+            // next frame; an idle session waits the idle interval, so an off-loop wake can trail
+            // by up to that interval.
             #[cfg(not(unix))]
             let pumped = terminal.pump(wait_ms);
+            #[cfg(unix)]
+            if let Some(request) = widget_request {
+                mode.handle_ui_request(request);
+            }
             match pumped {
                 Ok(()) => {}
                 // The terminal closed without a SIGHUP reaching this process (the PTY master went
@@ -1640,5 +1688,30 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), parked)
             .await
             .expect("waker notifies parked waiter");
+    }
+
+    /// A read that holds only Kitty key releases carries no key content: it must still reach the
+    /// focused component, but it must not count as input, or a static screen rebuilds and
+    /// repaints twice per keystroke.
+    #[test]
+    fn only_reads_with_key_content_count_as_input() {
+        let chunks = |data: &[&str]| {
+            data.iter()
+                .map(|chunk| (*chunk).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(!input_has_content(&[]));
+        assert!(!input_has_content(&chunks(&["\x1b[97;1:3u"])));
+        assert!(!input_has_content(&chunks(
+            &["\x1b[1;1:3A", "\x1b[1;1:3B",]
+        )));
+        assert!(input_has_content(&chunks(&["a"])));
+        assert!(input_has_content(&chunks(&["\x1b[97;1:1u"])));
+        assert!(input_has_content(&chunks(&["\x1b[97;1:2u"])));
+        assert!(input_has_content(&chunks(&[
+            "\x1b[97;1:1u",
+            "\x1b[97;1:3u"
+        ])));
+        assert!(input_has_content(&chunks(&["\x1b[200~paste\x1b[201~"])));
     }
 }
