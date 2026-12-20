@@ -60,9 +60,18 @@ pub fn queued_prompt_guidance(
     })
 }
 
+/// The template a prompt held behind its thread's engine-turn cap carries (`refusal_texts`).
+pub const BEHIND_CAP_GUIDANCE: &str = "control.create_prompt_behind_cap";
+
 /// A repeat's guidance for `id`, rendered again only while the prompt's kind still calls for it.
 pub fn repeated_guidance(id: &str, slots: &Slots, recorded: &Map<String, Value>) -> Option<String> {
     let delivery = repeated_prompt_kind(recorded);
+    // A prompt held behind its thread's engine-turn cap keeps that guidance while it still waits on the cap.
+    if id == BEHIND_CAP_GUIDANCE {
+        return (waits_on(delivery) == Some("engine_turn_cap"))
+            .then(|| guidance(id, slots))
+            .flatten();
+    }
     let again = queued_prompt_guidance(
         delivery,
         slots.get("thread").map(String::as_str).unwrap_or_default(),
@@ -72,4 +81,73 @@ pub fn repeated_guidance(id: &str, slots: &Slots, recorded: &Map<String, Value>)
         return None;
     }
     guidance(id, slots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn slot_map(pairs: &[(&str, &str)]) -> Slots {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_repeat_keeps_the_queued_guidance_while_the_prompt_waits_on_the_wake() {
+        let recorded = json!({
+            "delivery": { "kind": "follow_up", "queue_position": 1, "waiting_on": { "kind": "wake" } }
+        });
+        let recorded = recorded.as_object().expect("an object");
+        let slots = slot_map(&[("thread", "dur-on-b"), ("device", "b")]);
+        assert_eq!(
+            repeated_guidance(
+                "control.create_prompt_queued_next_on_device",
+                &slots,
+                recorded
+            )
+            .as_deref(),
+            Some(
+                "The prompt is stored on device b and runs when dur-on-b wakes: do not send it again. Check it with thread_read (tool.thread_read({ thread }) in an eval cell)."
+            )
+        );
+        assert_eq!(
+            repeated_guidance(BEHIND_CAP_GUIDANCE, &slots, recorded),
+            None
+        );
+    }
+
+    #[test]
+    fn a_repeat_keeps_the_engine_turn_cap_guidance_while_the_prompt_waits_on_the_cap() {
+        let recorded = json!({
+            "delivery": { "kind": "follow_up", "queue_position": 2, "waiting_on": { "kind": "engine_turn_cap" } }
+        });
+        let slots = slot_map(&[
+            ("thread", "dur-1"),
+            ("reason", "user_paused"),
+            ("count", "3"),
+        ]);
+        assert_eq!(
+            repeated_guidance(
+                BEHIND_CAP_GUIDANCE,
+                &slots,
+                recorded.as_object().expect("an object")
+            )
+            .as_deref(),
+            Some(
+                "The prompt is recorded but dur-1 paused its automatic turns (user_paused at 3): it runs when a person sends it a message or resumes it. Do not send it again; check it with thread_read (tool.thread_read({ thread }) in an eval cell)."
+            )
+        );
+        let started = json!({ "delivery": { "kind": "new_turn", "turn_id": "1" } });
+        assert_eq!(
+            repeated_guidance(
+                BEHIND_CAP_GUIDANCE,
+                &slots,
+                started.as_object().expect("an object")
+            ),
+            None
+        );
+    }
 }

@@ -19,7 +19,9 @@ use maho_omo_gateway::thread::component::{
 };
 use maho_omo_gateway::thread::control::create::Retrying;
 use maho_omo_gateway::thread::control::prompt_guidance::queued_prompt_guidance;
-use maho_omo_gateway::thread::control::refusal_texts::{strip_provenance, with_guidance};
+use maho_omo_gateway::thread::control::refusal_texts::{
+    Slots, refusal_result, strip_provenance, with_guidance,
+};
 use maho_omo_gateway::thread::engine::GatewayResolution;
 use maho_omo_gateway::thread::errors::thread_tool_failure;
 use maho_omo_gateway::thread::host_view::ThreadHost;
@@ -710,4 +712,59 @@ fn a_create_answer_with_queued_guidance_replays_byte_equal_and_the_record_stores
     );
     assert!(!stored.contains("runs when"), "{stored}");
     assert!(!stored.contains("create-wake-1"), "{stored}");
+}
+
+fn run_read(receipts: &ToolReceipts, runs: &Arc<AtomicUsize>, args: Value, answer: Value) -> Value {
+    let runs = runs.clone();
+    block_on(
+        receipts.execute("thread_read", "call-1", CALLER, args, move |_| {
+            body(&runs, answer)
+        }),
+    )
+}
+
+#[test]
+fn a_repeated_read_replays_a_recorded_refusal_and_runs_an_answered_read_again() {
+    let (_dir, real) = store();
+    let receipts = ToolReceipts::new(real);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let answered_args = json!({ "thread": "peer", "idempotency_key": "read-answered" });
+    let first = run_read(
+        &receipts,
+        &runs,
+        answered_args.clone(),
+        json!({ "kind": "ok", "thread": "peer", "items": [] }),
+    );
+    assert_eq!(first["kind"], "ok", "{first}");
+    let again = run_read(
+        &receipts,
+        &runs,
+        answered_args,
+        json!({ "kind": "ok", "thread": "peer", "items": [1] }),
+    );
+    assert_eq!(again["items"], json!([1]), "an answered read runs again");
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let refused_args = json!({ "thread": "peer", "idempotency_key": "read-refused" });
+    let mut slots = Slots::new();
+    slots.insert("max_keys".to_owned(), "4096".to_owned());
+    let refused = refusal_result(
+        "control.receipt_recovery_full",
+        &slots,
+        Some(json!({ "budget": "receipt_recovery", "max_keys": 4096 })),
+    );
+    let first = run_read(&receipts, &runs, refused_args.clone(), refused);
+    assert_eq!(first["error"]["code"], "overloaded", "{first}");
+    let replayed = run_read(
+        &receipts,
+        &runs,
+        refused_args,
+        json!({ "kind": "ok", "thread": "peer", "items": [] }),
+    );
+    assert_eq!(
+        replayed, first,
+        "the refused read replays its recorded refusal"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
 }

@@ -54,6 +54,12 @@ pub const CONTROL_TEXTS: &[(&str, TemplateText)] = &[
             guidance: "The prompt is stored on device {device} and runs when {thread} wakes: do not send it again. Check it with thread_read (tool.thread_read({{ thread }}) in an eval cell).",
         },
     ),
+    (
+        "control.create_prompt_behind_cap",
+        TemplateText::Guidance {
+            guidance: "The prompt is recorded but {thread} paused its automatic turns ({reason} at {count}): it runs when a person sends it a message or resumes it. Do not send it again; check it with thread_read (tool.thread_read({{ thread }}) in an eval cell).",
+        },
+    ),
 ];
 
 /// The key a failure rendered by [`refusal_result`] carries its template id and slots under, inside its `error` object.
