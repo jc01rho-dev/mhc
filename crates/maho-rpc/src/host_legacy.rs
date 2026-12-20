@@ -218,7 +218,7 @@ async fn ask_to_drain(
         &host.socket,
         HandoffAdmissionTerms {
             successor_engine: Some(maho_core::engine_build_identity::engine_build_identity()),
-            allow_downgrade: false,
+            downgrade_consent: None,
         },
         LEGACY_PROBE_TIMEOUT_MS,
     )

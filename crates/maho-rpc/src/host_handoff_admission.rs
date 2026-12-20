@@ -6,11 +6,18 @@
 //! enough: a requester that ignores a refusal must not be able to drain the host anyway. Two records give the host
 //! that say, and only the second one drains:
 //!
-//! - `admit_handoff { successor_engine, allow_downgrade? }` asks before a requester spawns anything. The host answers
-//!   with the same ordering rule its idle handover applies (`olderEngineDetail`, senpi CalVer only). An admission is a
-//!   GRANT: `{ admitted: true, admission_id, expires_in_ms }`, held for the connection it was asked on.
+//! - `admit_handoff { successor_engine, allow_downgrade?, downgrade_consent? }` asks before a requester spawns
+//!   anything. The host answers with the same ordering rule its idle handover applies (`olderEngineDetail`, senpi CalVer
+//!   only). An admission is a GRANT: `{ admitted: true, admission_id, expires_in_ms }`, held for the connection it was
+//!   asked on and BOUND to the engine it admitted. `allow_downgrade` counts only with the operator's consent record in
+//!   this generation's directory (`host_downgrade_consent`); without it the flag is ignored, logged, and the successor
+//!   is judged like any other.
 //! - `drain_for_handoff { admission_id }` is the drain request itself. It is honoured only for the live grant of the
 //!   connection it arrives on, and uses that grant up; anything else is refused `unknown_admission` and drains nothing.
+//!   The stated engine is then checked against the real one: the generation that now answers on the public socket must
+//!   report the engine the grant admitted (`host_public_owner`), or the drain is refused `successor_mismatch`. A host
+//!   still answering its public socket itself (no successor took it: an ensure retiring a flat-record host) drains only
+//!   while it holds no session.
 //!
 //! The grant is bound to the CONNECTION, because a signal carries nothing: SIGUSR1 cannot say which admission it acts
 //! on and any process of the same user can send one, so a host that answers these records ignores a bare SIGUSR1
@@ -21,10 +28,12 @@
 //! A host that answers them advertises `handoff_admission` INSTEAD of `generation_handoff`, the capability a client
 //! from before the fix reads before it spawns or signals anything, so that client refuses `handoff_unsupported` on its
 //! own. Both records are answered with `success: true` whatever the verdict, like `begin_handover`.
+use crate::host_public_owner::PublicSocketOwner;
 use maho_core::engine_build_identity::{
     EngineBuildIdentity, engine_identity_of, older_engine_detail,
 };
 use serde_json::{Map, Value, json};
+use std::pin::Pin;
 
 pub const ADMIT_HANDOFF_COMMAND: &str = "admit_handoff";
 pub const DRAIN_FOR_HANDOFF_COMMAND: &str = "drain_for_handoff";
@@ -57,9 +66,11 @@ pub fn parse_wire_engine(value: Option<&Value>) -> Result<Option<EngineBuildIden
 }
 
 /// The host's verdict on a successor engine a requester stated, judged against this host's own `engine`.
+/// `downgrade_authorized`: the request said `allow_downgrade` AND presented the operator's consent.
 pub fn judge_handoff_admission(
     record: &Map<String, Value>,
     engine: &EngineBuildIdentity,
+    downgrade_authorized: bool,
 ) -> HandoffAdmission {
     let allow_downgrade = record.get("allow_downgrade");
     if let Some(value) = allow_downgrade
@@ -79,7 +90,7 @@ pub fn judge_handoff_admission(
             };
         }
     };
-    if allow_downgrade.and_then(Value::as_bool) == Some(true) {
+    if downgrade_authorized {
         return HandoffAdmission::Admitted;
     }
     let detail = match &successor {
@@ -98,12 +109,28 @@ pub fn judge_handoff_admission(
     }
 }
 
-/// The host hooks a handoff admission needs: the host's own engine, the drain a used-up grant starts, its log, and the
-/// clock grants expire on (tests move it).
+/// The socket owner that answers, and whether it is this host itself.
+pub type PublicOwnerFuture =
+    Pin<Box<dyn std::future::Future<Output = Option<(PublicSocketOwner, bool)>> + Send>>;
+pub type PublicOwnerCallback = Box<dyn Fn() -> PublicOwnerFuture + Send + Sync>;
+/// The sessions this host holds; it drains with no successor in place only when there are none.
+pub type SessionCountFuture = Pin<Box<dyn std::future::Future<Output = usize> + Send>>;
+pub type SessionCountCallback = Box<dyn Fn() -> SessionCountFuture + Send + Sync>;
+
+/// The host hooks a handoff admission needs: the host's own engine, the drain a used-up grant starts, its log, the
+/// operator's consent, who answers on the public socket now, the sessions this host holds, and the clock grants expire
+/// on (tests move it).
 pub struct HandoffAdmissionHooks {
     pub engine: EngineBuildIdentity,
     pub drain: Box<dyn Fn(AdmittedDrain) + Send + Sync>,
     pub log: Box<dyn Fn(String) + Send + Sync>,
+    /// Whether the presented nonce names the operator's fresh downgrade consent in this generation's directory; uses
+    /// it up.
+    pub consent: Box<dyn Fn(Option<&Value>) -> bool + Send + Sync>,
+    /// Who answers on this host's public socket now: the second value is `true` while it is still this host.
+    pub public_owner: PublicOwnerCallback,
+    /// The sessions this host holds.
+    pub session_count: SessionCountCallback,
     pub now: Option<Box<dyn Fn() -> i64 + Send + Sync>>,
 }
 
@@ -113,8 +140,8 @@ pub struct AdmittedDrain {
     pub id: String,
     /// Epoch ms after which the admission no longer licenses anything.
     pub expires_at: i64,
-    /// The successor engine the grant admitted; `"unstated"` when the requester stated none.
-    pub successor: String,
+    /// The engine admitted; `None` only for an operator's downgrade whose binary stated none.
+    pub engine: Option<EngineBuildIdentity>,
 }
 
 /// The answer to a `drain_for_handoff`, and the grant whose drain starts once the answer is delivered.
@@ -139,32 +166,44 @@ impl HostHandoffAdmissions {
 
     /// The answer to an `admit_handoff` record received on `connection`. A refusal clears what the connection held.
     pub fn admit(&self, record: &Map<String, Value>, connection: &str) -> Value {
+        let hooks = &self.hooks;
+        let asked_downgrade = record.get("allow_downgrade").and_then(Value::as_bool) == Some(true);
+        let authorized = asked_downgrade && (hooks.consent)(record.get("downgrade_consent"));
+        if asked_downgrade && !authorized {
+            (hooks.log)(
+                "allow_downgrade ignored: no operator consent in this generation's directory backs it (only an operator's host handoff --allow-downgrade records one); judging the successor engine as stated"
+                    .to_owned(),
+            );
+        }
         if let HandoffAdmission::Refused { reason, detail } =
-            judge_handoff_admission(record, &self.hooks.engine)
+            judge_handoff_admission(record, &hooks.engine, authorized)
         {
             self.grants().remove(connection);
-            (self.hooks.log)(format!("handoff admission refused ({reason}): {detail}"));
+            (hooks.log)(format!("handoff admission refused ({reason}): {detail}"));
             return answer(record, json!({"refused": reason, "detail": detail}));
         }
         let successor = parse_wire_engine(record.get("successor_engine"))
             .ok()
-            .flatten()
-            .map_or_else(|| "unstated".to_owned(), |engine| engine.text);
+            .flatten();
+        let stated = successor
+            .as_ref()
+            .map_or("unstated", |engine| engine.text.as_str())
+            .to_owned();
         let grant = AdmittedDrain {
             id: uuid::Uuid::new_v4().to_string(),
             expires_at: self.now() + HANDOFF_ADMISSION_TTL_MS as i64,
-            successor: successor.clone(),
+            engine: successor,
         };
         let id = grant.id.clone();
         self.grants().insert(connection.to_owned(), grant);
-        if record.get("allow_downgrade").and_then(Value::as_bool) == Some(true) {
-            (self.hooks.log)(format!(
-                "handoff admitted by allow_downgrade: successor engine {successor} replaces this host's {} (admission {id})",
-                self.hooks.engine.text
+        if authorized {
+            (hooks.log)(format!(
+                "handoff admitted by the operator's allow_downgrade: successor engine {stated} replaces this host's {} (admission {id})",
+                hooks.engine.text
             ));
         } else {
-            (self.hooks.log)(format!(
-                "handoff admitted: successor engine {successor} (admission {id})"
+            (hooks.log)(format!(
+                "handoff admitted: successor engine {stated} (admission {id})"
             ));
         }
         answer(
@@ -179,7 +218,7 @@ impl HostHandoffAdmissions {
 
     /// Answers a `drain_for_handoff` record received on `connection`: it drains only for the live grant of its own
     /// connection, and uses that grant up. The caller delivers the answer before it starts the drain.
-    pub fn drain(&self, record: &Map<String, Value>, connection: &str) -> HandoffDrainAnswer {
+    pub async fn drain(&self, record: &Map<String, Value>, connection: &str) -> HandoffDrainAnswer {
         let grant = self.grants().get(connection).cloned();
         let presented = record.get("admission_id").and_then(Value::as_str);
         let expired = grant
@@ -209,14 +248,68 @@ impl HostHandoffAdmissions {
             };
         };
         self.grants().remove(connection);
+        if let Some(mismatch) = self.successor_mismatch(&live).await {
+            (self.hooks.log)(format!(
+                "drain_for_handoff refused for admission {}: {mismatch}; still serving",
+                live.id
+            ));
+            return HandoffDrainAnswer {
+                answer: answer(
+                    record,
+                    json!({"refused": "successor_mismatch", "detail": mismatch}),
+                ),
+                admitted: None,
+            };
+        }
         (self.hooks.log)(format!(
             "draining for the admitted handoff {} (successor engine {})",
-            live.id, live.successor
+            live.id,
+            live.engine
+                .as_ref()
+                .map_or("unstated", |engine| engine.text.as_str())
         ));
         HandoffDrainAnswer {
             answer: answer(record, json!({"draining": true})),
             admitted: Some(live),
         }
+    }
+
+    /// Why the generation now on the public socket is not the one `grant` admitted, or `None` when it is.
+    async fn successor_mismatch(&self, grant: &AdmittedDrain) -> Option<String> {
+        let owner = (self.hooks.public_owner)().await;
+        let Some((owner, self_owner)) = owner else {
+            return Some(
+                "nothing answers on the public socket, so no successor can be shown to run the admitted engine"
+                    .to_owned(),
+            );
+        };
+        if self_owner {
+            let sessions = (self.hooks.session_count)().await;
+            return if sessions == 0 {
+                None
+            } else {
+                Some(format!(
+                    "no successor owns the public socket yet and this host holds {sessions} session{}",
+                    if sessions == 1 { "" } else { "s" }
+                ))
+            };
+        }
+        let Some(engine) = &grant.engine else {
+            return None;
+        };
+        if let Some(owner_engine) = &owner.engine
+            && same_engine(owner_engine, engine)
+        {
+            return None;
+        }
+        Some(format!(
+            "the generation that took the public socket reports engine {}, not the {} this host admitted",
+            owner
+                .engine
+                .as_ref()
+                .map_or("none", |engine| engine.text.as_str()),
+            engine.text
+        ))
     }
 
     /// Starts the drain of a handoff this host admitted, once its answer was delivered.
@@ -252,6 +345,10 @@ pub fn handoff_unsupported_answer(record: &Map<String, Value>) -> Value {
         record,
         json!({"refused": "handoff_unsupported", "detail": "this host cannot drain into a successor"}),
     )
+}
+
+fn same_engine(a: &EngineBuildIdentity, b: &EngineBuildIdentity) -> bool {
+    a.text == b.text && a.ordinal == b.ordinal
 }
 
 fn answer(record: &Map<String, Value>, data: Value) -> Value {

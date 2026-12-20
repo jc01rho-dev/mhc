@@ -2334,7 +2334,7 @@ impl HostCore {
                     self.respond_record(Some(connection), "", answer);
                 }
                 (Some(admissions), Some(connection)) => {
-                    let answered = admissions.drain(record, connection);
+                    let answered = admissions.drain(record, connection).await;
                     self.respond_record(Some(connection), "", answered.answer);
                     if let Some(admitted) = answered.admitted {
                         admissions.start_drain(admitted);
@@ -11595,6 +11595,48 @@ async fn run_socket_host(
                 },
             ),
             log: Box::new(|line: String| eprintln!("senpi rpc host: {line}")),
+            consent: Box::new(|nonce: Option<&serde_json::Value>| {
+                let generation =
+                    crate::host_stop_intent::host_child_generation(&std::env::vars().collect());
+                crate::host_downgrade_consent::take_downgrade_consent(
+                    generation
+                        .as_ref()
+                        .map(|generation| generation.dir.as_path()),
+                    nonce,
+                    chrono::Utc::now().timestamp_millis(),
+                )
+            }),
+            public_owner: {
+                let own_path = path.clone();
+                Box::new(
+                    move || -> crate::host_handoff_admission::PublicOwnerFuture {
+                        let socket = crate::host_internal_transport::host_watchdog_binding()
+                            .and_then(|binding| binding.public_socket)
+                            .unwrap_or_else(|| own_path.clone());
+                        Box::pin(async move {
+                            let owner =
+                                crate::host_public_owner::read_public_socket_owner(&socket).await?;
+                            let self_owner = owner.instance_id.as_deref()
+                                == Some(crate::protocol_identity::host_instance_id());
+                            Some((owner, self_owner))
+                        })
+                    },
+                )
+            },
+            session_count: {
+                let core = std::sync::Arc::downgrade(&core);
+                Box::new(
+                    move || -> crate::host_handoff_admission::SessionCountFuture {
+                        let core = core.clone();
+                        Box::pin(async move {
+                            match core.upgrade() {
+                                Some(core) => core.session_count().await,
+                                None => 0,
+                            }
+                        })
+                    },
+                )
+            },
             now: None,
         });
     }

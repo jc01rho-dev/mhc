@@ -261,31 +261,49 @@ pub fn drain_on_public_socket_loss(
     on_replaced: impl FnOnce() + Send + 'static,
     pointer: Option<crate::host_supersession::SupersessionPointer>,
 ) -> crate::host_supersession::SupersessionWatch {
+    let probe_path = path.clone();
     crate::host_supersession::watch_for_supersession_with_pointer(
         path,
         identity,
         pointer,
         settled,
-        move |loss| on_public_socket_loss(loss, drain, on_replaced),
+        move |loss| on_public_socket_loss(probe_path, loss, drain, on_replaced),
     )
 }
 
 fn on_public_socket_loss(
+    path: String,
     loss: crate::host_supersession::EndpointLoss,
-    drain: impl FnOnce(),
-    on_replaced: impl FnOnce(),
+    drain: impl FnOnce() + Send + 'static,
+    on_replaced: impl FnOnce() + Send + 'static,
 ) {
     use crate::host_supersession::EndpointLoss;
-    if loss == EndpointLoss::Replaced {
-        on_replaced();
+    if loss == EndpointLoss::Absent {
+        supervisor_log(
+            "the public socket entry is gone; nothing can reach this generation; draining",
+        );
+        drain();
+        return;
     }
-    supervisor_log(match loss {
-        EndpointLoss::Absent => {
-            "the public socket entry is gone; nothing can reach this generation; draining"
+    on_replaced();
+    tokio::spawn(async move {
+        match replacer_downgrade(&path).await {
+            Some(detail) => supervisor_log(&format!(
+                "another generation owns the public socket but {detail}; still serving this generation's connections (it drains for an admitted handoff or host stop --drain)"
+            )),
+            None => {
+                supervisor_log("another generation owns the public socket; draining this one");
+                drain();
+            }
         }
-        EndpointLoss::Replaced => "another generation owns the public socket; draining this one",
     });
-    drain();
+}
+
+/// Why this generation must not drain into whoever now answers at `path`, or `None`. A check that fails to run is no
+/// evidence and drains as before.
+async fn replacer_downgrade(path: &str) -> Option<String> {
+    let owner = crate::host_public_owner::read_public_socket_owner(path).await;
+    crate::host_public_owner::replacer_downgrade_detail_for_self(owner.as_ref())
 }
 
 /// The decision core of senpi `watchWin32ChildIdentity`: a child whose identity changes or disappears has exited
@@ -588,22 +606,50 @@ mod tests {
         assert!(drain.active());
         watch.stop();
     }
-    #[test]
-    fn a_replaced_entry_hands_the_registration_to_the_replacer_before_draining() {
+    #[tokio::test]
+    async fn a_replaced_entry_hands_the_registration_to_the_replacer_before_draining() {
         use crate::host_supersession::EndpointLoss;
-        let order = std::cell::RefCell::new(Vec::new());
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<()>();
+        let replaced_order = order.clone();
+        let drain_order = order.clone();
+        let mut drained_tx = Some(drained_tx);
         on_public_socket_loss(
+            String::new(),
             EndpointLoss::Replaced,
-            || order.borrow_mut().push("drain"),
-            || order.borrow_mut().push("replaced"),
+            move || {
+                drain_order.lock().unwrap().push("drain");
+                if let Some(tx) = drained_tx.take() {
+                    let _ = tx.send(());
+                }
+            },
+            move || {
+                replaced_order.lock().unwrap().push("replaced");
+            },
         );
-        assert_eq!(*order.borrow(), ["replaced", "drain"]);
-        order.borrow_mut().clear();
+        tokio::time::timeout(std::time::Duration::from_secs(5), drained_rx)
+            .await
+            .expect("drain was called")
+            .expect("drain signal");
+        assert_eq!(*order.lock().unwrap(), ["replaced", "drain"]);
+        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<()>();
+        let absent_order = order.clone();
+        let mut drained_tx = Some(drained_tx);
         on_public_socket_loss(
+            String::new(),
             EndpointLoss::Absent,
-            || order.borrow_mut().push("drain"),
-            || order.borrow_mut().push("replaced"),
+            move || {
+                absent_order.lock().unwrap().push("drain");
+                if let Some(tx) = drained_tx.take() {
+                    let _ = tx.send(());
+                }
+            },
+            || {},
         );
-        assert_eq!(*order.borrow(), ["drain"]);
+        tokio::time::timeout(std::time::Duration::from_secs(5), drained_rx)
+            .await
+            .expect("drain was called")
+            .expect("drain signal");
+        assert_eq!(*order.lock().unwrap(), ["replaced", "drain", "drain"]);
     }
 }

@@ -62,11 +62,12 @@ impl HeldAdmission {
     }
 }
 
-/// `successorEngine`: the engine the successor binary reported, absent when it reported none (the host then refuses
-/// unless the downgrade is allowed).
+/// `successor_engine`: the engine the successor binary reported, absent when it reported none (the host then refuses
+/// unless the downgrade is allowed). `downgrade_consent`: the nonce of the operator's consent this requester recorded
+/// in the running generation's directory; only with it does the request say `allow_downgrade`.
 pub struct HandoffAdmissionTerms<'a> {
     pub successor_engine: Option<&'a EngineBuildIdentity>,
-    pub allow_downgrade: bool,
+    pub downgrade_consent: Option<&'a str>,
 }
 
 pub enum HandoffAdmissionOutcome {
@@ -89,8 +90,9 @@ pub async fn request_handoff_admission(
         command["successor_engine"] =
             json!({"text": engine.text.as_str(), "ordinal": engine.ordinal});
     }
-    if terms.allow_downgrade {
+    if let Some(downgrade_consent) = terms.downgrade_consent {
         command["allow_downgrade"] = Value::Bool(true);
+        command["downgrade_consent"] = Value::String(downgrade_consent.to_owned());
     }
     #[cfg(unix)]
     {

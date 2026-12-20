@@ -27,6 +27,24 @@ const SUCCESSOR_EXIT_WAIT_MS: u64 = 5_000;
 /// The longest `start_successor` runs: its start-time read, the readiness window, one last probe and a refusal's exit wait.
 pub const SUCCESSOR_START_BUDGET_MS: u64 =
     10_000 + DEFAULT_HANDOFF_READINESS_MS + 2_000 + SUCCESSOR_EXIT_WAIT_MS;
+/// How the successor is launched from supervisor argv: the caller's launch, or THIS process's own runtime. The handoff
+/// asks the same launch which engine it runs before anything is spawned (`host_successor_engine`, senpi#7044).
+pub fn successor_launch(
+    options: &crate::host_handoff::HandoffOptions,
+) -> impl Fn(&[String]) -> std::io::Result<crate::host_launch::HostLaunch> + '_ {
+    move |argv: &[String]| match &options.launch {
+        Some(base) => Ok(crate::host_launch::HostLaunch {
+            command: base.command.clone(),
+            args: base
+                .args
+                .iter()
+                .cloned()
+                .chain(argv.iter().cloned())
+                .collect(),
+        }),
+        None => crate::host_launch::default_host_launch(argv),
+    }
+}
 /// senpi `startSuccessor`. `context.owner` is the predecessor's proven identity; `None` when nothing proves it, and
 /// then it is never signalled. `boot_settings` is the endpoint `settings.json` as it was before `prepare_successor`
 /// overwrote it: a refused handoff puts it back byte for byte.
