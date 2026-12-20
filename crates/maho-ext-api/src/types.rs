@@ -4940,6 +4940,9 @@ pub struct SendUserMessageOptions {
     /// If the message is queued, it goes ahead of the input already waiting, as an answer the agent asked for does
     /// (senpi#3785).
     pub ahead: bool,
+    /// Optional JSON-serializable metadata persisted on the delivered user message
+    /// (senpi#3888: an ask-user answer's origin).
+    pub details: Option<JsonValue>,
 }
 #[derive(Clone, Debug)]
 pub enum UserMessageContent {

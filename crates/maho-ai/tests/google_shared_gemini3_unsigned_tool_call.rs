@@ -60,6 +60,7 @@ fn user_blocks(blocks: Vec<ContentBlock>) -> Message {
         content: UserContent::Blocks(blocks),
         timestamp: 0,
         client_message_id: None,
+        details: None,
     })
 }
 

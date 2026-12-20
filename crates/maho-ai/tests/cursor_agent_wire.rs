@@ -259,6 +259,7 @@ fn hello_context() -> Context {
             content: UserContent::Text("hello".to_owned()),
             timestamp: 0,
             client_message_id: None,
+            details: None,
         })],
         tools: None,
     }

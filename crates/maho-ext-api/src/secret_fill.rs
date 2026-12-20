@@ -1638,6 +1638,7 @@ mod tests {
                     content: maho_ai::types::UserContent::Text("plain".into()),
                     timestamp: 0,
                     client_message_id: None,
+                    details: None,
                 },
             )),
             tool_results: vec![maho_ai::types::ToolResultMessage {

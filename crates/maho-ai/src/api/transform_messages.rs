@@ -552,6 +552,7 @@ mod tests {
             ]),
             timestamp: 0,
             client_message_id: None,
+            details: None,
         })
     }
 
@@ -625,6 +626,7 @@ mod tests {
             ]),
             timestamp: 0,
             client_message_id: None,
+            details: None,
         })];
         let transformed = transform_messages(
             &messages,
@@ -655,6 +657,7 @@ mod tests {
             })]),
             timestamp: 0,
             client_message_id: None,
+            details: None,
         })];
         let transformed = transform_messages(
             &messages,
@@ -852,6 +855,7 @@ mod tests {
                 ]),
                 timestamp: 1,
                 client_message_id: None,
+                details: None,
             }),
             Message::ToolResult(ToolResultMessage {
                 nested_calls: None,
