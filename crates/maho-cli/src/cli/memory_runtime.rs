@@ -341,7 +341,9 @@ impl MemoryRuntime {
                                             .enable_all()
                                             .build()
                                             .map_err(|error| error.to_string())?
-                                            .block_on(runtime.reconcile_worker(&recovery_worker))
+                                            .block_on(
+                                                runtime.reconcile_worker(&recovery_worker, true),
+                                            )
                                     },
                                 )
                             })
@@ -746,7 +748,7 @@ impl MemoryRuntime {
                 // native recovery on a blocking worker with its own Tokio driver.
                 tokio::task::spawn_blocking(move || {
                     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| error.to_string())?;
-                    runtime.block_on(this.reconcile_worker(&worker))
+                    runtime.block_on(this.reconcile_worker(&worker, false))
                 }).await.map_err(|error| error.to_string())?
             })
         });
@@ -1341,6 +1343,7 @@ impl MemoryRuntime {
     async fn reconcile_worker(
         self: &Arc<Self>,
         worker: &Arc<IdentityWorker>,
+        defer_on_scheduler_contention: bool,
     ) -> Result<(), String> {
         let identity = maho_omo_memory::identity_runtime::as_memory_identity(&worker.identity);
         let launch = |run: &ReservedRun| {
@@ -1374,7 +1377,7 @@ impl MemoryRuntime {
             &context,
             &recovery,
             Some(&sweep_logger),
-            true,
+            defer_on_scheduler_contention,
         )
         .await
         .map(|_| ())
@@ -2513,5 +2516,48 @@ mod tests {
                 "{session}: only a write-enabled session establishes or advances the shared watermark"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn detached_session_reconcile_waits_for_the_scheduler_lock_while_deferred_worker_skips() {
+        let root = tempfile::tempdir().unwrap();
+        let mut memory = maho_omo_memory::reflection_settings::resolve_memory_settings(None)
+            .expect("memory schema defaults");
+        memory["enabled"] = Value::Bool(true);
+        let runtime = runtime(serde_json::json!({ "memory": memory }));
+        let paths = memory_core::identity::layout::build_identity_paths(root.path(), "agent");
+        std::fs::create_dir_all(&paths.locks).unwrap();
+        let identity = MemoryIdentityContext::new(
+            "agent".into(),
+            paths.clone(),
+            maho_omo_memory::binding::MemorySessionBinding {
+                identity: "agent".into(),
+                repo_path_hash: "hash".into(),
+                bound_at: 0.0,
+            },
+        );
+        let worker = runtime.worker(&identity).unwrap();
+        let lock_path = memory_core::locks::reflection_scheduler_lock_path(&paths.locks);
+        let reader =
+            memory_core::locks::create_lock_record("reflection-scheduler", Default::default())
+                .unwrap();
+        memory_core::locks::acquire_lock(
+            &lock_path,
+            &reader,
+            &memory_core::locks::AcquireLockOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(runtime.reconcile_worker(&worker, true).await, Ok(()));
+        let error = (runtime.options().wiring_options.reconcile)(identity.clone())
+            .await
+            .expect_err("detached session reconcile waits rather than deferring");
+        assert!(error.contains("Lock is held"), "{error}");
+
+        memory_core::locks::release_lock(&lock_path, &reader).unwrap();
+        assert_eq!(
+            (runtime.options().wiring_options.reconcile)(identity).await,
+            Ok(())
+        );
     }
 }
