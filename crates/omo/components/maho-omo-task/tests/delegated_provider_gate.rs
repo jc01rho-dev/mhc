@@ -9,7 +9,8 @@ use maho_ext_api::*;
 use maho_omo_task::{
     component::TaskComponent,
     delegated_provider_gate::{
-        register_delegated_provider_gate, register_delegated_provider_gate_with_probe,
+        register_delegated_provider_gate, register_delegated_provider_gate_with_env,
+        register_delegated_provider_gate_with_probe,
     },
     engine::{ComposeTaskEngineDeps, compose_task_engine},
     process_sweep::SessionStartProcessSweepOptions,
@@ -204,11 +205,13 @@ async fn given_a_spawned_child_when_the_allowlist_narrows_between_two_requests_t
     ]));
     let reader = Arc::clone(&allowed);
     let mut api = support::api();
-    register_delegated_provider_gate(
+    register_delegated_provider_gate_with_env(
         &mut api,
         Arc::new(
             move || json!({ "task": { "allowedProviders": reader.lock().expect("allowed").clone() } }),
         ),
+        None,
+        &BTreeMap::new(),
     );
     let child = child_context();
     let root = support::context();
@@ -440,10 +443,11 @@ async fn given_a_child_or_root_when_compacting_then_gate_cancels_only_when_child
             Some(list) => json!({ "task": { "allowedProviders": list } }),
             None => json!({}),
         };
-        register_delegated_provider_gate_with_probe(
+        register_delegated_provider_gate_with_env(
             &mut api,
             Arc::new(move || config.clone()),
             Some(Arc::new(move || engine_refuses)),
+            &BTreeMap::new(),
         );
         let ctx = if is_child { &child } else { &root };
         let outcomes = compact_outcomes(&api, ctx).await;
@@ -656,10 +660,11 @@ async fn given_a_spawned_child_on_an_engine_that_cannot_refuse_when_any_request_
     });
     let root = support::context();
     let mut api = support::api();
-    register_delegated_provider_gate_with_probe(
+    register_delegated_provider_gate_with_env(
         &mut api,
         Arc::new(|| json!({ "task": { "allowedProviders": ["opencodex"] } })),
         Some(Arc::new(|| false)),
+        &BTreeMap::new(),
     );
 
     let unlisted = request_outcome(&api, Some(model("opengateway", "glm-5.3")), &child).await;
@@ -715,4 +720,46 @@ async fn given_a_child_or_member_session_whose_header_lost_its_ancestry_when_an_
             "{role}"
         );
     }
+}
+
+#[tokio::test]
+async fn given_a_process_child_or_member_identified_only_by_env_when_unlisted_request_goes_out_then_it_is_refused()
+ {
+    let root = support::context();
+    for (env_key, env_value) in [
+        ("OMO_SENPI_TASK_RPC_CHILD", "1"),
+        ("SENPI_TASK_MEMBER", "worker"),
+    ] {
+        let mut api = support::api();
+        let env = BTreeMap::from([(env_key.to_string(), env_value.to_string())]);
+        register_delegated_provider_gate_with_env(
+            &mut api,
+            Arc::new(|| json!({ "task": { "allowedProviders": ["opencodex"] } })),
+            Some(Arc::new(|| true)),
+            &env,
+        );
+        let refused = request_outcome(&api, Some(model("opengateway", "glm-5.3")), &root).await;
+        assert!(
+            refused.starts_with(&format!("{PROVIDER_REQUEST_REFUSED_ERROR}: ")),
+            "{env_key}: {refused}"
+        );
+        assert_eq!(
+            request_outcome(&api, Some(model("opencodex", "glm-5.3")), &root).await,
+            "sent",
+            "{env_key}"
+        );
+    }
+
+    let mut default_api = support::api();
+    register_delegated_provider_gate(
+        &mut default_api,
+        Arc::new(|| json!({ "task": { "allowedProviders": ["opencodex"] } })),
+    );
+    let child = child_context();
+    let refused =
+        request_outcome(&default_api, Some(model("opengateway", "glm-5.3")), &child).await;
+    assert!(
+        refused.starts_with(&format!("{PROVIDER_REQUEST_REFUSED_ERROR}: ")),
+        "{refused}"
+    );
 }

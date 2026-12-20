@@ -242,6 +242,24 @@ impl TaskComponent {
         api.profile.session_context.get("role").map(String::as_str) == Some("dag_child")
     }
 
+    fn register_gate_for_session(
+        api: &mut ExtensionApi,
+        engine: &TaskEngine,
+        member_process: bool,
+    ) {
+        let mut env: BTreeMap<String, String> = std::env::vars().collect();
+        if member_process {
+            env.entry("SENPI_TASK_MEMBER".to_string())
+                .or_insert_with(|| "1".to_string());
+        }
+        crate::delegated_provider_gate::register_delegated_provider_gate_with_env(
+            api,
+            Self::live_config_of(engine),
+            None,
+            &env,
+        );
+    }
+
     pub fn register_with_process_sweep(
         api: &mut ExtensionApi,
         engine: TaskEngine,
@@ -251,10 +269,7 @@ impl TaskComponent {
         sweep: crate::process_sweep::SessionStartProcessSweepOptions,
     ) -> Result<Option<Arc<Self>>, maho_ext_api::ExtensionFailure> {
         if member_process || Self::is_dag_child_session(api) {
-            crate::delegated_provider_gate::register_delegated_provider_gate(
-                api,
-                Self::live_config_of(&engine),
-            );
+            Self::register_gate_for_session(api, &engine, member_process);
             return Ok(None);
         }
         crate::process_sweep::wire_session_start_process_sweep(api, sweep);
@@ -309,10 +324,7 @@ impl TaskComponent {
             Arc<dyn crate::status_ui::StatusUiTimers>,
         ),
     ) -> Result<Option<Arc<Self>>, maho_ext_api::ExtensionFailure> {
-        crate::delegated_provider_gate::register_delegated_provider_gate(
-            api,
-            Self::live_config_of(&engine),
-        );
+        Self::register_gate_for_session(api, &engine, member_process);
         if member_process || Self::is_dag_child_session(api) {
             return Ok(None);
         }

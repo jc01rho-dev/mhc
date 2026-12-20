@@ -208,7 +208,7 @@ pub fn stricter_allowed_providers(last_good: &Value, rejected: &Value) -> Value 
         None => reloaded,
         Some(kept) => kept
             .into_iter()
-            .filter(|provider| reloaded.iter().any(|entry| entry == provider))
+            .filter(|provider| reloaded.contains(provider))
             .collect(),
     };
     let Some(mut next) = last_good.as_object().cloned() else {

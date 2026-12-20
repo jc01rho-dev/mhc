@@ -16,10 +16,10 @@ use serde_json::json;
 
 use crate::planner::ResolveOmoConfig;
 
-fn launched_as_task_child(api: &ExtensionApi) -> bool {
+fn launched_as_task_child(api: &ExtensionApi, env: &BTreeMap<String, String>) -> bool {
     read_session_role(
         &json!({ "sessionContext": api.profile.session_context }),
-        &BTreeMap::new(),
+        env,
     )
     .is_some()
 }
@@ -33,7 +33,17 @@ pub fn register_delegated_provider_gate_with_probe(
     get_omo_config: ResolveOmoConfig,
     engine_refuses: Option<EngineRefusalProbe>,
 ) {
-    let launched_as_child = launched_as_task_child(api);
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    register_delegated_provider_gate_with_env(api, get_omo_config, engine_refuses, &env);
+}
+
+pub fn register_delegated_provider_gate_with_env(
+    api: &mut ExtensionApi,
+    get_omo_config: ResolveOmoConfig,
+    engine_refuses: Option<EngineRefusalProbe>,
+    env: &BTreeMap<String, String>,
+) {
+    let launched_as_child = launched_as_task_child(api, env);
     let config_for_request = Arc::clone(&get_omo_config);
     let probe_for_request = engine_refuses.clone();
     api.on(

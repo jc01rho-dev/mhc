@@ -94,7 +94,9 @@ impl ChildSessionOptions {
     ) -> Option<crate::provider_request_gate::CompactionCancellation> {
         self.session_manager
             .provider_request_gate()
-            .and_then(|gate| gate.check_session_before_compact())
+            .and_then(
+                crate::runners::in_process::child_loader::ChildResourceLoaderConfig::check_session_before_compact,
+            )
     }
 }
 
