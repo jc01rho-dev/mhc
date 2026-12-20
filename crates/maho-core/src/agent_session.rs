@@ -15915,7 +15915,8 @@ impl AgentSession {
         let open_cwd_override = cwd_override.map(str::to_owned);
         let fallback_cwd = self.cwd();
         let opened =
-            tokio::task::spawn_blocking(move || -> Result<SessionManager, SessionSwitchFailure> {
+            // The failure is boxed across the thread hop: it is too large to return unboxed (clippy result_large_err).
+            tokio::task::spawn_blocking(move || -> Result<SessionManager, Box<SessionSwitchFailure>> {
                 let session_dir = Path::new(&open_path)
                     .parent()
                     .map(|parent| parent.to_string_lossy().into_owned());
@@ -15924,13 +15925,15 @@ impl AgentSession {
                     session_dir.as_deref(),
                     open_cwd_override.as_deref(),
                     None,
-                )?;
-                crate::session_cwd::assert_session_cwd_exists(&target, &fallback_cwd)?;
+                )
+                .map_err(|error| Box::new(SessionSwitchFailure::from(error)))?;
+                crate::session_cwd::assert_session_cwd_exists(&target, &fallback_cwd)
+                    .map_err(|error| Box::new(SessionSwitchFailure::from(error)))?;
                 Ok(target)
             })
             .await;
         let target = match opened {
-            Ok(opened) => opened?,
+            Ok(opened) => opened.map_err(|failure| *failure)?,
             // The inline open would have panicked on this thread; keep that. A cancelled task only
             // happens while the runtime shuts down.
             Err(error) => match error.try_into_panic() {
