@@ -157,7 +157,7 @@ fn completions(deferred: bool, custom: bool) -> AssistantMessageEventStream {
 
 fn responses_output() -> AssistantMessage {
     serde_json::from_value(json!({
-        "role": "assistant", "api": "openai-responses", "provider": "openai", "model": "gpt-5",
+        "role": "assistant", "api": "openai-responses", "provider": "openai", "model": "gpt-5.4",
         "content": [], "stopReason": "pending", "timestamp": 1,
         "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
             "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 } }
@@ -175,8 +175,8 @@ pub(super) async fn process_frames(
     let response = reqwest::get(&server.origin)
         .await
         .expect("fixture response");
-    let model = crate::models_generated::get_builtin_model("openai", "gpt-5")
-        .expect("gpt-5")
+    let model = crate::models_generated::get_builtin_model("openai", "gpt-5.4")
+        .expect("gpt-5.4")
         .clone();
     tokio::time::timeout(
         DEADLINE,

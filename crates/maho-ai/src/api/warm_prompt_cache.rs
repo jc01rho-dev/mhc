@@ -298,7 +298,7 @@ mod tests {
                         .push(serde_json::from_str(&body).unwrap_or(Value::Null));
                     axum::Json(json!({
                         "id": "msg_warm", "type": "message", "role": "assistant", "content": [],
-                        "model": "claude-sonnet-4-5", "stop_reason": "max_tokens", "stop_sequence": null,
+                        "model": "claude-opus-4-5", "stop_reason": "max_tokens", "stop_sequence": null,
                         "usage": {
                             "input_tokens": 120, "output_tokens": 0,
                             "cache_read_input_tokens": 90, "cache_creation_input_tokens": 30
@@ -317,10 +317,9 @@ mod tests {
             .resolve("api.anthropic.com", address)
             .build()
             .expect("client");
-        let mut model =
-            crate::models_generated::get_builtin_model("anthropic", "claude-sonnet-4-5")
-                .expect("model")
-                .clone();
+        let mut model = crate::models_generated::get_builtin_model("anthropic", "claude-opus-4-5")
+            .expect("model")
+            .clone();
         model.base_url = "http://api.anthropic.com".into();
         let mut options = StreamOptions::default();
         options.request.api_key = Some("test-key".into());
@@ -353,7 +352,7 @@ mod tests {
         assert_eq!(bodies.len(), 1);
         let body = &bodies[0];
         assert_eq!(body["max_tokens"], json!(0));
-        assert_eq!(body["model"], json!("claude-sonnet-4-5"));
+        assert_eq!(body["model"], json!("claude-opus-4-5"));
         assert!(body.get("stream").is_none());
         assert!(body.get("thinking").is_none());
         assert!(body.get("tool_choice").is_none());

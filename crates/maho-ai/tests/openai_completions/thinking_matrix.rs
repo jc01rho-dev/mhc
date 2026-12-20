@@ -5,6 +5,39 @@ use maho_ai::types::{ModelThinkingLevel, SimpleStreamOptions, ThinkingBudgets, T
 use serde_json::{Value, json};
 
 use super::harness::*;
+use crate::support::catalog_model::catalog_model_where;
+
+fn thinking_format(model: &maho_ai::types::Model) -> Option<&str> {
+    model.compat.as_ref()?.0.get("thinkingFormat")?.as_str()
+}
+
+/// senpi `getAlibabaDeepSeekReasoner()`.
+fn alibaba_deep_seek_reasoner() -> maho_ai::types::Model {
+    catalog_model_where(
+        "alibaba-token-plan",
+        "openai-completions",
+        |model| model.reasoning && thinking_format(model) == Some("deepseek"),
+        "the requested properties",
+    )
+}
+
+/// senpi `getOpenRouterMiMoReasoner()`: the MiMo ladder keys on the `mimo` id token, so any
+/// OpenRouter MiMo reasoner exercises it.
+fn open_router_mi_mo_reasoner() -> maho_ai::types::Model {
+    catalog_model_where(
+        "openrouter",
+        "openai-completions",
+        |model| {
+            model
+                .id
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|token| token == "mimo")
+                && model.reasoning
+                && thinking_format(model) == Some("openrouter")
+        },
+        "the requested properties",
+    )
+}
 
 fn payload_capture_model(model: &maho_ai::types::Model) -> maho_ai::types::Model {
     let mut capture = model.clone();
@@ -169,7 +202,7 @@ async fn infers_the_gpt_6_astra_ladder_for_map_less_custom_models() {
 
 #[tokio::test]
 async fn uses_deep_seek_s_two_tier_ladder_on_alibaba_token_plan() {
-    let deepseek = catalog_model("alibaba-token-plan", "deepseek-v3.2");
+    let deepseek = alibaba_deep_seek_reasoner();
 
     let payload = capture_payload(&deepseek, Some(ThinkingLevel::Minimal)).await;
 
@@ -182,7 +215,7 @@ async fn uses_deep_seek_s_two_tier_ladder_on_alibaba_token_plan() {
 
 #[tokio::test]
 async fn uses_deep_seek_s_max_tier_on_alibaba_token_plan() {
-    let deepseek = catalog_model("alibaba-token-plan", "deepseek-v3.2");
+    let deepseek = alibaba_deep_seek_reasoner();
 
     let payload = capture_payload(&deepseek, Some(ThinkingLevel::Xhigh)).await;
 
@@ -206,7 +239,7 @@ async fn uses_openrouter_deep_seek_s_high_only_ladder() {
 
 #[tokio::test]
 async fn uses_openrouter_mi_mo_s_minimal_to_low_mapping() {
-    let mimo = catalog_model("openrouter", "xiaomi/mimo-v2.5");
+    let mimo = open_router_mi_mo_reasoner();
 
     let payload = capture_payload(&mimo, Some(ThinkingLevel::Minimal)).await;
 

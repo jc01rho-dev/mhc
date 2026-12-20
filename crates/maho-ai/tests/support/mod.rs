@@ -7,5 +7,6 @@
 
 #![allow(dead_code)]
 
+pub mod catalog_model;
 pub mod mock_server;
 pub mod replay;

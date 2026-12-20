@@ -148,7 +148,11 @@ async fn google_generative_ai_clamps_unsupported_xhigh_down_to_the_high_budget_f
 #[tokio::test]
 async fn google_vertex_explicit_runtime_off_disables_thinking_via_thinking_budget_0_for_gemini_2_5()
 {
-    let model = builtin_model("google-vertex", "gemini-2.5-flash");
+    // The catalog retired Vertex Gemini 2.5; the budget path keys on the id, so a current Vertex
+    // row carries it with the retired row's empty ladder.
+    let mut model =
+        google_fixtures::model_with("google-vertex", "google-vertex", "gemini-2.5-flash");
+    model.thinking_level_map = None;
     let payload = capture_vertex_payload(&model, None).await;
     assert_eq!(thinking_config(&payload), json!({ "thinkingBudget": 0 }));
 }

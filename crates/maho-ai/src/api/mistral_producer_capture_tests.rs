@@ -18,8 +18,8 @@ use crate::utils::capture_test_server::{
 const STRING_ARGUMENTS: [&str; 2] = [r#"{ "text": "#, r#""a\tb" }"#];
 
 fn catalog_model() -> Model {
-    crate::models_generated::get_builtin_model("mistral", "devstral-medium-latest")
-        .expect("devstral-medium-latest")
+    crate::models_generated::get_builtin_model("mistral", "codestral-latest")
+        .expect("codestral-latest")
         .clone()
 }
 

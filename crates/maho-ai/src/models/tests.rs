@@ -17,10 +17,9 @@ fn builtin(provider: &str, id: &str) -> Model {
 #[test]
 fn catalog_matches_senpi_generated_counts_and_order() {
     assert_eq!(get_builtin_providers().len(), 43);
-    // SENPI_CATALOG_PIN baseline (1994, including `meta` from providers/data/meta.json) + 5
-    // temporary hand-added `gpt-6.3-astra*` rows copied verbatim from senpi v2026.12.16
-    // (`f4e72bc406`) `gen-models.mjs` output until the full catalog refresh PR updates the pin.
-    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 1994 + 5);
+    // SENPI_CATALOG_PIN (v2026.12.20) `models.json` rows (2011) + the 7 `meta` rows from
+    // providers/data/meta.json.
+    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 2011 + 7);
     assert_eq!(
         get_builtin_providers().first().copied(),
         Some("alibaba-token-plan")
@@ -266,7 +265,7 @@ fn thinking_levels_match_senpi() {
     );
     assert_eq!(clamp_thinking_level(&astra, L::Minimal), L::Low);
     assert_eq!(clamp_thinking_level(&astra, L::Off), L::Low);
-    let gpt4 = builtin("openai", "gpt-4");
+    let gpt4 = builtin("openai", "gpt-4.1");
     assert_eq!(get_supported_thinking_levels(&gpt4), vec![L::Off]);
     assert_eq!(clamp_thinking_level(&gpt4, L::High), L::Off);
     assert!(supports_xhigh(&opus) && supports_max(&opus));
