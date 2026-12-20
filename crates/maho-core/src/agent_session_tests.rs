@@ -9685,6 +9685,92 @@ async fn a_reload_queued_behind_another_skips_the_rebuild_of_a_disposed_session(
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn reload_is_vetoed_while_settled_observers_are_running() {
+    let session = test_session();
+    lock(&session.settled_delivery).begin(session.user_abort_generation.load(Ordering::SeqCst));
+
+    let decision = session.reload().await.expect("reload decision");
+
+    assert!(decision.cancelled);
+    assert_eq!(decision.reason.as_deref(), Some("A turn is settling."));
+    lock(&session.settled_delivery).cancel();
+}
+
+#[tokio::test]
+async fn a_reload_from_a_settled_handler_keeps_later_observers_live() {
+    type CompletionSlot = Arc<Mutex<Option<maho_ext_api::ExtensionFuture<'static, ()>>>>;
+    let session = test_session_with_stream_function(false);
+    let decision = Arc::new(Mutex::new(None));
+    let observed = Arc::new(AtomicU64::new(0));
+    let completion: CompletionSlot = Arc::new(Mutex::new(None));
+    let reload_session = session.clone();
+    let saved_decision = Arc::clone(&decision);
+    let saved_completion = Arc::clone(&completion);
+    let checked_completion = Arc::clone(&completion);
+    let observer_count = Arc::clone(&observed);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:settled-reload>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::AgentSettled,
+        vec![
+            Arc::new(move |_, ctx| {
+                let session = reload_session.clone();
+                let decision = Arc::clone(&saved_decision);
+                let completion = Arc::clone(&saved_completion);
+                Box::pin(async move {
+                    *lock(&completion) = Some(ctx.actions()?.agent_settled_delivery_done());
+                    let result = session.reload().await.expect("reload");
+                    *lock(&decision) = Some(result);
+                    Ok(maho_ext_api::EventResult::None)
+                })
+            }),
+            Arc::new(move |_, _| {
+                let mut completion = lock(&checked_completion);
+                let future = completion.as_mut().expect("completion captured");
+                let mut context = std::task::Context::from_waker(futures::task::noop_waker_ref());
+                assert!(std::future::Future::poll(future.as_mut(), &mut context).is_pending());
+                observer_count.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+            }),
+        ],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    session.agent_run_active.store(true, Ordering::SeqCst);
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.emit_agent_settled(),
+    )
+    .await
+    .expect("settled observers finish");
+
+    assert_eq!(observed.load(Ordering::SeqCst), 1);
+    {
+        let decision = lock(&decision);
+        assert!(decision.as_ref().is_some_and(|value| value.cancelled));
+        assert_eq!(
+            decision.as_ref().and_then(|value| value.reason.as_deref()),
+            Some("A turn is settling.")
+        );
+    }
+    let completion = lock(&completion).take().expect("completion captured");
+    tokio::time::timeout(std::time::Duration::from_secs(5), completion)
+        .await
+        .expect("delivery completion")
+        .expect("delivery signal");
+}
+
 /// A `turn_start` handler that tells `started` when it begins and never settles.
 fn held_turn_start_extension(
     session: &AgentSession,

@@ -2715,6 +2715,22 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
     fn assert_active(&self) -> Result<(), maho_ext_api::ExtensionFailure> {
         self.session().map(|_| ())
     }
+    fn agent_settled_delivery_done(&self) -> maho_ext_api::ExtensionFuture<'static, ()> {
+        let completion = self.session().map(|session| {
+            let delivery = lock(&session.settled_delivery);
+            delivery.completion()
+        });
+        Box::pin(async move {
+            if let Some(mut completion) = completion? {
+                completion
+                    .wait_for(|done| *done)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
+            }
+            Ok(())
+        })
+    }
     /// senpi `ctx.resolveSecretForFill` (senpi#7945): answer through the session's registered resolvers.
     /// The value joins the session scrub before this returns, so no later output of the session carries it.
     fn resolve_secret_for_fill(
@@ -18022,6 +18038,12 @@ impl AgentSession {
         if veto.cancelled {
             return Ok(veto);
         }
+        if let Some(reason) = self.reload_busy_reason() {
+            return Ok(maho_ext_api::ReloadVetoDecision {
+                cancelled: true,
+                reason: Some(reason.to_owned()),
+            });
+        }
         self.rebuild_runtime_for_reload().await
     }
 
@@ -18203,14 +18225,39 @@ impl AgentSession {
 
     /// senpi `checkReloadVeto`: `{ cancelled, reason? }`, the reason only when cancelled.
     pub async fn check_reload_veto(&self) -> Result<maho_ext_api::ReloadVetoDecision, String> {
+        if let Some(reason) = self.reload_busy_reason() {
+            return Ok(maho_ext_api::ReloadVetoDecision {
+                cancelled: true,
+                reason: Some(reason.to_owned()),
+            });
+        }
         let result = self
             .session_before(maho_ext_api::ExtensionEvent::SessionBeforeReload)
             .await?;
+        if let Some(reason) = self.reload_busy_reason() {
+            return Ok(maho_ext_api::ReloadVetoDecision {
+                cancelled: true,
+                reason: Some(reason.to_owned()),
+            });
+        }
         let cancelled = result.cancel == Some(true);
         Ok(maho_ext_api::ReloadVetoDecision {
             cancelled,
             reason: if cancelled { result.reason } else { None },
         })
+    }
+
+    fn reload_busy_reason(&self) -> Option<&'static str> {
+        if self.state().prompt_start_pending {
+            return Some("A prompt is being admitted.");
+        }
+        if !*self.session_start_settled.subscribe().borrow() {
+            return Some("A session is starting.");
+        }
+        if lock(&self.settled_delivery).active() {
+            return Some("A turn is settling.");
+        }
+        None
     }
 
     fn expand_input(&self, text: &str, templates: bool) -> Result<String, String> {

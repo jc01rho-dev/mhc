@@ -588,6 +588,12 @@ impl ExtensionContextActions for ContextSessionManager {
     fn assert_active(&self) -> Result<(), ExtensionFailure> {
         self.runtime.assert_active()
     }
+    fn agent_settled_delivery_done(&self) -> ExtensionFuture<'static, ()> {
+        if let Err(error) = self.runtime.assert_active() {
+            return Box::pin(async move { Err(error) });
+        }
+        self.actions.agent_settled_delivery_done()
+    }
     /// senpi `ctx.resolveSecretForFill`: the session's own hook, resolved through the runtime's resolvers
     /// (senpi#7945). The session scrub already holds the value when this returns. A retired generation's ctx
     /// resolves nothing: it must not reach the current generation's resolvers.

@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeferredTurnDisposition {
@@ -70,6 +70,7 @@ pub struct AgentSettledDelivery {
     generation: Option<u64>,
     actions: Vec<DeferredAgentSettledAction>,
     turn_claims: Vec<Arc<DeferredTurnClaim>>,
+    completion: Option<watch::Sender<bool>>,
 }
 
 impl AgentSettledDelivery {
@@ -85,8 +86,13 @@ impl AgentSettledDelivery {
     pub fn begin(&mut self, user_abort_generation: u64) {
         self.cancel();
         self.generation = Some(user_abort_generation);
+        self.completion = Some(watch::channel(false).0);
         self.actions.clear();
         self.turn_claims.clear();
+    }
+
+    pub fn completion(&self) -> Option<watch::Receiver<bool>> {
+        self.completion.as_ref().map(watch::Sender::subscribe)
     }
 
     pub fn defer(&mut self, action: DeferredAgentSettledAction) -> bool {
@@ -123,6 +129,9 @@ impl AgentSettledDelivery {
             DeferredAgentSettledBatch::default()
         };
         self.generation = None;
+        if let Some(completion) = self.completion.take() {
+            completion.send_replace(true);
+        }
         self.actions.clear();
         self.turn_claims.clear();
         batch
@@ -133,6 +142,9 @@ impl AgentSettledDelivery {
             claim.resolve(DeferredTurnDisposition::FinishedWithoutStart);
         }
         self.generation = None;
+        if let Some(completion) = self.completion.take() {
+            completion.send_replace(true);
+        }
         self.actions.clear();
         self.turn_claims.clear();
     }
@@ -151,6 +163,24 @@ mod tests {
         assert!(delivery.active());
         delivery.finish(1);
         assert!(!delivery.active());
+    }
+
+    #[test]
+    fn completion_is_signalled_on_finish_and_cancel_without_crossing_generations() {
+        let mut delivery = AgentSettledDelivery::new();
+        assert!(delivery.completion().is_none());
+        delivery.begin(1);
+        let first = delivery.completion().expect("first window");
+        assert!(!*first.borrow());
+        delivery.finish(1);
+        assert!(*first.borrow());
+
+        delivery.begin(2);
+        let second = delivery.completion().expect("second window");
+        assert!(!*second.borrow());
+        assert!(*first.borrow());
+        delivery.cancel();
+        assert!(*second.borrow());
     }
 
     #[test]
