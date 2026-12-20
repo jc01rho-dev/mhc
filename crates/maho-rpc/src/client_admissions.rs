@@ -15,6 +15,7 @@ use crate::effect_session::{EffectSession, EffectSessionEvent};
 use crate::effect_status::project_admission;
 use crate::session_effect_status::note_session_effect;
 use futures::future::BoxFuture;
+use maho_ai::utils::abort::AbortSignal;
 use maho_core::external_admission::{message_digest, raw_delivery_id};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -552,12 +553,15 @@ impl ClientAdmissions {
 
     /// Admit one `prompt`/`steer`/`follow_up` command. `invoke` delivers it and reports through the hooks.
     /// `Ok(None)` for an id-less prompt and for a host-minted id (never answered back as the client's own).
+    /// `signal` is the input's lifetime: an abandoned admission never starts a header write.
     pub async fn admit(
         self: &Arc<Self>,
         command: &Value,
         invoke: impl FnOnce(AdmissionHooks) -> BoxFuture<'static, Result<AdmissionDisposition, String>>,
+        signal: Option<AbortSignal>,
     ) -> Result<Option<Value>, AdmitError> {
         self.ensure_ready().await.map_err(AdmitError::Failed)?;
+        throw_if_aborted(signal.as_ref())?;
         let client_message_id = command["clientMessageId"].as_str().map(str::to_owned);
         let client_turn_id = command["clientTurnId"].as_str().map(str::to_owned);
         if client_message_id.is_some() || client_turn_id.is_some() {
@@ -738,6 +742,7 @@ impl ClientAdmissions {
                 client_turn_id,
                 fingerprint,
                 host_minted,
+                signal.as_ref(),
                 invoke,
             )
             .await;
@@ -753,8 +758,12 @@ impl ClientAdmissions {
         client_turn_id: Option<String>,
         fingerprint: String,
         host_minted: bool,
+        signal: Option<&AbortSignal>,
         invoke: impl FnOnce(AdmissionHooks) -> BoxFuture<'static, Result<AdmissionDisposition, String>>,
     ) -> Result<Value, AdmitError> {
+        // A handoff can abandon the admission while history loads. Do not start a
+        // header write after answering that nothing was recorded (senpi#8061, #8483).
+        throw_if_aborted(signal)?;
         self.session
             .persist_header_now()
             .await
@@ -786,6 +795,16 @@ impl ClientAdmissions {
             ))
         })?;
         Ok(admission_snapshot(&record))
+    }
+}
+
+/// senpi `signal?.throwIfAborted()`: an abandoned input stops before it can record anything.
+fn throw_if_aborted(signal: Option<&AbortSignal>) -> Result<(), AdmitError> {
+    match signal {
+        Some(signal) => signal
+            .throw_if_aborted()
+            .map_err(|reason| AdmitError::Failed(reason.to_string())),
+        None => Ok(()),
     }
 }
 
@@ -826,6 +845,10 @@ pub(crate) mod test_session {
         pub append_gate: Mutex<Option<AppendGate>>,
         /// The deliveries the engine admitted under a raw id and still holds (senpi's in-process admission book).
         pub admitted: Mutex<HashMap<String, DeliveryAdmission>>,
+        /// How many times `persist_header_now` was called (senpi `spyOn(manager, "persistHeaderNow")`).
+        pub header_writes: std::sync::atomic::AtomicUsize,
+        /// When set, the next `restore_queued_input` parks until the channel fires (`reduceHistory` stall).
+        pub restore_gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     }
 
     pub type AppendGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
@@ -849,6 +872,8 @@ pub(crate) mod test_session {
                 cleared: 0.into(),
                 append_gate: Mutex::default(),
                 admitted: Mutex::default(),
+                header_writes: 0.into(),
+                restore_gate: Mutex::default(),
             }
         }
         pub fn custom(&self, custom_type: &str) -> Vec<Value> {
@@ -887,6 +912,8 @@ pub(crate) mod test_session {
                 .push(serde_json::json!({"type":"custom","customType":custom_type,"data":data}));
         }
         fn persist_header_now(&self) -> BoxFuture<'_, Result<(), String>> {
+            self.header_writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async { Ok(()) }.boxed()
         }
         fn session_file(&self) -> Option<String> {
@@ -906,7 +933,14 @@ pub(crate) mod test_session {
             prepared: PreparedAdmissionInput,
         ) -> BoxFuture<'_, Result<(), String>> {
             self.restored.lock().unwrap().push(prepared);
-            async { Ok(()) }.boxed()
+            let gate = self.restore_gate.lock().unwrap().take();
+            async move {
+                if let Some(gate) = gate {
+                    let _ = gate.await;
+                }
+                Ok(())
+            }
+            .boxed()
         }
         fn clear_queue(&self, _abort_will_follow: bool) -> usize {
             self.cleared
@@ -1049,6 +1083,7 @@ mod tests {
             .admit(
                 &json!({"type":"prompt","message":"hello delivery","clientMessageId":"X"}),
                 never_delivers,
+                None,
             )
             .await
             .unwrap()
@@ -1060,6 +1095,7 @@ mod tests {
             .admit(
                 &json!({"type":"prompt","message":"other text","clientMessageId":"X"}),
                 never_delivers,
+                None,
             )
             .await;
         assert!(matches!(different, Err(AdmitError::Conflict(_))));
@@ -1074,6 +1110,7 @@ mod tests {
             .admit(
                 &json!({"type":"prompt","message":"prompt text","clientMessageId":"PX"}),
                 start,
+                None,
             )
             .await
             .unwrap()
@@ -1088,6 +1125,7 @@ mod tests {
             .admit(
                 &json!({"type":"prompt","message":"prompt text","clientMessageId":"PX"}),
                 never_delivers,
+                None,
             )
             .await
             .unwrap()
@@ -1099,6 +1137,7 @@ mod tests {
             .admit(
                 &json!({"type":"prompt","message":"delivery text","clientMessageId":"PX"}),
                 never_delivers,
+                None,
             )
             .await;
         assert!(matches!(changed, Err(AdmitError::Conflict(_))));
@@ -1117,6 +1156,7 @@ mod tests {
             .admit(
                 &json!({"type":"prompt","message":"held text","clientMessageId":"D1"}),
                 never_delivers,
+                None,
             )
             .await
             .unwrap()
@@ -1138,6 +1178,7 @@ mod tests {
             .admit(
                 &json!({"type":"prompt","message":"in flight","clientMessageId":"N1"}),
                 never_delivers,
+                None,
             )
             .await
             .unwrap()
@@ -1148,6 +1189,7 @@ mod tests {
             .admit(
                 &json!({"type":"prompt","message":"something else","clientMessageId":"N1"}),
                 never_delivers,
+                None,
             )
             .await;
         assert!(matches!(other_text, Err(AdmitError::Conflict(_))));
@@ -1159,6 +1201,7 @@ mod tests {
                     "images":[{"type":"image","data":"AA==","mimeType":"image/png"}]
                 }),
                 never_delivers,
+                None,
             )
             .await;
         assert!(matches!(with_image, Err(AdmitError::Conflict(_))));
@@ -1177,6 +1220,7 @@ mod tests {
             .admit(
                 &json!({"type":"prompt","message":"fresh","clientMessageId":"N2"}),
                 start,
+                None,
             )
             .await
             .unwrap()
@@ -1261,7 +1305,7 @@ mod tests {
         let (fake, session) = session("ca-replay");
         let ledger = ClientAdmissions::for_session(&session).await;
         let command = json!({"type":"prompt","message":"hi","clientMessageId":"m1"});
-        let first = ledger.admit(&command, start).await.unwrap().unwrap();
+        let first = ledger.admit(&command, start, None).await.unwrap().unwrap();
         assert_eq!(first["state"], "running");
         let replay = ledger
             .admit(
@@ -1269,6 +1313,7 @@ mod tests {
                 |_| -> BoxFuture<'static, Result<AdmissionDisposition, String>> {
                     panic!("a replay never delivers")
                 },
+                None,
             )
             .await
             .unwrap()
@@ -1276,7 +1321,7 @@ mod tests {
         assert_eq!(replay, first);
         let changed = json!({"type":"prompt","message":"other","clientMessageId":"m1"});
         assert!(matches!(
-            ledger.admit(&changed, start).await,
+            ledger.admit(&changed, start, None).await,
             Err(AdmitError::Conflict(_))
         ));
         assert_eq!(fake.custom(CLIENT_ADMISSION_ENTRY).len(), 1);
@@ -1291,6 +1336,7 @@ mod tests {
             .admit(
                 &json!({"type":"prompt","message":"hi","clientMessageId":"m1"}),
                 start,
+                None,
             )
             .await
             .unwrap();
@@ -1358,6 +1404,7 @@ mod tests {
                         });
                         async { Ok(AdmissionDisposition::Queued) }.boxed()
                     },
+                    None,
                 )
                 .await
                 .unwrap();
@@ -1387,7 +1434,7 @@ mod tests {
         let (fake, session) = session("ca-minted");
         let ledger = ClientAdmissions::for_session(&session).await;
         let answer = ledger
-            .admit(&json!({"type":"steer","message":"x"}), start)
+            .admit(&json!({"type":"steer","message":"x"}), start, None)
             .await
             .unwrap();
         assert_eq!(answer, None);
@@ -1419,6 +1466,43 @@ mod tests {
         ClientAdmissions::forget("ca-abort");
     }
 
+    /// senpi#8061 `8061-admission-stall-abandon.test.ts`: an admission abandoned while its history
+    /// restoration stalls answers a failure and never starts a header write.
+    #[tokio::test]
+    async fn an_abandoned_admission_never_starts_a_header_write() {
+        let (fake, session) = session("ca-abandon-stall");
+        let durable = session.durable_session_id();
+        session.append_custom_entry(
+            CLIENT_ADMISSION_ENTRY,
+            json!({
+                "clientMessageId":"q1",
+                "durableSessionId":durable,
+                "fingerprint":"f",
+                "disposition":"queued",
+                "state":"queued",
+                "prepared":{"text":"first","mode":"followUp","enqueueOrder":1.0}
+            }),
+        );
+        let (release, restore_gate) = tokio::sync::oneshot::channel();
+        *fake.restore_gate.lock().unwrap() = Some(restore_gate);
+        let ledger = Arc::new(ClientAdmissions::new(session));
+        let controller = maho_ai::utils::abort::AbortController::new();
+        let signal = controller.signal();
+        let command = json!({"type":"prompt","message":"stalled","clientMessageId":"stalled-8061"});
+        let mut owner = Box::pin(ledger.admit(&command, start, Some(signal)));
+        // The admission is parked in history restoration when the handoff abandons it.
+        assert!(futures::poll!(&mut owner).is_pending());
+        controller.abort(None);
+        release.send(()).unwrap();
+        assert!(matches!(owner.await, Err(AdmitError::Failed(_))));
+        assert_eq!(
+            fake.header_writes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "an abandoned admission never starts a header write"
+        );
+        assert!(ledger.record("stalled-8061").is_none());
+    }
+
     /// Hooks that count deliveries and hold the owner inside `invoke` until `release` fires.
     fn held(
         delivered: Arc<std::sync::atomic::AtomicUsize>,
@@ -1446,9 +1530,10 @@ mod tests {
         let (_unused, held_second) = tokio::sync::oneshot::channel();
         // Explicit polls fix the order: the owner parks inside `invoke`, then the second admit finds the id
         // taken and waits on the owner, and only then is the owner released.
-        let mut owner = Box::pin(ledger.admit(&command, held(delivered.clone(), held_owner)));
+        let mut owner = Box::pin(ledger.admit(&command, held(delivered.clone(), held_owner), None));
         assert!(futures::poll!(&mut owner).is_pending());
-        let mut joiner = Box::pin(ledger.admit(&command, held(delivered.clone(), held_second)));
+        let mut joiner =
+            Box::pin(ledger.admit(&command, held(delivered.clone(), held_second), None));
         assert!(futures::poll!(&mut joiner).is_pending());
         release.send(()).unwrap();
         let (first, second) = (owner.await, joiner.await);
@@ -1473,10 +1558,14 @@ mod tests {
                         let command =
                             json!({"type":"prompt","message":"hi","clientMessageId":"m1"});
                         barrier.wait();
-                        futures::executor::block_on(ledger.admit(&command, |hooks| {
-                            delivered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            start(hooks)
-                        }))
+                        futures::executor::block_on(ledger.admit(
+                            &command,
+                            |hooks| {
+                                delivered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                start(hooks)
+                            },
+                            None,
+                        ))
                         .unwrap()
                         .unwrap()
                     })
@@ -1500,13 +1589,13 @@ mod tests {
         let command = json!({"type":"prompt","message":"hi","clientMessageId":"m1"});
         let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (_never, held_owner) = tokio::sync::oneshot::channel();
-        let mut owner = Box::pin(ledger.admit(&command, held(delivered.clone(), held_owner)));
+        let mut owner = Box::pin(ledger.admit(&command, held(delivered.clone(), held_owner), None));
         assert!(futures::poll!(&mut owner).is_pending());
-        let mut joiner = Box::pin(ledger.admit(&command, start));
+        let mut joiner = Box::pin(ledger.admit(&command, start, None));
         assert!(futures::poll!(&mut joiner).is_pending());
         drop(owner);
         assert!(matches!(joiner.await, Err(AdmitError::Failed(_))));
-        let retried = ledger.admit(&command, start).await.unwrap().unwrap();
+        let retried = ledger.admit(&command, start, None).await.unwrap().unwrap();
         assert_eq!(retried["state"], "running");
         assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 1);
         ClientAdmissions::forget("ca-cancel");
