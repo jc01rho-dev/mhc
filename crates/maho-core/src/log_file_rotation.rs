@@ -226,16 +226,6 @@ mod tests {
         (log, lock)
     }
 
-    #[cfg(unix)]
-    fn dead_pid() -> u32 {
-        let mut child = std::process::Command::new("true")
-            .spawn()
-            .expect("spawn true");
-        let pid = child.id();
-        let _ = child.wait();
-        pid
-    }
-
     #[test]
     fn rotates_only_past_the_cap_and_skips_while_another_process_holds_the_lock() {
         let Some(dir) = tempfile::tempdir().ok() else {
@@ -283,7 +273,7 @@ mod tests {
         let Some(dir) = tempfile::tempdir().ok() else {
             panic!("tempdir")
         };
-        let owner = format!("{}:{}", dead_pid(), uuid::Uuid::new_v4());
+        let owner = format!("{}:{}", u32::MAX, uuid::Uuid::new_v4());
         let (log, lock) = locked_log(&dir, Some(&owner), Duration::from_secs(20));
         assert!(rotate_log_if_needed(&log, 1, 10).is_ok());
         settled_log_rotations();
