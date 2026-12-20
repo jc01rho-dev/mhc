@@ -23,6 +23,7 @@ pub type InspectedAttributes = Map<String, Value>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InspectedLogRecord {
+    pub resource: InspectedAttributes,
     pub event_name: String,
     pub trace_id: Option<String>,
     pub span_id: Option<String>,
@@ -99,18 +100,24 @@ pub fn inspect_otlp_request(signal: Signal, body: &[u8]) -> Result<InspectedRequ
     match signal {
         Signal::Logs => {
             let request = decode_export_logs_service_request(body)?;
-            let logs = request
-                .resource_logs
-                .iter()
-                .flat_map(|resource_logs| resource_logs.scope_logs.iter())
-                .flat_map(|scope_logs| scope_logs.log_records.iter())
-                .map(|record| InspectedLogRecord {
-                    event_name: record.event_name.clone(),
-                    trace_id: hex(&record.trace_id),
-                    span_id: hex(&record.span_id),
-                    attributes: attributes(&record.attributes),
-                })
-                .collect();
+            let mut logs = Vec::new();
+            for resource_logs in &request.resource_logs {
+                let resource = match resource_logs.resource.as_ref() {
+                    Some(resource) => attributes(&resource.attributes),
+                    None => InspectedAttributes::new(),
+                };
+                for scope_logs in &resource_logs.scope_logs {
+                    for record in &scope_logs.log_records {
+                        logs.push(InspectedLogRecord {
+                            resource: resource.clone(),
+                            event_name: record.event_name.clone(),
+                            trace_id: hex(&record.trace_id),
+                            span_id: hex(&record.span_id),
+                            attributes: attributes(&record.attributes),
+                        });
+                    }
+                }
+            }
             Ok(InspectedRequest {
                 logs,
                 spans: Vec::new(),
@@ -140,5 +147,69 @@ pub fn inspect_otlp_request(signal: Signal, body: &[u8]) -> Result<InspectedRequ
                 spans,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inspect_otlp_request;
+    use crate::otlp_proto::collector_logs::ExportLogsServiceRequest;
+    use crate::otlp_proto::collector_logs::encode_export_logs_service_request;
+    use crate::otlp_proto::common::AnyValue;
+    use crate::otlp_proto::common::KeyValue;
+    use crate::otlp_proto::logs::LogRecord;
+    use crate::otlp_proto::logs::ResourceLogs;
+    use crate::otlp_proto::logs::ScopeLogs;
+    use crate::otlp_proto::resource::Resource;
+    use crate::otlp_spool_file::Signal;
+    use serde_json::Value;
+
+    fn record(event_name: &str) -> LogRecord {
+        LogRecord {
+            event_name: event_name.to_string(),
+            ..LogRecord::default()
+        }
+    }
+
+    #[test]
+    fn log_records_carry_the_resource_attributes_of_their_scope() {
+        let request = ExportLogsServiceRequest {
+            resource_logs: vec![
+                ResourceLogs {
+                    resource: Some(Resource {
+                        attributes: vec![KeyValue {
+                            key: "omo.schema.version".to_string(),
+                            value: AnyValue::Int(7),
+                        }],
+                        dropped_attributes_count: 0,
+                    }),
+                    scope_logs: vec![ScopeLogs {
+                        scope: None,
+                        log_records: vec![record("omo.turn_completed")],
+                        schema_url: String::new(),
+                    }],
+                    schema_url: String::new(),
+                },
+                ResourceLogs {
+                    resource: None,
+                    scope_logs: vec![ScopeLogs {
+                        scope: None,
+                        log_records: vec![record("omo.session_started")],
+                        schema_url: String::new(),
+                    }],
+                    schema_url: String::new(),
+                },
+            ],
+        };
+        let inspected =
+            inspect_otlp_request(Signal::Logs, &encode_export_logs_service_request(&request))
+                .expect("valid logs request");
+        assert_eq!(inspected.logs.len(), 2);
+        assert_eq!(inspected.logs[0].event_name, "omo.turn_completed");
+        assert_eq!(
+            inspected.logs[0].resource.get("omo.schema.version"),
+            Some(&Value::from(7))
+        );
+        assert!(inspected.logs[1].resource.is_empty());
     }
 }
