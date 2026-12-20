@@ -2522,17 +2522,41 @@ struct PendingCompactionAdmission {
 
 struct PromptStartGuard<'a>(&'a AgentSession);
 
+/// Serializes preflight abandonment with `work_barrier.begin()` so neither `input_hold` nor
+/// `work_barrier` refreshes lifecycle state while the other is still active (senpi#8514).
+#[derive(Default)]
+struct PreflightAbortState {
+    aborted: bool,
+    work: Option<std::sync::Weak<SessionWorkRelease>>,
+}
+
+struct PreflightLifecycle {
+    input_hold: Arc<crate::external_admission::InputHold>,
+    abort: Arc<std::sync::Mutex<PreflightAbortState>>,
+}
+
 /// The prompt's own work-barrier guard, releasable from its abandonment listener as well as its own path
 /// (senpi#8061, senpi `5b0570bf50` `releaseStart`): whichever takes the guard releases it, once.
 struct SessionWorkRelease {
     guard: std::sync::Mutex<Option<crate::session_work_barrier::SessionWorkGuard>>,
+    input_hold: Option<Arc<crate::external_admission::InputHold>>,
+    admission: crate::external_admission::ExternalAdmission,
 }
 
 impl SessionWorkRelease {
-    fn release(&self) {
-        if let Some(guard) = lock(&self.guard).take() {
-            guard.finish();
+    fn release(&self) -> bool {
+        let Some(guard) = lock(&self.guard).take() else {
+            return false;
+        };
+        let inputs_settled = self
+            .input_hold
+            .as_ref()
+            .is_some_and(|hold| hold.end_quietly());
+        guard.finish();
+        if inputs_settled {
+            self.admission.notify_inputs_settled();
         }
+        true
     }
 }
 
@@ -3971,6 +3995,7 @@ impl SessionExtensionActions {
                     },
                     &mut readiness,
                     &mut disposition_reported,
+                    None,
                 )
                 .await;
             session.prompts_in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -8794,17 +8819,45 @@ impl AgentSession {
             text.starts_with('/'),
             options.source == Some(InputSource::Extension),
         ));
+        let preflight_abort_state = Arc::new(std::sync::Mutex::new(PreflightAbortState::default()));
         let reported_human = is_human_input(options.source) && !options.human_input_reported;
         let outcome = (reported_human && options.preflight_abort.is_some())
             .then(|| Arc::new(crate::pending_human_input::HumanInputOutcome::default()));
         if reported_human {
             self.human_input_admitted_pending(prompt_kind(&options), outcome.as_deref());
         }
-        if let (Some(outcome), Some(signal)) = (&outcome, options.preflight_abort.as_ref()) {
-            let withdrawn = Arc::clone(outcome);
-            let _ = signal.add_abort_listener(move |_| withdrawn.settle(false));
+        if let Some(signal) = options.preflight_abort.as_ref() {
+            let withdrawn = outcome.clone();
+            let abort_hold = Arc::clone(&input_hold);
+            let abort_state = Arc::clone(&preflight_abort_state);
+            let weak = Arc::downgrade(&self.inner);
+            let _ = signal.add_abort_listener(move |_| {
+                if let Some(outcome) = &withdrawn {
+                    outcome.settle(false);
+                }
+                let inputs_settled = abort_hold.end_quietly();
+                let work = {
+                    let mut state = lock(&abort_state);
+                    state.aborted = true;
+                    state.work.as_ref().and_then(std::sync::Weak::upgrade)
+                };
+                if let Some(work) = work {
+                    work.release();
+                }
+                if let Some(inner) = weak.upgrade() {
+                    let session = AgentSession { inner };
+                    session.state().prompt_start_pending = false;
+                    if inputs_settled {
+                        session.external_admission.notify_inputs_settled();
+                    }
+                }
+            });
             if signal.aborted() {
-                outcome.settle(false);
+                if let Some(outcome) = &outcome {
+                    outcome.settle(false);
+                }
+                lock(&preflight_abort_state).aborted = true;
+                input_hold.end();
             }
         }
         options.human_input_reported = true;
@@ -8949,9 +9002,21 @@ impl AgentSession {
         let admitted = options.prompt_admitted.clone();
         let mut reported = false;
         let mut readiness = None;
+        let preflight_lifecycle = PreflightLifecycle {
+            input_hold: Arc::clone(&input_hold),
+            abort: preflight_abort_state,
+        };
         let result = {
             let (readiness, reported) = (&mut readiness, &mut reported);
-            heap_future(move || self.prompt_with_readiness(text, options, readiness, reported))
+            heap_future(move || {
+                self.prompt_with_readiness(
+                    text,
+                    options,
+                    readiness,
+                    reported,
+                    Some(preflight_lifecycle),
+                )
+            })
         }
         .await;
         if !reported
@@ -8964,7 +9029,8 @@ impl AgentSession {
         // No await unless a release is pending: settling must not delay a prompt's completion.
         self.settle_input_release().await;
         if let Some(outcome) = &outcome {
-            outcome.settle(true);
+            let kept = !matches!(&result, Err(error) if error == PREFLIGHT_ABANDONED_REFUSAL);
+            outcome.settle(kept);
         }
         input_hold.end();
         result
@@ -9691,6 +9757,7 @@ impl AgentSession {
         options: PromptOptions,
         readiness: &mut Option<tokio::sync::oneshot::Sender<()>>,
         disposition_reported: &mut bool,
+        preflight: Option<PreflightLifecycle>,
     ) -> Result<PromptDisposition, String> {
         // senpi `prompt()`'s `text`: captured before input handlers rewrite it, because
         // `_rejectUnknownCommand`'s leading-whitespace check looks at what the caller submitted.
@@ -9963,34 +10030,62 @@ impl AgentSession {
                 }
             }))
         });
-        let _work = self.work_barrier.begin();
         self.state().user_aborted = false;
         // senpi#8061 (`5b0570bf50`): a preflight abandoned at the handoff grace stops counting as session work at the
         // abort, even while an await it cannot leave (a hung extension handler) still holds it, so a draining host can
         // park the session instead of keeping this generation alive. Releasing is once-only either way: the abort
         // listener takes the guard, and the prompt's own path releases it when it unwinds.
-        let session_work = Arc::new(SessionWorkRelease {
-            guard: std::sync::Mutex::new(Some(_work)),
-        });
-        if let Some(signal) = options.preflight_abort.as_ref() {
-            let abandoned_work = Arc::downgrade(&session_work);
-            let weak = Arc::downgrade(&self.inner);
-            let _ = signal.add_abort_listener(move |_| {
-                if let Some(work) = abandoned_work.upgrade() {
-                    work.release();
-                }
-                // senpi `releaseStart(false)`: a cancelled preflight holds no prompt start either.
-                if let Some(inner) = weak.upgrade() {
-                    AgentSession { inner }.state().prompt_start_pending = false;
-                }
-            });
-            // An already-aborted signal never fires a listener added after it: fail here instead.
-            if signal.aborted() {
-                session_work.release();
+        let (preflight_hold, preflight_abort_state) = match preflight {
+            Some(preflight) => (Some(preflight.input_hold), Some(preflight.abort)),
+            None => (None, None),
+        };
+        let _session_work = if let Some(abort_state) = preflight_abort_state.as_ref() {
+            let mut state = lock(abort_state);
+            if state.aborted
+                || options
+                    .preflight_abort
+                    .as_ref()
+                    .is_some_and(|signal| signal.aborted())
+            {
+                state.aborted = true;
+                drop(state);
                 self.state().prompt_start_pending = false;
                 return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
             }
-        }
+            let work = Arc::new(SessionWorkRelease {
+                guard: std::sync::Mutex::new(Some(self.work_barrier.begin())),
+                input_hold: preflight_hold,
+                admission: self.external_admission.clone(),
+            });
+            state.work = Some(Arc::downgrade(&work));
+            work
+        } else {
+            let work = Arc::new(SessionWorkRelease {
+                guard: std::sync::Mutex::new(Some(self.work_barrier.begin())),
+                input_hold: preflight_hold,
+                admission: self.external_admission.clone(),
+            });
+            if let Some(signal) = options.preflight_abort.as_ref() {
+                let abandoned_work = Arc::downgrade(&work);
+                let weak = Arc::downgrade(&self.inner);
+                let _ = signal.add_abort_listener(move |_| {
+                    if let Some(work) = abandoned_work.upgrade() {
+                        work.release();
+                    }
+                    // senpi `releaseStart(false)`: a cancelled preflight holds no prompt start either.
+                    if let Some(inner) = weak.upgrade() {
+                        AgentSession { inner }.state().prompt_start_pending = false;
+                    }
+                });
+                // An already-aborted signal never fires a listener added after it: fail here instead.
+                if signal.aborted() {
+                    work.release();
+                    self.state().prompt_start_pending = false;
+                    return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+                }
+            }
+            work
+        };
         // senpi `prompt()` turn boundary: restore the primary model if the fallback cooldown expired.
         if !self.is_streaming()
             && race_prep_abort(&prep_signal, self.restore_fallback_primary())

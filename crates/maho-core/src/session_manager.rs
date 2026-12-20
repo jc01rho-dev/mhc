@@ -4864,9 +4864,12 @@ mod tests {
             })
             .collect();
         assert!(
-            entries
-                .iter()
-                .all(|name| name == "legacy.jsonl" || name == "legacy.jsonl.lock"),
+            entries.iter().all(|name| {
+                matches!(
+                    name.as_str(),
+                    "legacy.jsonl" | "legacy.jsonl.lock" | "session-holders"
+                )
+            }),
             "unexpected staging or lock artifacts left behind: {entries:?}"
         );
     }

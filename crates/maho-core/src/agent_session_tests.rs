@@ -28104,6 +28104,76 @@ async fn abandoned_preflight_records_no_lifecycle_human_input_while_open_epoch_w
         "open epoch input writes immediately without waiting for settle"
     );
     session.dispose().await;
+
+    // Settled session (sealed epoch): an abandoned preflight also writes no lifecycle entry.
+    let settled = retry_session(
+        vec![
+            maho_ai::providers::faux::faux_assistant_message("first", Default::default()),
+            maho_ai::providers::faux::faux_assistant_message(
+                "should-never-run",
+                Default::default(),
+            ),
+        ],
+        0,
+    );
+    settled
+        .prompt("first", PromptOptions::default())
+        .await
+        .expect("first turn");
+    assert!(!lock(&settled.lifecycle).writes_human_input_at_once());
+    let entered2 = Arc::new(tokio::sync::Notify::new());
+    let gate2 = Arc::new(tokio::sync::Notify::new());
+    settled
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![hung_before_agent_start(
+                &settled,
+                Arc::clone(&entered2),
+                Arc::clone(&gate2),
+            )],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&settled),
+        ))
+        .await;
+    let settled_rev = lock(&settled.lifecycle).current["humanInputRevision"].clone();
+    let settled_entries = settled.with_session_manager(|manager| manager.entries().len());
+    let controller2 = maho_ai::utils::abort::AbortController::new();
+    let entered_wait2 = entered2.notified();
+    tokio::pin!(entered_wait2);
+    let settled_prompt = settled.clone();
+    let signal2 = controller2.signal();
+    let prompt_task2 = tokio::spawn(async move {
+        settled_prompt
+            .prompt(
+                "stalled",
+                PromptOptions {
+                    preflight_abort: Some(signal2),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_wait2)
+        .await
+        .expect("before_agent_start entered");
+    controller2.abort(None);
+    let result2 = tokio::time::timeout(std::time::Duration::from_secs(5), prompt_task2)
+        .await
+        .expect("abandoned prompt must settle")
+        .expect("join");
+    gate2.notify_one();
+    assert_eq!(result2, Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned()));
+    assert_eq!(
+        lock(&settled.lifecycle).current["humanInputRevision"],
+        settled_rev,
+        "abandoned preflight on settled session must not bump humanInputRevision"
+    );
+    assert_eq!(
+        settled.with_session_manager(|manager| manager.entries().len()),
+        settled_entries,
+        "abandoned preflight on settled session must write no lifecycle entry"
+    );
+    settled.dispose().await;
 }
 
 /// senpi#8536 (cc855a6f92): on a draining generation whose last turn settled, a person's input
