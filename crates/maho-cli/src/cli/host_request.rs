@@ -152,6 +152,10 @@ fn ensure_request(
             .collect(),
         identity: build,
         launch_profile: launch_profile.clone(),
+        requires_no_extensions: launch_profile
+            .as_ref()
+            .map(|p| p.core.no_extensions)
+            .unwrap_or(false),
         started_by_us: false,
         platform: platform().into(),
     };

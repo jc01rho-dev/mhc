@@ -151,6 +151,7 @@ pub async fn ensure_prepared_host(
                 RefuseReason::Protocol => "protocol",
                 RefuseReason::Capability => "capability",
                 RefuseReason::HostStopping => "host_stopping",
+                RefuseReason::ProfileIsolationUnmet => "profile_isolation_unmet",
             }));
         }
         HostDecision::Handoff { .. } => {
@@ -904,6 +905,7 @@ async fn ensure_host_in_key_root(
         crate::host_protocol_info::RpcLaunchProfileCore {
             extensions: options.extensions.clone(),
             multi_session: true,
+            no_extensions: options.host_args.iter().any(|arg| arg == "--no-extensions"),
             session_runtime: crate::host_protocol_info::SessionRuntimeKind::InProcess,
         },
     )
@@ -916,6 +918,11 @@ async fn ensure_host_in_key_root(
             .collect(),
         identity: build,
         launch_profile: launch_profile.clone(),
+        requires_no_extensions: options.host_args.iter().any(|arg| arg == "--no-extensions")
+            || launch_profile
+                .as_ref()
+                .map(|profile| profile.core.no_extensions)
+                .unwrap_or(false),
         started_by_us: false,
         platform: if cfg!(windows) {
             "win32"
@@ -1126,6 +1133,7 @@ mod tests {
                 required_capabilities: vec![],
                 identity: maho_core::engine_build_identity::engine_build_identity().clone(),
                 launch_profile: None,
+                requires_no_extensions: false,
                 started_by_us: false,
                 platform: "linux".into(),
             },

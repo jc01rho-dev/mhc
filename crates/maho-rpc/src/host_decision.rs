@@ -73,6 +73,7 @@ pub enum RefuseReason {
     Protocol,
     Capability,
     HostStopping,
+    ProfileIsolationUnmet,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,6 +106,7 @@ pub enum HostRefusalReason {
     HostBusy,
     HostStopping,
     HostStalled,
+    ProfileIsolationUnmet,
 }
 impl HostRefusalReason {
     pub const fn as_str(self) -> &'static str {
@@ -116,6 +118,7 @@ impl HostRefusalReason {
             Self::HostBusy => "host_busy",
             Self::HostStopping => "host_stopping",
             Self::HostStalled => "host_stalled",
+            Self::ProfileIsolationUnmet => "profile_isolation_unmet",
         }
     }
 }
@@ -146,6 +149,7 @@ impl HostEnsureRefusedError {
             HostRefusalReason::HostBusy => "its socket accepts connections but did not answer inside the probe budget: a live host under load, which is never ended to make room for a replacement".into(),
             HostRefusalReason::HostStopping => "this generation is stopping; wait for its exit before launching a successor".into(),
             HostRefusalReason::HostStalled => "nothing reaches its socket, but its process is alive and its own loop-lag watchdog measured a recent stall: a stalled host is still serving its sessions, so it is neither stopped nor replaced".into(),
+            HostRefusalReason::ProfileIsolationUnmet => "this ensure asks for a host without extension discovery (core.no_extensions) and the running host discovers extensions; it is neither attached to nor replaced - hand it off, use another socket, or ask again without the flag".into(),
         };
         Self {
             socket: socket.into(),
@@ -166,19 +170,23 @@ impl HostEnsureRefusedError {
     }
 }
 
+/** Asked for by the field, or implied by a launch profile without discovery: a direct caller may pass either. */
+fn requires_no_extensions(client: &HostDecisionClient) -> bool {
+    client.requires_no_extensions
+        || client
+            .launch_profile
+            .as_ref()
+            .map(|profile| profile.core.no_extensions)
+            .unwrap_or(false)
+}
+
 fn covers(candidate: Option<&RpcLaunchProfile>, running: Option<&RpcLaunchProfile>) -> bool {
     match (candidate, running) {
-        (Some(candidate), Some(running)) => {
-            // A candidate without discovery loads less than a running host with it, whatever their lists say.
-            if candidate.core.no_extensions && !running.core.no_extensions {
-                return false;
-            }
-            running
-                .core
-                .extensions
-                .iter()
-                .all(|extension| candidate.core.extensions.contains(extension))
-        }
+        (Some(candidate), Some(running)) => running
+            .core
+            .extensions
+            .iter()
+            .all(|extension| candidate.core.extensions.contains(extension)),
         _ => false,
     }
 }
@@ -269,6 +277,20 @@ pub fn decide_host_action(
                 reason: RefuseReason::Capability,
                 upgradeable: false,
             }
+        };
+    }
+    // Isolation is a requirement, not a preference: a host that discovers extensions would load code into every
+    // session that this client asked to exclude, so it is refused under every policy (senpi#8586).
+    if requires_no_extensions(client)
+        && !host
+            .launch_profile
+            .as_ref()
+            .map(|profile| profile.core.no_extensions)
+            .unwrap_or(false)
+    {
+        return HostDecision::Refuse {
+            reason: RefuseReason::ProfileIsolationUnmet,
+            upgradeable: false,
         };
     }
     let upgradeable = client.platform != "win32"
@@ -369,6 +391,7 @@ mod tests {
                 ..Default::default()
             }),
             launch_profile: Some(profile(&["/plugin"])),
+            requires_no_extensions: false,
             started_by_us: false,
             platform: "linux".into(),
         }

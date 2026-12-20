@@ -29,6 +29,15 @@ pub fn ensure_client(options: &EnsureHostOptions, started_by_us: bool) -> HostDe
         .map(|capability| (*capability).to_owned())
         .collect();
     required_capabilities.extend(requested_tool_runtime(&options.host_args));
+    let cwd = std::env::current_dir()
+        .map(|cwd| cwd.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let computed_launch_profile =
+        host_launch_profile(&host_child_argv(&options.host_args), &cwd).ok();
+    let requires_no_extensions = computed_launch_profile
+        .as_ref()
+        .map(|profile| profile.core.no_extensions)
+        .unwrap_or(false);
     HostDecisionClient {
         protocol_version: HOST_PROTOCOL_VERSION,
         required_capabilities,
@@ -37,13 +46,11 @@ pub fn ensure_client(options: &EnsureHostOptions, started_by_us: bool) -> HostDe
         // hand off to a generation that would drop what the running host loads. An ensure that may
         // not upgrade declares nothing, and therefore can never be the newer candidate.
         launch_profile: if options.upgrade == HostUpgradePolicy::IfEngineDiffers {
-            let cwd = std::env::current_dir()
-                .map(|cwd| cwd.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            host_launch_profile(&host_child_argv(&options.host_args), &cwd).ok()
+            computed_launch_profile.clone()
         } else {
             None
         },
+        requires_no_extensions,
         started_by_us,
         platform: platform().to_owned(),
     }
