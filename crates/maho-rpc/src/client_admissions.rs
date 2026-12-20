@@ -814,6 +814,12 @@ pub(crate) mod test_session {
         pub streaming: std::sync::atomic::AtomicBool,
         /// When true, `has_pending_model_switch` reports a switch held for compaction (scripted).
         pub pending_switch: std::sync::atomic::AtomicBool,
+        /// Scripted `has_availability_snapshot`; false models a cold catalog (senpi#8718).
+        pub availability_snapshot: std::sync::atomic::AtomicBool,
+        /// Counts `refresh_availability` awaits; a cold refresh does not publish a snapshot.
+        pub refresh_calls: std::sync::atomic::AtomicUsize,
+        /// Counts `EffectSession::set_model` applies (replays must not apply again).
+        pub set_model_calls: std::sync::atomic::AtomicUsize,
         pub abort_source: Mutex<Option<String>>,
         pub streaming_id: Mutex<Option<String>>,
         pub restored: Mutex<Vec<PreparedAdmissionInput>>,
@@ -840,6 +846,9 @@ pub(crate) mod test_session {
                 entries: Mutex::default(),
                 streaming: false.into(),
                 pending_switch: false.into(),
+                availability_snapshot: true.into(),
+                refresh_calls: 0.into(),
+                set_model_calls: 0.into(),
                 abort_source: Mutex::default(),
                 streaming_id: Mutex::default(),
                 restored: Mutex::default(),
@@ -901,6 +910,16 @@ pub(crate) mod test_session {
         fn has_pending_model_switch(&self) -> bool {
             self.pending_switch
                 .load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn has_availability_snapshot(&self) -> bool {
+            self.availability_snapshot
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn refresh_availability(&self) -> BoxFuture<'_, ()> {
+            self.refresh_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // A busy refresh can finish without publishing a snapshot (senpi#8718 cold pick).
+            async {}.boxed()
         }
         fn current_abort_source(&self) -> Option<String> {
             self.abort_source.lock().unwrap().clone()
@@ -968,6 +987,8 @@ pub(crate) mod test_session {
             _model_id: &str,
             _effect_id: Option<String>,
         ) -> BoxFuture<'_, Result<Option<String>, SetModelError>> {
+            self.set_model_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let error = self.set_model_error.lock().unwrap().clone();
             async move {
                 match error {

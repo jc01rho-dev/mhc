@@ -597,11 +597,19 @@ pub async fn run_set_model(ctx: &EffectCommandContext, command: &Value) -> Value
             ) => refuse(id, "set_model", &message, None, None),
         };
     };
-    let system_prompt_name = match ctx
+    // senpi#8718: a tracked selection shares one serialized admission + delivery per session
+    // ledger, so two concurrent picks cannot race the actual apply; a legacy/untracked effect
+    // switch applies directly. The begin/replay reservation above is already atomic under the
+    // ledger lock; this serializes the model switch itself.
+    let apply = ctx
         .session
-        .set_model(provider, model_id, Some(effect_id.to_owned()))
-        .await
-    {
+        .set_model(provider, model_id, Some(effect_id.to_owned()));
+    let applied = if tracked {
+        ledger.order_model(apply).await
+    } else {
+        apply.await
+    };
+    let system_prompt_name = match applied {
         Ok(name) => name,
         Err(SetModelError::Other(message)) => {
             let _recorded = ledger.transition(
