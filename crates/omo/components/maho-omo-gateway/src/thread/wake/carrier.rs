@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use serde_json::{Value, json};
 
@@ -365,7 +365,7 @@ impl Carrier {
 struct ChainEviction<'a> {
     chains: &'a Mutex<HashMap<String, Arc<Mutex<()>>>>,
     durable_id: &'a str,
-    chain: Arc<Mutex<()>>,
+    chain: Weak<Mutex<()>>,
 }
 
 impl Drop for ChainEviction<'_> {
@@ -373,8 +373,8 @@ impl Drop for ChainEviction<'_> {
         let mut chains = lock(self.chains);
         if chains
             .get(self.durable_id)
-            .is_some_and(|current| Arc::ptr_eq(current, &self.chain))
-            && Arc::strong_count(&self.chain) == 2
+            .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), self.chain.as_ptr()))
+            && Weak::strong_count(&self.chain) == 1
         {
             chains.remove(self.durable_id);
         }
@@ -383,16 +383,18 @@ impl Drop for ChainEviction<'_> {
 
 impl CarrierInner {
     fn serial<T>(&self, durable_id: &str, work: impl FnOnce() -> T) -> T {
+        // Declared first so drop order is `_turn` -> `chain` -> `_evict` (even on panic);
+        // when `_evict` drops, no local `Arc` remains for this call.
+        let mut _evict = ChainEviction {
+            chains: &self.chains,
+            durable_id,
+            chain: Weak::new(),
+        };
         let chain = lock(&self.chains)
             .entry(durable_id.to_owned())
             .or_default()
             .clone();
-        // Declared after `_turn`, so it drops first: the eviction sees the turn released and runs on a panic too.
-        let _evict = ChainEviction {
-            chains: &self.chains,
-            durable_id,
-            chain: chain.clone(),
-        };
+        _evict.chain = Arc::downgrade(&chain);
         let _turn = lock(&chain);
         work()
     }
@@ -1088,9 +1090,17 @@ impl CarrierInner {
             }),
             CARRIER_TICK_MS,
         );
-        let mut timer = lock(&self.timer);
-        if timer.armed {
-            timer.cancel = Some(cancel);
+        let cancel_unused = {
+            let mut timer = lock(&self.timer);
+            if timer.armed && !self.stopped.load(Ordering::SeqCst) {
+                timer.cancel = Some(cancel);
+                None
+            } else {
+                Some(cancel)
+            }
+        };
+        if let Some(cancel) = cancel_unused {
+            cancel();
         }
     }
 
@@ -1113,7 +1123,11 @@ impl CarrierInner {
 
     fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        let cancel = lock(&self.timer).cancel.take();
+        let cancel = {
+            let mut timer = lock(&self.timer);
+            timer.armed = false;
+            timer.cancel.take()
+        };
         if let Some(cancel) = cancel {
             cancel();
         }
