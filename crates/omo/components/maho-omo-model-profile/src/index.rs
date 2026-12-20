@@ -44,6 +44,7 @@ use crate::builtin_profiles::RETIRED_MODEL_PROFILE_IDS;
 use crate::credential_policy::credential_rotation_policy;
 use crate::custom_providers::custom_model_providers;
 use crate::default_profile::{ProbeState, new_probe_state, resolve_default_model_profile};
+use crate::models_json::release_models_json;
 use crate::notice::{auth_failed_details, notice_content};
 use crate::request_auth::{
     AuthFailure, RefreshUnavailableKeep, probe_request_auth_with_keep, sanitized_auth_error_detail,
@@ -575,7 +576,7 @@ impl Extension for ModelProfileComponent {
                         }
                         return Ok(EventResult::None);
                     }
-                    let (probed, probes) = if let Some(active) = explicit {
+                    let resolved = if let Some(active) = explicit {
                         let mut probes = new_probe_state();
                         let probed = resolve_with_request_auth(
                             ctx.model_registry.as_ref(),
@@ -603,6 +604,10 @@ impl Extension for ModelProfileComponent {
                             |probed| &probed.resolution,
                         ).await
                     };
+                    // The profile query ends here: the parsed `<agent_dir>/models.json` does not
+                    // outlive it (upstream `releaseModelsJson` in the resolution's `finally`).
+                    release_models_json(&ctx.agent_dir);
+                    let (probed, probes) = resolved;
                     let content = notice_content(&probed.resolution, &probes.failures, mode);
 
                     if let ModelProfileResolution::Resolved { profile, provider, model_id, reasoning, skipped } =

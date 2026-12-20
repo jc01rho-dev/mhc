@@ -8,6 +8,7 @@ use maho_omo_model_profile::index::{
     MODEL_PROFILE_APPLIED_TYPE, MODEL_PROFILE_UNAVAILABLE_TYPE, MODEL_PROFILE_UNKNOWN_TYPE,
     ModelProfileComponent,
 };
+use maho_omo_model_profile::models_json::models_json_cache_contains_for_tests;
 use serde_json::json;
 use support::{PRIVATE_MARKER, TestRegistry, model};
 
@@ -1648,4 +1649,44 @@ async fn a_models_json_declared_provider_serves_a_builtin_lane_through_the_compo
     );
     assert_eq!(harness.first_details()["profile"], json!("daily-normal"));
     assert_eq!(harness.first_custom_type(), MODEL_PROFILE_APPLIED_TYPE);
+}
+
+#[tokio::test]
+async fn successive_model_profile_queries_leave_no_parsed_models_files_cached() {
+    let initial_agent_dir = tempfile::tempdir().expect("temp dir");
+    let mut harness = support::harness(
+        component(json!({"model_profile": "daily-normal"})),
+        Arc::new(TestRegistry::new(fixture(&[OPUS]))),
+        "session-0",
+        ExtensionMode::Rpc,
+        "/project",
+        initial_agent_dir.path().to_path_buf(),
+    );
+    for index in 0..4 {
+        let agent_dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(agent_dir.path().join("models.json"), r#"{"providers":{}}"#)
+            .expect("models.json");
+        harness.ctx = support::context_with(
+            harness.registry.clone(),
+            &format!("session-{index}"),
+            ExtensionMode::Rpc,
+            "/project",
+            agent_dir.path().to_path_buf(),
+            harness.logger.clone(),
+        );
+        harness.start(STARTUP, Some("settings")).await;
+        assert!(
+            !models_json_cache_contains_for_tests(agent_dir.path()),
+            "the profile query's parsed models.json does not outlive the query"
+        );
+    }
+    assert_eq!(
+        selectors(&harness.session_models()),
+        [
+            format!("{}/{}", OPUS.0, OPUS.1),
+            format!("{}/{}", OPUS.0, OPUS.1),
+            format!("{}/{}", OPUS.0, OPUS.1),
+            format!("{}/{}", OPUS.0, OPUS.1),
+        ]
+    );
 }
