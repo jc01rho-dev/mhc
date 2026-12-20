@@ -297,7 +297,12 @@ async fn proxy_frames<C, I>(
                     break;
                 }
             }
-            let _ = done.send(());
+            // Child exit can precede the last hop read (senpi#8634): with a hop, `done` is held until this proxy
+            // ends, so `admission.flush` (under its existing deadline) also joins the forwarding of the child's
+            // final records before shutdown destroys the public clients.
+            if !has_internal {
+                let _ = done.send(());
+            }
             refusals_done.send_replace(true);
             result?;
             std::future::pending::<std::io::Result<()>>().await

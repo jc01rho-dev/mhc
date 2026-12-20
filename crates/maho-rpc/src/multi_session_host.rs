@@ -247,6 +247,8 @@ pub struct HostCore {
     drain_held_sessions: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// In-flight parks, so the drain exit waits for them (senpi `handoffParks`).
     handoff_parks: std::sync::atomic::AtomicUsize,
+    /// Woken whenever an in-flight park finishes, so shutdown can join them (senpi#8634).
+    handoff_parks_settled: tokio::sync::Notify,
     /// Set when the host runs every session in its own worker process (senpi `createHostCore` selects
     /// `WorkerSessionRegistry` when a `workerConfiguration` is passed); `None` is the in-process registry.
     pub(crate) workers:
@@ -489,6 +491,7 @@ impl HostCore {
             handoff_closed: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             drain_held_sessions: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             handoff_parks: std::sync::atomic::AtomicUsize::new(0),
+            handoff_parks_settled: tokio::sync::Notify::new(),
             workers: None,
             warm: None,
             session_owner: None,
@@ -1704,6 +1707,7 @@ impl HostCore {
                     core.park_session(&handle).await;
                     core.handoff_parks
                         .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    core.handoff_parks_settled.notify_waiters();
                     if core.has_session(&handle).await {
                         core.handoff_closed
                             .lock()
@@ -1727,6 +1731,31 @@ impl HostCore {
                 .step(active_open, size, parks, preflights)
         };
         matches!(step, crate::session_command_router::DrainStep::Exit)
+    }
+    /// Waits for every in-flight handoff park (senpi `dispose` joining `host.finalizations`, senpi#8634): a
+    /// shutdown that meets a park still closing must not flush and detach before its terminal record.
+    pub async fn join_handoff_parks(&self) {
+        loop {
+            let settled = self.handoff_parks_settled.notified();
+            if self.handoff_parks.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return;
+            }
+            settled.await;
+        }
+    }
+    /// Flushes what every connection still has queued, within `SOCKET_CUT_GRACE_MS` (senpi#8634): an empty host
+    /// can still have a small park record buffered for a client, which must reach it before EOF.
+    pub async fn flush_connections(&self) {
+        let drains = self
+            .fanout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .connection_drains();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(crate::socket_sink::SOCKET_CUT_GRACE_MS),
+            futures::future::join_all(drains),
+        )
+        .await;
     }
     /// The park teardown of `release_session` (senpi `tearDownReleased`): claimed in one synchronous step, every
     /// attachment drained, the runtime disposed and the path reservation freed before this resolves, and sealed
@@ -6115,6 +6144,7 @@ impl HostCore {
             if let Err(error) = workers.close_marked(session_id).await {
                 eprintln!("senpi rpc close for session {session_id} failed: {error}");
             }
+            self.seal_last_detach(session_id);
             self.forget_session(session_id);
             return;
         }
@@ -6144,7 +6174,22 @@ impl HostCore {
         if let Err(error) = closed {
             eprintln!("senpi rpc close for session {session_id} failed: {error}");
         }
+        self.seal_last_detach(session_id);
         self.forget_session(session_id);
+    }
+    /// The last hold ended the handle, not the transcript (senpi#8721): sealed `session_closed { reason:
+    /// "last_detach" }` before the writer forgets the subscribers' last view. Neither a disconnect nor a release owes a
+    /// close reply.
+    fn seal_last_detach(&self, session_id: &str) {
+        if let Ok(value) =
+            serde_json::to_value(crate::rpc_types::RpcSessionLifecycleEvent::SessionClosed {
+                session_id: session_id.into(),
+                reason: Some(crate::session_status::LAST_DETACH_REASON.into()),
+                session_path: None,
+            })
+        {
+            self.route(session_id, None, value);
+        }
     }
     /// Idle eviction (senpi `evictIdleSession`): drains every attachment because eviction ends the
     /// shared session. A RETAINED session with a file is PARKED - `session_parked` names the path it
@@ -7309,12 +7354,14 @@ impl HostCore {
                     }
                 }
             }
+            // Only the finalizer knows the runtime is gone and the terminal record is queued; a close it did not
+            // finalize keeps the surviving owner's view intact (senpi `finalizeClose`).
+            self.forget_session(&session_id);
         }
         self.fanout
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .detach(owner, &session_id);
-        self.forget_session(&session_id);
         Ok(session_id)
     }
     /// senpi `connectionLeft`: whenever a connection stops attaching (owner release, socket drop, reclaim), a
@@ -11877,6 +11924,10 @@ async fn run_socket_host(
     // senpi `await handoverAnswered()`: a handover that completed at once drains this host; its caller still gets the
     // answer.
     core.handover_answered().await;
+    // senpi#8634: a park still closing is joined, and the records every connection still has buffered (a park's
+    // `session_closed` among them) are flushed while the connections are registered, before the sockets die.
+    core.join_handoff_parks().await;
+    core.flush_connections().await;
     #[cfg(unix)]
     drop(presenter_dir);
     // Ownership-checked: only the entry THIS process bound is removed (senpi `unlinkOwnedSocket`).
