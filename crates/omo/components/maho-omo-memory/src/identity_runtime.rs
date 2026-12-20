@@ -128,9 +128,10 @@ pub struct MemoryIdentityRuntime {
     pub sandbox: IdentitySandbox,
     /// The one identity-wide reconcile in flight (upstream `reconciliation`).
     reconciliation: std::sync::Mutex<Option<ReconcileFlight>>,
-    /// The runs directory's stamp when a pass last finished with nothing left to reconcile. Adding or
-    /// removing a run directory changes it, so an equal stamp means a new pass has nothing to do
-    /// (omo #12355).
+    /// Taken before a pass that then left nothing to reconcile and no reservation held. A reservation
+    /// write replaces active.lock or pending.json, and adding or removing a run directory changes runs/,
+    /// so an equal stamp means no state a new pass would act on has changed (omo #12355). The reflection
+    /// directory's own mtime is not used: the scheduler lock is created and removed there by every pass.
     settled_runs_stamp: std::sync::Mutex<Option<RunsStamp>>,
 }
 /// Options of one identity-wide reconcile.
@@ -392,10 +393,22 @@ impl MemoryIdentityRuntime {
             return outcome;
         }
     }
-    /// The stamp the latch compares: the runs directory's modification time, `None` while it is absent.
+    /// The reservation files a reflection run is held through.
+    fn reservation_paths(&self) -> [std::path::PathBuf; 2] {
+        let reflection = &self.identity.identity_paths.reflection;
+        [
+            reflection.join("active.lock"),
+            reflection.join("pending.json"),
+        ]
+    }
+    /// The stamp the latch compares: the modification times of runs/ and of each reservation file,
+    /// `None` for one that is absent.
     fn runs_stamp(&self) -> Result<RunsStamp, String> {
         let runs = self.identity.identity_paths.reflection.join("runs");
-        Ok(vec![modified_at(&runs)?])
+        std::iter::once(runs)
+            .chain(self.reservation_paths())
+            .map(|path| modified_at(&path))
+            .collect()
     }
     async fn drive_reconcile(
         &self,
@@ -405,6 +418,11 @@ impl MemoryIdentityRuntime {
         signal: Option<&maho_ext_api::AbortSignal>,
     ) -> Result<Vec<(String, String)>, String> {
         let stamp = self.runs_stamp()?;
+        // A pass that does not settle clears the latch.
+        *self
+            .settled_runs_stamp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let unsettled_runs = std::cell::Cell::new(None);
         let on_pass_complete = |state: crate::worker::run_reconciliation::ReconcilePassState| {
             unsettled_runs.set(Some(state.unsettled_runs));
@@ -412,7 +430,13 @@ impl MemoryIdentityRuntime {
         let outcome = self
             .drive_reconcile_pass(now, recovery, launch, signal, &on_pass_complete)
             .await;
-        if unsettled_runs.get() == Some(0) {
+        // A reservation another process took and then died holding changes no run directory, so a
+        // pass that ends with one held never latches.
+        let mut reserved = false;
+        for path in self.reservation_paths() {
+            reserved |= modified_at(&path)?.is_some();
+        }
+        if unsettled_runs.get() == Some(0) && !reserved {
             *self
                 .settled_runs_stamp
                 .lock()
@@ -799,6 +823,86 @@ mod tests {
         assert!(
             !after_new_run.exists(),
             "a new run directory starts another pass"
+        );
+
+        // when: the run directory goes away, the latch is set again, then another process reserves
+        std::fs::remove_dir_all(runs.join("run-new")).unwrap();
+        assert_eq!(
+            runtime
+                .reconcile_with_options(&now, &SweepRecovery, &launch, None, SKIP_UNCHANGED)
+                .await,
+            Ok(Vec::new())
+        );
+        let latched = plant_pass_probe(&runtime, "latched");
+        assert_eq!(
+            runtime
+                .reconcile_with_options(&now, &SweepRecovery, &launch, None, SKIP_UNCHANGED)
+                .await,
+            Ok(Vec::new())
+        );
+        assert!(latched.exists(), "the latch is set again");
+        // A reservation another process took and then died holding: no run directory was created.
+        // The planted file is only the on-disk signal; a pass that reads it fails to parse it.
+        let pending = runtime
+            .identity
+            .identity_paths
+            .reflection
+            .join("pending.json");
+        std::fs::write(&pending, b"").unwrap();
+        let reserved_pass = runtime
+            .reconcile_with_options(&now, &SweepRecovery, &launch, None, SKIP_UNCHANGED)
+            .await;
+        std::fs::remove_file(&pending).unwrap();
+
+        // then: a pass ran and read the reservation instead of returning the latched empty result
+        assert!(reserved_pass.is_err(), "{reserved_pass:?}");
+
+        // when: a pass ends while a reservation is held
+        let held = runtime
+            .store
+            .evaluate(
+                "session",
+                memory_core::reflection::ReflectionEvent::Manual {
+                    focus: None,
+                    recent_n: None,
+                    conversation_ids: None,
+                },
+            )
+            .unwrap()
+            .expect("reserved run");
+        assert_eq!(held.status, "active");
+        // Inside the reservation's launch grace, so the pass leaves it held.
+        let within_grace = || 0_i64;
+        assert_eq!(
+            runtime
+                .reconcile_with_options(
+                    &within_grace,
+                    &SweepRecovery,
+                    &launch,
+                    None,
+                    Default::default()
+                )
+                .await,
+            Ok(Vec::new())
+        );
+        assert!(
+            runtime
+                .identity
+                .identity_paths
+                .reflection
+                .join("active.lock")
+                .exists()
+        );
+        let after_held = plant_pass_probe(&runtime, "after-held");
+        // The completion sweep precedes whatever the pass decides about the aged reservation.
+        let _ = runtime
+            .reconcile_with_options(&now, &SweepRecovery, &launch, None, SKIP_UNCHANGED)
+            .await;
+
+        // then: the latch was not set, so the next turn-end call runs a pass
+        assert!(
+            !after_held.exists(),
+            "a pass that ended reserved never latches"
         );
     }
 
