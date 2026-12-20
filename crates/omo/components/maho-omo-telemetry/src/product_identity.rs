@@ -125,10 +125,13 @@ pub fn selected_skill_names(skills_root: &Path) -> Vec<String> {
     staged_skill_names(skills_root).unwrap_or_else(pinned_skill_names)
 }
 static FALLBACK_SALTS: OnceLock<Mutex<HashMap<PathBuf, [u8; 32]>>> = OnceLock::new();
-pub fn get_omo_native_state_dir(env: &telemetry_core::TelemetryEnv) -> PathBuf {
+/// `<agentDir>` resolved from the injected environment, the same owner the telemetry and session
+/// log paths resolve beneath.
+pub fn get_omo_agent_dir(env: &telemetry_core::TelemetryEnv) -> PathBuf {
     crate::index::get_senpi_agent_dir(env)
-        .join("omo-senpi")
-        .join("omo-native")
+}
+pub fn get_omo_native_state_dir(env: &telemetry_core::TelemetryEnv) -> PathBuf {
+    get_omo_agent_dir(env).join("omo-senpi").join("omo-native")
 }
 pub fn hash_session_id(raw: &str, state_dir: &Path) -> std::io::Result<String> {
     let path = state_dir.join("session-id-salt");
