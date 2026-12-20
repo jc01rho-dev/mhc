@@ -812,6 +812,19 @@ impl SessionEventFanout {
             failed: Box::pin(actor.failed()),
         })
     }
+    /// [`Self::connection_drain`]'s `drained` for every connection this fanout holds, taken under its lock.
+    pub fn connection_drains(
+        &self,
+    ) -> Vec<futures::future::BoxFuture<'static, Result<(), String>>> {
+        self.actors
+            .values()
+            .map(
+                |actor| -> futures::future::BoxFuture<'static, Result<(), String>> {
+                    Box::pin(actor.drained())
+                },
+            )
+            .collect()
+    }
     pub async fn flush_connection(&mut self, id: &str) -> Result<(), String> {
         if let Some(actor) = self.actors.get_mut(id) {
             actor.flush().await?;
