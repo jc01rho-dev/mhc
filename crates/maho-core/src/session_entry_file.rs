@@ -12,7 +12,9 @@ use serde_json::Value;
 
 use crate::event_loop_slicer::{EventLoopSlicer, EventLoopSlicerOptions};
 use crate::paths::{PathInputOptions, normalize_path};
-use crate::session_file_identity::{FileIdentity, capture_and_close_file_identity};
+use crate::session_file_identity::{
+    CapturedBase, FileIdentity, LoadedBaseHash, capture_and_close_file_identity,
+};
 use crate::session_write_recovery::{SessionRecovery, SessionRecoveryCause, backup_torn_bytes};
 
 const SESSION_READ_BUFFER_SIZE: usize = 1024 * 1024;
@@ -31,10 +33,14 @@ fn accept_session_entries(entries: Vec<Value>) -> Vec<Value> {
 }
 
 fn read_raw_entries(file: File) -> Vec<Value> {
-    read_raw_entries_prepared(file, &mut |_| {})
+    read_raw_entries_prepared(file, &mut |_| {}, None)
 }
 
-fn read_raw_entries_prepared(file: File, prepare: &mut dyn FnMut(&mut Value)) -> Vec<Value> {
+fn read_raw_entries_prepared(
+    file: File,
+    prepare: &mut dyn FnMut(&mut Value),
+    mut base: Option<&mut LoadedBaseHash>,
+) -> Vec<Value> {
     let mut reader = BufReader::with_capacity(SESSION_READ_BUFFER_SIZE, file);
     let mut entries = Vec::new();
     let mut buffer: Vec<u8> = Vec::new();
@@ -47,6 +53,9 @@ fn read_raw_entries_prepared(file: File, prepare: &mut dyn FnMut(&mut Value)) ->
                 if let Some(mut entry) = crate::session_manager::parse_session_entry_line(
                     line.trim_end_matches(['\n', '\r']),
                 ) {
+                    if let Some(base) = base.as_deref_mut() {
+                        base.add(&entry);
+                    }
                     prepare(&mut entry);
                     entries.push(entry);
                 }
@@ -122,27 +131,31 @@ fn read_raw_entries_from_file(file_path: &str) -> Vec<Value> {
 /// `loadEntriesFromFile(path, true)`: the accepted entries and the identity of the descriptor they were
 /// read from (both from the same descriptor, so a rename in between cannot pair them wrongly).
 pub fn load_entries_from_file_with_identity(file_path: &str) -> (Vec<Value>, Option<FileIdentity>) {
-    load_entries_from_file_with_identity_prepared(file_path, &mut |_| {})
+    let (entries, identity, _) =
+        load_entries_from_file_with_identity_prepared(file_path, &mut |_| {});
+    (entries, identity)
 }
 
-/// `load_entries_from_file_with_identity` with `prepare` applied to each entry as its line is parsed.
+/// `load_entries_from_file_with_identity` with `prepare` applied to each entry as its line is parsed. The
+/// third value is the fingerprint of the counted lines, taken as they are read (senpi#8951).
 pub(crate) fn load_entries_from_file_with_identity_prepared(
     file_path: &str,
     prepare: &mut dyn FnMut(&mut Value),
-) -> (Vec<Value>, Option<FileIdentity>) {
+) -> (Vec<Value>, Option<FileIdentity>, Option<CapturedBase>) {
     let resolved = normalize_path(file_path, &PathInputOptions::default());
     let Ok(file) = File::open(&resolved) else {
-        return (Vec::new(), None);
+        return (Vec::new(), None, None);
     };
+    let mut base = LoadedBaseHash::default();
     let Ok(identity_handle) = file.try_clone() else {
-        return (
-            accept_session_entries(read_raw_entries_prepared(file, prepare)),
-            None,
-        );
+        let entries = read_raw_entries_prepared(file, prepare, Some(&mut base));
+        let loaded = base.finish(entries.len());
+        return (accept_session_entries(entries), None, Some(loaded));
     };
-    let entries = read_raw_entries_prepared(file, prepare);
+    let entries = read_raw_entries_prepared(file, prepare, Some(&mut base));
     let identity = capture_and_close_file_identity(identity_handle, &resolved);
-    (accept_session_entries(entries), identity)
+    let loaded = base.finish(entries.len());
+    (accept_session_entries(entries), identity, Some(loaded))
 }
 
 /// Opens a session file without following a final-component link: a session path swapped for a link after
@@ -567,5 +580,93 @@ mod tests {
             &File::open(&path).expect("open"),
             &identity
         ));
+    }
+}
+
+/// senpi test/suite/regressions/issue-8951-transcript-load.test.ts (senpi#8951): the loader fingerprints the
+/// counted lines during the read, before `prepare` rewrites them.
+#[cfg(test)]
+mod transcript_load_8951_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn write(dir: &Path, content: &str) -> String {
+        let path = dir.join("s.jsonl");
+        std::fs::write(&path, content).expect("write");
+        path.to_string_lossy().into_owned()
+    }
+
+    fn digest(text: &str) -> String {
+        let mut hash = Sha256::new();
+        hash.update(text.as_bytes());
+        hex::encode(hash.finalize())
+    }
+
+    #[test]
+    fn publishes_the_counted_lines_fingerprint_taken_during_the_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write(
+            dir.path(),
+            "{\"type\":\"session\",\"id\":\"s\"}\n{\"type\":\"label\",\"id\":\"λ\"}\n{\"type\":\"message\",\"id\":\"e\"}\n",
+        );
+        let (entries, identity, loaded) =
+            load_entries_from_file_with_identity_prepared(&path, &mut |_| {});
+        assert!(identity.is_some());
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            loaded,
+            Some(CapturedBase {
+                count: 3,
+                id_fingerprint: digest("session\u{0}s\nlabel\u{0}λ\nmessage\u{0}e\n"),
+                history: 2,
+            })
+        );
+        assert_eq!(loaded, Some(capture_transcript_base(&entries, None)));
+    }
+
+    #[test]
+    fn hashes_the_real_id_even_when_prepare_externalizes_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let long_id = "x".repeat(1536);
+        let path = write(
+            dir.path(),
+            &format!(
+                "{{\"type\":\"session\",\"id\":\"s\"}}\n{{\"type\":\"message\",\"id\":\"{long_id}\"}}\n"
+            ),
+        );
+        let store = crate::session_resident_store::ResidentStringStore::new(
+            crate::session_resident_store::ResidentStringStoreOptions {
+                max_bytes: Some(usize::MAX),
+                blobs_dir: None,
+            },
+        );
+        let (entries, _, loaded) =
+            load_entries_from_file_with_identity_prepared(&path, &mut |entry| {
+                store.externalize_in_place_with_min(entry, 1024);
+            });
+        assert_eq!(
+            loaded.map(|loaded| loaded.id_fingerprint),
+            Some(digest(&format!("session\u{0}s\nmessage\u{0}{long_id}\n")))
+        );
+        assert_ne!(entries[1]["id"], Value::String(long_id));
+    }
+
+    #[test]
+    fn hashes_a_non_string_id_as_undefined_on_both_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write(
+            dir.path(),
+            "{\"type\":\"session\",\"id\":\"s\"}\n{\"type\":\"label\",\"id\":{\"toString\":0}}\n",
+        );
+        let (entries, _, loaded) =
+            load_entries_from_file_with_identity_prepared(&path, &mut |_| {});
+        assert_eq!(
+            entries,
+            crate::session_manager::load_entries_from_file(&path)
+        );
+        assert_eq!(
+            loaded.map(|loaded| loaded.id_fingerprint),
+            Some(digest("session\u{0}s\nlabel\u{0}undefined\n"))
+        );
     }
 }

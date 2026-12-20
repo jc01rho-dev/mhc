@@ -1857,7 +1857,7 @@ impl SessionManager {
                 staging.externalize_in_place_with_min(entry, LOAD_EXTERNALIZE_MIN_BYTES);
                 shrink_json_to_fit(entry);
             };
-            let (entries, identity) = if self.captures_transcript_base {
+            let (entries, identity, loaded) = if self.captures_transcript_base {
                 crate::session_entry_file::load_entries_from_file_with_identity_prepared(
                     &current,
                     &mut prepare,
@@ -1866,10 +1866,12 @@ impl SessionManager {
                 (
                     load_entries_from_file_prepared(&current, &mut prepare),
                     None,
+                    None,
                 )
             };
             if self.captures_transcript_base && !entries.is_empty() {
-                self.transcript_file.capture(identity, Some(&entries));
+                self.transcript_file
+                    .capture(identity, Some(&entries), loaded);
             }
             if entries.is_empty() {
                 let size = std::fs::metadata(&current)
@@ -2440,7 +2442,7 @@ impl SessionManager {
         identity: Option<crate::session_file_identity::FileIdentity>,
     ) {
         let entries = self.file_entries.clone();
-        self.transcript_file.capture(identity, Some(&entries));
+        self.transcript_file.capture(identity, Some(&entries), None);
         let persistence = self.transcript_persistence_with(true);
         let unavailable = self.transcript_file.unavailable;
         if let Some(journal) = &mut self.transcript_journal {
