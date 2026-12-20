@@ -312,8 +312,9 @@ impl GatewayStoreApi for FailingRereserveStore {
         &self,
         target_durable_id: Option<&str>,
         root_id: Option<&str>,
+        states: Option<&[DeliveryState]>,
     ) -> Result<Vec<DeliveryRow>, StoreError> {
-        self.inner.list(target_durable_id, root_id)
+        self.inner.list(target_durable_id, root_id, states)
     }
     fn is_referenced(&self, durable_id: &str) -> Result<bool, StoreError> {
         self.inner.is_referenced(durable_id)

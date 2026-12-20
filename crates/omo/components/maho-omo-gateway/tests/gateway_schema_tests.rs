@@ -348,7 +348,7 @@ fn a_v10_store_migrates_to_the_current_schema_and_keeps_every_row() {
     drop(db);
 
     // The migrated store serves the thread's rows, and a delivery can record the start lane v15 widened the CHECK for.
-    let listed = store.list(Some("B"), None).expect("list");
+    let listed = store.list(Some("B"), None, None).expect("list");
     assert_eq!(
         listed
             .iter()
@@ -555,7 +555,7 @@ fn a_v14_store_with_binding_era_rows_keeps_them_untouched_through_a_send_a_claim
         matches!(claimed, ClaimOutcome::Claimed { .. }),
         "{claimed:?}"
     );
-    let listed = store.list(Some("B"), None).expect("list");
+    let listed = store.list(Some("B"), None, None).expect("list");
     assert!(listed.iter().any(|row| row.delivery_id == "d-new"));
 
     assert_eq!(binding_era_rows(&connect(&dir)), before);

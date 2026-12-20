@@ -265,7 +265,7 @@ fn enqueue_promised_follow_up(
         "{enqueued:?}"
     );
     gw_store
-        .list(Some(target), None)
+        .list(Some(target), None, None)
         .expect("list")
         .iter()
         .find(|row| row.delivery_id == delivery_id)

@@ -268,7 +268,7 @@ fn given_intake_marks_when_their_rows_settle_then_the_pair_drains_once_with_its_
     );
     assert_eq!(marks.drained(&pair).expect("drained"), DrainedMark::Pending);
 
-    for row in h.store.list(Some("t"), None).expect("rows") {
+    for row in h.store.list(Some("t"), None, None).expect("rows") {
         if row.ledger_id.is_some() {
             h.store
                 .refuse_queued(h.now(), &row.delivery_id, RefusalReason::SenderNotAdmitted)

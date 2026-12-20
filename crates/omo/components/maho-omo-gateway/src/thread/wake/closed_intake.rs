@@ -8,7 +8,7 @@ pub fn settle_closed_intake(
     closed_at: Option<i64>,
 ) -> Result<Vec<DeliveryRow>, StoreError> {
     let queued: Vec<DeliveryRow> = store
-        .list(Some(durable_id), None)?
+        .list(Some(durable_id), None, Some(&[DeliveryState::Queued]))?
         .into_iter()
         .filter(|row| row.state == DeliveryState::Queued)
         .collect();
