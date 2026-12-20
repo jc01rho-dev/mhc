@@ -14,8 +14,8 @@ use super::super::protocol::{DEVICE_PRESENCES, DevicePresence, DeviceRow, Welcom
 use super::super::vocabulary::{ERROR_CODES, REFUSED_BEFORE_SENDING};
 use super::{DevicesListOptions, ListingQuery, LocalApiClient, Pending, PendingRequest, Shared};
 
-fn shared_with_waiting(waiting: HashMap<String, super::Settle>, next_id: u64) -> Shared {
-    Shared {
+fn shared_with_waiting(waiting: HashMap<String, super::Settle>, next_id: u64) -> Arc<Shared> {
+    Arc::new(Shared {
         writer: tokio::sync::Mutex::new(None),
         pending: Mutex::new(Pending {
             waiting,
@@ -28,7 +28,7 @@ fn shared_with_waiting(waiting: HashMap<String, super::Settle>, next_id: u64) ->
         oversized: AtomicU64::new(0),
         request_timeout: Duration::from_secs(30),
         expired_id_hold: None,
-    }
+    })
 }
 
 #[test]
@@ -424,4 +424,93 @@ async fn default_hold_accepts_late_answer_forever() {
     shared
         .settle(&json!({"id": id, "ok": true, "data": {}}))
         .expect("default keeps the late id");
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_hold_cancelled_request_spares_unrelated_and_expires() {
+    let (client, shared, mut rx) = fake_client_with_hold(Some(Duration::from_secs(10)));
+    let client = Arc::new(client);
+    let cancelled = {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move { client.request("cancelled", json!({})).await })
+    };
+    let cancelled_id = recv_request(&mut rx).await["id"]
+        .as_str()
+        .expect("cancelled request id")
+        .to_owned();
+    let unrelated = {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move { client.request("unrelated", json!({})).await })
+    };
+    let unrelated_id = recv_request(&mut rx).await["id"]
+        .as_str()
+        .expect("unrelated request id")
+        .to_owned();
+
+    cancelled.abort();
+    assert!(
+        cancelled
+            .await
+            .expect_err("aborted request task is cancelled")
+            .is_cancelled()
+    );
+
+    {
+        let pending = shared.pending();
+        assert!(!pending.waiting.contains_key(&cancelled_id));
+        assert!(pending.waiting.contains_key(&unrelated_id));
+        assert!(pending.expired.contains_key(&cancelled_id));
+    }
+    assert_eq!(client.open_work().requests, 1);
+
+    shared
+        .settle(&json!({"id": cancelled_id, "ok": true, "data": {}}))
+        .expect("late answer to a cancelled request is dropped within the hold");
+    assert_eq!(client.open_work().requests, 1);
+
+    shared
+        .settle(&json!({"id": unrelated_id, "ok": true, "data": {"answer": 7}}))
+        .expect("unrelated request settles on the same connection");
+    let answer = unrelated
+        .await
+        .expect("unrelated task joins")
+        .expect("unrelated request succeeds");
+    assert_eq!(answer["answer"].as_u64(), Some(7));
+
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::task::yield_now().await;
+    assert!(shared.pending().expired.is_empty());
+    let error = shared
+        .settle(&json!({"id": cancelled_id, "ok": true, "data": {}}))
+        .expect_err("the hold for a cancelled request has expired");
+    assert_eq!(error.code, "protocol_violation");
+}
+
+#[tokio::test(start_paused = true)]
+async fn default_hold_cancelled_request_keeps_its_late_answer_quiet() {
+    let (client, shared, mut rx) = fake_client();
+    let client = Arc::new(client);
+    let cancelled = {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move { client.request("cancelled", json!({})).await })
+    };
+    let cancelled_id = recv_request(&mut rx).await["id"]
+        .as_str()
+        .expect("cancelled request id")
+        .to_owned();
+
+    cancelled.abort();
+    assert!(
+        cancelled
+            .await
+            .expect_err("aborted request task is cancelled")
+            .is_cancelled()
+    );
+    assert!(shared.pending().waiting.is_empty());
+    assert!(shared.pending().expired.is_empty());
+
+    tokio::time::advance(Duration::from_secs(60)).await;
+    shared
+        .settle(&json!({"id": cancelled_id, "ok": true, "data": {}}))
+        .expect("default keeps the late answer to a cancelled id quiet");
 }

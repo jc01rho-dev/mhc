@@ -445,6 +445,98 @@ fn reports_a_failed_unlink_when_the_new_device_cannot_be_removed() {
 }
 
 #[test]
+fn strips_terminal_sequences_from_the_device_name_in_a_failed_unlink_message() {
+    let clock = Clock::new();
+    let mut granted = grant();
+    granted["device"]["name"] = json!("\u{1b}[31mTest CLI\u{1b}[0m\u{7}");
+    let api = FakeApi::start(move |request: &Request| {
+        if request.path.ends_with("/code") {
+            return Response::json(200, &minted());
+        }
+        if request.path.ends_with("/token") {
+            return Response::json(200, &granted);
+        }
+        if request.method == "DELETE" {
+            return Response::json(
+                500,
+                &json!({ "error": { "code": "internal_error", "message": "boom", "retryable": true } }),
+            );
+        }
+        Response::json(
+            404,
+            &json!({ "error": { "code": "not_found", "message": "unexpected", "retryable": false } }),
+        )
+    });
+    let options = device_options(&clock);
+    let session = TestSession::new(&api);
+    session.fail_save("macOS Keychain is locked");
+    let result = block_on(login_device(&session, &options));
+    let error = result.expect_err("the store failure is reported even when unlinking fails");
+    let message = error.to_string();
+    assert!(!message.contains('\u{1b}'), "{message:?}");
+    assert!(!message.contains('\u{7}'), "{message:?}");
+    assert!(message.contains("Test CLI"), "{message:?}");
+    assert!(session.saved().is_empty());
+}
+
+#[test]
+fn rejects_an_invalid_caller_minted_code_before_showing_or_polling() {
+    let cases: [(&str, fn(&mut DeviceCode)); 5] = [
+        ("userCode", |code| code.user_code = "bad".to_string()),
+        ("matchingCode", |code| {
+            code.matching_code = "123456".to_string()
+        }),
+        ("expiresAt", |code| {
+            code.expires_at = "not-a-date".to_string()
+        }),
+        ("intervalSeconds", |code| code.interval_seconds = 0),
+        ("verificationUri", |code| {
+            code.verification_uri = "not a url".to_string();
+        }),
+    ];
+    for (field, mutate) in cases {
+        let clock = Clock::new();
+        let mut code = caller_minted_code();
+        mutate(&mut code);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let shown = Arc::new(AtomicUsize::new(0));
+        let (recorded_requests, recorded_shown) = (Arc::clone(&requests), Arc::clone(&shown));
+        let api = FakeApi::start(move |_request: &Request| {
+            recorded_requests.fetch_add(1, Ordering::SeqCst);
+            Response::json(200, &grant())
+        });
+        let options = DeviceLoginOptions {
+            minted: Some(code),
+            show: Arc::new(move |_: &DisplayCode| {
+                recorded_shown.fetch_add(1, Ordering::SeqCst);
+            }),
+            ..device_options(&clock)
+        };
+        let (result, session) = run_device(&api, &options);
+        let error = result.expect_err("an invalid caller-minted code is refused");
+        let sign_in = error
+            .downcast_ref::<SignInError>()
+            .unwrap_or_else(|| panic!("{field}: expected a SignInError, got {error}"));
+        assert!(!sign_in.retryable, "{field}: {error}");
+        assert!(
+            error.downcast_ref::<DeviceSignInRefused>().is_none(),
+            "{field}: {error}"
+        );
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "{field}: an invalid minted code was polled or reminted"
+        );
+        assert_eq!(
+            shown.load(Ordering::SeqCst),
+            0,
+            "{field}: an invalid minted code reached the terminal"
+        );
+        assert!(session.saved().is_empty(), "{field}");
+    }
+}
+
+#[test]
 fn polls_a_caller_minted_code_without_minting_or_sending_authorization() {
     let clock = Clock::new();
     let code = caller_minted_code();

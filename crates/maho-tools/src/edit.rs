@@ -46,7 +46,11 @@ impl EditOperations for LocalEditOperations {
         Box::pin(async move {
             let _file = maho_machine_ops::files::identity_access::open_tool_file(
                 path,
-                maho_machine_ops::files::identity_access::ToolFileOpen::read_write(),
+                maho_machine_ops::files::identity_access::ToolFileOpen {
+                    read: true,
+                    write: true,
+                    create: false,
+                },
             )
             .await
             .map_err(crate::path_utils::machine_op_error_to_tool_error)?;

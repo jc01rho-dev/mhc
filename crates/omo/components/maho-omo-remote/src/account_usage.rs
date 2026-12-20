@@ -45,11 +45,11 @@ const ENTRIES: &[UsageEntry] = &[
     },
     UsageEntry {
         verbs: &["devices"],
-        text: "  devices                                  list live devices on this account as JSON\n  devices revoke <id>                      sign out another device on this account by id, name, or unique prefix",
+        text: "  devices                                  list live devices on this account as JSON\n  devices revoke <id>                      sign out another device on this account by id",
     },
     UsageEntry {
         verbs: &["devices revoke"],
-        text: "  devices revoke <id>                      sign out another device on this account by id, name, or unique prefix",
+        text: "  devices revoke <id>                      sign out another device on this account by id",
     },
     UsageEntry {
         verbs: &["retire-sync"],

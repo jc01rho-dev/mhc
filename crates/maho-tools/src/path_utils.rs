@@ -333,25 +333,37 @@ pub fn machine_op_error_to_tool_error(error: maho_machine_ops::MachineOpError) -
     use maho_machine_ops::OpErrorCode;
     match error.code {
         OpErrorCode::PolicyDenied => ToolError::Message(error.message),
-        OpErrorCode::NotFound => ToolError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            error.message,
-        )),
-        OpErrorCode::PermissionDenied => ToolError::Io(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            error.message,
-        )),
         OpErrorCode::Aborted => ToolError::Aborted,
-        _ => {
-            if error.is_filesystem_not_answering() {
-                ToolError::Message(error.message)
-            } else {
-                ToolError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    error.message,
-                ))
-            }
+        _ if error.is_filesystem_not_answering() => ToolError::Message(error.message),
+        _ => ToolError::Io(machine_io_error(error)),
+    }
+}
+
+fn machine_io_error(error: maho_machine_ops::MachineOpError) -> std::io::Error {
+    use maho_machine_ops::OpErrorCode;
+    if let Some(raw) = error.raw_os_error {
+        return std::io::Error::from_raw_os_error(raw);
+    }
+    let kind = error.io_kind.unwrap_or(match error.code {
+        OpErrorCode::NotFound => std::io::ErrorKind::NotFound,
+        OpErrorCode::PermissionDenied => std::io::ErrorKind::PermissionDenied,
+        _ => std::io::ErrorKind::Other,
+    });
+    std::io::Error::new(kind, error.message)
+}
+
+/// Convert a machine-op error to a tool error labelled the way Node's `fs` reports `syscall` on
+/// `path`, while leaving identity refusals, aborts and unanswered filesystem lookups distinct.
+pub fn machine_op_error_to_node_tool_error(
+    error: maho_machine_ops::MachineOpError,
+    syscall: &str,
+    path: &Path,
+) -> ToolError {
+    match machine_op_error_to_tool_error(error) {
+        ToolError::Io(error) => {
+            ToolError::Io(crate::definition::node_fs_error(error, syscall, path))
         }
+        other => other,
     }
 }
 
@@ -399,6 +411,86 @@ pub(crate) async fn bounded_lookup<T>(
 #[cfg(test)]
 mod tests {
     use super::{file_url_to_path, normalize_windows_shell_path, resolve_read_path_async};
+
+    #[test]
+    fn machine_errors_keep_their_io_kind_and_distinct_refusals() {
+        use crate::definition::ToolError;
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::NotADirectory,
+            std::io::ErrorKind::IsADirectory,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let error = super::machine_op_error_to_tool_error(
+                maho_machine_ops::MachineOpError::from(std::io::Error::new(kind, "failed")),
+            );
+            match error {
+                ToolError::Io(error) => assert_eq!(error.kind(), kind),
+                other => panic!("expected io error for {kind:?}, got {other:?}"),
+            }
+        }
+        let refused = super::machine_op_error_to_tool_error(
+            maho_machine_ops::MachineOpError::policy_denied("IDENTITY_FILE_REFUSED /tmp/id"),
+        );
+        assert!(
+            matches!(refused, ToolError::Message(message) if message.starts_with("IDENTITY_FILE_REFUSED "))
+        );
+        let unanswered = super::machine_op_error_to_tool_error(
+            maho_machine_ops::MachineOpError::from(maho_machine_ops::FilesystemNotAnsweringError {
+                path: std::path::PathBuf::from("/held"),
+                deadline_ms: 20,
+            }),
+        );
+        assert!(matches!(unanswered, ToolError::Message(_)));
+        let aborted =
+            super::machine_op_error_to_tool_error(maho_machine_ops::MachineOpError::aborted());
+        assert!(matches!(aborted, ToolError::Aborted));
+    }
+
+    #[test]
+    fn node_tool_error_uses_the_preserved_kind_and_path() {
+        use crate::definition::ToolError;
+        let path = std::path::Path::new("/tmp/missing");
+        let error = super::machine_op_error_to_node_tool_error(
+            maho_machine_ops::MachineOpError::from(std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                "failed",
+            )),
+            "open",
+            path,
+        );
+        let ToolError::Io(error) = error else {
+            panic!("node conversion keeps io errors");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+        let message = error.to_string();
+        assert!(message.starts_with("ENOTDIR"), "{message}");
+        assert!(message.contains("/tmp/missing"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_of_a_directory_keeps_eisdir() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(directory.path().join("folder")).expect("mkdir");
+        let tool = crate::edit::create_edit_tool_definition(
+            directory.path().to_path_buf(),
+            crate::edit::EditToolOptions::default(),
+        );
+        let error = (tool.execute)(crate::definition::ToolCall {
+            id: "edit-directory",
+            params: serde_json::json!({
+                "path": "folder",
+                "edits": [{"oldText": "a", "newText": "b"}],
+            }),
+            signal: crate::definition::AbortSignal::default(),
+            on_update: None,
+            context: None,
+        })
+        .await
+        .expect_err("a directory is not editable");
+        assert!(error.to_string().contains("EISDIR"), "{error}");
+    }
 
     #[tokio::test]
     async fn literal_single_quoted_path_wins_when_both_files_exist() -> std::io::Result<()> {

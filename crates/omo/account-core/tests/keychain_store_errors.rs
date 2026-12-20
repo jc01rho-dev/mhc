@@ -7,7 +7,7 @@ use account_core::keychain_helper::approval_cache::create_approval_cache;
 use account_core::keychain_helper::client::{HelperError, HelperLease, HelperReply, HelperVerb};
 use account_core::keychain_helper::darwin_read::{DarwinReadDeps, HelperReadError, ReadFailure};
 use account_core::keychain_helper::darwin_store::{
-    DarwinSection, DarwinStoreDeps, HelperDeleteRefused, WriteError, WriteIntent,
+    DarwinSection, DarwinStoreDeps, WriteError, WriteIntent,
 };
 
 struct Lease;

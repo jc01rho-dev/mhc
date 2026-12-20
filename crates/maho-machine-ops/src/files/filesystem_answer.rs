@@ -131,6 +131,7 @@ mod tests {
         assert!(error.is_filesystem_not_answering());
         assert_eq!(error.code, OpErrorCode::IoError);
         assert_eq!(error.unanswered_path.as_deref(), Some(path));
+        assert_eq!(error.io_kind, None);
         assert_eq!(
             error.message,
             "/mnt/held/report.png: the filesystem did not answer within 0.02 s, so the call was abandoned (the OS holds lookups in a privacy-protected folder awaiting access approval, or on a stalled mount)"
@@ -164,6 +165,23 @@ mod tests {
             .expect_err("a missing path fails");
         assert!(!error.is_filesystem_not_answering());
         assert_eq!(error.code, OpErrorCode::NotFound);
+        assert_eq!(error.io_kind, Some(io::ErrorKind::NotFound));
+    }
+
+    #[tokio::test]
+    async fn an_answered_not_a_directory_lookup_keeps_its_distinct_kind() {
+        let refused = async { Err::<(), _>(io::Error::from(io::ErrorKind::NotADirectory)) };
+        let error = settles(filesystem_answer_ms(
+            refused,
+            Path::new("/file/child"),
+            None,
+            20,
+        ))
+        .await
+        .expect_err("a path beneath a file fails");
+        assert!(!error.is_filesystem_not_answering());
+        assert_eq!(error.code, OpErrorCode::NotFound);
+        assert_eq!(error.io_kind, Some(io::ErrorKind::NotADirectory));
     }
 
     #[tokio::test]

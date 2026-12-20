@@ -10,7 +10,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -56,14 +56,41 @@ impl ConnectOptions {
 
 type Settle = oneshot::Sender<Result<Value, LocalApiError>>;
 
-/// #1643: a request leaves `waiting` when it settles, answered, timed out or abandoned; nothing of it is
-/// kept afterwards. Ids are minted in order under this lock and never reused, so an answer to an id this
-/// connection sent that is no longer waiting is a late answer and is dropped, and an answer to an id it
-/// never sent is a protocol violation.
+/// #1643: a request leaves `waiting` when it settles, answered, timed out or abandoned. Under the
+/// opt-in hold, a timed-out or abandoned id stays in `expired` until its deadline so a late answer is
+/// dropped quietly; otherwise it is forgotten at once. Ids are minted in order under this lock and
+/// never reused, so an answer to an id this connection sent that is no longer waiting is a late
+/// answer (dropped, or a violation once no longer held), and an answer to an id it never sent is a
+/// protocol violation.
 #[derive(Default)]
 struct Pending {
     waiting: HashMap<String, Settle>,
     expired: HashMap<String, tokio::time::Instant>,
+}
+
+impl Pending {
+    fn hold_expired(&mut self, id: &str, hold: Option<Duration>) -> Option<tokio::time::Instant> {
+        let hold = hold?;
+        let now = tokio::time::Instant::now();
+        self.expired.retain(|_, deadline| *deadline > now);
+        let deadline = now + hold;
+        self.expired.insert(id.to_owned(), deadline);
+        Some(deadline)
+    }
+}
+
+fn spawn_expired_cleanup(shared: Weak<Shared>, id: String, deadline: tokio::time::Instant) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            if let Some(shared) = shared.upgrade() {
+                let mut pending = shared.pending();
+                if pending.expired.get(&id) == Some(&deadline) {
+                    pending.expired.remove(&id);
+                }
+            }
+        });
+    }
 }
 
 struct Shared {
@@ -81,13 +108,22 @@ struct Shared {
 }
 
 struct PendingRequest<'a> {
-    shared: &'a Shared,
+    shared: &'a Arc<Shared>,
     id: String,
 }
 
 impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
-        self.shared.pending().waiting.remove(&self.id);
+        let expiry = {
+            let mut pending = self.shared.pending();
+            if pending.waiting.remove(&self.id).is_none() {
+                return;
+            }
+            pending.hold_expired(&self.id, self.shared.expired_id_hold)
+        };
+        if let Some(deadline) = expiry {
+            spawn_expired_cleanup(Arc::downgrade(self.shared), self.id.clone(), deadline);
+        }
     }
 }
 
@@ -319,7 +355,7 @@ pub async fn connect_local_api(options: ConnectOptions) -> Result<LocalApiClient
     super::access::check_posix_access(&options.state_dir)?;
     let transport = connect_local(&options.state_dir).await?;
     let state_dir = options.state_dir.clone();
-    open_local_api_client(
+    open_local_api_client_with_expired_hold(
         transport,
         &options.client,
         move || read_token(&state_dir),
@@ -646,7 +682,8 @@ impl LocalApiClient {
             (id, message)
         };
         // Whichever way the request ends (answered, failed, timed out, or its caller gone), it leaves
-        // `waiting`; a late answer is then dropped as one to an id this connection sent.
+        // `waiting`; a timed-out or abandoned id enters the optional hold so its late answer is still
+        // dropped as one to an id this connection sent.
         let _pending = PendingRequest {
             shared: &self.shared,
             id: id.clone(),
@@ -657,36 +694,21 @@ impl LocalApiClient {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) => Err(closed()),
             Err(_) => {
-                let mut expiry = None;
-                let timed_out = {
+                let (timed_out, expiry) = {
                     let mut pending = self.shared.pending();
                     let timed_out = pending.waiting.remove(&id).is_some();
-                    if timed_out {
-                        if let Some(hold) = self.shared.expired_id_hold {
-                            let now = tokio::time::Instant::now();
-                            pending.expired.retain(|_, deadline| *deadline > now);
-                            let deadline = now + hold;
-                            pending.expired.insert(id.clone(), deadline);
-                            expiry = Some(deadline);
-                        }
-                    }
-                    timed_out
+                    let expiry = if timed_out {
+                        pending.hold_expired(&id, self.shared.expired_id_hold)
+                    } else {
+                        None
+                    };
+                    (timed_out, expiry)
                 };
                 if !timed_out {
                     return settled.await.unwrap_or_else(|_| Err(closed()));
                 }
                 if let Some(deadline) = expiry {
-                    let shared = Arc::downgrade(&self.shared);
-                    let expired_id = id.clone();
-                    let _cleanup = tokio::spawn(async move {
-                        tokio::time::sleep_until(deadline).await;
-                        if let Some(shared) = shared.upgrade() {
-                            let mut pending = shared.pending();
-                            if pending.expired.get(&expired_id) == Some(&deadline) {
-                                pending.expired.remove(&expired_id);
-                            }
-                        }
-                    });
+                    spawn_expired_cleanup(Arc::downgrade(&self.shared), id.clone(), deadline);
                 }
                 Err(LocalApiError::new(
                     "request_timeout",

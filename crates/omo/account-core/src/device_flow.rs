@@ -22,6 +22,7 @@ use crate::protocol::{
     json_request,
 };
 use crate::service_session::encode_uri_component;
+use crate::terminal_text::terminal_text;
 
 const REPLACE_UNSUPPORTED: &str = "This OmO service can't replace a computer's earlier device yet. Remove that device on the Devices page of your OmO account, then run omo login again.";
 const REPLACE_MISMATCH: &str = "The device chosen on the approval page is not this computer's earlier device, so nothing was replaced or saved. Run omo login again to start over, and choose this computer's device when replacing.";
@@ -182,7 +183,7 @@ async fn save_or_unlink<S: LoginSession>(
     if let Err(error) = session.save(credentials).await {
         let reason = error.to_string();
         let device_id = &credentials.grant.device.id;
-        let name = &credentials.grant.device.name;
+        let name = terminal_text(&credentials.grant.device.name);
         let access_token = &credentials.grant.token.access_token;
         let target = format!("/v1/devices/{}", encode_uri_component(device_id));
         let headers = sync_request_headers(access_token);
@@ -210,9 +211,12 @@ async fn authorize_device<S: LoginSession>(
     keys: &DeviceKeys,
     replace: Option<&MachineDevice>,
 ) -> Result<DeviceLoginResult, LoginError> {
-    let minted = if let Some(minted) = options.minted.as_ref().cloned() {
+    let minted = if let Some(minted) = options.minted.as_ref() {
         // dori-web#3868: the caller already minted this code; polling it records the caller's device as starter.
         minted
+            .clone()
+            .normalized()
+            .map_err(|_| invalid_response())?
     } else {
         let mut mint =
             json!({ "client": { "name": options.name, "platform": options.platform.as_str() } });

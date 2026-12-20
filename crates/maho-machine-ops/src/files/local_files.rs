@@ -1,8 +1,8 @@
 //! The local implementation of the file operations (senpi `files/local-files.ts`). Every operation resolves
 //! its path against the scope root, checks containment through [`check_path`] before any effect, and runs
 //! inside [`gated`]. A file effect also refuses the device identity files (senpi#7528,
-//! [`check_identity_access`]): reads and writes go through an authorized descriptor, a walk never enters
-//! an identity directory.
+//! [`crate::files::identity_access::check_identity_access`]): reads and writes go through an authorized
+//! descriptor, a walk never enters an identity directory.
 
 use std::fs::Metadata;
 use std::future::Future;
@@ -14,12 +14,12 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use crate::cancel::CancellationToken;
 use crate::errors::{MachineOpError, OpErrorCode};
 use crate::files::filesystem_answer::{FILESYSTEM_ANSWER_DEADLINE_MS, filesystem_answer_ms};
-use crate::files::glob::local_glob_guarded;
-use crate::files::grep::local_grep;
+use crate::files::glob::local_glob_guarded_with_deadline;
+use crate::files::grep::local_grep_guarded_with_deadline;
 use crate::files::identity_access::{
-    FileIdentity, IdentitySnapshot, ToolFileOpen, check_identity_access,
-    check_identity_access_with_identity, is_symlink_loop_error, open_tool_file,
-    open_tool_file_with_signal, write_whole, write_whole_with_signal,
+    FileIdentity, IdentitySnapshot, ToolFileOpen, check_identity_access_with_identity_signal,
+    check_identity_access_with_signal, is_symlink_loop_error, open_tool_file_with_signal,
+    write_whole_with_signal,
 };
 use crate::files::identity_walk::identity_walk;
 use crate::files::path_lock::acquire_file_mutation_lock;
@@ -139,6 +139,9 @@ async fn write_range(
     let mut file =
         open_tool_file_with_signal(path, ToolFileOpen::read_write(), Some(signal), deadline_ms)
             .await?;
+    if signal.is_cancelled() {
+        return Err(MachineOpError::aborted());
+    }
     file.seek(SeekFrom::Start(offset)).await?;
     file.write_all(&req.bytes).await?;
     file.flush().await?;
@@ -278,7 +281,7 @@ impl LocalFileOps {
             &path,
             ctx,
             gated(OpName::FilesWrite, OpArgs::Write(req), ctx, async {
-                check_identity_access(&path).await?;
+                check_identity_access_with_signal(&path, Some(&ctx.signal), deadline_ms).await?;
                 if req.create_parent_dirs
                     && let Some(parent) = path.parent()
                 {
@@ -362,6 +365,7 @@ impl LocalFileOps {
     ) -> Result<GlobResult, MachineOpError> {
         let mut cwd = resolve_op_path(req.cwd.as_deref().unwrap_or(Path::new(".")), ctx);
         let mut pattern = req.pattern.clone();
+        let deadline_ms = self.answer_deadline_ms;
         let leaves_the_root = is_absolute_pattern(&pattern)
             || pattern.split(['/', '\\']).any(|segment| segment == "..");
         if leaves_the_root {
@@ -383,14 +387,15 @@ impl LocalFileOps {
         }
         check_path(&cwd, FilesystemOperation::Enumerate, OpName::FilesGlob, ctx).await?;
         gated(OpName::FilesGlob, OpArgs::Glob(req), ctx, async {
-            check_identity_access(&cwd).await?;
-            local_glob_guarded(
+            check_identity_access_with_signal(&cwd, Some(&ctx.signal), deadline_ms).await?;
+            local_glob_guarded_with_deadline(
                 &pattern,
                 &cwd,
                 req.limit,
                 &ctx.signal,
                 &current_privacy_protected_dirs(),
                 req.order,
+                deadline_ms,
             )
             .await
         })
@@ -403,6 +408,7 @@ impl LocalFileOps {
         ctx: &OpContext,
     ) -> Result<GrepResult, MachineOpError> {
         let path = resolve_op_path(&req.path, ctx);
+        let deadline_ms = self.answer_deadline_ms;
         check_path(
             &path,
             FilesystemOperation::Enumerate,
@@ -414,12 +420,14 @@ impl LocalFileOps {
             OpName::FilesGrep,
             OpArgs::Grep(req),
             ctx,
-            local_grep(
+            local_grep_guarded_with_deadline(
                 &path,
                 &req.pattern,
                 req.limit,
                 ctx.limits.read_max_bytes,
                 &ctx.signal,
+                &current_privacy_protected_dirs(),
+                deadline_ms,
             ),
         )
         .await
@@ -434,7 +442,7 @@ impl LocalFileOps {
         let deadline_ms = self.answer_deadline_ms;
         check_path(&path, FilesystemOperation::Read, OpName::FilesStat, ctx).await?;
         gated(OpName::FilesStat, OpArgs::Stat(req), ctx, async {
-            check_identity_access(&path).await?;
+            check_identity_access_with_signal(&path, Some(&ctx.signal), deadline_ms).await?;
             let info = filesystem_answer_ms(
                 tokio::fs::metadata(&path),
                 &path,
@@ -442,7 +450,13 @@ impl LocalFileOps {
                 deadline_ms,
             )
             .await?;
-            check_identity_access_with_identity(&path, FileIdentity::from_metadata(&info)).await?;
+            check_identity_access_with_identity_signal(
+                &path,
+                FileIdentity::from_metadata(&info),
+                Some(&ctx.signal),
+                deadline_ms,
+            )
+            .await?;
             if let Some(mode) = req.access {
                 check_access(&path, mode, &info, &ctx.signal, deadline_ms).await?;
             }
@@ -472,8 +486,11 @@ impl LocalFileOps {
         )
         .await?;
         gated(OpName::FilesList, OpArgs::List(req), ctx, async {
-            let snapshot = IdentitySnapshot::load().await?;
-            snapshot.check_path(&path).await?;
+            let snapshot =
+                IdentitySnapshot::load_with_signal(Some(&ctx.signal), deadline_ms).await?;
+            snapshot
+                .check_path_with_signal(&path, Some(&ctx.signal), deadline_ms)
+                .await?;
             let walk = identity_walk(&path).await?;
             let mut read_dir = filesystem_answer_ms(
                 tokio::fs::read_dir(&walk.start),
@@ -508,7 +525,13 @@ impl LocalFileOps {
                     match canonicalize_filesystem_path(&file).await {
                         Ok(target) if walk.hidden(&target) => continue,
                         Ok(_) => {}
-                        Err(error) if error.is_filesystem_not_answering() => return Err(error),
+                        Err(error)
+                            if error.is_filesystem_not_answering()
+                                || error.code == OpErrorCode::PolicyDenied
+                                || error.code == OpErrorCode::Aborted =>
+                        {
+                            return Err(error);
+                        }
                         Err(error) if is_symlink_loop_error(&error) => {
                             symlink_loop = true;
                         }
@@ -516,10 +539,18 @@ impl LocalFileOps {
                     }
                 }
                 if !symlink_loop {
-                    match snapshot.check_path(&file).await {
+                    match snapshot
+                        .check_path_with_signal(&file, Some(&ctx.signal), deadline_ms)
+                        .await
+                    {
                         Ok(()) => {}
                         Err(error) if error.code == OpErrorCode::PolicyDenied => return Err(error),
-                        Err(error) if error.is_filesystem_not_answering() => return Err(error),
+                        Err(error)
+                            if error.is_filesystem_not_answering()
+                                || error.code == OpErrorCode::Aborted =>
+                        {
+                            return Err(error);
+                        }
                         Err(error) if is_symlink_loop_error(&error) => {}
                         Err(_) => continue,
                     }

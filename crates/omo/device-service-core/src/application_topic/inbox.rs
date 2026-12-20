@@ -156,7 +156,9 @@ pub fn inbox_stat(path: &Path) -> io::Result<Option<InboxStat>> {
     };
     #[cfg(windows)]
     {
-        let (volume, index) = windows_identity_for_path(path)?;
+        let Some((volume, index)) = not_found_as_none(windows_identity_for_path(path))? else {
+            return Ok(None);
+        };
         Ok(Some(inbox_stat_from_metadata(&metadata, volume, index)))
     }
     #[cfg(not(windows))]
@@ -180,6 +182,15 @@ fn inbox_stat_of(metadata: &Metadata) -> InboxStat {
 #[cfg(unix)]
 fn inbox_stat_of_file(file: &File) -> io::Result<InboxStat> {
     Ok(inbox_stat_of(&file.metadata()?))
+}
+
+#[cfg(any(windows, test))]
+fn not_found_as_none<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(windows)]
@@ -247,5 +258,25 @@ fn inbox_stat_of(metadata: &Metadata) -> InboxStat {
         dev: 0,
         mtime_ns,
         ctime_ns: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::not_found_as_none;
+
+    #[test]
+    fn identity_lookup_error_classification() {
+        assert_eq!(
+            not_found_as_none::<(u64, u64)>(Err(io::Error::from(io::ErrorKind::NotFound))).unwrap(),
+            None
+        );
+        assert_eq!(not_found_as_none(Ok((7, 11))).unwrap(), Some((7, 11)));
+        let error =
+            not_found_as_none::<(u64, u64)>(Err(io::Error::from(io::ErrorKind::PermissionDenied)))
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 }
