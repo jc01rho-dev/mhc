@@ -26,6 +26,7 @@ pub struct ApplicationTopicInboxRead {
     pub messages: Vec<ApplicationTopicMessage>,
     pub malformed: Vec<MalformedInboxLine>,
     pub next_offset: u64,
+    pub file_stat: Option<InboxStat>,
 }
 
 pub fn is_application_topic(topic: &str) -> bool {
@@ -95,17 +96,20 @@ pub fn read_application_topic_inbox(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(ApplicationTopicInboxRead {
                 next_offset: offset,
+                file_stat: None,
                 ..ApplicationTopicInboxRead::default()
             });
         }
         Err(error) => return Err(error),
     };
+    let file_stat = inbox_stat_of_file(&file)?;
     file.seek(SeekFrom::Start(offset))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
         return Ok(ApplicationTopicInboxRead {
             next_offset: offset,
+            file_stat: Some(file_stat),
             ..ApplicationTopicInboxRead::default()
         });
     };
@@ -129,6 +133,7 @@ pub fn read_application_topic_inbox(
             }),
         }
     }
+    result.file_stat = Some(file_stat);
     Ok(result)
 }
 
@@ -149,7 +154,15 @@ pub fn inbox_stat(path: &Path) -> io::Result<Option<InboxStat>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    Ok(Some(inbox_stat_of(&metadata)))
+    #[cfg(windows)]
+    {
+        let (volume, index) = windows_identity_for_path(path)?;
+        Ok(Some(inbox_stat_from_metadata(&metadata, volume, index)))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(Some(inbox_stat_of(&metadata)))
+    }
 }
 
 #[cfg(unix)]
@@ -164,6 +177,60 @@ fn inbox_stat_of(metadata: &Metadata) -> InboxStat {
     }
 }
 
+#[cfg(unix)]
+fn inbox_stat_of_file(file: &File) -> io::Result<InboxStat> {
+    Ok(inbox_stat_of(&file.metadata()?))
+}
+
+#[cfg(windows)]
+fn inbox_stat_of_file(file: &File) -> io::Result<InboxStat> {
+    let metadata = file.metadata()?;
+    let info = winapi_util::file::information(file)?;
+    Ok(inbox_stat_from_metadata(
+        &metadata,
+        info.volume_serial_number(),
+        info.file_index(),
+    ))
+}
+
+#[cfg(windows)]
+fn inbox_stat_from_metadata(metadata: &Metadata, volume: u64, index: u64) -> InboxStat {
+    let mtime_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| i128::try_from(duration.as_nanos()).unwrap_or(0))
+        .unwrap_or(0);
+    InboxStat {
+        size: metadata.len(),
+        ino: index,
+        dev: volume,
+        mtime_ns,
+        ctime_ns: 0,
+    }
+}
+
+#[cfg(windows)]
+fn windows_identity_for_path(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let info = winapi_util::file::information(&file)?;
+    Ok((info.volume_serial_number(), info.file_index()))
+}
+
+#[cfg(not(windows))]
+#[cfg(not(unix))]
+fn inbox_stat_of_file(file: &File) -> io::Result<InboxStat> {
+    Ok(inbox_stat_of(&file.metadata()?))
+}
+
+#[cfg(not(windows))]
 #[cfg(not(unix))]
 fn inbox_stat_of(metadata: &Metadata) -> InboxStat {
     // Without stable inode/device identity or ctime nanoseconds, zero identity disables

@@ -108,10 +108,11 @@ fn publish(listeners: &Listeners, event: ApplicationTopicEvent) -> io::Result<()
     Ok(())
 }
 
-pub fn register_application_topic(
+fn register_application_topic_with_stat_hook(
     state_dir: &Path,
     topic: &str,
     after_seq: u64,
+    between_stat_and_open: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<
     (
         ApplicationTopicRegistration,
@@ -155,6 +156,9 @@ pub fn register_application_topic(
                     return Ok(());
                 }
             };
+            if let Some(hook) = &between_stat_and_open {
+                hook();
+            }
             let rotated = stat.size < *offset
                 || last_stat.as_ref().is_some_and(|last| {
                     stat.ino != 0 && last.ino != 0 && (stat.ino != last.ino || stat.dev != last.dev)
@@ -167,12 +171,16 @@ pub fn register_application_topic(
                         && stat.ino == last.ino
                         && stat.dev == last.dev
                 });
-            if rotated {
-                *offset = 0;
-            } else if unchanged {
+            if unchanged {
                 return Ok(());
             }
-            let read = read_application_topic_inbox(&path, *offset)?;
+            let candidate_offset = if rotated { 0 } else { *offset };
+            let read = read_application_topic_inbox(&path, candidate_offset)?;
+            // Only accept the read if stat and the actually opened file agree; otherwise
+            // defer to the next natural tick instead of mutating offset/state now.
+            if read.file_stat.as_ref() != Some(&stat) {
+                return Ok(());
+            }
             *offset = read.next_offset;
             *last_stat = Some(stat);
             for malformed in read.malformed {
@@ -198,11 +206,15 @@ pub fn register_application_topic(
         };
         loop {
             if let Err(error) = read_once(&mut offset, &mut last_stat) {
-                if let Err(publish_error) = publish(
-                    &worker_listeners,
-                    ApplicationTopicEvent::ReadError(error.to_string()),
-                ) {
-                    eprintln!("application topic reader could not report error: {publish_error}");
+                if !worker_stop_flag.load(Ordering::SeqCst) {
+                    if let Err(publish_error) = publish(
+                        &worker_listeners,
+                        ApplicationTopicEvent::ReadError(error.to_string()),
+                    ) {
+                        eprintln!(
+                            "application topic reader could not report error: {publish_error}"
+                        );
+                    }
                 }
                 break;
             }
@@ -226,4 +238,71 @@ pub fn register_application_topic(
         },
         receiver,
     ))
+}
+
+pub fn register_application_topic(
+    state_dir: &Path,
+    topic: &str,
+    after_seq: u64,
+) -> Result<
+    (
+        ApplicationTopicRegistration,
+        Receiver<ApplicationTopicEvent>,
+    ),
+    RegisterTopicError,
+> {
+    register_application_topic_with_stat_hook(state_dir, topic, after_seq, None)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn reader_does_not_commit_old_offset_when_stat_and_open_see_different_inodes() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = application_topic_inbox_path(dir.path(), "chat");
+        fs::create_dir_all(path.parent().expect("parent")).expect("create inbox");
+        fs::write(
+            &path,
+            "{\"seq\":1,\"topic\":\"chat\",\"atMs\":1,\"principal\":null,\"body\":1}\n",
+        )
+        .expect("seed inbox");
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_clone = Arc::clone(&fired);
+        let path_clone = path.clone();
+        let hook = Arc::new(move || {
+            if fired_clone.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let replacement = format!("{}.next", path_clone.display());
+            fs::write(
+                &replacement,
+                "{\"seq\":2,\"topic\":\"chat\",\"atMs\":1,\"principal\":null,\"body\":2}\n",
+            )
+            .expect("write replacement");
+            fs::rename(&replacement, &path_clone).expect("rename replacement");
+        });
+
+        let (mut registration, events) =
+            register_application_topic_with_stat_hook(dir.path(), "chat", 0, Some(hook))
+                .expect("register");
+
+        // Await positive delivery of replacement message.
+        let ApplicationTopicEvent::Message(message) = events
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("replacement message")
+        else {
+            panic!("expected a message");
+        };
+        assert_eq!(message.seq, 2);
+        assert_eq!(registration.last_seq(), 2);
+
+        registration.stop().expect("stop");
+        let _ = fired;
+    }
 }
