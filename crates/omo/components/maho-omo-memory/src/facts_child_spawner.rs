@@ -2,7 +2,8 @@
 //!
 //! Mirrors upstream omo 5.1.35 ChildSpec:
 //! taskId: facts-<runId>
-//! cwd/sessionDir: runDir
+//! cwd: the identity's stable child work dir (`paths.child_work`); run artifacts stay in runDir
+//! ephemeralSession: true (the child keeps no persisted transcript; senpi#8850)
 //! toolAllowlist: [record_fact] (or [record_fact, record_agreement])
 //! memberScopedTools: [record_fact tool] (and [record_agreement tool])
 //! depth: 1
@@ -26,6 +27,10 @@ use crate::worker::memory_model_attempts::ReflectionModelCandidate;
 pub struct FactsChildSpawnInput {
     pub run_id: String,
     pub run_dir: PathBuf,
+    /// One stable, pre-created cwd shared by every facts run of the identity. The child runs on an
+    /// in-memory session from it, so a background run leaves no session record or new folder-trust
+    /// decision in any harness (senpi#8850).
+    pub work_dir: PathBuf,
     pub model_candidates: Vec<ReflectionModelCandidate>,
     pub persona: String,
     pub prompt: String,
@@ -41,6 +46,7 @@ impl std::fmt::Debug for FactsChildSpawnInput {
         f.debug_struct("FactsChildSpawnInput")
             .field("run_id", &self.run_id)
             .field("run_dir", &self.run_dir)
+            .field("work_dir", &self.work_dir)
             .field("model_candidates", &self.model_candidates)
             .field("persona", &self.persona)
             .field("prompt", &self.prompt)

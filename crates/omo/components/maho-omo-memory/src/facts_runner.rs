@@ -670,6 +670,21 @@ impl FactsExtractorRunner {
         let signal = input.signal.clone().unwrap_or_default();
         let cancel_state = signal.flag();
 
+        // The child runs from the identity's one stable work dir, pre-created here (senpi#8850).
+        let work_dir = self.identity.paths.child_work.clone();
+        {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            if let Err(err) = builder.create(&work_dir) {
+                return Err(format!("failed to create facts child work dir: {err}"));
+            }
+        }
+
         let payload_path = dir.join("facts-payload.json");
         if let Err(err) = std::fs::write(&payload_path, input.payload.render()) {
             return Err(format!("failed to write facts-payload.json: {err}"));
@@ -756,6 +771,7 @@ impl FactsExtractorRunner {
         let spawn_input = crate::facts_child_spawner::FactsChildSpawnInput {
             run_id: run.to_owned(),
             run_dir: dir.to_path_buf(),
+            work_dir,
             model_candidates,
             persona,
             prompt: prompt_text,
@@ -1622,6 +1638,10 @@ mod tests {
             Box::pin(async move {
                 assert_eq!(input.tool_allowlist, vec!["record_fact"]);
                 assert_eq!(input.custom_tools.len(), 1);
+                // senpi#8850: the child runs from the identity's stable, pre-created work dir.
+                assert!(input.work_dir.is_dir());
+                assert!(input.work_dir.ends_with("child-work"));
+                assert_ne!(input.work_dir, input.run_dir);
                 Ok(crate::facts_child_spawner::FactsChildSessionResult {
                     completed: true,
                     timed_out: false,
