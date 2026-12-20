@@ -1805,10 +1805,10 @@ impl SessionManager {
         options: Option<NewSessionOptions>,
         trim_at_load: bool,
     ) -> Result<(), String> {
-        self.owned_header_file = None;
         let candidate = resolve_moved_session_path(session_file);
         // senpi#8483: a headerless replacement is rejected before the writer's path, fence or resident history move.
         self.reject_invalid_switch_candidate(&candidate)?;
+        self.owned_header_file = None;
         let session_file = candidate.as_str();
         if self.persist {
             let resolved = resolve_path(session_file, session_file, &PathInputOptions::default());
@@ -4649,7 +4649,7 @@ mod tests {
     #[test]
     fn a_rejected_switch_keeps_writing_to_the_original_session() {
         let dir = tempfile::tempdir().expect("session dir");
-        let dir = dir.to_string_lossy().into_owned();
+        let dir = dir.path().to_string_lossy();
         let mut manager = SessionManager::create(&dir, Some(&dir), None);
         let first =
             manager.append_message(json!({"role":"user","content":"original","timestamp":1}));
@@ -4666,10 +4666,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&other).expect("read invalid"), tail);
         let ids = load_entries_from_file(&original)
             .iter()
+            .filter(|entry| entry["type"] == "message")
             .map(|entry| entry["id"].clone())
             .collect::<Vec<_>>();
-        assert_eq!(ids.first(), Some(&first["id"]));
-        assert!(ids.contains(&next["id"]));
+        assert_eq!(ids, vec![first["id"].clone(), next["id"].clone()]);
     }
 
     #[test]
