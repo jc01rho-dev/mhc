@@ -18,6 +18,7 @@ pub struct TaskRuntimeContext {
     session_file: Option<PathBuf>,
     mode: Option<ExtensionMode>,
     tracker: Option<Arc<SkillInvocationTracker>>,
+    live_config: Option<crate::planner::ResolveOmoConfig>,
 }
 impl TaskRuntimeContext {
     pub fn new(cwd: PathBuf) -> Self {
@@ -32,6 +33,7 @@ impl TaskRuntimeContext {
             session_file: None,
             mode: None,
             tracker: None,
+            live_config: None,
         }
     }
     /// Publishes the tracker before any consumer that spawns agents outside the task tool asks
@@ -41,6 +43,12 @@ impl TaskRuntimeContext {
     }
     pub fn tracker(&self) -> Option<Arc<SkillInvocationTracker>> {
         self.tracker.clone()
+    }
+    pub fn set_live_config(&mut self, config: crate::planner::ResolveOmoConfig) {
+        self.live_config = Some(config);
+    }
+    pub fn live_config(&self) -> Option<crate::planner::ResolveOmoConfig> {
+        self.live_config.clone()
     }
     pub fn capture_from(&mut self, ctx: &ExtensionContext) {
         self.hold_context = Some(ctx.clone());

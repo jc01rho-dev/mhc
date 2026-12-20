@@ -274,7 +274,7 @@ pub fn resolve_senpi_launch_target(
 
 /// A dag child (state dir `<state>/children/<task_id>` with a `dag` owner record) drops the first
 /// inherited extension. An unreadable record counts as not dag-owned.
-fn is_dag_owned_child(spec: &RpcRunnerSpec) -> bool {
+pub fn is_dag_owned_child(spec: &RpcRunnerSpec) -> bool {
     let state_dir = Path::new(&spec.state_dir);
     let parent = state_dir.parent();
     let is_child_dir = parent
