@@ -933,6 +933,8 @@ pub enum EventKind {
     AgentStart,
     AgentEnd,
     AgentSettled,
+    AutoRetryStart,
+    AutoRetryEnd,
     UiPromptStart,
     UiPromptEnd,
     TurnStart,
@@ -959,7 +961,7 @@ pub enum EventKind {
     HeldWakesReleased,
 }
 impl EventKind {
-    pub const ALL: [Self; 54] = [
+    pub const ALL: [Self; 56] = [
         Self::ProjectTrust,
         Self::ResourcesDiscover,
         Self::SessionStart,
@@ -990,6 +992,8 @@ impl EventKind {
         Self::AgentStart,
         Self::AgentEnd,
         Self::AgentSettled,
+        Self::AutoRetryStart,
+        Self::AutoRetryEnd,
         Self::UiPromptStart,
         Self::UiPromptEnd,
         Self::TurnStart,
@@ -1047,6 +1051,8 @@ impl EventKind {
             Self::AgentStart => "agent_start",
             Self::AgentEnd => "agent_end",
             Self::AgentSettled => "agent_settled",
+            Self::AutoRetryStart => "auto_retry_start",
+            Self::AutoRetryEnd => "auto_retry_end",
             Self::UiPromptStart => "ui_prompt_start",
             Self::UiPromptEnd => "ui_prompt_end",
             Self::TurnStart => "turn_start",
@@ -3962,6 +3968,13 @@ fn realign_context_entry_ids(
         .collect()
 }
 
+/// senpi `AutoRetryStartEvent.kind`: the provider named a rate or usage limit, or another failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoRetryWaitKind {
+    RateLimit,
+    Retry,
+}
+
 #[derive(Clone, Debug)]
 pub enum ExtensionEvent {
     ProjectTrust {
@@ -4058,6 +4071,19 @@ pub enum ExtensionEvent {
         abort_source: Option<AbortSource>,
     },
     AgentSettled,
+    /// The run waits before it tries the provider again (senpi#8791): how long, which attempt, and whether the
+    /// provider named a rate or usage limit (`rate_limit`) or another failure (`retry`). Never the provider's words.
+    AutoRetryStart {
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        kind: AutoRetryWaitKind,
+    },
+    /// The wait an `auto_retry_start` announced is over: the retry ran (`success`) or was given up.
+    AutoRetryEnd {
+        success: bool,
+        attempt: u32,
+    },
     UiPromptStart {
         kind: UiPromptKind,
         title: Option<String>,
@@ -4195,6 +4221,8 @@ impl ExtensionEvent {
             Self::AgentStart => EventKind::AgentStart,
             Self::AgentEnd { .. } => EventKind::AgentEnd,
             Self::AgentSettled => EventKind::AgentSettled,
+            Self::AutoRetryStart { .. } => EventKind::AutoRetryStart,
+            Self::AutoRetryEnd { .. } => EventKind::AutoRetryEnd,
             Self::UiPromptStart { .. } => EventKind::UiPromptStart,
             Self::UiPromptEnd { .. } => EventKind::UiPromptEnd,
             Self::TurnStart { .. } => EventKind::TurnStart,

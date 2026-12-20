@@ -24913,19 +24913,86 @@ impl AgentSession {
 
     /// Emit an event to all listeners.
     pub fn emit(&self, event: AgentSessionEvent) {
-        {
+        let retry_wait = {
             let mut wait = lock(&self.inner.retry_wait);
             *wait = crate::retry_wait::next_retry_wait(
                 wait.clone(),
                 &event,
                 maho_ai::utils::diagnostics::now_ms(),
             );
-        }
+            wait.clone()
+        };
+        self.retry_wait_to_extensions(&event, retry_wait.as_ref());
         let carrier = match &event {
             AgentSessionEvent::Agent(event) => self.observe_recovery(event),
             _ => None,
         };
         self.emit_carried(event, carrier);
+    }
+
+    /// The retry wait as extensions see it (senpi#8791): the same wait `session_status` publishes, without the
+    /// provider's words. Fire-and-forget: a slow or failing handler never holds the retry.
+    fn retry_wait_to_extensions(
+        &self,
+        event: &AgentSessionEvent,
+        retry_wait: Option<&crate::retry_wait::RetryWait>,
+    ) {
+        let seen = match event {
+            AgentSessionEvent::AutoRetryStart {
+                attempt,
+                max_attempts,
+                delay_ms,
+                ..
+            } => retry_wait.map(|wait| maho_ext_api::ExtensionEvent::AutoRetryStart {
+                attempt: *attempt,
+                max_attempts: *max_attempts,
+                delay_ms: *delay_ms,
+                kind: match wait.kind {
+                    crate::retry_wait::RetryWaitKind::RateLimit => {
+                        maho_ext_api::AutoRetryWaitKind::RateLimit
+                    }
+                    crate::retry_wait::RetryWaitKind::Retry => {
+                        maho_ext_api::AutoRetryWaitKind::Retry
+                    }
+                },
+            }),
+            AgentSessionEvent::AutoRetryEnd {
+                success, attempt, ..
+            } => Some(maho_ext_api::ExtensionEvent::AutoRetryEnd {
+                success: *success,
+                attempt: *attempt,
+            }),
+            _ => None,
+        };
+        let Some(seen) = seen else {
+            return;
+        };
+        let accessor = self.weak_accessor();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            let Some(session) = accessor() else {
+                return;
+            };
+            let kind = seen.kind();
+            let Some(mut runner) = session.extension_runner_for(kind).await else {
+                return;
+            };
+            if let Err(error) = Box::pin(runner.emit(seen)).await {
+                let mut data = serde_json::Map::new();
+                data.insert("type".to_owned(), serde_json::Value::from(kind.as_str()));
+                data.insert(
+                    "error".to_owned(),
+                    serde_json::Value::from(
+                        error.class.clone().unwrap_or_else(|| "unknown".to_owned()),
+                    ),
+                );
+                session
+                    .session_logger
+                    .warn("retry_wait_extension_emit_failed", Some(&data));
+            }
+        });
     }
 
     /// senpi `setSessionRecoveryEpoch`: the host lane's nonce; a same-epoch rebind keeps open messages, a new epoch

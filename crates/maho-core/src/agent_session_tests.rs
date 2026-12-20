@@ -28740,3 +28740,113 @@ async fn session_resumed_wake_starts_its_turn_under_the_unattended_hold_without_
     assert!(lock(&session.engine_turn_starts).is_empty());
     session.dispose().await;
 }
+
+#[tokio::test]
+async fn an_extension_hears_the_retry_wait_and_its_end_without_the_providers_words() {
+    use maho_ext_api::{EventKind, EventResult, ExtensionEvent, ExtensionHandler};
+    let session = test_session();
+    let (observed, mut heard) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let start_observed = observed.clone();
+    let end_observed = observed;
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:retry-wait>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    let start_handler: ExtensionHandler = Arc::new(move |event, _| {
+        let observed = start_observed.clone();
+        let seen = match &*event {
+            ExtensionEvent::AutoRetryStart {
+                attempt,
+                max_attempts,
+                delay_ms,
+                kind,
+            } => json!({
+                "type": "auto_retry_start",
+                "attempt": attempt,
+                "maxAttempts": max_attempts,
+                "delayMs": delay_ms,
+                "kind": match kind {
+                    maho_ext_api::AutoRetryWaitKind::RateLimit => "rate_limit",
+                    maho_ext_api::AutoRetryWaitKind::Retry => "retry",
+                },
+            }),
+            other => panic!("unexpected start event {other:?}"),
+        };
+        observed.send(seen).expect("capture");
+        Box::pin(async { Ok(EventResult::None) })
+    });
+    let end_handler: ExtensionHandler = Arc::new(move |event, _| {
+        let observed = end_observed.clone();
+        let seen = match &*event {
+            ExtensionEvent::AutoRetryEnd { success, attempt } => json!({
+                "type": "auto_retry_end",
+                "success": success,
+                "attempt": attempt,
+            }),
+            other => panic!("unexpected end event {other:?}"),
+        };
+        observed.send(seen).expect("capture");
+        Box::pin(async { Ok(EventResult::None) })
+    });
+    extension
+        .handlers
+        .insert(EventKind::AutoRetryStart, vec![start_handler]);
+    extension
+        .handlers
+        .insert(EventKind::AutoRetryEnd, vec![end_handler]);
+    session
+        .set_extension_runner(ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let mut seen = Vec::new();
+    for (attempt, error_message, expected_kind) in [
+        (
+            1u32,
+            "HTTP 429: rate_limit_error secret-ish detail",
+            "rate_limit",
+        ),
+        (2u32, "overloaded_error secret-ish detail", "retry"),
+    ] {
+        session.emit(AgentSessionEvent::AutoRetryStart {
+            attempt,
+            max_attempts: 3,
+            delay_ms: 7,
+            error_message: error_message.into(),
+        });
+        let heard = tokio::time::timeout(std::time::Duration::from_secs(5), heard.recv())
+            .await
+            .expect("bounded retry start")
+            .expect("retry start");
+        assert_eq!(heard["type"], "auto_retry_start");
+        assert_eq!(heard["attempt"], attempt);
+        assert_eq!(heard["maxAttempts"], 3);
+        assert!(heard["delayMs"].as_u64().is_some_and(|delay| delay > 0));
+        assert_eq!(heard["kind"], expected_kind);
+        seen.push(heard);
+    }
+    session.emit(AgentSessionEvent::AutoRetryEnd {
+        success: true,
+        attempt: 2,
+        final_error: Some("secret-ish detail".into()),
+    });
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), heard.recv())
+        .await
+        .expect("bounded retry end")
+        .expect("retry end");
+    assert_eq!(
+        ended,
+        json!({"type": "auto_retry_end", "success": true, "attempt": 2})
+    );
+    seen.push(ended);
+    for event in &seen {
+        assert!(event.get("errorMessage").is_none(), "{event}");
+        assert!(event.get("finalError").is_none(), "{event}");
+        assert!(!event.to_string().contains("secret-ish"), "{event}");
+    }
+    session.dispose().await;
+}
