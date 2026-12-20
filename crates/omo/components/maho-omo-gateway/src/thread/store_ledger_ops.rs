@@ -5,11 +5,13 @@
 //!
 //! Upstream counterpart: `thread/gateway/store-ledger-ops.ts`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::store_ops::{SqlAccess, StoreContext, StoreError, transaction, v_i64, v_opt_str, v_str};
+use super::store_ops::{
+    SqlAccess, SqlRow, StoreContext, StoreError, transaction, v_i64, v_opt_str, v_str,
+};
 
 use super::constants::THREAD_METADATA_MAX_BYTES;
 
@@ -72,13 +74,12 @@ pub struct ThreadMetadata {
     pub updated_at: i64,
 }
 
+// Both statements pick a thread's opener the same way: the newest created_at, then the highest rowid.
 const OPENER_SQL: &str = "SELECT creator_durable_id, creator_device, created_at FROM thread_creations WHERE created_durable_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1";
+const OPENERS_SQL: &str = "SELECT c.created_durable_id, c.creator_durable_id, c.creator_device, c.created_at FROM json_each(?) AS ids JOIN thread_creations AS c ON c.rowid = (SELECT rowid FROM thread_creations WHERE created_durable_id = ids.value ORDER BY created_at DESC, rowid DESC LIMIT 1)";
 
-fn opener_of(ctx: &StoreContext, created: &str) -> Result<Option<ThreadOpener>, StoreError> {
-    let Some(row) = ctx.one(OPENER_SQL, &[v_str(created)])? else {
-        return Ok(None);
-    };
-    Ok(Some(ThreadOpener {
+fn opener_from(row: &SqlRow) -> ThreadOpener {
+    ThreadOpener {
         creator_durable_id: row
             .get("creator_durable_id")
             .and_then(Value::as_str)
@@ -89,7 +90,13 @@ fn opener_of(ctx: &StoreContext, created: &str) -> Result<Option<ThreadOpener>, 
             .and_then(Value::as_str)
             .map(str::to_owned),
         created_at: row.get("created_at").and_then(Value::as_i64).unwrap_or(0),
-    }))
+    }
+}
+
+fn opener_of(ctx: &StoreContext, created: &str) -> Result<Option<ThreadOpener>, StoreError> {
+    Ok(ctx
+        .one(OPENER_SQL, &[v_str(created)])?
+        .map(|row| opener_from(&row)))
 }
 
 /// Whether `creator` opened `created`: a session op's `caller_created_target` reads it.
@@ -136,14 +143,26 @@ pub fn thread_openers(
     created: &[String],
 ) -> Result<BTreeMap<String, ThreadOpener>, StoreError> {
     let mut found = BTreeMap::new();
-    let mut seen: Vec<&str> = Vec::new();
-    for id in created {
-        if seen.contains(&id.as_str()) {
-            continue;
+    match created {
+        [] => {}
+        [id] => {
+            if let Some(opener) = opener_of(ctx, id)? {
+                found.insert(id.clone(), opener);
+            }
         }
-        seen.push(id.as_str());
-        if let Some(opener) = opener_of(ctx, id)? {
-            found.insert(id.clone(), opener);
+        _ => {
+            // One statement for the whole listing: each id's newest row through the thread_creations_created index.
+            let ids: BTreeSet<&str> = created.iter().map(String::as_str).collect();
+            let json = serde_json::to_string(&ids)
+                .map_err(|error| StoreError::Message(error.to_string()))?;
+            for row in ctx.all(OPENERS_SQL, &[v_str(json)])? {
+                let id = row
+                    .get("created_durable_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                found.insert(id, opener_from(&row));
+            }
         }
     }
     Ok(found)

@@ -2855,6 +2855,74 @@ mod tests {
         );
     }
 
+    // Upstream also counts one SELECT for the listing through a Sql subclass hook; this store has no statement hook.
+    #[test]
+    fn given_a_listing_during_a_hand_over_then_one_opener_query_reads_the_newest_creator_in_the_checked_snapshot()
+     {
+        use crate::thread::store_ledger_ops::{ThreadOpener, thread_openers};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = file_context(&dir);
+        let other = other_process(&dir);
+        other
+            .execute_batch(
+                "INSERT INTO thread_creations (creator_durable_id, created_durable_id, created_at, creator_device) VALUES ('first', 'child', 7, 'dev-a'), ('second', 'child', 7, 'dev-b'), ('older', 'child', 3, NULL), ('lead', 'peer', 5, NULL), ('lead', 'outside', 1, NULL)",
+            )
+            .expect("seed openers");
+        let mut ids = vec!["peer".to_owned(), "child".to_owned()];
+        ids.extend((0..1000).map(|index| format!("missing-{index}")));
+        ids.push("child".to_owned());
+        let openers = in_checked_snapshot(&ctx, || {
+            other
+                .execute_batch(
+                    "UPDATE thread_creations SET creator_durable_id = 'successor' WHERE creator_durable_id = 'second'",
+                )
+                .expect("another process hands over");
+            thread_openers(&ctx, &ids)
+        })
+        .expect("openers");
+        assert_eq!(
+            openers,
+            BTreeMap::from([
+                (
+                    "child".to_owned(),
+                    ThreadOpener {
+                        creator_durable_id: "second".to_owned(),
+                        creator_device: Some("dev-b".to_owned()),
+                        created_at: 7,
+                    }
+                ),
+                (
+                    "peer".to_owned(),
+                    ThreadOpener {
+                        creator_durable_id: "lead".to_owned(),
+                        creator_device: None,
+                        created_at: 5,
+                    }
+                ),
+            ])
+        );
+        in_checked_snapshot(&ctx, || {
+            assert!(thread_openers(&ctx, &[])?.is_empty());
+            assert!(thread_openers(&ctx, &["outside-list".to_owned()])?.is_empty());
+            assert_eq!(
+                thread_openers(&ctx, &["child".to_owned()])?,
+                BTreeMap::from([(
+                    "child".to_owned(),
+                    ThreadOpener {
+                        creator_durable_id: "successor".to_owned(),
+                        creator_device: Some("dev-b".to_owned()),
+                        created_at: 7,
+                    }
+                )])
+            );
+            Ok(())
+        })
+        .expect("fresh snapshot");
+        let fresh = in_checked_snapshot(&ctx, || thread_openers(&ctx, &ids)).expect("openers");
+        assert_eq!(fresh["child"].creator_durable_id, "successor");
+    }
+
     struct AccountFacts {
         home: String,
     }
