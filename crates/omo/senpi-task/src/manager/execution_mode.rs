@@ -48,16 +48,18 @@ pub struct AutoExecutionModeSources {
     pub platform_is_windows: bool,
     pub process_runner_is_host: bool,
     pub has_session_context: bool,
+    pub has_handoff_admission: bool,
     pub has_generation_handoff: bool,
 }
 
-pub const AUTO_HOST_CAPABILITIES: [&str; 2] = ["session_context", "generation_handoff"];
+// Current hosts grant handoffs explicitly. Older hosts advertise generation_handoff instead.
+pub const AUTO_HOST_CAPABILITIES: [&str; 2] = ["session_context", "handoff_admission"];
 
 pub fn resolve_auto_execution_mode(sources: AutoExecutionModeSources) -> ExecutionMode {
     if !sources.platform_is_windows
         && sources.process_runner_is_host
         && sources.has_session_context
-        && sources.has_generation_handoff
+        && (sources.has_handoff_admission || sources.has_generation_handoff)
     {
         ExecutionMode::Process
     } else {
@@ -100,7 +102,8 @@ mod tests {
             platform_is_windows: false,
             process_runner_is_host: true,
             has_session_context: true,
-            has_generation_handoff: true,
+            has_handoff_admission: true,
+            has_generation_handoff: false,
         };
         assert_eq!(resolve_auto_execution_mode(ready), ExecutionMode::Process);
         assert_eq!(
@@ -117,6 +120,27 @@ mod tests {
             }),
             ExecutionMode::InProcess
         );
+    }
+
+    #[test]
+    fn either_advertised_handoff_capability_hosts_children_only_with_session_context() {
+        for (has_handoff_admission, has_generation_handoff) in [(true, false), (false, true)] {
+            let hosting = AutoExecutionModeSources {
+                platform_is_windows: false,
+                process_runner_is_host: true,
+                has_session_context: true,
+                has_handoff_admission,
+                has_generation_handoff,
+            };
+            assert_eq!(resolve_auto_execution_mode(hosting), ExecutionMode::Process);
+            assert_eq!(
+                resolve_auto_execution_mode(AutoExecutionModeSources {
+                    has_session_context: false,
+                    ..hosting
+                }),
+                ExecutionMode::InProcess
+            );
+        }
     }
 
     #[test]

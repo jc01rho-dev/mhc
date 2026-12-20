@@ -113,13 +113,21 @@ impl TaskLifecycle {
         super::residency::admit_resident(&self.context, parent_session_id)
     }
 
-    /// Parent shutdown: every startup pass in flight is invalidated for good.
-    pub fn dispose(&self) {
-        self.disposed.store(true, Ordering::Release);
+    /// Retire recovery before shutdown can park a child while waiting for in-flight launches, so
+    /// only the next session owns revival (upstream `stopRecovery`). Idempotent.
+    pub fn stop_recovery(&self) {
+        if self.disposed.swap(true, Ordering::AcqRel) {
+            return;
+        }
         // The recovery worker scans the store on a timer, so shut it down before the caller may
         // reclaim the store directory.
         self._recovery.close();
         super::deferred_revival::dispose_scoped_retries(&self.context);
+    }
+
+    /// Parent shutdown: every startup pass in flight is invalidated for good.
+    pub fn dispose(&self) {
+        self.stop_recovery();
     }
 
     pub fn reconcile_on_session_start(

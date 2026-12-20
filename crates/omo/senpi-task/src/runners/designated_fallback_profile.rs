@@ -24,7 +24,16 @@ pub fn designated_fallback_profile(model: &str, fallback_models: &[String]) -> V
         }
     }
     chains.insert(model.to_string(), json!(fallback_models));
-    json!({ "modelFallback": !fallback_models.is_empty(), "fallbackChains": chains })
+    let model_fallback = !fallback_models.is_empty();
+    let mut profile = Map::new();
+    profile.insert("modelFallback".into(), json!(model_fallback));
+    profile.insert("fallbackChains".into(), json!(chains));
+    // Every rung is designated by the caller, so a model the route does not serve hops to the
+    // next one (#10832).
+    if model_fallback {
+        profile.insert("modelConfigFallback".into(), json!(true));
+    }
+    Value::Object(profile)
 }
 
 #[cfg(test)]
@@ -42,6 +51,7 @@ mod tests {
             designated_fallback_profile("anthropic/claude-opus-5-5", &fallbacks),
             json!({
                 "modelFallback": true,
+                "modelConfigFallback": true,
                 "fallbackChains": {
                     "anthropic/claude-opus-5-5": ["openai/gpt-5.6-sol", "kimi-coding/kimi-k3:high"],
                     "openai/gpt-5.6-sol": [],

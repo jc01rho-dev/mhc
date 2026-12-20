@@ -1535,6 +1535,23 @@ fn given_expired_terminal_artifacts_and_equally_old_live_artifacts_when_retentio
 }
 
 #[test]
+fn given_expired_run_with_live_lease_or_running_child_when_retention_runs_then_run_is_preserved() {
+    let project = temp_project();
+    let store = retention_store(project.path());
+    let old = "2000-01-01T00:00:00.000Z";
+    store.write_checkpoint(RUN_ID, &json!({"schemaVersion":1,"runId":RUN_ID,"status":"failed","completedAt":old,"updatedAt":old,"leaseHolderPid":1,"nodes":[]})).expect("leased run");
+    store.write_checkpoint(OTHER_RUN_ID, &json!({"schemaVersion":1,"runId":OTHER_RUN_ID,"status":"failed","completedAt":old,"updatedAt":old,"nodes":[{"state":"running"}]})).expect("running child");
+    assert!(
+        store
+            .prune_expired(Some(retention_now()))
+            .expect("prune")
+            .is_empty()
+    );
+    assert!(store.paths.run(RUN_ID).exists());
+    assert!(store.paths.run(OTHER_RUN_ID).exists());
+}
+
+#[test]
 fn given_expired_terminal_and_equally_old_live_skill_sidecars_when_retention_runs_then_only_the_terminal_sidecar_is_pruned()
  {
     // given

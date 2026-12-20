@@ -726,31 +726,50 @@ impl DagFileStore {
         let artifacts = self.index_run_artifacts()?;
         for name in list_files(&self.paths.runs, ".json")? {
             let stem = name.strip_suffix(".json").unwrap_or(&name);
-            let path = self.paths.runs.join(&name);
-            let Some(checkpoint) = read_json_file(&path, Some(stem), self.clock())? else {
-                continue;
-            };
-            let run_id =
-                read_optional_string(&checkpoint, "runId").unwrap_or_else(|| stem.to_string());
-            assert_supported_schema(&checkpoint, &path, Some(&run_id), self.clock())?;
-            let terminal = read_optional_string(&checkpoint, "status")
-                .is_some_and(|status| TERMINAL_STATUSES.contains(&status.as_str()));
-            if !terminal {
+            let run_id = stem.to_string();
+            // Retention must not remove a run while a run lock or a recorded lease/child can still
+            // represent in-flight work. Re-read the checkpoint immediately before reclamation.
+            if self.paths.run_lock(&run_id).exists() {
                 continue;
             }
-            let terminal_at = read_optional_string(&checkpoint, "completedAt")
-                .or_else(|| read_optional_string(&checkpoint, "updatedAt"));
-            let Some(terminal_at) = terminal_at else {
-                continue;
+            let attempt = || -> Result<bool, DagStoreError> {
+                let path = self.paths.run(&run_id);
+                let Some(checkpoint) = read_json_file(&path, Some(&run_id), self.clock())? else {
+                    return Ok(false);
+                };
+                assert_supported_schema(&checkpoint, &path, Some(&run_id), self.clock())?;
+                if !checkpoint_expired(&checkpoint, cutoff) {
+                    return Ok(false);
+                }
+                let lease = checkpoint
+                    .get("leaseHolderPid")
+                    .or_else(|| checkpoint.get("previousLeaseHolderPid"))
+                    .and_then(Value::as_i64);
+                if lease.is_some_and(|pid| pid == host_pid() || self.alive(pid)) {
+                    return Ok(false);
+                }
+                if checkpoint
+                    .get("nodes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|nodes| {
+                        nodes.iter().any(|node| {
+                            matches!(
+                                node.get("state").and_then(Value::as_str),
+                                Some("running" | "scheduled")
+                            )
+                        })
+                    })
+                {
+                    return Ok(false);
+                }
+                self.prune_run_artifacts(&checkpoint, &run_id, &artifacts)?;
+                Ok(true)
             };
-            // `Date.parse` of an unparsable timestamp is NaN, which never compares greater.
-            if let Some(terminal_ms) = parse_date_ms(&terminal_at)
-                && terminal_ms > cutoff
-            {
-                continue;
+            match attempt() {
+                Ok(true) => pruned.push(run_id.clone()),
+                Ok(false) => (),
+                Err(error) => eprintln!("DAG retention failed for {run_id}: {error}"),
             }
-            self.prune_run_artifacts(&checkpoint, &run_id, &artifacts)?;
-            pruned.push(run_id);
         }
         Ok(pruned)
     }
@@ -1597,6 +1616,19 @@ fn assert_safe_segment(value: &str, label: &str) -> Result<(), DagStoreError> {
         return Err(DagStoreError::Message(format!("Invalid {label}")));
     }
     Ok(())
+}
+
+fn checkpoint_expired(checkpoint: &Value, cutoff: i64) -> bool {
+    checkpoint
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| TERMINAL_STATUSES.contains(&status))
+        && checkpoint
+            .get("completedAt")
+            .and_then(Value::as_str)
+            .or_else(|| checkpoint.get("updatedAt").and_then(Value::as_str))
+            .and_then(parse_date_ms)
+            .is_some_and(|at| at <= cutoff)
 }
 
 fn read_optional_string(value: &Value, key: &str) -> Option<String> {

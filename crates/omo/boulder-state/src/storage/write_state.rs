@@ -2,7 +2,9 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
@@ -70,7 +72,73 @@ pub fn write_boulder_state(
         }
     }
 
-    std::fs::write(&path, state_to_write.stringify_pretty()).map_err(write_error(&path))
+    write_state_atomically(&path, state_to_write.stringify_pretty().as_bytes())
+        .map_err(write_error(&path))
+}
+
+fn write_state_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_state_atomically_with(path, bytes, &|temporary, bytes| {
+        std::fs::write(temporary, bytes)
+    })
+}
+
+fn write_state_atomically_with(
+    path: &Path,
+    bytes: &[u8],
+    write_temp: &dyn Fn(&Path, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temporary = unique_temporary_path(path, &file_name);
+    let result = write_temp(&temporary, bytes).and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        match std::fs::remove_file(&temporary) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {}
+        }
+    }
+    result
+}
+
+fn unique_temporary_path(path: &Path, file_name: &str) -> PathBuf {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    let nonce = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!("{file_name}.{}.{nonce}.tmp", std::process::id()))
+}
+
+#[cfg(test)]
+mod atomic_write_tests {
+    use super::write_state_atomically_with;
+    use std::io;
+
+    #[test]
+    fn partial_temp_write_keeps_previous_state_and_removes_temporary_file() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("boulder.json");
+        let previous = b"previous state, unchanged";
+        std::fs::write(&path, previous).expect("seed previous state");
+
+        let error =
+            write_state_atomically_with(&path, b"replacement state", &|temporary, bytes| {
+                std::fs::write(temporary, &bytes[..bytes.len() / 2])?;
+                Err(io::Error::new(io::ErrorKind::StorageFull, "no space left"))
+            })
+            .expect_err("injected partial write must fail");
+
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read(&path).expect("read previous state"), previous);
+        let leftovers: Vec<String> = std::fs::read_dir(directory.path())
+            .expect("read directory")
+            .map(|entry| {
+                entry
+                    .expect("directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(leftovers, ["boulder.json"]);
+    }
 }
 
 fn sync_work_from_mirror(state: &JsObj, mut work: JsObj) -> Option<JsObj> {

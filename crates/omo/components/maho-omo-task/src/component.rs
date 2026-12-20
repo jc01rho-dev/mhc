@@ -692,6 +692,10 @@ impl TaskComponent {
                             }
                             ExtensionEvent::SessionShutdown(shutdown) => {
                                 component.bridge.abort();
+                                // A launch can park during the shutdown wait. Stop the retiring
+                                // parent recovery listener before that wait so only the next
+                                // session revives it.
+                                component.engine.lifecycle.stop_recovery();
                                 let manager = component.engine.manager.clone();
                                 tokio::task::spawn_blocking(move || manager.settle_launches_for_shutdown(std::time::Duration::from_secs(30)))
                                     .await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;

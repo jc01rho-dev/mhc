@@ -286,6 +286,8 @@ struct CachedRunSummary {
     size: u64,
     modified: std::time::SystemTime,
     summary: DagRunSummary,
+    /// When the run's checkpoint leaves retention; `i64::MAX` while it can still run.
+    retain_until: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -379,6 +381,9 @@ struct DagManagerInner {
     settings: DagSettings,
     materialize_skills: Option<DagMaterializeSkills>,
     summary_cache: std::sync::Mutex<HashMap<DagRunId, CachedRunSummary>>,
+    /// The runtime's retention sweep runs once at startup; a run that expires later is reclaimed by
+    /// the first listing that sees it, so disk history and this cache shrink together.
+    expired_observed: std::sync::atomic::AtomicBool,
     state_dir: PathBuf,
     outstanding_stop: std::sync::Mutex<Option<DagOutstandingStopSource>>,
 }
@@ -467,6 +472,7 @@ pub fn create_dag_manager(options: DagManagerOptions) -> DagManager {
             settings,
             materialize_skills: options.materialize_skills,
             summary_cache: std::sync::Mutex::new(HashMap::new()),
+            expired_observed: std::sync::atomic::AtomicBool::new(false),
             state_dir,
             outstanding_stop: std::sync::Mutex::new(None),
         }),
@@ -584,11 +590,17 @@ impl DagManager {
                 .summary_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now_ms = (self.inner.now)();
             let summary = if let Some(cached) = cache.get(&run_id).filter(|cached| {
                 cached.inode == inode
                     && cached.size == metadata.len()
                     && cached.modified == modified
             }) {
+                if cached.retain_until <= now_ms {
+                    self.inner
+                        .expired_observed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
                 cached.summary.clone()
             } else {
                 let Some(record) = self
@@ -610,6 +622,21 @@ impl DagManager {
                     updated_at: record.updated_at,
                     counts: count_nodes(&record.nodes),
                 };
+                let retain_until = if record.status.is_terminal() {
+                    let base = parse_date_ms(record.completed_at.as_deref().unwrap_or(&record.updated_at));
+                    base.saturating_add(
+                        i64::try_from(self.inner.settings.retention_days)
+                            .unwrap_or(i64::MAX)
+                            .saturating_mul(86_400_000),
+                    )
+                } else {
+                    i64::MAX
+                };
+                if retain_until <= now_ms {
+                    self.inner
+                        .expired_observed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
                 cache.insert(
                     run_id.clone(),
                     CachedRunSummary {
@@ -617,6 +644,7 @@ impl DagManager {
                         size: metadata.len(),
                         modified,
                         summary: summary.clone(),
+                        retain_until,
                     },
                 );
                 summary
@@ -627,11 +655,29 @@ impl DagManager {
             }
             summaries.push(summary);
         }
+        if self
+            .inner
+            .expired_observed
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            match self.inner.store.prune_expired(Some((self.inner.now)())) {
+                Ok(pruned) => {
+                    for run_id in pruned {
+                        present.remove(&run_id);
+                    }
+                }
+                Err(error) => utils::logger::log(
+                    "senpi-task DAG retention reclaim on list failed",
+                    Some(&serde_json::json!({ "error": error.to_string() })),
+                ),
+            }
+        }
         self.inner
             .summary_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|run_id, _| present.contains(run_id));
+        summaries.retain(|summary| present.contains(&summary.run_id));
         summaries.sort_by(|a, b| {
             let by_updated = parse_date_ms(&b.updated_at).cmp(&parse_date_ms(&a.updated_at));
             if by_updated != std::cmp::Ordering::Equal {

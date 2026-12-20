@@ -1,6 +1,6 @@
 //! manager/isolation-wiring.ts: the seam between the manager's start/outcome paths and isolation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -84,6 +84,8 @@ pub struct IsolationWiring {
     host_pid: i64,
     settings: IsolationSettings,
     bindings: Mutex<HashMap<String, Binding>>,
+    /// Tasks whose completed child is applying its isolated merge to the parent checkout.
+    applying: Mutex<HashSet<String>>,
 }
 
 pub fn create_isolation_wiring(ports: IsolationWiringPorts) -> IsolationWiring {
@@ -94,6 +96,7 @@ pub fn create_isolation_wiring(ports: IsolationWiringPorts) -> IsolationWiring {
         host_pid: ports.host_pid,
         settings: ports.settings,
         bindings: Mutex::new(HashMap::new()),
+        applying: Mutex::new(HashSet::new()),
     }
 }
 
@@ -187,12 +190,31 @@ impl IsolationWiring {
         let spec = isolation.spec.clone();
         let binding = self.bindings().remove(task_id);
         let reason = (!merge).then_some("child did not complete");
+        // No await between checking the durable cancel, claiming this run and handing off to
+        // merge: a same-run cancel only joins the wait while a later run may cancel on its own.
+        let claim_apply = || -> bool {
+            let Ok(Some(fresh)) = self.store.load(task_id) else {
+                return false;
+            };
+            if !crate::manager::launch_fence::owns_run(
+                &crate::manager::launch_fence::launch_run_of(&record),
+                Some(&fresh),
+            ) || fresh.cancel_requested.is_some()
+            {
+                return false;
+            }
+            self.applying
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(task_id.to_string());
+            true
+        };
         let result = settle_isolation(&SettleIsolationInput {
             runtime,
             state_dir: self.store.state_dir(),
             task_id,
             isolation: &spec,
-            merge,
+            claim_apply: merge.then_some(&claim_apply as &dyn Fn() -> bool),
             reason,
             baseline: binding.as_ref().map(|binding| &binding.baseline),
             handle: binding.as_ref().map(|binding| &binding.handle),
@@ -215,6 +237,22 @@ impl IsolationWiring {
                 Some(&serde_json::json!({ "taskId": task_id, "error": error.to_string() })),
             );
         }
+    }
+
+    /// Whether this task's isolated merge has been claimed and may be changing the parent.
+    pub fn applying(&self, task_id: &str) -> bool {
+        self.applying
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(task_id)
+    }
+
+    /// The merge/terminal path finished (or failed); a later cancellation walks the ordinary path.
+    pub fn release_apply(&self, task_id: &str) {
+        self.applying
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(task_id);
     }
 
     /// The state dir the manager wires the artifacts through.

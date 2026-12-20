@@ -409,6 +409,10 @@ pub fn native_child_settings(
         serde_json::Value::Bool(retry.model_fallback),
     );
     retry_block.insert("fallbackChains".into(), serde_json::json!(retry.chains));
+    // A chained child hops past a `400 unknown provider` to its next designated model (#10832).
+    if retry.model_config_fallback {
+        retry_block.insert("modelConfigFallback".into(), serde_json::Value::Bool(true));
+    }
     // `maxRetries` and `baseDelayMs` are INDEPENDENT optionals: each is written only when the child
     // set it, and `Some(0)` is preserved (0 is a real budget, not "absent").
     if let Some(max_retries) = retry.max_retries {

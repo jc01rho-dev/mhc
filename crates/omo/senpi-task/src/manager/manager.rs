@@ -2232,6 +2232,25 @@ impl TaskManager {
         reason: Option<&str>,
         options: CancelOptions,
     ) -> Result<CancelOutcome, SteeringError> {
+        // Once merge can change the checkout, join that run. Steering again after the wait could
+        // stop a newer run (926a044c49).
+        if let Some(task_id) = self.inner.resolve_cancel_id(id_or_name)
+            && let Some(record) = self.inner.try_load(&task_id)
+            && self.inner.isolation.applying(&task_id)
+            && options
+                .expected_run_epoch
+                .is_none_or(|expected| record.notification.run_epoch == expected)
+        {
+            let status = match self.wait_for(&task_id, None, None) {
+                Ok(terminal) => terminal.status,
+                Err(_) => record.status,
+            };
+            return Ok(CancelOutcome::Noop {
+                task_id: task_id.clone(),
+                status,
+                reason: format!("Task {task_id} had already started merging isolated changes."),
+            });
+        }
         // Only isolated live runs need settlement after cancellation releases handle ownership.
         let armed = self
             .inner
@@ -5685,6 +5704,7 @@ impl Inner {
     }
 
     fn settle_waiters(&self, task_id: &str) {
+        self.isolation.release_apply(task_id);
         let Some(record) = self.try_load(task_id) else {
             return;
         };

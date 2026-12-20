@@ -5,6 +5,9 @@ use maho_omo_start_work_continuation::agent_end_eligibility::read_agent_end_outc
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+use ulw_loop_core::paths::{UlwLoopScope, normalize_ulw_loop_session_id};
+use ulw_loop_core::steering::parse_ulw_loop_steering_directive;
+use ulw_loop_core::steering_batch::steer_ulw_loop_batch;
 
 pub const STEERING_REMINDER: &str = "<omo-senpi-ulw-loop>\nAn active ulw-loop run is present in this working directory.\nBefore continuing, inspect `mhc ulw-loop status --json` and use the existing .omo/ulw-loop ledger as the source of truth.\nContinue the current ulw-loop story with evidence-bound execution; do not start unrelated work until the active run is complete or checkpointed.\n</omo-senpi-ulw-loop>";
 pub const CONTINUATION_PROMPT: &str = "Continue the active ulw-loop run.\nRun `mhc ulw-loop status --json` in this session cwd, inspect the active incomplete goals, and keep working until the run is complete or safely checkpointed.";
@@ -357,6 +360,26 @@ impl Extension for UlwLoopComponent {
                     if input.source == InputSource::Extension {
                         return Ok(EventResult::Input(InputEventResult::Continue));
                     }
+                    let directive = parse_ulw_loop_steering_directive(&input.text);
+                    let steering_note = if let Some(mut proposal) = directive {
+                        proposal.source = "user_prompt_submit".into();
+                        match normalize_ulw_loop_session_id(Some(ctx.session_manager.session_id())) {
+                            Some(id) => {
+                                let cwd = ctx.cwd.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    steer_ulw_loop_batch(&cwd, &[proposal], Some(&UlwLoopScope::new(id)))
+                                }).await {
+                                    Ok(Ok(result)) if result.accepted => Some("<omo-senpi-ulw-loop>\nSteering directive applied to the ulw-loop plan.\n</omo-senpi-ulw-loop>".to_string()),
+                                    Ok(Ok(result)) => Some(format!("<omo-senpi-ulw-loop>\nSteering directive not applied ({}). The plan is unchanged.\n</omo-senpi-ulw-loop>", result.rejected_reasons.join("; "))),
+                                    Ok(Err(error)) => Some(format!("<omo-senpi-ulw-loop>\nSteering directive not applied ({}). The plan is unchanged.\n</omo-senpi-ulw-loop>", error.message)),
+                                    Err(error) => Some(format!("<omo-senpi-ulw-loop>\nSteering directive not applied ({error}). The plan is unchanged.\n</omo-senpi-ulw-loop>")),
+                                }
+                            }
+                            None => Some("<omo-senpi-ulw-loop>\nSteering directive not applied: session id unavailable.\n</omo-senpi-ulw-loop>".to_string()),
+                        }
+                    } else {
+                        None
+                    };
                     *state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = State::default();
@@ -378,10 +401,16 @@ impl Extension for UlwLoopComponent {
                         crate::footer_status::sync_shared(&footer, ctx, active);
                         if active {
                             return Ok(EventResult::Input(InputEventResult::Transform {
-                                text: format!("{}\n\n{STEERING_REMINDER}", input.text),
+                                text: format!("{}{}\n\n{STEERING_REMINDER}", input.text, steering_note.as_ref().map(|note| format!("\n\n{note}")).unwrap_or_default()),
                                 images: input.images.clone(),
                             }));
                         }
+                    }
+                    if let Some(note) = steering_note {
+                        return Ok(EventResult::Input(InputEventResult::Transform {
+                            text: format!("{}\n\n{note}", input.text),
+                            images: input.images.clone(),
+                        }));
                     }
                     Ok(EventResult::Input(InputEventResult::Continue))
                 })
