@@ -119,7 +119,19 @@ pub fn truncate_to_last_complete_line(
     cause: SessionRecoveryCause,
 ) -> std::io::Result<Option<SessionRecovery>> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    let size = file.metadata()?.len();
+    let metadata = file.metadata()?;
+    let size = metadata.len();
+    // A multiply linked transcript is never cut: the writer at its other name may still be appending (senpi#8656).
+    // PLATFORM-DIVERGENCE(senpi session-write-recovery.ts): the link count is read on Unix only.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(std::io::Error::other(
+                "Cannot repair a multiply linked session; reopen it with a single link",
+            ));
+        }
+    }
     let mut chunk = vec![0u8; SCAN_CHUNK_BYTES.min(size) as usize];
     let mut tail: Vec<u8> = Vec::new();
     let mut end = size;
@@ -246,6 +258,22 @@ mod tests {
             std::fs::read_to_string(&saved[0]).expect("backup"),
             "{\"b\":"
         );
+    }
+
+    // senpi#8656: the other name's writer may still be appending, so a multiply linked tail is never cut.
+    #[cfg(unix)]
+    #[test]
+    fn a_multiply_linked_torn_tail_is_refused_and_left_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(&path, "{\"a\":1}\n{\"b\":").expect("write");
+        std::fs::hard_link(&path, dir.path().join("alias.jsonl")).expect("link");
+        assert!(truncate_to_last_complete_line(&path, SessionRecoveryCause::DiskFull).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "{\"a\":1}\n{\"b\":"
+        );
+        assert!(backups(dir.path()).is_empty());
     }
 
     #[test]
