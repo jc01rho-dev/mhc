@@ -7787,7 +7787,7 @@ mod compaction_reply_language_tests {
             summary_note(&context.messages),
             Some(json!({"userLanguage": "Korean", "userLanguageRequested": false}))
         );
-        let converted = crate::messages::convert_to_llm(&context.messages);
+        let converted = crate::messages::convert_to_llm(context.messages.clone());
         let note = crate::user_language::reply_language_note("Korean", false);
         let noted = converted.iter().filter(|message| {
             message["content"].as_array().is_some_and(|blocks| {
