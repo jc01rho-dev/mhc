@@ -17,6 +17,8 @@ use super::outcome::{
 use super::{RemoteAddress, RemoteSendOptions, RemoteThreadPort, remote_failure};
 use crate::thread::adapter::BoxFuture;
 use crate::thread::address::device::{AccountDevice, AccountDevices, resolve_account_device};
+use crate::thread::contracts_create_params::{THREAD_MESSAGE_MAX_BYTES, oversized_message_failure};
+use crate::thread::control::operations::error_json;
 use crate::thread::types::GatewayDeliveryMode;
 
 pub struct DeviceServicePort {
@@ -179,6 +181,9 @@ async fn send(
             "Fix the arguments and call again.",
             None,
         );
+    }
+    if message.len() > THREAD_MESSAGE_MAX_BYTES {
+        return error_json(oversized_message_failure("message", message.len()));
     }
     if options.collapse_key.is_some() {
         return remote_failure(
