@@ -140,6 +140,19 @@ pub struct IdentityReconcileOptions {
     /// Returns at once when the last pass left every run directory reconciled and no run directory
     /// was added or removed since.
     pub skip_unchanged: bool,
+    /// How a pass that starts the shared flight meets a held reflection-scheduler lock.
+    pub on_scheduler_contention: SchedulerContention,
+}
+/// How one reconcile pass meets a held reflection-scheduler lock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SchedulerContention {
+    /// Skips what the lock guards, so a pass on a turn's budget never waits on another holder.
+    #[default]
+    Defer,
+    /// Takes the lock's bounded wait instead, for a pass that runs beside the turn and would otherwise
+    /// lose to the turn's own short reservation reads (omo #12355). A waiting pass is not deferred, so
+    /// it also observes a live run up to its deadline (upstream's default `waitPolicy: "deadline"`).
+    Wait,
 }
 type RunsStamp = Vec<Option<std::time::SystemTime>>;
 type ReconcileOutcome = Result<Vec<(String, String)>, String>;
@@ -335,7 +348,17 @@ impl MemoryIdentityRuntime {
                         slot: &self.reconciliation,
                         id,
                     };
-                    let outcome = self.drive_reconcile(now, recovery, launch, signal).await;
+                    // The caller that opens a flight decides how it meets a held scheduler lock; a
+                    // joiner shares it.
+                    let outcome = self
+                        .drive_reconcile(
+                            now,
+                            recovery,
+                            launch,
+                            signal,
+                            options.on_scheduler_contention,
+                        )
+                        .await;
                     drop(_clear);
                     let _ = publish.send(Some(outcome.clone()));
                     // The flight's owner reports what the pass did: a failure is not masked by its abort.
@@ -416,6 +439,7 @@ impl MemoryIdentityRuntime {
         recovery: &dyn crate::worker::run_reconciliation::ReflectionRecoveryPort,
         launch: &dyn Fn(&memory_core::reflection::ReservedRun),
         signal: Option<&maho_ext_api::AbortSignal>,
+        contention: SchedulerContention,
     ) -> Result<Vec<(String, String)>, String> {
         let stamp = self.runs_stamp()?;
         // A pass that does not settle clears the latch.
@@ -428,7 +452,14 @@ impl MemoryIdentityRuntime {
             unsettled_runs.set(Some(state.unsettled_runs));
         };
         let outcome = self
-            .drive_reconcile_pass(now, recovery, launch, signal, &on_pass_complete)
+            .drive_reconcile_pass(
+                now,
+                recovery,
+                launch,
+                signal,
+                contention == SchedulerContention::Defer,
+                &on_pass_complete,
+            )
             .await;
         // A reservation another process took and then died holding changes no run directory, so a
         // pass that ends with one held never latches.
@@ -450,6 +481,7 @@ impl MemoryIdentityRuntime {
         recovery: &dyn crate::worker::run_reconciliation::ReflectionRecoveryPort,
         launch: &dyn Fn(&memory_core::reflection::ReservedRun),
         signal: Option<&maho_ext_api::AbortSignal>,
+        defer_on_scheduler_contention: bool,
         on_pass_complete: &dyn Fn(crate::worker::run_reconciliation::ReconcilePassState),
     ) -> Result<Vec<(String, String)>, String> {
         let identity = as_memory_identity(&self.identity);
@@ -464,7 +496,7 @@ impl MemoryIdentityRuntime {
             },
             recovery,
             None,
-            true,
+            defer_on_scheduler_contention,
             signal,
             Some(on_pass_complete),
         )
@@ -767,6 +799,7 @@ mod tests {
 
     const SKIP_UNCHANGED: IdentityReconcileOptions = IdentityReconcileOptions {
         skip_unchanged: true,
+        on_scheduler_contention: SchedulerContention::Defer,
     };
 
     #[tokio::test]
