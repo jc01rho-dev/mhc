@@ -44,6 +44,8 @@ type SharedRegistrations =
     Arc<std::sync::Mutex<super::kernel_registration::SessionKernelRegistrations>>;
 type RawJavaScriptSlot =
     Arc<std::sync::Mutex<Option<Arc<crate::kernels::js::context_manager::JavaScriptKernel>>>>;
+/// The selected model's environment once a model switch set it; `None` keeps the session-start values.
+type ModelEnvironmentOverlay = Arc<std::sync::Mutex<Option<SessionEnvironment>>>;
 
 pub struct CodemodeSessionManager {
     registrations: SharedRegistrations,
@@ -54,6 +56,8 @@ pub struct CodemodeSessionManager {
     javascript: tokio::sync::Mutex<Option<Arc<dyn EvalKernel>>>,
     /// The JS kernel process currently backing `javascript`; empty while it is parked.
     javascript_raw: RawJavaScriptSlot,
+    /// senpi#8614: read when a kernel launches, so a lazy kernel starts with the selected model.
+    model_env: ModelEnvironmentOverlay,
     disposed: Arc<AtomicBool>,
     environments: Arc<crate::environments::js_environments::JsEnvironments>,
     javascript_shutdown: maho_ai::utils::abort::AbortController,
@@ -234,6 +238,7 @@ impl CodemodeSessionManager {
             bridge,
             javascript: tokio::sync::Mutex::new(None),
             javascript_raw: Arc::new(std::sync::Mutex::new(None)),
+            model_env: Arc::new(std::sync::Mutex::new(None)),
             disposed: Arc::new(AtomicBool::new(false)),
             environments,
             javascript_shutdown: maho_ai::utils::abort::AbortController::new(),
@@ -241,6 +246,12 @@ impl CodemodeSessionManager {
             contexts,
             session_context,
         })
+    }
+
+    /// Replaces the model keys (`PI_PROVIDER`, `PI_MODEL`, `PI_REASONING_LEVEL`) a kernel started
+    /// from now on sees with `model_env`. A kernel that is already running keeps its bindings.
+    pub fn set_model_environment(&self, model_env: SessionEnvironment) {
+        *self.model_env.lock().expect("model environment") = Some(model_env);
     }
 
     /// The bridge HTTP server's `(port, token)` when it runs; `None` until something asked for it.
@@ -361,6 +372,7 @@ impl CodemodeSessionManager {
             settings: self.options.settings.clone(),
             list_tools: self.options.list_tools.clone(),
             session_env: self.options.session_env.clone(),
+            model_env: self.model_env.clone(),
             // The JS kernel reads only local roots and the artifacts dir from its connection; host
             // calls travel over the kernel's own pipe, never the bridge HTTP server (senpi#8110).
             // Same valid placeholder as `JavaScriptKernel::start`.
@@ -474,12 +486,27 @@ struct JavaScriptLauncher {
     settings: CodemodeSettings,
     list_tools: Option<crate::bridges::schema_bridge::EvalToolCatalog>,
     session_env: Option<SessionEnvironment>,
+    model_env: ModelEnvironmentOverlay,
     port: u16,
     token: String,
     shutdown: maho_ai::utils::abort::AbortController,
 }
 
 impl JavaScriptLauncher {
+    /// The session-start environment with the selected model's keys in place of the original ones.
+    fn kernel_session_env(&self) -> Option<SessionEnvironment> {
+        let model_env = self.model_env.lock().expect("model environment").clone();
+        self.session_env.clone().map(|mut env| {
+            if let Some(model_env) = model_env {
+                for key in crate::kernels::session_env::MODEL_ENVIRONMENT_KEYS {
+                    env.remove(key);
+                }
+                env.extend(model_env);
+            }
+            env
+        })
+    }
+
     async fn start(
         &self,
     ) -> Result<Arc<crate::kernels::js::context_manager::JavaScriptKernel>, String> {
@@ -523,7 +550,7 @@ impl JavaScriptLauncher {
                     } else {
                         1
                     },
-                    session_env: self.session_env.clone(),
+                    session_env: self.kernel_session_env(),
                     connection: BridgeConnectionConfig {
                         port: self.port,
                         token: self.token.clone(),
@@ -543,5 +570,97 @@ impl JavaScriptLauncher {
             .await
             .map_err(|error| error.to_string())?,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool::types::EvalKernelRunInput;
+    use std::time::Duration;
+
+    struct Executor;
+    impl OutputExecuteTool for Executor {
+        fn execute_tool<'a>(
+            &'a self,
+            _: &'a str,
+            _: serde_json::Value,
+            _: ExecuteToolOptions,
+        ) -> maho_ext_api::ExecuteToolFuture<'a> {
+            Box::pin(async { Ok(maho_ext_api::AgentToolResult::text("ok")) })
+        }
+    }
+
+    async fn model_keys(
+        kernel: &crate::kernels::js::context_manager::JavaScriptKernel,
+        cell_id: &str,
+    ) -> serde_json::Value {
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            kernel.run_eval(EvalKernelRunInput {
+                cell_id: cell_id.into(),
+                code: "[process.env.PI_PROVIDER, process.env.PI_MODEL, process.env.PI_REASONING_LEVEL, process.env.PI_SESSION_ID].map(String).join('|')".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("bounded")
+        .expect("cell");
+        assert_eq!(result["ok"], true, "{result}");
+        result["valueRepr"].clone()
+    }
+
+    // senpi#8614: a provider-only switch before the first cell reaches the lazily started kernel,
+    // and a later switch leaves the running kernel's bindings alone.
+    #[tokio::test]
+    async fn lazy_kernel_starts_with_the_selected_model_and_a_running_kernel_keeps_its_bindings() {
+        let root = tempfile::tempdir().expect("root");
+        let manager = tokio::time::timeout(
+            Duration::from_secs(15),
+            CodemodeSessionManager::start(CreateCodemodeSessionManagerOptions {
+                session_id: "lazy-model".into(),
+                cwd: root.path().into(),
+                settings: Default::default(),
+                local_roots: None,
+                artifacts_dir: Some(root.path().into()),
+                session_env: Some(HashMap::from([
+                    ("PI_SESSION_ID".into(), "lazy-model".into()),
+                    ("PI_PROVIDER".into(), "alpha".into()),
+                    ("PI_MODEL".into(), "initial".into()),
+                    ("PI_REASONING_LEVEL".into(), "high".into()),
+                ])),
+                executor: Arc::new(Executor),
+                list_tools: None,
+                complete: Arc::new(|_| Box::pin(async { Ok(json!({})) })),
+            }),
+        )
+        .await
+        .expect("bounded")
+        .expect("session");
+        manager.set_model_environment(crate::kernels::session_env::model_environment_from(
+            Some(("beta", "next")),
+            Some("high"),
+        ));
+        manager.set_model_environment(crate::kernels::session_env::model_environment_from(
+            Some(("gamma", "next")),
+            None,
+        ));
+        let kernel = tokio::time::timeout(Duration::from_secs(15), manager.get_javascript_kernel())
+            .await
+            .expect("bounded")
+            .expect("js kernel");
+        let started = model_keys(&kernel, "lazy-start").await;
+        manager.set_model_environment(crate::kernels::session_env::model_environment_from(
+            Some(("delta", "last")),
+            Some("low"),
+        ));
+        let warm = model_keys(&kernel, "warm").await;
+        tokio::time::timeout(Duration::from_secs(15), manager.dispose())
+            .await
+            .expect("bounded")
+            .expect("dispose");
+
+        assert_eq!(started, json!("\"gamma|next|undefined|lazy-model\""));
+        assert_eq!(warm, started);
     }
 }

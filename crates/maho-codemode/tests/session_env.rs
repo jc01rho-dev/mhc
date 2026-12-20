@@ -1,5 +1,8 @@
 //! senpi session-env.test.ts (pin 903b8336): the session environment contract shared with the bash tool.
 use maho_codemode::kernels::session_env::*;
+use maho_ext_api::{Model, ThinkingLevel, ToolContext, ToolSessionManager};
+use serde_json::json;
+use std::path::Path;
 
 fn full_source() -> SessionEnvironmentSource<'static> {
     SessionEnvironmentSource {
@@ -18,6 +21,114 @@ fn env(pairs: &[(&str, &str)]) -> SessionEnvironment {
         .iter()
         .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
         .collect()
+}
+
+struct Context {
+    model: Option<Model>,
+    thinking_level: Option<ThinkingLevel>,
+}
+impl ToolSessionManager for Context {
+    fn session_id(&self) -> &str {
+        "session-77"
+    }
+    fn session_file(&self) -> Option<&Path> {
+        None
+    }
+}
+impl ToolContext for Context {
+    fn cwd(&self) -> &Path {
+        Path::new("/w")
+    }
+    fn model(&self) -> Option<&Model> {
+        self.model.as_ref()
+    }
+    fn thinking_level(&self) -> Option<ThinkingLevel> {
+        self.thinking_level
+    }
+    fn session_manager(&self) -> &dyn ToolSessionManager {
+        self
+    }
+    fn goal_store_file(&self) -> Option<&Path> {
+        None
+    }
+}
+
+fn model(provider: &str, id: &str) -> Model {
+    serde_json::from_value(json!({"id":id,"name":id,"provider":provider,"api":"openai-responses","baseUrl":"http://localhost","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":4096,"maxTokens":100})).unwrap()
+}
+
+#[test]
+fn model_environment_carries_the_model_and_level_keys_of_the_session_environment() {
+    let model_env = model_environment_from(Some(("fake-provider", "fake-model")), Some("high"));
+    assert_eq!(
+        model_env,
+        env(&[
+            ("PI_PROVIDER", "fake-provider"),
+            ("PI_MODEL", "fake-model"),
+            ("PI_REASONING_LEVEL", "high"),
+        ])
+    );
+    let session = session_environment_from(&full_source());
+    for key in MODEL_ENVIRONMENT_KEYS {
+        assert_eq!(model_env.get(key), session.get(key), "{key}");
+    }
+}
+
+#[test]
+fn provider_only_switch_without_a_level_drops_the_reasoning_level() {
+    let expected = env(&[("PI_PROVIDER", "delta"), ("PI_MODEL", "last")]);
+    assert_eq!(
+        model_environment_from(Some(("delta", "last")), None),
+        expected
+    );
+    assert_eq!(
+        model_environment_from(Some(("delta", "last")), Some("")),
+        expected
+    );
+    assert_eq!(
+        model_environment_from(None, None),
+        SessionEnvironment::new()
+    );
+}
+
+#[test]
+fn model_environment_from_context_reads_the_live_model_and_level() {
+    let switched = Context {
+        model: Some(model("gamma", "last")),
+        thinking_level: Some(ThinkingLevel::Low),
+    };
+    assert_eq!(
+        model_environment_from_context(&switched),
+        env(&[
+            ("PI_PROVIDER", "gamma"),
+            ("PI_MODEL", "last"),
+            ("PI_REASONING_LEVEL", "low"),
+        ])
+    );
+    let session = session_environment_from_context(&switched);
+    for key in MODEL_ENVIRONMENT_KEYS {
+        assert_eq!(
+            model_environment_from_context(&switched).get(key),
+            session.get(key),
+            "{key}"
+        );
+    }
+    let provider_only = Context {
+        model: Some(model("delta", "last")),
+        thinking_level: None,
+    };
+    assert_eq!(
+        model_environment_from_context(&provider_only),
+        env(&[("PI_PROVIDER", "delta"), ("PI_MODEL", "last")])
+    );
+    let no_model = Context {
+        model: None,
+        thinking_level: None,
+    };
+    assert_eq!(
+        model_environment_from_context(&no_model),
+        SessionEnvironment::new()
+    );
 }
 
 #[test]

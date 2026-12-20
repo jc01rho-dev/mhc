@@ -19,6 +19,8 @@ pub struct PendingJavaScriptRun {
     pub settled_by_worker: bool,
     /// senpi#8167 `loadedPath`: the `%load` path this cell runs.
     pub loaded_path: Option<String>,
+    /// senpi#8614 `modelEnv`: the requesting model's environment, sent with the run message.
+    pub model_env: Option<crate::kernels::session_env::SessionEnvironment>,
     settlement: tokio::sync::watch::Sender<Option<Result<Value, String>>>,
 }
 
@@ -69,6 +71,14 @@ impl JavaScriptRunQueue {
             run.loaded_path = loaded_path;
         }
     }
+    pub fn set_last_model_env(
+        &mut self,
+        model_env: Option<crate::kernels::session_env::SessionEnvironment>,
+    ) {
+        if let Some(run) = self.queue.back_mut() {
+            run.model_env = model_env;
+        }
+    }
 
     pub fn enqueue(
         &mut self,
@@ -99,6 +109,7 @@ impl JavaScriptRunQueue {
             interrupt_ack: None,
             settled_by_worker: false,
             loaded_path: None,
+            model_env: None,
             settlement,
         });
         receiver

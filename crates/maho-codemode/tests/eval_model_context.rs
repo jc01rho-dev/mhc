@@ -1,5 +1,5 @@
 use maho_codemode::{
-    kernels::js::context_manager::JavaScriptKernel,
+    kernels::{js::context_manager::JavaScriptKernel, session_env::model_environment_from},
     tool::{
         detached_cell_manager::EvalDetachedCellManager, eval_tool::create_eval_tool,
         eval_tool_options::*, image_resize::*, types::*,
@@ -141,4 +141,64 @@ async fn callable_eval_uses_each_invocations_model_for_display_images() {
         });
         assert_eq!(image, Some(expected), "{result:?}");
     }
+}
+
+/// senpi#8614 extension-session-env.test.ts "keeps js bindings but refreshes the model environment on each
+/// call": one warm kernel started on `alpha/initial/high` sees each cell's own model environment, a
+/// provider-only switch drops the level, and a cell without one keeps the previous values.
+#[tokio::test]
+async fn kernel_refreshes_model_env_per_cell() {
+    let kernel = JavaScriptKernel::start(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        "model-env",
+        4,
+        Some(model_environment_from(
+            Some(("alpha", "initial")),
+            Some("high"),
+        )),
+    )
+    .await
+    .unwrap();
+    let mut reprs = Vec::new();
+    for (cell_id, model_env) in [
+        (
+            "first",
+            Some(model_environment_from(Some(("beta", "next")), None)),
+        ),
+        (
+            "warm",
+            Some(model_environment_from(Some(("gamma", "last")), Some("low"))),
+        ),
+        (
+            "provider-only",
+            Some(model_environment_from(Some(("delta", "last")), None)),
+        ),
+        ("unchanged", None),
+    ] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            kernel.run_eval(EvalKernelRunInput {
+                model_env,
+                cell_id: cell_id.into(),
+                code: "[process.env.PI_PROVIDER, process.env.PI_MODEL, process.env.PI_REASONING_LEVEL].map(String).join('|')".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+        reprs.push(result.map(|result| result.map(|value| value["valueRepr"].clone())));
+    }
+    kernel.close().await.unwrap();
+    let reprs: Vec<_> = reprs
+        .into_iter()
+        .map(|repr| repr.expect("bounded").expect("cell"))
+        .collect();
+    assert_eq!(
+        reprs,
+        [
+            "\"beta|next|undefined\"",
+            "\"gamma|last|low\"",
+            "\"delta|last|undefined\"",
+            "\"delta|last|undefined\"",
+        ]
+    );
 }

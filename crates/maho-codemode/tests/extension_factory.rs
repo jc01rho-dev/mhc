@@ -784,6 +784,116 @@ async fn completion_context_refreshes_for_same_model_id_without_reinstalling_eva
         expected_languages.len()
     );
 }
+#[tokio::test]
+async fn lazy_kernel_starts_with_the_latest_provider_after_provider_only_switches() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join(".omo")).unwrap();
+    std::fs::write(
+        root.path().join(".omo/codemode.json"),
+        r#"{"languages":{"js":true}}"#,
+    )
+    .unwrap();
+    let host = Arc::new(Host::default());
+    let runtime = ExtensionRuntime::default();
+    runtime.bind(host.clone());
+    runtime.bind_session_actions(host.clone());
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("codemode", root.path().into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        runtime,
+    );
+    maho_codemode::register(
+        &mut api,
+        maho_codemode::CodemodeExtensionOptions {
+            image_sdk: Arc::new(Images),
+            complete: Arc::new(|_, _| Box::pin(async { panic!("unexpected completion") })),
+            home_dir: root.path().into(),
+            environment: Default::default(),
+            js_runtime: maho_codemode::tool::types::EvalRuntimeInfo {
+                name: "bun".into(),
+                version: "1.4.0".into(),
+                path: None,
+                isolation: None,
+            },
+            env_passthrough: None,
+            kernel_shell_windows: None,
+            kernel_shell_is_file: None,
+        },
+    )
+    .unwrap();
+    let mut ctx = context(root.path());
+    let model: Model = serde_json::from_value(serde_json::json!({"id":"next","name":"next","provider":"alpha","api":"openai-responses","baseUrl":"http://localhost","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":4096,"maxTokens":100})).unwrap();
+    ctx.model = Some(model);
+    let mut start = ExtensionEvent::SessionStart(SessionStartEvent {
+        sizes_only: false,
+        reason: SessionReason::Startup,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        (api.registered.handlers[&EventKind::SessionStart][0])(&mut start, &ctx),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for provider in ["beta", "gamma"] {
+        let previous_model = ctx.model.clone();
+        ctx.model.as_mut().unwrap().provider = provider.into();
+        let mut selected = ExtensionEvent::ModelSelect(ModelSelectEvent {
+            model: ctx.model.clone().unwrap(),
+            previous_model,
+            source: ModelSelectSource::Set,
+            system_prompt: String::new(),
+            system_prompt_options: Default::default(),
+        });
+        (api.registered.handlers[&EventKind::ModelSelect][0])(&mut selected, &ctx)
+            .await
+            .unwrap();
+    }
+    let execute = host.tools.lock().unwrap()[0].definition.execute.clone();
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        execute(maho_tools::definition::ToolCall {
+            id: "lazy-model-env",
+            params: serde_json::json!({"language":"js","code":"JSON.stringify({provider:process.env.PI_PROVIDER,model:process.env.PI_MODEL})","summary":"lazy start environment","on_timeout":"error"}),
+            signal: Default::default(),
+            on_update: None,
+            context: Some(&ctx),
+        }),
+    )
+    .await;
+    let mut shutdown = ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+        closed: false,
+        reason: SessionReason::Quit,
+        target_session_file: None,
+        signal: None,
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        (api.registered.handlers[&EventKind::SessionShutdown][0])(&mut shutdown, &ctx),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let result = run.unwrap().unwrap();
+    assert_ne!(
+        result.details.as_ref().unwrap()["isError"],
+        true,
+        "{result:?}"
+    );
+    let output: String = serde_json::from_str(
+        result.details.as_ref().unwrap()["cells"][0]["output"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let seen: JsonValue = serde_json::from_str(&output).unwrap();
+    assert_eq!(seen["provider"], "gamma");
+    assert_eq!(seen["model"], "next");
+}
 impl ExtensionSessionActions for Host {
     fn set_session_name(&self, _: &str) -> Result<(), ExtensionFailure> {
         Ok(())
