@@ -20309,6 +20309,63 @@ async fn abort_retry_cancels_backoff_before_another_request() {
     ));
 }
 
+/// senpi 3c42a45228 (#8984): a retryable provider failure keeps the lifecycle running during retry
+/// backoff, and cancelling the retry before it starts settles the run as a provider failure.
+#[tokio::test]
+async fn cancelled_retry_keeps_lifecycle_running_during_backoff_and_settles_as_provider_error() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("overloaded_error".to_owned()),
+            ..Default::default()
+        },
+    );
+    let session = retry_session(vec![failed], 2);
+    session.with_settings_manager_mut(|manager| {
+        manager
+            .set(
+                crate::settings_manager::SettingsScope::Global,
+                &serde_json::from_value(serde_json::json!({
+                    "retry": {
+                        "enabled": true,
+                        "maxRetries": 2,
+                        "baseDelayMs": 60_000,
+                        "modelFallback": false
+                    }
+                }))
+                .expect("settings"),
+            )
+            .expect("save settings");
+    });
+    let cancelling = session.clone();
+    let backoff_snapshot: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+    let captured = backoff_snapshot.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::AutoRetryStart { .. }) {
+            *lock(&captured) = Some(cancelling.lifecycle_snapshot());
+            cancelling.abort_retry();
+        }
+    }));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("input", Default::default()),
+    )
+    .await
+    .expect("bounded prompt")
+    .expect("prompt");
+
+    let during_backoff = lock(&backoff_snapshot)
+        .clone()
+        .expect("retry backoff observed");
+    assert_eq!(during_backoff["state"], "running");
+    assert!(during_backoff.get("failure").is_none());
+
+    let settled = session.lifecycle_snapshot();
+    assert_eq!(settled["state"], "failed");
+    assert_eq!(settled["failure"]["reason"], "provider_error");
+}
+
 #[tokio::test]
 async fn model_switch_persists_only_after_admission() {
     let session = keyed_test_session();

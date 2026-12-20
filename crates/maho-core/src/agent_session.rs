@@ -6430,7 +6430,9 @@ impl AgentSession {
                 self.emit(AgentSessionEvent::ContinuationError { error_message });
             }
 
-            lock(&self.lifecycle).run_active = false;
+            if !boundary.will_retry {
+                lock(&self.lifecycle).run_active = false;
+            }
             lock(&self.lifecycle_activity).clear();
             self.hold_lifecycle_for_tool_call_work();
             let last = boundary
@@ -6445,10 +6447,27 @@ impl AgentSession {
             } else {
                 "completed"
             };
-            if lock(&self.lifecycle_turn_facts).is_none() {
-                *lock(&self.lifecycle_turn_facts) = Some(
-                    json!({"endedBy":ended_by,"willRetry":boundary.will_retry,"expectations":[]}),
-                );
+            {
+                let mut facts = lock(&self.lifecycle_turn_facts);
+                match facts.as_mut() {
+                    None => {
+                        *facts = Some(
+                            json!({"endedBy":ended_by,"willRetry":boundary.will_retry,"expectations":[]}),
+                        );
+                    }
+                    Some(existing)
+                        if boundary.will_retry
+                            && ended_by == "provider-error"
+                            && existing["willRetry"] == true =>
+                    {
+                        // senpi 3c42a45228: turn_end_liveness keeps endedBy="unknown-abort" on the
+                        // wire while willRetry is true; record the underlying provider-error
+                        // locally so a cancelled or failed retry settles as provider_error once
+                        // the run ends.
+                        existing["endedBy"] = json!("provider-error");
+                    }
+                    Some(_) => {}
+                }
             }
             if !boundary.will_retry {
                 self.clear_tool_barrier();
@@ -22757,6 +22776,19 @@ impl AgentSession {
             return;
         }
         self.agent_run_active.store(false, Ordering::SeqCst);
+        let ended_lifecycle_run = {
+            let mut ledger = lock(&self.lifecycle);
+            if ledger.run_active {
+                ledger.run_active = false;
+                true
+            } else {
+                false
+            }
+        };
+        if ended_lifecycle_run {
+            self.clear_tool_barrier();
+            self.refresh_lifecycle();
+        }
         let generation = self.user_abort_generation.load(Ordering::SeqCst);
         let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
         let epoch = self.settlement_epoch.fetch_add(1, Ordering::SeqCst) + 1;
