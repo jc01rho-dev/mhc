@@ -1366,6 +1366,7 @@ fn sdk(
             caller_reply_targets: Arc::new(Vec::new),
             caller_reply_senders: Arc::new(Vec::new),
             installed_engine_version: None,
+            on_unexpected: None,
         })
     });
     let sdk = maho_omo_gateway::thread::sdk::ThreadSdk::new(
@@ -1513,4 +1514,157 @@ fn without_a_thread_surface_the_sdk_changes_this_devices_store_only() {
         "{to_itself}"
     );
     assert_eq!(opener_of(store.as_ref(), REVIEWER).as_deref(), Some(OPENER));
+}
+
+/// A host whose every listing fails with `error`, as a dial the rpc client refused or a failure no rule expected.
+struct FailingHost(String);
+
+struct NoSessionPort;
+
+impl maho_omo_gateway::thread::host_view::SessionCommandPort for NoSessionPort {
+    fn send(&self, _command: Value) -> BoxFuture<Result<Value, String>> {
+        Box::pin(async { Err("unused".to_owned()) })
+    }
+}
+
+impl ThreadHost for FailingHost {
+    fn list_view(
+        &self,
+    ) -> BoxFuture<Result<maho_omo_gateway::thread::host_view::ThreadHostView, String>> {
+        let error = self.0.clone();
+        Box::pin(async move { Err(error) })
+    }
+
+    fn session_port(
+        &self,
+        _session: &maho_omo_gateway::thread::host_view::ThreadHostSession,
+    ) -> Arc<dyn maho_omo_gateway::thread::host_view::SessionCommandPort> {
+        Arc::new(NoSessionPort)
+    }
+}
+
+/// A component over a host failing with `error`, whose engine log lines are kept.
+fn logged_component(
+    dir: &tempfile::TempDir,
+    error: &str,
+) -> (GatewayThreadComponent, Arc<Mutex<Vec<String>>>) {
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let host: Arc<dyn ThreadHost> = Arc::new(FailingHost(error.to_owned()));
+    let component = create_gateway_thread_component(Arc::new(GatewayThreadComponentOptions {
+        store: store(dir),
+        runtime: runtime(RuntimePhase::Idle, Arc::new(Mutex::new(Vec::new()))),
+        durable_id: BUILDER.into(),
+        session_path: Arc::new(|| None),
+        caller_session_id: Arc::new(|| BUILDER.to_owned()),
+        caller_name: None,
+        caller_provenance: Arc::new(|| Provenance {
+            workspace: "unclassified".into(),
+            project: "test".into(),
+            lane: None,
+            session: None,
+        }),
+        resolve: Arc::new(|_, _| {
+            Box::pin(async {
+                GatewayResolution::Error(thread_tool_failure("not_found", "unused", "none", None))
+            })
+        }),
+        endpoints: GatewayEndpointPort::inert(),
+        notify: None,
+        log: Some(Arc::new(move |line: &str| {
+            sink.lock().expect("log").push(line.to_owned());
+        })),
+        host: Some(host),
+        caller_workspace_root: Arc::new(move || cwd.clone()),
+        sessions_directory: None,
+        remote: None,
+        caller_reply_targets: Arc::new(Vec::new),
+        caller_reply_senders: Arc::new(Vec::new),
+        installed_engine_version: None,
+        remote_thread_port: None,
+        admit_intake: None,
+    }));
+    (component, lines)
+}
+
+/// omo cf090bf433 (`seeded-key-absent.probe.test.ts`, `seeded-unchallenged.probe.test.ts`): a dial refused for the host's
+/// identity answers its code and one fixed sentence, naming neither the endpoint nor the key record (B8, #14951).
+#[test]
+fn an_identity_refusal_answers_its_fixed_sentence_with_no_endpoint_or_key_record() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = "/run/maho-test/seeded.sock";
+    let key_record = "/home/u/.maho/rpc/keys/0b9f7e2c-1111-4222-8333-444455556666";
+    let (component, lines) = logged_component(
+        &dir,
+        &format!(
+            "host_identity_unproven:{socket}: no key record {key_record}; set SENPI_RPC_KEY_ROOT to the host's agent dir"
+        ),
+    );
+    let located = run(&component, "thread_list", json!({}));
+    assert_eq!(located["kind"], "error", "{located}");
+    assert_eq!(located["error"]["code"], "internal_error");
+    assert_eq!(
+        located["error"]["message"],
+        "Thread operation failed: host_identity_unproven: no usable key record names this endpoint; set SENPI_RPC_KEY_ROOT to the host's agent dir"
+    );
+    let text = located.to_string();
+    assert!(!text.contains(socket), "{text}");
+    assert!(!text.contains(key_record), "{text}");
+    // A known refusal is no unexpected failure: nothing is logged for it.
+    assert!(lines.lock().expect("log").is_empty());
+}
+
+/// omo 663edb2dba: an unexpected failure answers fixed text, and its value reaches only the engine's log (B8, #14951).
+#[test]
+fn an_unexpected_failure_answers_fixed_text_and_its_value_reaches_only_the_engine_log() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (component, lines) =
+        logged_component(&dir, "sqlite gave up at /secret/agent/dir/gateway.db");
+    let answer = run(
+        &component,
+        "thread_interrupt",
+        json!({ "thread": "reviewer" }),
+    );
+    assert_eq!(answer["error"]["code"], "internal_error", "{answer}");
+    assert_eq!(
+        answer["error"]["message"],
+        "The thread operation failed unexpectedly."
+    );
+    assert!(!answer.to_string().contains("/secret"), "{answer}");
+    let logged = lines.lock().expect("log").clone();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(
+        logged[0].contains("sqlite gave up at /secret/agent/dir/gateway.db"),
+        "{logged:?}"
+    );
+}
+
+/// omo cf090bf433: B8 reaches the SDK's port. A store the SDK cannot read answers without the store's text, which goes
+/// to the SDK's own port, and the answer names the file that port wrote.
+#[test]
+fn the_sdks_port_receives_an_unreadable_store_and_the_answer_names_only_its_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (sdk, _store) = sdk(&dir, "", false);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let sdk = sdk.with_unexpected_port(Arc::new(move |error: &str| {
+        sink.lock().expect("port").push(error.to_owned());
+        maho_omo_gateway::thread::errors::UnexpectedLogged::Written(
+            "/home/u/.maho/logs/thread-unexpected.log".to_owned(),
+        )
+    }));
+    break_ledger(&dir);
+    let handed = block_on(sdk.hand_over(REVIEWER, BUILDER, None, false));
+    assert_eq!(handed["error"]["code"], "device_unavailable", "{handed}");
+    assert_eq!(
+        handed["error"]["message"],
+        format!(
+            "A hand-over needs this device's record of who opened {REVIEWER}, and it could not be read. The details are in /home/u/.maho/logs/thread-unexpected.log."
+        )
+    );
+    let seen = seen.lock().expect("port").clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(!seen[0].is_empty(), "{seen:?}");
+    assert!(!handed.to_string().contains(&seen[0]), "{handed}");
 }

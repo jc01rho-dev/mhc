@@ -12,7 +12,7 @@ use serde_json::Value;
 use super::adapter::{BoxFuture, EndpointLiveness, GatewayEndpointPort, GatewayEndpointRef};
 use super::constants::TARGET_MAX_BYTES;
 use super::decision::{DeliveryDecision, RefusalKind, TargetState, decide_delivery};
-use super::errors::ThreadToolFailure;
+use super::errors::{ThreadToolFailure, UnexpectedPort, unexpected_message};
 use super::provenance_resolver::{ProvenanceRuntime, resolve_provenance};
 use super::result::{engine_failure, result_from_row};
 use super::store_api::GatewayStoreApi;
@@ -84,6 +84,8 @@ pub struct GatewayEngineOptions {
 #[derive(Clone)]
 pub struct GatewayEngine {
     options: Arc<GatewayEngineOptions>,
+    /// Where a store failure no rule expected goes (security ruling B8, #14951); absent, nowhere. Never an answer.
+    on_unexpected: Option<UnexpectedPort>,
 }
 
 struct SenderFacts {
@@ -217,7 +219,36 @@ impl GatewayEngine {
     pub fn new(options: GatewayEngineOptions) -> Self {
         Self {
             options: Arc::new(options),
+            on_unexpected: None,
         }
+    }
+
+    /// This engine with `port` as the logger port of its unexpected failures (B8).
+    pub fn with_unexpected_port(mut self, port: Option<UnexpectedPort>) -> Self {
+        self.on_unexpected = port;
+        self
+    }
+
+    /// The logger port this engine reports unexpected failures to, for a caller that builds a second engine.
+    pub fn unexpected_port(&self) -> Option<UnexpectedPort> {
+        self.on_unexpected.clone()
+    }
+
+    /// A store failure as the delivery's answer: a store newer than this build keeps its typed refusal; anything else
+    /// answers the fixed text, and its message reaches only the logger port (B8).
+    fn store_failed(&self, error: &super::store_ops::StoreError) -> GatewayDeliveryResult {
+        if let Some(refusal) = super::tool_receipts::schema_refusal(error) {
+            return GatewayDeliveryResult::Error { error: refusal };
+        }
+        self.unexpected(&error.message())
+    }
+
+    fn unexpected(&self, error: &str) -> GatewayDeliveryResult {
+        fail(
+            "internal_error",
+            unexpected_message(self.on_unexpected.as_ref(), error),
+            None,
+        )
     }
 
     /// The seams this engine was built with, for a caller that builds a second engine on the same ones.
@@ -322,7 +353,7 @@ impl GatewayEngine {
         };
         let outcome = match self.options.store.enqueue(&enqueue) {
             Ok(outcome) => outcome,
-            Err(error) => return fail("internal_error", error.message(), None),
+            Err(error) => return self.store_failed(&error),
         };
         let settle = |result: GatewayDeliveryResult| {
             // An undispatched refusal (the other device took nothing: its service is updating, its host routed no
@@ -388,7 +419,7 @@ impl GatewayEngine {
                                 session_path: None,
                             }) {
                                 Ok(receipt_outcome) => receipt_outcome,
-                                Err(error) => return fail("internal_error", error.message(), None),
+                                Err(error) => return self.store_failed(&error),
                             };
                         GatewayDeliveryResult::Ok {
                             thread_id,
@@ -403,7 +434,7 @@ impl GatewayEngine {
                         }
                     }
                     Ok(other) => other,
-                    Err(error) => fail("internal_error", error.to_string(), None),
+                    Err(error) => self.unexpected(&error.to_string()),
                 }
             }
             EnqueueOutcome::Collapsed {
@@ -467,7 +498,7 @@ impl GatewayEngine {
                         format!("delivery {delivery_id} vanished after commit"),
                         None,
                     ),
-                    Err(error) => fail("internal_error", error.message(), None),
+                    Err(error) => self.store_failed(&error),
                 }
             }
         }

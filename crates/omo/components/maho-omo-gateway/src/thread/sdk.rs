@@ -58,13 +58,32 @@ pub fn sdk_provenance(
 #[derive(Clone)]
 pub struct ThreadSdk {
     options: Arc<ThreadSdkOptions>,
+    /// The SDK's own logger port (upstream `ThreadSdkOptions.onUnexpected`, B8 #14951); absent, the thread surface's.
+    on_unexpected: Option<super::errors::UnexpectedPort>,
 }
 
 impl ThreadSdk {
     pub fn new(options: ThreadSdkOptions) -> Self {
         Self {
             options: Arc::new(options),
+            on_unexpected: None,
         }
+    }
+
+    /// This SDK with `port` as where an unexpected failure's text goes (B8): an answer names only the file the port
+    /// says it wrote, never the text.
+    pub fn with_unexpected_port(mut self, port: super::errors::UnexpectedPort) -> Self {
+        self.on_unexpected = Some(port);
+        self
+    }
+
+    fn unexpected_port(&self) -> Option<super::errors::UnexpectedPort> {
+        self.on_unexpected.clone().or_else(|| {
+            self.options
+                .control
+                .as_ref()
+                .and_then(|control| control.on_unexpected.clone())
+        })
     }
 
     fn sender(&self) -> GatewaySender {
@@ -159,6 +178,7 @@ impl ThreadSdk {
         all_scope: bool,
     ) -> BoxFuture<Value> {
         let options = self.options.clone();
+        let port = self.unexpected_port();
         let (thread, to, to_device) = (
             thread.to_owned(),
             to.to_owned(),
@@ -168,7 +188,7 @@ impl ThreadSdk {
             if let Some(control) = &options.control {
                 let call = match super::control_tools::thread_call(control).await {
                     Ok(call) => call,
-                    Err(answer) => return answer,
+                    Err(answer) => return without_thrown(answer),
                 };
                 return super::control::ledger_ops::hand_over_thread_op(
                     control, &call, &thread, &to, all_scope,
@@ -177,7 +197,7 @@ impl ThreadSdk {
             }
             let from = match options.store.thread_opener(&thread) {
                 Ok(opener) => opener.map(|opener| opener.creator_durable_id),
-                Err(error) => return store_unreadable(&thread, &error),
+                Err(error) => return store_unreadable(&thread, &error, port.as_ref()),
             };
             let change = LedgerChange::HandOver {
                 created: thread.clone(),
@@ -215,7 +235,7 @@ impl ThreadSdk {
             if let Some(control) = &options.control {
                 let call = match super::control_tools::thread_call(control).await {
                     Ok(call) => call,
-                    Err(answer) => return answer,
+                    Err(answer) => return without_thrown(answer),
                 };
                 return super::control::ledger_ops::set_thread_metadata_op(
                     control, &call, &thread, &value, all_scope,
@@ -254,14 +274,31 @@ impl ThreadSdk {
     }
 }
 
-fn store_unreadable(thread: &str, error: &super::store_ops::StoreError) -> Value {
+/// A thread call's failure as the SDK's answer: the message it was thrown with stays with the tools' receipts and never
+/// reaches a script (B8).
+fn without_thrown(mut answer: Value) -> Value {
+    if let Some(object) = answer.as_object_mut() {
+        object.remove(super::tool_receipts::THROWN_KEY);
+    }
+    answer
+}
+
+/// The store's own text reaches only the SDK's logger port (B8); the answer names the file it wrote, if it did.
+fn store_unreadable(
+    thread: &str,
+    error: &super::store_ops::StoreError,
+    port: Option<&super::errors::UnexpectedPort>,
+) -> Value {
+    let logged = super::errors::report_unexpected(port, &error.message());
     json!({
         "kind": "error",
         "error": super::errors::thread_tool_failure(
             "device_unavailable",
-            format!(
-                "A hand-over needs this device's record of who opened {thread}, and it could not be read: {}",
-                error.message()
+            super::errors::with_unexpected_log(
+                &format!(
+                    "A hand-over needs this device's record of who opened {thread}, and it could not be read."
+                ),
+                &logged,
             ),
             "Retry the hand-over once the gateway store answers; nothing was changed.",
             Some(json!({ "thread": thread })),
