@@ -98,11 +98,23 @@ pub struct EngineRunPauseBridge {
     last_applied: Mutex<Option<u64>>,
     lost_recovery: LostParticipantRecovery,
     recoveries: Mutex<BTreeMap<String, std::thread::JoinHandle<()>>>,
+    /// The host warning a Resume with failures sends to its parent (`native.notifyResumeFailure`),
+    /// absent for hosts without a parent UI (headless, tests).
+    native: Option<Arc<dyn crate::engine_run_pause::ResumeFailureNotifier>>,
 }
 
 impl EngineRunPauseBridge {
     pub fn new(engine: Arc<EngineRunPause>) -> Self {
         Self::with_lost_recovery(engine, LostParticipantRecovery::default())
+    }
+
+    /// Wires the host Resume-failure warning (`native.notifyResumeFailure`).
+    pub fn with_native(
+        mut self,
+        native: Arc<dyn crate::engine_run_pause::ResumeFailureNotifier>,
+    ) -> Self {
+        self.native = Some(native);
+        self
     }
 
     pub fn with_lost_recovery(
@@ -115,6 +127,7 @@ impl EngineRunPauseBridge {
             last_applied: Mutex::new(None),
             lost_recovery,
             recoveries: Mutex::new(BTreeMap::new()),
+            native: None,
         }
     }
 
@@ -138,6 +151,7 @@ impl EngineRunPauseBridge {
         let engine = self.engine.clone();
         let operation = self.operation.clone();
         let recovery = self.lost_recovery.clone();
+        let native = self.native.clone();
         let parent = parent_session_id.to_string();
         let handle = std::thread::spawn(move || {
             for delay in &recovery.delays {
@@ -154,6 +168,24 @@ impl EngineRunPauseBridge {
                         "run resume retry left {} participant(s) outside the run of {parent}",
                         failures.len()
                     ));
+                    if let Some(native) = &native
+                        && let Some(resume_id) = engine
+                            .registry
+                            .load(&parent)
+                            .ok()
+                            .flatten()
+                            .and_then(|record| record.resume)
+                            .map(|resume| resume.resume_id)
+                    {
+                        notify_resume_failures(
+                            &engine.registry,
+                            native.as_ref(),
+                            &parent,
+                            pause_seq,
+                            &resume_id,
+                            &failures,
+                        );
+                    }
                 }
                 if !engine.has_lost(&parent, pause_seq) {
                     return;
@@ -309,6 +341,19 @@ impl EngineRunPauseBridge {
                 let released =
                     self.engine
                         .release(parent_session_id, request.pause_seq, &request.resume_id);
+                if released
+                    && !failures.is_empty()
+                    && let Some(native) = &self.native
+                {
+                    notify_resume_failures(
+                        &self.engine.registry,
+                        native.as_ref(),
+                        parent_session_id,
+                        request.pause_seq,
+                        &request.resume_id,
+                        &failures,
+                    );
+                }
                 // A Resume that installed but never released admission is retried as lost.
                 let mut failed_keys: Vec<String> =
                     failures.iter().map(|failure| failure.key.clone()).collect();
@@ -346,6 +391,47 @@ impl EngineRunPauseBridge {
     pub fn fenced_runs(&self, parent_session_id: &str) -> Vec<RunRef> {
         self.engine.refs(parent_session_id)
     }
+}
+
+/// Tells the parent, once per Resume, that a Resume could not restore some participants: a UI
+/// warning naming only the failures' codes (`native.notifyResumeFailure`). Not shown while a hold
+/// is stopped, nor without a host warning channel.
+fn notify_resume_failures(
+    registry: &senpi_task::pause::registry::PauseRegistry,
+    native: &dyn crate::engine_run_pause::ResumeFailureNotifier,
+    parent_session_id: &str,
+    pause_seq: u64,
+    resume_id: &str,
+    failures: &[senpi_task::pause::run_controller::ResumeFailure],
+) {
+    if failures.is_empty() {
+        return;
+    }
+    if let Some(state) = native.pause_state()
+        && read_engine_run_hold(&state).stopped
+    {
+        return;
+    }
+    match registry.claim_resume_failure_notice(parent_session_id, pause_seq, resume_id) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            maho_ext_api::diagnostic(&format!(
+                "run resume failure notice could not be claimed: {error}"
+            ));
+            return;
+        }
+    }
+    let mut codes: Vec<&str> = failures.iter().map(|failure| failure.code).collect();
+    codes.sort_unstable();
+    codes.dedup();
+    let count = failures.len();
+    let text = format!(
+        "Resume could not restore {count} participant{} ({}). Check /tasks for their status.",
+        if count == 1 { "" } else { "s" },
+        codes.join(", ")
+    );
+    let _ = native.notify_resume_failure(parent_session_id, &text);
 }
 
 fn resume_request(hold: &EngineRunHold) -> Option<ResumeRequest> {
@@ -623,6 +709,74 @@ mod tests {
             "an ended run leaves custody"
         );
         assert_eq!(engine.admission_state(PARENT), AdmissionState::Open);
+    }
+
+    struct CaptureNotifier {
+        stopped: std::sync::atomic::AtomicBool,
+        notices: Mutex<Vec<(String, String)>>,
+    }
+    impl crate::engine_run_pause::ResumeFailureNotifier for CaptureNotifier {
+        fn pause_state(&self) -> Option<EngineHoldState> {
+            Some(hold(
+                7,
+                self.stopped.load(std::sync::atomic::Ordering::SeqCst),
+            ))
+        }
+        fn notify_resume_failure(&self, parent_session_id: &str, text: &str) -> bool {
+            self.notices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((parent_session_id.to_owned(), text.to_owned()));
+            true
+        }
+    }
+
+    /// #10864: a Resume that could not restore a participant warns its parent once, naming only
+    /// the failure code; a hold that is still stopped says nothing.
+    #[test]
+    fn a_resume_that_could_not_restore_a_child_warns_its_parent_once_with_the_code() {
+        let recovery = || LostParticipantRecovery {
+            delays: Vec::new(),
+            sleep: Arc::new(|_| {}),
+        };
+        let notifier = Arc::new(CaptureNotifier {
+            stopped: std::sync::atomic::AtomicBool::new(false),
+            notices: Mutex::default(),
+        });
+        let (_dir, _engine, bridge, _ended) =
+            bridge_over(Arc::new(|| Err(restore_failure())), recovery());
+        let bridge = bridge.with_native(notifier.clone());
+        stop_then_resume(&bridge, 7, 7);
+        bridge.lost_recovery_settled(PARENT);
+        let notices = notifier
+            .notices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].0, PARENT);
+        assert_eq!(
+            notices[0].1,
+            "Resume could not restore 1 participant (respawn_failed). Check /tasks for their status."
+        );
+
+        // While the host still holds a Stop the parent is held: no warning is shown.
+        let stopped = Arc::new(CaptureNotifier {
+            stopped: std::sync::atomic::AtomicBool::new(true),
+            notices: Mutex::default(),
+        });
+        let (_dir, _engine, held_bridge, _ended) =
+            bridge_over(Arc::new(|| Err(restore_failure())), recovery());
+        let held_bridge = held_bridge.with_native(stopped.clone());
+        stop_then_resume(&held_bridge, 7, 7);
+        held_bridge.lost_recovery_settled(PARENT);
+        assert!(
+            stopped
+                .notices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
     }
 
     #[test]

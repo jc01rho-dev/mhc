@@ -1,5 +1,5 @@
 use crate::skill_invocation_tracker::SkillInvocationTracker;
-use maho_ext_api::{ExtensionContext, ExtensionMode, ExtensionUi, ModelRegistry};
+use maho_ext_api::{ExtensionContext, ExtensionMode, ExtensionUi, ModelRegistry, NotificationType};
 use senpi_task::completion::{ParentState, TransitionReason};
 use senpi_task::tools::task::spawn_policy::SpawnPolicyDeps;
 use std::{path::PathBuf, sync::Arc};
@@ -110,6 +110,18 @@ impl TaskRuntimeContext {
     pub fn mode(&self) -> Option<ExtensionMode> {
         self.mode
     }
+    /// `notifyResumeFailure`: a Resume warning is only ever shown for the session that owns it.
+    pub fn notify_resume_failure(&self, parent_session_id: &str, text: &str) -> bool {
+        if self.session_id.as_deref() != Some(parent_session_id) {
+            return false;
+        }
+        if matches!(self.mode, Some(ExtensionMode::Print | ExtensionMode::Json)) {
+            maho_ext_api::diagnostic(text);
+        } else if let Some(ui) = &self.ui {
+            ui.notify(text, NotificationType::Warning);
+        }
+        true
+    }
     pub fn parent_state(&self) -> ParentState {
         match self.transition {
             Some(TransitionReason::Compacting) => ParentState::Compacting,
@@ -123,5 +135,23 @@ impl TaskRuntimeContext {
                 }
             }
         }
+    }
+}
+impl crate::engine_run_pause::ResumeFailureNotifier for std::sync::Mutex<TaskRuntimeContext> {
+    fn pause_state(&self) -> Option<crate::engine_hold_reader::EngineHoldState> {
+        let runtime = self
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        runtime
+            .get_pause_state()
+            .ok()
+            .as_ref()
+            .and_then(crate::engine_hold_reader::native_pause_state)
+    }
+    fn notify_resume_failure(&self, parent_session_id: &str, text: &str) -> bool {
+        let runtime = self
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        runtime.notify_resume_failure(parent_session_id, text)
     }
 }

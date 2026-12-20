@@ -1,6 +1,7 @@
 //! Durable parent pause custody (`pause/registry.ts`).
 use super::{
     admission_barrier::{AdmissionBarrier, AdmissionState, ResumeCredential},
+    native_child_pause::NativePauseError,
     ports::RunRef,
 };
 use serde::{Deserialize, Serialize};
@@ -77,6 +78,8 @@ pub struct ResumeIntent {
     pub child_seq_cutoffs: BTreeMap<String, u64>,
     #[serde(default)]
     pub installed: bool,
+    #[serde(default)]
+    pub failure_noticed: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,6 +101,13 @@ pub enum PauseError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Barrier(#[from] super::admission_barrier::AdmissionBarrierError),
+    #[error(transparent)]
+    Native(#[from] NativePauseError),
+}
+impl From<String> for PauseError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
 }
 impl PauseError {
     pub fn message(message: impl Into<String>) -> Self {
@@ -287,6 +297,7 @@ impl PauseRegistry {
                 .filter_map(|p| p.observed_child_seq.map(|seq| (p.key.clone(), seq)))
                 .collect(),
             installed: false,
+            failure_noticed: false,
         };
         record.phase = PausePhase::Resuming;
         record.resume = Some(resume.clone());
@@ -305,6 +316,29 @@ impl PauseRegistry {
         }
         if let Some(resume) = &mut record.resume {
             resume.installed = true;
+        }
+        self.write(&record)?;
+        Ok(true)
+    }
+    /// Claims the one Resume-failure warning a Resume may show its parent (#10864).
+    pub fn claim_resume_failure_notice(
+        &self,
+        id: &str,
+        pause_seq: u64,
+        resume_id: &str,
+    ) -> Result<bool, PauseError> {
+        let mut record = self.require(id)?;
+        let claimable = record.pause_seq == pause_seq
+            && record.phase == PausePhase::Resumed
+            && record
+                .resume
+                .as_ref()
+                .is_some_and(|resume| resume.resume_id == resume_id && !resume.failure_noticed);
+        if !claimable {
+            return Ok(false);
+        }
+        if let Some(resume) = record.resume.as_mut() {
+            resume.failure_noticed = true;
         }
         self.write(&record)?;
         Ok(true)
