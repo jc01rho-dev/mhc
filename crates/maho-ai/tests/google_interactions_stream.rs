@@ -22,10 +22,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use maho_ai::api::google_interactions::{stream, stream_simple};
 use maho_ai::types::{
-    AssistantMessage, AssistantMessageEvent, ContentBlock, Context, ErrorReason, Message, Model,
-    ModelThinkingLevel, ProviderHeaders, ProviderRequestOptions, SimpleStreamOptions, StopReason,
-    StreamOptions, TextContent, ThinkingContent, ThinkingLevel, ThinkingLevelMap, ToolCall,
-    ToolResultMessage, UserContent, UserMessage,
+    AssistantMessage, AssistantMessageEvent, AudioContent, ContentBlock, Context, ErrorReason,
+    InputModality, Message, Model, ModelThinkingLevel, ProviderHeaders, ProviderRequestOptions,
+    SimpleStreamOptions, StopReason, StreamOptions, TextContent, ThinkingContent, ThinkingLevel,
+    ThinkingLevelMap, ToolCall, ToolResultMessage, UserContent, UserMessage,
 };
 use maho_ai::utils::abort::{AbortController, AbortReason};
 use maho_ai::utils::event_stream::AssistantMessageEventStream;
@@ -839,5 +839,42 @@ async fn abort_event_carries_the_aborted_reason() {
         }
         other => panic!("expected an Error event, got {other:?}"),
     }
+    server.stop();
+}
+
+/// `google-interactions.ts` sends every user block through the text/image helper: an audio block a
+/// model declares as input reaches the request as the omitted note instead of being dropped.
+#[tokio::test]
+async fn audio_input_that_the_transport_cannot_send_becomes_the_omitted_note() {
+    let server = Server::start(Reply::Sse(vec![json!({
+        "event_type": "interaction.completed",
+        "interaction": { "id": "i-1", "status": "completed" },
+    })]))
+    .await;
+    let mut audio_model = model(&server.base_url());
+    audio_model.input.push(InputModality::Audio);
+    let mut audio_context = context();
+    audio_context.messages = vec![Message::User(UserMessage {
+        content: UserContent::Blocks(vec![ContentBlock::Audio(AudioContent {
+            data: "YQ==".into(),
+            mime_type: "audio/wav".into(),
+        })]),
+        timestamp: 1,
+        client_message_id: None,
+        details: None,
+    })];
+    let message = result(stream(
+        &audio_model,
+        &audio_context,
+        Some(options(Some(AUTH_HEADER))),
+    ))
+    .await;
+    assert_eq!(message.stop_reason, StopReason::Stop);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].body["input"][0]["content"][0],
+        json!({"type": "text", "text": "(audio omitted: model does not support audio input)"})
+    );
     server.stop();
 }

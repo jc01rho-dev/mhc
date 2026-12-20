@@ -489,7 +489,24 @@ fn convert_messages(
     for message in messages {
         match message {
             Message::User(message) => {
-                let content = match message.content { crate::types::UserContent::Text(text) => vec![json!({"type":"text","text":sanitize_surrogates(&text).into_owned()})], crate::types::UserContent::Blocks(blocks) => blocks.into_iter().filter_map(|block| match block { ContentBlock::Text(text) => Some(json!({"type":"text","text":sanitize_surrogates(&text.text).into_owned()})), ContentBlock::Image(image) => Some(json!({"type":"image","mime_type":image.mime_type,"data":image.data})), _ => None }).collect() };
+                let content = match message.content {
+                    crate::types::UserContent::Text(text) => {
+                        vec![json!({"type":"text","text":sanitize_surrogates(&text).into_owned()})]
+                    }
+                    crate::types::UserContent::Blocks(blocks) => blocks
+                        .into_iter()
+                        .map(|block| crate::utils::text::text_or_image(&block))
+                        .filter_map(|block| match block {
+                            ContentBlock::Text(text) => {
+                                Some(json!({"type":"text","text":sanitize_surrogates(&text.text).into_owned()}))
+                            }
+                            ContentBlock::Image(image) => {
+                                Some(json!({"type":"image","mime_type":image.mime_type,"data":image.data}))
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                };
                 if !content.is_empty() {
                     steps.push(json!({"type":"user_input","content":content}));
                 }
