@@ -1,16 +1,16 @@
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use omo_computer_core::backend::Backend;
 use omo_computer_core::report::Effect;
 use omo_computer_core::results::ExecReply;
 use serde_json::json;
 
-use super::{Probe, Run, click, params};
-use crate::POINT_REQUIRED;
+use super::{click, params, Probe, Run};
 use crate::audit::gc::SweepTrigger;
 use crate::batch::{self, BatchStep, StepOutcome};
 use crate::sdk::CellStop;
+use crate::POINT_REQUIRED;
 
 const SKIP: &str = "Skipped: an earlier action in this batch failed.";
 

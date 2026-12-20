@@ -4,12 +4,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
 use omo_computer_core::report::Effect;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
-use super::{CallbackEngine, noop_receipt, noop_receipt_value, receipt, receipt_value, type_step};
+use super::{noop_receipt, noop_receipt_value, receipt, receipt_value, type_step, CallbackEngine};
 use crate::sdk::{
-    CellStop, ComputerStep, EmptyStepParams, EngineFailure, SessionOptions, TypeTextStepParams,
-    create_computer_sdk,
+    create_computer_sdk, CellStop, ComputerStep, EmptyStepParams, EngineFailure, SessionOptions,
+    TypeTextStepParams,
 };
 
 #[test]

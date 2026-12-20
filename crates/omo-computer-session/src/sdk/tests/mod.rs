@@ -4,7 +4,7 @@ mod eval;
 mod session;
 
 use omo_computer_core::report::ActionReport;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::sdk::{ComputerStep, EngineFailure, FakeEngine, TypeTextStepParams};
 

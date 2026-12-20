@@ -10,7 +10,7 @@ use omo_computer_core::report::Effect;
 use omo_computer_core::results::ExecReply;
 
 use crate::sdk::CellStop;
-use crate::{NOT_OPEN, Refused, Session};
+use crate::{Refused, Session, NOT_OPEN};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BatchStep {

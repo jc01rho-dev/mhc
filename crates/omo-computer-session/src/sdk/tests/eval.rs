@@ -3,12 +3,12 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use omo_computer_core::report::{Disposition, Retry};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use super::receipt_value;
 use crate::sdk::{
-    ClickButton, ClickStepParams, ComputerStep, ComputerTools, EngineFailure, FakeEngine,
-    SessionOptions, create_computer_sdk, create_computer_tools,
+    create_computer_sdk, create_computer_tools, ClickButton, ClickStepParams, ComputerStep,
+    ComputerTools, EngineFailure, FakeEngine, SessionOptions,
 };
 
 struct FixtureEngine {

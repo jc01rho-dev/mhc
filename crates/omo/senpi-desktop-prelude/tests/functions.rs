@@ -6,7 +6,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use senpi_desktop_prelude::ComputerPreludeAssets;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 const JS_DRIVER: &str = r#"
 const fs = require('fs');

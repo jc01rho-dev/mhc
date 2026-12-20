@@ -1,7 +1,7 @@
 //! senpi#7528: a recursive search neither reports nor counts a protected identity file or a hard link to it.
 #![cfg(unix)]
 
-use maho_grep::{CancelToken, GrepOptions, search_guarded};
+use maho_grep::{search_guarded, CancelToken, GrepOptions};
 use std::fs;
 
 #[test]

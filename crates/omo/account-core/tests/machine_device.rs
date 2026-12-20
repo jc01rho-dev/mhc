@@ -404,7 +404,7 @@ fn start_over_with_no_device_service_holding_forgets_the_uncertain_item_and_proc
         MachineDeviceOptions { start_over: true },
     );
     assert!(result.is_ok());
-    assert_eq!(block_on(session.access_snapshot()), Ok(None));
+    assert!(matches!(block_on(session.access_snapshot()), Ok(None)));
 }
 
 #[test]
