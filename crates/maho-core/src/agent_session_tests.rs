@@ -5162,6 +5162,23 @@ fn last_runtime_assistant_matches_runtime_messages_when_plain_tokenized_and_park
     session.release_idle_runtime_messages();
     assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
     assert!(!session.agent.with_messages(<[AgentMessage]>::is_empty));
+    let raw_before = session.agent.with_messages(<[AgentMessage]>::to_vec);
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    let snapshot = session.runtime_messages_read_only();
+    assert_eq!(
+        snapshot
+            .iter()
+            .rev()
+            .find_map(AgentMessage::as_assistant)
+            .map(assistant_text),
+        Some(large_reply.clone())
+    );
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(
+        session.agent.with_messages(<[AgentMessage]>::to_vec),
+        raw_before
+    );
+    session.agent_run_active.store(false, Ordering::SeqCst);
     let tokenized = session
         .last_runtime_assistant()
         .expect("tokenized assistant");

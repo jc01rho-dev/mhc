@@ -679,6 +679,36 @@ mod tests {
     }
 
     #[test]
+    fn eviction_after_blob_directory_removal_preserves_reexternalized_strings() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("blobs").to_string_lossy().into_owned();
+        let provider_dir = dir.clone();
+        let store = ResidentStringStore::new(ResidentStringStoreOptions {
+            max_bytes: Some(100 * KB),
+            blobs_dir: Some(Arc::new(move || Some(provider_dir.clone()))),
+        });
+        let texts: Vec<String> = ["p", "q"].iter().map(|c| c.repeat(40 * KB)).collect();
+        let tokens: Vec<String> = texts
+            .iter()
+            .map(|text| store.externalize_string(text))
+            .collect();
+        store.spill_resident();
+        for text in &texts {
+            store.externalize_string(text);
+        }
+
+        std::fs::remove_dir_all(&dir).expect("remove blobs");
+        let third = "r".repeat(40 * KB);
+        let third_token = store.externalize_string(&third);
+        store.spill_resident();
+
+        for (token, text) in tokens.iter().zip(&texts) {
+            assert_eq!(&store.materialize_string(token, Some(&|_| None)), text);
+        }
+        assert_eq!(store.materialize_string(&third_token, None), third);
+    }
+
+    #[test]
     fn a_corrupt_blob_is_removed_on_read_so_the_next_eviction_rewrites_it() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("blobs").to_string_lossy().into_owned();

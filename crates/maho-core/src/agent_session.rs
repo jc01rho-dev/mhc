@@ -10386,25 +10386,11 @@ impl AgentSession {
         } else {
             resolved.reserve_tokens as u64
         };
-        let oversized = || -> Result<bool, String> {
-            let messages = self
-                .messages()
-                .into_iter()
-                .chain(additions.iter().cloned())
-                .chain(pending_queued_messages())
-                .map(|message| session_message_to_value(&message))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string())?;
-            let messages = crate::messages::filter_context_excluded_messages(messages);
-            let (tokens, media_bytes) = self.final_admission_measure(&messages);
-            // The token comparison saturates where `should_compact` subtracts in f64, which matters on a
-            // window smaller than the reserve. The second term is the media safety bound from the
-            // compaction policy, consulted only when there is media at all, so it can only turn false into
-            // true.
-            Ok(tokens > model.context_window.saturating_sub(reserve)
-                || media_bytes > crate::compaction::MEDIA_COMPACTION_BUDGET_BYTES)
-        };
-        if !oversized()? {
+        let context_limit = model.context_window.saturating_sub(reserve);
+        if !self
+            .final_admission_oversized(additions, pending_queued_messages(), context_limit)
+            .await?
+        {
             return Ok(());
         }
         if !self
@@ -10421,10 +10407,64 @@ impl AgentSession {
             return Ok(());
         }
         result?;
-        if oversized()? {
+        if self
+            .final_admission_oversized(additions, pending_queued_messages(), context_limit)
+            .await?
+        {
             return Err("Compaction required before provider request".to_owned());
         }
         Ok(())
+    }
+
+    async fn final_admission_oversized(
+        &self,
+        additions: &[AgentMessage],
+        pending: Vec<AgentMessage>,
+        context_limit: u64,
+    ) -> Result<bool, String> {
+        let session = self.clone();
+        let additions = additions.to_vec();
+        let worker_additions = additions.clone();
+        let worker_pending = pending.clone();
+        match tokio::task::spawn_blocking(move || {
+            session.measure_final_admission_oversized(
+                &worker_additions,
+                worker_pending,
+                context_limit,
+            )
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_) => {
+                    self.measure_final_admission_oversized(&additions, pending, context_limit)
+                }
+            },
+        }
+    }
+
+    fn measure_final_admission_oversized(
+        &self,
+        additions: &[AgentMessage],
+        pending: Vec<AgentMessage>,
+        context_limit: u64,
+    ) -> Result<bool, String> {
+        let messages = self
+            .runtime_messages_read_only()
+            .into_iter()
+            .chain(additions.iter().cloned())
+            .chain(pending)
+            .map(|message| session_message_to_value(&message))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        let messages = crate::messages::filter_context_excluded_messages(messages);
+        let (tokens, media_bytes) = self.final_admission_measure(&messages);
+        Ok(
+            tokens > context_limit
+                || media_bytes > crate::compaction::MEDIA_COMPACTION_BUDGET_BYTES,
+        )
     }
 
     async fn run_input_handlers(
@@ -19067,18 +19107,7 @@ impl AgentSession {
     /// turns goes through here so a sentinel never reaches a consumer.
     fn runtime_messages(&self) -> Vec<AgentMessage> {
         if !self.agent_run_active.load(Ordering::SeqCst) {
-            // Read the flag under the same lock as the transcript it describes, so a commit that
-            // flips it beside a tokenized transcript cannot be missed.
-            let (messages, tokenized) = self.agent.with_messages(|messages| {
-                (
-                    messages.to_vec(),
-                    self.runtime_messages_tokenized.load(Ordering::SeqCst),
-                )
-            });
-            if tokenized {
-                return self.materialize_resident_messages(messages);
-            }
-            return messages;
+            return self.runtime_messages_read_only();
         }
         if self
             .runtime_messages_tokenized
@@ -19090,6 +19119,21 @@ impl AgentSession {
             return messages;
         }
         self.agent.with_messages(<[AgentMessage]>::to_vec)
+    }
+
+    /// Hydrates a snapshot without replacing the live transcript or changing its tokenized flag.
+    fn runtime_messages_read_only(&self) -> Vec<AgentMessage> {
+        let (messages, tokenized) = self.agent.with_messages(|messages| {
+            (
+                messages.to_vec(),
+                self.runtime_messages_tokenized.load(Ordering::SeqCst),
+            )
+        });
+        if tokenized {
+            self.materialize_resident_messages(messages)
+        } else {
+            messages
+        }
     }
 
     /// The newest assistant of `runtime_messages()`, copying only that message.
