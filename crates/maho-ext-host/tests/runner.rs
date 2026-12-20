@@ -2432,6 +2432,7 @@ async fn lazy_context_entry_ids_ignore_in_place_edits_like_the_eager_stamp() {
         AgentMessage::Llm(Message::User(UserMessage {
             content: UserContent::Text(text.into()),
             timestamp,
+            client_message_id: None,
         }))
     };
     let original = vec![user("one", 1), user("two", 2), user("three", 3)];

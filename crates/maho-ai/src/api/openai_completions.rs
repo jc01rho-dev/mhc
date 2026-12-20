@@ -3830,6 +3830,7 @@ mod audit_compat_tests {
                     content: UserContent::Text("go".into()),
                     timestamp: 0,
                     client_message_id: None,
+                    client_message_id: None,
                 }),
                 Message::System(system),
             ],

@@ -125,6 +125,7 @@ fn apply_patch_event(input: serde_json::Value) -> ToolResultEvent {
     ToolResultEvent {
         tool_name: "apply_patch".into(),
         tool_call_id: "c".into(),
+        parent_tool_call_id: None,
         input,
         content: vec![],
         details: None,

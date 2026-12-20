@@ -452,6 +452,7 @@ async fn apply_patch_hook_result(input: serde_json::Value) -> EventResult {
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "apply_patch".into(),
         tool_call_id: "call".into(),
+        parent_tool_call_id: None,
         input,
         content: Vec::new(),
         details: None,
