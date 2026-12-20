@@ -7,6 +7,8 @@ pub mod all_skills_check;
 pub mod contributed_skill;
 #[path = "frontend_detect_hover_layout_shift.rs"]
 pub mod frontend_detect_hover_layout_shift;
+#[path = "frontend_taste_skill_workflow.rs"]
+pub mod frontend_taste_skill_workflow;
 #[path = "github_skill_pr_attach.rs"]
 pub mod github_skill_pr_attach;
 #[path = "github_skill_repo_collaborators.rs"]

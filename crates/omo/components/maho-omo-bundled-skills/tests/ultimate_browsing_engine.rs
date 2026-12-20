@@ -465,6 +465,79 @@ class FieldExtractTests(unittest.TestCase):
         self.assertIs(payload["untrusted_content"], True)
         self.assertNotIn("SECRET42", payload["content_origin"])
         self.assertNotIn("SECRET42", payload["source_url"])
+
+    def test_extracts_spaced_unquoted_and_gt_in_attr_meta_and_jsonld(self) -> None:
+        html = (
+            '<html><head>\n'
+            '<meta property = "og:title" content = "제목 &amp; 부제">\n'
+            "<meta content = 'Spaced Desc' name = 'description'>\n"
+            '<meta name=author content=UnquotedAuthor>\n'
+            '<meta name="expr" content="a > b">\n'
+            "<script type = 'application/ld+json; charset=utf-8'>"
+            '{"publisher":{"name":"Acme"}}'
+            '</script>\n'
+            '</head><body><p>Body</p></body></html>'
+        )
+        got = extract_fields(
+            html,
+            {
+                "title": "og:title",
+                "desc": "meta:description",
+                "author": "meta:author",
+                "expr": "meta:expr",
+                "pub": "jsonld.publisher.name",
+            },
+        )
+        self.assertEqual(
+            got["fields"],
+            {
+                "title": "제목 & 부제",
+                "desc": "Spaced Desc",
+                "author": "UnquotedAuthor",
+                "expr": "a > b",
+                "pub": "Acme",
+            },
+        )
+        self.assertEqual(got["missing"], [])
+        self.assertEqual(got["evidence"]["title"], [2])
+        self.assertEqual(got["evidence"]["desc"], [3])
+        self.assertEqual(got["evidence"]["author"], [4])
+        self.assertEqual(got["evidence"]["expr"], [5])
+        self.assertEqual(got["evidence"]["pub"], [6])
+
+    def test_cli_extracts_spaced_and_unquoted_attributes_end_to_end(self) -> None:
+        html = (
+            '<html><head>'
+            '<meta property = "og:title" content = "Spaced Title">'
+            '<meta name=description content = "Spaced Desc">'
+            "<script type = 'application/ld+json'>{\"publisher\":{\"name\":\"Acme\"}}</script>"
+            '</head><body><p>Hello</p></body></html>'
+        )
+        raw_res = FetchResult(
+            ok=True,
+            content=html,
+            final_url="https://example.com/spaced?token=TOPSECRET",
+            verdict="weak_ok",
+        )
+        out = io.StringIO()
+        with patch.object(fetch_chain, "_fetch", return_value=raw_res), \
+                redirect_stdout(out), redirect_stderr(io.StringIO()):
+            rc = cli.main([
+                "https://example.com/spaced?token=TOPSECRET",
+                "--field", "title=og:title",
+                "--field", "desc=meta:description",
+                "--field", "pub=jsonld.publisher.name",
+            ])
+        self.assertEqual(rc, 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(
+            payload["fields"],
+            {"title": "Spaced Title", "desc": "Spaced Desc", "pub": "Acme"},
+        )
+        self.assertEqual(payload["missing"], [])
+        self.assertIs(payload["untrusted_content"], True)
+        self.assertNotIn("TOPSECRET", payload["content_origin"])
+        self.assertNotIn("TOPSECRET", payload["source_url"])
 "#####;
     run_python_suite(
         &py,
@@ -475,6 +548,8 @@ class FieldExtractTests(unittest.TestCase):
             "test_unsupported_selector_is_missing",
             "test_fetch_projects_fields_and_leaves_default_unchanged",
             "test_cli_field_output_includes_untrusted_marker_and_masked_origin",
+            "test_extracts_spaced_unquoted_and_gt_in_attr_meta_and_jsonld",
+            "test_cli_extracts_spaced_and_unquoted_attributes_end_to_end",
         ],
     );
 }

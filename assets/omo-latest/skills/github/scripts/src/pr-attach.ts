@@ -88,6 +88,7 @@ export const prAttachOps = (gh: GitHub) => ({
       const images = await readImages(files);
       const r = await gh.repo(repo);
       const pull = await gh.rest("GET", `repos/${r.full}/pulls/${number}`);
+      const initialBody = optStr(pull, "body") ?? "";
       const parent = await currentHead(gh, r.full, assetsRef);
       const baseTree = parent === undefined ? undefined : str(await gh.rest("GET", `repos/${r.full}/git/commits/${parent}`), "tree", "sha");
       const uploaded = [];
@@ -118,8 +119,18 @@ export const prAttachOps = (gh: GitHub) => ({
       });
       const markdown = assets.map((a) => a.markdown).join("\n\n");
       if (appendToBody === true) {
-        const body = optStr(pull, "body") ?? "";
-        await gh.rest("PATCH", `repos/${r.full}/pulls/${number}`, { body: { body: body === "" ? markdown : `${body}\n\n${markdown}` } });
+        const latestPull = await gh.rest("GET", `repos/${r.full}/pulls/${number}`);
+        const latestBody = optStr(latestPull, "body") ?? "";
+        if (latestBody !== initialBody) {
+          throw new SurfaceError(
+            "conflict",
+            `PR #${number} body changed while uploading attachments`,
+            `assets were committed to ${assetsRef} (${commit}); re-read the PR body and append manually:\n${markdown}`,
+          );
+        }
+        await gh.rest("PATCH", `repos/${r.full}/pulls/${number}`, {
+          body: { body: latestBody === "" ? markdown : `${latestBody}\n\n${markdown}` },
+        });
       }
       return { repo: r.full, number, ref: assetsRef, commit, assets, markdown, appendedToBody: appendToBody === true };
     },

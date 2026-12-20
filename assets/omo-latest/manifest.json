@@ -729,8 +729,8 @@
     "frontend": [
       {
         "path": "ATTRIBUTION.md",
-        "bytes": 19262,
-        "sha256": "510c882d26800e88ed95024e9844f2f3da44bc53905e636b2faa33f69b0a90fe",
+        "bytes": 19517,
+        "sha256": "a036f551045027b00f0e7c9e65fd75d594a651a6d51bac622837f0c57f0b549e",
         "source": "mhc clean-room (base lazycodex@e809c369 MIT where present): skills/frontend/ATTRIBUTION.md"
       },
       {
@@ -1617,8 +1617,8 @@
       },
       {
         "path": "references/design/taste-skill.md",
-        "bytes": 5875,
-        "sha256": "eb02bf1f1b24813f44bcf548d7036327dd0860379e2fc8699a2b1bbfb8c71e78",
+        "bytes": 5168,
+        "sha256": "8e51e6bc30e8bd49940f04b39989d1d341efe17dfc14c6156c6f0309712fe493",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/taste-skill.md"
       },
       {
@@ -2781,8 +2781,8 @@
       },
       {
         "path": "scripts/detect/rules/source/hover-layout-shift.ts",
-        "bytes": 4537,
-        "sha256": "f4e6b7f6f9b0ae08a21c317ad8bb073477a33800285063fc082c2f376bea7372",
+        "bytes": 4635,
+        "sha256": "56a66a146a718113099ffc01a23c1840514aa91e48b8e94e5b2f98fd639cbef4",
         "source": "omo@d6cd0295df82c4a7fa3b4c444c38058002aa6806 (v5.1.152):packages/shared-skills/skills/frontend/scripts/detect/rules/source/hover-layout-shift.ts (SUL-1.0)"
       },
       {
@@ -4413,8 +4413,8 @@
       },
       {
         "path": "engine/field_extract.py",
-        "bytes": 2713,
-        "sha256": "5f6674a6f8d742b6998cc2a82e7c288d482b1cc892aed7bfdecb307b64edd472",
+        "bytes": 4657,
+        "sha256": "5ea3a588f37b83afe250e77ae03d95e576681acdc8de8dc82d912928b24ec08a",
         "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/ultimate-browsing/engine/field_extract.py (MIT)"
       },
       {
@@ -5815,8 +5815,8 @@
       },
       {
         "path": "scripts/src/pr-attach.ts",
-        "bytes": 6878,
-        "sha256": "3d4db2b7bed55a9a8353da9183208f85e6eceeafb6d5a574d53587b1c369624f",
+        "bytes": 7372,
+        "sha256": "b538d5f053f5edbec5fcedc4f7e639463e0f5a6e5e5b17c713c766f6ed18c8ac",
         "source": "omo@90fd6fb64aa808660074bcb3fc525cd741629753 (v5.1.149):packages/shared-skills/skills/github/scripts/src/pr-attach.ts (SUL-1.0)"
       },
       {

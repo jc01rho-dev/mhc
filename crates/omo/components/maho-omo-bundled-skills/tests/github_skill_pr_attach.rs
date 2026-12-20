@@ -161,12 +161,70 @@ const main = async () => {
       appendToBody: true,
     });
 
+    const pullGetIndices = seen
+      .map((req, index) => (req.method === "GET" && new URL(req.url).pathname.endsWith("/pulls/5") ? index : -1))
+      .filter((index) => index >= 0);
+    const refPatchIndex = seen.findIndex(
+      (req) => req.method === "PATCH" && new URL(req.url).pathname.endsWith("/git/refs/pr-assets/5"),
+    );
+    const prPatchIndex = seen.findIndex(
+      (req) => req.method === "PATCH" && new URL(req.url).pathname.endsWith("/pulls/5"),
+    );
+
     return {
       treeBody: bodyOf(seen, "POST", "/git/trees"),
       commitBody: bodyOf(seen, "POST", "/git/commits"),
       refPatchBody: bodyOf(seen, "PATCH", "/git/refs/pr-assets/5"),
       prPatchBody: bodyOf(seen, "PATCH", "/pulls/5"),
       markdown: res.markdown,
+      pullGetCount: pullGetIndices.length,
+      secondGetAfterRefPatch: pullGetIndices.length === 2 && pullGetIndices[1] > refPatchIndex,
+      secondGetBeforePrPatch: pullGetIndices.length === 2 && pullGetIndices[1] < prPatchIndex,
+    };
+  };
+
+  const conflictBodyCase = async () => {
+    let pullReads = 0;
+    const { gh, seen } = fakeGitHub([
+      on("GET", /\/pulls\/5$/, () => {
+        pullReads += 1;
+        return jsonResponse({
+          number: 5,
+          body: pullReads === 1 ? "Fixes #1" : "Fixes #1\n\nEdited concurrently",
+        });
+      }),
+      on("GET", /\/git\/ref\/pr-assets\/5$/, () =>
+        jsonResponse({ object: { sha: "old1" } }),
+      ),
+      on("GET", /\/git\/commits\/old1$/, () =>
+        jsonResponse({ sha: "old1", tree: { sha: "oldtree" } }),
+      ),
+      ...writeRoutes,
+      on("PATCH", /\/git\/refs\/pr-assets\/5$/, () =>
+        jsonResponse({ ref: "refs/pr-assets/5" }),
+      ),
+      on("PATCH", /\/pulls\/5$/, () => jsonResponse({ number: 5 })),
+    ]);
+
+    let caught = null;
+    try {
+      await prAttachOps(gh).attach.invoke({
+        number: 5,
+        files: [{ path: shot, alt: "after" }],
+        appendToBody: true,
+      });
+    } catch (error) {
+      caught = {
+        kind: String(Reflect.get(Object(error), "kind")),
+        message: String(Reflect.get(Object(error), "message")),
+        hint: String(Reflect.get(Object(error), "hint")),
+      };
+    }
+
+    return {
+      caught,
+      pullGetCount: seen.filter((req) => req.method === "GET" && new URL(req.url).pathname.endsWith("/pulls/5")).length,
+      prPatchCount: seen.filter((req) => req.method === "PATCH" && new URL(req.url).pathname.endsWith("/pulls/5")).length,
     };
   };
 
@@ -306,6 +364,7 @@ const main = async () => {
   let output;
   if (testCase === "first") output = await firstCase();
   else if (testCase === "later") output = await laterCase();
+  else if (testCase === "conflict_body") output = await conflictBodyCase();
   else if (testCase === "invalid") output = await invalidCase();
   else if (testCase === "docs") output = docsCase();
   else if (testCase === "surface") output = surfaceCase();
@@ -417,6 +476,35 @@ fn later_attach_builds_on_old_tree_fast_forwards_ref_and_appends_body() {
     assert_eq!(
         out["prPatchBody"],
         json!({ "body": format!("Fixes #1\n\n{markdown}") }),
+    );
+    assert_eq!(out["pullGetCount"], json!(2));
+    assert_eq!(out["secondGetAfterRefPatch"], json!(true));
+    assert_eq!(out["secondGetBeforePrPatch"], json!(true));
+}
+
+#[test]
+fn append_to_body_refuses_with_conflict_when_pr_body_changes_during_upload() {
+    let Some(bun) = find_bun() else {
+        return;
+    };
+    let dir = tempdir().expect("create tempdir");
+    write_fixtures(dir.path());
+
+    let out = run_js(&bun, "conflict_body", dir.path());
+    assert_eq!(out["caught"]["kind"], json!("conflict"));
+    assert_eq!(out["pullGetCount"], json!(2));
+    assert_eq!(out["prPatchCount"], json!(0));
+    let hint = out["caught"]["hint"]
+        .as_str()
+        .expect("conflict error hint string");
+    assert!(
+        hint.contains("refs/pr-assets/5"),
+        "hint missing ref: {hint}"
+    );
+    assert!(hint.contains("c0ffee"), "hint missing commit sha: {hint}");
+    assert!(
+        hint.contains("https://github.com/acme/widgets/raw/c0ffee/pr-5/"),
+        "hint missing uploaded image URL: {hint}"
     );
 }
 

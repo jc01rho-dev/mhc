@@ -193,11 +193,41 @@ import nodePath from "node:path";
     };
   };
 
+  const borderParityCases = [
+    ['<button className="border-2 hover:border-2">Same</button>', "a.tsx", 0],
+    ['<button className="border-2 focus-visible:border-2">Focus same</button>', "a.tsx", 0],
+    ['<button className="border-t-2 hover:border-t-2">Side same</button>', "a.tsx", 0],
+    ['<button className="border hover:border">Hairline same</button>', "a.tsx", 0],
+    ['<button className="border hover:border-2">Thicker</button>', "a.tsx", 1],
+    ['<button className="border-0 hover:border-2">Zero to two</button>', "a.tsx", 1],
+    ['<button className="border-2 hover:border-4">Two to four</button>', "a.tsx", 1],
+    ['<button className="border-t hover:border-t-2">Side thicker</button>', "a.tsx", 1],
+    ['<button className="hover:border-2">None at rest</button>', "a.tsx", 1],
+  ];
+
+  const runSourceBorderParity = () => {
+    const results = borderParityCases.map(([source, path, expected]) => {
+      const hits = checkSource(sourceRule, source, { path });
+      return {
+        source,
+        expected,
+        count: hits.length,
+        messages: hits.map((h) => h.message),
+      };
+    });
+    return {
+      counts: results.map((r) => r.count),
+      expected: results.map((r) => r.expected),
+      results,
+    };
+  };
+
   const groups = {
     layout_css: runLayoutCss,
     layout_tailwind: runLayoutTailwind,
     layout_waiver: runLayoutWaiver,
     source: runSource,
+    source_border_parity: runSourceBorderParity,
   };
 
   let output;
@@ -356,4 +386,21 @@ fn source_engine_hover_focus_cases_return_expected_findings() {
             "source row {index} diverges from upstream table"
         );
     }
+}
+
+#[test]
+fn source_engine_tailwind_border_width_same_vs_changed() {
+    let Some(bun) = find_bun() else {
+        return;
+    };
+
+    let value = run_hover_layout_shift_check(&bun, "source_border_parity");
+    let counts: Vec<i64> = value["source_border_parity"]["counts"]
+        .as_array()
+        .expect("source_border_parity.counts array")
+        .iter()
+        .map(|n| n.as_i64().expect("count integer"))
+        .collect();
+    let expected = [0i64, 0, 0, 0, 1, 1, 1, 1, 1];
+    assert_eq!(counts, expected);
 }

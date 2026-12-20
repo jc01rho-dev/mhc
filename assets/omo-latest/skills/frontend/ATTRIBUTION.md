@@ -66,12 +66,16 @@ directory name, e.g. `linear.app` -> `linear-app`).
 ## 2. taste-skill (Leonxlnx) — taste design and copywriting skills
 
 The taste-skill files under `frontend/references/design/` (`taste-skill.md` and
-`taste-copywriting.md`) are path-mapped copies of the per-skill `SKILL.md` files from the
+`taste-copywriting.md`) originate from the per-skill `SKILL.md` files of the MIT-licensed
 taste-skill project (`skills/taste-skill/SKILL.md` -> `references/design/taste-skill.md`,
 `skills/taste-copywriting/SKILL.md` -> `references/design/taste-copywriting.md`).
-They are not committed here; the build materializes them from the pinned submodule under
-`packages/shared-skills/upstreams/taste-skill`. Only the allowed frontmatter description
-quoting normalization described above may alter these materialized `SKILL.md` files.
+`taste-copywriting.md` is carried verbatim apart from frontmatter description quoting;
+`taste-skill.md` is adapted for the mhc bundle to remove references to unshipped
+external CLI scripts (`scripts/style.mjs`, `scripts/look.mjs`, `scripts/button.mjs`,
+`scripts/gate.mjs`, `rates.mjs`, `sign.mjs`) and unshipped reference paths
+(`references/kit.md`, `references/writing.md`), pointing instead to `taste-copywriting.md`
+and the bundled `frontend` verification scripts under `scripts/perfection/` and
+`scripts/detect/`.
 
 - Source: https://github.com/Leonxlnx/taste-skill
 - Official site: https://www.tasteskill.dev/

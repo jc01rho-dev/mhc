@@ -56,11 +56,12 @@ function baseHasSameBorderWidth(
 
 const tailwindCheck = lineCheck(
   [
-    /(?<![\w:-])(?:hover|focus|focus-visible):(border(?:-[trblxyse])?(?:-(?:0|2|4|8))?|(?:p|px|py|pt|pr|pb|pl|m|mx|my|mt|mr|mb|ml)-\d+(?:\.\d+)?|font-(?:thin|extralight|light|normal|medium|semibold|bold|extrabold|black)|text-(?:xs|sm|base|lg|xl|2xl|3xl|4xl)|tracking-(?:tighter|tight|normal|wide|wider|widest))(?![\w-])/g,
+    /(?<![\w:-])(?:hover|focus|focus-visible):(?<util>border(?:-[trblxyse])?(?:-(?:0|2|4|8))?|(?:p|px|py|pt|pr|pb|pl|m|mx|my|mt|mr|mb|ml)-\d+(?:\.\d+)?|font-(?:thin|extralight|light|normal|medium|semibold|bold|extrabold|black)|text-(?:xs|sm|base|lg|xl|2xl|3xl|4xl)|tracking-(?:tighter|tight|normal|wide|wider|widest))(?![\w-])/g,
   ],
   ({ match, line }) => {
     const token = match[0]
-    const util = match[1] ?? ""
+    const colon = token.indexOf(":")
+    const util = match.groups?.["util"] ?? (colon >= 0 ? token.slice(colon + 1) : "")
     const tag = tagAt(line, match.index ?? 0)
     if (/^border(?:-[trblxyse])?(?:-(?:0|2|4|8))?$/.test(util)) {
       if (new RegExp(`(?<![:\\w-])${util.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`).test(tag)) {
