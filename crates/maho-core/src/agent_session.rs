@@ -14964,78 +14964,71 @@ impl AgentSession {
             };
             summary.push_str(&format!("\n\nEarlier checkpoint:\n{carried}"));
         }
-        let mut target = model.context_window.saturating_sub(overhead);
-        let mut last_cut = None;
-        while target >= 1_024 {
-            let cut = crate::compaction::compaction::find_cut_point(
-                &entries,
-                start,
-                entries.len(),
-                target as i64,
-            )
-            .first_kept_entry_index;
-            if last_cut != Some(cut) {
-                last_cut = Some(cut);
-                if let Some(id) = entries
-                    .get(cut)
-                    .and_then(|entry| entry["id"].as_str())
-                    .map(str::to_owned)
-                {
-                    let id = id.as_str();
-                    // PERF-DIVERGENCE(senpi agent-session.ts): upstream builds a synthetic preview entry per cut; the port deep-cloned the whole entry list for each cut, so we push the preview onto the local list and pop it after. The estimate is identical.
-                    let parent_id = entries.last().map(|entry| entry["id"].clone());
-                    let mut preview = serde_json::json!({"type":"compaction","id":"__senpi_resume_slice_preview__",
-                        "parentId":parent_id,"timestamp":"1970-01-01T00:00:00.000Z",
-                        "summary":summary,"firstKeptEntryId":id,"tokensBefore":measured,"fromHook":false});
-                    if let Some(pin) = crate::session_brief::pin_before_kept_window(&entries, id) {
-                        preview["firstUserMessage"] = pin;
-                    }
-                    entries.push(preview);
-                    let preview_messages = crate::session_manager::build_session_context(
-                        &entries,
-                        Some("__senpi_resume_slice_preview__"),
-                    )
-                    .messages;
-                    let after: u64 = self.scaled_transcript_tokens(&preview_messages, charge);
-                    entries.pop();
-                    if after.saturating_add(overhead) <= model.context_window {
-                        // The restored context this slice replaces is the agent's, so its user turns name the reply
-                        // language (omo#11527).
-                        let restored: Vec<Value> = self
-                            .messages()
-                            .iter()
-                            .filter_map(|message| session_message_to_value(message).ok())
-                            .collect();
-                        let reply_language =
-                            crate::compaction_reply_language::compaction_reply_language_fields(
-                                &restored,
-                            );
-                        self.with_session_manager_mut(|manager| manager.append_compaction_with(&summary, id, measured as i64,
-                            crate::session_manager::CompactionEntryExtras {
-                                details: Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})),
-                                reply_language: Some(reply_language),
-                                ..Default::default()
-                            }));
-                        let context =
-                            self.with_session_manager(|manager| manager.current_context());
-                        self.agent.set_messages(
-                            context
-                                .messages
-                                .into_iter()
-                                .map(session_message_from_value)
-                                .collect::<Result<_, _>>()
-                                .map_err(|error| error.to_string())?,
-                        );
-                        self.state().message_revision += 1;
-                        self.emit(AgentSessionEvent::ResumeContextReduced { tokens_before: measured, tokens_after: after,
-                            dropped_entries: cut.saturating_sub(start), notice: format!("Restored context of {measured} tokens exceeded this model's window, so older context was reduced to {after} tokens before the first prompt. The full transcript is preserved in the session file.") });
-                        return Ok(charged(after));
-                    }
-                }
+        // `(cut, first kept entry id, tokens left)` when the slice that keeps `branch[cut..]` fits
+        // the target's window.
+        let fit = |branch: &mut Vec<Value>, cut: usize| -> Option<(usize, String, u64)> {
+            let id = branch
+                .get(cut)
+                .and_then(|entry| entry["id"].as_str())
+                .map(str::to_owned)?;
+            // PERF-DIVERGENCE(senpi agent-session.ts): upstream builds a synthetic preview entry per cut; the port deep-cloned the whole entry list for each cut, so we push the preview onto the local list and pop it after. The estimate is identical.
+            let parent_id = branch.last().map(|entry| entry["id"].clone());
+            let mut preview = serde_json::json!({"type":"compaction","id":"__senpi_resume_slice_preview__",
+                "parentId":parent_id,"timestamp":"1970-01-01T00:00:00.000Z",
+                "summary":summary,"firstKeptEntryId":id,"tokensBefore":measured,"fromHook":false});
+            if let Some(pin) = crate::session_brief::pin_before_kept_window(branch.as_slice(), &id)
+            {
+                preview["firstUserMessage"] = pin;
             }
-            target /= 2;
-        }
-        Ok(charged(measured))
+            branch.push(preview);
+            let preview_messages = crate::session_manager::build_session_context(
+                branch.as_slice(),
+                Some("__senpi_resume_slice_preview__"),
+            )
+            .messages;
+            let after: u64 = self.scaled_transcript_tokens(&preview_messages, charge);
+            branch.pop();
+            (after.saturating_add(overhead) <= model.context_window).then_some((cut, id, after))
+        };
+        let keep_budget = model.context_window.saturating_sub(overhead);
+        let Some((cut, id, after)) = crate::compaction::resume_slice::plan_resume_slice_with(
+            &mut entries,
+            start,
+            keep_budget as f64,
+            1.0,
+            fit,
+        ) else {
+            return Ok(charged(measured));
+        };
+        let id = id.as_str();
+        // The restored context this slice replaces is the agent's, so its user turns name the reply
+        // language (omo#11527).
+        let restored: Vec<Value> = self
+            .messages()
+            .iter()
+            .filter_map(|message| session_message_to_value(message).ok())
+            .collect();
+        let reply_language =
+            crate::compaction_reply_language::compaction_reply_language_fields(&restored);
+        self.with_session_manager_mut(|manager| manager.append_compaction_with(&summary, id, measured as i64,
+            crate::session_manager::CompactionEntryExtras {
+                details: Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})),
+                reply_language: Some(reply_language),
+                ..Default::default()
+            }));
+        let context = self.with_session_manager(|manager| manager.current_context());
+        self.agent.set_messages(
+            context
+                .messages
+                .into_iter()
+                .map(session_message_from_value)
+                .collect::<Result<_, _>>()
+                .map_err(|error| error.to_string())?,
+        );
+        self.state().message_revision += 1;
+        self.emit(AgentSessionEvent::ResumeContextReduced { tokens_before: measured, tokens_after: after,
+            dropped_entries: cut.saturating_sub(start), notice: format!("Restored context of {measured} tokens exceeded this model's window, so older context was reduced to {after} tokens before the first prompt. The full transcript is preserved in the session file.") });
+        Ok(charged(after))
     }
 
     /// Charges a transcript at a stored admission ratio (senpi#3447): summary tokens count at

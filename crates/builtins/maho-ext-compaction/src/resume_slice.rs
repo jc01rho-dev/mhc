@@ -1,6 +1,6 @@
 use crate::model_usability_budget::ModelUsabilityBudgetProjection;
 use maho_core::{
-    compaction::compaction::{estimate_tokens, find_cut_point},
+    compaction::{compaction::estimate_tokens, resume_slice::plan_resume_slice_with},
     session_manager::build_session_context,
 };
 use serde_json::{Value, json};
@@ -65,10 +65,7 @@ pub fn plan_resume_slice(
         + projection.compaction_reserve_tokens
         + projection.speculation_lead_tokens
         + projection.safety_margin_tokens;
-    let mut target = projection.context_window - overhead;
-    if target < 1024.0 {
-        return None;
-    }
+    let keep_budget = projection.context_window - overhead;
     let previous = latest_compaction(entries);
     let boundary = previous.map_or(0, |(i, e)| {
         entries
@@ -77,87 +74,37 @@ pub fn plan_resume_slice(
             .unwrap_or(i + 1)
     });
     let summary = build_slice_summary(entries);
-    let plan_at = |first_kept_index: usize| -> Option<ResumeSlicePlan> {
-        let id = entries
+    let plan_at = |branch: &mut Vec<Value>, first_kept_index: usize| -> Option<ResumeSlicePlan> {
+        let id = branch
             .get(first_kept_index)
             .and_then(|e| e.get("id"))
             .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())?;
-        let mut preview = entries.to_vec();
-        let mut entry = json!({"type":"compaction","id":PREVIEW_ENTRY_ID,"parentId":entries.last().and_then(|e|e.get("id")),"timestamp":"1970-01-01T00:00:00.000Z","summary":summary,"firstKeptEntryId":id,"tokensBefore":projection.live_context_tokens,"fromHook":false});
+            .filter(|id| !id.is_empty())?
+            .to_owned();
+        let mut entry = json!({"type":"compaction","id":PREVIEW_ENTRY_ID,"parentId":branch.last().and_then(|e|e.get("id")),"timestamp":"1970-01-01T00:00:00.000Z","summary":summary,"firstKeptEntryId":id,"tokensBefore":projection.live_context_tokens,"fromHook":false});
         // The appended slice pins the session's first user message (oh-my-openagent#9570), so its preview counts it.
         // DIVERGENCE(senpi resume-slice.ts): upstream's preview omits the pin; see `pin_before_kept_window`.
-        if let Some(pin) = maho_core::session_brief::pin_before_kept_window(entries, id) {
+        if let Some(pin) = maho_core::session_brief::pin_before_kept_window(branch.as_slice(), &id)
+        {
             entry["firstUserMessage"] = pin;
         }
-        preview.push(entry);
-        let after = build_session_context(&preview, Some(PREVIEW_ENTRY_ID))
+        // PERF-DIVERGENCE(senpi resume-slice.ts): upstream copies the entry list into a new array for each cut; the port pushes the preview onto the one list and pops it after. The estimate is identical.
+        branch.push(entry);
+        let after = build_session_context(branch.as_slice(), Some(PREVIEW_ENTRY_ID))
             .messages
             .iter()
             .map(estimate_tokens)
             .sum::<u64>() as f64;
+        branch.pop();
         (after + overhead <= projection.context_window).then(|| ResumeSlicePlan {
-            first_kept_entry_id: id.into(),
+            first_kept_entry_id: id,
             summary: summary.clone(),
             tokens_before: projection.live_context_tokens,
             tokens_after: after,
             dropped_entries: first_kept_index.saturating_sub(boundary),
         })
     };
-    let mut measured = None;
-    while target >= 1024.0 {
-        let cut = find_cut_point(entries, boundary, entries.len(), target as i64);
-        if measured != Some(cut.first_kept_entry_index) {
-            measured = Some(cut.first_kept_entry_index);
-            if let Some(plan) = plan_at(cut.first_kept_entry_index) {
-                return Some(plan);
-            }
-        }
-        target = (target / 2.0).floor();
-    }
-    plan_at_earliest_fitting_user_turn(entries, boundary, plan_at)
-}
-/// senpi `planAtEarliestFittingUserTurn`: `find_cut_point` keeps the entry that crosses its budget,
-/// so a single oldest turn larger than the whole budget is never dropped by the halving above. A cut
-/// at a user turn is always boundary-safe, and the kept context only shrinks as the cut moves later
-/// (`plan_at` charges it the pinned brief), so the earliest fitting user turn is found by binary
-/// search (senpi#3447). A cut must keep a completed assistant reply: reducing the conversation to
-/// only the request that just failed is no repair (#1873).
-fn plan_at_earliest_fitting_user_turn(
-    entries: &[Value],
-    boundary: usize,
-    plan_at: impl Fn(usize) -> Option<ResumeSlicePlan>,
-) -> Option<ResumeSlicePlan> {
-    let last_completed_reply = entries.iter().rposition(|entry| {
-        message_role(entry) == Some("assistant")
-            && !matches!(
-                entry["message"]["stopReason"].as_str(),
-                Some("error" | "aborted")
-            )
-    })?;
-    let user_turns: Vec<usize> = (boundary + 1..last_completed_reply)
-        .filter(|&index| message_role(&entries[index]) == Some("user"))
-        .collect();
-    let (mut low, mut high) = (0, user_turns.len());
-    let mut best = None;
-    while low < high {
-        let middle = low + (high - low) / 2;
-        match plan_at(user_turns[middle]) {
-            Some(plan) => {
-                best = Some(plan);
-                high = middle;
-            }
-            None => low = middle + 1,
-        }
-    }
-    best
-}
-/// The role of a `message` entry's message; any other entry has none.
-fn message_role(entry: &Value) -> Option<&str> {
-    if entry["type"] != "message" {
-        return None;
-    }
-    entry["message"]["role"].as_str()
+    plan_resume_slice_with(&mut entries.to_vec(), boundary, keep_budget, 1.0, plan_at)
 }
 
 #[cfg(test)]
