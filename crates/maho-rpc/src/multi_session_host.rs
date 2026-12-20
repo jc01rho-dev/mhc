@@ -2635,6 +2635,16 @@ impl HostCore {
                     .into();
                 data["capabilities"] = serde_json::json!(self.advertised_capabilities());
                 data["mode"] = "multi".into();
+                // senpi#8653: a successor still taking over inherited sessions reports `restoring: true`
+                // on the cheap probe; absent outside takeover (never `false`).
+                if self
+                    .inherited_handover
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some()
+                {
+                    data["restoring"] = true.into();
+                }
                 // The asking connection's own id, the value `raisedBy` and effect receipts name it by (senpi#7307);
                 // a caller without a connection (stdio) gets none.
                 if let Some(connection) = connection {

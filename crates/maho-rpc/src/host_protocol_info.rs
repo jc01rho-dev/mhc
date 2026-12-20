@@ -36,6 +36,9 @@ pub struct HostProtocolInfo {
     pub engine_ordinal: Option<[f64; 5]>,
     pub launch_profile: Option<RpcLaunchProfile>,
     pub memory_pressure: Option<bool>,
+    /// Takeover progress on the cheap probe: present (and `true`) only while a successor is still restoring
+    /// inherited sessions; absent otherwise (senpi#8653). Never `false` on the wire.
+    pub restoring: Option<bool>,
     /// The agent directory the host reads and writes; absent on older hosts. Only a client of the same dir may
     /// replace it (#3560).
     pub agent_dir: Option<String>,
@@ -124,6 +127,10 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
         engine_ordinal,
         launch_profile,
         memory_pressure: object.get("memory_pressure").and_then(Value::as_bool),
+        restoring: match object.get("restoring") {
+            Some(Value::Bool(true)) => Some(true),
+            _ => None,
+        },
         agent_dir: object
             .get("agentDir")
             .and_then(Value::as_str)
