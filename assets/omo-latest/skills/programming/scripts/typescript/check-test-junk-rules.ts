@@ -55,7 +55,7 @@ export const LINE_RULES: readonly LineRule[] = [
     rule: "fixed-sleep",
     languages: ["typescript"],
     pattern:
-      /(?:\bsetTimeout\s*\(\s*(resolve|res|r|done|cb)\s*,|\bawait\s+(Bun\.)?sleep\s*\(|new Promise\s*\(\s*\(?\s*\w*\s*\)?\s*=>\s*setTimeout\s*\(\s*\w+\s*,)\s*(?!\/\/)(?!(?:\/\*(?:[^*]|\*(?!\/))*\*\/\s*)*0\s*(?:\/\*(?:[^*]|\*(?!\/))*\*\/\s*)*(?:[,)]|\/\/|$))[^\s)]/,
+      /(?:\bsetTimeout\s*\(\s*(resolve|res|r|done|cb)\s*,|\bawait\s+(Bun\.)?sleep\s*\(|new Promise\s*\(\s*\(?\s*\w*\s*\)?\s*=>\s*setTimeout\s*\(\s*\w+\s*,)\s*(?!\/\/)(?!(?:\/\*(?:[^*]|\*(?!\/))*\*\/\s*)*0\s*(?:\/\*(?:[^*]|\*(?!\/))*\*\/\s*)*(?:[,)]|\/\/|$|\/\*(?:[^*]|\*(?!\/))*$))(?:\/\*(?:[^*]|\*(?!\/))*\*\/\s*)*[^/\s)]/,
     message: SLEEP_MESSAGE,
   },
   {
