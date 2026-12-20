@@ -73,6 +73,8 @@ pub struct RpcSessionEntry {
     pub runtime: Option<Arc<maho_core::agent_session_runtime::AgentSessionRuntime>>,
     pub durable_session_id: Option<String>,
     pub session_path: Option<String>,
+    /// The canonical key last resolved for the runtime's session file spelling (`follow_running_session`).
+    pub session_file_key: Option<crate::session_registry_claims::SessionFileKey>,
     pub last_command_at: f64,
     /// Patches `set_session_context` applied over the frozen open-time context (senpi `contextOverlay`).
     pub context_overlay: Option<crate::session_context_patch::SessionContextOverlay>,
@@ -131,6 +133,7 @@ fn follow_entry(
     entry: &mut RpcSessionEntry,
     reservations: &mut std::collections::HashSet<String>,
     path_reservations: Option<&mut crate::host_reservations::BoundPathReservations>,
+    resolution: crate::session_registry_claims::SessionFileKeyResolution,
 ) {
     if entry.speculative {
         return;
@@ -147,12 +150,14 @@ fn follow_entry(
             reservation_key: &mut entry.close.reservation_key,
             session_path: &mut entry.session_path,
             durable_session_id: &mut entry.durable_session_id,
+            session_file_key: &mut entry.session_file_key,
             attachments: entry.close.attachments,
         },
         current_path,
         current_id,
         reservations,
         path_reservations,
+        resolution,
     );
 }
 /// Runs `step` on the registry now when its lock is free, and otherwise as soon as the holder lets go. senpi runs
@@ -274,7 +279,7 @@ impl RpcSessionRegistry {
             entry.close.retain_on_disconnect = retain_on_disconnect;
             entry.last_command_at = now;
         }
-        self.sync_runtime_metadata();
+        self.sync_runtime_metadata(crate::session_registry_claims::SessionFileKeyResolution::Fresh);
         self.size_changed();
         let session_path = self
             .entries
@@ -427,12 +432,16 @@ impl RpcSessionRegistry {
         }
     }
     /// senpi `syncRuntimeMetadata`: every entry's reservation and claim follow the file its runtime writes.
-    pub fn sync_runtime_metadata(&mut self) {
+    pub fn sync_runtime_metadata(
+        &mut self,
+        resolution: crate::session_registry_claims::SessionFileKeyResolution,
+    ) {
         for entry in self.entries.values_mut() {
             follow_entry(
                 entry,
                 &mut self.reservations,
                 self.path_reservations.as_mut(),
+                resolution,
             );
         }
     }
@@ -473,6 +482,7 @@ impl RpcSessionRegistry {
                 entry,
                 &mut self.reservations,
                 self.path_reservations.as_mut(),
+                crate::session_registry_claims::SessionFileKeyResolution::Fresh,
             );
         }
     }
@@ -518,7 +528,7 @@ impl RpcSessionRegistry {
                     .into_owned(),
             );
         }
-        self.sync_runtime_metadata();
+        self.sync_runtime_metadata(crate::session_registry_claims::SessionFileKeyResolution::Fresh);
         let entries = self
             .entries
             .values()
@@ -777,7 +787,8 @@ impl RpcSessionRegistry {
         }
         self.settle_open(handle, false);
     }
-    pub fn list_sessions(&self, include_workers: bool) -> Vec<serde_json::Value> {
+    pub fn list_sessions(&mut self, include_workers: bool) -> Vec<serde_json::Value> {
+        self.sync_runtime_metadata(crate::session_registry_claims::SessionFileKeyResolution::Known);
         let now = crate::connection_handler::now_ms();
         self.entries.iter().filter(|(_,entry)|!entry.speculative&&entry.close.state!=RpcSessionState::Quarantined&&(include_workers||entry.identity.kind!=maho_ext_api::SessionKind::Worker)).map(|(handle,entry)|{
             let status=match entry.close.state{RpcSessionState::Opening=>"opening",RpcSessionState::Open=>"open",RpcSessionState::Closing=>"closing",RpcSessionState::Quarantined=>"quarantined",RpcSessionState::Closed=>"closed"};

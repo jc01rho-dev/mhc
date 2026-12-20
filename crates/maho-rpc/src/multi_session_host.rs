@@ -3722,7 +3722,9 @@ impl HostCore {
                         // senpi `createEntrySwitchSession` -> `syncRuntimeMetadata`: a replacement in place moves
                         // the entry's file, durable id and path claim with it.
                         if replaces_session(&value) {
-                            self.registry.lock().await.sync_runtime_metadata();
+                            self.registry.lock().await.sync_runtime_metadata(
+                                crate::session_registry_claims::SessionFileKeyResolution::Fresh,
+                            );
                         }
                     }
                     None => self.error(
