@@ -637,7 +637,7 @@ impl HostCore {
         let (rows, busy_lock) = match &self.workers {
             Some(workers) => (workers.list_sessions(true), false),
             None => match self.registry.try_lock() {
-                Ok(registry) => (registry.list_sessions(true), false),
+                Ok(mut registry) => (registry.list_sessions(true), false),
                 Err(_) => (Vec::new(), true),
             },
         };
@@ -4859,7 +4859,7 @@ impl HostCore {
                 })
                 .flatten();
         }
-        let registry = self.registry.lock().await;
+        let mut registry = self.registry.lock().await;
         let rows = registry.list_sessions(true);
         let row = rows.iter().find(|row| {
             row["durableSessionId"].as_str() == Some(parent_session_id)
@@ -6376,7 +6376,7 @@ impl HostCore {
                     let(mut sessions,size)=if let Some(workers)=&self.workers{
                         let sessions=workers.list_sessions(true).iter().filter_map(|row|{let id=row["sessionId"].as_str()?;workers.with_entry(id,|entry|crate::session_command_router::IdleSession{session_id:id.to_owned(),open:entry.close.state==crate::session_registry::RpcSessionState::Open,busy:entry.worker.busy(),last_command_at:entry.last_command_at})}).collect::<Vec<_>>();
                         (sessions,workers.size())
-                    }else{let registry=self.registry.lock().await;
+                    }else{let mut registry=self.registry.lock().await;
                         let sessions=registry.list_sessions(true).iter().filter_map(|row|{let id=row["sessionId"].as_str()?;let entry=registry.get(id)?;Some(crate::session_command_router::IdleSession{session_id:id.to_owned(),open:entry.close.state==crate::session_registry::RpcSessionState::Open,busy:entry.runtime.as_ref().is_some_and(|runtime|runtime.session().is_session_busy()),last_command_at:entry.last_command_at})}).collect::<Vec<_>>();
                         (sessions,registry.size())};
                     let sweep=idle.sweep(now,&mut sessions,size,can_exit());
@@ -6644,7 +6644,7 @@ impl HostCore {
             ));
             return None;
         }
-        let registry = self.registry.lock().await;
+        let mut registry = self.registry.lock().await;
         registry
             .list_sessions(true)
             .iter()
