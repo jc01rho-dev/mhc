@@ -7818,7 +7818,16 @@ impl AgentSession {
             } else {
                 json!(text)
             };
-            messages.push(session_message_from_value(json!({"role":"custom","customType":crate::held_inputs::HELD_INPUT_ENTRY,"content":content,"display":true,"details":{"heldInputId":input["inputId"]},"timestamp":maho_ai::utils::diagnostics::now_ms()})).map_err(|error| error.to_string())?);
+            // The delivered message keeps the held input's own metadata (senpi#3888: an ask-user answer's origin);
+            // the fork's `heldInputId` stays alongside it so the delivery tracker still finds the message.
+            let mut details = match input.get("details") {
+                Some(details @ Value::Object(_)) => details.clone(),
+                _ => json!({}),
+            };
+            if let Value::Object(map) = &mut details {
+                map.insert("heldInputId".to_owned(), input["inputId"].clone());
+            }
+            messages.push(session_message_from_value(json!({"role":"custom","customType":crate::held_inputs::HELD_INPUT_ENTRY,"content":content,"display":true,"details":details,"timestamp":maho_ai::utils::diagnostics::now_ms()})).map_err(|error| error.to_string())?);
         }
         let held_message_ids = messages
             .iter()

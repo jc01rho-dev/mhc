@@ -3575,6 +3575,38 @@ async fn held_input_is_prepared_but_not_consumed_before_settlement() {
 }
 
 #[tokio::test]
+async fn delivered_held_input_keeps_its_own_details() {
+    // senpi#3888 review (37e0145590): the delivered held-input message keeps the held input's metadata.
+    let session = test_session();
+    session
+        .hold_input(json!({
+            "inputId": "held-answer",
+            "revision": 0,
+            "text": "[Answer to question req-held]\nLibrary: OAuth",
+            "details": {"origin": "ask-user-answer", "requestId": "req-held"}
+        }))
+        .expect("hold");
+    let (messages, ids) = session.take_held_input_messages().await.expect("prepare");
+    assert_eq!(ids, vec!["held-answer"]);
+    let value = session_message_to_value(&messages[0]).expect("value");
+    assert_eq!(value["customType"], crate::held_inputs::HELD_INPUT_ENTRY);
+    assert_eq!(value["details"]["origin"], "ask-user-answer");
+    assert_eq!(value["details"]["requestId"], "req-held");
+    assert_eq!(value["details"]["heldInputId"], "held-answer");
+}
+
+#[tokio::test]
+async fn delivered_held_input_without_details_keeps_only_the_tracker_id() {
+    let session = test_session();
+    session
+        .hold_input(json!({"inputId": "held-plain", "revision": 0, "text": "Go"}))
+        .expect("hold");
+    let (messages, _) = session.take_held_input_messages().await.expect("prepare");
+    let value = session_message_to_value(&messages[0]).expect("value");
+    assert_eq!(value["details"], json!({"heldInputId": "held-plain"}));
+}
+
+#[tokio::test]
 async fn before_prompt_messages_land_before_the_prompt_and_others_append() {
     let session = test_session();
     let custom = |custom_type: &str| {
