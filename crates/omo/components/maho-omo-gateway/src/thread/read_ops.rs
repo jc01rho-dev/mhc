@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::address_book::{
-    DiskSession, find_disk_sessions, read_disk_session, session_directory_prefix,
+    AddressEntry, DiskSession, find_disk_sessions, read_disk_session, session_directory_prefix,
 };
 use super::addressing::{to_thread_address_entries, workspace_directories, workspace_entries};
 use super::backlog::TargetBacklog;
@@ -134,6 +134,65 @@ pub fn scan_listed_sessions(
     ScannedSessions { sessions, unread }
 }
 
+/// First-match indexes over an address book, so each listed session finds its entry without scanning the whole book.
+struct BookLookup<'a> {
+    by_id: BTreeMap<&'a str, &'a AddressEntry>,
+    by_host_and_id: BTreeMap<&'a str, BTreeMap<&'a str, (usize, &'a AddressEntry)>>,
+    by_none_id: BTreeMap<&'a str, (usize, &'a AddressEntry)>,
+}
+
+impl<'a> BookLookup<'a> {
+    fn new(book: &'a [AddressEntry]) -> Self {
+        let mut lookup = Self {
+            by_id: BTreeMap::new(),
+            by_host_and_id: BTreeMap::new(),
+            by_none_id: BTreeMap::new(),
+        };
+        for (index, entry) in book.iter().enumerate() {
+            let thread_id = entry.thread_id.as_str();
+            lookup.by_id.entry(thread_id).or_insert(entry);
+            match entry.source_host.as_deref() {
+                Some(socket) => {
+                    lookup
+                        .by_host_and_id
+                        .entry(socket)
+                        .or_default()
+                        .entry(thread_id)
+                        .or_insert((index, entry));
+                }
+                None => {
+                    lookup.by_none_id.entry(thread_id).or_insert((index, entry));
+                }
+            }
+        }
+        lookup
+    }
+
+    /// The entry `book.iter().find` would pick for a session on `socket`: the first row with this thread id whose
+    /// `source_host` is that socket or absent (a wildcard).
+    fn session_entry(&self, thread_id: &str, socket: &str) -> Option<&'a AddressEntry> {
+        if let Some(entry) = self.by_id.get(thread_id).copied()
+            && entry
+                .source_host
+                .as_deref()
+                .is_none_or(|host| host == socket)
+        {
+            return Some(entry);
+        }
+        let host = self
+            .by_host_and_id
+            .get(socket)
+            .and_then(|entries| entries.get(thread_id))
+            .copied();
+        let wildcard = self.by_none_id.get(thread_id).copied();
+        [host, wildcard]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(index, _)| *index)
+            .map(|(_, entry)| entry)
+    }
+}
+
 /// `thread_list`: the live sessions in scope with their listing facts, then the inactive threads the book holds, in
 /// the address book's order (newest first), filtered by `states` (every state but `archived` by default).
 pub fn list_threads(
@@ -145,6 +204,7 @@ pub fn list_threads(
     states: Option<&[ThreadState]>,
 ) -> ThreadListOk {
     let book = book_of(view, &scanned.sessions, now);
+    let lookup = BookLookup::new(&book);
     let scoped: BTreeSet<String> =
         workspace_entries(&to_thread_address_entries(&book), caller_workspace_root)
             .into_iter()
@@ -169,13 +229,7 @@ pub fn list_threads(
             continue;
         }
         listed.insert(thread_id);
-        let entry = book.iter().find(|entry| {
-            entry.thread_id == thread_id
-                && entry
-                    .source_host
-                    .as_deref()
-                    .is_none_or(|socket| socket == session.socket)
-        });
+        let entry = lookup.session_entry(thread_id, &session.socket);
         rows.push((
             order.get(thread_id).copied().unwrap_or(usize::MAX),
             live_row(session, entry, now),
@@ -424,6 +478,28 @@ mod tests {
     use crate::thread::host_view::{ThreadHostSession, ThreadHostView};
     use crate::thread::types::GatewayEndpointKind;
 
+    fn book_entry(thread_id: &str, source_host: Option<&str>, title: &str) -> AddressEntry {
+        AddressEntry {
+            durable_id: thread_id.into(),
+            routing_id: None,
+            name: Some(title.into()),
+            cwd: "/repo".into(),
+            status: ThreadStatus::Live,
+            liveness: ThreadStatus::Live,
+            source_host: source_host.map(str::to_owned),
+            session_path: None,
+            created_at: "2026-12-18T00:00:00.000Z".into(),
+            updated_at: Some("2026-12-18T00:00:01.000Z".into()),
+            thread_id: thread_id.into(),
+            error_note: None,
+            endpoint: None,
+            surface: None,
+            alive: true,
+            title: Some(title.into()),
+            archived: false,
+        }
+    }
+
     fn session(id: &str) -> ThreadHostSession {
         ThreadHostSession::from_listing(
             &serde_json::json!({
@@ -521,6 +597,94 @@ mod tests {
         );
         assert_eq!(listable.inactive_dropped, None);
         assert_eq!(listable.inactive_truncated, None);
+    }
+
+    #[test]
+    fn a_deleted_cwd_under_a_git_root_lists_cleanly_for_many_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".git")).expect("git dir");
+        let removed = root.join("deleted-worktree").to_string_lossy().into_owned();
+        let sessions: Vec<ThreadHostSession> = (0..50)
+            .map(|index| {
+                ThreadHostSession::from_listing(
+                    &serde_json::json!({
+                        "sessionId": format!("s-{index}"),
+                        "durableSessionId": format!("t-{index}"),
+                        "cwd": removed,
+                        "status": "open",
+                        "activity": "idle",
+                    }),
+                    "/run/live.sock",
+                    GatewayEndpointKind::RpcHost,
+                    &[],
+                )
+                .expect("session")
+            })
+            .collect();
+        let view = ThreadHostView {
+            hosts: vec![AddressBookHost {
+                socket: "/run/live.sock".into(),
+                list_sessions: Some(HostListSessions::ok(
+                    sessions
+                        .iter()
+                        .map(ThreadHostSession::host_session)
+                        .collect(),
+                )),
+                endpoint_kind: Some(GatewayEndpointKind::RpcHost),
+                alive: Some(true),
+                reason: None,
+                legacy: false,
+            }],
+            sessions,
+            disk: Vec::new(),
+        };
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        let elsewhere = elsewhere.to_string_lossy().into_owned();
+        let unrelated = list_threads(&view, NOW, &elsewhere, &none(), false, None);
+        assert!(unrelated.threads.is_empty());
+        assert_eq!(unrelated.scope, "workspace");
+
+        let root_text = root.to_string_lossy().into_owned();
+        let listed = list_threads(&view, NOW, &root_text, &none(), false, None);
+        assert_eq!(listed.threads.len(), 50);
+    }
+
+    #[test]
+    fn session_lookup_keeps_exact_host_and_first_match_order() {
+        let book = [
+            book_entry("t-1", Some("/sock-a"), "from-host-a"),
+            book_entry("t-1", Some("/sock-b"), "from-host-b"),
+            book_entry("t-1", None, "wildcard"),
+            book_entry("t-1", Some("/sock-a"), "from-host-a-again"),
+            book_entry("t-2", None, "only-wildcard"),
+            book_entry("t-3", None, "early-wildcard"),
+            book_entry("t-3", Some("/sock-a"), "late-host-a"),
+        ];
+        let lookup = BookLookup::new(&book);
+        let expected = |thread_id: &str, socket: &str| {
+            book.iter().find(|entry| {
+                entry.thread_id == thread_id
+                    && entry
+                        .source_host
+                        .as_deref()
+                        .is_none_or(|host| host == socket)
+            })
+        };
+        let cases: [(&str, &str, Option<&str>); 6] = [
+            ("t-1", "/sock-a", Some("from-host-a")),
+            ("t-1", "/sock-b", Some("from-host-b")),
+            ("t-1", "/sock-c", Some("wildcard")),
+            ("t-2", "/sock-a", Some("only-wildcard")),
+            ("t-3", "/sock-a", Some("early-wildcard")),
+            ("t-missing", "/sock-a", None),
+        ];
+        for (thread_id, socket, title) in cases {
+            let found = lookup.session_entry(thread_id, socket);
+            assert_eq!(found.and_then(|entry| entry.name.as_deref()), title);
+            assert_eq!(found, expected(thread_id, socket));
+        }
     }
 
     #[test]
