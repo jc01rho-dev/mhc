@@ -306,7 +306,7 @@ async fn hooked_session(tag: &str, refuse: bool) -> HookHarness {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_handler = seen.clone();
     let factory = maho_ext_host::loader::NativeAsyncExtensionFactory {
-        path: format!("codemode-provider-refusal-{tag}").into(),
+        path: format!("codemode-provider-refusal-{tag}"),
         source_info: Default::default(),
         factory: Arc::new(move |api| {
             let observed = observed.clone();
