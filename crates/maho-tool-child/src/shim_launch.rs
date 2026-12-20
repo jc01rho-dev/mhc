@@ -312,7 +312,9 @@ pub fn start_in_generation_job(
             return Err(error.into());
         }
     };
-    let jobs: [Arc<dyn CommandJob>; 2] = [Arc::clone(&generation), Arc::clone(&own)];
+    let generation_job: Arc<WindowsJob> = Arc::clone(&generation);
+    let own_job: Arc<WindowsJob> = Arc::clone(&own);
+    let jobs: [Arc<dyn CommandJob>; 2] = [generation_job, own_job];
     let result = start_in_jobs(process, command_line, env, &jobs);
     // Close the generation handle unconditionally so this shim never keeps the generation's job alive past the server.
     generation.close();

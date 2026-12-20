@@ -101,7 +101,10 @@ pub fn user_config_dir(env: &Env) -> PathBuf {
     omo_home_from_env(&home_dir(env), env.get("OMO_HOME").map(String::as_str))
 }
 
-fn omo_home_from_env(home: &std::path::Path, configured: Option<&str>) -> std::path::PathBuf {
+pub(crate) fn omo_home_from_env(
+    home: &std::path::Path,
+    configured: Option<&str>,
+) -> std::path::PathBuf {
     let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
         return home.join(".omo");
     };

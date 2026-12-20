@@ -21,7 +21,6 @@ pub fn runtime_home(env: &BTreeMap<String, String>) -> String {
         .unwrap_or_else(crate::session_history::project_paths::default_home_dir)
 }
 
-/// Where omo keeps engine state: an explicit override, otherwise the canonical branded location.
 pub(crate) fn omo_home_from_env(
     home: &std::path::Path,
     configured: Option<&str>,
@@ -44,6 +43,7 @@ pub(crate) fn omo_home_from_env(
     normalized
 }
 
+/// Where omo keeps engine state: an explicit override, otherwise the canonical branded location.
 pub fn canonical_agent_dir(env: &BTreeMap<String, String>, home: &str) -> PathBuf {
     for name in AGENT_DIR_ENV_NAMES {
         if let Some(configured) = env.get(name).map(|v| v.trim()).filter(|v| !v.is_empty()) {

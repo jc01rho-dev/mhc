@@ -21,9 +21,9 @@ fn identity_root() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
 
 async fn run(tool: &ToolDefinition, params: Value) -> Result<ToolResult, ToolError> {
     (tool.execute)(ToolCall {
-        tool_call_id: "call-1".to_owned(),
+        id: "call-1",
         params,
-        signal: AbortSignal::new(),
+        signal: AbortSignal::default(),
         on_update: None,
         context: None,
     })
@@ -86,7 +86,7 @@ async fn grep_over_a_parent_skips_the_identity_directory_and_its_aliases() {
                 cwd: root.to_string_lossy().into_owned(),
                 ..Default::default()
             },
-            &AbortSignal::new(),
+            &AbortSignal::default(),
         ),
     )
     .await;

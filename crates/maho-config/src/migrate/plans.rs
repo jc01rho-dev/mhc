@@ -245,7 +245,7 @@ pub fn run_startup_migration_with(
     let batch = run_migrations(
         &plans,
         &BatchOptions {
-            omo_dir: crate::env::omo_home_dir_from_home(home),
+            omo_dir: crate::env::omo_home_from_env(home, env.get("OMO_HOME").map(String::as_str)),
             dry_run: false,
             env: process,
         },

@@ -95,7 +95,7 @@ pub const OMO_HOME_FLAG: &str = "--omo-home";
 
 /// `--omo-home` without a directory: the start refuses instead of silently using the user's omo home.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{OMO_HOME_FLAG} needs a directory: {OMO_HOME_FLAG} <dir> or {OMO_HOME_FLAG}=<dir>")]
+#[error("--omo-home needs a directory: --omo-home <dir> or --omo-home=<dir>")]
 pub struct OmoHomeFlagError;
 
 /// What applying `--omo-home` did to an argv: the directory it exported (resolved absolute), if any.
