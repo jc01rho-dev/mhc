@@ -126,6 +126,8 @@ mod gateway_schema_tests;
 mod gateway_store_tests;
 #[path = "intake_tests.rs"]
 mod intake_tests;
+#[path = "ledger_change_tests.rs"]
+mod ledger_change_tests;
 #[path = "live_surface_endpoints_tests.rs"]
 mod live_surface_endpoints_tests;
 #[path = "native_thread_host_tests.rs"]
