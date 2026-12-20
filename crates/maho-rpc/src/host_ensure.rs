@@ -683,6 +683,10 @@ async fn discover_host(
     Option<crate::host_protocol_info::HostProtocolInfo>,
     crate::host_decision::HostDecision,
 )> {
+    // Every reader of the pointer elects first (senpi#1911): a live generation whose pointer a prune dropped would
+    // otherwise read as no registration at all, and its socket as an unnamed `endpoint_occupied` holder forever
+    // (oh-my-openagent#14251).
+    crate::host_pointer_election::elect_pointer(paths, socket, true);
     let registration = crate::host_daemon_registration::read_host_registration(paths)?;
     let registered_here = registration.as_ref().filter(|registered| {
         registered
@@ -1330,6 +1334,48 @@ mod tests {
         std::fs::remove_file(&generation.pid_file).unwrap();
         let bare = read_host_holder(&paths, &registered);
         assert_eq!((bare.engine_version, bare.launch_profile_id), (None, None));
+    }
+    /// oh-my-openagent#14251: the ensure elects the one live generation whose pointer a prune dropped before it reads
+    /// the registration, so that generation is named instead of reading as no registration at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_ensure_elects_a_live_generation_whose_pointer_was_dropped() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("h.sock").to_string_lossy().into_owned();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths(&socket, temp.path());
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        let generation = crate::host_daemon_paths::generation_paths(&paths, "live");
+        crate::host_daemon_paths::create_generation_directory(&generation).unwrap();
+        let pid = std::process::id();
+        std::fs::write(
+            &generation.pid_file,
+            serde_json::json!({"pid":pid,"processStartTime":crate::host_reservations::read_process_start_time(pid),"instance_id":"live","socket":socket,"writer":{"pid":pid}}).to_string(),
+        )
+        .unwrap();
+        assert!(!paths.pointer_file.exists());
+        let prepared = prepare_ensure_host(
+            &socket,
+            temp.path(),
+            crate::host_decision::HostDecisionClient {
+                protocol_version: 1,
+                required_capabilities: vec![],
+                identity: maho_core::engine_build_identity::engine_build_identity().clone(),
+                launch_profile: None,
+                started_by_us: false,
+                platform: "linux".into(),
+            },
+            crate::host_decision::HostDecisionPolicy::Never,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            prepared
+                .registration
+                .as_ref()
+                .map(|registered| registered.instance_id.as_str()),
+            Some("live")
+        );
+        assert!(paths.pointer_file.exists());
     }
     #[test]
     fn fixed_host_wiring_wins_over_nullable_overrides() {
