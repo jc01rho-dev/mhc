@@ -34,7 +34,7 @@ fn tier_validation() {
 #[test]
 fn tier_cost_selection_preserves_registry_ties_and_current_default() {
     let model = |id: &str, input: f64, output: f64| {
-        serde_json::from_value::<maho_ai::model::Model>(json!({"id":id,"name":id,"api":"openai-responses","provider":"openai","baseUrl":"https://example.invalid","reasoning":false,"input":["text"],"cost":{"input":input,"output":output,"cacheRead":0,"cacheWrite":0},"contextWindow":1000,"maxTokens":100})).unwrap()
+        serde_json::from_value::<maho_ai::model::Model>(json!({"id":id,"name":id,"api":"openai-responses","provider":"openai","baseUrl":"https://example.invalid","reasoning":false,"input":["text"],"cost":{"input":input,"output":output,"cacheRead":0,"cacheWrite":0},"contextWindow":1000,"maxTokens":100})).expect("valid model")
     };
     let current = model("current", 20.0, 20.0);
     let available = vec![
@@ -64,7 +64,7 @@ fn tier_cost_selection_preserves_registry_ties_and_current_default() {
 }
 
 fn priced_model(id: &str, cost: f64) -> maho_ai::model::Model {
-    serde_json::from_value::<maho_ai::model::Model>(json!({"id":id,"name":id,"api":"openai-responses","provider":"openai","baseUrl":"https://example.invalid","reasoning":false,"input":["text"],"cost":{"input":cost,"output":cost,"cacheRead":0,"cacheWrite":0},"contextWindow":1000,"maxTokens":100})).unwrap()
+    serde_json::from_value::<maho_ai::model::Model>(json!({"id":id,"name":id,"api":"openai-responses","provider":"openai","baseUrl":"https://example.invalid","reasoning":false,"input":["text"],"cost":{"input":cost,"output":cost,"cacheRead":0,"cacheWrite":0},"contextWindow":1000,"maxTokens":100})).expect("valid model")
 }
 
 fn scoped(model: &maho_ai::model::Model) -> maho_ext_api::ScopedModel {
