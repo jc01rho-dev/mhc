@@ -1,3 +1,4 @@
+use maho_core::engine_build_identity::EngineBuildIdentity;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -54,6 +55,33 @@ pub enum HostLifecycle {
     Stopping,
 }
 
+/// An engine ordinal on the wire: exactly five numbers, else `None` (never a guessed ordinal).
+pub fn parse_engine_ordinal(value: &Value) -> Option<[f64; 5]> {
+    let parts = value.as_array().filter(|parts| parts.len() == 5)?;
+    let parsed = parts
+        .iter()
+        .map(Value::as_f64)
+        .collect::<Option<Vec<_>>>()?;
+    parsed.try_into().ok()
+}
+
+/// A requester's stated engine `{ text, ordinal }`: `Ok(None)` when it sent none, `Err(())` when what it sent is
+/// malformed.
+pub fn parse_wire_engine(value: Option<&Value>) -> Result<Option<EngineBuildIdentity>, ()> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let object = value.as_object().ok_or(())?;
+    let text = object.get("text").and_then(Value::as_str).ok_or(())?;
+    let ordinal = object
+        .get("ordinal")
+        .and_then(parse_engine_ordinal)
+        .ok_or(())?;
+    Ok(Some(maho_core::engine_build_identity::engine_identity_of(
+        text, ordinal,
+    )))
+}
+
 pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
     let object = data.as_object()?;
     let server_version = object.get("serverVersion")?.as_str()?.to_owned();
@@ -63,12 +91,7 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
         .iter()
         .map(|value| value.as_str().map(str::to_owned))
         .collect::<Option<Vec<_>>>()?;
-    let engine_ordinal = object
-        .get("engineOrdinal")
-        .and_then(Value::as_array)
-        .filter(|parts| parts.len() == 5)
-        .and_then(|parts| parts.iter().map(Value::as_f64).collect::<Option<Vec<_>>>())
-        .and_then(|parts| parts.try_into().ok());
+    let engine_ordinal = object.get("engineOrdinal").and_then(parse_engine_ordinal);
     let launch_profile = object.get("launch_profile").and_then(|value| {
         let profile_id = value.get("profile_id")?.as_str()?.to_owned();
         let core = value.get("core")?.as_object()?;

@@ -7,6 +7,20 @@ use serde::Serialize;
 
 pub const HOST_PROTOCOL_VERSION: u32 = 1;
 pub const GENERATION_HANDOFF_CAPABILITY: &str = "generation_handoff";
+/// HOST capability (senpi#7044): this host drains on SIGUSR1 like a `generation_handoff` host, and it judges every
+/// handoff itself (`admit_handoff`, `host_handoff_admission`). It replaces `generation_handoff` on such a host, so a
+/// client from before the admission, which acts only on that name, never hands it off.
+pub const HANDOFF_ADMISSION_CAPABILITY: &str = "handoff_admission";
+
+/// Whether the host installed the SIGUSR1 drain: it advertises either handoff capability.
+pub fn drains_on_signal(capabilities: &[String]) -> bool {
+    capabilities
+        .iter()
+        .any(|capability| capability == HANDOFF_ADMISSION_CAPABILITY)
+        || capabilities
+            .iter()
+            .any(|capability| capability == GENERATION_HANDOFF_CAPABILITY)
+}
 pub const REQUIRED_HOST_CAPABILITIES: [&str; 4] = [
     "multi_session",
     "extension_events",
@@ -265,11 +279,7 @@ pub fn decide_host_action(
             }
         };
     }
-    let upgradeable = client.platform != "win32"
-        && host
-            .capabilities
-            .iter()
-            .any(|capability| capability == GENERATION_HANDOFF_CAPABILITY);
+    let upgradeable = client.platform != "win32" && drains_on_signal(&host.capabilities);
     if policy == HostDecisionPolicy::Fallback
         && host.engine_version.as_deref() != Some(&client.identity.text)
     {

@@ -219,11 +219,9 @@ pub async fn drain_host(
         host.as_ref().and_then(|host| host.instance_id.as_deref())
             == Some(owner.instance_id.as_str())
     });
-    let capable = host.as_ref().is_some_and(|host| {
-        host.capabilities
-            .iter()
-            .any(|capability| capability == crate::host_decision::GENERATION_HANDOFF_CAPABILITY)
-    });
+    let capable = host
+        .as_ref()
+        .is_some_and(|host| crate::host_decision::drains_on_signal(&host.capabilities));
     if !capable || !answers_as_target || cfg!(windows) {
         return Ok(DrainHostResult::Refuse {
             reason: "drain_unsupported",

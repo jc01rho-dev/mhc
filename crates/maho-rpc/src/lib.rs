@@ -98,6 +98,7 @@ pub mod host_gc_pass;
 pub mod host_gc_pass_marker;
 pub mod host_generations;
 pub mod host_handoff;
+pub mod host_handoff_admission;
 pub mod host_handoff_agent_dir;
 pub mod host_handoff_announcement;
 pub mod host_handoff_unregistered;

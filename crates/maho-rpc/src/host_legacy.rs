@@ -8,7 +8,7 @@
 //! kept in the flat directory.
 use crate::host_daemon_paths::HostDaemonPaths;
 use crate::host_daemon_state::{parse_json, read_file_or_undefined};
-use crate::host_decision::GENERATION_HANDOFF_CAPABILITY;
+use crate::host_decision::drains_on_signal;
 use crate::host_probe::{probe_protocol_info, probe_session_count};
 use crate::host_reservations::process_is_live;
 use serde_json::Value;
@@ -141,12 +141,10 @@ async fn judge_legacy_host(
         )));
     }
     let protocol = probe_protocol_info(&host.socket, LEGACY_PROBE_TIMEOUT_MS).await;
-    if !protocol.as_ref().is_some_and(|protocol| {
-        protocol
-            .capabilities
-            .iter()
-            .any(|capability| capability == GENERATION_HANDOFF_CAPABILITY)
-    }) {
+    if !protocol
+        .as_ref()
+        .is_some_and(|protocol| drains_on_signal(&protocol.capabilities))
+    {
         let why = if protocol.is_some() {
             "cannot drain"
         } else {

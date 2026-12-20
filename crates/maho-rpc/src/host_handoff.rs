@@ -73,6 +73,10 @@ pub async fn handoff_host_locked(
         Ok(context) => context,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    // The running host's own verdict, asked last so it judges only a handoff this requester would make (senpi#7044).
+    if let Some(vetoed) = host_veto(socket, &context.host).await {
+        return Ok(Err(vetoed));
+    }
     if context.owner.is_none() {
         return crate::host_handoff_unregistered::handoff_unregistered_host(
             socket, agent_dir, options, context,
@@ -80,6 +84,42 @@ pub async fn handoff_host_locked(
         .await;
     }
     launch_successor(socket, agent_dir, options, &context, None).await
+}
+/// A host from before senpi#7044 cannot be asked; this requester's own engine check stands for it.
+async fn host_veto(socket: &str, host: &HostProtocolInfo) -> Option<HandoffRefusal> {
+    if !host
+        .capabilities
+        .iter()
+        .any(|capability| capability == crate::host_decision::HANDOFF_ADMISSION_CAPABILITY)
+    {
+        return None;
+    }
+    let admission = crate::host_handoff_admission::request_handoff_admission(
+        socket,
+        maho_core::engine_build_identity::engine_build_identity(),
+        false,
+        HANDOFF_PROBE_TIMEOUT_MS,
+    )
+    .await;
+    match admission {
+        Some(crate::host_handoff_admission::HandoffAdmission::Admitted) => None,
+        None => Some(HandoffRefusal {
+            reason: "not_admitted",
+            upgradeable: false,
+            detail: Some("the running host gave no usable answer to admit_handoff".into()),
+        }),
+        Some(crate::host_handoff_admission::HandoffAdmission::Refused { reason, detail }) => {
+            Some(HandoffRefusal {
+                reason: if reason == "older_engine" {
+                    "older_engine"
+                } else {
+                    "not_admitted"
+                },
+                upgradeable: false,
+                detail: Some(detail),
+            })
+        }
+    }
 }
 /// Prepares and starts the successor generation for `context` (shared by the registered and unregistered paths).
 pub async fn launch_successor(
@@ -285,11 +325,7 @@ pub fn handoff_refusal(
     let reason = if platform == "win32" {
         Some(("upgrade_unsupported", false))
     } else if let Some(host) = host {
-        if !host
-            .capabilities
-            .iter()
-            .any(|capability| capability == crate::host_decision::GENERATION_HANDOFF_CAPABILITY)
-        {
+        if !crate::host_decision::drains_on_signal(&host.capabilities) {
             Some(("handoff_unsupported", false))
         } else if !owner_proven {
             Some(("unknown_owner", true))

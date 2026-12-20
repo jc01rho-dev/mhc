@@ -239,8 +239,11 @@ pub struct HostCore {
     /// Advertised as `tool_runtime:<value>`.
     tool_runtime: crate::host_capabilities::ToolRuntimeKind,
     /// Set only where a SIGUSR1 drain handler is actually installed (senpi `runSocketHost`): the
-    /// `generation_handoff` capability is the proof a handler exists and is advertised with it.
+    /// `handoff_admission` capability is the proof a handler exists and is advertised with it.
     handoff_enabled: std::sync::atomic::AtomicBool,
+    /// The handoff admission hook (senpi `HostCoreHooks.admission`, senpi#7044): `admit_handoff` is judged by this
+    /// host's own engine. Unset, the record is not intercepted and routes as any unknown command.
+    admission: std::sync::OnceLock<crate::host_handoff_admission::HandoffAdmissionHook>,
     drain: std::sync::Mutex<crate::session_command_router::HandoffDrain>,
     /// Sessions a drain has already claimed, so a later sweep never parks one twice.
     handoff_closed: std::sync::Mutex<std::collections::BTreeSet<String>>,
@@ -485,6 +488,7 @@ impl HostCore {
             options,
             tool_runtime: crate::host_capabilities::ToolRuntimeKind::InProcess,
             handoff_enabled: std::sync::atomic::AtomicBool::new(false),
+            admission: std::sync::OnceLock::new(),
             drain: std::sync::Mutex::new(crate::session_command_router::HandoffDrain::default()),
             handoff_closed: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             drain_held_sessions: std::sync::Mutex::new(std::collections::BTreeSet::new()),
@@ -1192,12 +1196,20 @@ impl HostCore {
             )
     }
 
-    /// Advertises `generation_handoff` only once a SIGUSR1 handler is actually installed (senpi
+    /// Advertises `handoff_admission` only once a SIGUSR1 handler is actually installed (senpi
     /// `runSocketHost`): the capability IS the proof a handler exists, and a host without it is
     /// never signalled - SIGUSR1 would simply terminate it, sessions and all.
     pub fn enable_handoff(&self) {
         self.handoff_enabled
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Installs the host's own handoff admission hook (senpi `HostCoreHooks.admission`, senpi#7044): the first call
+    /// wins, so a host that already judged a handoff keeps the engine it judged with.
+    pub fn enable_handoff_admission(
+        &self,
+        hook: crate::host_handoff_admission::HandoffAdmissionHook,
+    ) {
+        let _ = self.admission.set(hook);
     }
     /// Host capabilities first, then the launch's client capabilities, deduplicated in order
     /// (senpi `SessionCommandRouter.dispatch` `get_protocol_info`).
@@ -1302,9 +1314,9 @@ impl HostCore {
             .load(std::sync::atomic::Ordering::SeqCst)
             && !capabilities
                 .iter()
-                .any(|capability| capability == crate::host_decision::GENERATION_HANDOFF_CAPABILITY)
+                .any(|capability| capability == crate::host_decision::HANDOFF_ADMISSION_CAPABILITY)
         {
-            capabilities.push(crate::host_decision::GENERATION_HANDOFF_CAPABILITY.into());
+            capabilities.push(crate::host_decision::HANDOFF_ADMISSION_CAPABILITY.into());
         }
         capabilities
     }
@@ -2300,6 +2312,26 @@ impl HostCore {
             if decision == crate::host_conditional_drain::ConditionalDrainDecision::Drained {
                 self.clone().begin_drain().await;
             }
+            return Ok(());
+        }
+        // senpi `gate.intercept`: this host's own verdict on a handoff (`admit_handoff`, senpi#7044), answered with
+        // `success: true` whatever the verdict. A host without the hook routes the record as any unknown command.
+        if value["type"] == crate::host_handoff_admission::ADMIT_HANDOFF_COMMAND
+            && let Some(record) = value.as_object()
+            && let Some(admission) = self.admission.get()
+        {
+            let verdict =
+                crate::host_handoff_admission::judge_handoff_admission(record, &admission.engine);
+            (admission.log)(crate::host_handoff_admission::handoff_admission_log_line(
+                record,
+                &verdict,
+                &admission.engine,
+            ));
+            let answer = crate::host_handoff_admission::handoff_admission_response(
+                record.get("id"),
+                &verdict,
+            );
+            self.respond_record(connection, "", answer);
             return Ok(());
         }
         // senpi `gate.intercept`: the conditional idle handover's own request, answered with `success: true`
@@ -8189,9 +8221,19 @@ mod handoff_tests {
     #[tokio::test]
     async fn handoff_is_advertised_only_after_its_handler_is_installed() {
         let core = idle_core();
-        assert!(!core.advertised_capabilities().iter().any(|capability|capability==crate::host_decision::GENERATION_HANDOFF_CAPABILITY));
+        assert!(
+            !core
+                .advertised_capabilities()
+                .iter()
+                .any(|capability| capability == crate::host_decision::HANDOFF_ADMISSION_CAPABILITY)
+        );
         core.enable_handoff();
-        assert!(core.advertised_capabilities().iter().any(|capability|capability==crate::host_decision::GENERATION_HANDOFF_CAPABILITY));
+        assert!(
+            core.advertised_capabilities()
+                .iter()
+                .any(|capability| capability == crate::host_decision::HANDOFF_ADMISSION_CAPABILITY)
+        );
+        assert!(!core.advertised_capabilities().iter().any(|capability|capability==crate::host_decision::GENERATION_HANDOFF_CAPABILITY));
     }
     /// senpi `HostCoreGate.answered`: shutdown waits for a `begin_handover` still being answered, and settles at once
     /// when none is.
@@ -11505,9 +11547,10 @@ async fn run_socket_host(
     let (reason_tx, reason_rx) = tokio::sync::watch::channel::<Option<String>>(None);
     // An absent watchdog is inert, not a shutdown signal when its task returns.
     let _reason_sender = reason_tx.clone();
-    // A socket host installs the SIGUSR1 drain below, so it advertises `generation_handoff` and can
-    // be handed off to a newer generation instead of being killed (senpi multi-session-host.ts:268):
-    // the capability IS the proof a handler exists, and a host without it is never signalled.
+    // A socket host installs the SIGUSR1 drain below, so it advertises `handoff_admission` and can
+    // be handed off to a newer generation instead of being killed (senpi multi-session-host.ts:473):
+    // it judges each handoff itself (`admit_handoff`), and does not advertise the `generation_handoff` a
+    // client from before that admission acts on without asking (senpi#7044).
     let handoff_public_socket = public_socket.clone();
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
     let _drain_sender = drain_tx.clone();
@@ -11517,6 +11560,10 @@ async fn run_socket_host(
         let mut user1 =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
         core.enable_handoff();
+        core.enable_handoff_admission(crate::host_handoff_admission::HandoffAdmissionHook {
+            engine: maho_core::engine_build_identity::engine_build_identity().clone(),
+            log: Box::new(|line: String| eprintln!("senpi rpc host: {line}")),
+        });
         let drain_tx = drain_tx.clone();
         tokio::spawn(async move {
             loop {
