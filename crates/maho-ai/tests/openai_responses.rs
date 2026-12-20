@@ -195,6 +195,7 @@ fn convert(model: &Model, context: &Context) -> Vec<Value> {
         &allowed(&ALLOWED_TOOL_CALL_PROVIDERS),
         &ConvertResponsesMessagesOptions::default(),
     )
+    .expect("convert")
 }
 
 fn tool_call(id: &str, name: &str, arguments: Value) -> ContentBlock {
@@ -861,7 +862,8 @@ fn namespaces_round_trip_only_when_the_target_can_replay_them() {
         ))]),
         &allowed(&ALLOWED_TOOL_CALL_PROVIDERS),
         &options,
-    );
+    )
+    .expect("convert");
     assert_eq!(
         items_of(&same_model, "function_call")[0]["namespace"].as_str(),
         Some("dynamic_tools")
@@ -890,7 +892,8 @@ fn namespaces_round_trip_only_when_the_target_can_replay_them() {
             ))]),
             &allowed(&ALLOWED_TOOL_CALL_PROVIDERS),
             &options,
-        );
+        )
+        .expect("convert");
         let function_call = items_of(&replayed, "function_call");
         let custom_tool_call = items_of(&replayed, "custom_tool_call");
         assert_eq!(function_call.len(), 1);
@@ -1329,7 +1332,8 @@ fn custom_tool_namespaces_round_trip_from_output_item_done() {
         &context_with(vec![Message::Assistant(std::sync::Arc::new(message))]),
         &allowed(&ALLOWED_TOOL_CALL_PROVIDERS),
         &convert_options,
-    );
+    )
+    .expect("convert");
     let replayed = items_of(&input, "custom_tool_call");
     assert_eq!(replayed.len(), 1);
     assert_eq!(replayed[0]["id"].as_str(), Some("ctc_test"));
@@ -1715,7 +1719,8 @@ fn replay_reasoning(model: &Model, message: AssistantMessage) -> Value {
         &context,
         &allowed(&["azure-openai-responses"]),
         &ConvertResponsesMessagesOptions::default(),
-    );
+    )
+    .expect("convert");
     items_of(&input, "reasoning")
         .first()
         .map(|item| (*item).clone())
@@ -2701,6 +2706,7 @@ fn convert_plain(model: &Model, messages: Vec<Message>) -> Vec<Value> {
         &allowed(&ALLOWED_TOOL_CALL_PROVIDERS),
         &ConvertResponsesMessagesOptions::default(),
     )
+    .expect("convert")
 }
 
 fn configuration_update(effort: &str, timestamp: i64) -> Message {
@@ -3987,6 +3993,7 @@ fn responses_convert(
         &allowed(&["openai"]),
         &ConvertResponsesMessagesOptions::default(),
     )
+    .expect("convert")
 }
 
 fn assert_custom_patch_replay(items: &[Value], model_id: &str) {

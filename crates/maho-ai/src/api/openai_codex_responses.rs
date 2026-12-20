@@ -254,7 +254,7 @@ pub fn build_request_body(
             },
             ..ConvertResponsesMessagesOptions::default()
         },
-    );
+    )?;
 
     let mut body = Map::new();
     body.insert(String::from("model"), json!(model.id));
@@ -1346,6 +1346,7 @@ async fn process_web_socket_stream(
                         ..ConvertResponsesMessagesOptions::default()
                     },
                 )
+                .expect("convert responses messages")
                 .into_iter()
                 .filter(|item| {
                     !matches!(

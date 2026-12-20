@@ -430,6 +430,8 @@ pub struct ClearedQueue {
 
 #[derive(Clone, Debug, Default)]
 pub struct QueuedInputOptions {
+    /// Audio and video attachments carried alongside input-handler images.
+    pub media: Vec<maho_ai::types::ContentBlock>,
     /// senpi#7985: a person started this RPC input (its connection declared `interactive_user`, or marked it
     /// `origin: "person"`), so a Stop with `keepQueued` keeps it for the next turn. A TUI submit needs no flag: its
     /// source says a person started it (`person_started_input`).
@@ -508,6 +510,8 @@ impl std::error::Error for ExecuteToolError {}
 
 #[derive(Clone, Default)]
 pub struct PromptOptions {
+    /// Audio and video attachments carried alongside input-handler images.
+    pub media: Vec<maho_ai::types::ContentBlock>,
     pub tool_barrier: Option<crate::session_work_barrier::ToolBarrierSpec>,
     pub client_message_id: Option<String>,
     pub observed_pause_seq: Option<u64>,
@@ -3903,23 +3907,31 @@ impl SessionExtensionActions {
             lock(pending).push(receiver);
             ready
         });
-        let (text, images) = match content {
-            maho_ext_api::UserMessageContent::Text(text) => (text, Vec::new()),
+        let (text, images, media) = match content {
+            maho_ext_api::UserMessageContent::Text(text) => (text, Vec::new(), Vec::new()),
             maho_ext_api::UserMessageContent::Blocks(blocks) => {
                 let mut text = Vec::new();
                 let mut images = Vec::new();
+                let mut media = Vec::new();
                 for block in blocks {
                     match block {
                         maho_ext_api::ToolContent::Text { text: part, .. } => text.push(part),
                         maho_ext_api::ToolContent::Image { data, mime_type } => {
                             images.push(ImageContent { data, mime_type })
                         }
-                        // The extension sendMessage path carries text and images only.
-                        maho_ext_api::ToolContent::Audio { .. }
-                        | maho_ext_api::ToolContent::Video { .. } => {}
+                        maho_ext_api::ToolContent::Audio { data, mime_type } => {
+                            media.push(maho_ai::types::ContentBlock::Audio(
+                                maho_ai::types::AudioContent { data, mime_type },
+                            ));
+                        }
+                        maho_ext_api::ToolContent::Video { data, mime_type } => {
+                            media.push(maho_ai::types::ContentBlock::Video(
+                                maho_ai::types::VideoContent { data, mime_type },
+                            ));
+                        }
                     }
                 }
-                (text.join("\n"), images)
+                (text.join("\n"), images, media)
             }
         };
         let guard = session.work_barrier.begin();
@@ -3945,6 +3957,7 @@ impl SessionExtensionActions {
                     &text,
                     PromptOptions {
                         images: Some(images.clone()),
+                        media: media.clone(),
                         source: Some(InputSource::Extension),
                         input_origin: person.then_some(InputOrigin::Person),
                         streaming_behavior: options.deliver_as,
@@ -3970,6 +3983,7 @@ impl SessionExtensionActions {
                     session.queue_expanded_input(
                         text,
                         Some(images),
+                        media,
                         mode,
                         None,
                         Some(InputSource::Extension),
@@ -5044,19 +5058,17 @@ fn mint_queued_id(state: &mut AgentSessionState) -> String {
     format!("q_{}", state.next_queued_id)
 }
 
-/// senpi `_changeQueuedInput`'s edit: the same user message with its text replaced, its images kept.
+/// senpi `_changeQueuedInput`'s edit: replace the text while retaining the attachments.
 fn with_user_text(message: &AgentMessage, text: &str) -> AgentMessage {
     let Some(maho_ai::types::Message::User(user)) = message.try_as_llm() else {
         return message.clone();
     };
-    let images: Vec<ImageContent> = match &user.content {
+    let attachments: Vec<maho_ai::types::ContentBlock> = match &user.content {
         maho_ai::types::UserContent::Text(_) => Vec::new(),
         maho_ai::types::UserContent::Blocks(blocks) => blocks
             .iter()
-            .filter_map(|block| match block {
-                maho_ai::types::ContentBlock::Image(image) => Some(image.clone()),
-                _ => None,
-            })
+            .filter(|block| !matches!(block, maho_ai::types::ContentBlock::Text(_)))
+            .cloned()
             .collect(),
     };
     let mut content = vec![maho_ai::types::ContentBlock::Text(
@@ -5065,7 +5077,7 @@ fn with_user_text(message: &AgentMessage, text: &str) -> AgentMessage {
             ..Default::default()
         },
     )];
-    content.extend(images.into_iter().map(maho_ai::types::ContentBlock::Image));
+    content.extend(attachments);
     maho_ai::types::Message::User(maho_ai::types::UserMessage {
         content: maho_ai::types::UserContent::Blocks(content),
         timestamp: user.timestamp,
@@ -7804,19 +7816,28 @@ impl AgentSession {
                 .get("images")
                 .and_then(Value::as_array)
                 .is_some_and(|i| !i.is_empty());
+            let has_media = input
+                .get("media")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| !blocks.is_empty());
             if input["prepare"] == true
                 && crate::manual_continue::is_manual_continue_submission(
                     text,
                     self.agent.has_messages(),
-                    has_images,
+                    has_images || has_media,
                 )
             {
                 continue;
             }
             let text = self.expand_input(text, input["prepare"] == true)?;
-            let content = if has_images {
+            let content = if has_images || has_media {
                 let mut blocks = vec![json!({"type":"text","text":text})];
-                blocks.extend(input["images"].as_array().expect("images").iter().cloned());
+                if let Some(images) = input.get("images").and_then(Value::as_array) {
+                    blocks.extend(images.iter().cloned());
+                }
+                if let Some(media) = input.get("media").and_then(Value::as_array) {
+                    blocks.extend(media.iter().cloned());
+                }
                 json!(blocks)
             } else {
                 json!(text)
@@ -8710,6 +8731,9 @@ impl AgentSession {
             {
                 input["images"] = serde_json::to_value(images).map_err(|e| e.to_string())?;
             }
+            if !options.media.is_empty() {
+                input["media"] = serde_json::to_value(&options.media).map_err(|e| e.to_string())?;
+            }
             if options.expand_prompt_templates.unwrap_or(true) {
                 input["prepare"] = json!(true);
             }
@@ -9473,6 +9497,7 @@ impl AgentSession {
             self.queue_expanded_input(
                 text.to_owned(),
                 options.images,
+                options.media,
                 StreamingBehavior::FollowUp,
                 None,
                 options.source,
@@ -9504,7 +9529,8 @@ impl AgentSession {
             options
                 .images
                 .as_ref()
-                .is_some_and(|images| !images.is_empty()),
+                .is_some_and(|images| !images.is_empty())
+                || !options.media.is_empty(),
         ) {
             heap_future(|| {
                 self.send_custom_message_content(
@@ -9611,6 +9637,7 @@ impl AgentSession {
                     QueuedInputOptions {
                         source: options.source,
                         from_prompt: true,
+                        media: options.media,
                         client_message_id: options.client_message_id.clone(),
                         person_started: options.person_started,
                         submitted_text: Some(submitted_text.to_owned()),
@@ -9819,6 +9846,7 @@ impl AgentSession {
             let queued_id = self.queue_expanded_input_with_announce(
                 text,
                 images,
+                options.media,
                 mode,
                 None,
                 options.source,
@@ -10059,7 +10087,13 @@ impl AgentSession {
             }
         };
         let prepared_images = images.clone();
-        let user_message = make_user_message(&text, images, options.client_message_id.clone());
+        let prepared_media = options.media.clone();
+        let user_message = make_user_message_with_media(
+            &text,
+            images,
+            options.client_message_id.clone(),
+            options.media,
+        );
         self.remember_input_source(
             &user_message,
             Some(options.source.unwrap_or(InputSource::Interactive)),
@@ -10118,6 +10152,9 @@ impl AgentSession {
                 && !images.is_empty()
             {
                 held["images"] = serde_json::to_value(images).map_err(|e| e.to_string())?;
+            }
+            if !prepared_media.is_empty() {
+                held["media"] = serde_json::to_value(prepared_media).map_err(|e| e.to_string())?;
             }
             self.hold_input(held)?;
             self.state()
@@ -10483,6 +10520,7 @@ impl AgentSession {
                 text,
                 PromptOptions {
                     images,
+                    media: options.media,
                     streaming_behavior: Some(mode),
                     source: options.source,
                     human_input_reported: true,
@@ -10552,6 +10590,7 @@ impl AgentSession {
         let queued_id = self.queue_expanded_input(
             text,
             images,
+            options.media,
             mode,
             options.enqueue_order,
             options.source,
@@ -10574,6 +10613,7 @@ impl AgentSession {
         &self,
         text: String,
         images: Option<Vec<ImageContent>>,
+        media: Vec<maho_ai::types::ContentBlock>,
         mode: StreamingBehavior,
         enqueue_order: Option<u64>,
         source: Option<InputSource>,
@@ -10583,6 +10623,7 @@ impl AgentSession {
         self.queue_expanded_input_with_announce(
             text,
             images,
+            media,
             mode,
             enqueue_order,
             source,
@@ -10599,6 +10640,7 @@ impl AgentSession {
         &self,
         text: String,
         images: Option<Vec<ImageContent>>,
+        media: Vec<maho_ai::types::ContentBlock>,
         mode: StreamingBehavior,
         enqueue_order: Option<u64>,
         source: Option<InputSource>,
@@ -10609,7 +10651,7 @@ impl AgentSession {
         let enqueue_order = enqueue_order.or_else(|| ahead.then(|| self.order_ahead_of_queued()));
         let queued_id =
             self.record_queued_input(&text, mode, enqueue_order, client_message_id.clone(), None);
-        let message = make_user_message(&text, images, client_message_id);
+        let message = make_user_message_with_media(&text, images, client_message_id, media);
         self.remember_input_source(&message, Some(source.unwrap_or(InputSource::Interactive)));
         self.state()
             .queued_messages
@@ -28037,6 +28079,15 @@ fn make_user_message(
     images: Option<Vec<ImageContent>>,
     client_message_id: Option<String>,
 ) -> AgentMessage {
+    make_user_message_with_media(text, images, client_message_id, Vec::new())
+}
+
+fn make_user_message_with_media(
+    text: &str,
+    images: Option<Vec<ImageContent>>,
+    client_message_id: Option<String>,
+    media: Vec<maho_ai::types::ContentBlock>,
+) -> AgentMessage {
     let mut content = vec![maho_ai::types::ContentBlock::Text(
         maho_ai::types::TextContent {
             text: text.to_owned(),
@@ -28049,6 +28100,7 @@ fn make_user_message(
             .into_iter()
             .map(maho_ai::types::ContentBlock::Image),
     );
+    content.extend(media);
     maho_ai::types::Message::User(maho_ai::types::UserMessage {
         content: maho_ai::types::UserContent::Blocks(content),
         timestamp: maho_ai::utils::diagnostics::now_ms(),

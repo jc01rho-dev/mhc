@@ -90,6 +90,8 @@ pub struct ConvertResponsesMessagesOptions {
     pub deferred_tools_mode: Option<ResponsesDeferredToolsMode>,
     pub tool_options: ConvertResponsesToolsOptions,
     pub seal_context_provenance: Option<bool>,
+    /// Request-local uploaded file IDs keyed by the original base64 payload.
+    pub video_files: Option<BTreeMap<String, String>>,
 }
 
 /// `OpenAIResponsesStreamOptions`.
@@ -285,13 +287,65 @@ fn build_foreign_responses_item_id(item_id: &str) -> String {
     }
 }
 
+/// `userPart`: a Responses user content part for one input block.
+fn responses_user_part(
+    item: &ContentBlock,
+    options: &ConvertResponsesMessagesOptions,
+) -> Result<Value, String> {
+    match item {
+        ContentBlock::Text(text) => Ok(json!({
+            "type": "input_text",
+            "text": sanitize_surrogates(&text.text),
+        })),
+        ContentBlock::Video(video) => responses_video_part(&video.data, options),
+        ContentBlock::Image(image) if crate::types::is_video_mime_type(&image.mime_type) => {
+            responses_video_part(&image.data, options)
+        }
+        ContentBlock::Audio(audio) => Ok(json!({
+            "type": "input_audio",
+            "audio_url": format!("data:{};base64,{}", audio.mime_type, audio.data),
+        })),
+        ContentBlock::Image(image) => Ok(json!({
+            "type": "input_image",
+            "detail": "auto",
+            "image_url": format!("data:{};base64,{}", image.mime_type, image.data),
+        })),
+        other => Err(format!(
+            "Responses user content cannot carry {} blocks",
+            other.type_name()
+        )),
+    }
+}
+
+fn responses_video_part(
+    data: &str,
+    options: &ConvertResponsesMessagesOptions,
+) -> Result<Value, String> {
+    // Compaction seals message ordinals before transport; it must not upload or persist file IDs.
+    if options.seal_context_provenance == Some(true) {
+        return Ok(json!({ "type": "input_text", "text": "(video attachment)" }));
+    }
+    let file_id = options
+        .video_files
+        .as_ref()
+        .and_then(|files| files.get(data))
+        .ok_or_else(|| {
+            String::from("Responses video requires a Files API upload before message conversion")
+        })?;
+    Ok(json!({
+        "type": "input_video_reference",
+        "execution": "server",
+        "file_id": file_id,
+    }))
+}
+
 /// `convertResponsesMessages`.
 pub fn convert_responses_messages(
     model: &Model,
     context: &Context,
     allowed_tool_call_providers: &BTreeSet<String>,
     options: &ConvertResponsesMessagesOptions,
-) -> Vec<Value> {
+) -> Result<Vec<Value>, String> {
     convert_responses_messages_with_provenance(
         model,
         context,
@@ -299,7 +353,7 @@ pub fn convert_responses_messages(
         options,
         &[],
     )
-    .0
+    .map(|(messages, _)| messages)
 }
 
 /// senpi `contextProvenanceForInput`: seal an unsealed provenance with the message fingerprint, or
@@ -351,7 +405,7 @@ pub fn convert_responses_messages_with_provenance(
     allowed_tool_call_providers: &BTreeSet<String>,
     options: &ConvertResponsesMessagesOptions,
     provenance: &[Option<ContextProvenance>],
-) -> (Vec<Value>, Vec<Option<ContextProvenance>>) {
+) -> Result<(Vec<Value>, Vec<Option<ContextProvenance>>), String> {
     let resolved_context = crate::types::transcript::resolve_provider_context(
         context,
         model.compat.as_ref().is_some_and(|compat| {
@@ -536,28 +590,8 @@ pub fn convert_responses_messages_with_provenance(
                 UserContent::Blocks(blocks) => {
                     let content: Vec<Value> = blocks
                         .iter()
-                        .map(|item| match item {
-                            ContentBlock::Text(text) => {
-                                json!({ "type": "input_text", "text": sanitize_surrogates(&text.text) })
-                            }
-                            ContentBlock::Image(image) => json!({
-                                "type": "input_image",
-                                "detail": "auto",
-                                "image_url": format!("data:{};base64,{}", image.mime_type, image.data),
-                            }),
-                            ContentBlock::Audio(audio) => json!({
-                                "type": "input_image",
-                                "detail": "auto",
-                                "image_url": format!("data:{};base64,{}", audio.mime_type, audio.data),
-                            }),
-                            ContentBlock::Video(video) => json!({
-                                "type": "input_image",
-                                "detail": "auto",
-                                "image_url": format!("data:{};base64,{}", video.mime_type, video.data),
-                            }),
-                            _ => json!({ "type": "input_image", "detail": "auto", "image_url": "data:;base64," }),
-                        })
-                        .collect();
+                        .map(|item| responses_user_part(item, options))
+                        .collect::<Result<Vec<_>, _>>()?;
                     if content.is_empty() {
                         continue;
                     }
@@ -750,7 +784,26 @@ pub fn convert_responses_messages_with_provenance(
             }
             Message::ToolResult(result) => {
                 let (call_id, item_id_raw) = split_call_id(&result.tool_call_id);
-                let output = convert_tool_result_output(model, &result.content);
+                // Function outputs allow text, image and file only. Keep the call paired,
+                // then attach audio and hosted video as adjacent user content.
+                let mut attachments: Vec<Value> = Vec::new();
+                let mut remaining: Vec<ContentBlock> = Vec::new();
+                for block in &result.content {
+                    match block {
+                        ContentBlock::Text(_) => remaining.push(block.clone()),
+                        ContentBlock::Image(image)
+                            if !crate::types::is_video_mime_type(&image.mime_type) =>
+                        {
+                            remaining.push(block.clone())
+                        }
+                        other => attachments.push(responses_user_part(other, options)?),
+                    }
+                }
+                let output = if !attachments.is_empty() && remaining.is_empty() {
+                    Value::from("(see attached media)")
+                } else {
+                    convert_tool_result_output(model, &remaining)
+                };
                 let custom_input_property = options
                     .grammar_tool_input_properties
                     .get(&result.tool_name)
@@ -779,6 +832,9 @@ pub fn convert_responses_messages_with_provenance(
                         "call_id": call_id,
                         "output": output,
                     }));
+                }
+                if !attachments.is_empty() {
+                    messages.push(json!({ "role": "user", "content": attachments }));
                 }
 
                 let mut deferred_tools: Vec<Tool> = Vec::new();
@@ -841,7 +897,7 @@ pub fn convert_responses_messages_with_provenance(
     }
     item_provenance.resize(messages.len(), current_provenance.take());
 
-    (messages, item_provenance)
+    Ok((messages, item_provenance))
 }
 
 /// `convertResponsesTools`.
@@ -2433,6 +2489,7 @@ mod tests {
                 },
                 provenance,
             )
+            .expect("convert")
         };
         // Sealing stamps the source message fingerprint onto its own input item only.
         let (items, sealed) = convert(
@@ -2484,7 +2541,8 @@ mod tests {
                 grammar_tool_input_properties: BTreeMap::from([("query".into(), "input".into())]),
                 ..Default::default()
             },
-        );
+        )
+        .expect("convert");
         assert_eq!(input[0]["type"], "custom_tool_call");
         assert!(input[0].get("id").is_none());
     }
@@ -2555,7 +2613,8 @@ mod tests {
                 system_prompt_cache_breakpoint: Some(true),
                 ..Default::default()
             },
-        );
+        )
+        .expect("convert");
         assert_eq!(input[0]["content"][0]["type"], "input_text");
         assert_eq!(
             input[0]["content"][0]["prompt_cache_breakpoint"],
@@ -2587,7 +2646,8 @@ mod tests {
                 ..Default::default()
             };
             let input =
-                convert_responses_messages(&model, &context, &BTreeSet::new(), &Default::default());
+                convert_responses_messages(&model, &context, &BTreeSet::new(), &Default::default())
+                    .expect("convert");
             assert_eq!(input.len(), expected);
             if expected == 1 {
                 assert_eq!(input[0], raw);
@@ -2657,7 +2717,8 @@ mod tests {
                     &context,
                     &BTreeSet::new(),
                     &Default::default(),
-                );
+                )
+                .expect("convert");
                 let expected = if api != "openai-completions" && capability == Some(json!(true)) {
                     vec![json!({"type": "configuration_update", "reasoning": {"effort": "high"}})]
                 } else {
@@ -2691,7 +2752,8 @@ mod tests {
             ..Context::default()
         };
         let input =
-            convert_responses_messages(&model, &context, &BTreeSet::new(), &Default::default());
+            convert_responses_messages(&model, &context, &BTreeSet::new(), &Default::default())
+                .expect("convert");
         assert_eq!(
             input,
             vec![json!({"type": "configuration_update", "reasoning": {"effort": "high"}})]

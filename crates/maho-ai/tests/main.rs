@@ -53,6 +53,8 @@ pub mod independent_image_boundary;
 pub mod openai_completions;
 #[path = "openai_responses.rs"]
 pub mod openai_responses;
+#[path = "openai_responses_media.rs"]
+pub mod openai_responses_media;
 #[path = "provider_async_hooks.rs"]
 pub mod provider_async_hooks;
 #[path = "replay_misc.rs"]

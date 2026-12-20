@@ -282,7 +282,7 @@ pub fn build_params(
             grammar_tool_input_properties: grammar_tool_input_properties.clone(),
             ..ConvertResponsesMessagesOptions::default()
         },
-    );
+    )?;
 
     let mut params = Map::new();
     params.insert("model".into(), json!(deployment_name));
