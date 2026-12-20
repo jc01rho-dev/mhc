@@ -20,12 +20,18 @@
 
 use std::future::Future;
 
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use super::port::{CloseAnswer, CloseGraceful, CloseOptions, CloseOutcome, ControlResult, refuse};
+use super::port::{
+    CloseAnswer, CloseGraceful, CloseOptions, CloseOutcome, ControlError, ControlResult, refuse,
+};
 
 /// senpi `unload_session { graceful, waitMs }` (omo #14313).
 pub const UNLOAD_GRACEFUL: &str = "unload_graceful";
+
+/// The recovery step of a host whose engine cannot close gracefully.
+const UPDATE_HOST: &str = "Update omo on that device and restart its host, or close the thread with force: true (its running turn is stopped).";
 
 /// Default graceful drain when the caller names no `wait_ms` and what of the call budget stays reserved for the answer.
 const GRACEFUL_WAIT_MS: i64 = 30_000;
@@ -331,7 +337,7 @@ where
             format!(
                 "The engine holding thread {session_id} cannot close it gracefully: it runs a senpi from before graceful close."
             ),
-            "Update omo on that device and restart its host, or close the thread with force: true (its running turn is stopped).",
+            UPDATE_HOST,
             Some(json!({ "command": "unload_session", "capability": UNLOAD_GRACEFUL })),
         ));
     }
@@ -444,6 +450,88 @@ where
     refused_unload(session_id, &data, send).await
 }
 
+/// Why an unload that neither unloaded nor lacks support was refused: a draining host, or the blocker the engine named.
+fn unload_blocked(session_id: &str, refused: &Map<String, Value>) -> ControlError {
+    if refused.get("reason").and_then(Value::as_str) == Some("host_draining") {
+        return refuse(
+            "device_unavailable",
+            format!(
+                "The host holding thread {session_id} is shutting down and refused to close it."
+            ),
+            "Retry once that host has restarted.",
+            Some(json!({ "command": "unload_session", "reason": "host_draining" })),
+        );
+    }
+    let detail = refused
+        .get("detail")
+        .and_then(Value::as_str)
+        .map(|detail| format!(": {detail}"))
+        .unwrap_or_default();
+    let mut details = fields([
+        ("command", json!("unload_session")),
+        (
+            "reason",
+            refused.get("reason").cloned().unwrap_or(Value::Null),
+        ),
+    ]);
+    if let Some(detail) = refused.get("detail") {
+        details.insert("detail".into(), detail.clone());
+    }
+    // Deliveries an interrupt handed back before a later blocker refused the unload are gone from the session
+    // either way.
+    if let Some(dropped) =
+        deliveries_of(refused.get("dropped")).filter(|dropped| !dropped.is_empty())
+    {
+        details.insert("dropped_deliveries".into(), json!(dropped));
+    }
+    refuse(
+        "unsupported",
+        format!(
+            "The host holding thread {session_id} refused to close it ({}{detail}).",
+            text_of(refused.get("reason"))
+        ),
+        "Read the thread and retry once its work settles.",
+        Some(Value::Object(details)),
+    )
+}
+
+/// What an explicit unload answered (upstream `unloadAnswer`'s ok branch).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnloadAnswer {
+    pub thread: String,
+    pub unloaded: bool,
+    pub dropped_deliveries: Vec<String>,
+    pub detached_children: Vec<String>,
+}
+
+/// An explicit unload never falls through to the close ladder's irreversible `close_session` fallback (upstream
+/// `unloadAnswer`): `unloaded` answers the dropped deliveries and detached children, any other answer is refused.
+pub fn unload_answer(thread: &str, data: &Map<String, Value>) -> ControlResult<UnloadAnswer> {
+    if data.get("outcome").and_then(Value::as_str) == Some("unloaded") {
+        return Ok(UnloadAnswer {
+            thread: thread.to_owned(),
+            unloaded: true,
+            dropped_deliveries: deliveries_of(data.get("dropped")).unwrap_or_default(),
+            detached_children: strings(data.get("detached_children")),
+        });
+    }
+    match data.get("reason").and_then(Value::as_str) {
+        Some("unsupported") => Err(refuse(
+            "unsupported",
+            "The host cannot unload this session.",
+            "Update the host.",
+            None,
+        )),
+        Some("turn_active") => Err(refuse(
+            "turn_active",
+            "The session is running.",
+            "Wait for idle or use interrupt.",
+            None,
+        )),
+        _ => Err(unload_blocked(thread, data)),
+    }
+}
+
 async fn refused_unload<F, Fut>(
     session_id: &str,
     refused: &Map<String, Value>,
@@ -453,49 +541,8 @@ where
     F: Fn(Value, Option<i64>) -> Fut,
     Fut: Future<Output = ControlResult<RecordAnswer>>,
 {
-    let reason = refused.get("reason").and_then(Value::as_str);
-    if reason == Some("host_draining") {
-        return Err(refuse(
-            "device_unavailable",
-            format!(
-                "The host holding thread {session_id} is shutting down and refused to close it."
-            ),
-            "Retry once that host has restarted.",
-            Some(json!({ "command": "unload_session", "reason": "host_draining" })),
-        ));
-    }
-    if reason != Some("unsupported") {
-        let detail = refused
-            .get("detail")
-            .and_then(Value::as_str)
-            .map(|detail| format!(": {detail}"))
-            .unwrap_or_default();
-        let mut details = fields([
-            ("command", json!("unload_session")),
-            (
-                "reason",
-                refused.get("reason").cloned().unwrap_or(Value::Null),
-            ),
-        ]);
-        if let Some(detail) = refused.get("detail") {
-            details.insert("detail".into(), detail.clone());
-        }
-        // Deliveries an interrupt handed back before a later blocker refused the unload are gone from the session
-        // either way.
-        if let Some(dropped) =
-            deliveries_of(refused.get("dropped")).filter(|dropped| !dropped.is_empty())
-        {
-            details.insert("dropped_deliveries".into(), json!(dropped));
-        }
-        return Err(refuse(
-            "unsupported",
-            format!(
-                "The host holding thread {session_id} refused to close it ({}{detail}).",
-                text_of(refused.get("reason"))
-            ),
-            "Read the thread and retry once its work settles.",
-            Some(Value::Object(details)),
-        ));
+    if refused.get("reason").and_then(Value::as_str) != Some("unsupported") {
+        return Err(unload_blocked(session_id, refused));
     }
     if let RecordAnswer::Gone(_) = send(
         json!({ "type": "close_session", "sessionId": session_id }),
@@ -1006,5 +1053,81 @@ mod tests {
             "{details}"
         );
         assert_eq!(details.get("wait_capped"), None);
+    }
+
+    fn unload_of(value: Value) -> ControlResult<UnloadAnswer> {
+        unload_answer("t1", &value.as_object().cloned().unwrap_or_default())
+    }
+
+    fn unload_refusal(value: Value) -> (String, Value) {
+        match unload_of(value) {
+            Err(ControlError::Refused(failure)) => (
+                failure.code.as_str().to_owned(),
+                failure.details.clone().unwrap_or(Value::Null),
+            ),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_explicit_unload_answers_its_dropped_deliveries_and_detached_children() {
+        assert_eq!(
+            unload_of(json!({
+                "outcome": "unloaded",
+                "dropped": { "deliveries": ["d1", "d2"] },
+                "detached_children": ["c1"],
+            })),
+            Ok(UnloadAnswer {
+                thread: "t1".to_owned(),
+                unloaded: true,
+                dropped_deliveries: vec!["d1".to_owned(), "d2".to_owned()],
+                detached_children: vec!["c1".to_owned()],
+            })
+        );
+        assert_eq!(
+            unload_of(json!({ "outcome": "unloaded" })),
+            Ok(UnloadAnswer {
+                thread: "t1".to_owned(),
+                unloaded: true,
+                dropped_deliveries: Vec::new(),
+                detached_children: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn an_explicit_unload_refusal_never_falls_back_to_close_session() {
+        assert_eq!(
+            unload_refusal(json!({ "outcome": "refused", "reason": "unsupported" })),
+            ("unsupported".to_owned(), Value::Null)
+        );
+        assert_eq!(
+            unload_refusal(json!({ "outcome": "refused", "reason": "turn_active" })),
+            ("turn_active".to_owned(), Value::Null)
+        );
+        assert_eq!(
+            unload_refusal(json!({ "outcome": "refused", "reason": "host_draining" })),
+            (
+                "device_unavailable".to_owned(),
+                json!({ "command": "unload_session", "reason": "host_draining" })
+            )
+        );
+        assert_eq!(
+            unload_refusal(json!({
+                "outcome": "refused",
+                "reason": "work_pending",
+                "detail": "bash",
+                "dropped": { "deliveries": ["d1"] },
+            })),
+            (
+                "unsupported".to_owned(),
+                json!({
+                    "command": "unload_session",
+                    "reason": "work_pending",
+                    "detail": "bash",
+                    "dropped_deliveries": ["d1"],
+                })
+            )
+        );
     }
 }

@@ -439,6 +439,7 @@ pub const ROOT_CALLS: &[CallSpec] = &[
         key: "threads.unload",
         input: object(&[
             field("thread", THREAD),
+            IDEMPOTENCY_KEY,
             optional("interrupt", BOOL),
             optional("force", BOOL),
             optional("clear_queue", BOOL),

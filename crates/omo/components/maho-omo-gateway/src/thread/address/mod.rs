@@ -33,7 +33,7 @@ mod two_devices;
 
 pub use account::{
     Account, AccountAttempt, AccountRead, AccountReads, Reads, StatusRound, account_devices,
-    read_account, read_roster, roster_account,
+    read_account, read_roster,
 };
 pub use bare::{BareResolved, device_name_of, listed_entry, resolve_bare};
 pub use device::{
@@ -45,7 +45,8 @@ pub use ladder::{LadderResult, ladder};
 pub use on_device::resolve_on_device;
 pub use probe::{Known, pinned, probe_across};
 pub use refusals::{
-    AddressCandidate, ThreadRefusal, as_failure, as_refusal, refusal, tool_refusal, with_addresses,
+    AddressCandidate, DEVICE_ADDRESS_HINT, LISTING_UNREACHABLE, ThreadRefusal, as_failure,
+    as_refusal, listing_failure, refusal, tool_refusal, with_addresses,
 };
 pub use resolve::resolve_address;
 pub use types::{

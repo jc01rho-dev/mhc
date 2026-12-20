@@ -11,7 +11,6 @@ use std::sync::Arc;
 use maho_thread_address_core::{
     DeviceListing, SilentDevice, SilentReason, devices_silent, is_thread_id,
 };
-use serde_json::json;
 
 use crate::thread::addressing::ThreadAddressEntry;
 use crate::thread::contracts_results::ThreadStatus;
@@ -23,7 +22,9 @@ use super::account::{Account, AccountAttempt, Reads};
 use super::holder::{RemoteTarget, holder_target};
 use super::ladder::ladder;
 use super::probe::probe_across;
-use super::refusals::{ThreadRefusal, refusal, tool_refusal, with_addresses};
+use super::refusals::{
+    LISTING_UNREACHABLE, ThreadRefusal, as_refusal, listing_failure, tool_refusal, with_addresses,
+};
 use super::types::{Found, Resolution, ResolveContext, ResolveOptions};
 
 /// A bare resolution's answer, and the account it read (when it read one).
@@ -79,12 +80,11 @@ async fn account_book(remote: &RemoteThreadSurface, text: &str, read: &AccountAt
     let account = match read {
         AccountAttempt::Failed(message) => {
             return Book {
-                unavailable: Some(refusal(
-                    "device_unavailable",
-                    "The account's session listing could not be reached.",
-                    "Retry when the device service is reachable.",
-                    Some(json!({ "reason": message })),
-                )),
+                unavailable: Some(as_refusal(listing_failure(
+                    message,
+                    LISTING_UNREACHABLE,
+                    None,
+                ))),
                 ..Book::default()
             };
         }

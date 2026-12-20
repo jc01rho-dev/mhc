@@ -5,6 +5,36 @@ use crate::behaviour_changes::ChangeId;
 
 pub const THREAD_LINES: &[MatrixLine] = &[
     MatrixLine {
+        section: "4.6",
+        capability: "`threads.messages`: the engine's own message list of a session on this device",
+        doc_row: None,
+        slug: "messages",
+        rows: &["threads.messages"],
+        no_row: None,
+        input: None,
+        root: None,
+        cells: Cells {
+            person: Cell::Allow { note: None },
+            script: Cell::Allow { note: None },
+            connector: Cell::Refuse {
+                code: "sender_not_allowed",
+                change: None,
+                note: None,
+            },
+            session: Cell::Refuse {
+                code: "sender_not_allowed",
+                change: None,
+                note: None,
+            },
+            service: Cell::Refuse {
+                code: "sender_not_allowed",
+                change: None,
+                note: None,
+            },
+        },
+        split: None,
+    },
+    MatrixLine {
         section: "4.1",
         capability: "List, read, entries, get, wait, follow",
         doc_row: None,
