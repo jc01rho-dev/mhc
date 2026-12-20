@@ -51,12 +51,16 @@ pub mod gpt_6_2_catalog;
 pub mod gpt_6_3_catalog;
 #[path = "independent_image_boundary.rs"]
 pub mod independent_image_boundary;
+#[path = "model_switch_legacy_replay.rs"]
+pub mod model_switch_legacy_replay;
 #[path = "openai_completions.rs"]
 pub mod openai_completions;
 #[path = "openai_responses.rs"]
 pub mod openai_responses;
 #[path = "provider_async_hooks.rs"]
 pub mod provider_async_hooks;
+#[path = "quoted_replay_transcript.rs"]
+pub mod quoted_replay_transcript;
 #[path = "replay_misc.rs"]
 pub mod replay_misc;
 #[path = "replay_recovery.rs"]
