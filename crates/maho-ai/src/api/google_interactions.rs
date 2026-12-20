@@ -18,7 +18,7 @@ use crate::api::constrained_sampling::get_json_schema_tool_parameters;
 use crate::api::google_interactions_errors::{
     classify_google_interactions_error, classify_google_interactions_stream_error,
 };
-use crate::api::google_shared::ResolvedGoogleThinkingLevel;
+use crate::api::google_shared::{ResolvedGoogleThinkingLevel, resolve_google_thinking_level};
 use crate::api::simple_options::build_base_options;
 use crate::api::transform_messages::{TransformMessagesOptions, transform_messages};
 use crate::models::{calculate_cost, clamp_thinking_level};
@@ -151,48 +151,23 @@ pub fn stream_simple(
         base.extra
             .insert(TOOL_CHOICE_KEY.into(), json!(tool_choice_str(tool_choice)));
     }
-    let Some(reasoning) = simple.reasoning else {
-        return stream(model, context, Some(base));
-    };
-    if !model.reasoning {
-        return stream(model, context, Some(base));
-    }
-    let level = clamp_thinking_level(model, reasoning.into());
-    match resolve_thinking_level(model, level) {
-        Some(thinking_level) => {
-            base.extra.insert(
-                THINKING_LEVEL_KEY.into(),
-                Value::String(thinking_level.as_str().to_owned()),
-            );
-            stream(model, context, Some(base))
-        }
-        None => stream(model, context, Some(base)),
-    }
-}
-
-fn resolve_thinking_level(
-    model: &Model,
-    level: ModelThinkingLevel,
-) -> Option<GoogleInteractionsThinkingLevel> {
+    let requested = simple
+        .reasoning
+        .map(ModelThinkingLevel::from)
+        .unwrap_or(ModelThinkingLevel::Off);
+    let level = clamp_thinking_level(model, requested);
     if level == ModelThinkingLevel::Off {
-        return None;
+        return stream(model, context, Some(base));
     }
-    let mapped = model
-        .thinking_level_map
-        .as_ref()
-        .and_then(|map| map.get(&level))
-        .and_then(|entry| entry.as_ref());
-    let resolved = mapped
-        .map(|value| value.to_lowercase())
-        .unwrap_or_else(|| level.as_str().to_owned());
-    match resolved.as_str() {
-        "minimal" => Some(ResolvedGoogleThinkingLevel::Minimal),
-        "low" => Some(ResolvedGoogleThinkingLevel::Low),
-        "medium" => Some(ResolvedGoogleThinkingLevel::Medium),
-        "high" => Some(ResolvedGoogleThinkingLevel::High),
-        "xhigh" => Some(ResolvedGoogleThinkingLevel::Xhigh),
-        _ => None,
-    }
+    let thinking_level = match resolve_google_thinking_level(model, level) {
+        Ok(thinking_level) => thinking_level,
+        Err(message) => return crate::utils::lazy::error_stream(model, &message),
+    };
+    base.extra.insert(
+        THINKING_LEVEL_KEY.into(),
+        Value::String(thinking_level.as_str().to_owned()),
+    );
+    stream(model, context, Some(base))
 }
 
 fn create_output(model: &Model) -> AssistantMessage {
@@ -1074,4 +1049,201 @@ async fn drive(
     });
     sink.end(Some(output.clone()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{
+        TextContent, ThinkingLevel, Tool, ToolResultMessage, UserContent, UserMessage,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct RecordedRequest {
+        body: Value,
+    }
+
+    async fn start_api(events: Vec<Value>) -> (String, Arc<Mutex<Vec<RecordedRequest>>>) {
+        let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut sse = String::new();
+        for event in events {
+            sse.push_str(&format!("data: {event}\n\n"));
+        }
+        sse.push_str("data: [DONE]\n\n");
+        let sse = Arc::new(sse);
+        let sink = requests.clone();
+        let router = axum::Router::new().fallback(axum::routing::post(
+            move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let sink = sink.clone();
+                let sse = sse.clone();
+                async move {
+                    let parsed: Value = serde_json::from_slice(&body).expect("JSON request body");
+                    assert_eq!(
+                        headers
+                            .get("content-type")
+                            .and_then(|value| value.to_str().ok()),
+                        Some("application/json")
+                    );
+                    sink.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(RecordedRequest { body: parsed });
+                    ([("content-type", "text/event-stream")], (*sse).clone())
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind api");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{address}/v1beta"), requests)
+    }
+
+    fn plan_model(base_url: &str) -> Model {
+        let mut model = crate::models_generated::get_builtin_provider_models("google")
+            .expect("models")[0]
+            .clone();
+        model.id = "gemini-4-neon".into();
+        model.api = "google-interactions".into();
+        model.provider = "google-per-user-quota".into();
+        model.base_url = base_url.into();
+        model.reasoning = true;
+        model.thinking_level_map = Some(
+            [
+                (ModelThinkingLevel::Off, None),
+                (ModelThinkingLevel::Minimal, None),
+                (ModelThinkingLevel::Low, Some("LOW".to_owned())),
+                (ModelThinkingLevel::Xhigh, Some("XHIGH".to_owned())),
+                (ModelThinkingLevel::Max, None),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        model
+    }
+
+    fn claude_tool_turn_context(model: &Model) -> Context {
+        let mut assistant = create_output(model);
+        assistant.api = "anthropic-messages".into();
+        assistant.provider = "anthropic".into();
+        assistant.model = "claude".into();
+        assistant.content = vec![
+            ContentBlock::Thinking(ThinkingContent {
+                thinking: "private plan".into(),
+                thinking_signature: Some("foreign".into()),
+                ..Default::default()
+            }),
+            ContentBlock::ToolCall(ToolCall {
+                id: "t1".into(),
+                name: "read".into(),
+                arguments: Map::new(),
+                thought_signature: Some("foreign".into()),
+                ..Default::default()
+            }),
+        ];
+        assistant.stop_reason = StopReason::ToolUse;
+        assistant.timestamp = 2;
+        Context {
+            system_prompt: Some("Be brief.".into()),
+            tools: Some(vec![Tool {
+                name: "read".into(),
+                description: "Read a file".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"],
+                }),
+                output_schema: None,
+                freeform: None,
+                constrained_sampling: None,
+            }]),
+            messages: vec![
+                Message::User(UserMessage {
+                    content: UserContent::Text("Read a.txt".into()),
+                    timestamp: 1,
+                    client_message_id: None,
+                    details: None,
+                }),
+                Message::Assistant(Arc::new(assistant)),
+                Message::ToolResult(ToolResultMessage {
+                    tool_call_id: "t1".into(),
+                    tool_name: "read".into(),
+                    content: vec![ContentBlock::Text(TextContent {
+                        text: "file contents".into(),
+                        ..Default::default()
+                    })],
+                    details: None,
+                    usage: None,
+                    nested_calls: None,
+                    added_tool_names: None,
+                    is_error: false,
+                    timestamp: 3,
+                }),
+            ],
+            active_tool_names: None,
+        }
+    }
+
+    // senpi#8812: switch mid-tool loop without exposing Claude's reasoning as model output.
+    #[tokio::test]
+    async fn replays_a_claude_tool_turn_with_the_target_effort() {
+        for (reasoning, expected) in [(None, "low"), (Some(ThinkingLevel::Max), "xhigh")] {
+            let (base_url, requests) = start_api(vec![json!({
+                "event_type": "interaction.completed",
+                "interaction": { "id": "i-1", "status": "completed" },
+            })])
+            .await;
+            let model = plan_model(&base_url);
+            let context = claude_tool_turn_context(&model);
+            let mut headers = ProviderHeaders::new();
+            headers.insert("Authorization".into(), Some("Bearer test-token".into()));
+            let stream_options = StreamOptions {
+                request: crate::types::ProviderRequestOptions {
+                    headers: Some(headers),
+                    max_retries: Some(0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let message = tokio::time::timeout(
+                Duration::from_secs(10),
+                stream_simple(
+                    &model,
+                    &context,
+                    Some(SimpleStreamOptions {
+                        stream: stream_options,
+                        reasoning,
+                        ..Default::default()
+                    }),
+                )
+                .result(),
+            )
+            .await
+            .expect("bounded result")
+            .expect("result");
+            assert_eq!(message.stop_reason, StopReason::Stop, "{expected}");
+            let requests = requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let request = &requests.first().expect("request").body;
+            assert_eq!(
+                request["generation_config"]["thinking_level"],
+                json!(expected)
+            );
+            let input = request["input"].as_array().expect("input array");
+            assert_eq!(input.len(), 4, "{expected}");
+            assert_eq!(input[0]["type"], "user_input");
+            assert_eq!(
+                input[1],
+                json!({ "type": "thought", "signature": SKIP_THOUGHT_SIGNATURE })
+            );
+            assert_eq!(input[2]["type"], "function_call");
+            assert_eq!(input[2]["id"], "t1");
+            assert_eq!(input[3]["type"], "function_result");
+            assert_eq!(input[3]["call_id"], "t1");
+            assert_eq!(input[3]["result"], "file contents");
+        }
+    }
 }
