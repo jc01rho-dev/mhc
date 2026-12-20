@@ -60,6 +60,38 @@ pub const CONTROL_TEXTS: &[(&str, TemplateText)] = &[
             guidance: "The prompt is recorded but {thread} paused its automatic turns ({reason} at {count}): it runs when a person sends it a message or resumes it. Do not send it again; check it with thread_read (tool.thread_read({{ thread }}) in an eval cell).",
         },
     ),
+    (
+        "control.create_alias_failed_after_prompt_taken",
+        TemplateText::Refusal {
+            code: "alias_taken",
+            message: "{cause} Thread {thread} exists and its first prompt was already delivered{receipt}: {delivery}.",
+            next_action: "Do not send the first prompt again. Once the cause above is fixed, set the alias in an eval cell with thread_rename: tool.thread_rename({{ thread: \"{thread}\", alias, all_scope: true }}). Choose another alias; the holder is named in details.",
+        },
+    ),
+    (
+        "control.create_alias_failed_after_prompt_invalid",
+        TemplateText::Refusal {
+            code: "invalid_arguments",
+            message: "{cause} Thread {thread} exists and its first prompt was already delivered{receipt}: {delivery}.",
+            next_action: "Do not send the first prompt again. Once the cause above is fixed, set the alias in an eval cell with thread_rename: tool.thread_rename({{ thread: \"{thread}\", alias, all_scope: true }}). Use 1-64 visible characters that do not look like a session id.",
+        },
+    ),
+    (
+        "control.create_alias_failed_after_prompt_not_found",
+        TemplateText::Refusal {
+            code: "not_found",
+            message: "{cause} Thread {thread} exists and its first prompt was already delivered{receipt}: {delivery}.",
+            next_action: "Do not send the first prompt again. Once the cause above is fixed, set the alias in an eval cell with thread_rename: tool.thread_rename({{ thread: \"{thread}\", alias, all_scope: true }}). Call thread_list (tool.thread_list() in an eval cell) to see the threads and their aliases.",
+        },
+    ),
+    (
+        "control.create_alias_failed_after_prompt_unavailable",
+        TemplateText::Refusal {
+            code: "host_unavailable",
+            message: "{cause} Thread {thread} exists and its first prompt was already delivered{receipt}: {delivery}.",
+            next_action: "Do not send the first prompt again. Once the cause above is fixed, set the alias in an eval cell with thread_rename: tool.thread_rename({{ thread: \"{thread}\", alias, all_scope: true }}). Retry when the account service is reachable.",
+        },
+    ),
 ];
 
 /// The key a failure rendered by [`refusal_result`] carries its template id and slots under, inside its `error` object.
@@ -280,6 +312,22 @@ pub fn replay_refusal(
 mod tests {
     use super::*;
 
+    // Goldens for the control.* templates (#14951): each expected message and next_action is the sentence its call site
+    // built by hand before the migration, copied from that code with the slot values substituted, so a template that
+    // drifts by one byte from what the thread tools answered fails here.
+    struct Golden {
+        id: &'static str,
+        slots: &'static [(&'static str, &'static str)],
+        message: &'static str,
+        next: &'static str,
+    }
+
+    struct GuidanceGolden {
+        id: &'static str,
+        slots: &'static [(&'static str, &'static str)],
+        text: &'static str,
+    }
+
     fn slots(pairs: &[(&str, &str)]) -> Slots {
         pairs
             .iter()
@@ -287,28 +335,105 @@ mod tests {
             .collect()
     }
 
+    const ALIAS_SLOTS: &[(&str, &str)] = &[
+        ("cause", "alias registry failed."),
+        ("thread", "dur-9"),
+        ("receipt", " (delivery d-1)"),
+        ("delivery", "started"),
+    ];
+
+    const GOLDENS: &[Golden] = &[
+        Golden {
+            id: "control.receipt_recovery_full",
+            slots: &[("max_keys", "2")],
+            message: "2 earlier calls on this surface failed before the gateway store answered and may still need recovering; nothing ran.",
+            next: "Retry those calls under their own idempotency keys, then retry this one.",
+        },
+        Golden {
+            id: "control.create_alias_failed_after_prompt_taken",
+            slots: ALIAS_SLOTS,
+            message: "alias registry failed. Thread dur-9 exists and its first prompt was already delivered (delivery d-1): started.",
+            next: "Do not send the first prompt again. Once the cause above is fixed, set the alias in an eval cell with thread_rename: tool.thread_rename({ thread: \"dur-9\", alias, all_scope: true }). Choose another alias; the holder is named in details.",
+        },
+        Golden {
+            id: "control.create_alias_failed_after_prompt_invalid",
+            slots: ALIAS_SLOTS,
+            message: "alias registry failed. Thread dur-9 exists and its first prompt was already delivered (delivery d-1): started.",
+            next: "Do not send the first prompt again. Once the cause above is fixed, set the alias in an eval cell with thread_rename: tool.thread_rename({ thread: \"dur-9\", alias, all_scope: true }). Use 1-64 visible characters that do not look like a session id.",
+        },
+        Golden {
+            id: "control.create_alias_failed_after_prompt_not_found",
+            slots: ALIAS_SLOTS,
+            message: "alias registry failed. Thread dur-9 exists and its first prompt was already delivered (delivery d-1): started.",
+            next: "Do not send the first prompt again. Once the cause above is fixed, set the alias in an eval cell with thread_rename: tool.thread_rename({ thread: \"dur-9\", alias, all_scope: true }). Call thread_list (tool.thread_list() in an eval cell) to see the threads and their aliases.",
+        },
+        Golden {
+            id: "control.create_alias_failed_after_prompt_unavailable",
+            slots: ALIAS_SLOTS,
+            message: "alias registry failed. Thread dur-9 exists and its first prompt was already delivered (delivery d-1): started.",
+            next: "Do not send the first prompt again. Once the cause above is fixed, set the alias in an eval cell with thread_rename: tool.thread_rename({ thread: \"dur-9\", alias, all_scope: true }). Retry when the account service is reachable.",
+        },
+    ];
+
+    const GUIDANCE_GOLDENS: &[GuidanceGolden] = &[
+        GuidanceGolden {
+            id: "control.create_prompt_queued_next",
+            slots: &[("thread", "dur-1")],
+            text: "The prompt is stored and runs when dur-1 wakes: do not send it again. Check it with thread_read (tool.thread_read({ thread }) in an eval cell).",
+        },
+        GuidanceGolden {
+            id: "control.create_prompt_queued_next_on_device",
+            slots: &[("thread", "dur-on-b"), ("device", "b")],
+            text: "The prompt is stored on device b and runs when dur-on-b wakes: do not send it again. Check it with thread_read (tool.thread_read({ thread }) in an eval cell).",
+        },
+        GuidanceGolden {
+            id: "control.create_prompt_behind_cap",
+            slots: &[
+                ("thread", "dur-on-b"),
+                ("reason", "cap-per-resume-window"),
+                ("count", "8"),
+            ],
+            text: "The prompt is recorded but dur-on-b paused its automatic turns (cap-per-resume-window at 8): it runs when a person sends it a message or resumes it. Do not send it again; check it with thread_read (tool.thread_read({ thread }) in an eval cell).",
+        },
+    ];
+
     #[test]
-    fn the_guidance_templates_render_the_hand_built_sentences_byte_for_byte() {
-        assert_eq!(
-            guidance(
-                "control.create_prompt_queued_next",
-                &slots(&[("thread", "dur-1")])
-            )
-            .as_deref(),
-            Some(
-                "The prompt is stored and runs when dur-1 wakes: do not send it again. Check it with thread_read (tool.thread_read({ thread }) in an eval cell)."
-            )
-        );
-        assert_eq!(
-            guidance(
-                "control.create_prompt_queued_next_on_device",
-                &slots(&[("thread", "dur-on-b"), ("device", "b")])
-            )
-            .as_deref(),
-            Some(
-                "The prompt is stored on device b and runs when dur-on-b wakes: do not send it again. Check it with thread_read (tool.thread_read({ thread }) in an eval cell)."
-            )
-        );
+    fn every_guidance_template_renders_the_hand_built_sentence_byte_for_byte() {
+        for golden in GUIDANCE_GOLDENS {
+            let rendered = guidance(golden.id, &slots(golden.slots));
+            assert_eq!(rendered.as_deref(), Some(golden.text), "{}", golden.id);
+        }
+    }
+
+    #[test]
+    fn every_refusal_template_renders_the_hand_built_sentence_byte_for_byte() {
+        for golden in GOLDENS {
+            let slots = slots(golden.slots);
+            let rendered = refusal_result(golden.id, &slots, None);
+            let made = provenance_of(&rendered["error"]).expect("the provenance");
+            assert_eq!(made.id, golden.id);
+            assert_eq!(made.slots, slots);
+            let failure = refusal(golden.id, &slots, None);
+            assert_eq!(failure.message, golden.message, "{}", golden.id);
+            assert_eq!(failure.next_action, golden.next, "{}", golden.id);
+            let Some(TemplateText::Refusal { code, .. }) = template(golden.id) else {
+                panic!("{} is no refusal template", golden.id);
+            };
+            assert_eq!(failure.code.as_str(), code, "{}", golden.id);
+        }
+    }
+
+    #[test]
+    fn every_control_template_has_one_golden() {
+        let mut covered: Vec<&str> = GOLDENS
+            .iter()
+            .map(|golden| golden.id)
+            .chain(GUIDANCE_GOLDENS.iter().map(|golden| golden.id))
+            .collect();
+        covered.sort_unstable();
+        let mut declared: Vec<&str> = CONTROL_TEXTS.iter().map(|(id, _)| *id).collect();
+        declared.sort_unstable();
+        assert_eq!(covered, declared);
     }
 
     #[test]
@@ -336,6 +461,33 @@ mod tests {
         assert_eq!(
             fixed.message,
             "The first call under this idempotency key was refused with not_found."
+        );
+    }
+
+    #[test]
+    fn a_slot_value_that_looks_like_a_template_is_inserted_as_it_is_never_filled_again() {
+        let thread = "{thread} {{x}} {level}";
+        let mut slots = Slots::new();
+        slots.insert("cause".to_owned(), "alias registry failed.".to_owned());
+        slots.insert("thread".to_owned(), thread.to_owned());
+        slots.insert("receipt".to_owned(), String::new());
+        slots.insert("delivery".to_owned(), "started".to_owned());
+        let alias = refusal(
+            "control.create_alias_failed_after_prompt_taken",
+            &slots,
+            None,
+        );
+        assert_eq!(
+            alias.message,
+            format!(
+                "alias registry failed. Thread {thread} exists and its first prompt was already delivered: started."
+            )
+        );
+        assert_eq!(
+            alias.next_action,
+            format!(
+                "Do not send the first prompt again. Once the cause above is fixed, set the alias in an eval cell with thread_rename: tool.thread_rename({{ thread: \"{thread}\", alias, all_scope: true }}). Choose another alias; the holder is named in details."
+            )
         );
     }
 }
