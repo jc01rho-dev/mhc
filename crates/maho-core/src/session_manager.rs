@@ -3341,6 +3341,18 @@ impl SessionManager {
             .reduce(reducer, &ManagerHistory(self))
     }
 
+    /// Folds the path from the root to `branch`, including entries before the latest compaction,
+    /// leaving `reduce_history`'s append-order memo and materialized cache untouched. An unknown
+    /// id yields the initial state.
+    pub fn reduce_history_branch<S: Clone + Send + 'static>(
+        &self,
+        reducer: &'static crate::session_history_reduce::HistoryReducer<S>,
+        branch: &str,
+    ) -> S {
+        self.history_reductions
+            .reduce_branch(reducer, branch, &ManagerHistory(self))
+    }
+
     /// `reduce_history` for a fold the caller keys itself (senpi#7600): an extension-side `'static` reducer is
     /// addressed by its own address, and its state lives in this session for as long as the history does.
     pub(crate) fn reduce_history_keyed<S: Clone + Send + 'static>(
@@ -4602,6 +4614,29 @@ impl crate::session_history_reduce::HistorySource for ManagerHistory<'_> {
 
     fn visit_all(&self, visit: &mut dyn FnMut(Value)) {
         self.0.for_each_entry(&|_| true, visit);
+    }
+
+    fn visit_branch(&self, tip: &str, visit: &mut dyn FnMut(Value)) {
+        let manager = self.0;
+        if manager.mirror_trimmed && manager.session_file.is_some() {
+            let entries = manager.entries();
+            if !entries
+                .iter()
+                .any(|entry| entry.get("id").and_then(Value::as_str) == Some(tip))
+            {
+                return;
+            }
+            for entry in build_session_path(&entries, Some(tip)) {
+                visit(entry);
+            }
+            return;
+        }
+        if !manager.by_id.contains_key(tip) {
+            return;
+        }
+        for entry in manager.resident_path_refs(Some(tip)) {
+            visit(manager.materialize_entry(entry));
+        }
     }
 }
 
@@ -7632,6 +7667,92 @@ mod tests {
         assert_eq!(manager.reduce_history(&COUNT_MESSAGES), 2);
         manager.new_session(None);
         assert_eq!(manager.reduce_history(&COUNT_MESSAGES), 0);
+    }
+
+    static BRANCH_IDS_FOLD: crate::session_history_reduce::HistoryReducer<Vec<String>> =
+        crate::session_history_reduce::HistoryReducer {
+            initial: Vec::new,
+            add: |ids, entry| {
+                if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                    ids.push(id.to_owned());
+                }
+            },
+        };
+
+    #[test]
+    fn reduce_history_branch_keeps_a_selected_path_apart_from_all_entries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        writer.persist_header_now().expect("persist");
+        let id_of = |entry: Value| entry["id"].as_str().expect("id").to_owned();
+        let root = id_of(
+            writer.append_message(json!({ "role": "user", "content": "root", "timestamp": 1 })),
+        );
+        let abandoned = id_of(writer.append_custom("note", Some(json!("abandoned"))));
+        writer.set_leaf(Some(&root)).expect("leaf");
+        let selected = id_of(writer.append_custom("note", Some(json!("selected"))));
+        let kept = id_of(
+            writer.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 })),
+        );
+        let tip = id_of(writer.append_compaction("summary", &kept, 100, None, None, None));
+        let file = writer.session_file().expect("session file").to_owned();
+        drop(writer);
+
+        let mut session = SessionManager::open(&file, Some(&dir), None, None).expect("open");
+        assert!(session.mirror_trimmed);
+        assert_eq!(
+            session.reduce_history(&BRANCH_IDS_FOLD),
+            vec![
+                root.clone(),
+                abandoned.clone(),
+                selected.clone(),
+                kept.clone(),
+                tip.clone(),
+            ]
+        );
+        assert_eq!(
+            session.reduce_history_branch(&BRANCH_IDS_FOLD, &tip),
+            vec![root.clone(), selected.clone(), kept.clone(), tip.clone()]
+        );
+        assert!(!session.has_materialized_view());
+        assert_eq!(
+            session.reduce_history_branch(&BRANCH_IDS_FOLD, &abandoned),
+            vec![root.clone(), abandoned.clone()]
+        );
+        let next = id_of(session.append_custom("note", Some(json!("next"))));
+        assert_eq!(
+            session.reduce_history_branch(&BRANCH_IDS_FOLD, &next),
+            vec![
+                root.clone(),
+                selected.clone(),
+                kept.clone(),
+                tip.clone(),
+                next.clone(),
+            ]
+        );
+        assert!(
+            session
+                .reduce_history_branch(&BRANCH_IDS_FOLD, "absent")
+                .is_empty()
+        );
+        assert_eq!(
+            session.reduce_history(&BRANCH_IDS_FOLD),
+            vec![root, abandoned, selected, kept, tip, next]
+        );
+        assert!(!session.has_materialized_view());
+    }
+
+    #[test]
+    fn a_branch_fold_of_a_resident_mirror_leaves_no_cached_mirror() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        manager.append_message(json!({ "role": "user", "content": "root", "timestamp": 1 }));
+        let second = manager.append_custom("note", Some(json!("child")));
+        let tip = second["id"].as_str().expect("id").to_owned();
+        assert!(!manager.mirror_trimmed);
+        let folded = manager.reduce_history_branch(&BRANCH_IDS_FOLD, &tip);
+        assert_eq!(folded.len(), 2);
+        assert!(!manager.has_materialized_view());
     }
 
     static KEYED_FOLD_ADDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
