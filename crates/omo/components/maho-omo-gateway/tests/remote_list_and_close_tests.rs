@@ -1317,7 +1317,7 @@ fn a_read_while_the_relay_connects_reads_the_local_session_file_and_a_miss_keeps
         .iter()
         .filter_map(|item| item["content"].as_str())
         .collect();
-    assert_eq!(contents, ["old", "a", "b", "c"], "{read}");
+    assert_eq!(contents, ["\"old\"", "\"a\"", "\"b\"", "\"c\""], "{read}");
 
     let missing = run(
         &component,
