@@ -5,8 +5,8 @@ use std::path::{MAIN_SEPARATOR, Path};
 use std::sync::Arc;
 
 use crate::runners::rpc::spawn::{
-    RpcSpawnRuntime, build_child_args, build_rpc_spawn, detect_bun_binary,
-    resolve_child_session_dir, resolve_senpi_executable,
+    RpcSpawnRuntime, build_child_args, build_model_catalog_args, build_rpc_spawn,
+    detect_bun_binary, resolve_child_session_dir, resolve_senpi_executable,
 };
 use crate::runners::types::RpcRunnerSpec;
 
@@ -60,6 +60,13 @@ fn with_executable(mut runtime: RpcSpawnRuntime, path: &str) -> RpcSpawnRuntime 
 
 fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_string()).collect()
+}
+
+fn extension_args(args: &[String]) -> Vec<String> {
+    args.windows(2)
+        .filter(|pair| pair[0] == "--extension")
+        .map(|pair| pair[1].clone())
+        .collect()
 }
 
 fn canonical(path: &Path) -> String {
@@ -193,8 +200,9 @@ fn given_a_spec_with_model_and_extensions_when_building_child_args_then_no_exten
         extensions: Some(strings(&["/tmp/a.ts", "/tmp/b.ts"])),
         ..base_spec()
     };
+    let args = build_child_args(&spec);
     assert_eq!(
-        build_child_args(&spec),
+        args,
         strings(&[
             "--no-extensions",
             "--extension",
@@ -205,6 +213,41 @@ fn given_a_spec_with_model_and_extensions_when_building_child_args_then_no_exten
             "omo-mock/mock-1"
         ])
     );
+    let catalog_args = build_model_catalog_args(&spec);
+    assert_eq!(extension_args(&catalog_args), extension_args(&args));
+}
+
+#[test]
+fn given_a_dag_owned_spec_with_a_launcher_and_provider_when_building_child_and_catalog_args_then_both_use_provider_only_extensions()
+ {
+    let root = tempfile::tempdir().expect("tempdir");
+    let task_id = "st_dag_extension_parity";
+    let launcher_extension = root.path().join("omo-launcher.js");
+    let provider_extension = root.path().join("provider.js");
+    let tasks = root.path().join("tasks");
+    std::fs::create_dir_all(&tasks).expect("mkdir");
+    std::fs::write(
+        tasks.join(format!("{task_id}.json")),
+        r#"{"owner":{"kind":"dag"}}"#,
+    )
+    .expect("write");
+    let state_dir = root.path().join("children").join(task_id);
+    let spec = RpcRunnerSpec {
+        task_id: task_id.to_string(),
+        state_dir: state_dir.to_string_lossy().into_owned(),
+        extensions: Some(vec![
+            launcher_extension.to_string_lossy().into_owned(),
+            provider_extension.to_string_lossy().into_owned(),
+        ]),
+        ..base_spec()
+    };
+    let child_extensions = extension_args(&build_child_args(&spec));
+    let catalog_extensions = extension_args(&build_model_catalog_args(&spec));
+    assert_eq!(
+        child_extensions,
+        vec![provider_extension.to_string_lossy().into_owned()]
+    );
+    assert_eq!(catalog_extensions, child_extensions);
 }
 
 #[test]

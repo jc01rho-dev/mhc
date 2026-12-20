@@ -298,16 +298,21 @@ fn is_dag_owned_child(spec: &RpcRunnerSpec) -> bool {
         .unwrap_or(false)
 }
 
-/// `--no-extensions`, then each threaded `--extension`, then `--model`, then `--thinking`.
-pub fn build_child_args(spec: &RpcRunnerSpec) -> Vec<String> {
-    let mut args = vec!["--no-extensions".to_string()];
+/// The extension list a spawned child actually receives: a dag-owned child drops the launcher
+/// extension the omo parent prepends ahead of user/provider entries.
+fn resolve_effective_extensions(spec: &RpcRunnerSpec) -> &[String] {
     let extensions = spec.extensions.as_deref().unwrap_or_default();
-    let extensions = if is_dag_owned_child(spec) {
+    if is_dag_owned_child(spec) {
         extensions.get(1..).unwrap_or_default()
     } else {
         extensions
-    };
-    push_extensions(&mut args, extensions);
+    }
+}
+
+/// `--no-extensions`, then each threaded `--extension`, then `--model`, then `--thinking`.
+pub fn build_child_args(spec: &RpcRunnerSpec) -> Vec<String> {
+    let mut args = vec!["--no-extensions".to_string()];
+    push_extensions(&mut args, resolve_effective_extensions(spec));
     if let Some(model) = spec.model.as_deref().filter(|model| !model.is_empty()) {
         args.extend(["--model".to_string(), model.to_string()]);
     }
@@ -327,7 +332,7 @@ pub fn build_child_args(spec: &RpcRunnerSpec) -> Vec<String> {
 
 pub fn build_model_catalog_args(spec: &RpcRunnerSpec) -> Vec<String> {
     let mut args = vec!["--no-extensions".to_string()];
-    push_extensions(&mut args, spec.extensions.as_deref().unwrap_or_default());
+    push_extensions(&mut args, resolve_effective_extensions(spec));
     args.extend(
         [
             "--no-skills",
