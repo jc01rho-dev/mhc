@@ -96,14 +96,14 @@ pub const KEPT_SCAN_DIRS: usize = 8;
 /// running from such a build keeps its directory out of retention.
 const LEGACY_SCAN_LOCK: &str = "active.lock";
 
-type TryLockFn = dyn Fn(&fs::File) -> Result<(), fs::TryLockError> + Send + Sync;
-
-/// Test seams for the digest store: the non-blocking lock attempt, and the instant a scan directory
-/// first exists, so a test can place a retention sweep inside that window.
+/// Test seams for the digest store: the non-blocking lock attempt, the instant a scan directory
+/// first exists, and the instant the stable scan lock has been acquired, so a test can place a
+/// retention sweep or a concurrent writer inside those windows.
 #[derive(Clone)]
 pub struct SessionDigestStoreSeams {
     pub try_lock: Arc<dyn Fn(&fs::File) -> Result<(), fs::TryLockError> + Send + Sync>,
     pub after_directory_created: Arc<dyn Fn(&Path) + Send + Sync>,
+    pub after_lock_acquired: Arc<dyn Fn(&Path) + Send + Sync>,
 }
 
 impl Default for SessionDigestStoreSeams {
@@ -111,14 +111,9 @@ impl Default for SessionDigestStoreSeams {
         Self {
             try_lock: Arc::new(|file: &fs::File| file.try_lock()),
             after_directory_created: Arc::new(|_: &Path| {}),
+            after_lock_acquired: Arc::new(|_: &Path| {}),
         }
     }
-}
-
-/// One scan's lock, held for as long as the store that writes it lives.
-struct HeldScanLock {
-    path: PathBuf,
-    file: fs::File,
 }
 
 /// Digests stay on this machine under the engine's own state directory
@@ -127,7 +122,7 @@ pub struct FileSessionDigestStore {
     state_dir: PathBuf,
     /// One scan's write holds this store (`execute_onboarding_session_history` creates it per call),
     /// so dropping it releases the locks and finished scans return to ordinary retention.
-    active: Mutex<HashMap<String, HeldScanLock>>,
+    active: Mutex<HashMap<String, fs::File>>,
     seams: SessionDigestStoreSeams,
 }
 
@@ -147,7 +142,10 @@ pub fn create_session_digest_store_with_seams(
 }
 
 /// `<stateDir>/onboarding/scan-locks`: a running scan's lock lives beside the scans directory rather
-/// than inside it, so no retention sweep can remove the file that proves the scan is running.
+/// than inside it, so no retention sweep can remove the file that proves the scan is running. Lock
+/// files are created once and never unlinked: replacing a locked path with a new file would let a
+/// second, independent lock on a new inode coexist with the old holder. The cost is one empty lock
+/// file per scan id under this directory.
 fn scan_locks_directory(state_dir: &Path) -> PathBuf {
     state_dir.join("onboarding").join("scan-locks")
 }
@@ -188,7 +186,7 @@ impl SessionDigestStore for FileSessionDigestStore {
                 scans,
                 scan_id,
                 &scan_locks_directory(&self.state_dir),
-                self.seams.try_lock.as_ref(),
+                &self.seams,
             );
         }
         Ok(())
@@ -214,31 +212,39 @@ impl SessionDigestStore for FileSessionDigestStore {
             .collect()
     }
     fn drop_scan(&self, scan_id: &str) -> io::Result<()> {
+        let directory = scan_directory(&self.state_dir, scan_id)?;
         let held = self
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(scan_id);
-        // Still locked while the directory goes: no sweep can be inside it at the same time.
-        let result = match fs::remove_dir_all(scan_directory(&self.state_dir, scan_id)?) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        };
-        if let Some(lock) = held {
-            remove_held_lock(&lock.path, lock.file);
+        // Still locked while the directory goes: no sweep or writer can be inside it at the same
+        // time. The lock file stays in place so every later user locks the same inode.
+        if let Some(file) = held {
+            let result = remove_scan_directory(&directory);
+            drop(file);
+            return result;
         }
-        result
-    }
-}
-
-impl Drop for FileSessionDigestStore {
-    fn drop(&mut self) {
-        let held = self
-            .active
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (_, lock) in held.drain() {
-            remove_held_lock(&lock.path, lock.file);
+        if !directory.exists() {
+            return Ok(());
+        }
+        // A store that does not already hold the scan's lock must take it before deleting anything.
+        let path = scan_lock_path(&scan_locks_directory(&self.state_dir), scan_id)?;
+        let file = open_lock_file(&path)?;
+        match classify_lock((self.seams.try_lock)(&file)) {
+            LockAttempt::Acquired => {
+                (self.seams.after_lock_acquired)(&path);
+                let result = remove_scan_directory(&directory);
+                drop(file);
+                result
+            }
+            LockAttempt::Busy => Err(scan_busy(scan_id)),
+            // Without advisory locks deletion cannot be proven exclusive, so the directory stays.
+            LockAttempt::Unavailable => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "filesystem does not support advisory locks; scan directory retained",
+            )),
+            LockAttempt::Failed(error) => Err(error),
         }
     }
 }
@@ -247,38 +253,65 @@ impl FileSessionDigestStore {
     /// Takes the exclusive lock that marks `scan_id` as running, once per store. Callers take it
     /// before the scan directory exists, so a sweep never sees an unlocked directory being written.
     fn lock_scan(&self, scan_id: &str) -> io::Result<()> {
-        let mut active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Entry::Vacant(slot) = active.entry(scan_id.to_owned()) else {
-            return Ok(());
-        };
-        let path = scan_lock_path(&scan_locks_directory(&self.state_dir), scan_id)?;
-        if let Some(locks) = path.parent() {
-            fs::create_dir_all(locks)?;
-            set_mode(locks, 0o700)?;
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
-        set_mode(&path, 0o600)?;
-        match classify_lock((self.seams.try_lock)(&file)) {
-            LockAttempt::Acquired => {
-                slot.insert(HeldScanLock { path, file });
+        let acquired = {
+            let mut active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Entry::Vacant(slot) = active.entry(scan_id.to_owned()) else {
+                return Ok(());
+            };
+            let path = scan_lock_path(&scan_locks_directory(&self.state_dir), scan_id)?;
+            let file = open_lock_file(&path)?;
+            match classify_lock((self.seams.try_lock)(&file)) {
+                LockAttempt::Acquired => {
+                    slot.insert(file);
+                    Some(path)
+                }
+                // Another live writer owns the scan: writing without the lock would let that
+                // writer's release, or a sweep, strand this write as unprotected.
+                LockAttempt::Busy => return Err(scan_busy(scan_id)),
+                // No advisory locks here: the digest is still written, and every sweep on such a
+                // filesystem keeps all scan directories because it cannot tell running from
+                // finished. The file stays so each later probe keeps answering the same way.
+                LockAttempt::Unavailable => None,
+                LockAttempt::Failed(error) => return Err(error),
             }
-            // Another store of this process already protects the same scan id.
-            LockAttempt::Busy => {}
-            // No advisory locks here: the digest is still written, and every sweep on such a
-            // filesystem keeps all scan directories because it cannot tell running from finished.
-            // The file stays so each later probe keeps answering the same way.
-            LockAttempt::Unavailable => {}
-            LockAttempt::Failed(error) => return Err(error),
+        };
+        if let Some(path) = acquired {
+            (self.seams.after_lock_acquired)(&path);
         }
         Ok(())
+    }
+}
+
+/// Opens the stable lock file at `path`, creating it and its directory when absent.
+fn open_lock_file(path: &Path) -> io::Result<fs::File> {
+    if let Some(locks) = path.parent() {
+        fs::create_dir_all(locks)?;
+        set_mode(locks, 0o700)?;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    set_mode(path, 0o600)?;
+    Ok(file)
+}
+
+fn scan_busy(scan_id: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        format!("scan {scan_id} is locked by another writer"),
+    )
+}
+
+fn remove_scan_directory(directory: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(directory) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -315,22 +348,41 @@ fn lock_is_unavailable(error: &io::Error) -> bool {
 
 /// What a probe of one lock file found.
 enum ScanLockProbe {
-    /// Nothing holds the lock; a lock the probe itself took is released on drop.
+    /// Nothing holds the lock; the lock the probe itself took stays held until it is dropped, so
+    /// the caller can remove the directory without a writer or sweep racing in.
     Idle(Option<fs::File>),
     Running,
     /// The probe could not tell, so the scan must be treated as running.
     Unknown,
 }
 
-fn probe_lock(path: &Path, try_lock: &TryLockFn) -> ScanLockProbe {
-    let file = match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return ScanLockProbe::Idle(None),
-        // An unreadable lock file says nothing about the scan behind it.
-        Err(_) => return ScanLockProbe::Unknown,
+/// Probes one lock file. `create` is set for the scan's stable out-of-tree lock: a missing lock file
+/// is created and locked here, so a creator arriving meanwhile opens the same inode and is refused
+/// instead of racing the probe. The legacy in-directory lock is only opened, since an earlier build
+/// wrote it only while running.
+fn probe_lock(path: &Path, create: bool, seams: &SessionDigestStoreSeams) -> ScanLockProbe {
+    let file = if create {
+        match open_lock_file(path) {
+            Ok(file) => file,
+            Err(_) => return ScanLockProbe::Unknown,
+        }
+    } else {
+        match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return ScanLockProbe::Idle(None);
+            }
+            // An unreadable lock file says nothing about the scan behind it.
+            Err(_) => return ScanLockProbe::Unknown,
+        }
     };
-    match classify_lock(try_lock(&file)) {
-        LockAttempt::Acquired => ScanLockProbe::Idle(Some(file)),
+    match classify_lock((seams.try_lock)(&file)) {
+        LockAttempt::Acquired => {
+            if create {
+                (seams.after_lock_acquired)(path);
+            }
+            ScanLockProbe::Idle(Some(file))
+        }
         LockAttempt::Busy => ScanLockProbe::Running,
         LockAttempt::Unavailable | LockAttempt::Failed(_) => ScanLockProbe::Unknown,
     }
@@ -339,36 +391,28 @@ fn probe_lock(path: &Path, try_lock: &TryLockFn) -> ScanLockProbe {
 /// Whether a scan still writes into `directory`: its own lock first, then the one an earlier build
 /// wrote inside the directory. The returned lock, when present, stays held so the caller can remove
 /// the directory without a sweep of its own racing in.
-fn scan_activity(directory: &Path, lock_path: &Path, try_lock: &TryLockFn) -> ScanLockProbe {
-    let held = probe_lock(lock_path, try_lock);
+fn scan_activity(
+    directory: &Path,
+    lock_path: &Path,
+    seams: &SessionDigestStoreSeams,
+) -> ScanLockProbe {
+    let held = probe_lock(lock_path, true, seams);
     if !matches!(held, ScanLockProbe::Idle(_)) {
         return held;
     }
-    match probe_lock(&directory.join(LEGACY_SCAN_LOCK), try_lock) {
+    match probe_lock(&directory.join(LEGACY_SCAN_LOCK), false, seams) {
         ScanLockProbe::Idle(_) => held,
         ScanLockProbe::Running => ScanLockProbe::Running,
         ScanLockProbe::Unknown => ScanLockProbe::Unknown,
     }
 }
 
-/// Removes a held lock file so the lock directory does not accumulate one per scan forever. Unix
-/// unlinks while the lock is still held, leaving the lock on an inode nobody can open again, and the
-/// handle is released by returning; Windows only allows the unlink once the handle is closed, so it
-/// is retried then.
-fn remove_held_lock(path: &Path, held: fs::File) {
-    if fs::remove_file(path).is_ok() {
-        return;
-    }
-    drop(held);
-    let _ = fs::remove_file(path);
-}
-
 /// Removes the finished scan directories under `scans` beyond the newest [`KEPT_SCAN_DIRS`], ranked
 /// by the modification time of their digests file. `current` is always kept, and so is any directory
 /// whose scan lock is held or cannot be probed; only a directory proven idle is removed, together
-/// with its lock file. Removal is best effort: a directory that cannot be listed or removed now is
-/// retried by the next scan.
-fn prune_scans(scans: &Path, current: &str, locks: &Path, try_lock: &TryLockFn) {
+/// with its scan lock still held, while the stable lock file itself stays in place. Removal is best
+/// effort: a directory that cannot be listed or removed now is retried by the next scan.
+fn prune_scans(scans: &Path, current: &str, locks: &Path, seams: &SessionDigestStoreSeams) {
     let Ok(entries) = fs::read_dir(scans) else {
         return;
     };
@@ -390,14 +434,14 @@ fn prune_scans(scans: &Path, current: &str, locks: &Path, try_lock: &TryLockFn) 
             continue;
         };
         let lock_path = locks.join(format!("{}.lock", name.to_string_lossy()));
-        let ScanLockProbe::Idle(held) = scan_activity(&stale, &lock_path, try_lock) else {
+        let ScanLockProbe::Idle(held) = scan_activity(&stale, &lock_path, seams) else {
             continue;
         };
-        // Best effort by design (see above): a failure leaves the directory for the next scan.
+        // Best effort by design (see above): a failure leaves the directory for the next scan. The
+        // stable lock is held across the deletion, so a creator arriving meanwhile fails on Busy
+        // before touching the directory.
         let _ = fs::remove_dir_all(&stale);
-        if let Some(held) = held {
-            remove_held_lock(&lock_path, held);
-        }
+        drop(held);
     }
 }
 
@@ -677,23 +721,14 @@ mod tests {
     }
 
     #[test]
-    fn finished_scans_leave_no_lock_files_behind() -> Result<(), Box<dyn std::error::Error>> {
+    fn finished_scans_keep_their_stable_lock_files_and_lose_their_directories()
+    -> Result<(), Box<dyn std::error::Error>> {
         let state = tempfile::tempdir()?;
         let base = SystemTime::now() - std::time::Duration::from_secs(3_600);
         let locks = state.path().join("onboarding/scan-locks");
-        // given a finished scan whose released lock file a crash left behind
-        let released = create_session_digest_store(state.path());
-        released.put("scan-00", &digest("k"))?;
-        drop(released);
-        fs::write(locks.join("scan-00.lock"), "")?;
-        let old = scan_directory(state.path(), "scan-00")?.join("digests.jsonl");
-        fs::File::options()
-            .write(true)
-            .open(&old)?
-            .set_modified(base)?;
-        // and more finished scans than are kept, each newer than the last
+        // given more finished scans than are kept, each newer than the last
         let total = KEPT_SCAN_DIRS + 1;
-        for index in 1..=total {
+        for index in 0..total {
             let scan_id = format!("scan-{index:02}");
             let store = create_session_digest_store(state.path());
             store.put(&scan_id, &digest("k"))?;
@@ -703,13 +738,19 @@ mod tests {
                 .open(&file)?
                 .set_modified(base + std::time::Duration::from_secs(index as u64))?;
         }
-        // then the pruned scan took its leftover lock file along, and every dropped store already
-        // removed its own
-        assert!(entries(&locks).is_empty(), "{:?}", entries(&locks));
-        let kept: Vec<String> = (2..=total)
-            .map(|index| format!("scan-{index:02}"))
-            .collect();
+        // then the oldest scan directory went, and every scan keeps its stable lock file
+        let kept: Vec<String> = (1..total).map(|index| format!("scan-{index:02}")).collect();
         assert_eq!(entries(&state.path().join("onboarding/scans")), kept);
+        let lock_files: Vec<String> = (0..total)
+            .map(|index| format!("scan-{index:02}.lock"))
+            .collect();
+        assert_eq!(entries(&locks), lock_files);
+        // and each lock file is still the one an idle probe can lock, not a file a holder lost
+        let idle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(locks.join("scan-00.lock"))?;
+        assert!(idle.try_lock().is_ok());
         Ok(())
     }
 
@@ -742,6 +783,238 @@ mod tests {
         // then none is removed, because no probe can prove that a scan has finished
         let expected: Vec<String> = (0..total).map(|index| format!("scan-{index:02}")).collect();
         assert_eq!(entries(&state.path().join("onboarding/scans")), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_a_store_leaves_no_live_writer_that_could_continue_unlocked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let state = tempfile::tempdir()?;
+        // given a scan whose store holds its lock
+        let first = create_session_digest_store(state.path());
+        first.put("shared", &digest("a"))?;
+        // when a second store tries to write the same scan while the first still holds it
+        let second = create_session_digest_store(state.path());
+        let error = second.put("shared", &digest("b")).err();
+        // then the second write fails safely instead of proceeding without the lock
+        assert_eq!(
+            error.as_ref().map(io::Error::kind),
+            Some(io::ErrorKind::WouldBlock),
+            "{error:?}"
+        );
+        assert_eq!(first.list("shared")?.len(), 1);
+        // and the first store still holds the only lock, so dropping it frees the scan for real
+        drop(first);
+        second.put("shared", &digest("b"))?;
+        assert_eq!(second.list("shared")?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_sweep_that_deletes_a_stale_directory_holds_its_lock_against_a_creator()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let state = tempfile::tempdir()?;
+        let base = SystemTime::now() - std::time::Duration::from_secs(3_600);
+        // given more finished scans than are kept, the oldest with no lock file yet as a crash before
+        // this build would leave it
+        let total = KEPT_SCAN_DIRS;
+        for index in 0..total {
+            let scan_id = format!("scan-{index:02}");
+            let store = create_session_digest_store(state.path());
+            store.put(&scan_id, &digest("k"))?;
+            let file = scan_directory(state.path(), &scan_id)?.join("digests.jsonl");
+            fs::File::options()
+                .write(true)
+                .open(&file)?
+                .set_modified(base + std::time::Duration::from_secs(index as u64 + 1))?;
+        }
+        let stale_id = "scan-00";
+        let stale_lock = state.path().join("onboarding/scan-locks/scan-00.lock");
+        fs::remove_file(&stale_lock)?;
+        // when another scan writes and its sweep reaches the oldest directory
+        let observed = Arc::new(Mutex::new(None::<(bool, bool, Option<io::Error>)>));
+        let state_dir = state.path().to_path_buf();
+        let creator: Arc<dyn Fn(&Path) + Send + Sync> = {
+            let observed = Arc::clone(&observed);
+            Arc::new(move |lock_path: &Path| {
+                if lock_path
+                    != state_dir
+                        .join("onboarding/scan-locks/scan-00.lock")
+                        .as_path()
+                {
+                    return;
+                }
+                let held = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(lock_path)
+                    .is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                let racing = create_session_digest_store(state_dir.clone())
+                    .put(stale_id, &digest("racing"))
+                    .err();
+                *observed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((held, lock_path.exists(), racing));
+            })
+        };
+        let sweeper = create_session_digest_store_with_seams(
+            state.path(),
+            SessionDigestStoreSeams {
+                after_lock_acquired: creator,
+                ..Default::default()
+            },
+        );
+        sweeper.put("scan-new", &digest("new"))?;
+        // then the sweep held the stable lock while deleting, the creator failed safely, and the
+        // stale directory is gone
+        let (held, lock_present, racing) = observed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .ok_or("the sweep never probed the stale lock")?;
+        assert!(held, "the sweep must hold the lock it deletes under");
+        assert!(lock_present, "the stable lock file must stay in place");
+        assert_eq!(
+            racing.as_ref().map(io::Error::kind),
+            Some(io::ErrorKind::WouldBlock),
+            "{racing:?}"
+        );
+        assert!(!scan_directory(state.path(), stale_id)?.exists());
+        assert!(scan_directory(state.path(), "scan-new")?.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_probe_of_a_missing_lock_file_creates_and_locks_it_before_a_creator_arrives()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let state = tempfile::tempdir()?;
+        let base = SystemTime::now() - std::time::Duration::from_secs(3_600);
+        // given more finished scans than are kept, the oldest with its lock file removed
+        let total = KEPT_SCAN_DIRS;
+        for index in 0..total {
+            let scan_id = format!("scan-{index:02}");
+            let store = create_session_digest_store(state.path());
+            store.put(&scan_id, &digest("k"))?;
+            let file = scan_directory(state.path(), &scan_id)?.join("digests.jsonl");
+            fs::File::options()
+                .write(true)
+                .open(&file)?
+                .set_modified(base + std::time::Duration::from_secs(index as u64 + 1))?;
+        }
+        let stale_id = "scan-00";
+        let stale_lock = state.path().join("onboarding/scan-locks/scan-00.lock");
+        fs::remove_file(&stale_lock)?;
+        // when a creator tries to start that scan in the instant the sweep's probe has created and
+        // locked the lock file
+        let observed = Arc::new(Mutex::new(None::<Option<io::Error>>));
+        let state_dir = state.path().to_path_buf();
+        let creator: Arc<dyn Fn(&Path) + Send + Sync> = {
+            let observed = Arc::clone(&observed);
+            Arc::new(move |lock_path: &Path| {
+                if lock_path
+                    != state_dir
+                        .join("onboarding/scan-locks/scan-00.lock")
+                        .as_path()
+                {
+                    return;
+                }
+                let racing = create_session_digest_store(state_dir.clone())
+                    .put(stale_id, &digest("racing"))
+                    .err();
+                *observed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(racing);
+            })
+        };
+        let sweeper = create_session_digest_store_with_seams(
+            state.path(),
+            SessionDigestStoreSeams {
+                after_lock_acquired: creator,
+                ..Default::default()
+            },
+        );
+        sweeper.put("scan-new", &digest("new"))?;
+        // then the creator was refused on the same inode the probe locked, so it could not leave a
+        // directory that the sweep then deletes from under it
+        let racing = observed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .ok_or("the sweep never probed the stale lock")?;
+        assert_eq!(
+            racing.as_ref().map(io::Error::kind),
+            Some(io::ErrorKind::WouldBlock),
+            "{racing:?}"
+        );
+        assert!(!scan_directory(state.path(), stale_id)?.exists());
+        assert!(
+            stale_lock.exists(),
+            "the stable lock file must stay in place"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn drop_scan_refuses_a_scan_another_writer_still_holds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let state = tempfile::tempdir()?;
+        // given a scan a live store is writing
+        let owner = create_session_digest_store(state.path());
+        owner.put("held", &digest("a"))?;
+        // when a different store asks to drop it
+        let other = create_session_digest_store(state.path());
+        let error = other.drop_scan("held").err();
+        // then the drop fails safely and leaves the owner's directory alone
+        assert_eq!(
+            error.as_ref().map(io::Error::kind),
+            Some(io::ErrorKind::WouldBlock),
+            "{error:?}"
+        );
+        assert_eq!(owner.list("held")?.len(), 1);
+        // and once the owner is gone the drop proceeds and keeps the stable lock file
+        drop(owner);
+        other.drop_scan("held")?;
+        assert!(other.list("held")?.is_empty());
+        assert!(
+            state
+                .path()
+                .join("onboarding/scan-locks/held.lock")
+                .exists()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn drop_scan_retains_the_directory_when_locks_are_unavailable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let state = tempfile::tempdir()?;
+        // given a filesystem that cannot answer locks, with a scan already on disk
+        let real = create_session_digest_store(state.path());
+        real.put("kept", &digest("a"))?;
+        drop(real);
+        let unavailable = SessionDigestStoreSeams {
+            try_lock: Arc::new(|_: &fs::File| -> Result<(), fs::TryLockError> {
+                Err(fs::TryLockError::Error(io::Error::from(
+                    io::ErrorKind::Unsupported,
+                )))
+            }),
+            ..Default::default()
+        };
+        // when a store without lock support drops the scan
+        let store = create_session_digest_store_with_seams(state.path(), unavailable);
+        let error = store.drop_scan("kept").err();
+        // then the deletion is refused and the directory stays
+        assert_eq!(
+            error.as_ref().map(io::Error::kind),
+            Some(io::ErrorKind::Unsupported),
+            "{error:?}"
+        );
+        assert!(
+            scan_directory(state.path(), "kept")?
+                .join("digests.jsonl")
+                .exists()
+        );
         Ok(())
     }
 }
