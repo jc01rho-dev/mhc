@@ -968,6 +968,37 @@ impl HostCore {
         let (Some(entry), Some(dir)) = (entry, self.handover_parked_dir.get()) else {
             return;
         };
+        // oh-my-openagent#16533 (senpi `recordRetainedSession`): a park of a session a live standalone process (a TUI)
+        // holds is that process's, and would make every later start of this endpoint adopt the session again. Its
+        // entry goes, and nothing is written in its place.
+        match crate::session_held::held_by_standalone_process(
+            &entry.session_path,
+            entry.durable_session_id.as_deref(),
+            || self.holder_pids(),
+        )
+        .await
+        {
+            Ok(false) => {}
+            Ok(true) => {
+                crate::host_handover_parked::clear_handover_parked_session(
+                    dir,
+                    &entry.session_path,
+                )
+                .await;
+                eprintln!(
+                    "senpi rpc retained session {} not recorded: a live standalone process holds it",
+                    entry.session_path
+                );
+                return;
+            }
+            Err(error) => {
+                eprintln!(
+                    "senpi rpc handover park record {} failed: unable to inspect session holders: {error}",
+                    entry.session_path
+                );
+                return;
+            }
+        }
         if let Err(error) =
             crate::host_handover_parked::record_handover_parked_session(dir, &entry).await
         {

@@ -318,6 +318,33 @@ async fn reopen_one(
         );
         return;
     }
+    // oh-my-openagent#16533: a live standalone process (a TUI) runs this session: it is that process's, not this host's
+    // to restore, and a park kept for it would be offered to every later start again. A holder read that fails keeps
+    // the park for the next pass rather than opening it blind.
+    match crate::session_held::held_by_standalone_process(
+        &entry.session_path,
+        entry.durable_session_id.as_deref(),
+        crate::session_held::no_family,
+    )
+    .await
+    {
+        Ok(false) => {}
+        Ok(true) => {
+            store.clear(&entry.session_path).await;
+            eprintln!(
+                "senpi rpc successor dropped parked session {}: a live standalone process holds it",
+                entry.session_path
+            );
+            return;
+        }
+        Err(error) => {
+            eprintln!(
+                "senpi rpc successor kept parked session {}: unable to inspect session holders: {error}",
+                entry.session_path
+            );
+            return;
+        }
+    }
     // senpi#7426: a session its host had put away stays parked until a client opens it.
     if !served_when_host_ended(&entry) {
         return;
