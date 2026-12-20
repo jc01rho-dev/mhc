@@ -45,6 +45,9 @@ enum Emission {
 struct QueuedState {
     last_ids: String,
     tail: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// A `Changed` refresh is queued and has not started building its snapshot yet (omo
+    /// f9044533c0): later mutations await that one refresh instead of queueing another.
+    refresh_queued: bool,
 }
 pub struct QueuedResumptionChannelEmitter {
     events: EventBus,
@@ -241,6 +244,7 @@ impl QueuedResumptionChannelEmitter {
             state: std::sync::Mutex::new(QueuedState {
                 last_ids: String::new(),
                 tail: None,
+                refresh_queued: false,
             }),
         })
     }
@@ -257,9 +261,32 @@ impl QueuedResumptionChannelEmitter {
         self.active.store(true, std::sync::atomic::Ordering::SeqCst);
         self.enqueue(Emission::Start)
     }
+    /// Coalesce bursts of store mutations into the one queued refresh: while a refresh is queued
+    /// but has not started, its snapshot will list the current state when it runs, so later calls
+    /// only wait on the chain tail. The flag clears when a refresh starts building its snapshot,
+    /// so a mutation arriving mid-snapshot schedules exactly one trailing refresh.
     pub fn emit_if_changed(
         self: &Arc<Self>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.refresh_queued {
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                let previous = state.tail.replace(receiver);
+                drop(state);
+                let completion = Completion(Some(sender));
+                return Box::pin(async move {
+                    let _completion = completion;
+                    if let Some(previous) = previous {
+                        let _ = previous.await;
+                    }
+                });
+            }
+            state.refresh_queued = true;
+        }
         self.enqueue(Emission::Changed)
     }
     fn emit_snapshot(
@@ -291,6 +318,13 @@ impl QueuedResumptionChannelEmitter {
             let _completion = completion;
             if let Some(previous) = previous {
                 let _ = previous.await;
+            }
+            if matches!(emission, Emission::Changed) {
+                emitter
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refresh_queued = false;
             }
             if matches!(emission, Emission::Changed | Emission::Snapshot)
                 && !emitter.active.load(std::sync::atomic::Ordering::SeqCst)
