@@ -58,13 +58,16 @@ impl std::error::Error for StreamDurationBudgetError {}
 pub const DEFAULT_SUMMARIZATION_IDLE_TIMEOUT_MS: i64 = 300_000;
 
 /// senpi DEFAULT_SUMMARIZATION_MAX_DURATION_MS.
-pub const DEFAULT_SUMMARIZATION_MAX_DURATION_MS: i64 = 120_000;
+pub const DEFAULT_SUMMARIZATION_MAX_DURATION_MS: i64 = 300_000;
 
 /// senpi SUMMARIZATION_MAX_DURATION_PER_TOKEN_MS.
 pub const SUMMARIZATION_MAX_DURATION_PER_TOKEN_MS: f64 = 2.0;
 
 /// senpi SUMMARIZATION_MAX_DURATION_CAP_MS.
 pub const SUMMARIZATION_MAX_DURATION_CAP_MS: f64 = 1_800_000.0;
+
+/// Per-attempt ceiling for one summary stream (owner, 2026-12-20: default 5 min, at most 10 min).
+pub const SUMMARIZATION_ATTEMPT_MAX_DURATION_CAP_MS: f64 = 600_000.0;
 
 /// senpi SUMMARIZATION_TOTAL_BUDGET_MS.
 pub const SUMMARIZATION_TOTAL_BUDGET_MS: f64 = 900_000.0;
@@ -160,12 +163,12 @@ pub fn now_ms() -> f64 {
 /// senpi summarizationMaxDurationMs: the per-attempt budget, sized to the input.
 pub fn summarization_max_duration_ms(estimated_input_tokens: f64, override_ms: Option<f64>) -> f64 {
     if let Some(override_ms) = positive_finite(override_ms) {
-        return override_ms.min(SUMMARIZATION_MAX_DURATION_CAP_MS);
+        return override_ms.min(SUMMARIZATION_ATTEMPT_MAX_DURATION_CAP_MS);
     }
     let scaled = estimated_input_tokens * SUMMARIZATION_MAX_DURATION_PER_TOKEN_MS;
     scaled
         .max(DEFAULT_SUMMARIZATION_MAX_DURATION_MS as f64)
-        .min(SUMMARIZATION_MAX_DURATION_CAP_MS)
+        .min(SUMMARIZATION_ATTEMPT_MAX_DURATION_CAP_MS)
 }
 
 /// The signal type the watchdog observes.
@@ -351,15 +354,12 @@ mod tests {
     }
 
     #[test]
-    fn the_attempt_budget_keeps_the_floor_below_sixty_thousand_tokens() {
-        assert_eq!(summarization_max_duration_ms(0.0, None), 120_000.0);
-        assert_eq!(summarization_max_duration_ms(50_000.0, None), 120_000.0);
-        assert_eq!(summarization_max_duration_ms(60_000.0, None), 120_000.0);
-        assert_eq!(summarization_max_duration_ms(100_000.0, None), 200_000.0);
-        assert_eq!(
-            summarization_max_duration_ms(2_000_000.0, None),
-            1_800_000.0
-        );
+    fn the_attempt_budget_keeps_the_five_minute_floor_and_the_ten_minute_cap() {
+        assert_eq!(summarization_max_duration_ms(0.0, None), 300_000.0);
+        assert_eq!(summarization_max_duration_ms(50_000.0, None), 300_000.0);
+        assert_eq!(summarization_max_duration_ms(100_000.0, None), 300_000.0);
+        assert_eq!(summarization_max_duration_ms(200_000.0, None), 400_000.0);
+        assert_eq!(summarization_max_duration_ms(2_000_000.0, None), 600_000.0);
     }
 
     #[test]
@@ -374,12 +374,12 @@ mod tests {
         );
         assert_eq!(
             summarization_max_duration_ms(0.0, Some(9_000_000.0)),
-            1_800_000.0
+            600_000.0
         );
-        assert_eq!(summarization_max_duration_ms(0.0, Some(0.0)), 120_000.0);
+        assert_eq!(summarization_max_duration_ms(0.0, Some(0.0)), 300_000.0);
         assert_eq!(
             summarization_max_duration_ms(0.0, Some(f64::INFINITY)),
-            120_000.0
+            300_000.0
         );
     }
 
