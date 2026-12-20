@@ -5,7 +5,7 @@
 //! nothing but its `.owner` record, is owned by a provably dead process, and no listening socket is still bound
 //! inside it. The last check matters when a hop's socket NAME was unlinked while its host keeps serving: the
 //! directory then looks empty and ownerless, yet it is the only route to a live host (senpi#7452).
-use crate::host_lifecycle::{INTERNAL_HOST_DIR_PREFIX, internal_host_dir_roots};
+use crate::host_lifecycle::internal_host_dir_roots;
 use crate::host_scratch_scan::host_scratch_names;
 use std::path::{Path, PathBuf};
 
@@ -92,10 +92,10 @@ pub fn reap_orphaned_internal_host_dirs_in_served(
     gone: &dyn Fn(u32, &str) -> bool,
     served: &mut Option<Vec<String>>,
 ) {
-    let Ok(scan) = host_scratch_names(root) else {
+    let Ok(names) = host_scratch_names(root) else {
         return;
     };
-    for name in scan.internal {
+    for name in names {
         let dir = root.join(&name);
         // Check directory type and owner for every candidate (senpi#a9289e01ee): symlink/file names are ignored.
         let meta = match std::fs::symlink_metadata(&dir) {
@@ -148,14 +148,10 @@ pub fn reap_orphaned_internal_host_dirs_in_served(
         if !gone(pid, start) {
             continue;
         }
-        // Delay reading the socket table until an otherwise removable entry needs a listener check.
-        if served.is_none() {
-            *served = Some(listening_unix_socket_paths());
-        }
+        // The socket table is read only once an otherwise removable entry needs a listener check.
         let prefix = format!("{}/", dir.display());
         let still_serving = served
-            .as_ref()
-            .unwrap()
+            .get_or_insert_with(listening_unix_socket_paths)
             .iter()
             .any(|path| path.starts_with(&prefix));
         if still_serving {
@@ -167,6 +163,7 @@ pub fn reap_orphaned_internal_host_dirs_in_served(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host_lifecycle::INTERNAL_HOST_DIR_PREFIX;
     /// A temp dir under the short root: socket paths here must fit `sun_path` even when TMPDIR
     /// is the long macOS per-user temp dir.
     fn short_tempdir() -> tempfile::TempDir {
@@ -313,11 +310,30 @@ mod tests {
         assert!(owner_is_gone(u32::MAX, "1"));
     }
 
-    /// issue-8933: skips the listener table unless a dead, old and otherwise empty hop could be removed.
+    /// senpi issue-8933: the listener table is read only once a dead, old and otherwise empty hop could be removed.
     #[test]
-    fn skips_the_listener_table_unless_a_removable_hop_exists() {
-        // We can't easily mock listening_unix_socket_paths count without a global counter; instead verify
-        // behavior: a recent owner is not reaped and a missing root is retried. Covered by host_scratch_scan tests.
+    fn the_listener_table_is_read_only_for_a_removable_hop() {
+        let temp = short_tempdir();
+        let hop = temp
+            .path()
+            .join(format!("{INTERNAL_HOST_DIR_PREFIX}active"));
+        std::fs::create_dir(&hop).unwrap();
+        let now = 10_000_000u64;
+        let owner = |created: u64| {
+            serde_json::json!({"pid":7,"processStartTime":"5","createdAt":created}).to_string()
+        };
+        std::fs::write(hop.join(".owner"), owner(now)).unwrap();
+        let mut served = None;
+        reap_orphaned_internal_host_dirs_in_served(temp.path(), now, &|_, _| true, &mut served);
+        assert!(
+            served.is_none(),
+            "a recent hop never needs the listener table"
+        );
+        assert!(hop.exists());
+        std::fs::write(hop.join(".owner"), owner(1)).unwrap();
+        reap_orphaned_internal_host_dirs_in_served(temp.path(), now, &|_, _| true, &mut served);
+        assert!(served.is_some());
+        assert!(!hop.exists());
     }
 
     /// issue-8933: ignores matching file and symlink names even when their target looks like a dead hop.
