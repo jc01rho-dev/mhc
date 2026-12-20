@@ -33,6 +33,15 @@ pub enum EntryCursorDecode {
     Retired,
 }
 
+/// The direction a decoded read cursor points, which tells a live cursor from a file one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorDirection {
+    Forward,
+    Older,
+    FileTail,
+    FileScan,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranscriptCursor {
     Forward {
@@ -49,11 +58,33 @@ pub enum TranscriptCursor {
         before: usize,
         count: usize,
     },
+    /// A forward recovery walk from byte `offset`; `skip` discards the rest of an oversized line. The offset is a
+    /// `u64` so sparse files larger than 4 GiB keep their position on 32-bit and 64-bit targets alike.
     FileScan {
         revision: String,
-        offset: usize,
+        offset: u64,
         skip: bool,
     },
+}
+
+impl TranscriptCursor {
+    pub fn direction(&self) -> CursorDirection {
+        match self {
+            Self::Forward { .. } => CursorDirection::Forward,
+            Self::Older { .. } => CursorDirection::Older,
+            Self::FileTail { .. } => CursorDirection::FileTail,
+            Self::FileScan { .. } => CursorDirection::FileScan,
+        }
+    }
+
+    pub fn revision(&self) -> &str {
+        match self {
+            Self::Forward { revision, .. }
+            | Self::Older { revision, .. }
+            | Self::FileTail { revision, .. }
+            | Self::FileScan { revision, .. } => revision,
+        }
+    }
 }
 
 pub fn encode_base64url(input: &[u8]) -> String {
@@ -199,6 +230,11 @@ pub fn decode_transcript_cursor(raw: &str) -> Option<TranscriptCursor> {
     parse_transcript(&text)
 }
 
+/// The direction a raw read cursor points, or `None` when it is not a cursor this codec issued.
+pub fn cursor_direction(raw: &str) -> Option<CursorDirection> {
+    decode_transcript_cursor(raw).map(|cursor| cursor.direction())
+}
+
 pub fn is_read_cursor(raw: &str) -> bool {
     match decode_base64url_utf8(raw) {
         Some(text) => parse_transcript(&text).is_some() || parse_entry(&text).is_some(),
@@ -279,28 +315,30 @@ fn parse_transcript(text: &str) -> Option<TranscriptCursor> {
         });
     }
     if version == CURSOR_VERSION && offsets.len() == 1 {
-        return Some(TranscriptCursor::Forward {
-            revision: revision.to_owned(),
-            offset: first,
-        });
+        return usize::try_from(first)
+            .ok()
+            .map(|offset| TranscriptCursor::Forward {
+                revision: revision.to_owned(),
+                offset,
+            });
     }
     if version == OLDER_CURSOR_VERSION && offsets.len() == 2 && second <= first {
         return Some(TranscriptCursor::Older {
             revision: revision.to_owned(),
-            before: first,
-            floor: second,
+            before: usize::try_from(first).ok()?,
+            floor: usize::try_from(second).ok()?,
         });
     }
     if version == FILE_TAIL_CURSOR_VERSION
         && is_strict_revision(revision, true)
         && offsets.len() == 2
         && first <= second
-        && (1..=THREAD_TAIL_MAX_ITEMS).contains(&second)
+        && (1..=THREAD_TAIL_MAX_ITEMS as u64).contains(&second)
     {
         return Some(TranscriptCursor::FileTail {
             revision: revision.to_owned(),
-            before: first,
-            count: second,
+            before: usize::try_from(first).ok()?,
+            count: usize::try_from(second).ok()?,
         });
     }
     None
@@ -345,15 +383,12 @@ fn is_strict_revision(revision: &str, allow_marker: bool) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn parse_offset(raw: &str) -> Option<usize> {
+fn parse_offset(raw: &str) -> Option<u64> {
     if !is_decimal_digits(raw) {
         return None;
     }
     let value = raw.parse::<u64>().ok()?;
-    if value > MAX_SAFE_INTEGER {
-        return None;
-    }
-    usize::try_from(value).ok()
+    (value <= MAX_SAFE_INTEGER).then_some(value)
 }
 
 fn revision_count(revision: &str) -> Option<f64> {
@@ -488,6 +523,9 @@ mod tests {
         assert_eq!(raw, "dDE6NS5hYmM6Mw");
         assert_eq!(decode_transcript_cursor(&raw), Some(forward.clone()));
         assert!(is_read_cursor(&raw));
+        assert_eq!(forward.direction(), CursorDirection::Forward);
+        assert_eq!(forward.revision(), "5.abc");
+        assert_eq!(cursor_direction(&raw), Some(CursorDirection::Forward));
 
         let older = TranscriptCursor::Older {
             revision: "5.abc".to_owned(),
@@ -515,6 +553,17 @@ mod tests {
         };
         let raw = encode_transcript_cursor(&scan);
         assert_eq!(decode_transcript_cursor(&raw), Some(scan.clone()));
+        assert_eq!(scan.direction(), CursorDirection::FileScan);
+        assert_eq!(scan.revision(), format!("5.{hash}"));
+        assert_eq!(cursor_direction(&raw), Some(CursorDirection::FileScan));
+        let sparse = TranscriptCursor::FileScan {
+            revision: format!("6000000000.{hash}"),
+            offset: 5_368_709_120,
+            skip: false,
+        };
+        let raw = encode_transcript_cursor(&sparse);
+        assert_eq!(decode_transcript_cursor(&raw), Some(sparse.clone()));
+        assert_eq!(cursor_direction(&raw), Some(CursorDirection::FileScan));
 
         assert_eq!(
             decode_transcript_cursor(&encode_base64url(b"t1:5.abc:")),

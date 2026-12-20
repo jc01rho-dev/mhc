@@ -19,6 +19,13 @@ use sha2::{Digest, Sha256};
 
 use super::contracts_results::ThreadReadSource;
 use super::errors::{ThreadToolFailure, thread_tool_failure};
+use super::operation_errors::thread_operation_failure;
+pub use super::paged_reader::stale_entry_cursor;
+pub use super::read_cursor::{
+    CursorDirection, THREAD_TAIL_MAX_ITEMS, cursor_direction, decode_transcript_cursor,
+    is_read_cursor,
+};
+use super::read_cursor::{TranscriptCursor, encode_transcript_cursor};
 use super::reader_file_window::{
     FileSnapshot, FileWindowOffset, ParsedLine, WindowOutcome, file_revision, parse_line,
     read_file_window, read_range, read_recovery_page,
@@ -26,17 +33,9 @@ use super::reader_file_window::{
 
 /// Default number of trailing entries a first read takes.
 pub const THREAD_TAIL_DEFAULT_ITEMS: usize = 60;
-/// The hard ceiling on a tail request; a larger `tail_items` is `invalid_arguments`.
-pub const THREAD_TAIL_MAX_ITEMS: usize = 200;
 pub const THREAD_READ_DEFAULT_BYTES: usize = 131_072;
 pub const THREAD_READ_MAX_BYTES: usize = 1_048_576;
 
-const CURSOR_VERSION: &str = "t1";
-const OLDER_CURSOR_VERSION: &str = "t1o";
-const FILE_TAIL_CURSOR_VERSION: &str = "t1t";
-const FILE_SCAN_CURSOR_VERSION: &str = "t1s";
-/// Largest integer JavaScript represents exactly; every cursor position must fit.
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const READ_CHUNK_BYTES: u64 = 65_536;
 const NEWLINE: u8 = b'\n';
 
@@ -139,276 +138,12 @@ pub fn revision_of(entries: &[Value]) -> String {
     format!("{}.{}", entries.len(), base36(hash))
 }
 
-/// The direction a decoded read cursor points, which tells a live cursor from a file one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CursorDirection {
-    Forward,
-    Older,
-    FileTail,
-    FileScan,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TranscriptCursor {
-    /// Continues after `offset`.
-    Forward { revision: String, offset: usize },
-    /// The entries of a tail window before `before`, down to the window's first entry `floor`.
-    Older {
-        revision: String,
-        before: usize,
-        floor: usize,
-    },
-    /// The entries of a session file's tail window before `before`; `count` is the window width.
-    FileTail {
-        revision: String,
-        before: usize,
-        count: usize,
-    },
-    /// A forward recovery walk from byte `offset`; `skip` discards the rest of an oversized line.
-    FileScan {
-        revision: String,
-        offset: u64,
-        skip: bool,
-    },
-}
-
-impl TranscriptCursor {
-    fn direction(&self) -> CursorDirection {
-        match self {
-            Self::Forward { .. } => CursorDirection::Forward,
-            Self::Older { .. } => CursorDirection::Older,
-            Self::FileTail { .. } => CursorDirection::FileTail,
-            Self::FileScan { .. } => CursorDirection::FileScan,
-        }
-    }
-
-    fn revision(&self) -> &str {
-        match self {
-            Self::Forward { revision, .. }
-            | Self::Older { revision, .. }
-            | Self::FileTail { revision, .. }
-            | Self::FileScan { revision, .. } => revision,
-        }
-    }
-}
-
-fn base64url_value(byte: u8) -> Option<u32> {
-    match byte {
-        b'A'..=b'Z' => Some(u32::from(byte - b'A')),
-        b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
-        b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
-        b'-' => Some(62),
-        b'_' => Some(63),
-        _ => None,
-    }
-}
-
-fn encode_base64url(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let first = u32::from(chunk[0]);
-        let second = chunk.get(1).copied().map_or(0, u32::from);
-        let third = chunk.get(2).copied().map_or(0, u32::from);
-        let group = (first << 16) | (second << 8) | third;
-        encoded.push(char::from(ALPHABET[((group >> 18) & 0x3f) as usize]));
-        encoded.push(char::from(ALPHABET[((group >> 12) & 0x3f) as usize]));
-        if chunk.len() > 1 {
-            encoded.push(char::from(ALPHABET[((group >> 6) & 0x3f) as usize]));
-        }
-        if chunk.len() > 2 {
-            encoded.push(char::from(ALPHABET[(group & 0x3f) as usize]));
-        }
-    }
-    encoded
-}
-
-fn decode_base64url_bytes(raw: &str) -> Option<Vec<u8>> {
-    let bytes = raw.as_bytes();
-    if bytes.len() % 4 == 1 {
-        return None;
-    }
-    let mut decoded = Vec::with_capacity(bytes.len().div_ceil(4) * 3);
-    for chunk in bytes.chunks(4) {
-        let mut group = 0u32;
-        for (offset, &byte) in chunk.iter().enumerate() {
-            group |= base64url_value(byte)? << (18 - 6 * offset);
-        }
-        decoded.push(((group >> 16) & 0xff) as u8);
-        if chunk.len() > 2 {
-            decoded.push(((group >> 8) & 0xff) as u8);
-        }
-        if chunk.len() == 4 {
-            decoded.push((group & 0xff) as u8);
-        }
-    }
-    Some(decoded)
-}
-
-/// Decodes a canonical, unpadded base64url string that wraps UTF-8 text, matching Node's `base64url` round trip.
-fn decode_base64url(raw: &str) -> Option<String> {
-    if raw.is_empty() {
-        return None;
-    }
-    let bytes = decode_base64url_bytes(raw)?;
-    let text = String::from_utf8(bytes).ok()?;
-    (encode_base64url(text.as_bytes()) == raw).then_some(text)
-}
-
-fn valid_revision(revision: &str) -> bool {
-    let Some((count, hash)) = revision.split_once('.') else {
-        return false;
-    };
-    let hash = hash.strip_suffix(".m").unwrap_or(hash);
-    !count.is_empty()
-        && count.bytes().all(|byte| byte.is_ascii_digit())
-        && !hash.is_empty()
-        && hash
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte.is_ascii_lowercase())
-}
-
-fn valid_sha256_revision(revision: &str, allow_message_view: bool) -> bool {
-    let Some((count, hash)) = revision.split_once('.') else {
-        return false;
-    };
-    let hash = if allow_message_view {
-        hash.strip_suffix(".m").unwrap_or(hash)
-    } else {
-        if hash.contains('.') {
-            return false;
-        }
-        hash
-    };
-    !count.is_empty()
-        && count.bytes().all(|byte| byte.is_ascii_digit())
-        && hash.len() == 64
-        && hash
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn revision_count(revision: &str) -> Option<u64> {
-    revision.split_once('.')?.0.parse().ok()
-}
-
-fn parse_cursor_position(text: &str) -> Option<u64> {
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let value: u64 = text.parse().ok()?;
-    (value <= MAX_SAFE_INTEGER).then_some(value)
-}
-
-fn parse_transcript(decoded: &str) -> Option<TranscriptCursor> {
-    let mut parts = decoded.split(':');
-    let version = parts.next()?;
-    let revision = parts.next()?.to_owned();
-    if !valid_revision(&revision) {
-        return None;
-    }
-    let offsets: Option<Vec<u64>> = parts.map(parse_cursor_position).collect();
-    let offsets = offsets?;
-    let first = offsets.first().copied().unwrap_or(0);
-    let second = offsets.get(1).copied().unwrap_or(0);
-    if version == FILE_SCAN_CURSOR_VERSION
-        && valid_sha256_revision(&revision, false)
-        && offsets.len() == 2
-        && first <= revision_count(&revision)?
-        && (second == 0 || second == 1)
-    {
-        return Some(TranscriptCursor::FileScan {
-            revision,
-            offset: first,
-            skip: second == 1,
-        });
-    }
-    if version == CURSOR_VERSION && offsets.len() == 1 {
-        return usize::try_from(first)
-            .ok()
-            .map(|offset| TranscriptCursor::Forward { revision, offset });
-    }
-    if version == OLDER_CURSOR_VERSION && offsets.len() == 2 && second <= first {
-        return Some(TranscriptCursor::Older {
-            revision,
-            before: usize::try_from(first).ok()?,
-            floor: usize::try_from(second).ok()?,
-        });
-    }
-    if version == FILE_TAIL_CURSOR_VERSION
-        && valid_sha256_revision(&revision, true)
-        && offsets.len() == 2
-        && first <= second
-        && second > 0
-        && second <= THREAD_TAIL_MAX_ITEMS as u64
-    {
-        return Some(TranscriptCursor::FileTail {
-            revision,
-            before: usize::try_from(first).ok()?,
-            count: usize::try_from(second).ok()?,
-        });
-    }
-    None
-}
-
-fn encode_transcript_cursor(cursor: &TranscriptCursor) -> String {
-    let text = match cursor {
-        TranscriptCursor::Forward { revision, offset } => {
-            format!("{CURSOR_VERSION}:{revision}:{offset}")
-        }
-        TranscriptCursor::Older {
-            revision,
-            before,
-            floor,
-        } => format!("{OLDER_CURSOR_VERSION}:{revision}:{before}:{floor}"),
-        TranscriptCursor::FileTail {
-            revision,
-            before,
-            count,
-        } => format!("{FILE_TAIL_CURSOR_VERSION}:{revision}:{before}:{count}"),
-        TranscriptCursor::FileScan {
-            revision,
-            offset,
-            skip,
-        } => format!(
-            "{FILE_SCAN_CURSOR_VERSION}:{revision}:{offset}:{}",
-            u8::from(*skip)
-        ),
-    };
-    encode_base64url(text.as_bytes())
-}
-
-fn decode_transcript_cursor(raw: &str) -> Option<TranscriptCursor> {
-    let decoded = decode_base64url(raw)?;
-    parse_transcript(&decoded)
-}
-
-/// The direction a raw read cursor points, or `None` when it is not a cursor this reader issued.
-pub fn cursor_direction(raw: &str) -> Option<CursorDirection> {
-    decode_transcript_cursor(raw).map(|cursor| cursor.direction())
-}
-
-/// Whether a raw value is a read cursor this build understands (the transcript cursors `t1`, `t1o`, `t1t`, `t1s`).
-pub fn is_read_cursor(raw: &str) -> bool {
-    decode_transcript_cursor(raw).is_some()
-}
-
 /// The failure a reader returns for a cursor it did not issue.
 pub fn invalid_read_cursor() -> ThreadToolFailure {
     thread_tool_failure(
         "cursor_invalid",
         "The cursor is not a cursor this reader issued.",
         "Re-read the thread without a cursor to get a fresh next_cursor, or call thread_list (tool.thread_list() in an eval cell) to confirm the thread address.",
-        None,
-    )
-}
-
-/// The failure a cursor returns when the transcript moved under it, or a live read is handed a file cursor.
-pub fn stale_entry_cursor() -> ThreadToolFailure {
-    thread_tool_failure(
-        "cursor_stale",
-        "The transcript changed after this cursor was issued, so its position no longer names the same entries.",
-        "Re-read the thread without a cursor to restart from a current revision.",
         None,
     )
 }
@@ -456,12 +191,14 @@ pub struct TranscriptReadSlice {
     pub skipped_lines: usize,
 }
 
+/// A failure a transcript read chooses a code a thread operation may emit, never one only a peer or a stored receipt
+/// can carry ([`crate::thread::operation_errors`]).
 fn fail(
     code: &str,
     message: impl Into<String>,
     next_action: impl Into<String>,
 ) -> Box<ThreadToolFailure> {
-    Box::new(thread_tool_failure(code, message, next_action, None))
+    Box::new(thread_operation_failure(code, message, next_action, None))
 }
 
 fn missing_transcript(path: &Path) -> Box<ThreadToolFailure> {
@@ -993,6 +730,7 @@ pub fn read_transcript(
 
 #[cfg(test)]
 mod tests {
+    use super::super::read_cursor::{TranscriptCursor, encode_base64url, encode_transcript_cursor};
     use super::*;
     use serde_json::json;
 
@@ -1316,7 +1054,7 @@ mod tests {
             encode_base64url(b"t1t:123.abc:1:2"),
             encode_base64url(format!("t1t:3.{sha}:2:1").as_bytes()),
             encode_base64url(format!("t1t:3.{sha}:1:201").as_bytes()),
-            encode_base64url(format!("t1s:101.{sha}:0:0").as_bytes()),
+            encode_base64url(format!("t1s:101.{sha}:102:0").as_bytes()),
             encode_base64url(format!("t1s:3.{sha}:0:2").as_bytes()),
             encode_base64url(format!("t1s:3.{sha}.m:0:0").as_bytes()),
         ];
@@ -1526,6 +1264,771 @@ mod tests {
         assert_eq!(
             second.items[0].get("id").and_then(Value::as_str),
             Some("e1")
+        );
+    }
+
+    #[test]
+    fn tail_defaults_to_sixty_entries_and_enforces_the_tail_argument_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tail-cap.jsonl");
+        let lines: Vec<String> = (0..250).map(message_line).collect();
+        write_lines(&path, &lines);
+        let jsonl = || ReadSource::Jsonl {
+            path: &path,
+            live_host_present: false,
+            messages_view: false,
+        };
+        let defaulted = read_transcript_window(jsonl(), TranscriptReadOptions::default())
+            .expect("default tail");
+        assert_eq!(defaulted.items.len(), THREAD_TAIL_DEFAULT_ITEMS);
+        assert_eq!(
+            defaulted
+                .items
+                .last()
+                .and_then(|item| item.get("id"))
+                .and_then(Value::as_str),
+            Some("e249")
+        );
+        assert!(!defaulted.truncated);
+        assert_eq!(defaulted.next_cursor, None);
+        assert_eq!(defaulted.total_items, None);
+        for tail_items in [0usize, THREAD_TAIL_MAX_ITEMS + 1] {
+            let failed = read_transcript_window(
+                jsonl(),
+                TranscriptReadOptions {
+                    tail_items: Some(tail_items),
+                    ..TranscriptReadOptions::default()
+                },
+            )
+            .expect_err("invalid tail_items");
+            assert_eq!(failed.code.as_str(), "invalid_arguments");
+            assert!(!failed.next_action.is_empty());
+        }
+        let at_cap = read_transcript_window(
+            jsonl(),
+            TranscriptReadOptions {
+                tail_items: Some(THREAD_TAIL_MAX_ITEMS),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect("at cap");
+        assert_eq!(at_cap.items.len(), THREAD_TAIL_MAX_ITEMS);
+        assert_eq!(
+            at_cap
+                .items
+                .first()
+                .and_then(|item| item.get("id"))
+                .and_then(Value::as_str),
+            Some("e50")
+        );
+        assert_eq!(
+            at_cap
+                .items
+                .last()
+                .and_then(|item| item.get("id"))
+                .and_then(Value::as_str),
+            Some("e249")
+        );
+        let short_path = dir.path().join("short-tail.jsonl");
+        write_lines(
+            &short_path,
+            &[message_line(0), message_line(1), message_line(2)],
+        );
+        let short_tail = read_transcript_window(
+            ReadSource::Jsonl {
+                path: &short_path,
+                live_host_present: false,
+                messages_view: false,
+            },
+            TranscriptReadOptions {
+                tail_items: Some(1),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect("short tail");
+        assert_eq!(short_tail.items.len(), 1);
+        assert_eq!(
+            short_tail.items[0].get("id").and_then(Value::as_str),
+            Some("e2")
+        );
+        assert!(!short_tail.truncated);
+    }
+
+    #[test]
+    fn a_tail_read_rebuilds_lines_longer_than_a_read_chunk_and_multibyte_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("long-line.jsonl");
+        let header = json!({ "type": "session", "id": "sess-1", "cwd": "/work" });
+        let long = json!({
+            "type": "message",
+            "id": "e-long",
+            "message": { "role": "assistant", "content": "한글".repeat(70_000) },
+        });
+        let lines = vec![
+            header.to_string(),
+            message_line(0),
+            long.to_string(),
+            message_line(2),
+            "{ torn".to_owned(),
+            message_line(3),
+        ];
+        write_lines(&path, &lines);
+        let tail = read_transcript_window(
+            ReadSource::Jsonl {
+                path: &path,
+                live_host_present: false,
+                messages_view: false,
+            },
+            TranscriptReadOptions {
+                max_bytes: Some(THREAD_READ_MAX_BYTES as u64),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect("tail");
+        assert_eq!(tail.items.len(), 5);
+        assert_eq!(
+            tail.items[0].get("id").and_then(Value::as_str),
+            Some("sess-1")
+        );
+        assert_eq!(
+            tail.items[2].get("id").and_then(Value::as_str),
+            Some("e-long")
+        );
+        assert_eq!(
+            tail.items
+                .last()
+                .and_then(|item| item.get("id"))
+                .and_then(Value::as_str),
+            Some("e3")
+        );
+        assert_eq!(tail.total_items, Some(5));
+        assert_eq!(tail.skipped_lines, 1);
+        assert!(!tail.truncated);
+    }
+
+    #[test]
+    fn status_ignores_a_supplied_tail_cursor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("status-cursor.jsonl");
+        write_lines(&path, &[message_line(0), message_line(1)]);
+        let jsonl = || ReadSource::Jsonl {
+            path: &path,
+            live_host_present: false,
+            messages_view: false,
+        };
+        let first = read_transcript_window(
+            jsonl(),
+            TranscriptReadOptions {
+                max_bytes: Some(1),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect("tail");
+        let cursor = first.next_cursor.expect("tail cursor");
+        let status = read_transcript_window(
+            jsonl(),
+            TranscriptReadOptions {
+                mode: Some(ReadMode::Status),
+                cursor: Some(&cursor),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect("status");
+        assert_eq!(status.mode, ReadMode::Status);
+        assert!(status.items.is_empty());
+        assert_eq!(status.next_cursor, None);
+        assert_eq!(status.total_items, None);
+        assert_eq!(status.skipped_lines, 0);
+        assert_eq!(status.encoded_bytes, 0);
+        assert_eq!(status.max_bytes, THREAD_READ_DEFAULT_BYTES);
+    }
+
+    #[test]
+    fn a_page_walks_every_entry_once_and_a_forward_cursor_past_the_end_is_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("page.jsonl");
+        let page_entries: Vec<Value> = (0..40)
+            .map(|index| {
+                json!({
+                    "type": "message",
+                    "id": format!("e{index}"),
+                    "message": { "role": "user", "content": "x".repeat(200) },
+                })
+            })
+            .collect();
+        let lines: Vec<String> = page_entries.iter().map(Value::to_string).collect();
+        write_lines(&path, &lines);
+        let jsonl = || ReadSource::Jsonl {
+            path: &path,
+            live_host_present: false,
+            messages_view: false,
+        };
+        let mut seen: Vec<String> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0usize;
+        loop {
+            let page = read_transcript_window(
+                jsonl(),
+                TranscriptReadOptions {
+                    mode: Some(ReadMode::Page),
+                    max_bytes: Some(2048),
+                    cursor: cursor.as_deref(),
+                    ..TranscriptReadOptions::default()
+                },
+            )
+            .expect("page");
+            assert!(!page.items.is_empty());
+            assert_eq!(page.truncated, page.next_cursor.is_some());
+            seen.extend(
+                page.items
+                    .iter()
+                    .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_owned)),
+            );
+            cursor = page.next_cursor;
+            pages += 1;
+            assert!(pages < 100);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(pages > 1);
+        let expected: Vec<String> = (0..40).map(|index| format!("e{index}")).collect();
+        assert_eq!(seen, expected);
+        let revision = revision_of(&page_entries);
+        let past_end = encode_transcript_cursor(&TranscriptCursor::Forward {
+            revision,
+            offset: 999,
+        });
+        let empty = read_transcript_window(
+            jsonl(),
+            TranscriptReadOptions {
+                mode: Some(ReadMode::Page),
+                cursor: Some(&past_end),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect("page past end");
+        assert!(empty.items.is_empty());
+        assert!(!empty.truncated);
+        assert_eq!(empty.next_cursor, None);
+        assert_eq!(empty.total_items, Some(40));
+    }
+
+    #[test]
+    fn the_page_budget_defaults_to_128_kib_caps_at_one_mib_and_advances_on_a_large_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("budget.jsonl");
+        write_lines(&path, &[message_line(0)]);
+        let jsonl = || ReadSource::Jsonl {
+            path: &path,
+            live_host_present: false,
+            messages_view: false,
+        };
+        let defaulted = read_transcript_window(
+            jsonl(),
+            TranscriptReadOptions {
+                mode: Some(ReadMode::Page),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect("default page");
+        assert_eq!(defaulted.max_bytes, THREAD_READ_DEFAULT_BYTES);
+        let at_cap = read_transcript_window(
+            jsonl(),
+            TranscriptReadOptions {
+                mode: Some(ReadMode::Page),
+                max_bytes: Some(THREAD_READ_MAX_BYTES as u64),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect("cap page");
+        assert_eq!(at_cap.max_bytes, THREAD_READ_MAX_BYTES);
+        let over = read_transcript_window(
+            jsonl(),
+            TranscriptReadOptions {
+                mode: Some(ReadMode::Page),
+                max_bytes: Some(THREAD_READ_MAX_BYTES as u64 + 1),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect_err("over cap");
+        assert_eq!(over.code.as_str(), "message_too_large");
+        assert!(!over.next_action.is_empty());
+        let zero = read_transcript_window(
+            jsonl(),
+            TranscriptReadOptions {
+                mode: Some(ReadMode::Page),
+                max_bytes: Some(0),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect_err("zero budget");
+        assert_eq!(zero.code.as_str(), "invalid_arguments");
+        let huge_path = dir.path().join("huge-item.jsonl");
+        let header = json!({ "type": "session", "id": "sess-1" }).to_string();
+        let huge = json!({
+            "type": "message",
+            "id": "huge",
+            "message": { "role": "user", "content": "z".repeat(20_000) },
+        })
+        .to_string();
+        write_lines(&huge_path, &[header, huge]);
+        let huge_jsonl = || ReadSource::Jsonl {
+            path: &huge_path,
+            live_host_present: false,
+            messages_view: false,
+        };
+        let first = read_transcript_window(
+            huge_jsonl(),
+            TranscriptReadOptions {
+                mode: Some(ReadMode::Page),
+                max_bytes: Some(1024),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect("first page");
+        assert_eq!(first.items.len(), 1);
+        assert!(first.truncated);
+        let cursor = first.next_cursor.expect("page cursor");
+        let second = read_transcript_window(
+            huge_jsonl(),
+            TranscriptReadOptions {
+                mode: Some(ReadMode::Page),
+                max_bytes: Some(1024),
+                cursor: Some(&cursor),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect("second page");
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(
+            second.items[0].get("id").and_then(Value::as_str),
+            Some("huge")
+        );
+        assert!(!second.truncated);
+        assert_eq!(second.next_cursor, None);
+    }
+
+    #[test]
+    fn the_hard_cap_bounds_a_page_of_a_transcript_larger_than_the_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("over-cap.jsonl");
+        let lines: Vec<String> = (0..400)
+            .map(|index| {
+                json!({
+                    "type": "message",
+                    "id": format!("e{index}"),
+                    "message": { "role": "user", "content": "q".repeat(6000) },
+                })
+                .to_string()
+            })
+            .collect();
+        write_lines(&path, &lines);
+        let page = read_transcript_window(
+            ReadSource::Jsonl {
+                path: &path,
+                live_host_present: false,
+                messages_view: false,
+            },
+            TranscriptReadOptions {
+                mode: Some(ReadMode::Page),
+                max_bytes: Some(THREAD_READ_MAX_BYTES as u64),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect("capped page");
+        assert!(page.encoded_bytes <= THREAD_READ_MAX_BYTES);
+        assert!(page.truncated);
+        assert!(page.next_cursor.is_some());
+        assert!(page.items.len() < 400);
+    }
+
+    #[test]
+    fn empty_and_header_only_session_files_read_as_transcripts_and_missing_guides_recovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let empty_path = dir.path().join("unflushed.jsonl");
+        std::fs::write(&empty_path, "").expect("write empty session");
+        let empty = read_transcript_window(
+            ReadSource::Jsonl {
+                path: &empty_path,
+                live_host_present: false,
+                messages_view: false,
+            },
+            TranscriptReadOptions {
+                mode: Some(ReadMode::Tail),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect("empty tail");
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.total_items, Some(0));
+        assert!(!empty.truncated);
+        assert_eq!(empty.next_cursor, None);
+        assert_eq!(empty.source, ThreadReadSource::SessionJsonl);
+        let header_path = dir.path().join("header-only.jsonl");
+        write_lines(
+            &header_path,
+            &[json!({ "type": "session", "id": "sess-1" }).to_string()],
+        );
+        let header = read_transcript_window(
+            ReadSource::Jsonl {
+                path: &header_path,
+                live_host_present: false,
+                messages_view: false,
+            },
+            TranscriptReadOptions {
+                mode: Some(ReadMode::Tail),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect("header tail");
+        assert_eq!(header.items.len(), 1);
+        assert_eq!(
+            header.items[0].get("id").and_then(Value::as_str),
+            Some("sess-1")
+        );
+        let missing_path = dir.path().join("absent.jsonl");
+        let missing = read_transcript_window(
+            ReadSource::Jsonl {
+                path: &missing_path,
+                live_host_present: false,
+                messages_view: false,
+            },
+            TranscriptReadOptions {
+                mode: Some(ReadMode::Tail),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect_err("missing transcript");
+        assert_eq!(missing.code.as_str(), "not_found");
+        assert!(missing.next_action.contains("thread_list"));
+    }
+
+    #[test]
+    fn malformed_cursors_are_cursor_invalid_before_the_file_is_opened() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_path = dir.path().join("never-opened.jsonl");
+        let cursors = [
+            String::new(),
+            "not-a-cursor".to_owned(),
+            "!!!!".to_owned(),
+            "e30=".to_owned(),
+            encode_base64url(b"{}"),
+            "0:0:0".to_owned(),
+            encode_base64url(b"t1t:123.abc:1:201"),
+            encode_base64url(b"t1t:123.abc::2"),
+        ];
+        for raw in cursors {
+            let failed = read_transcript_window(
+                ReadSource::Jsonl {
+                    path: &missing_path,
+                    live_host_present: false,
+                    messages_view: false,
+                },
+                TranscriptReadOptions {
+                    mode: Some(ReadMode::Page),
+                    cursor: Some(&raw),
+                    ..TranscriptReadOptions::default()
+                },
+            )
+            .expect_err("invalid cursor");
+            assert_eq!(failed.code.as_str(), "cursor_invalid", "{raw}");
+            assert!(!failed.next_action.is_empty());
+        }
+    }
+
+    #[test]
+    fn page_cursors_turn_stale_on_append_truncate_and_rewrite_but_hold_when_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("stale.jsonl");
+        let page_entries: Vec<Value> = (0..20)
+            .map(|index| {
+                json!({
+                    "type": "message",
+                    "id": format!("e{index}"),
+                    "timestamp": format!("2026-08-23T00:00:{index:02}.000Z"),
+                    "message": { "role": "user", "content": "w".repeat(300) },
+                })
+            })
+            .collect();
+        let lines: Vec<String> = page_entries.iter().map(Value::to_string).collect();
+        write_lines(&path, &lines);
+        let first = read_transcript_window(
+            ReadSource::Jsonl {
+                path: &path,
+                live_host_present: false,
+                messages_view: false,
+            },
+            TranscriptReadOptions {
+                mode: Some(ReadMode::Page),
+                max_bytes: Some(2048),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect("first page");
+        assert!(first.next_cursor.is_some());
+        let cursor = first.next_cursor.expect("cursor");
+        let read_cursor = || {
+            read_transcript_window(
+                ReadSource::Jsonl {
+                    path: &path,
+                    live_host_present: false,
+                    messages_view: false,
+                },
+                TranscriptReadOptions {
+                    mode: Some(ReadMode::Page),
+                    max_bytes: Some(2048),
+                    cursor: Some(&cursor),
+                    ..TranscriptReadOptions::default()
+                },
+            )
+        };
+        let a = read_cursor().expect("unchanged page");
+        let b = read_cursor().expect("repeated page");
+        assert_eq!(a.items, b.items);
+        let expect_stale = |lines: &[String]| {
+            write_lines(&path, lines);
+            let stale = read_cursor().expect_err("stale cursor");
+            assert_eq!(stale.code.as_str(), "cursor_stale");
+        };
+        let mut appended = lines.clone();
+        appended.push(
+            json!({ "type": "message", "id": "e20", "timestamp": "2026-08-23T00:00:20.000Z" })
+                .to_string(),
+        );
+        expect_stale(&appended);
+        expect_stale(&lines[..3]);
+        let mut rewritten = lines.clone();
+        let mut changed = page_entries[5].clone();
+        if let Some(object) = changed.as_object_mut() {
+            object.insert("timestamp".to_owned(), json!("2026-08-24T00:00:05.000Z"));
+        }
+        rewritten[5] = changed.to_string();
+        expect_stale(&rewritten);
+        write_lines(&path, &lines);
+        let restored = read_cursor().expect("restored page");
+        assert_eq!(restored.items, a.items);
+    }
+
+    #[test]
+    fn tail_cursor_pages_keep_the_original_window_and_skipped_line_count() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("skip-window.jsonl");
+        write_lines(
+            &path,
+            &[
+                "{bad".to_owned(),
+                message_line(0),
+                message_line(1),
+                message_line(2),
+            ],
+        );
+        let jsonl = || ReadSource::Jsonl {
+            path: &path,
+            live_host_present: false,
+            messages_view: false,
+        };
+        let first = read_transcript_window(
+            jsonl(),
+            TranscriptReadOptions {
+                tail_items: Some(60),
+                max_bytes: Some(1),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect("first tail");
+        assert_eq!(first.skipped_lines, 1);
+        let mut seen: Vec<String> = first
+            .items
+            .iter()
+            .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let mut cursor = first.next_cursor;
+        while let Some(raw) = cursor {
+            let page = read_transcript_window(
+                jsonl(),
+                TranscriptReadOptions {
+                    mode: Some(ReadMode::Page),
+                    max_bytes: Some(1),
+                    cursor: Some(&raw),
+                    ..TranscriptReadOptions::default()
+                },
+            )
+            .expect("tail page");
+            assert_eq!(page.skipped_lines, 1);
+            assert_eq!(page.total_items, Some(3));
+            let mut ids: Vec<String> = page
+                .items
+                .iter()
+                .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+            ids.extend(seen);
+            seen = ids;
+            assert!(seen.len() <= 3);
+            cursor = page.next_cursor;
+        }
+        assert_eq!(
+            seen,
+            vec!["e0".to_owned(), "e1".to_owned(), "e2".to_owned()]
+        );
+    }
+
+    #[test]
+    fn tail_cursors_turn_stale_on_shrink_replacement_same_size_rewrite_and_parent_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first_cursor = |name: &str, lines: &[String]| {
+            let path = dir.path().join(name);
+            write_lines(&path, lines);
+            let first = read_transcript_window(
+                ReadSource::Jsonl {
+                    path: &path,
+                    live_host_present: false,
+                    messages_view: false,
+                },
+                TranscriptReadOptions {
+                    max_bytes: Some(1),
+                    ..TranscriptReadOptions::default()
+                },
+            )
+            .expect("first tail");
+            (path, first.next_cursor.expect("tail cursor"))
+        };
+        let entry = |index: usize, parent: &str, content: &str| -> String {
+            json!({
+                "type": "message",
+                "id": format!("e{index}"),
+                "parentId": parent,
+                "timestamp": format!("2026-08-23T00:00:{index:02}.000Z"),
+                "message": { "role": "assistant", "content": content },
+            })
+            .to_string()
+        };
+        let lines = vec![entry(0, "none", "item-0"), entry(1, "e0", "item-1")];
+        let expect_stale = |path: &Path, cursor: &str| {
+            let stale = read_transcript_window(
+                ReadSource::Jsonl {
+                    path,
+                    live_host_present: false,
+                    messages_view: false,
+                },
+                TranscriptReadOptions {
+                    mode: Some(ReadMode::Page),
+                    cursor: Some(cursor),
+                    ..TranscriptReadOptions::default()
+                },
+            )
+            .expect_err("stale tail cursor");
+            assert_eq!(stale.code.as_str(), "cursor_stale");
+        };
+        let (path, cursor) = first_cursor("shrink.jsonl", &lines);
+        std::fs::write(&path, "").expect("truncate");
+        expect_stale(&path, &cursor);
+        let (path, cursor) = first_cursor("replace.jsonl", &lines);
+        let replacement = dir.path().join("replacement.jsonl");
+        write_lines(&replacement, &lines);
+        std::fs::rename(&replacement, &path).expect("replace");
+        expect_stale(&path, &cursor);
+        let (path, cursor) = first_cursor("content.jsonl", &lines);
+        write_lines(&path, &[lines[0].clone(), entry(1, "e0", "edit-1")]);
+        expect_stale(&path, &cursor);
+        let (path, cursor) = first_cursor("branch.jsonl", &lines);
+        write_lines(&path, &[lines[0].clone(), entry(1, "e9", "item-1")]);
+        expect_stale(&path, &cursor);
+    }
+
+    #[test]
+    fn live_and_jsonl_sources_report_alike_and_return_raw_entries() {
+        let mut entries = vec![json!({ "type": "session", "id": "sess-1" })];
+        for index in 0..5 {
+            entries.push(json!({
+                "type": "message",
+                "id": format!("e{index}"),
+                "message": { "role": "user", "content": format!("item-{index}") },
+            }));
+        }
+        let live = read_transcript_window(
+            ReadSource::Live(&entries),
+            TranscriptReadOptions {
+                tail_items: Some(5),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect("live tail");
+        assert_eq!(live.source, ThreadReadSource::LiveHost);
+        assert!(!live.source_incomplete);
+        assert_eq!(live.skipped_lines, 0);
+        assert_eq!(live.items, entries[1..].to_vec());
+        let empty = read_transcript_window(ReadSource::Live(&[]), TranscriptReadOptions::default())
+            .expect("empty live");
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.source, ThreadReadSource::LiveHost);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("parity.jsonl");
+        let lines: Vec<String> = entries.iter().map(Value::to_string).collect();
+        write_lines(&path, &lines);
+        for (live_host_present, incomplete) in [(true, false), (false, true)] {
+            let from_file = read_transcript_window(
+                ReadSource::Jsonl {
+                    path: &path,
+                    live_host_present,
+                    messages_view: false,
+                },
+                TranscriptReadOptions {
+                    tail_items: Some(5),
+                    ..TranscriptReadOptions::default()
+                },
+            )
+            .expect("file tail");
+            assert_eq!(from_file.source, ThreadReadSource::SessionJsonl);
+            assert_eq!(from_file.source_incomplete, incomplete);
+            assert_eq!(from_file.items, live.items);
+        }
+        let raw_entry = json!({
+            "type": "message",
+            "id": "e0",
+            "message": { "role": "user", "content": "item-0" },
+            "extra": { "nested": [1, 2, 3] },
+        });
+        let raw_path = dir.path().join("raw.jsonl");
+        write_lines(&raw_path, &[raw_entry.to_string()]);
+        let raw = read_transcript_window(
+            ReadSource::Jsonl {
+                path: &raw_path,
+                live_host_present: false,
+                messages_view: false,
+            },
+            TranscriptReadOptions {
+                tail_items: Some(1),
+                ..TranscriptReadOptions::default()
+            },
+        )
+        .expect("raw tail");
+        assert_eq!(raw.items, vec![raw_entry.clone()]);
+    }
+
+    #[test]
+    fn a_tail_of_only_malformed_lines_over_the_scan_ceiling_is_message_too_large() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("malformed-window.jsonl");
+        std::fs::write(&path, "bad\n".repeat(THREAD_READ_MAX_BYTES))
+            .expect("write malformed session");
+        let failed = read_transcript_window(
+            ReadSource::Jsonl {
+                path: &path,
+                live_host_present: false,
+                messages_view: false,
+            },
+            TranscriptReadOptions::default(),
+        )
+        .expect_err("no message in the window");
+        assert_eq!(failed.code.as_str(), "message_too_large");
+        assert!(
+            failed
+                .details
+                .as_ref()
+                .and_then(|details| details.get("next_cursor"))
+                .and_then(Value::as_str)
+                .is_some()
         );
     }
 }
