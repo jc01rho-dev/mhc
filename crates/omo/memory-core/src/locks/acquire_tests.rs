@@ -1,4 +1,6 @@
 use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pretty_assertions::assert_eq;
 
@@ -204,6 +206,120 @@ fn given_cancelled_option_when_acquire_called_then_returns_aborted() {
 
     // #then
     assert!(matches!(result, Err(AcquireLockError::Aborted)));
+}
+
+fn slot_held_by_dead_owner(lock_path: &std::path::Path) {
+    let mut owner =
+        create_lock_record("reflection-run", CreateLockRecordOptions::default()).unwrap();
+    owner.pid = 2_000_000_000;
+    owner.process_start = "unavailable".to_string();
+    fs::write(
+        lock_path,
+        format!("{}\n", serde_json::to_string(&owner).unwrap()),
+    )
+    .unwrap();
+}
+
+fn held_nonce(lock_path: &std::path::Path) -> Option<String> {
+    read_owner(lock_path)
+        .unwrap()
+        .and_then(|owner| owner.record)
+        .map(|record| record.nonce)
+}
+
+#[test]
+fn given_the_owner_removes_its_dead_pid_record_first_when_the_waiters_unlink_finds_it_gone_then_the_waiter_takes_the_free_lock()
+ {
+    // #given
+    let temp_dir = tempfile::tempdir().unwrap();
+    let lock_path = temp_dir.path().join("reflection-run.slot-1.lock");
+    slot_held_by_dead_owner(&lock_path);
+    let reclaims = Arc::new(AtomicUsize::new(0));
+    let reclaims_in = Arc::clone(&reclaims);
+    let target = lock_path.clone();
+    let restore = set_lock_candidate_fs_for_tests(LockCandidateFs {
+        unlink: Some(Arc::new(
+            move |path: &std::path::Path| -> std::io::Result<()> {
+                if path != target.as_path() {
+                    return fs::remove_file(path);
+                }
+                reclaims_in.fetch_add(1, Ordering::SeqCst);
+                // The owner's own release lands just before the waiter's reclaiming unlink.
+                match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+                // The waiter's unlink then finds the record gone.
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            },
+        )),
+        is_sharing_error: None,
+    });
+    let waiter = create_lock_record("reflection-run", CreateLockRecordOptions::default()).unwrap();
+
+    // #when
+    acquire_lock(&lock_path, &waiter, &AcquireLockOptions::default()).unwrap();
+
+    // #then
+    assert_eq!(held_nonce(&lock_path), Some(waiter.nonce));
+    assert_eq!(reclaims.load(Ordering::SeqCst), 1);
+    restore();
+}
+
+#[test]
+fn given_the_owners_release_still_holds_the_record_open_when_the_waiters_unlink_hits_a_windows_sharing_error_then_the_waiter_retries_instead_of_failing()
+ {
+    // #given
+    let temp_dir = tempfile::tempdir().unwrap();
+    let lock_path = temp_dir.path().join("reflection-run.slot-1.lock");
+    slot_held_by_dead_owner(&lock_path);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_in = Arc::clone(&attempts);
+    let target = lock_path.clone();
+    let restore = set_lock_candidate_fs_for_tests(LockCandidateFs {
+        unlink: Some(Arc::new(
+            move |path: &std::path::Path| -> std::io::Result<()> {
+                if path != target.as_path() {
+                    return fs::remove_file(path);
+                }
+                if attempts_in.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return fs::remove_file(path);
+                }
+                // The owner's release still holds the record open: Windows reports a sharing error.
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "EPERM: operation not permitted, unlink '{}'",
+                        path.display()
+                    ),
+                ))
+            },
+        )),
+        is_sharing_error: Some(Arc::new(|error: &std::io::Error| {
+            error.kind() == std::io::ErrorKind::PermissionDenied
+        })),
+    });
+    let waiter = create_lock_record("reflection-run", CreateLockRecordOptions::default()).unwrap();
+    let options = AcquireLockOptions {
+        wait_timeout_ms: Some(5_000),
+        retry_delay_ms: Some(1),
+        cancellation: None,
+    };
+
+    // #when
+    acquire_lock(&lock_path, &waiter, &options).unwrap();
+
+    // #then
+    assert_eq!(held_nonce(&lock_path), Some(waiter.nonce));
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(
+        !temp_dir
+            .path()
+            .join("reflection-run.slot-1.lock.recovery")
+            .exists()
+    );
+    restore();
 }
 
 fn write_aged_lock(path: &std::path::Path, raw: &str) {
