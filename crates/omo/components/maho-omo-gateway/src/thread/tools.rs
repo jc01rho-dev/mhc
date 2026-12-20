@@ -17,7 +17,7 @@ use super::addressing::{ResolveOptions, resolve_target, to_thread_address_entrie
 use super::contracts_create_params::{THREAD_MESSAGE_MAX_BYTES, oversized_message_failure};
 use super::control::locate::{RemoteControlLocator, send_address_book};
 use super::engine::{GatewayDeliverRequest, GatewayEngine};
-use super::errors::thread_tool_failure;
+use super::errors::{ThreadToolFailure, thread_tool_failure};
 use super::host_view::ThreadHost;
 use super::reply_permission::{ReplySender, consumed_senders_of};
 use super::reply_target::reply_target_mismatch;
@@ -97,13 +97,99 @@ fn ok_result(value: Value) -> Value {
     result
 }
 
-fn invalid_arguments(message: impl Into<String>) -> Value {
-    error_result(thread_tool_failure(
+fn invalid_send_arg(message: impl Into<String>) -> Box<ThreadToolFailure> {
+    Box::new(thread_tool_failure(
         "invalid_arguments",
         message,
         "Fix the arguments and call again.",
         None,
     ))
+}
+
+pub(crate) struct ParsedSendArgs {
+    pub thread: String,
+    pub message: String,
+    pub mode: Option<GatewayDeliveryMode>,
+    pub expected_turn_id: Option<i64>,
+    pub all_scope: bool,
+    pub idempotency_key: Option<String>,
+    pub collapse_key: Option<String>,
+}
+
+pub(crate) fn parse_send_args(args: &Value) -> Result<ParsedSendArgs, Box<ThreadToolFailure>> {
+    let Some(thread) = args
+        .get("thread")
+        .and_then(Value::as_str)
+        .filter(|thread| !thread.is_empty())
+    else {
+        return Err(invalid_send_arg("thread must be a non-empty string"));
+    };
+    let Some(message) = args
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+    else {
+        return Err(invalid_send_arg("message must be a non-empty string"));
+    };
+    let mode = match args.get("delivery") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(mode)) => match GatewayDeliveryMode::parse(mode) {
+            Some(mode) => Some(mode),
+            None => {
+                return Err(invalid_send_arg(
+                    "delivery must be auto, steer or follow_up",
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(invalid_send_arg(
+                "delivery must be auto, steer or follow_up",
+            ));
+        }
+    };
+    let expected_turn_id = match args.get("expected_turn_id") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_i64() {
+            Some(turn_id) => Some(turn_id),
+            None => return Err(invalid_send_arg("expected_turn_id must be an integer")),
+        },
+    };
+    let all_scope = match args.get("all_scope") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(invalid_send_arg("all_scope must be a boolean")),
+    };
+    let idempotency_key = match args.get("idempotency_key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return Err(invalid_send_arg("idempotency_key must be a string")),
+    };
+    let collapse_key = match args.get("collapse_key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if (1..=200).contains(&value.chars().count()) => {
+            Some(value.clone())
+        }
+        Some(_) => {
+            return Err(invalid_send_arg(
+                "collapse_key must be a string of 1 to 200 characters",
+            ));
+        }
+    };
+    if message.len() > THREAD_MESSAGE_MAX_BYTES {
+        return Err(Box::new(oversized_message_failure(
+            "message",
+            message.len(),
+        )));
+    }
+    Ok(ParsedSendArgs {
+        thread: thread.to_owned(),
+        message: message.to_owned(),
+        mode,
+        expected_turn_id,
+        all_scope,
+        idempotency_key,
+        collapse_key,
+    })
 }
 
 fn delivery_result(result: GatewayDeliveryResult, link: String) -> Value {
@@ -172,61 +258,17 @@ pub(crate) async fn deliver_thread_send(
     args: Value,
     notice: Option<String>,
 ) -> Value {
-    let Some(thread) = args
-        .get("thread")
-        .and_then(Value::as_str)
-        .filter(|thread| !thread.is_empty())
-    else {
-        return invalid_arguments("thread must be a non-empty string");
+    let parsed = match parse_send_args(&args) {
+        Ok(parsed) => parsed,
+        Err(failure) => return error_result(*failure),
     };
-    let Some(message) = args
-        .get("message")
-        .and_then(Value::as_str)
-        .filter(|message| !message.is_empty())
-    else {
-        return invalid_arguments("message must be a non-empty string");
-    };
-    let mode = match args.get("delivery") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(mode)) => match GatewayDeliveryMode::parse(mode) {
-            Some(mode) => Some(mode),
-            None => {
-                return invalid_arguments("delivery must be auto, steer or follow_up");
-            }
-        },
-        Some(_) => {
-            return invalid_arguments("delivery must be auto, steer or follow_up");
-        }
-    };
-    let expected_turn_id = match args.get("expected_turn_id") {
-        None | Some(Value::Null) => None,
-        Some(value) => match value.as_i64() {
-            Some(turn_id) => Some(turn_id),
-            None => return invalid_arguments("expected_turn_id must be an integer"),
-        },
-    };
-    let all_scope = match args.get("all_scope") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(value)) => *value,
-        Some(_) => return invalid_arguments("all_scope must be a boolean"),
-    };
-    let explicit_idempotency_key = match args.get("idempotency_key") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(value)) => Some(value.clone()),
-        Some(_) => return invalid_arguments("idempotency_key must be a string"),
-    };
-    let collapse_key = match args.get("collapse_key") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(value)) if (1..=200).contains(&value.chars().count()) => {
-            Some(value.clone())
-        }
-        Some(_) => {
-            return invalid_arguments("collapse_key must be a string of 1 to 200 characters");
-        }
-    };
-    if message.len() > THREAD_MESSAGE_MAX_BYTES {
-        return error_result(oversized_message_failure("message", message.len()));
-    }
+    let thread = parsed.thread.as_str();
+    let message = parsed.message.as_str();
+    let mode = parsed.mode;
+    let expected_turn_id = parsed.expected_turn_id;
+    let all_scope = parsed.all_scope;
+    let explicit_idempotency_key = parsed.idempotency_key;
+    let collapse_key = parsed.collapse_key;
     // Decision 0027 section 6 / A4.3.1: a send approved as a reply to a consumed delivery's sender is delivered only
     // when the address resolves to that sender, on that sender's device; otherwise it is refused by name, unsent.
     let (target, all_scope) = match reply_delivery_target(options, thread, all_scope).await {

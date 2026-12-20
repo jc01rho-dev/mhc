@@ -1577,7 +1577,7 @@ mod tests {
         assert_eq!(unanswered_tui["source"], "session_jsonl");
         assert_eq!(unanswered_tui["reason"], "host_not_answering");
         assert_eq!(unanswered_tui["error_note"], "live_unresponsive");
-        assert_eq!(unanswered_tui["items"][0]["content"], "from file");
+        assert_eq!(unanswered_tui["items"][0]["content"], "\"from file\"");
 
         let unanswered_daemon = read_degraded(
             &call,
@@ -1772,7 +1772,7 @@ mod tests {
         assert_eq!(busy_answer["kind"], "ok", "{busy_answer}");
         assert_eq!(busy_answer["source"], "session_jsonl");
         assert_eq!(busy_answer["reason"], "host_busy");
-        assert_eq!(busy_answer["items"][1]["content"], "second");
+        assert_eq!(busy_answer["items"][1]["content"], "\"second\"");
         assert!(busy_port.sent_types().is_empty());
 
         // TUI FileTail cursor fast path keeps paging the file without calling the socket.
@@ -1826,7 +1826,7 @@ mod tests {
         assert_eq!(file_cursor_answer["kind"], "ok", "{file_cursor_answer}");
         assert_eq!(file_cursor_answer["source"], "session_jsonl");
         assert_eq!(file_cursor_answer["reason"], "file_cursor");
-        assert_eq!(file_cursor_answer["items"][0]["content"], "first");
+        assert_eq!(file_cursor_answer["items"][0]["content"], "\"first\"");
         assert!(cursor_port.sent_types().is_empty());
 
         // TUI request_timeout falls back to the file with reason host_not_answering.
@@ -1887,7 +1887,7 @@ mod tests {
         assert_eq!(paged_answer["kind"], "ok", "{paged_answer}");
         assert_eq!(paged_answer["source"], "live_host");
         assert_eq!(paged_answer["truncated"], true);
-        assert_eq!(paged_answer["items"][0]["content"], "second");
+        assert_eq!(paged_answer["items"][0]["content"], "\"second\"");
         let entry_cursor = paged_answer["next_cursor"]
             .as_str()
             .expect("entry cursor")
