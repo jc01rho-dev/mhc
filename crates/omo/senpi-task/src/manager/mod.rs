@@ -31,6 +31,7 @@ pub mod spawn_failure;
 pub mod start_admission;
 pub mod start_credentials_refusal;
 pub mod start_failure_cause;
+pub mod task_route;
 pub mod transcript_log;
 pub mod types;
 pub mod workpool_admission;

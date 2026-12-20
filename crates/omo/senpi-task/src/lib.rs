@@ -54,6 +54,15 @@ pub use manager::start_admission::{
     AdmissionHeld, HELD_START_KIND, HeldStart, StartAdmission, StartAdmissionError,
     StartAdmissions, StartOutcome, admission_held_result, enter_start_admission,
 };
+pub use manager::task_route::{ResolveRouteGateway, TaskRoute, endpoint_host, task_route};
+pub use model_exclusion::{
+    AllowedProvidersRegistry, SharedAllowedProvidersRegistry, within_allowed_providers,
+    within_allowed_providers_shared,
+};
+pub use omo_config_core::{
+    ALLOWED_PROVIDERS_SETTING, allowed_providers_refusal, disallowed_provider, is_provider_allowed,
+    model_provider,
+};
 pub use pause::admission_barrier::{
     AdmissionBarrier, AdmissionBarrierError, AdmissionCheck, AdmissionCommit, AdmissionEntry,
     AdmissionParticipant, AdmissionState, AdmissionTicket, ResumeCredential,

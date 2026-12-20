@@ -75,6 +75,8 @@ pub mod model_routing_rpc;
 pub mod parent_notifier;
 #[path = "pause_resume_runtime.rs"]
 pub mod pause_resume_runtime;
+#[path = "planner_allowed_providers.rs"]
+pub mod planner_allowed_providers;
 #[path = "planner_distribution.rs"]
 pub mod planner_distribution;
 #[path = "planner_effort.rs"]
