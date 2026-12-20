@@ -14880,6 +14880,9 @@ impl AgentSession {
         model: &Model,
         charge: SwitchFitCharge,
     ) -> Result<SwitchFitCharge, String> {
+        if !self.auto_compaction_enabled() {
+            return Ok(charge);
+        }
         let charged = |tokens: u64| SwitchFitCharge {
             downswitch: charge.downswitch,
             token_scale: charge.token_scale,
