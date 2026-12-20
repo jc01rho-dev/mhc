@@ -61,6 +61,13 @@ pub struct Subscribed {
     pub seq: u64,
 }
 
+#[derive(Clone, Default)]
+struct WorktreeSlot {
+    cwd: String,
+    fields: crate::session_worktree::SessionWorktree,
+    revision: u64,
+}
+
 pub struct SessionStatusStream {
     subscriptions: BTreeMap<String, Subscription>,
     terminals: BTreeMap<String, SessionStatusTerminal>,
@@ -69,6 +76,8 @@ pub struct SessionStatusStream {
     next_subscription: u64,
     now: Box<dyn Fn() -> String + Send + Sync>,
     last_effect: Option<SessionLastEffectProvider>,
+    worktrees: BTreeMap<String, WorktreeSlot>,
+    worktree_revision: u64,
 }
 
 impl Default for SessionStatusStream {
@@ -87,6 +96,8 @@ impl SessionStatusStream {
             next_subscription: 0,
             now,
             last_effect: None,
+            worktrees: BTreeMap::new(),
+            worktree_revision: 0,
         }
     }
 
@@ -107,6 +118,147 @@ impl SessionStatusStream {
             .values()
             .filter(|subscription| subscription.connection_id == connection_id)
             .count()
+    }
+
+    /// Resolve before taking a snapshot. The actual snapshot, sequence and FIFO are still one synchronous cut.
+    /// (senpi `prepareSnapshot`)
+    pub fn prepare_snapshot(
+        &mut self,
+        source: &dyn SessionStatusSource,
+        options: &crate::session_status_subscriptions::SubscriptionOptions,
+    ) {
+        let mut rows = Vec::new();
+        for session_id in source.session_ids() {
+            let Some(view) = source.view(&session_id) else {
+                continue;
+            };
+            if crate::session_status_subscriptions::subscription_matches(
+                options,
+                &session_id,
+                &view.entry,
+            ) {
+                rows.push(serde_json::json!({"sessionId": session_id, "cwd": view.entry.cwd}));
+            }
+        }
+        if rows.is_empty() {
+            return;
+        }
+        self.observe_worktrees(&rows, true);
+    }
+
+    /// Resolve before publishing an open (senpi `prepareOpen`).
+    pub fn prepare_open(&mut self, source: &dyn SessionStatusSource, session_id: &str) {
+        if self.subscriptions.is_empty() {
+            return;
+        }
+        let Some(view) = source.view(session_id) else {
+            return;
+        };
+        let entry = &view.entry;
+        let matches = self.subscriptions.values().any(|subscription| {
+            crate::session_status_subscriptions::subscription_matches(
+                &subscription.options,
+                session_id,
+                entry,
+            )
+        });
+        if !matches {
+            return;
+        }
+        let cwd = entry.cwd.clone();
+        self.observe_worktrees(
+            &[serde_json::json!({"sessionId": session_id, "cwd": cwd})],
+            true,
+        );
+    }
+
+    /// Only observed sessions retain their last sample. No filesystem work on event delivery.
+    /// `remember`: whether to retain the sample for deltas. (senpi `observeWorktrees`)
+    pub fn observe_worktrees(
+        &mut self,
+        rows: &[serde_json::Value],
+        remember: bool,
+    ) -> Vec<serde_json::Value> {
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let revision = self.worktree_revision.wrapping_add(1);
+        self.worktree_revision = revision;
+        // Determine slots.
+        let mut slot_keys: Vec<Option<String>> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let session_id = row
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let cwd = row
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let previous = self.worktrees.get(&session_id).cloned();
+            let same = previous.as_ref().map(|p| p.cwd == cwd).unwrap_or(false);
+            let has_previous = previous.is_some();
+            if !same {
+                if has_previous || remember {
+                    self.worktrees.insert(
+                        session_id.clone(),
+                        WorktreeSlot {
+                            cwd: cwd.clone(),
+                            fields: crate::session_worktree::SessionWorktree::default(),
+                            revision: 0,
+                        },
+                    );
+                }
+            }
+            let key = if has_previous || remember {
+                Some(session_id)
+            } else {
+                None
+            };
+            slot_keys.push(key);
+        }
+        let cwds: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r.get("cwd").and_then(|v| v.as_str()).map(str::to_owned))
+            .collect();
+        let locations = crate::session_worktree::session_worktrees_sync(&cwds);
+        let mut result = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            let session_id = row
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let cwd = row
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            // strip worktree/branch from input
+            let mut obj = row.as_object().cloned().unwrap_or_default();
+            obj.remove("worktree");
+            obj.remove("branch");
+            let fields = locations.get(&cwd).cloned().unwrap_or_default();
+            if let Some(key) = &slot_keys[index] {
+                if let Some(slot) = self.worktrees.get_mut(key) {
+                    if slot.revision < revision {
+                        slot.revision = revision;
+                        slot.fields = fields.clone();
+                    }
+                }
+            }
+            if let Some(w) = &fields.worktree {
+                obj.insert("worktree".into(), serde_json::Value::String(w.clone()));
+            }
+            if let Some(b) = &fields.branch {
+                obj.insert("branch".into(), serde_json::Value::String(b.clone()));
+            }
+            let _ = session_id;
+            result.push(serde_json::Value::Object(obj));
+        }
+        result
     }
 
     pub fn subscribe(
@@ -308,6 +460,7 @@ impl SessionStatusStream {
     }
 
     pub fn forget(&mut self, session_id: &str) {
+        self.worktrees.remove(session_id);
         self.terminals.remove(session_id);
         self.last_views.remove(session_id);
         self.last_changes.remove(session_id);
@@ -470,6 +623,17 @@ impl SessionStatusStream {
             .and_then(|provider| provider(session_id))
         {
             record.insert("lastEffect".into(), last_effect);
+        }
+        // senpi#8879: status deltas carry the last observation for that session and cwd.
+        if let Some(observed) = self.worktrees.get(session_id) {
+            if observed.cwd == view.entry.cwd {
+                if let Some(w) = &observed.fields.worktree {
+                    record.insert("worktree".into(), w.clone().into());
+                }
+                if let Some(b) = &observed.fields.branch {
+                    record.insert("branch".into(), b.clone().into());
+                }
+            }
         }
         record.insert("lastChange".into(), change);
         Value::Object(record)

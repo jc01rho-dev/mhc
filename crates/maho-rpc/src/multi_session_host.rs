@@ -2887,6 +2887,18 @@ impl HostCore {
                     })
                 };
                 sessions.extend(dormant);
+                // senpi#8879: include checkout roots and branches in the listed rows.
+                sessions = {
+                    let fanout = self
+                        .fanout
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut hub = fanout
+                        .status
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    hub.stream.observe_worktrees(&sessions, false)
+                };
                 // senpi#8657: one snapshot for the whole listing; a heap walk per row would block every session on
                 // the host loop and could report two sizes for the same heap in one reply.
                 let memory =
@@ -4759,6 +4771,18 @@ impl HostCore {
             self.attach_connection(connection, &handle)
                 .await
                 .map_err(|error| OpenRefusal::plain(error.to_string()))?;
+            self.sync_status(&handle).await;
+            {
+                let fanout = self
+                    .fanout
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut hub = fanout
+                    .status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                hub.stream.prepare_open(&hub.source, &handle);
+            }
             self.publish_status(&handle, "open", "client", false).await;
             success = true;
             Ok(serde_json::json!({
@@ -5001,6 +5025,18 @@ impl HostCore {
                     // The reply that would carry the key is never sent, so the key is dropped with it.
                     self.answerers.discard_minted(&handle);
                     return Err(OpenRefusal::plain(error.to_string()));
+                }
+                self.sync_status(&handle).await;
+                {
+                    let fanout = self
+                        .fanout
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut hub = fanout
+                        .status
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    hub.stream.prepare_open(&hub.source, &handle);
                 }
                 self.publish_status(&handle, "open", "client", false).await;
                 let mut reply = serde_json::json!({"sessionId":handle,"state":state});

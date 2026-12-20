@@ -299,6 +299,7 @@ pub mod session_worker_protocol;
 pub mod session_worker_registry;
 pub mod session_worker_requests;
 pub mod session_worker_signals;
+pub mod session_worktree;
 pub mod shutdown;
 pub mod socket_auth;
 pub mod socket_client;

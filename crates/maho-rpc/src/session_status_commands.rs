@@ -71,8 +71,9 @@ pub fn answer_subscribe_sessions(
             },
         );
     };
-    if stream.connection_size(connection_id) >= MAX_SUBSCRIPTIONS_PER_CONNECTION {
-        return refused(
+    let full = || stream.connection_size(connection_id) >= MAX_SUBSCRIPTIONS_PER_CONNECTION;
+    let limit = || {
+        refused(
             RPC_ERROR_SUBSCRIPTION_LIMIT,
             RefusalDetail {
                 reason: &format!(
@@ -80,7 +81,10 @@ pub fn answer_subscribe_sessions(
                 ),
                 action: "unsubscribe_sessions the ones you no longer read, then subscribe again",
             },
-        );
+        )
+    };
+    if full() {
+        return limit();
     }
     let options = match crate::session_status_subscriptions::parse_subscription(command) {
         Ok(options) => options,
@@ -94,6 +98,10 @@ pub fn answer_subscribe_sessions(
             );
         }
     };
+    stream.prepare_snapshot(source, &options);
+    if full() {
+        return limit();
+    }
     let subscribed = stream.subscribe(source, delivery, connection_id, options);
     // The response must reach the connection's FIFO before the subscription goes live: a delta published meanwhile
     // queues behind it, and `seq 0` (the snapshot) is always the first record the client reads for this id.
