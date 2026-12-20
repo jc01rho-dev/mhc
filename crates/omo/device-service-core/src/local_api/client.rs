@@ -39,6 +39,7 @@ pub struct ConnectOptions {
     pub client: ClientInfo,
     pub handshake_timeout: Duration,
     pub request_timeout: Duration,
+    pub expired_id_hold: Option<Duration>,
 }
 
 impl ConnectOptions {
@@ -48,6 +49,7 @@ impl ConnectOptions {
             client,
             handshake_timeout: Duration::from_millis(HANDSHAKE_TIMEOUT_MS),
             request_timeout: Duration::from_millis(REQUEST_TIMEOUT_MS),
+            expired_id_hold: None,
         }
     }
 }
@@ -61,6 +63,7 @@ type Settle = oneshot::Sender<Result<Value, LocalApiError>>;
 #[derive(Default)]
 struct Pending {
     waiting: HashMap<String, Settle>,
+    expired: HashMap<String, tokio::time::Instant>,
 }
 
 struct Shared {
@@ -74,6 +77,7 @@ struct Shared {
     ended: AtomicBool,
     oversized: AtomicU64,
     request_timeout: Duration,
+    expired_id_hold: Option<Duration>,
 }
 
 struct PendingRequest<'a> {
@@ -222,10 +226,24 @@ impl Shared {
     fn sent(&self, id: &str) -> bool {
         let canonical =
             !id.starts_with('0') && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
-        canonical
-            && id
-                .parse::<u64>()
-                .is_ok_and(|id| id < self.next_id.load(Ordering::SeqCst))
+        if !canonical {
+            return false;
+        }
+        let Ok(idn) = id.parse::<u64>() else {
+            return false;
+        };
+        if idn >= self.next_id.load(Ordering::SeqCst) {
+            return false;
+        }
+        match self.expired_id_hold {
+            None => true,
+            Some(_) => {
+                let now = tokio::time::Instant::now();
+                let mut pending = self.pending();
+                pending.expired.retain(|_, deadline| *deadline > now);
+                pending.expired.contains_key(id)
+            }
+        }
     }
 }
 
@@ -307,6 +325,7 @@ pub async fn connect_local_api(options: ConnectOptions) -> Result<LocalApiClient
         move || read_token(&state_dir),
         options.handshake_timeout,
         options.request_timeout,
+        options.expired_id_hold,
     )
     .await
 }
@@ -318,6 +337,26 @@ pub async fn open_local_api_client(
     read_token: impl FnOnce() -> Result<Vec<u8>, LocalApiError>,
     handshake_timeout: Duration,
     request_timeout: Duration,
+) -> Result<LocalApiClient, LocalApiError> {
+    open_local_api_client_with_expired_hold(
+        transport,
+        client,
+        read_token,
+        handshake_timeout,
+        request_timeout,
+        None,
+    )
+    .await
+}
+
+/// transport-neutral open with optional expired id hold
+pub async fn open_local_api_client_with_expired_hold(
+    transport: LocalTransport,
+    client: &ClientInfo,
+    read_token: impl FnOnce() -> Result<Vec<u8>, LocalApiError>,
+    handshake_timeout: Duration,
+    request_timeout: Duration,
+    expired_id_hold: Option<Duration>,
 ) -> Result<LocalApiClient, LocalApiError> {
     let LocalTransport {
         endpoint,
@@ -374,6 +413,7 @@ pub async fn open_local_api_client(
         ended: AtomicBool::new(false),
         oversized: AtomicU64::new(0),
         request_timeout,
+        expired_id_hold,
     });
     let reader = tokio::spawn(read_loop(Arc::clone(&shared), reader, decoder, early));
     let client = LocalApiClient {
@@ -446,6 +486,8 @@ pub struct ListingQuery {
     /// #1602: each round names, per device, the sessions it keeps on disk and does not list (a
     /// service at 0.1.57 or older refuses it).
     pub unlisted: bool,
+    /// #1122: list this device's own sessions beside its peers'; absent unless asked.
+    pub own: bool,
     /// #1643: ends the listing early with `aborted`; nothing of it stays on the connection.
     pub signal: Option<CancelSignal>,
 }
@@ -517,6 +559,18 @@ impl CommandOutcome {
 pub enum WakeSetting {
     Read,
     Set(Option<bool>),
+}
+
+/// Options for a `devices.list` request. Each flag is sent as the literal `true` only when set: the
+/// wire contract accepts `managed`/`presence`/`own` as `true` or absent, never `false`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DevicesListOptions {
+    /// #993: ask each roster-v2 row whether its peer is hosted, not the user's own.
+    pub managed: bool,
+    /// Decision 0026 section 7: ask each row to carry its `presence`.
+    pub presence: bool,
+    /// #1122: ask for this device's own row first, marked `current`.
+    pub own: bool,
 }
 
 impl LocalApiClient {
@@ -595,16 +649,50 @@ impl LocalApiClient {
         // `waiting`; a late answer is then dropped as one to an id this connection sent.
         let _pending = PendingRequest {
             shared: &self.shared,
-            id,
+            id: id.clone(),
         };
         self.shared.write(&message).await?;
-        match tokio::time::timeout(self.shared.request_timeout, settled).await {
+        let mut settled = settled;
+        match tokio::time::timeout(self.shared.request_timeout, &mut settled).await {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) => Err(closed()),
-            Err(_) => Err(LocalApiError::new(
-                "request_timeout",
-                format!("the owner did not answer {kind} in time"),
-            )),
+            Err(_) => {
+                let mut expiry = None;
+                let timed_out = {
+                    let mut pending = self.shared.pending();
+                    let timed_out = pending.waiting.remove(&id).is_some();
+                    if timed_out {
+                        if let Some(hold) = self.shared.expired_id_hold {
+                            let now = tokio::time::Instant::now();
+                            pending.expired.retain(|_, deadline| *deadline > now);
+                            let deadline = now + hold;
+                            pending.expired.insert(id.clone(), deadline);
+                            expiry = Some(deadline);
+                        }
+                    }
+                    timed_out
+                };
+                if !timed_out {
+                    return settled.await.unwrap_or_else(|_| Err(closed()));
+                }
+                if let Some(deadline) = expiry {
+                    let shared = Arc::downgrade(&self.shared);
+                    let expired_id = id.clone();
+                    let _cleanup = tokio::spawn(async move {
+                        tokio::time::sleep_until(deadline).await;
+                        if let Some(shared) = shared.upgrade() {
+                            let mut pending = shared.pending();
+                            if pending.expired.get(&expired_id) == Some(&deadline) {
+                                pending.expired.remove(&expired_id);
+                            }
+                        }
+                    });
+                }
+                Err(LocalApiError::new(
+                    "request_timeout",
+                    format!("the owner did not answer {kind} in time"),
+                ))
+            }
         }
     }
 
@@ -619,7 +707,27 @@ impl LocalApiClient {
     }
 
     pub async fn devices(&self) -> Result<Vec<Value>, LocalApiError> {
-        let data = self.request("devices.list", json!({})).await?;
+        self.devices_with(DevicesListOptions::default()).await
+    }
+
+    /// `devices.list` with the literal-`true` options the caller set. An unset option stays absent
+    /// from the request parameters, so a default query sends the same empty object as
+    /// [`Self::devices`].
+    pub async fn devices_with(
+        &self,
+        options: DevicesListOptions,
+    ) -> Result<Vec<Value>, LocalApiError> {
+        let mut params = Map::new();
+        if options.managed {
+            params.insert("managed".into(), true.into());
+        }
+        if options.presence {
+            params.insert("presence".into(), true.into());
+        }
+        if options.own {
+            params.insert("own".into(), true.into());
+        }
+        let data = self.request("devices.list", Value::Object(params)).await?;
         Ok(data
             .get("devices")
             .and_then(Value::as_array)
@@ -741,9 +849,10 @@ impl LocalApiClient {
             filter,
             rows,
             unlisted,
+            own,
             signal,
         } = query;
-        let listing = self.follow_listing(filter, rows, unlisted);
+        let listing = self.follow_listing(filter, rows, unlisted, own);
         let Some(mut signal) = signal else {
             return listing.await;
         };
@@ -759,6 +868,7 @@ impl LocalApiClient {
         filter: Option<Value>,
         rows: Option<u64>,
         unlisted: bool,
+        own: bool,
     ) -> Result<ListingResult, LocalApiError> {
         let mut events = self.subscribe();
         let mut params = Map::new();
@@ -770,6 +880,9 @@ impl LocalApiClient {
         }
         if unlisted {
             params.insert("unlisted".into(), true.into());
+        }
+        if own {
+            params.insert("own".into(), true.into());
         }
         let data = self.request("sessions.list", Value::Object(params)).await?;
         let query_id = data
