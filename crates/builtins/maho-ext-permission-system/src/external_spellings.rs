@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path},
 };
@@ -143,14 +143,49 @@ pub fn decide_external_paths(
         spellings.push((value.to_owned(), value.to_owned()));
     }
     let mut hops = 0;
-    let walked = (|| -> io::Result<bool> {
-        let resolved_targets: Vec<String> = targets
-            .iter()
-            .copied()
-            .filter(|target| local.contains(target))
-            .map(|target| resolve(target))
-            .collect::<io::Result<_>>()?;
-        for &value in &local {
+    // A name too long for any filesystem call reaches nothing past the physical prefix, so its spellings
+    // are complete; loops, hop exhaustion and unavailable metadata may hide one, so there the rules can
+    // deny but never allow (senpi#6509). `complete` only ever goes from true to false, so the order of the
+    // paths does not matter.
+    let mut complete = true;
+    // Settle one unresolvable path on its own: the rules still decide its lexical spelling and the physical
+    // prefix the walk reached, so a deny on a followed link's target applies.
+    let mut settle_unresolved =
+        |spellings: &mut Vec<(String, String)>, value: &str, error: &io::Error| -> bool {
+            if error.kind() != io::ErrorKind::InvalidFilename {
+                complete = false;
+            }
+            let spelling = absolute(value);
+            if !add(spellings, spelling.clone(), &spelling) {
+                return false;
+            }
+            let reached = crate::external_dir::resolve_without_open(Path::new(&spelling))
+                .to_string_lossy()
+                .into_owned();
+            add(spellings, reached.clone(), &reached)
+        };
+    let mut resolved_targets: Vec<String> = Vec::new();
+    let mut unresolved_targets: HashSet<&str> = HashSet::new();
+    for target in targets
+        .iter()
+        .copied()
+        .filter(|target| local.contains(target))
+    {
+        match resolve(target) {
+            Ok(resolved) => resolved_targets.push(resolved),
+            Err(error) => {
+                unresolved_targets.insert(target);
+                if !settle_unresolved(&mut spellings, target, &error) {
+                    return Decision::ask();
+                }
+            }
+        }
+    }
+    for &value in &local {
+        if unresolved_targets.contains(value) {
+            continue;
+        }
+        let walked = (|| -> io::Result<bool> {
             let resolved = resolve(value)?;
             // A multi-path request's aliases belong only to their own resolved target.
             let mut lexical_unavailable = false;
@@ -162,7 +197,7 @@ pub fn decide_external_paths(
                 return Ok(false);
             }
             if !matches_target {
-                continue;
+                return Ok(true);
             }
             if !add(&mut spellings, resolved.clone(), &resolved) {
                 return Ok(false);
@@ -244,34 +279,21 @@ pub fn decide_external_paths(
             if !add(&mut spellings, physical, &resolved) {
                 return Ok(false);
             }
-        }
-        Ok(true)
-    })();
-    let complete = match walked {
-        Ok(true) => true,
-        Ok(false) => return Decision::ask(),
-        Err(error) if crate::path_facts::is_worker_unavailable(&error) => return Decision::ask(),
-        Err(error) => {
-            // The rules still decide each request's lexical spelling and the physical prefix the walk
-            // reached, so a deny on a followed link's target applies. A name too long for any
-            // filesystem call reaches nothing past that prefix, so those spellings are complete;
-            // loops, hop exhaustion and unavailable metadata may hide one, so there the rules can
-            // deny but never allow (senpi#6509).
-            for &value in &local {
-                let spelling = absolute(value);
-                if !add(&mut spellings, spelling.clone(), &spelling) {
-                    return Decision::ask();
-                }
-                let reached = crate::external_dir::resolve_without_open(Path::new(&spelling))
-                    .to_string_lossy()
-                    .into_owned();
-                if !add(&mut spellings, reached.clone(), &reached) {
+            Ok(true)
+        })();
+        match walked {
+            Ok(true) => {}
+            Ok(false) => return Decision::ask(),
+            Err(error) if crate::path_facts::is_worker_unavailable(&error) => {
+                return Decision::ask();
+            }
+            Err(error) => {
+                if !settle_unresolved(&mut spellings, value, &error) {
                     return Decision::ask();
                 }
             }
-            error.kind() == io::ErrorKind::InvalidFilename
         }
-    };
+    }
     let mut action = Action::Allow;
     let mut rules = Vec::new();
     for (spelling, resolved) in &spellings {

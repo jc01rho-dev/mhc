@@ -187,3 +187,31 @@ fn a_symlink_loop_can_deny_but_never_allow() {
 
 // "judges a Windows network root by its text": the fork cannot force the platform at run time and has no probe
 // recorder on the walk; src/external_dir.rs covers `network_root_on` and, on Windows, the text-only classification.
+// "never probes a network root while checking the protected approvals store": the platform cannot be forced at run
+// time here; src/service_tests.rs covers the text comparison on any host.
+
+#[test]
+fn a_request_with_any_incompletely_resolved_path_never_allows_in_either_order() {
+    // given: a name too long to resolve (complete) and a symlink loop (incomplete) in one call
+    let f = fixture();
+    let too_long = f.root.join("x".repeat(300)).display().to_string();
+    symlink(f.root.join("loop-b"), f.root.join("loop-a")).expect("loop-a");
+    symlink(f.root.join("loop-a"), f.root.join("loop-b")).expect("loop-b");
+    let looped = f.root.join("loop-a").join("file").display().to_string();
+    // when: the loop may hide a spelling, so neither order may allow
+    let (long_first, long_patterns) = decide_bash(
+        rules_for_preset(PermissionPresetName::FullAccess),
+        &format!("echo '{too_long}' '{looped}'"),
+        &f,
+    );
+    let (loop_first, _) = decide_bash(
+        rules_for_preset(PermissionPresetName::FullAccess),
+        &format!("echo '{looped}' '{too_long}'"),
+        &f,
+    );
+
+    // then
+    assert_eq!(long_patterns.len(), 2, "{long_patterns:?}");
+    assert_eq!(long_first, Action::Ask);
+    assert_eq!(loop_first, Action::Ask);
+}
