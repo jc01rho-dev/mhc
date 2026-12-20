@@ -149,7 +149,9 @@ impl ScopeState {
     /// Text that leaves the record parser in this state. Only the innermost `depth` objects are
     /// written: a window that closes fewer braces than that cannot reach the outer ones.
     pub fn render(&self, depth: usize) -> String {
-        let name = |key: &str| if is_kept_name(key) { key } else { "_" };
+        fn name(key: &str) -> &str {
+            if is_kept_name(key) { key } else { "_" }
+        }
         let keep_from = self.stack.len().saturating_sub(depth);
         let open = &self.stack[keep_from..];
         let mark_first =
