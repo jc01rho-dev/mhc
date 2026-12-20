@@ -240,6 +240,12 @@ mod tests {
             redact_log_text("GET /v1?api_key=abc123&x=1"),
             "GET /v1?api_key=[redacted]&x=1"
         );
+        // Upstream `LOG_CREDENTIAL_TEXT` has no placeholder exception, so an already bracketed placeholder is still
+        // matched as the query value and replaced with `[redacted]`.
+        assert_eq!(
+            redact_log_text("GET /v1?api_key=<redacted>&x=1"),
+            "GET /v1?api_key=[redacted]&x=1"
+        );
         assert_eq!(
             redact_log_text("settings changed: theme dark, model sonnet"),
             "settings changed: theme dark, model sonnet"
