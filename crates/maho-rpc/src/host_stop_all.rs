@@ -1,0 +1,115 @@
+//! `host stop --all` (senpi `host-stop-all.ts`): every live generation of one endpoint, not only the one the pointer
+//! names (senpi#8511).
+//!
+//! After a handoff under load a predecessor can outlive its drain beside the successor, holding gigabytes of sessions
+//! no client reaches. A plain stop proves and signals the pointer's generation, so on the incident host it stopped the
+//! fresh successor and left the predecessor running. This stop reads every generation record, proves each one the same
+//! way a plain stop proves its owner (pid + recorded start time, this endpoint), and signals each proven one. A record
+//! nobody can prove is never signalled; it is reported as `unproven` so the operator sees what is left.
+use crate::host_daemon_paths::HostDaemonPaths;
+use serde::Serialize;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoppedGeneration {
+    pub instance_id: String,
+    pub pid: u32,
+    /// The generation the pointer named: the one serving the public socket when the stop began.
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnprovenGeneration {
+    pub instance_id: String,
+    pub pid: u32,
+}
+
+/// senpi `StopAllResult` without its constant `action: "stopped_all"`, which the answer adds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct StopAllResult {
+    /// Every generation that was signalled, oldest first.
+    pub stopped: Vec<StoppedGeneration>,
+    /// Live generations whose identity could not be proven: left running, never signalled.
+    pub unproven: Vec<UnprovenGeneration>,
+}
+
+/// The occupancy gate of an unforced `stop --all`: every target generation must be PROVEN empty, or the stop refuses.
+///
+/// A published claim proves a generation occupied (`sessions_live`). Nothing proves one empty except the current
+/// generation answering a count of zero through the public socket: claims are best-effort (an open proceeds when its
+/// publication fails, and an unreadable `reservations/` reads as no claims), and a superseded generation cannot be
+/// asked at all. So a superseded generation, or a current one that does not answer, is `sessions_unknown` - never
+/// empty. Only `force` stops what cannot be proven empty.
+pub fn all_generations_occupancy(
+    rows: &[crate::host_generations::HostGenerationRow],
+    current_answered: bool,
+    current_sessions: Option<usize>,
+) -> Option<&'static str> {
+    if rows.iter().any(|row| row.sessions > 0) || current_sessions.unwrap_or(0) > 0 {
+        return Some("sessions_live");
+    }
+    if rows.iter().any(|row| !row.current) {
+        return Some("sessions_unknown");
+    }
+    if !current_answered || current_sessions.is_none() {
+        return (!rows.is_empty()).then_some("sessions_unknown");
+    }
+    None
+}
+
+/// Signals every proven live generation of this endpoint. The caller holds the ensure lock and has already refused an
+/// occupied endpoint (every generation, not only the current one) unless forced. `signal` sends SIGTERM to one pid
+/// and answers `false` when that process was already gone.
+pub fn stop_all_generations(
+    paths: &HostDaemonPaths,
+    socket: &str,
+    immediate: bool,
+    signal: impl Fn(u32) -> std::io::Result<bool>,
+) -> std::io::Result<StopAllResult> {
+    let mut result = StopAllResult::default();
+    for row in crate::host_generations::read_generation_rows(paths)? {
+        let registered =
+            crate::host_daemon_registration::read_generation_registration(paths, &row.instance_id)?;
+        let Some(owner) =
+            crate::host_daemon_registration::proven_owner(registered.as_ref(), socket)
+        else {
+            result.unproven.push(UnprovenGeneration {
+                instance_id: row.instance_id,
+                pid: row.pid,
+            });
+            continue;
+        };
+        crate::host_stop_intent::write_stop_intent(
+            &crate::host_daemon_paths::generation_paths(paths, &owner.instance_id),
+            &crate::host_stop_intent::HostStopIntent {
+                sender: crate::host_stop_intent::HostStopSender {
+                    pid: std::process::id(),
+                    kind: "stop".into(),
+                    generation: None,
+                },
+                chain: None,
+                target_pid: owner.pid,
+                reason: "operator_stop_all".into(),
+                signal: "SIGTERM".into(),
+                at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                immediate,
+            },
+            |line| crate::host_supervisor_log::write_stderr_line(&line),
+        );
+        // As for a single stop: only a generation that was already gone has its records released here.
+        if !signal(owner.pid)? {
+            crate::host_daemon_registration::release_generation(
+                paths,
+                &owner.instance_id,
+                owner.pid,
+            )?;
+        }
+        result.stopped.push(StoppedGeneration {
+            instance_id: owner.instance_id.clone(),
+            pid: owner.pid,
+            current: row.current,
+        });
+    }
+    Ok(result)
+}

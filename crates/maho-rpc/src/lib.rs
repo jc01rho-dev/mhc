@@ -162,6 +162,7 @@ pub mod host_status;
 pub mod host_status_all;
 pub mod host_status_rows;
 pub mod host_stop;
+pub mod host_stop_all;
 pub mod host_stop_drain;
 pub mod host_stop_generation;
 pub mod host_stop_intent;

@@ -5,6 +5,8 @@ pub const HOST_IDLE_EXIT_MS_ENV: &str = "SENPI_RPC_HOST_IDLE_EXIT_MS";
 pub const DEFAULT_HOST_IDLE_EXIT_MS: f64 = 900000.;
 pub const HANDOFF_GRACE_MS_ENV: &str = "SENPI_RPC_HANDOFF_GRACE_MS";
 pub const DEFAULT_HANDOFF_GRACE_MS: f64 = 600000.;
+/// Hard handoff deadline (senpi#8511): see [`resolve_handoff_retire_ms`].
+pub const HANDOFF_RETIRE_MS_ENV: &str = "SENPI_RPC_HANDOFF_RETIRE_MS";
 pub use crate::host_launch_spec::HostLifecyclePolicyInput;
 // The launch surface lives in its own module (senpi host-lifecycle-launch.ts); re-exported at its original home.
 #[cfg(unix)]
@@ -933,6 +935,9 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         crate::host_lifecycle_ticker::tick_interval_ms(policy.idle_exit_ms),
     ));
     owner_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // senpi#8511: a drain past its retirement deadline retires this generation through the ordinary shutdown below.
+    let (retire_tx, mut retire_rx) = tokio::sync::mpsc::unbounded_channel::<f64>();
+    let mut retired: Option<f64> = None;
     // senpi `SupervisorDrain`: `admission.stop()` refuses opens from the drain on (senpi `beginStopping`).
     let supervisor_drain = {
         let daemon_dir = paths.dir.clone();
@@ -954,6 +959,9 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                 &generation_id,
                 draining_for_ms,
             );
+        });
+        drain.set_retire(move |draining_for_ms| {
+            let _ = retire_tx.send(draining_for_ms);
         });
         drain
     };
@@ -981,6 +989,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                 }
                 break;
             },
+            Some(draining_for_ms)=retire_rx.recv()=>{retired=Some(draining_for_ms);break;},
             Some(())=gone_rx.recv()=>{
                 // senpi: "rpc host child exit observed by identity watchdog", exit 0.
                 child_running.store(false,std::sync::atomic::Ordering::SeqCst);
@@ -1019,7 +1028,16 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     if let Some(mut owner) = owner {
         owner.owner.stop();
     }
-    let (reason, exit_code) = child_end_verdict(signal_code, child_exit_verdict, owner_gone);
+    let (reason, exit_code) = match retired {
+        Some(draining_for_ms) => (
+            format!(
+                "drain still running after {}ms: retiring this generation",
+                draining_for_ms as u64
+            ),
+            0,
+        ),
+        None => child_end_verdict(signal_code, child_exit_verdict, owner_gone),
+    };
     let exit_code =
         crate::host_lifecycle_shutdown::perform_shutdown(&mut teardown, &state, &reason, exit_code)
             .await;
@@ -1452,6 +1470,12 @@ pub fn parse_idle_exit_ms(value: Option<&str>) -> Option<f64> {
 pub fn resolve_handoff_grace_ms(env: &HashMap<String, String>) -> f64 {
     parse_idle_exit_ms(env.get(HANDOFF_GRACE_MS_ENV).map(String::as_str))
         .unwrap_or(DEFAULT_HANDOFF_GRACE_MS)
+}
+/// Hard handoff deadline (senpi#8511): a generation still draining this long after its drain began retires through
+/// its ordinary shutdown. Defaults to three grace periods, so the overdue alarm fires twice before anything is ended.
+pub fn resolve_handoff_retire_ms(env: &HashMap<String, String>) -> f64 {
+    parse_idle_exit_ms(env.get(HANDOFF_RETIRE_MS_ENV).map(String::as_str))
+        .unwrap_or_else(|| 3. * resolve_handoff_grace_ms(env))
 }
 /// Installs the supervisor's process signals (senpi `registerSupervisorSignals`): SIGTERM/SIGHUP
 /// shut the supervisor down (143/129) and SIGUSR1 drains this generation into its successor. The

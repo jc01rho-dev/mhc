@@ -251,6 +251,7 @@ pub fn build_host_request(
             expected_generation: parsed.expected_generation.clone(),
             instance_id: parsed.instance_id.clone(),
             wait_ms: parsed.wait_ms,
+            all: parsed.all,
         }),
         HostSubcommand::Handoff => {
             let spec = resolve_launch_spec(parsed.spec_path.as_deref())?;

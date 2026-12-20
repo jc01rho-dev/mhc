@@ -26,7 +26,8 @@ pub struct ParsedHostArgs {
     pub wait_ms: Option<u64>,
     /// `handoff --when idle ...`: the conditional handover's terms.
     pub handover: Option<super::host_handover_args::IdleHandoverTerms>,
-    /// `status --all`: every endpoint under the agent dir.
+    /// `status --all`: every endpoint under the agent dir. `stop --all`: every live generation of the endpoint
+    /// (senpi#8511).
     pub all: bool,
     /// `--json`: `shard-path` prints the whole JSON line instead of the bare socket path.
     pub json: bool,
@@ -125,7 +126,7 @@ pub fn parse_host_args(args: &[String]) -> Result<ParsedHostArgs, String> {
                 index += 1;
             }
             "--json" => result.json = true,
-            "--all" if is_status => result.all = true,
+            "--all" if is_status || is_stop => result.all = true,
             "--include-workers" => result.include_workers = true,
             "--drain" => result.drain = true,
             "--if-idle" if is_stop => result.if_idle = true,
@@ -218,6 +219,12 @@ pub fn parse_host_args(args: &[String]) -> Result<ParsedHostArgs, String> {
     if result.immediate && result.drain {
         return Err("Error: --immediate is for a hard stop, not --drain.".to_owned());
     }
+    if is_stop && result.all && (result.drain || result.expected_generation.is_some()) {
+        return Err(
+            "Error: --all stops every generation; it takes neither --drain nor --expected-generation."
+                .to_owned(),
+        );
+    }
     if let Some(text) = wait_ms {
         let parsed = parse_wait_ms(text);
         result.wait_ms = Some(parsed.ok_or_else(|| format!("Error: \"{app} host stop --wait-ms\" needs a positive whole number of milliseconds."))?);
@@ -256,6 +263,7 @@ const USAGE: &str = "usage: {app} host <ensure|status|stop|handoff|shard-path|gc
   ensure   [--launch-spec <file>] [--policy upgrade|fallback|never] [--socket <path>]
   status   [--include-workers] [--all] [--socket <path>]   (--all: every endpoint, ignores --socket)
   stop     [--drain [--instance <id>] [--wait-ms <n>] [--if-idle]] [--force] [--immediate] [--expected-generation <json>] [--socket <path>]   (--if-idle requires --drain and --instance; busy or attached generations refuse)
+  stop --all  [--force] [--immediate] [--socket <path>]   (every live generation of the endpoint, each named)
   handoff  [--launch-spec <file>] [--socket <path>]
   shard-path  --kind <p|i> --owner <id> [--root <dir>] [--json]   (no host contact)
   gc       [--agent-dir <dir>]
