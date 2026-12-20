@@ -3405,8 +3405,8 @@
       },
       {
         "path": "scripts/sdk/bind-eval.ts",
-        "bytes": 5958,
-        "sha256": "444d343a83b0c074755f36e408205c7054041b50f9bb9c94477755fc41bb0d70",
+        "bytes": 6059,
+        "sha256": "09bca47482bc1f595276f5627649c9bf2a31d14d69ac2d9c684f8b0428777ee7",
         "source": "packages/omo-senpi/skills/omo-relay/scripts/sdk/bind-eval.ts"
       },
       {
@@ -3423,20 +3423,20 @@
       },
       {
         "path": "scripts/sdk/outcome.ts",
-        "bytes": 3427,
-        "sha256": "d625d6b4bf8e827092e1c49e74d011cd715bbe4d55ee1d7d033bf089fb30846d",
+        "bytes": 3815,
+        "sha256": "1b170c0dbb1583ac5696a34cd1bba41e9508a8300fa72556ec53b462798cecb6",
         "source": "packages/omo-senpi/skills/omo-relay/scripts/sdk/outcome.ts"
       },
       {
         "path": "scripts/sdk/ports.ts",
-        "bytes": 3054,
-        "sha256": "20073168874a3becedb2bef43bada2d563d4e268e6ddd2dc3845df2687aef9e4",
+        "bytes": 3601,
+        "sha256": "359692e7dbbf991392943bb2759e48690da8f4b6c703d666239e90112e138916",
         "source": "packages/omo-senpi/skills/omo-relay/scripts/sdk/ports.ts"
       },
       {
         "path": "scripts/sdk/threads.ts",
-        "bytes": 3347,
-        "sha256": "f415f5165d7d8ad75c71b3c1833a9ba2e37d0f0c37d8b14e18cc9f358aca5429",
+        "bytes": 4510,
+        "sha256": "b1e6a5b6c03ae10dcdfb864e279a7a490eee141c46a9c4669213b1fb4fee8ffb",
         "source": "packages/omo-senpi/skills/omo-relay/scripts/sdk/threads.ts"
       },
       {
