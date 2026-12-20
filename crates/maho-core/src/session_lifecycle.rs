@@ -760,8 +760,12 @@ pub fn evaluate_turn_facts_with_delivery(
 ) -> TurnFacts {
     let (pending, children) = counts;
     let (run_active, interrupted) = run;
+    // The run owns its retry wait: a prediction from agent_end expires when that run reaches idle, so a
+    // cancelled retry or an unavailable fallback settles as the provider failure the turn recorded
+    // (senpi#8984, re-applied by senpi 3c42a45228).
     let mut continuation = input.is_some_and(|i| {
-        i["willRetry"] == true || i.get("continuationQueued").is_some_and(|v| !v.is_null())
+        (run_active && i["willRetry"] == true)
+            || i.get("continuationQueued").is_some_and(|v| !v.is_null())
     });
     let mut question = false;
     if let Some(input) = input {
@@ -1183,6 +1187,39 @@ mod tests {
             assert!(f.running || !f.background.is_empty());
         }
     }
+    // senpi#8984: a predicted retry that never starts must not keep the session running after its run.
+    #[test]
+    fn a_retry_prediction_only_continues_while_its_run_is_active() {
+        let input = json!({"endedBy":"provider-error","willRetry":true,"expectations":[]});
+        let snapshot = json!({"role":"root","epoch":1});
+        let running = evaluate_turn_facts(
+            Some(&input),
+            None,
+            vec![],
+            (0, 0),
+            (true, false),
+            &snapshot,
+            false,
+        );
+        assert!(running.running);
+        assert!(running.failure.is_none());
+
+        let settled = evaluate_turn_facts(
+            Some(&input),
+            None,
+            vec![],
+            (0, 0),
+            (false, false),
+            &snapshot,
+            false,
+        );
+        assert!(!settled.running);
+        assert_eq!(
+            settled.failure.expect("failure")["reason"],
+            "provider_error"
+        );
+    }
+
     #[test]
     fn exhausted_provider_failure_is_terminal_fact() {
         let f = evaluate_turn_facts(
