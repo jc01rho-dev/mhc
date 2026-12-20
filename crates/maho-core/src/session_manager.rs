@@ -4854,7 +4854,22 @@ mod tests {
             .expect("migration must refuse changed source");
         assert!(err.to_lowercase().contains("changed"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), replacement);
-        assert_eq!(std::fs::read_dir(tmp.path()).expect("dir").count(), 1);
+        let entries: Vec<String> = std::fs::read_dir(tmp.path())
+            .expect("dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .all(|name| name == "legacy.jsonl" || name == "legacy.jsonl.lock"),
+            "unexpected staging or lock artifacts left behind: {entries:?}"
+        );
     }
 
     #[test]
