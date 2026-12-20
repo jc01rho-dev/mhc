@@ -143,11 +143,95 @@ fn session_row(id: &str, path: &str) -> Value {
     })
 }
 
+fn dormant_row(id: &str, path: &str) -> Value {
+    json!({
+        "sessionId": id,
+        "durableSessionId": id,
+        "sessionPath": path,
+        "cwd": "/work",
+        "status": "open",
+        "dormant": true,
+    })
+}
+
 fn write_session_file(path: &Path, durable_id: &str) {
     let text = format!(
         "{{\"type\":\"session\",\"id\":\"{durable_id}\",\"cwd\":\"/work\",\"timestamp\":\"2026-11-12T10:00:00.000Z\"}}\n{{\"type\":\"message\",\"timestamp\":\"2026-11-12T10:01:00.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"hello\"}}}}\n"
     );
     fs::write(path, text).expect("session file");
+}
+
+#[test]
+fn a_dormant_host_row_is_listed_from_disk_not_as_a_live_session() {
+    let dir = tempdir().unwrap();
+    let parked_path = dir.path().join("parked.jsonl");
+    write_session_file(&parked_path, "dur-parked");
+    let times_row = json!({
+        "sessionId": "rpc-parked-times",
+        "durableSessionId": "dur-parked-times",
+        "sessionPath": parked_path.to_str().unwrap(),
+        "cwd": "/work",
+        "status": "open",
+        "dormant": true,
+        "createdAt": "2026-11-01T00:00:00.000Z",
+        "updatedAt": "2026-11-02T00:00:00.000Z",
+    });
+    let host = Arc::new(FakeHost::with_sessions(vec![(
+        LEGACY.to_owned(),
+        json!([
+            session_row("dur-live", "/sessions/live.jsonl"),
+            dormant_row("dur-parked", parked_path.to_str().unwrap()),
+            times_row,
+        ]),
+    )]));
+    let surface = surface(host.clone(), Vec::new(), None);
+    let view = block_on(surface.list_view()).expect("list_view");
+
+    // Only the live row stays a live session, and the host's own listing carries only that row.
+    assert_eq!(
+        view.sessions
+            .iter()
+            .map(|session| session.durable_session_id.as_deref())
+            .collect::<Vec<Option<&str>>>(),
+        [Some("dur-live")]
+    );
+    let listed = view.hosts[0].list_sessions.as_ref().expect("list_sessions");
+    assert_eq!(
+        listed
+            .sessions
+            .iter()
+            .map(|session| session.session_id.as_str())
+            .collect::<Vec<&str>>(),
+        ["dur-live"]
+    );
+
+    // The dormant row with no file times is read from its file; the one with file times is built
+    // from the row, keeping its creation time.
+    let from_file = view
+        .disk
+        .iter()
+        .find(|session| {
+            session.session_path == parked_path.to_str().unwrap()
+                && session.created_at == "2026-11-12T10:00:00.000Z"
+        })
+        .expect("parked disk session read from file");
+    assert_eq!(from_file.durable_id, "dur-parked");
+    assert_eq!(
+        from_file.updated_at.as_deref(),
+        Some("2026-11-12T10:01:00.000Z")
+    );
+    assert_eq!(from_file.source_host.as_deref(), Some(LEGACY));
+    let from_row = view
+        .disk
+        .iter()
+        .find(|session| session.durable_id == "dur-parked-times")
+        .expect("parked disk session built from the row");
+    assert_eq!(from_row.created_at, "2026-11-01T00:00:00.000Z");
+    assert_eq!(
+        from_row.updated_at.as_deref(),
+        Some("2026-11-02T00:00:00.000Z")
+    );
+    assert_eq!(from_row.source_host.as_deref(), Some(LEGACY));
 }
 
 #[test]

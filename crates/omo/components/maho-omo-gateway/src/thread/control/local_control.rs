@@ -406,6 +406,7 @@ mod tests {
             status: None,
             kind: None,
             archived: false,
+            dormant: false,
             activity: None,
             error_code: None,
             turn_id: None,

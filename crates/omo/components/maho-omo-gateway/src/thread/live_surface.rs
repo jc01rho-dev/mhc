@@ -21,6 +21,7 @@ use super::endpoint_controls::{
 use super::endpoint_registry::{EndpointKind as RegistryEndpointKind, RegistryEndpoint};
 use super::gateway_replies::{release_reply, wake_reply};
 use super::host_view::{SessionCommandPort, ThreadHost, ThreadHostSession, ThreadHostView};
+use super::store_ops::parse_rfc3339_millis;
 use super::thread_state::holder_version;
 use super::types::GatewayEndpointKind;
 
@@ -839,18 +840,71 @@ async fn list_endpoint(
                 .collect()
         })
         .unwrap_or_default();
+    // A host lists its parked sessions as `dormant: true` rows: it keeps only a wake handle for them,
+    // so they are not live engine sessions and come back as disk sessions instead (#16767).
+    let (parked, live): (Vec<ThreadHostSession>, Vec<ThreadHostSession>) =
+        sessions.into_iter().partition(|session| session.dormant);
+    let disk = parked_files(&parked, &endpoint.socket);
     ListedEndpoint {
         socket: endpoint.socket.clone(),
         failed: false,
         host: host(HostListSessions::ok(
-            sessions
-                .iter()
-                .map(ThreadHostSession::host_session)
-                .collect(),
+            live.iter().map(ThreadHostSession::host_session).collect(),
         )),
-        sessions,
-        disk: Vec::new(),
+        sessions: live,
+        disk,
     }
+}
+
+/// The parked sessions a host lists as `dormant: true` rows, as disk sessions (#16767). A row that carries
+/// its durable id and a valid creation time is built from the row; otherwise the session file is read, and
+/// kept only when its durable id matches the row's (or the row names none).
+fn parked_files(sessions: &[ThreadHostSession], socket: &str) -> Vec<DiskSession> {
+    let mut disk = Vec::new();
+    for session in sessions {
+        if !session.dormant {
+            continue;
+        }
+        let Some(path) = session
+            .session_path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+        else {
+            continue;
+        };
+        let durable_id = session
+            .durable_session_id
+            .as_deref()
+            .filter(|id| !id.is_empty());
+        if let (Some(durable_id), Some(created_at), Some(updated_at)) = (
+            durable_id,
+            session.created_at.as_deref().filter(|at| !at.is_empty()),
+            session.updated_at.as_deref().filter(|at| !at.is_empty()),
+        ) && let (Some(created), Some(updated)) = (
+            parse_rfc3339_millis(created_at),
+            parse_rfc3339_millis(updated_at),
+        ) && created <= updated
+        {
+            disk.push(DiskSession {
+                durable_id: durable_id.to_owned(),
+                name: session.name.clone(),
+                cwd: session.cwd.clone(),
+                created_at: created_at.to_owned(),
+                updated_at: Some(updated_at.to_owned()),
+                session_path: path.to_owned(),
+                source_host: Some(socket.to_owned()),
+                first_user_text: None,
+                archived: session.archived,
+            });
+            continue;
+        }
+        if let Some(stored) = read_disk_session(std::path::Path::new(path), Some(socket))
+            && durable_id.is_none_or(|durable_id| durable_id == stored.durable_id)
+        {
+            disk.push(stored);
+        }
+    }
+    disk
 }
 
 /// The command channel to the endpoint that listed one session. A host session's records go under the attachment
