@@ -15,6 +15,7 @@ use maho_omo_gateway::thread::engine::{
 use maho_omo_gateway::thread::errors::thread_tool_failure;
 use maho_omo_gateway::thread::remote::{
     RemoteAddress, RemoteSendOptions, RemoteThreadPort, with_remote_thread_tools,
+    with_remote_thread_tools_receipted,
 };
 use maho_omo_gateway::thread::sdk::{ThreadSdk, ThreadSdkOptions};
 use maho_omo_gateway::thread::store::{GatewayStoreOptions, create_gateway_store};
@@ -327,6 +328,30 @@ fn invalid_arguments_precedes_message_too_large_with_zero_writes() {
     assert_eq!(bad_thread["kind"], "error");
     assert_eq!(bad_thread["error"]["code"], "invalid_arguments");
 
+    let empty_thread = w.run_tool(
+        "thread_send",
+        "empty-thread",
+        json!({ "thread": "", "message": over_ascii() }),
+    );
+    assert_eq!(empty_thread["kind"], "error");
+    assert_eq!(empty_thread["error"]["code"], "invalid_arguments");
+
+    let empty_message = w.run_tool(
+        "thread_send",
+        "empty-message",
+        json!({ "thread": LOCAL_TARGET, "message": "" }),
+    );
+    assert_eq!(empty_message["kind"], "error");
+    assert_eq!(empty_message["error"]["code"], "invalid_arguments");
+
+    let bad_local_delivery = w.run_tool(
+        "thread_send",
+        "bad-local-delivery",
+        json!({ "thread": LOCAL_TARGET, "message": over_ascii(), "delivery": 123 }),
+    );
+    assert_eq!(bad_local_delivery["kind"], "error");
+    assert_eq!(bad_local_delivery["error"]["code"], "invalid_arguments");
+
     let bad_remote_msg = w.run_tool(
         "thread_send",
         "bad-remote-msg",
@@ -370,6 +395,101 @@ fn invalid_arguments_precedes_message_too_large_with_zero_writes() {
     let oversized = check_thread_message_size("thread_create", &map).expect("oversized");
     assert_eq!(oversized.code.as_str(), "message_too_large");
     assert_eq!(oversized.details.expect("details")["field"], "prompt");
+}
+
+#[test]
+fn receipted_remote_send_enforces_32k_limit_with_zero_writes() {
+    let w = World::new();
+    let options = Arc::new(ThreadToolsOptions {
+        store: w.store.clone(),
+        engine: w.engine.clone(),
+        caller_session_id: Arc::new(|| CALLER_ID.to_owned()),
+        caller_name: None,
+        caller_provenance: Arc::new(|| Provenance {
+            workspace: "w".to_owned(),
+            project: "p".to_owned(),
+            lane: None,
+            session: None,
+        }),
+        host: None,
+        caller_workspace_root: Arc::new(|| "/tmp/project".to_owned()),
+        sessions_directory: None,
+        remote: None,
+        caller_reply_targets: Arc::new(Vec::new),
+        caller_reply_senders: Arc::new(Vec::new),
+        installed_engine_version: None,
+        on_read_failure: None,
+        on_unexpected: None,
+    });
+    let remote = Arc::new(RecordingRemote::default());
+    let tools = with_remote_thread_tools_receipted(
+        create_thread_tools(options),
+        remote.clone() as Arc<dyn RemoteThreadPort>,
+        w.store.clone(),
+        Arc::new(|| CALLER_ID.to_owned()),
+        None,
+    );
+    let run_receipted = |name: &str, call_id: &str, args: Value| {
+        let tool = tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .expect("remote tool");
+        block_on((tool.execute)(call_id, args))
+    };
+
+    let ok = run_receipted(
+        "thread_send",
+        "ok-receipted-32k",
+        json!({ "thread": "peer/dur-on-b", "message": max_multibyte_2b(), "idempotency_key": "rem-ok" }),
+    );
+    assert_eq!(ok["kind"], "ok", "{ok}");
+    assert_eq!(
+        remote
+            .sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len(),
+        1
+    );
+
+    let before = w.store.stats();
+    for (tool_name, key, payload, expected_bytes) in [
+        ("thread_send", "rem-over-ascii", over_ascii(), 32_769usize),
+        (
+            "thread_handoff",
+            "rem-over-2b",
+            over_multibyte_2b(),
+            32_770usize,
+        ),
+    ] {
+        let res = run_receipted(
+            tool_name,
+            key,
+            json!({ "thread": "peer/dur-on-b", "message": payload, "idempotency_key": key }),
+        );
+        assert_eq!(res["kind"], "error", "{tool_name}: {res}");
+        assert_eq!(res["error"]["code"], "message_too_large");
+        assert_eq!(
+            res["error"]["details"],
+            json!({ "field": "message", "bytes": expected_bytes, "limit": THREAD_MESSAGE_MAX_BYTES })
+        );
+    }
+    let bad_delivery = run_receipted(
+        "thread_send",
+        "rem-bad-delivery",
+        json!({ "thread": "peer/dur-on-b", "message": over_ascii(), "delivery": 123, "idempotency_key": "rem-bad-delivery" }),
+    );
+    assert_eq!(bad_delivery["kind"], "error");
+    assert_eq!(bad_delivery["error"]["code"], "invalid_arguments");
+    assert_eq!(
+        remote
+            .sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len(),
+        1
+    );
+    assert_eq!(w.store.stats().transactions, before.transactions);
 }
 
 #[test]
