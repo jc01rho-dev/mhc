@@ -2,15 +2,15 @@ use std::fmt;
 use std::fs::DirBuilder;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use super::inbox::{
-    ApplicationTopicMessage, MalformedInboxLine, application_topic_inbox_path, inbox_size,
-    is_application_topic, read_application_topic_inbox,
+    ApplicationTopicMessage, InboxStat, MalformedInboxLine, application_topic_inbox_path,
+    inbox_stat, is_application_topic, read_application_topic_inbox,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -50,6 +50,7 @@ pub struct ApplicationTopicRegistration {
     last_seq: Arc<AtomicU64>,
     listeners: Listeners,
     stop: Option<Sender<()>>,
+    stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -78,6 +79,7 @@ impl ApplicationTopicRegistration {
         let Some(worker) = self.worker.take() else {
             return Ok(());
         };
+        self.stop_flag.store(true, Ordering::SeqCst);
         drop(self.stop.take());
         worker
             .join()
@@ -134,23 +136,58 @@ pub fn register_application_topic(
     let listeners = Arc::new(Mutex::new(vec![sender]));
     let last_seq = Arc::new(AtomicU64::new(after_seq));
     let (stop, stopped) = mpsc::channel();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let worker_stop_flag = Arc::clone(&stop_flag);
     let worker_listeners = Arc::clone(&listeners);
     let worker_seq = Arc::clone(&last_seq);
     let worker = thread::spawn(move || {
-        let mut offset = 0;
-        let read_once = |offset: &mut u64| -> io::Result<()> {
-            if inbox_size(&path)?.is_some_and(|size| size < *offset) {
+        let mut offset = 0u64;
+        let mut last_stat: Option<InboxStat> = None;
+        let read_once = |offset: &mut u64, last_stat: &mut Option<InboxStat>| -> io::Result<()> {
+            if worker_stop_flag.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let stat = match inbox_stat(&path)? {
+                Some(stat) => stat,
+                None => {
+                    *offset = 0;
+                    *last_stat = None;
+                    return Ok(());
+                }
+            };
+            let rotated = stat.size < *offset
+                || last_stat.as_ref().is_some_and(|last| {
+                    stat.ino != 0 && last.ino != 0 && (stat.ino != last.ino || stat.dev != last.dev)
+                });
+            let unchanged = !rotated
+                && last_stat.as_ref().is_some_and(|last| {
+                    stat.size == last.size
+                        && stat.mtime_ns == last.mtime_ns
+                        && stat.ctime_ns == last.ctime_ns
+                        && stat.ino == last.ino
+                        && stat.dev == last.dev
+                });
+            if rotated {
                 *offset = 0;
+            } else if unchanged {
+                return Ok(());
             }
             let read = read_application_topic_inbox(&path, *offset)?;
             *offset = read.next_offset;
+            *last_stat = Some(stat);
             for malformed in read.malformed {
+                if worker_stop_flag.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
                 publish(
                     &worker_listeners,
                     ApplicationTopicEvent::Malformed(malformed),
                 )?;
             }
             for message in read.messages {
+                if worker_stop_flag.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
                 if message.seq <= worker_seq.load(Ordering::SeqCst) {
                     continue;
                 }
@@ -160,13 +197,16 @@ pub fn register_application_topic(
             Ok(())
         };
         loop {
-            if let Err(error) = read_once(&mut offset) {
+            if let Err(error) = read_once(&mut offset, &mut last_stat) {
                 if let Err(publish_error) = publish(
                     &worker_listeners,
                     ApplicationTopicEvent::ReadError(error.to_string()),
                 ) {
                     eprintln!("application topic reader could not report error: {publish_error}");
                 }
+                break;
+            }
+            if worker_stop_flag.load(Ordering::SeqCst) {
                 break;
             }
             match stopped.recv_timeout(Duration::from_secs(1)) {
@@ -181,6 +221,7 @@ pub fn register_application_topic(
             last_seq,
             listeners,
             stop: Some(stop),
+            stop_flag,
             worker: Some(worker),
         },
         receiver,

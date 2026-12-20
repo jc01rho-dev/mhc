@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -132,10 +132,53 @@ pub fn read_application_topic_inbox(
     Ok(result)
 }
 
-pub fn inbox_size(path: &Path) -> io::Result<Option<u64>> {
-    match File::open(path) {
-        Ok(file) => file.metadata().map(|metadata| Some(metadata.len())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InboxStat {
+    pub size: u64,
+    pub ino: u64,
+    pub dev: u64,
+    pub mtime_ns: i128,
+    pub ctime_ns: i128,
+}
+
+/// The inbox's metadata, so a consumer detects truncation, atomic replacement, and
+/// unchanged polling ticks with one `stat` instead of open/fstat/close.
+pub fn inbox_stat(path: &Path) -> io::Result<Option<InboxStat>> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(inbox_stat_of(&metadata)))
+}
+
+#[cfg(unix)]
+fn inbox_stat_of(metadata: &Metadata) -> InboxStat {
+    use std::os::unix::fs::MetadataExt;
+    InboxStat {
+        size: metadata.len(),
+        ino: metadata.ino(),
+        dev: metadata.dev(),
+        mtime_ns: metadata.mtime() as i128 * 1_000_000_000 + metadata.mtime_nsec() as i128,
+        ctime_ns: metadata.ctime() as i128 * 1_000_000_000 + metadata.ctime_nsec() as i128,
+    }
+}
+
+#[cfg(not(unix))]
+fn inbox_stat_of(metadata: &Metadata) -> InboxStat {
+    // Without stable inode/device identity or ctime nanoseconds, zero identity disables
+    // (dev, ino) rotation detection; size-shrink detection still covers truncation.
+    let mtime_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| i128::try_from(duration.as_nanos()).unwrap_or(0))
+        .unwrap_or(0);
+    InboxStat {
+        size: metadata.len(),
+        ino: 0,
+        dev: 0,
+        mtime_ns,
+        ctime_ns: 0,
     }
 }
