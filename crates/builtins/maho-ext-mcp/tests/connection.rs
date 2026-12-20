@@ -78,6 +78,29 @@ async fn failed_connect_retains_degraded_error() {
     assert!(connection.last_error().is_some());
     connection.dispose().await.unwrap();
 }
+/// Upstream 4013-dispose-inflight-connect "failure notification" (senpi 754033809f): a connect failure that does
+/// not say "connect was superseded" still belongs to the generation that opened it, so the generation a renew
+/// moved on to owns the failure.
+#[tokio::test]
+async fn superseded_connect_failure_keeps_its_owning_generation() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config.command = Some("/missing/fixture-command".into());
+    let connection = ServerConnection::new(
+        "superseded",
+        config,
+        None,
+        Arc::new(Mutex::new(
+            McpLogger::new("superseded", root.path(), None).unwrap(),
+        )),
+    );
+    let error = connection.connect().await.err().unwrap();
+    assert!(!error.message.contains("connect was superseded"));
+    assert!(!connection.is_superseded_connect_failure(&error));
+    connection.bump_generation().await.unwrap();
+    assert!(connection.is_superseded_connect_failure(&error));
+    connection.dispose().await.unwrap();
+}
 #[tokio::test]
 async fn invalid_transport_configuration_releases_single_flight() {
     let root = tempfile::tempdir().unwrap();
