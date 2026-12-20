@@ -529,6 +529,38 @@ async fn a_subscription_between_requests_runs_no_stall_probe_and_the_next_reques
     assert_eq!([between, during, after], [0, 1, 0]);
 }
 
+/// omo 1404995f93: fifty calls in flight at once share one stall probe, and it stops once the last call ends.
+#[tokio::test]
+async fn concurrent_calls_share_one_stall_probe_and_stop_it_once_idle() {
+    let (world, mut dials) = World::open();
+    let calls = futures::future::join_all((0..50).map(|_| {
+        with_rpc_socket(
+            "endpoint",
+            world.options(10_000, Some("get_messages")),
+            read_messages,
+        )
+    }));
+    let host = async {
+        let mut waiting = Vec::new();
+        for _ in 0..50 {
+            let mut host = dials.next_dial().await;
+            let frame = host.next_frame().await;
+            waiting.push((host, frame));
+        }
+        let during = world.clock.probes();
+        for (host, frame) in &waiting {
+            host.reply(frame);
+        }
+        during
+    };
+    let (outcomes, during) = drive(calls, host).await;
+    assert_eq!(during, 1);
+    for outcome in outcomes {
+        outcome.expect("every read answers");
+    }
+    assert_eq!(world.clock.probes(), 0);
+}
+
 #[tokio::test]
 async fn a_connect_that_fails_at_once_rejects_with_its_error_and_dials_once() {
     let (world, _dials) = World::open();
