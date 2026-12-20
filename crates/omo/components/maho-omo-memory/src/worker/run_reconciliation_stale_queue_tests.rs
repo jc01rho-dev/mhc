@@ -159,6 +159,13 @@ fn stale_dream_with_queued_run(hard_deadline_at: i64) -> Fixture {
     fixture
 }
 
+/// Rewrites one field of the active reservation the fixture wrote.
+fn rewrite_active(fixture: &Fixture, key: &str, value: serde_json::Value) {
+    let mut active = active_reservation();
+    active[key] = value;
+    write_json(&fixture.reflection().join("active.lock"), &active);
+}
+
 fn set_pending_written_at(fixture: &Fixture, millis: i64) {
     let at =
         std::time::UNIX_EPOCH + std::time::Duration::from_millis(u64::try_from(millis).unwrap());
@@ -401,4 +408,52 @@ fn given_a_lone_queued_run_whose_file_was_last_written_over_a_day_ago_when_the_s
     assert!(launched.is_empty());
     assert_eq!(fixture.state(), ReservationState::default());
     assert_eq!(fixture.set_aside().len(), 1);
+}
+
+#[test]
+fn given_a_queued_run_over_a_day_old_behind_a_still_running_reservation_whose_launcher_is_on_another_host_when_the_session_reconciles_then_the_reservation_and_the_queued_run_are_kept()
+ {
+    let fixture = stale_dream_with_queued_run(reserved_at() + 15 * MINUTE);
+    rewrite_active(
+        &fixture,
+        "launcherHostname",
+        serde_json::json!("other-host"),
+    );
+    set_pending_written_at(&fixture, reserved_at());
+
+    let launched = reconcile_at(
+        &fixture,
+        reserved_at() + 19 * DAY,
+        &Machine::with_alive(&[SUPERVISOR_PID]),
+        false,
+    );
+
+    assert!(launched.is_empty());
+    let state = fixture.state();
+    assert_eq!(
+        state.active.map(|run| run.run_id).as_deref(),
+        Some(ACTIVE_RUN_ID)
+    );
+    assert_eq!(
+        state.pending.map(|run| run.run_id).as_deref(),
+        Some("run-pending")
+    );
+    assert!(fixture.set_aside().is_empty());
+}
+
+#[test]
+fn given_a_lone_queued_run_over_a_day_old_while_a_run_dir_still_holds_an_unfinished_run_when_the_session_reconciles_then_the_queued_run_is_not_set_aside()
+ {
+    let now = memory_core::support::time::now_millis();
+    let fixture = lone_queue_written_days_ago(now);
+    write_ledger(&fixture, "run-elsewhere", reserved_at() + 15 * MINUTE);
+
+    reconcile_at(
+        &fixture,
+        now,
+        &Machine::with_alive(&[SUPERVISOR_PID]),
+        false,
+    );
+
+    assert!(fixture.set_aside().is_empty());
 }

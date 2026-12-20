@@ -1,6 +1,8 @@
 //! A run queued behind a stale reservation is never replayed (omo #15917); port of
 //! `worker/run-reconciliation-stale-queue.ts`.
 
+use std::path::Path;
+
 use memory_core::reflection::{ReflectionTrigger, ReservationState, ReservedRun};
 
 use super::{
@@ -16,10 +18,14 @@ const LAUNCH_WINDOW_MS: i64 = 60_000;
 /// anything promotes `pending.json`, it is set aside (moved, never deleted, with a receipt) when either:
 /// - the active reservation's launcher is proven dead on this host and its lease (the launch window after
 ///   `reservedAt`, extended to the run ledger's hard deadline) ended more than [`STALE_QUEUE_GRACE_MS`] ago; or
-/// - no reservation is active and `pending.json` was last written more than [`STALE_QUEUE_GRACE_MS`] ago.
+/// - no reservation is active, no run dir holds an unfinished run (no lease record of any kind, on any host),
+///   and `pending.json` was last written more than [`STALE_QUEUE_GRACE_MS`] ago.
 ///
-/// A live, unprovable or other-host launcher keeps the queue. The active reservation itself is settled by the
-/// rest of the pass as before; the triggers then request whatever the current state needs. A deferred pass
+/// A live, unprovable or other-host launcher, or any unfinished run, keeps the queue. To replay a set-aside run
+/// on purpose, while no reflection is active (no `active.lock`) copy it back with
+/// `cp pending.json.stale-<time> pending.json` in `runtime/reflection/`: the copy gets a fresh mtime, so the
+/// 24 h rule does not set it aside again, and the next session promotes and launches it. The active
+/// reservation itself is settled by the rest of the pass as before; the triggers then request whatever the current state needs. A deferred pass
 /// that meets a held scheduler lock sets nothing aside.
 pub fn set_aside_stale_queue(
     context: &RunFinalizationContext<'_>,
@@ -80,7 +86,8 @@ fn is_stale_queue(
 ) -> bool {
     let now = (context.now_ms)();
     let Some(active) = &state.active else {
-        return pending_written_at.is_some_and(|written| now - written > STALE_QUEUE_GRACE_MS);
+        return pending_written_at.is_some_and(|written| now - written > STALE_QUEUE_GRACE_MS)
+            && !has_unfinished_run(&context.identity.paths.reflection);
     };
     let Some(lease_ended_at) = read_lease_end(context, active) else {
         return false;
@@ -98,6 +105,28 @@ fn is_stale_queue(
             |pid| recovery.pid_liveness(pid),
             |pid| recovery.process_start(pid),
         )
+}
+
+const TERMINAL_SENTINELS: [&str; 3] = ["final.json", "abandoned.json", "quarantined.json"];
+
+/// Whether any entry under `runs/` (other than a `.`-prefixed tombstone) lacks a terminal sentinel. A runs
+/// directory that cannot be listed counts as unfinished, so the queue is kept (upstream fails the pass).
+fn has_unfinished_run(reflection_dir: &Path) -> bool {
+    let runs = reflection_dir.join("runs");
+    let mut entries = match std::fs::read_dir(&runs) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    entries.any(|entry| {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        !entry.file_name().to_string_lossy().starts_with('.')
+            && !TERMINAL_SENTINELS
+                .iter()
+                .any(|file| entry.path().join(file).exists())
+    })
 }
 
 /// A lease never ends before the launch window after `reservedAt`: a ledger left by an older generation of the
