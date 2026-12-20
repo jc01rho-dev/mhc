@@ -13,7 +13,8 @@ use common::{Fixture, INSIDE_TEXT, READ_LIMIT, SECRET_TEXT, code, oversized, tex
 use maho_machine_ops::{
     AccessMode, AuditEntry, AuditVerdict, BoxFuture, EditRequest, EntryType, GlobRequest,
     GrepMatch, GrepRequest, ListRequest, OpArgs, OpContext, OpErrorCode, OpHooks, OpName,
-    OpOutcome, PathLock, PolicyDecision, ReadRequest, StatRequest, WriteRequest,
+    OpOutcome, PathLock, PolicyDecision, Principal, PrincipalKind, ReadRequest, Scope, StatRequest,
+    WriteRequest,
 };
 use tokio::sync::Notify;
 
@@ -830,4 +831,47 @@ async fn the_synchronous_answer_uses_the_default_map_then_the_settled_view() {
         None,
         "after the read, the settled view decides and /net is mounted, still without a probe"
     );
+}
+
+#[tokio::test]
+async fn an_absolute_or_dotdot_pattern_without_a_scope_root_walks_from_its_fixed_base() {
+    // senpi e09cc834f6: absolute or ".." globs walk from their fixed base without a scope root.
+    let f = Fixture::create();
+    let ctx = OpContext::new(
+        Scope::unrooted("conformance"),
+        Principal {
+            kind: PrincipalKind::RemoteDevice,
+            id: "conformance-device".to_owned(),
+        },
+    );
+    let files = f.ops.files;
+
+    let absolute_pattern = f.outside.join("*.txt").to_string_lossy().into_owned();
+    let absolute = files
+        .glob(&GlobRequest::in_dir(absolute_pattern, &f.root), &ctx)
+        .await
+        .unwrap();
+    let paths: Vec<_> = absolute
+        .entries
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    assert_eq!(paths, vec![f.outside.join("secret.txt")]);
+
+    let dotdot = files
+        .glob(&GlobRequest::in_dir("../outside/*.txt", &f.root), &ctx)
+        .await
+        .unwrap();
+    let paths: Vec<_> = dotdot
+        .entries
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    assert_eq!(paths, vec![f.outside.join("secret.txt")]);
+
+    let after_wildcard = files
+        .glob(&GlobRequest::in_dir("dir/*/../a.ts", &f.root), &ctx)
+        .await
+        .expect("'..' after a wildcard is not a policy denial without a scope root");
+    assert!(after_wildcard.entries.is_empty());
 }
