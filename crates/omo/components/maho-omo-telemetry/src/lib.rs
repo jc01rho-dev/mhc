@@ -69,6 +69,9 @@ pub mod telemetry_test_support;
 pub mod wave_assembler;
 pub use index::SenpiTelemetryComponent;
 #[cfg(test)]
+#[path = "omo_native_account_home_tests.rs"]
+mod omo_native_account_home_tests;
+#[cfg(test)]
 mod telemetry_parity_tests;
 #[cfg(test)]
 #[path = "telemetry_sync_5152_tests.rs"]

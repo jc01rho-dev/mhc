@@ -286,22 +286,33 @@ pub fn is_omo_native_telemetry_config_enabled(
     for key in crate::session_summary_purge::CONFIG_SELECTION_ENV_KEYS {
         neutral.remove(key);
     }
-    let mut shared = match selection {
+    let shared = match selection {
         None => neutral,
         Some(selection) => with_config_selection(&neutral, selection),
     };
-    // The account's own home, unless the record names the home its writer read (HOME, or USERPROFILE on
-    // Windows): applied after the selection, so a record naming only a profile is judged with the account home.
-    if !shared.contains_key("HOME")
-        && !shared.contains_key("USERPROFILE")
-        && let Some(account_home_dir) = account_home_dir
-    {
-        shared.insert(
+    // Applied after the selection, so a record naming only a profile is judged with the account home.
+    config_enabled(options, cwd, &with_account_home(&shared, account_home_dir))
+}
+
+/// The account's own home, unless the env names the home its writer read (HOME, or USERPROFILE on Windows).
+/// Every gate that judges a record by its writer's config selection uses it, so one injected account home
+/// decides them all (#14187): a selection without a home must not fall back to whatever home the reading
+/// process happens to have.
+pub fn with_account_home(
+    env: &telemetry_core::TelemetryEnv,
+    account_home_dir: Option<&Path>,
+) -> telemetry_core::TelemetryEnv {
+    let mut out = env.clone();
+    if out.contains_key("HOME") || out.contains_key("USERPROFILE") {
+        return out;
+    }
+    if let Some(account_home_dir) = account_home_dir {
+        out.insert(
             "HOME".into(),
             account_home_dir.to_string_lossy().into_owned(),
         );
     }
-    config_enabled(options, cwd, &shared)
+    out
 }
 
 fn config_enabled(
