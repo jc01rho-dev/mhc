@@ -4266,6 +4266,7 @@ impl HostCore {
             }
             _ => None,
         };
+        let admitted_session_id = retirement.as_ref().and_then(|admission| admission.id());
         let opened_path = profile.session_path.clone();
         let mut opened = self
             .open_admitted(
@@ -4275,6 +4276,7 @@ impl HostCore {
                 overlay,
                 attach_only,
                 reserved_handle,
+                admitted_session_id.clone(),
             )
             .await;
         // senpi `open`: the bound handle served exactly this one open (senpi `openUnderDormantHandle`'s finally),
@@ -4877,10 +4879,19 @@ impl HostCore {
         overlay: Option<&serde_json::Value>,
         attach_only: bool,
         reserved_handle: Option<String>,
+        admitted_session_id: Option<String>,
     ) -> Result<serde_json::Value, OpenRefusal> {
         if let Some(workers) = self.workers.clone() {
             return self
-                .open_worker_session(&workers, connection, profile, retain, overlay, attach_only)
+                .open_worker_session(
+                    &workers,
+                    connection,
+                    profile,
+                    retain,
+                    overlay,
+                    attach_only,
+                    admitted_session_id,
+                )
                 .await;
         }
         let designated_answerer = profile.designated_answerer;
@@ -5328,6 +5339,7 @@ impl HostCore {
         retain: bool,
         overlay: Option<&serde_json::Value>,
         attach_only: bool,
+        admitted_session_id: Option<String>,
     ) -> Result<serde_json::Value, OpenRefusal> {
         let requested = profile.clone();
         let designated_answerer = profile.designated_answerer;
@@ -5337,6 +5349,7 @@ impl HostCore {
                 retain,
                 crate::connection_handler::now_ms(),
                 attach_only,
+                admitted_session_id,
                 |handle| self.worker_routes(workers, handle),
             )
             .await;

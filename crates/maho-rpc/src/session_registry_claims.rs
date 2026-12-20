@@ -124,6 +124,33 @@ pub enum SessionFileKeyResolution {
     Known,
 }
 
+/// senpi `assertDurableIdAvailable`: a second live session may not share a durable id. `opening_handle`, when
+/// given, is the entry being published and is skipped, so its own (not yet authoritative) id never counts.
+pub fn assert_durable_id_available(
+    entries: &std::collections::BTreeMap<String, crate::session_registry::RpcSessionEntry>,
+    id: &str,
+    opening_handle: Option<&str>,
+) -> Result<(), crate::session_registry::RpcSessionRegistryError> {
+    for (handle, entry) in entries {
+        if opening_handle == Some(handle.as_str()) {
+            continue;
+        }
+        if entry.speculative
+            || entry.close.state == crate::session_registry::RpcSessionState::Closed
+        {
+            continue;
+        }
+        if entry.durable_session_id.as_deref() == Some(id) {
+            return Err(crate::session_registry::RpcSessionRegistryError::new(
+                "session_id_in_use",
+                None,
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// One entry's path and durable identity as its live runtime reports them (the fields `followRunningSession`
 /// reconciles).
 pub struct RuntimeMetadata<'a> {

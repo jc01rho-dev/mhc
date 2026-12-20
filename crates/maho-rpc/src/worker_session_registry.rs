@@ -386,12 +386,38 @@ impl WorkerSessionRegistry {
         }
         Ok(())
     }
+    /// senpi `assertDurableIdAvailable` for the worker's own entries.
+    pub fn assert_durable_id_available(
+        &self,
+        id: &str,
+        opening_handle: Option<&str>,
+    ) -> Result<(), crate::session_registry::RpcSessionRegistryError> {
+        let state = lock(&self.state);
+        for (handle, entry) in &state.entries {
+            if opening_handle == Some(handle.as_str()) {
+                continue;
+            }
+            if entry.close.state == crate::session_registry::RpcSessionState::Closed {
+                continue;
+            }
+            if entry.durable_session_id.as_deref() == Some(id) {
+                return Err(crate::session_registry::RpcSessionRegistryError::new(
+                    "session_id_in_use",
+                    None,
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn open_session(
         &self,
         profile: RpcSessionLaunchProfile,
         retain: bool,
         now: f64,
         attach_only: bool,
+        admitted_session_id: Option<String>,
         routes: impl FnOnce(&str) -> WorkerRoutes,
     ) -> Result<WorkerOpen, RpcSessionRegistryError> {
         crate::session_registry::validate_profile_paths(&profile)?;
@@ -521,7 +547,14 @@ impl WorkerSessionRegistry {
             (handle, worker)
         };
         match self
-            .commit_open(&handle, &worker, &profile, retain, now)
+            .commit_open(
+                &handle,
+                &worker,
+                &profile,
+                retain,
+                now,
+                admitted_session_id.clone(),
+            )
             .await
         {
             Ok(open) => Ok(open),
@@ -568,7 +601,31 @@ impl WorkerSessionRegistry {
         profile: &RpcSessionLaunchProfile,
         retain: bool,
         now: f64,
+        admitted_session_id: Option<String>,
     ) -> Result<WorkerOpen, RpcSessionRegistryError> {
+        if let Some(admitted) = &admitted_session_id
+            && profile.durable_session_id.as_deref() != Some(admitted.as_str())
+        {
+            {
+                let state = lock(&self.state);
+                let conflict = state.entries.iter().any(|(other_handle, other)| {
+                    other_handle != handle
+                        && other.close.state != crate::session_registry::RpcSessionState::Closed
+                        && other.durable_session_id.as_deref() == Some(admitted.as_str())
+                });
+                if conflict {
+                    return Err(crate::session_registry::RpcSessionRegistryError::new(
+                        "session_id_in_use",
+                        None,
+                        None,
+                    ));
+                }
+            }
+            let mut state = lock(&self.state);
+            if let Some(entry) = state.entries.get_mut(handle) {
+                entry.durable_session_id = Some(admitted.clone());
+            }
+        }
         let path = worker
             .prepare(&self.configuration, profile)
             .await
@@ -611,7 +668,24 @@ impl WorkerSessionRegistry {
                 |failure| RpcSessionRegistryError::new("open_failed", Some(&failure), None),
             ));
         };
-        entry.durable_session_id = snapshot.state["sessionId"].as_str().map(str::to_owned);
+        let snapshot_id = snapshot.state["sessionId"].as_str().map(str::to_owned);
+        if let Some(id) = &snapshot_id
+            && entry.durable_session_id.as_deref() != Some(id.as_str())
+        {
+            let conflict = state.entries.iter().any(|(other_handle, other)| {
+                other_handle != handle
+                    && other.close.state != crate::session_registry::RpcSessionState::Closed
+                    && other.durable_session_id.as_deref() == Some(id.as_str())
+            });
+            if conflict {
+                return Err(crate::session_registry::RpcSessionRegistryError::new(
+                    "session_id_in_use",
+                    None,
+                    None,
+                ));
+            }
+        }
+        entry.durable_session_id = snapshot_id;
         if let Some(cwd) = snapshot.state["cwd"].as_str() {
             entry.cwd = cwd.to_owned();
         }
@@ -957,7 +1031,7 @@ mod tests {
         profile.runtime.cwd = cwd;
         profile.session_path = Some(session_path.clone());
         let error = registry
-            .open_session(profile.clone(), false, 0., false, |_| {
+            .open_session(profile.clone(), false, 0., false, None, |_| {
                 panic!("a quarantined session refusal must not allocate routes")
             })
             .await
@@ -983,7 +1057,7 @@ mod tests {
         let spawn: SpawnSessionWorker = Arc::new(|| panic!("attach-only must not spawn"));
         let registry = WorkerSessionRegistry::new(serde_json::json!({}), spawn, 0);
         let error = registry
-            .open_session(profile, false, 0., true, |_| {
+            .open_session(profile, false, 0., true, None, |_| {
                 panic!("attach-only must not allocate routes")
             })
             .await

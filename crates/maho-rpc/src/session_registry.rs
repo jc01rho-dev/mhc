@@ -476,6 +476,19 @@ impl RpcSessionRegistry {
         );
     }
     /// senpi `followRunningSession` for the entry `handle` names.
+    /// senpi `assertDurableIdAvailable`: refuses a second live session sharing `id`, skipping `opening_handle`.
+    pub fn assert_durable_id_available(
+        &self,
+        id: &str,
+        opening_handle: Option<&str>,
+    ) -> Result<(), RpcSessionRegistryError> {
+        crate::session_registry_claims::assert_durable_id_available(
+            &self.entries,
+            id,
+            opening_handle,
+        )
+    }
+
     pub fn follow_running_session(&mut self, handle: &str) {
         if let Some(entry) = self.entries.get_mut(handle) {
             follow_entry(
@@ -670,13 +683,37 @@ impl RpcSessionRegistry {
         handle: &str,
         runtime: Arc<maho_core::agent_session_runtime::AgentSessionRuntime>,
     ) -> Result<(), RpcSessionRegistryError> {
+        let transcript_id = runtime.session().session_id();
+        {
+            let (speculative, requested) = self
+                .entries
+                .get(handle)
+                .filter(|entry| entry.close.state == RpcSessionState::Opening)
+                .map(|entry| (entry.speculative, entry.durable_session_id.clone()))
+                .ok_or_else(|| RpcSessionRegistryError::new("unknown_session", None, None))?;
+            if !speculative && requested.as_deref() != Some(transcript_id.as_str()) {
+                let conflict = self.entries.iter().any(|(other_handle, other)| {
+                    other_handle != handle
+                        && !other.speculative
+                        && other.close.state != RpcSessionState::Closed
+                        && other.durable_session_id.as_deref() == Some(transcript_id.as_str())
+                });
+                if conflict {
+                    return Err(RpcSessionRegistryError::new(
+                        "session_id_in_use",
+                        None,
+                        None,
+                    ));
+                }
+            }
+        }
         let entry = self
             .entries
             .get_mut(handle)
             .filter(|entry| entry.close.state == RpcSessionState::Opening)
             .ok_or_else(|| RpcSessionRegistryError::new("unknown_session", None, None))?;
         if !entry.speculative {
-            entry.durable_session_id = Some(runtime.session().session_id());
+            entry.durable_session_id = Some(transcript_id);
         }
         entry.session_path = runtime.session().session_file();
         // senpi#7979 `adoptRuntimePersona`: an open that named no persona of a file that records one runs under the
