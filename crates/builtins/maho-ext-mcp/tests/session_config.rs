@@ -35,8 +35,10 @@ fn merge(
     root: &Path,
     file: &Path,
     env: &BTreeMap<String, String>,
-) -> Result<(), McpConfigValidationError> {
-    merge_flag_mcp_servers(result, file, env, &root.join("agent"))
+) -> Result<Vec<McpConfigValidationError>, McpConfigValidationError> {
+    merge_flag_mcp_servers(result, file, env, &root.join("agent"), &|path: &Path| {
+        fs::read_to_string(path)
+    })
 }
 fn flag_file(root: &Path, data: Value) -> std::path::PathBuf {
     let file = root.join("session/mcp-config.json");
@@ -54,7 +56,6 @@ fn declaration(name: &str) -> maho_ext_api::RegisteredMcpServerDeclaration {
         name: name.into(),
         config: maho_ext_api::McpServerDeclaration {
             command: Some("extension".into()),
-            exposure: Some(maho_ext_api::McpExposure::Direct),
             ..Default::default()
         },
         extension_path: "<ext>".into(),
@@ -117,7 +118,7 @@ fn flag_server_is_enabled_with_the_flag_source() {
         json!({"mcpServers":{"goat":{"url":"http://127.0.0.1:9/mcp"}}}),
     );
     let mut result = load(root.path(), true, &BTreeMap::new());
-    merge(&mut result, root.path(), &file, &BTreeMap::new()).unwrap();
+    let _ = merge(&mut result, root.path(), &file, &BTreeMap::new()).unwrap();
     let server = &result.servers["goat"];
     assert_eq!(server.source, McpServerSource::Flag);
     assert_eq!(server.state, McpServerState::Enabled);
@@ -133,7 +134,7 @@ fn flag_server_overrides_a_same_named_global_server() {
     );
     let file = flag_file(root.path(), json!({"mcpServers":{"x":{"command":"flag"}}}));
     let mut result = load(root.path(), true, &BTreeMap::new());
-    merge(&mut result, root.path(), &file, &BTreeMap::new()).unwrap();
+    let _ = merge(&mut result, root.path(), &file, &BTreeMap::new()).unwrap();
     assert_eq!(result.servers["x"].source, McpServerSource::Flag);
     assert_eq!(command_of(&result, "x").as_deref(), Some("flag"));
     let expected = format!(
@@ -159,7 +160,7 @@ fn flag_server_overrides_an_extension_declared_server() {
         Some(&root.path().join("agent")),
     )
     .unwrap();
-    merge(&mut result, root.path(), &file, &BTreeMap::new()).unwrap();
+    let _ = merge(&mut result, root.path(), &file, &BTreeMap::new()).unwrap();
     assert_eq!(result.servers["x"].source, McpServerSource::Flag);
     assert_eq!(command_of(&result, "x").as_deref(), Some("flag"));
     assert!(
@@ -183,7 +184,7 @@ fn flag_server_replaces_an_untrusted_project_server_so_it_is_never_spawned() {
     let file = flag_file(root.path(), json!({"mcpServers":{"x":{"command":"flag"}}}));
     let mut result = load(root.path(), false, &BTreeMap::new());
     assert_eq!(result.servers["x"].state, McpServerState::Untrusted);
-    merge(&mut result, root.path(), &file, &BTreeMap::new()).unwrap();
+    let _ = merge(&mut result, root.path(), &file, &BTreeMap::new()).unwrap();
     let mut spawnable = Vec::new();
     visit_spawnable_mcp_servers(&result, |name, server| {
         spawnable.push((name.to_owned(), server.source));
@@ -229,26 +230,74 @@ fn flag_url_and_bearer_token_resolve_from_the_session_environment() {
 }
 
 #[test]
-fn flag_command_substitution_is_rejected_and_merges_nothing() {
-    // The fork refuses only a whole `!` value in env or headers (config-security D-57); `$(` is passed
-    // as written, so this uses the value the fork actually rejects.
+fn flag_command_substitution_skips_only_that_server() {
+    // The fork refuses a whole `!` value in env or headers (config-security D-57) and passes `$(` as
+    // written, so the rejected value is the env entry the fork actually refuses.
     let root = tempfile::tempdir().unwrap();
     let file = flag_file(
         root.path(),
-        json!({"mcpServers":{"x":{"command":"flag","env":{"TOKEN":" !cat secret-file"}}}}),
+        json!({"mcpServers":{
+            "x":{"command":"flag","env":{"TOKEN":" !cat secret-file"}},
+            "ok":{"command":"flag"}
+        }}),
     );
     let mut result = load(root.path(), true, &BTreeMap::new());
-    let error = merge(&mut result, root.path(), &file, &BTreeMap::new()).unwrap_err();
+    let skipped = merge(&mut result, root.path(), &file, &BTreeMap::new()).unwrap();
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
     assert!(
-        error
-            .0
-            .starts_with(&format!("--mcp-config {}:", file.display())),
+        skipped[0].0.starts_with(&format!(
+            "--mcp-config {}: skipped MCP server 'x':",
+            file.display()
+        )),
         "{}",
-        error.0
+        skipped[0].0
     );
-    assert!(error.0.contains("would run a command"), "{}", error.0);
-    assert!(!error.0.contains("secret-file"), "{}", error.0);
+    assert!(
+        skipped[0].0.contains("would run a command"),
+        "{}",
+        skipped[0].0
+    );
+    assert!(!skipped[0].0.contains("secret-file"), "{}", skipped[0].0);
     assert!(!result.servers.contains_key("x"));
+    assert_eq!(result.servers["ok"].source, McpServerSource::Flag);
+    assert_eq!(command_of(&result, "ok").as_deref(), Some("flag"));
+}
+
+#[test]
+fn a_server_with_a_schema_error_is_skipped_and_the_others_merge() {
+    let root = tempfile::tempdir().unwrap();
+    let file = flag_file(
+        root.path(),
+        json!({"mcpServers":{"bad":{"command":"flag","unknownKey":1},"ok":{"command":"flag"}}}),
+    );
+    let mut result = load(root.path(), true, &BTreeMap::new());
+    let skipped = merge(&mut result, root.path(), &file, &BTreeMap::new()).unwrap();
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(
+        skipped[0].0.starts_with(&format!(
+            "--mcp-config {}: skipped MCP server 'bad':",
+            file.display()
+        )),
+        "{}",
+        skipped[0].0
+    );
+    assert!(!result.servers.contains_key("bad"));
+    assert_eq!(result.servers["ok"].source, McpServerSource::Flag);
+}
+
+#[test]
+fn a_flag_file_without_an_mcp_servers_object_fails_as_a_whole() {
+    for data in [json!({}), json!({"mcpServers":[]}), json!([])] {
+        let root = tempfile::tempdir().unwrap();
+        let file = flag_file(root.path(), data.clone());
+        let mut result = load(root.path(), true, &BTreeMap::new());
+        let error = merge(&mut result, root.path(), &file, &BTreeMap::new()).unwrap_err();
+        assert_eq!(
+            error.0,
+            format!("--mcp-config {}: no mcpServers object", file.display()),
+            "{data}"
+        );
+    }
 }
 
 /// F2 M1: a value that names no file may be a token pasted in place of the path; it is not echoed.
@@ -329,6 +378,21 @@ async fn without_the_flag_the_session_config_is_the_loaded_config() {
         serde_json::to_value(&loaded).unwrap()
     );
     service.dispose().await.unwrap();
+    let opened = std::cell::RefCell::new(Vec::new());
+    let mut merged = loaded.clone();
+    merge_session_mcp_config(
+        &mut merged,
+        None,
+        &BTreeMap::new(),
+        &root.path().join("agent"),
+        &|path: &Path| {
+            opened.borrow_mut().push(path.to_path_buf());
+            fs::read_to_string(path)
+        },
+    )
+    .unwrap();
+    assert!(opened.borrow().is_empty(), "{:?}", opened.borrow());
+    assert_eq!(merged, loaded);
 }
 
 #[tokio::test]
@@ -387,6 +451,87 @@ async fn an_inline_value_is_refused_without_echoing_it() {
     );
     assert!(
         config.diagnostics.iter().all(|line| !line.contains(token)),
+        "{:?}",
+        config.diagnostics
+    );
+    service.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_attach_merges_the_flag_over_an_extension_declared_server() {
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    fs::create_dir_all(&agent_dir).unwrap();
+    let file = flag_file(
+        root.path(),
+        json!({"mcpServers":{"x":{"command":"flag","enabled":false}}}),
+    );
+    let flag = path_flag(&file);
+    let mut service = McpService::new(Arc::new(HostMcpRegistry::default()), 78);
+    service
+        .attach_session_with_options(McpAttachOptions {
+            cwd: root.path(),
+            agent_dir: &agent_dir,
+            env: &BTreeMap::new(),
+            project_trusted: true,
+            declarations: &[declaration("x")],
+            mcp_config: Some(&flag),
+        })
+        .await
+        .unwrap();
+    let config = service.config.clone().unwrap();
+    assert_eq!(config.servers["x"].source, McpServerSource::Flag);
+    assert_eq!(command_of(&config, "x").as_deref(), Some("flag"));
+    let expected = format!(
+        "MCP server 'x' from --mcp-config {} overrides extension config at <ext>.",
+        file.display()
+    );
+    assert!(
+        config.diagnostics.contains(&expected),
+        "{:?}",
+        config.diagnostics
+    );
+    service.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_attach_reports_a_skipped_flag_server_and_attaches_the_rest() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{"own":{"command":"never-run","enabled":false}}}),
+    );
+    // The fork refuses a whole `!` env value rather than a command field, so the skipped server is
+    // the one with that value.
+    let file = flag_file(
+        root.path(),
+        json!({"mcpServers":{
+            "bad":{"command":"flag","env":{"TOKEN":" !cat secret-file"}},
+            "goat":{"url":"http://127.0.0.1:9/mcp","enabled":false}
+        }}),
+    );
+    let (mut service, attached) = attach(root.path(), Some(path_flag(&file))).await;
+    attached.unwrap();
+    let config = service.config.clone().unwrap();
+    assert_eq!(config.servers["own"].source, McpServerSource::Global);
+    assert_eq!(config.servers["goat"].source, McpServerSource::Flag);
+    assert!(!config.servers.contains_key("bad"));
+    let prefix = format!("--mcp-config {}: skipped MCP server 'bad':", file.display());
+    assert_eq!(
+        config
+            .diagnostics
+            .iter()
+            .filter(|line| line.starts_with(&prefix))
+            .count(),
+        1,
+        "{:?}",
+        config.diagnostics
+    );
+    assert!(
+        config
+            .diagnostics
+            .iter()
+            .all(|line| !line.contains("secret-file")),
         "{:?}",
         config.diagnostics
     );

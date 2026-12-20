@@ -27,7 +27,6 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 .into(),
         ),
     );
-    let flag_runtime = api.runtime.clone();
     // The published registration snapshot the reveal hooks read: never the service mutex, so an input or a
     // `read` never queues behind an in-flight attach (upstream reads `binding.registration` synchronously).
     let mut mcp = McpService::new(registry, owner);
@@ -227,7 +226,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
         },
     );
     let start_latest = latest_attach.clone();
-    let start_runtime = flag_runtime.clone();
+    let start_runtime = api.runtime.clone();
     api.on(
         EventKind::SessionStart,
         Arc::new(move |event, ctx| {
