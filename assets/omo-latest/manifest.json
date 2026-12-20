@@ -3961,8 +3961,8 @@
       },
       {
         "path": "scripts/typescript/check-test-junk-rules.ts",
-        "bytes": 5638,
-        "sha256": "26e5cb89506d6464b2cce1c6fc2d77765614cbaae4954197b2fb046ca34a2192",
+        "bytes": 5668,
+        "sha256": "55759b180e10728d7702a19ffa1f3509b8047c3974da41afc217e160f3ca0e8f",
         "source": "packages/shared-skills/skills/programming/scripts/typescript/check-test-junk-rules.ts"
       },
       {
