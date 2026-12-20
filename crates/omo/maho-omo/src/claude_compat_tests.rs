@@ -301,6 +301,8 @@ impl Harness {
             mcp_servers: BTreeMap::new(),
             skill_paths: Vec::new(),
             notes: Vec::new(),
+            debug_log: None,
+            overrides: ModelOverrides::default(),
         }
         .register(&mut api);
         let ui = Arc::new(TestUi(Mutex::new(Vec::new())));
@@ -464,13 +466,9 @@ async fn a_model_override_switches_the_session_not_the_saved_default() {
 }
 
 #[test]
-fn loading_notes_go_to_the_debug_log_not_stderr() {
-    // Given a plugin install path that no longer exists, so discovery reports an error
-    // The compat logger is process-wide, so this test does not run beside another.
-    static LOGGER_LOCK: Mutex<()> = Mutex::new(());
-    let _serialized = LOGGER_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+fn loading_notes_go_to_the_injected_debug_log() {
+    // Given a plugin install path that no longer exists, so discovery records an error, and an
+    // in-memory debug-log sink (tests never share the process-wide debug log).
     let root = tempfile::tempdir().expect("root");
     let home = root.path().join("home");
     let claude = home.join(".claude");
@@ -492,26 +490,77 @@ fn loading_notes_go_to_the_debug_log_not_stderr() {
         .to_string(),
     )
     .expect("database");
-    let log_file = root.path().join("oh-my-opencode.log");
-    compat::shared::set_logger_for_testing(&compat::shared::LoggerTestOverrides {
-        file_path: Some(log_file.clone()),
-        ..Default::default()
-    });
-    compat::clear_plugin_components_cache();
+    let notes = Arc::new(Mutex::new(Vec::new()));
+    let mut resources = NativeClaudeResources::load(&cwd, &home, &claude).expect("resources");
+    resources.debug_log = Some(DebugLog::in_memory(Arc::clone(&notes)));
 
-    // When the resources load and register
-    let resources = NativeClaudeResources::load(&cwd, &home, &claude).expect("resources");
+    // When the resources register
     resources.register(&mut ExtensionApi::new(
         maho_ext_api::LoadedExtension::new("compat-test", cwd, Default::default()),
         Default::default(),
         Default::default(),
         ExtensionRuntime::default(),
     ));
-    compat::shared::flush_for_testing();
 
-    // Then the note is in the debug log
-    let log = std::fs::read_to_string(&log_file).unwrap_or_default();
-    compat::shared::reset_logger_for_testing();
-    assert!(log.contains("Claude plugin gone@test"), "{log}");
-    assert!(log.contains("does not exist"), "{log}");
+    // Then the plugin error is one note in that log naming the plugin and the reason
+    let log = notes.lock().expect("notes").clone();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("Claude plugin gone@test"), "{log:?}");
+    assert!(
+        log[0].contains("installation path does not exist"),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_model_override_reverts_when_the_turn_settles() {
+    // Given a direct command whose model names an available model, and a session on another model
+    let harness = Harness::new(BTreeMap::from([(
+        "big".into(),
+        command(Some("faux/second"), None, false),
+    )]));
+    let context = harness.context(None);
+    let api = harness.api.clone();
+
+    // When /big runs, then the turn starts on the command's model
+    (harness.command("big").handler)("x", &context)
+        .await
+        .expect("command");
+    assert_eq!(
+        *harness.switches.session.lock().expect("switches"),
+        vec!["second".to_owned()]
+    );
+    assert!(harness.overrides().take_pending_for_test().is_some());
+
+    // When the turn settles, then the session switches back to the model it had before
+    harness.settle(&api, &context).await;
+    assert_eq!(
+        *harness.switches.session.lock().expect("switches"),
+        vec!["second".to_owned(), "first".to_owned()]
+    );
+    assert!(harness.overrides().take_pending_for_test().is_none());
+}
+
+#[tokio::test]
+async fn a_model_override_keeps_a_model_the_user_picked_meanwhile() {
+    // Given a command turn that switched the session to faux/second
+    let harness = Harness::new(BTreeMap::from([(
+        "big".into(),
+        command(Some("faux/second"), None, false),
+    )]));
+    let context = harness.context(None);
+    let api = harness.api.clone();
+    (harness.command("big").handler)("x", &context)
+        .await
+        .expect("command");
+
+    // When the user switches to another model while that turn runs
+    harness.set_session_model("first");
+
+    // Then the settlement does not undo the user's choice
+    harness.settle(&api, &context).await;
+    assert_eq!(
+        *harness.switches.session.lock().expect("switches"),
+        vec!["second".to_owned(), "first".to_owned()]
+    );
 }

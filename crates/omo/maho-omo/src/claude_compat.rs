@@ -2,13 +2,14 @@
 
 use claude_code_compat_core as compat;
 use maho_ext_api::{
-    EventKind, EventResult, ExtensionApi, ExtensionFailure, McpServerDeclaration, McpTransport,
-    ResourcesDiscoverResult, SendUserMessageOptions, UserMessageContent,
+    EventKind, EventResult, ExtensionApi, ExtensionContext, ExtensionFailure, McpServerDeclaration,
+    McpTransport, NotificationType, ResourcesDiscoverResult, SendUserMessageOptions,
+    UserMessageContent,
 };
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 pub struct NativeClaudeResources {
@@ -17,6 +18,10 @@ pub struct NativeClaudeResources {
     pub skill_paths: Vec<PathBuf>,
     /// Loading notes collected during discovery, logged at registration.
     pub notes: Vec<String>,
+    /// Where loading notes go; `None` is the Claude-compat debug log file.
+    pub debug_log: Option<DebugLog>,
+    /// The one-turn model overrides this extension has applied and not yet reverted.
+    pub overrides: ModelOverrides,
 }
 
 pub fn plugin_options(cwd: &Path, claude_dir: &Path) -> compat::PluginLoaderOptions {
@@ -77,13 +82,17 @@ impl NativeClaudeResources {
             mcp_servers,
             skill_paths,
             notes,
+            debug_log: None,
+            overrides: ModelOverrides::default(),
         })
     }
 
     pub fn register(self, api: &mut ExtensionApi) {
+        let debug_log = self.debug_log.clone();
         for line in &self.notes {
-            note(line);
+            note(debug_log.as_ref(), line);
         }
+        let overrides = Arc::new(self.overrides);
         let sender = Arc::new(ExtensionApi::new(
             api.registered.clone(),
             api.profile.clone(),
@@ -92,6 +101,7 @@ impl NativeClaudeResources {
         ));
         for (name, command) in self.commands {
             let sender = sender.clone();
+            let overrides = Arc::clone(&overrides);
             api.register_command(
                 &name,
                 command.description,
@@ -99,6 +109,7 @@ impl NativeClaudeResources {
                 Arc::new(move |arguments, context| {
                     let prompt = command.template.replace("$ARGUMENTS", arguments);
                     let sender = sender.clone();
+                    let overrides = Arc::clone(&overrides);
                     let agent = command.agent.clone();
                     let model = command.model.clone();
                     let subtask = command.subtask == Some(true);
@@ -165,27 +176,59 @@ impl NativeClaudeResources {
                                         "Claude command model unavailable: {selector}"
                                     ))
                                 })?;
-                            // A session-only switch: the override never touches the saved default
-                            // model in settings.json.
+                            // The override must cover exactly the turn this command starts, so wait
+                            // for the previous turn to end before switching.
+                            context.wait_for_idle().await;
+                            let previous = context.current_model().ok().flatten();
+                            // A session-only switch: the override and its revert never touch the
+                            // saved default model in settings.json.
                             if !sender.set_session_model(model).await? {
                                 return Err(ExtensionFailure::new(format!(
                                     "Claude command model rejected: {selector}"
                                 )));
                             }
+                            let applied = format!("{provider}/{id}");
+                            overrides.set(
+                                previous
+                                    .as_ref()
+                                    .map(model_ref)
+                                    .filter(|previous| *previous != applied)
+                                    .map(|previous| PendingRevert { previous, applied }),
+                            );
                         }
-                        sender.send_user_message(
+                        if let Err(error) = sender.send_user_message(
                             UserMessageContent::Text(prompt),
                             SendUserMessageOptions::default(),
-                        )
+                        ) {
+                            // No turn starts, so nothing would settle to revert on: revert now.
+                            overrides.settle(&sender, context).await;
+                            return Err(error);
+                        }
+                        Ok(())
                     })
                 }),
             );
         }
         for (name, config) in self.mcp_servers {
             if let Err(error) = api.try_register_mcp_server(&name, mcp_declaration(config)) {
-                note(&format!("Claude MCP {name}: {error}"));
+                note(debug_log.as_ref(), &format!("Claude MCP {name}: {error}"));
             }
         }
+        // The turn a command started settled (done, aborted or failed): switch back to the model
+        // that was active before the command.
+        let settle_api = Arc::clone(&sender);
+        let settle_overrides = Arc::clone(&overrides);
+        api.on(
+            EventKind::AgentSettled,
+            Arc::new(move |_, context| {
+                let api = Arc::clone(&settle_api);
+                let overrides = Arc::clone(&settle_overrides);
+                Box::pin(async move {
+                    overrides.settle(&api, context).await;
+                    Ok(EventResult::None)
+                })
+            }),
+        );
         let skill_paths = self.skill_paths;
         api.on(
             EventKind::ResourcesDiscover,
@@ -227,10 +270,111 @@ pub fn register(
     Ok(())
 }
 
+/// Where Claude-compat loading notes are recorded. Production appends to the Claude-compat debug
+/// log; tests inject their own in-memory sink so they never read a process-wide log another test
+/// may be writing.
+#[derive(Clone, Debug)]
+pub struct DebugLog {
+    notes: Arc<Mutex<Vec<String>>>,
+}
+
+impl DebugLog {
+    /// An in-memory sink: one entry per note, never flushed anywhere.
+    pub fn in_memory(notes: Arc<Mutex<Vec<String>>>) -> Self {
+        Self { notes }
+    }
+}
+
 /// Records a Claude-compat loading note in the debug log. These never reach stderr, which print
 /// and RPC runs hand to the caller.
-fn note(line: &str) {
-    compat::shared::logger::log(line, None);
+fn note(debug_log: Option<&DebugLog>, line: &str) {
+    let text = format!("claude-compat: {line}");
+    match debug_log {
+        Some(sink) => sink
+            .notes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(text),
+        None => compat::shared::logger::log(&text, None),
+    }
+}
+
+/// `provider/id` of a model, the form a Claude command's `model` key resolves to.
+fn model_ref(model: &maho_ai::model::Model) -> String {
+    format!("{}/{}", model.provider, model.id)
+}
+
+/// A one-turn model override that has been applied and still owes a revert.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingRevert {
+    previous: String,
+    applied: String,
+}
+
+/// The model to restore when the turn a command started settles.
+///
+/// The override must cover exactly the turn its command starts, so the revert waits for that turn
+/// to settle (done, aborted or failed) instead of running when the handler returns.
+#[derive(Debug, Default)]
+pub struct ModelOverrides {
+    pending: Mutex<Option<PendingRevert>>,
+}
+
+impl ModelOverrides {
+    fn set(&self, pending: Option<PendingRevert>) {
+        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = pending;
+    }
+
+    fn take(&self) -> Option<PendingRevert> {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// The turn settled (done, aborted or failed): switch back unless the user picked another
+    /// model meanwhile, which the override must not undo.
+    async fn settle(&self, api: &ExtensionApi, context: &ExtensionContext) {
+        let Some(pending) = self.take() else {
+            return;
+        };
+        if context
+            .current_model()
+            .ok()
+            .flatten()
+            .as_ref()
+            .map(model_ref)
+            .as_deref()
+            != Some(pending.applied.as_str())
+        {
+            return;
+        }
+        let Some((provider, id)) = pending.previous.split_once('/') else {
+            return;
+        };
+        let Some(model) = context.model_registry.find(provider, id) else {
+            context.ui.notify(
+                &format!("Could not switch back to {}", pending.previous),
+                NotificationType::Warning,
+            );
+            return;
+        };
+        // The revert is session-only too: the saved default model never changes.
+        match api.set_session_model(model).await {
+            Ok(true) => {}
+            Ok(false) => context.ui.notify(
+                &format!("Could not switch back to {}", pending.previous),
+                NotificationType::Warning,
+            ),
+            Err(error) => context.ui.notify(
+                &format!(
+                    "Could not switch back to {}: {}",
+                    pending.previous, error.message
+                ),
+                NotificationType::Warning,
+            ),
+        }
+    }
 }
 
 fn mcp_declaration(config: compat::McpServerConfig) -> McpServerDeclaration {
