@@ -699,6 +699,22 @@ fn substitutes_command_arguments() {
     );
 }
 
+// senpi#8542: arguments are user text; `$`-sequences and placeholder names in them are inserted literally.
+#[test]
+fn inserts_an_argument_containing_dollar_sequences_literally_in_every_placeholder() {
+    for arg in ["$&", "$'", "$`", "$$", "$1", "$@", "$ARGUMENTS", "${@:1}"] {
+        let template = PromptTemplate {
+            name: "one".to_string(),
+            description: None,
+            content: "[$1] [${@:1}] [$@] [$ARGUMENTS]".to_string(),
+        };
+        assert_eq!(
+            format_prompt_template_invocation(&template, &[arg.to_string()]),
+            format!("[{arg}] [{arg}] [{arg}] [{arg}]")
+        );
+    }
+}
+
 #[test]
 fn parses_command_arguments_with_shell_style_quotes() {
     assert_eq!(
