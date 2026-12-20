@@ -61,6 +61,24 @@ pub struct ChildSessionOptions {
     pub exclude_tools: Option<Vec<String>>,
 }
 
+impl ChildSessionOptions {
+    pub fn before_provider_request_gate(
+        &self,
+    ) -> Option<&crate::runners::in_process::child_loader::ChildResourceLoaderConfig> {
+        self.session_manager.provider_request_gate()
+    }
+
+    pub fn check_before_provider_request(
+        &self,
+        model: Option<crate::provider_request_gate::ProviderRequestModel<'_>>,
+    ) -> Result<(), crate::provider_request_gate::ProviderRequestRefusedError> {
+        match self.session_manager.provider_request_gate() {
+            Some(gate) => gate.check_before_provider_request(model),
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkpoolChildIdentity {
     pub task_id: String,

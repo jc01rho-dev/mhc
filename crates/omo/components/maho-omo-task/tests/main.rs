@@ -45,6 +45,8 @@ pub mod dag_viewer_client;
 pub mod dag_wake;
 #[path = "dag_wake_source.rs"]
 pub mod dag_wake_source;
+#[path = "delegated_provider_gate.rs"]
+pub mod delegated_provider_gate;
 #[path = "engine_runners.rs"]
 pub mod engine_runners;
 #[path = "eval_handle_host.rs"]

@@ -15,6 +15,9 @@ use crate::host::HostError;
 use crate::runners::in_process::child_handle::{
     ChildCompletionPolicy, ChildSession, InProcessChildHandle, RunnerFailureKind,
 };
+use crate::runners::in_process::child_loader::{
+    ChildResourceLoaderOptions, create_child_resource_loader,
+};
 use crate::runners::in_process::child_options::{
     ChildSessionOptions, HostHandle, build_child_session_options, require_child_session_dir,
     resolve_member_scoped_tool_names,
@@ -185,13 +188,21 @@ impl InProcessRunner {
             root_session_id: spec.root_session_id.clone(),
             task_id: spec.task_id.clone(),
         };
-        let session_manager =
+        let mut session_manager =
             ChildSessionManager::create_with_spawned_by(&spec.cwd, session_dir, Some(spawned_by))
                 .map_err(|error| {
                 create_failed(HostError {
                     message: error.to_string(),
                 })
             })?;
+        if self.allowed_providers.is_some() {
+            session_manager = session_manager.with_provider_request_gate(
+                create_child_resource_loader(ChildResourceLoaderOptions {
+                    allowed_providers: self.allowed_providers.clone(),
+                    on_provider_request: None,
+                }),
+            );
+        }
         let options = build_child_session_options(
             spec,
             session_manager,
@@ -279,9 +290,18 @@ impl InProcessRunner {
             member_scoped_tools: Some(member_scoped_tools),
             ..spec.clone()
         })?;
+        let mut session_manager = ChildSessionManager::open(session_path, session_dir, &spec.cwd);
+        if self.allowed_providers.is_some() {
+            session_manager = session_manager.with_provider_request_gate(
+                create_child_resource_loader(ChildResourceLoaderOptions {
+                    allowed_providers: self.allowed_providers.clone(),
+                    on_provider_request: None,
+                }),
+            );
+        }
         let options = build_child_session_options(
             &spec,
-            ChildSessionManager::open(session_path, session_dir, &spec.cwd),
+            session_manager,
             &self.shared_parent_tools,
             &self.ui_only_tool_names,
             scoped_models,

@@ -226,6 +226,22 @@ impl TaskComponent {
         ));
         Ok(())
     }
+    fn live_config_of(engine: &TaskEngine) -> crate::planner::ResolveOmoConfig {
+        engine
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .live_config()
+            .unwrap_or_else(|| {
+                let snapshot = engine.config.clone();
+                Arc::new(move || snapshot.clone())
+            })
+    }
+
+    fn is_dag_child_session(api: &ExtensionApi) -> bool {
+        api.profile.session_context.get("role").map(String::as_str) == Some("dag_child")
+    }
+
     pub fn register_with_process_sweep(
         api: &mut ExtensionApi,
         engine: TaskEngine,
@@ -234,7 +250,11 @@ impl TaskComponent {
         member_process: bool,
         sweep: crate::process_sweep::SessionStartProcessSweepOptions,
     ) -> Result<Option<Arc<Self>>, maho_ext_api::ExtensionFailure> {
-        if member_process {
+        if member_process || Self::is_dag_child_session(api) {
+            crate::delegated_provider_gate::register_delegated_provider_gate(
+                api,
+                Self::live_config_of(&engine),
+            );
             return Ok(None);
         }
         crate::process_sweep::wire_session_start_process_sweep(api, sweep);
@@ -289,7 +309,11 @@ impl TaskComponent {
             Arc<dyn crate::status_ui::StatusUiTimers>,
         ),
     ) -> Result<Option<Arc<Self>>, maho_ext_api::ExtensionFailure> {
-        if member_process {
+        crate::delegated_provider_gate::register_delegated_provider_gate(
+            api,
+            Self::live_config_of(&engine),
+        );
+        if member_process || Self::is_dag_child_session(api) {
             return Ok(None);
         }
         crate::registration::register_task_flags(api);

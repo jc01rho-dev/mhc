@@ -194,6 +194,17 @@ fn compose_task_engine_parts(
         &claude_dir,
     );
     let route_registry = deps.resolve_registry.clone();
+    let live_config_for_gate: crate::planner::ResolveOmoConfig = match &resolve_config {
+        Some(resolve_config) => resolve_config.clone(),
+        None => {
+            let snapshot = deps.config.clone();
+            Arc::new(move || snapshot.clone())
+        }
+    };
+    runtime
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_live_config(live_config_for_gate);
     let planner = match resolve_config {
         Some(resolve_config) => crate::planner::create_task_child_planner_live(
             resolve_config,

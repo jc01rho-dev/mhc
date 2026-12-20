@@ -20,6 +20,7 @@ pub mod model_exclusion;
 pub mod pause;
 pub mod platform;
 pub mod progress;
+pub mod provider_request_gate;
 pub mod renderer_text;
 pub mod run_stats;
 pub mod runners;
@@ -68,3 +69,7 @@ pub use pause::admission_barrier::{
     AdmissionParticipant, AdmissionState, AdmissionTicket, ResumeCredential,
 };
 pub use pause::ports::{RunPauseOwner, RunRef, RunRefKind};
+pub use provider_request_gate::{
+    PROVIDER_REQUEST_REFUSED_ERROR, ProviderRequestModel, ProviderRequestRefusedError,
+    refuse_unlisted_provider_request,
+};

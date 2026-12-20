@@ -41,6 +41,9 @@ pub(crate) mod workpool_admission_tests;
 pub(crate) mod workpool_respawn_tests;
 
 #[cfg(test)]
+mod allowed_providers_gates_tests;
+
+#[cfg(test)]
 mod contract_tests;
 
 #[cfg(test)]

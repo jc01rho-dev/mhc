@@ -1,0 +1,341 @@
+//! Port of `packages/omo-senpi/src/components/task/delegated-provider-gate.test.ts` and
+//! `packages/omo-senpi/src/components/task/index.test.ts` wiring assertions (`omo#10378`, `#16403`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use maho_ext_api::*;
+use maho_omo_task::{
+    component::TaskComponent,
+    delegated_provider_gate::register_delegated_provider_gate,
+    engine::{ComposeTaskEngineDeps, compose_task_engine},
+    process_sweep::SessionStartProcessSweepOptions,
+};
+use senpi_task::{
+    PROVIDER_REQUEST_REFUSED_ERROR,
+    manager::types::{ManagedRunner, ManagedRunnerResult, ManagedRunners, ManagedStartSpec},
+    store::StateDirConfig,
+    team::{liveness_ownership::TeamMemberOwnershipDeps, runtime_config::TeamTaskBounds},
+};
+use serde_json::{Value, json};
+
+use crate::support;
+
+struct SpawnedChildSession;
+
+impl ToolSessionManager for SpawnedChildSession {
+    fn session_id(&self) -> &str {
+        "child-session"
+    }
+
+    fn session_file(&self) -> Option<&Path> {
+        None
+    }
+}
+
+impl SessionManager for SpawnedChildSession {
+    fn is_spawned_child(&self) -> bool {
+        true
+    }
+
+    fn get_entries(&self) -> Vec<SessionEntry> {
+        vec![]
+    }
+
+    fn get_branch(&self) -> Vec<SessionEntry> {
+        vec![]
+    }
+
+    fn get_leaf_id(&self) -> Option<String> {
+        None
+    }
+
+    fn get_session_name(&self) -> Option<String> {
+        None
+    }
+}
+
+struct NeverStarts;
+
+impl ManagedRunner for NeverStarts {
+    fn start(&self, _: &ManagedStartSpec) -> ManagedRunnerResult {
+        panic!("wiring test must not start children")
+    }
+}
+
+#[derive(Default)]
+struct NoopActions;
+
+impl ExtensionActions for NoopActions {
+    fn send_message(
+        &self,
+        _: CustomMessage,
+        _: SendMessageOptions,
+    ) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+
+    fn send_user_message(
+        &self,
+        _: UserMessageContent,
+        _: SendUserMessageOptions,
+    ) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+
+    fn append_entry(&self, _: &str, _: Option<JsonValue>) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+
+    fn get_all_tools(&self) -> Result<Vec<ToolInfo>, ExtensionFailure> {
+        Ok(vec![])
+    }
+}
+
+fn model(provider: &str, id: &str) -> Model {
+    Model {
+        id: id.into(),
+        name: id.into(),
+        api: "openai-completions".into(),
+        provider: provider.into(),
+        base_url: "https://example.test".into(),
+        reasoning: false,
+        thinking_level_map: None,
+        prompt_cache: None,
+        supports_assistant_prefill: None,
+        input: vec![],
+        cost: Default::default(),
+        context_window: 1000,
+        max_tokens: 100,
+        sampling_params: None,
+        headers: None,
+        cache_retention: None,
+        upstream_model_id: None,
+        service_tier: None,
+        recover_text_tool_calls: None,
+        compat: None,
+        default_thinking_level: None,
+        input_limits: None,
+        deprecated: None,
+    }
+}
+
+fn child_context() -> ExtensionContext {
+    let mut ctx = support::context();
+    ctx.session_manager = Arc::new(SpawnedChildSession);
+    ctx
+}
+
+async fn request_outcome(
+    api: &ExtensionApi,
+    request_model: Option<Model>,
+    ctx: &ExtensionContext,
+) -> String {
+    let mut event = ExtensionEvent::BeforeProviderRequest {
+        payload: json!({}),
+        model: request_model,
+        headers: None,
+    };
+    let Some(handlers) = api
+        .registered
+        .handlers
+        .get(&EventKind::BeforeProviderRequest)
+    else {
+        return "sent".to_string();
+    };
+    for handler in handlers {
+        if let Err(error) = handler(&mut event, ctx).await {
+            let name = error.class.as_deref().unwrap_or("Error");
+            return format!("{name}: {}", error.message);
+        }
+    }
+    "sent".to_string()
+}
+
+fn build_engine(cwd: &Path, config: Value) -> maho_omo_task::engine::TaskEngine {
+    let runner = Arc::new(NeverStarts);
+    compose_task_engine(ComposeTaskEngineDeps {
+        cwd: cwd.to_path_buf(),
+        config,
+        runners: ManagedRunners {
+            in_process: runner.clone(),
+            process: runner,
+        },
+        actions: Arc::new(NoopActions),
+        coordinator: None,
+        resolve_registry: support::fake_resolve_registry(),
+        host_transport: None,
+    })
+}
+
+fn ownership(cwd: &Path) -> TeamMemberOwnershipDeps {
+    TeamMemberOwnershipDeps {
+        state_dir: StateDirConfig {
+            project_dir: cwd.to_path_buf(),
+            task_state_dir: None,
+        },
+        team_bounds: TeamTaskBounds {
+            max_members: 4,
+            max_parallel_members: 2,
+            max_wall_clock_minutes: 10,
+        },
+        load_runtime_state: None,
+    }
+}
+
+fn noop_sweep() -> SessionStartProcessSweepOptions {
+    SessionStartProcessSweepOptions {
+        env: BTreeMap::new(),
+        sweep: Arc::new(|| Ok(())),
+        info: Arc::new(|_| {}),
+        warn: Arc::new(|_| {}),
+    }
+}
+
+#[tokio::test]
+async fn given_a_spawned_child_when_the_allowlist_narrows_between_two_requests_then_the_next_request_is_refused()
+ {
+    let allowed = Arc::new(Mutex::new(vec![
+        "opencodex".to_string(),
+        "opengateway".to_string(),
+    ]));
+    let reader = Arc::clone(&allowed);
+    let mut api = support::api();
+    register_delegated_provider_gate(
+        &mut api,
+        Arc::new(
+            move || json!({ "task": { "allowedProviders": reader.lock().expect("allowed").clone() } }),
+        ),
+    );
+    let child = child_context();
+    let root = support::context();
+    let unlisted = model("opengateway", "glm-5.3");
+    let listed = model("opencodex", "glm-5.3");
+
+    assert_eq!(
+        request_outcome(&api, Some(unlisted.clone()), &child).await,
+        "sent"
+    );
+
+    *allowed.lock().expect("allowed") = vec!["opencodex".to_string()];
+    let refused = request_outcome(&api, Some(unlisted.clone()), &child).await;
+
+    assert!(
+        refused.starts_with(&format!("{PROVIDER_REQUEST_REFUSED_ERROR}: ")),
+        "{refused}"
+    );
+    assert!(refused.contains("task.allowedProviders"), "{refused}");
+    assert_eq!(request_outcome(&api, Some(listed), &child).await, "sent");
+    assert_eq!(request_outcome(&api, Some(unlisted), &root).await, "sent");
+}
+
+#[tokio::test]
+async fn given_a_dag_child_session_which_skips_the_task_engine_when_its_provider_request_goes_out_then_the_task_components_gate_still_refuses_it()
+ {
+    let root = tempfile::tempdir().expect("tempdir");
+    let engine = build_engine(
+        root.path(),
+        json!({ "task": { "allowedProviders": ["opencodex"] } }),
+    );
+    let mut api = support::api();
+    api.profile
+        .session_context
+        .insert("role".to_string(), "dag_child".to_string());
+    api.profile
+        .session_context
+        .insert("task_id".to_string(), "st_1".to_string());
+
+    let component = TaskComponent::register(
+        &mut api,
+        engine,
+        Default::default(),
+        ownership(root.path()),
+        false,
+    )
+    .expect("register");
+
+    assert!(component.is_none());
+    assert!(api.registered.tools.is_empty());
+    let child = child_context();
+    let refused = request_outcome(&api, Some(model("opengateway", "glm-5.3")), &child).await;
+    assert!(
+        refused.starts_with(&format!("{PROVIDER_REQUEST_REFUSED_ERROR}: ")),
+        "{refused}"
+    );
+    assert_eq!(
+        request_outcome(&api, Some(model("opencodex", "glm-5.3")), &child).await,
+        "sent"
+    );
+}
+
+#[tokio::test]
+async fn task_component_wiring_registers_allowlist_gate_for_member_disabled_and_full_boot() {
+    let root = tempfile::tempdir().expect("tempdir");
+
+    let mut member_api = support::api();
+    let member = TaskComponent::register_with_process_sweep(
+        &mut member_api,
+        build_engine(root.path(), json!({})),
+        Default::default(),
+        ownership(root.path()),
+        true,
+        noop_sweep(),
+    )
+    .expect("member register");
+    assert!(member.is_none());
+    assert!(member_api.registered.tools.is_empty());
+    assert!(member_api.registered.commands.is_empty());
+    assert!(member_api.registered.message_renderers.is_empty());
+    assert_eq!(
+        member_api
+            .registered
+            .handlers
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([EventKind::BeforeProviderRequest])
+    );
+
+    let mut disabled_api = support::api();
+    disabled_api.set_flag("omo-task", FlagValue::Boolean(false));
+    let disabled = TaskComponent::register_with_process_sweep(
+        &mut disabled_api,
+        build_engine(root.path(), json!({})),
+        Default::default(),
+        ownership(root.path()),
+        false,
+        noop_sweep(),
+    )
+    .expect("disabled register");
+    assert!(disabled.is_none());
+    assert!(disabled_api.registered.tools.is_empty());
+    assert!(disabled_api.registered.message_renderers.is_empty());
+    assert_eq!(
+        disabled_api
+            .registered
+            .handlers
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([EventKind::BeforeProviderRequest, EventKind::SessionStart])
+    );
+
+    let mut full_api = support::api();
+    let full = TaskComponent::register(
+        &mut full_api,
+        build_engine(root.path(), json!({})),
+        Default::default(),
+        ownership(root.path()),
+        false,
+    )
+    .expect("full register")
+    .expect("full component");
+    assert!(
+        full_api
+            .registered
+            .handlers
+            .contains_key(&EventKind::BeforeProviderRequest)
+    );
+    full.dispose();
+}
