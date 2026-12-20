@@ -1060,8 +1060,22 @@ async fn awaits_response_hook_before_devin_frames_and_stops_on_hook_error_or_can
         options.request.api_key = Some("session-async-hook".into());
         options.request.fetch = Some(reqwest::Client::new());
         options.request.signal = Some(controller.signal());
-        options.request.async_on_payload = Some(Arc::new(|_, _, _| {
-            Box::pin(async { panic!("Devin source has no payload hook") })
+        let payload_seen = Arc::new(Mutex::new(Vec::new()));
+        options.request.async_on_payload = Some(Arc::new({
+            let payload_seen = payload_seen.clone();
+            move |payload, model, _| {
+                let payload_seen = payload_seen.clone();
+                Box::pin(async move {
+                    payload_seen.lock().expect("payload seen").push((
+                        model.id,
+                        payload["chatModelUid"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    ));
+                    Ok(None)
+                })
+            }
         }));
         options.request.async_on_response = Some(Arc::new({
             let release = release.clone();
@@ -1083,6 +1097,10 @@ async fn awaits_response_hook_before_devin_frames_and_stops_on_hook_error_or_can
                 .await
                 .expect("response timeout"),
             Some(())
+        );
+        assert_eq!(
+            *payload_seen.lock().expect("payload seen"),
+            [("swe-1-6".to_owned(), "swe-1-6".to_owned())]
         );
         let before_hook_release = stream.queue();
         assert_eq!(before_hook_release.len(), 1);
@@ -1129,6 +1147,79 @@ async fn awaits_response_hook_before_devin_frames_and_stops_on_hook_error_or_can
                 .is_cancelled()
         );
     }
+}
+
+#[tokio::test]
+async fn awaits_payload_hook_before_sending_devin_chat_and_stops_on_refusal() {
+    let chat: ChatHandler = Arc::new(|_, _| ChatReply {
+        status: 200,
+        content_type: "application/connect+proto",
+        body: frame(GetChatMessageResponse {
+            delta_text: "must not send".into(),
+            ..Default::default()
+        }),
+        keep_open: false,
+        abort: None,
+    });
+    let mut edge = serve_edge(EdgeOptions::default(), chat).await;
+    let seen_models = Arc::new(Mutex::new(Vec::new()));
+    let mut options = StreamOptions::default();
+    options.request.api_key = Some("session-payload-refusal".into());
+    options.request.fetch = Some(reqwest::Client::new());
+    options.request.async_on_payload = Some(Arc::new({
+        let seen_models = seen_models.clone();
+        move |payload, model, _| {
+            let seen_models = seen_models.clone();
+            Box::pin(async move {
+                seen_models.lock().expect("seen models").push((
+                    model.provider,
+                    model.id,
+                    payload["chatModelUid"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                ));
+                Err("devin-provider-refused".into())
+            })
+        }
+    }));
+    let stream =
+        maho_ai::api::devin_agent::stream(&model(&edge.base_url), &context(), Some(options));
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), stream.result())
+        .await
+        .expect("result timeout")
+        .expect("result");
+    assert_eq!(result.stop_reason, MessageStopReason::Error);
+    assert_eq!(
+        result.error_message.as_deref(),
+        Some("devin-provider-refused")
+    );
+    assert!(result.content.is_empty());
+    assert_eq!(
+        *seen_models.lock().expect("seen models"),
+        [(
+            "devin".to_owned(),
+            "swe-1-6".to_owned(),
+            "swe-1-6".to_owned()
+        )]
+    );
+    let paths: Vec<String> = edge
+        .seen
+        .seen
+        .lock()
+        .expect("seen")
+        .iter()
+        .map(|(path, _, _)| path.clone())
+        .collect();
+    assert_eq!(paths, [DEVIN_USER_JWT_PATH]);
+    edge.shutdown.abort();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), &mut edge.shutdown)
+            .await
+            .expect("cleanup timeout")
+            .expect_err("server aborted")
+            .is_cancelled()
+    );
 }
 
 #[tokio::test]
