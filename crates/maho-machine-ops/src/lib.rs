@@ -11,7 +11,7 @@
 //!
 //! Module layout follows senpi, one module per TypeScript file: [`errors`], [`limits`], [`types`], [`local`],
 //! [`policy::filesystem`], [`policy::gate`], [`files::bounded_realpath`], [`files::realpath_without_open`],
-//! [`files::glob`], [`files::grep`], [`files::local_files`], [`files::path_lock`] (the core of
+//! [`files::filesystem_answer`], [`files::glob`], [`files::grep`], [`files::local_files`], [`files::path_lock`] (the core of
 //! `files/mutation-queue.ts`) and [`real_path`] (the confinement of `rpc-machine-op/real-path.ts`).
 //! [`cancel`] and [`node_path`] replace `AbortSignal` and `node:path`.
 //!
@@ -54,6 +54,10 @@ pub use files::automount_trigger::{
 pub use files::bounded_realpath::{
     RESOLUTION_DEADLINE, RESOLUTION_DEADLINE_MS, ResolutionTimedOut,
     fold_path_for_case_insensitive_filesystem, is_missing_path_error, with_resolution_deadline,
+};
+pub use files::filesystem_answer::{
+    FILESYSTEM_ANSWER_DEADLINE_MS, FilesystemNotAnsweringError, filesystem_answer,
+    filesystem_answer_ms, lookup_answered, open_answered,
 };
 pub use files::glob::glob_to_regex;
 pub use files::identity_access::{

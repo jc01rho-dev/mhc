@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io;
+use std::path::PathBuf;
 
 /// The code carried by every error an operation raises or classifies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -46,6 +47,10 @@ impl fmt::Display for OpErrorCode {
 pub struct MachineOpError {
     pub code: OpErrorCode,
     pub message: String,
+    /// The path whose lookup the filesystem left unanswered past its deadline (senpi#6736). `Some` marks a
+    /// [`crate::files::filesystem_answer::FilesystemNotAnsweringError`]; a caller that must not read it as an
+    /// absence branches on [`MachineOpError::is_filesystem_not_answering`].
+    pub unanswered_path: Option<PathBuf>,
 }
 
 impl MachineOpError {
@@ -53,7 +58,13 @@ impl MachineOpError {
         Self {
             code,
             message: message.into(),
+            unanswered_path: None,
         }
+    }
+
+    /// Whether the filesystem held a lookup past its answer deadline instead of answering it.
+    pub fn is_filesystem_not_answering(&self) -> bool {
+        self.unanswered_path.is_some()
     }
 
     /// The error of an operation whose [`crate::CancellationToken`] was cancelled.
@@ -80,6 +91,7 @@ impl From<io::Error> for MachineOpError {
         Self {
             code: io_error_code(&error),
             message: error.to_string(),
+            unanswered_path: None,
         }
     }
 }
