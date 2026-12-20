@@ -3,6 +3,7 @@
 //! Upstream counterpart: `thread/control/local-control.ts`. Every method is one engine record on the session's
 //! command channel (`host_view::SessionCommandPort`), read with the same frame rules the live surface applies.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
@@ -14,7 +15,12 @@ use crate::thread::contracts_results::{ThreadResultSummary, thread_link};
 use crate::thread::contracts_state::{ThreadModel, ThreadState};
 use crate::thread::host_view::{SessionCommandPort, ThreadHostSession};
 use crate::thread::live_surface::data_record;
+use crate::thread::local_entry_page::{LocalEntryPageOutcome, local_entry_page};
+use crate::thread::local_read_failure::{
+    large_transcript, local_read_failure_from_transport, transcript_too_large,
+};
 use crate::thread::model_match::ModelChoice;
+use crate::thread::paged_reader::EntryRead;
 use crate::thread::thread_row::live_row;
 use crate::thread::thread_state::thread_state;
 use crate::thread::types::GatewayEndpointKind;
@@ -29,6 +35,7 @@ use super::port::{
 
 const THINKING_LEVEL_UNSUPPORTED: &str = "thinking_level_unsupported:";
 const ARCHIVE_UNSUPPORTED: &str = "unsupported:set_session_archived";
+const GET_ENTRIES_UNSUPPORTED: &str = "unsupported:get_entries";
 
 /// One record on the session's endpoint, answered with its reply data.
 async fn command(
@@ -297,10 +304,65 @@ impl SessionControl for LocalControl {
         })
     }
 
-    fn get_messages(&self) -> BoxFuture<ControlResult<Vec<Value>>> {
+    fn read_entry_page(&self, read: EntryRead) -> BoxFuture<ControlResult<LocalEntryPageOutcome>> {
         let (port, session_id) = self.routed();
         Box::pin(async move {
-            let data = command(port, "get_messages", session_id, Map::new()).await?;
+            let outcome = local_entry_page(
+                |mut request| {
+                    let port = Arc::clone(&port);
+                    let session_id = session_id.clone();
+                    async move {
+                        if let Some(object) = request.as_object_mut() {
+                            object.insert("type".into(), json!("get_entries"));
+                            object.insert("sessionId".into(), json!(session_id));
+                        }
+                        let frame = port.send(request).await?;
+                        let data = data_record(&frame, "get_entries")?;
+                        Ok(Value::Object(data))
+                    }
+                },
+                &read,
+            )
+            .await;
+            match outcome {
+                Ok(page) => Ok(page),
+                Err(msg) if msg == GET_ENTRIES_UNSUPPORTED => {
+                    Ok(LocalEntryPageOutcome::Unsupported)
+                }
+                Err(msg)
+                    if msg.starts_with("unsupported:")
+                        || msg.starts_with("device_unavailable:") =>
+                {
+                    Err(ControlError::Transport(msg))
+                }
+                Err(msg) => Err(ControlError::Refused(Box::new(
+                    local_read_failure_from_transport(&msg),
+                ))),
+            }
+        })
+    }
+
+    fn get_messages(&self) -> BoxFuture<ControlResult<Vec<Value>>> {
+        let session_path = self.session.session_path.clone();
+        let (port, session_id) = self.routed();
+        Box::pin(async move {
+            match large_transcript(session_path.as_deref().map(Path::new)) {
+                Ok(true) => return Err(ControlError::Refused(Box::new(transcript_too_large()))),
+                Ok(false) => {}
+                Err(io_err) => return Err(ControlError::Transport(io_err.to_string())),
+            }
+            let data = match command(port, "get_messages", session_id, Map::new()).await {
+                Ok(data) => data,
+                Err(ControlError::Transport(msg))
+                    if !msg.starts_with("unsupported:")
+                        && !msg.starts_with("device_unavailable:") =>
+                {
+                    return Err(ControlError::Refused(Box::new(
+                        local_read_failure_from_transport(&msg),
+                    )));
+                }
+                Err(error) => return Err(error),
+            };
             Ok(data
                 .get("messages")
                 .and_then(Value::as_array)
@@ -499,5 +561,148 @@ mod tests {
         let port = ScriptedPort::new(vec![Ok(json!({ "success": true, "data": {} }))]);
         let control = control_for(GatewayEndpointKind::RpcHost, port);
         assert_eq!(block_on(control.get_permission_preset()), Ok(None));
+    }
+
+    #[test]
+    fn read_entry_page_fetches_get_entries_and_maps_outcomes() {
+        use crate::thread::paged_reader::EntryPageOutcome;
+
+        let port = ScriptedPort::new(vec![Ok(json!({
+            "success": true,
+            "data": {
+                "entries": [{
+                    "id": "e1",
+                    "type": "message",
+                    "message": { "role": "user", "content": "hello" }
+                }],
+                "leafId": "e1",
+                "hasMore": false
+            }
+        }))]);
+        let control = control_for(GatewayEndpointKind::RpcHost, port.clone());
+        let outcome = block_on(control.read_entry_page(EntryRead::default())).expect("page");
+        let LocalEntryPageOutcome::Page(EntryPageOutcome::Ok {
+            messages,
+            truncated,
+            next_cursor,
+        }) = outcome
+        else {
+            panic!("expected paged entries");
+        };
+        assert_eq!(messages.len(), 1);
+        assert!(!truncated);
+        assert_eq!(next_cursor, None);
+        let sent = port.sent.lock().expect("sent");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["type"], "get_entries");
+        assert_eq!(sent[0]["sessionId"], "tui-1");
+        assert_eq!(sent[0]["tail"], 256);
+        assert_eq!(sent[0]["maxBytes"], 524_288);
+
+        let unsupported_port = ScriptedPort::new(vec![
+            Ok(
+                json!({ "success": false, "errorCode": "unknown_command", "error": "Unknown command: get_entries" }),
+            ),
+            Err("unsupported:get_entries".into()),
+        ]);
+        let unsupported_control = control_for(GatewayEndpointKind::RpcHost, unsupported_port);
+        assert_eq!(
+            block_on(unsupported_control.read_entry_page(EntryRead::default())),
+            Ok(LocalEntryPageOutcome::Unsupported)
+        );
+        assert_eq!(
+            block_on(unsupported_control.read_entry_page(EntryRead::default())),
+            Ok(LocalEntryPageOutcome::Unsupported)
+        );
+
+        let refused_port = ScriptedPort::new(vec![
+            Ok(
+                json!({ "success": false, "errorCode": "host_busy", "error": "private diagnostic" }),
+            ),
+            Err("device_unavailable:/run/rpc.sock".into()),
+        ]);
+        let refused_control = control_for(GatewayEndpointKind::RpcHost, refused_port);
+        let busy = block_on(refused_control.read_entry_page(EntryRead::default()))
+            .expect_err("host_busy refusal");
+        let failure = busy.refusal().expect("typed refusal");
+        assert_eq!(failure.code.as_str(), "overloaded");
+        assert_eq!(
+            failure.details.as_ref().and_then(|d| d.get("reason")),
+            Some(&json!("host_busy"))
+        );
+        assert!(!failure.message.contains("private diagnostic"));
+
+        let unavailable = block_on(refused_control.read_entry_page(EntryRead::default()))
+            .expect_err("device_unavailable transport");
+        assert_eq!(
+            unavailable,
+            ControlError::Transport("device_unavailable:/run/rpc.sock".into())
+        );
+    }
+
+    #[test]
+    fn get_messages_guards_large_transcripts_and_maps_refusals() {
+        use crate::thread::local_read_failure::MAX_TRANSCRIPT_BYTES;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let large_path = dir.path().join("large.jsonl");
+        let file = std::fs::File::create(&large_path).expect("create large");
+        file.set_len(MAX_TRANSCRIPT_BYTES + 1).expect("set len");
+
+        let port = ScriptedPort::new(Vec::new());
+        let session = ThreadHostSession::from_listing(
+            &json!({
+                "sessionId": "rpc-1",
+                "durableSessionId": "dur-large",
+                "sessionPath": large_path.to_string_lossy(),
+                "cwd": "/work",
+            }),
+            "/run/rpc.sock",
+            GatewayEndpointKind::RpcHost,
+            &[],
+        )
+        .expect("session");
+        let control = LocalControl::new(
+            port.clone(),
+            session,
+            "large".into(),
+            Vec::new(),
+            None,
+            "2026-11-20T00:00:00Z".into(),
+        );
+        let refused = block_on(control.get_messages()).expect_err("refuse large transcript");
+        let failure = refused.refusal().expect("refusal");
+        assert_eq!(failure.code.as_str(), "message_too_large");
+        assert_eq!(
+            failure.details.as_ref().and_then(|d| d.get("reason")),
+            Some(&json!("transcript_too_large"))
+        );
+        assert!(port.sent.lock().expect("sent").is_empty());
+
+        let error_port = ScriptedPort::new(vec![
+            Ok(
+                json!({ "success": false, "errorCode": "host_busy", "error": "private diagnostic" }),
+            ),
+            Err("device_unavailable:/run/rpc.sock".into()),
+            Err("unsupported:get_messages".into()),
+        ]);
+        let error_control = control_for(GatewayEndpointKind::RpcHost, error_port);
+        let busy = block_on(error_control.get_messages()).expect_err("host_busy");
+        let failure = busy.refusal().expect("busy refusal");
+        assert_eq!(failure.code.as_str(), "overloaded");
+        assert_eq!(
+            failure.details.as_ref().and_then(|d| d.get("reason")),
+            Some(&json!("host_busy"))
+        );
+        assert_eq!(
+            block_on(error_control.get_messages()),
+            Err(ControlError::Transport(
+                "device_unavailable:/run/rpc.sock".into()
+            ))
+        );
+        assert_eq!(
+            block_on(error_control.get_messages()),
+            Err(ControlError::Transport("unsupported:get_messages".into()))
+        );
     }
 }
