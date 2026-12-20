@@ -16,16 +16,16 @@ scalar into a JSON-quoted YAML string so Codex/OpenCode frontmatter parsing rema
 deterministic; the description text itself is unchanged. The `Pinned upstream commit` line
 in each section below records the exact submodule commit that the materialization reads.
 
-Sections 6 and 7 are the exception: the files they cover are committed to this repository,
+Sections 5 and 6 are the exception: the files they cover are committed to this repository,
 and their text and code are written afresh for this project rather than copied from the
 upstream.
 
 ---
 
-## 1. Open Design (brand design-system DESIGN.md references)
+## 1. Open Design (brand and style design-system DESIGN.md references)
 
-The brand design-system reference files under `frontend/references/design/<brand>.md`
-(Apple, Stripe, Linear, Nike, BMW, Airbnb, Bugatti, Tesla, and the other named brands)
+The brand and style design-system reference files under `frontend/references/design/<brand>.md`
+(Apple, Stripe, Linear, Nike, BMW, Airbnb, Bugatti, Tesla, and the other named systems)
 are path-mapped verbatim copies of the `design-systems/<brand>/DESIGN.md` files from the
 Open Design project. They are not committed here; the build materializes them from the
 pinned submodule under `packages/shared-skills/upstreams/open-design` into
@@ -33,7 +33,7 @@ pinned submodule under `packages/shared-skills/upstreams/open-design` into
 directory name, e.g. `linear.app` -> `linear-app`).
 
 - Source: https://github.com/nexu-io/open-design
-- Pinned upstream commit: 6afe7eae156bfa29251a51fd0636649c257f7444
+- Pinned upstream commit: cf58d3857424853f2307c92566c48cdd314c2c12
 - Copyright 2026 Open Design contributors
 - Licensed under the Apache License, Version 2.0 (the "License"); you may not use these
   files except in compliance with the License. You may obtain a copy of the License at:
@@ -63,24 +63,19 @@ directory name, e.g. `linear.app` -> `linear-app`).
 
 ---
 
-## 2. taste-skill (Leonxlnx) — taste and image-generation skills
+## 2. taste-skill (Leonxlnx) — taste design and copywriting skills
 
-The taste-skill files and image-generation skills under `frontend/references/design/`
-(`taste-skill.md`, `gpt-tasteskill.md`, `minimalist-skill.md`, `brutalist-skill.md`,
-`soft-skill.md`, `redesign-skill.md`, `image-to-code-skill.md`, `output-skill.md`,
-`stitch-skill.md`, `imagegen-frontend-web.md`, `imagegen-frontend-mobile.md`,
-`imagegen-brandkit.md`) are path-mapped copies of the per-skill `SKILL.md` files from the
-taste-skill project (each `skills/<name>/SKILL.md` is renamed to
-`references/design/<name>.md`; `imagegen-brandkit.md` maps from `skills/brandkit/SKILL.md`).
-`stitch-design-example.md` is a path-mapped verbatim copy of `skills/stitch-skill/DESIGN.md`,
-the worked example of the design-system document that the stitch skill exports.
+The taste-skill files under `frontend/references/design/` (`taste-skill.md` and
+`taste-copywriting.md`) are path-mapped copies of the per-skill `SKILL.md` files from the
+taste-skill project (`skills/taste-skill/SKILL.md` -> `references/design/taste-skill.md`,
+`skills/taste-copywriting/SKILL.md` -> `references/design/taste-copywriting.md`).
 They are not committed here; the build materializes them from the pinned submodule under
 `packages/shared-skills/upstreams/taste-skill`. Only the allowed frontmatter description
 quoting normalization described above may alter these materialized `SKILL.md` files.
 
 - Source: https://github.com/Leonxlnx/taste-skill
 - Official site: https://www.tasteskill.dev/
-- Pinned upstream commit: b17742737e796305d829b3ad39eda3add0d79060
+- Pinned upstream commit: bada7b70eb0c0f0d59ebfeac5c3022d54646b0eb
 
 ```
 MIT License
@@ -108,49 +103,7 @@ SOFTWARE.
 
 ---
 
-## 3. UI/UX Pro Max — Design Intelligence Skill (Next Level Builder) — ui-ux-db
-
-The search engine and dataset under `frontend/references/ui-ux-db/` (`scripts/core.py`,
-`scripts/search.py`, `scripts/design_system.py`, `README.md`, and the `data/*.csv`
-knowledge base) are path-mapped verbatim copies from the UI/UX Pro Max skill. They are not
-committed here; the build materializes them from the pinned submodule under
-`packages/shared-skills/upstreams/ui-ux-pro-max`:
-`scripts/*.py` from `src/ui-ux-pro-max/scripts/`, `data/*.csv` from
-`src/ui-ux-pro-max/data/` (`data/web-interface.csv` maps from the upstream
-`data/app-interface.csv`), and `README.md` from `.claude/skills/ui-ux-pro-max/SKILL.md`.
-
-- Source: https://github.com/nextlevelbuilder/ui-ux-pro-max-skill
-- Pinned upstream commit: f32d6a61cdf0bfd57404c45854583fd19ff95088
-- "UI/UX Pro Max" is the upstream project's branding; no trademark rights are granted by
-  the MIT license, and this distribution does not claim that name as its own.
-
-```
-MIT License
-
-Copyright (c) 2024 Next Level Builder
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-
----
-
-## 4. designpowers (Owl-Listener) — design operating-layer references
+## 3. designpowers (Owl-Listener) — design operating-layer references
 
 The designpowers reference corpus under `frontend/references/designpowers/vendor/` is
 path-mapped from the designpowers project. It is not committed here; the build
@@ -164,7 +117,7 @@ exclusion list. Only the allowed frontmatter description quoting normalization d
 above may alter these materialized `reference.md` files.
 
 - Source: https://github.com/Owl-Listener/designpowers
-- Pinned upstream commit: cb00757da9d554591fa78d27aa1854d60a05c4f7
+- Pinned upstream commit: 3870170c68db654261d5d0aaafe9f18e1d68c149
 
 ```
 MIT License
@@ -192,12 +145,13 @@ SOFTWARE.
 
 ---
 
-## 5. Project-original files
+## 4. Project-original files
 
-`frontend/SKILL.md` (apart from three rules credited in section 6: the browser-drawn
+`frontend/SKILL.md` (apart from three rules credited in section 5: the browser-drawn
 surface rule, the type-and-spacing floor, and the generated-scaffold rule),
 `frontend/references/design/README.md`, `_INDEX.md`, `aside.md`, `grounding.md`,
-`design-system-architecture.md`, `react-dev-tooling-skill.md`,
+`design-system-architecture.md`, `dribbble.md`, `layout-skill.md`,
+`print-paged-media.md`, `react-dev-tooling-skill.md`, `stylegallery.md`,
 `frontend/references/perfection/README.md`, `react-perf-tooling.md`, and
 `frontend/scripts/perfection/lighthouse-audit.py` are original to this project and require
 no third-party attribution. The perfection docs and script only invoke third-party tools
@@ -209,6 +163,12 @@ capture evidence and a local reconnaissance run following the MIT-licensed
 `JCodesMore/ai-website-cloner-template` workflow; it is not copied from Aside or from the
 template. Aside names, trademarks, product text, and visual assets remain the property of
 their respective owners and are referenced only for descriptive design-analysis purposes.
+
+`frontend/references/design/dribbble.md` is a project-original operating guide for
+visual-direction and craft research on Dribbble (dribbble.com); no Dribbble source,
+documentation text, or shot artwork is vendored. Dribbble names and shot assets remain
+the property of their respective owners, and the guide grants no license to copy, ship,
+or commit reference imagery harvested through it.
 
 `frontend/references/design/lazyweb.md` is a project-original, curl-only operating guide
 for the Lazyweb (lazyweb.com) design-research API, written from live endpoint verification;
@@ -246,15 +206,15 @@ robots.txt disallows AI agents), skiper-ui.com (its terms forbid copying site ma
 originkit.dev (partnership licence). All catalog names remain the property of their owners.
 
 `frontend/references/design/clone-from-url.md` is a project-original runtime-extraction
-workflow guide. Its browser + `getComputedStyle` clone approach follows the same
-MIT-licensed `JCodesMore/ai-website-cloner-template` clone-website workflow that `aside.md`
-cites; no source from that template is copied. It carries no third-party attribution beyond
-that lineage note, and it grants no license to copy any target site's trademarks, brand
-assets, or proprietary copy.
+workflow guide. Its browser + `getComputedStyle` clone approach and rule-based multi-viewport/state
+fidelity guidance follow the MIT-licensed `JCodesMore/ai-website-cloner-template` (synced through
+v0.6.1 / v0.6.2) clone-website workflow that `aside.md` cites; no source from that template is
+copied. It carries no third-party attribution beyond that lineage note, and it grants no license
+to copy any target site's trademarks, brand assets, or proprietary copy.
 
 ---
 
-## 6. Impeccable (Paul Bakaus) - craft-floor rules
+## 5. Impeccable (Paul Bakaus) - craft-floor rules
 
 The craft floor in this skill (the minimum finish for browser-drawn surfaces, the type and
 spacing thresholds, and the generated-scaffold patterns) builds on Impeccable's
@@ -263,7 +223,7 @@ repository and every sentence in them was written for this project.
 
 - Source: https://github.com/pbakaus/impeccable
 - Upstream file: `skill/reference/craft-floor.md`
-- Pinned upstream commit: 5e745ace7e151feb2a93d360d0281fe39448b857
+- Pinned upstream commit: e27f603ee6259fd7a7bc1429b9006a1bb3f16bca
 - Copyright 2025 Paul Bakaus
 - Licence: Apache-2.0. The covered material may be used only under the terms of that
   licence, and it is provided without warranties or conditions of any kind, express or
@@ -273,7 +233,7 @@ repository and every sentence in them was written for this project.
 Covered here:
 
 - `frontend/references/perfection/craft-floor.md`;
-- the three `frontend/SKILL.md` rules named in section 5;
+- the three `frontend/SKILL.md` rules named in section 4;
 - the `visual-qa/SKILL.md` checklist items A3 (its line-length part), A13, B8, E7, F8 and
   F9.
 
@@ -296,12 +256,12 @@ Covered here:
 
 ---
 
-## 7. Detect SDK - Impeccable detector and StyleGallery reflow
+## 6. Detect SDK - Impeccable detector and StyleGallery reflow
 
 ### Impeccable detector
 
-Same upstream, commit and licence as section 6 (https://github.com/pbakaus/impeccable,
-commit 5e745ace7e151feb2a93d360d0281fe39448b857, Copyright 2025 Paul Bakaus, Apache-2.0,
+Same upstream, commit and licence as section 5 (https://github.com/pbakaus/impeccable,
+commit e27f603ee6259fd7a7bc1429b9006a1bb3f16bca, Copyright 2025 Paul Bakaus, Apache-2.0,
 full text in `LICENSE-Apache-2.0.txt`).
 
 Covered here:
@@ -312,7 +272,8 @@ Covered here:
   `detect-source-parity.ts` and `detect-parity-oracle.ts`.
 
 The SDK is a TypeScript reimplementation of the rule logic found in the upstream
-`crates/core`, `crates/detect` and `crates/foundation/src/registry.rs`. No Rust or
+`crates/core`, `crates/detect`, `crates/browser/src/hover_shift.rs` and
+`crates/foundation/src/registry.rs`, including `hover-layout-shift`. No Rust or
 JavaScript source was copied. So that findings stay comparable with the upstream detector,
 this project reuses its waiver attribute `data-impeccable-ignore`, its rule ids, its
 thresholds and its exemptions; the unit tests are modelled on the upstream fixtures.
@@ -322,12 +283,15 @@ that build is copied into this project.
 
 **Changes (Apache-2.0 §4(b)).**
 
-- A new TypeScript engine that runs over a snapshot captured in the browser, in place of
-  the upstream Rust + WASM engine.
+- A new TypeScript engine that runs over a browser-captured page snapshot and source-text
+  pass, in place of the upstream Rust + WASM engine.
 - Every rule description and fix hint is rewritten.
 - `low-contrast` is raised to an error.
 - `allowFonts`, `allowEasings` and the design tokens are configuration values, not files.
 - A project waiver attribute, `data-detect-ignore`, works alongside the upstream one.
+- `hover-layout-shift` inspects rendered stylesheet `:hover`/`:focus`/`:focus-visible` rules
+  and state utilities against rest-state computed styles (and in source text) without
+  requiring CDP pseudo-state forcing.
 - Not ported: telemetry, the hosted design-direction service, the edit hook, live mode, and
   the browser extension.
 
@@ -340,7 +304,7 @@ reported. The idea comes from StyleGallery's `tests/pattern-runtime.spec.mjs` an
 layout-verification matrix; no StyleGallery code is copied.
 
 - Source: https://github.com/changeroa/StyleGallery
-- Pinned upstream commit: 0bf928f6269b1cb6cf24f04e0bf28a8ce2bbc0ff
+- Pinned upstream commit: 6359054ded8f23bc5c0c12c512ec970e410dd36a
 - Licences: code under MIT, documentation under CC BY 4.0.
 
 ```

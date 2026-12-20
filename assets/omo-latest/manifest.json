@@ -213,8 +213,8 @@
     "browser": [
       {
         "path": "ATTRIBUTION.md",
-        "bytes": 2171,
-        "sha256": "d0ef32bf464a011718b50d60292d9e216d6f15523bf9fd9ad0cda2a1746ceb2d",
+        "bytes": 2356,
+        "sha256": "ba9d30e79bb4b2e49a22fcad00847effb9750e9c9ea6662dddd69320a56c2ef2",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/browser/ATTRIBUTION.md"
       },
       {
@@ -231,14 +231,14 @@
       },
       {
         "path": "references/commands.md",
-        "bytes": 14907,
-        "sha256": "2f887606b012e4adbd04a58bc92b4eb14467edd14f2f380aa3573ca6f040a69f",
+        "bytes": 15522,
+        "sha256": "9627b3f858ae39ac4b2d3ae174e2aab5da07976bdc2f6e1a132bdf6320899265",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/browser/references/commands.md"
       },
       {
         "path": "references/install.md",
-        "bytes": 7715,
-        "sha256": "7c33e7876c17abe8217c6c5ecc7c6a4af23ec20766930a715d74f9062d850104",
+        "bytes": 8588,
+        "sha256": "e60333d3bff5b9b47d98eaebf06c7c2356d68d0a7ef05eb793312de65c13a8cf",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/browser/references/install.md"
       },
       {
@@ -729,8 +729,8 @@
     "frontend": [
       {
         "path": "ATTRIBUTION.md",
-        "bytes": 20891,
-        "sha256": "26c24f5a899671f46383809ed8b18df8287cf0b8afdababac66415d1c137fbdd",
+        "bytes": 19262,
+        "sha256": "510c882d26800e88ed95024e9844f2f3da44bc53905e636b2faa33f69b0a90fe",
         "source": "mhc clean-room (base lazycodex@e809c369 MIT where present): skills/frontend/ATTRIBUTION.md"
       },
       {
@@ -747,21 +747,27 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 33739,
-        "sha256": "b7777ffeca2302f7c45d98c5ef92262b4f971a308b792d40b7d9c9e71db8131a",
+        "bytes": 37519,
+        "sha256": "9536f73bd831fbc540b96934199e9d9e30ae6e09bb39acd29888381213ef89b3",
         "source": "mhc clean-room (base lazycodex@e809c369 MIT where present): skills/frontend/SKILL.md"
       },
       {
         "path": "references/design/README.md",
-        "bytes": 24772,
-        "sha256": "7bd40090ba8f4292ad3910a5a0969c8728608db854fd383566c3d7d70b1b5d20",
+        "bytes": 21725,
+        "sha256": "25cf1f2cf8da32270aa1783b6f3740e86bd635bb2d0a9a449cff045b24524101",
         "source": "mhc clean-room (base lazycodex@e809c369 MIT where present): skills/frontend/references/design/README.md"
       },
       {
         "path": "references/design/_INDEX.md",
-        "bytes": 17811,
-        "sha256": "d9bc7398dbe00eb7aec876321319d6ffbf3a2a57754bdca1e8336aa915453600",
+        "bytes": 25077,
+        "sha256": "1a1eb28510c6840181477114dd2ed3cb70013ca87ce79fa4a16354bd414ca741",
         "source": "lazycodex@e809c369:plugins/omo/skills/frontend/references/design/_INDEX.md (MIT)"
+      },
+      {
+        "path": "references/design/agentic.md",
+        "bytes": 3056,
+        "sha256": "ce14e4eeab155ae072d31859a3a1867cc793ec2a725d0a5826ceaf417e919309",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/agentic.md (MIT)"
       },
       {
         "path": "references/design/airbnb.md",
@@ -777,9 +783,15 @@
       },
       {
         "path": "references/design/ambience-skill.md",
-        "bytes": 18383,
-        "sha256": "2fce271aa5c5cc6b0467131cdea1104333ba5b595847054b973c956037b66546",
+        "bytes": 18386,
+        "sha256": "437c3b845b50b6beeaf835f76554b849e6f57dae857bc2fa24d00e27f4936407",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/ambience-skill.md"
+      },
+      {
+        "path": "references/design/ant.md",
+        "bytes": 3104,
+        "sha256": "c41abccc721cf0eb6f2a0bf2e9282be3bcbdaf649adc1320b86f8df9721a0aa0",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/ant.md (MIT)"
       },
       {
         "path": "references/design/apple.md",
@@ -788,10 +800,40 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/apple.md"
       },
       {
+        "path": "references/design/application.md",
+        "bytes": 3132,
+        "sha256": "129690c16ee13cc430e7fd4bbc310078ca058269990f800f7142f9c5c7628ed8",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/application.md (MIT)"
+      },
+      {
+        "path": "references/design/arc.md",
+        "bytes": 7260,
+        "sha256": "f1bb6983a6fb68dc9351edbf77c83c4ee05f74a84f9ef5d3af348205b3475e92",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/arc.md (MIT)"
+      },
+      {
+        "path": "references/design/artistic.md",
+        "bytes": 3066,
+        "sha256": "93e7d039b0465848ca0c00ca0546552ad9c6c70bbb3f991e18a9303d7844f8fa",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/artistic.md (MIT)"
+      },
+      {
         "path": "references/design/aside.md",
         "bytes": 12839,
         "sha256": "ff0ef98efa7e1d055914e18a5903d42b84684cfb241ab58b064eeab076226add",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/aside.md"
+      },
+      {
+        "path": "references/design/atelier-zero.md",
+        "bytes": 13691,
+        "sha256": "c6c4020ad2d7739ec2401ba73a7049f05fcb8af0486e3fd4cbb7941a3198186c",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/atelier-zero.md (MIT)"
+      },
+      {
+        "path": "references/design/bento.md",
+        "bytes": 3089,
+        "sha256": "ee9bf8da9e4f7615e22d4417a39540891b9312ce63b318ce480dfb6441ca8f59",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/bento.md (MIT)"
       },
       {
         "path": "references/design/binance.md",
@@ -800,16 +842,28 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/binance.md"
       },
       {
+        "path": "references/design/bmw-m.md",
+        "bytes": 25104,
+        "sha256": "0e89c34f2a24ad5fe2413dfbe970c31b55d53c04bd9e90134acb315b545377ce",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/bmw-m.md (MIT)"
+      },
+      {
         "path": "references/design/bmw.md",
         "bytes": 9915,
         "sha256": "f04fb9e29769c567674bfbba43bebaa01760f303d5bd544770dd80bdf7e807fb",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/bmw.md"
       },
       {
-        "path": "references/design/brutalist-skill.md",
-        "bytes": 8456,
-        "sha256": "fffbaac8597f07679e9d87145533567658aedba3b5eca6f16a7075a333048caa",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/brutalist-skill.md"
+        "path": "references/design/bold.md",
+        "bytes": 3003,
+        "sha256": "91ccb39dbfdf2388d28c4dad2a8b88bf4340a98c0e72dd2a829d26507ecc1f8c",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/bold.md (MIT)"
+      },
+      {
+        "path": "references/design/brutalism.md",
+        "bytes": 3113,
+        "sha256": "c0abb32cad80011f3001bd9645f2a2478f52ddcd9928a4624767148f786c818a",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/brutalism.md (MIT)"
       },
       {
         "path": "references/design/bugatti.md",
@@ -818,10 +872,28 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/bugatti.md"
       },
       {
+        "path": "references/design/cafe.md",
+        "bytes": 3068,
+        "sha256": "e26e9bf3a43cf547a985d1b879a8b4bb36033cb95185c6f900380a74e5722ddf",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/cafe.md (MIT)"
+      },
+      {
         "path": "references/design/cal.md",
         "bytes": 17906,
         "sha256": "520e5c64e4dc6e368e4870ae2b0470225d587a41e426399475046e3932c690a1",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/cal.md"
+      },
+      {
+        "path": "references/design/canva.md",
+        "bytes": 7080,
+        "sha256": "03d903992ea7414926c86ca9ebfd2fa20c006653645b078fb2e0cbb782dc03a6",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/canva.md (MIT)"
+      },
+      {
+        "path": "references/design/cisco.md",
+        "bytes": 11147,
+        "sha256": "6bda99efa005b8db1074e387e059b21ca91a98d6e58c8c8cf6b9985b46559037",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/cisco.md (MIT)"
       },
       {
         "path": "references/design/claude.md",
@@ -836,6 +908,18 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/clay.md"
       },
       {
+        "path": "references/design/claymorphism.md",
+        "bytes": 3069,
+        "sha256": "f1154851ecdeb2e8356e097e1675a5db6c102c0df4cf11d4df27cd7e710b1cbc",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/claymorphism.md (MIT)"
+      },
+      {
+        "path": "references/design/clean.md",
+        "bytes": 3060,
+        "sha256": "a24ab35183490435c5a7aad7d372155a82a8d36c65872433385cebdbe02bfd54",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/clean.md (MIT)"
+      },
+      {
         "path": "references/design/clickhouse.md",
         "bytes": 15494,
         "sha256": "71b0f6cf864dd276afe3d8d3c93f8b6c969006fc8fd25b667b39ea07f32df496",
@@ -843,9 +927,15 @@
       },
       {
         "path": "references/design/clone-from-url.md",
-        "bytes": 5447,
-        "sha256": "1fb7649577e6fd7feaf5dfb08c5a1046f5a80486471d9b9bc9755a57fce4daee",
+        "bytes": 6705,
+        "sha256": "d1aba6b570eb2575d816f4dca3c7f4147d44b88f24bc353ff6a45985d480c118",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/clone-from-url.md"
+      },
+      {
+        "path": "references/design/cloudflare-kumo.md",
+        "bytes": 13475,
+        "sha256": "62b4a3c9dbebfaee1e438ed465ca9719e68b5f61c309c6e1e382c1a168ed51b2",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/cloudflare-kumo.md (MIT)"
       },
       {
         "path": "references/design/cohere.md",
@@ -860,9 +950,15 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/coinbase.md"
       },
       {
+        "path": "references/design/colorful.md",
+        "bytes": 3035,
+        "sha256": "079966ac25cd11f71b2cb4f657da51b6cdf93edf95fe051a00495a2336bbb330",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/colorful.md (MIT)"
+      },
+      {
         "path": "references/design/component-catalogs.md",
-        "bytes": 11470,
-        "sha256": "901c81ac36532545c541215d94f03534dd01ea749f3279423a74af1a4c83017c",
+        "bytes": 11830,
+        "sha256": "d9ef25a07d005f015230a036a3c1b18f37e1805d5764817773d2f1c4e5f14e12",
         "source": "lazycodex@e809c369:plugins/omo/skills/frontend/references/design/component-catalogs.md (MIT)"
       },
       {
@@ -872,16 +968,100 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/composio.md"
       },
       {
+        "path": "references/design/contemporary.md",
+        "bytes": 3055,
+        "sha256": "09aa3e111754ea8b6c55669da8b455e8731f2cd823ccd35b4755f921e04de12f",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/contemporary.md (MIT)"
+      },
+      {
+        "path": "references/design/corporate.md",
+        "bytes": 3077,
+        "sha256": "3c8c80294a48d3295738d8575e93f0cd5d85f092eae3fc9e192cb39864f0453b",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/corporate.md (MIT)"
+      },
+      {
+        "path": "references/design/cosmic.md",
+        "bytes": 2986,
+        "sha256": "049ccd1019dc8ad9425b5b1aba8c7395c78cd6c8d21bcdead7e8e2e61803fa3c",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/cosmic.md (MIT)"
+      },
+      {
+        "path": "references/design/creative.md",
+        "bytes": 3063,
+        "sha256": "b374f6485153043b9eb07c2d5d56aa189f5721354d66791d88df2f80d43e9032",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/creative.md (MIT)"
+      },
+      {
         "path": "references/design/cursor.md",
         "bytes": 19171,
         "sha256": "66f4f737a2fbc17cd37489f321bbfa799b202a28bcf0df2b86a70b7773926a69",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/cursor.md"
       },
       {
+        "path": "references/design/dashboard.md",
+        "bytes": 3243,
+        "sha256": "b87278ceecc58ad91ac97c14a1b8d657782f498f652e8100b9caf546742de4c2",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/dashboard.md (MIT)"
+      },
+      {
+        "path": "references/design/default.md",
+        "bytes": 2839,
+        "sha256": "aeba1b5aa9db00f7e08616c0ffb2ee3408ff96edaa2fc26709743eecf13045d7",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/default.md (MIT)"
+      },
+      {
         "path": "references/design/design-system-architecture.md",
-        "bytes": 15819,
-        "sha256": "db5720856a8bc42155d9d6b855bf7fe99c85c7ab13e273ac7d12039994fd8c3b",
+        "bytes": 15985,
+        "sha256": "e44541b898d68e4d08e42fcbccb2b4cd940d98bb73a5b951946cf50d6165b768",
         "source": "lazycodex@e809c369:plugins/omo/skills/frontend/references/design/design-system-architecture.md (MIT)"
+      },
+      {
+        "path": "references/design/discord.md",
+        "bytes": 7770,
+        "sha256": "034a98430bdbe579a97c5edb0dd53276675a5efff1d0f369f8d64914f17b5fd5",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/discord.md (MIT)"
+      },
+      {
+        "path": "references/design/dithered.md",
+        "bytes": 3072,
+        "sha256": "b5988f7803ec4fbfae0ce58b2427f8885a829d8a89a45b7086750902be14049e",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/dithered.md (MIT)"
+      },
+      {
+        "path": "references/design/doodle.md",
+        "bytes": 3070,
+        "sha256": "333571b701df06cc05d6374f2d75fbd413fe7cce14020a7cd40882b957b086e4",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/doodle.md (MIT)"
+      },
+      {
+        "path": "references/design/dramatic.md",
+        "bytes": 3051,
+        "sha256": "40756ea224d42ae4a579cc6c771226b0d9d20e48b953f49e221dfd1382791d16",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/dramatic.md (MIT)"
+      },
+      {
+        "path": "references/design/dribbble.md",
+        "bytes": 4965,
+        "sha256": "d80f0fefcbe30dce93158edf028ce5359818e53d5e5d8c5d20a767e041b90543",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/dribbble.md (MIT)"
+      },
+      {
+        "path": "references/design/duolingo.md",
+        "bytes": 6929,
+        "sha256": "95e369814be3044eff4c5a893fb42a6068e1c7df971f0f36905ab877751171a9",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/duolingo.md (MIT)"
+      },
+      {
+        "path": "references/design/editorial.md",
+        "bytes": 3053,
+        "sha256": "fc2b9e3dddf4911796911cd0d11b8a02f039d74a96a361e67fea4fc2b1775e31",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/editorial.md (MIT)"
+      },
+      {
+        "path": "references/design/elegant.md",
+        "bytes": 3069,
+        "sha256": "aab8a3bce10d8fac8763b7dee99168083963e1a0ec79c18546be75b46dd36cae",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/elegant.md (MIT)"
       },
       {
         "path": "references/design/elevenlabs.md",
@@ -890,10 +1070,34 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/elevenlabs.md"
       },
       {
+        "path": "references/design/energetic.md",
+        "bytes": 3147,
+        "sha256": "86ef6124eccf8d85f9ba66d48cff44031fdeb67b470aea7186da0cdf815ba168",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/energetic.md (MIT)"
+      },
+      {
+        "path": "references/design/enterprise.md",
+        "bytes": 3109,
+        "sha256": "13b943a0c0de43ac84bbb0951ae13f7d613d2cbf2279ff08e0ced3e187b11cf7",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/enterprise.md (MIT)"
+      },
+      {
         "path": "references/design/expo.md",
         "bytes": 18779,
         "sha256": "a1135f6a50e65ade8d129422922d7f63df41ed2929c2507e893e2582048c2849",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/expo.md"
+      },
+      {
+        "path": "references/design/expressive.md",
+        "bytes": 3107,
+        "sha256": "6c7b3bd5952e1857a96485c692652e06ca29826fcf98e28884f12b6e36b361fe",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/expressive.md (MIT)"
+      },
+      {
+        "path": "references/design/fantasy.md",
+        "bytes": 3063,
+        "sha256": "27fc64237cab1aa8c4de24463ff92987ad46c541e7f91448d4397773353f126f",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/fantasy.md (MIT)"
       },
       {
         "path": "references/design/ferrari.md",
@@ -908,21 +1112,51 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/figma.md"
       },
       {
+        "path": "references/design/flat.md",
+        "bytes": 3068,
+        "sha256": "9d2d86cb15bfbb3f94748e06452f5a55023db2053cb62888a902f8b6d923bcf6",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/flat.md (MIT)"
+      },
+      {
         "path": "references/design/framer.md",
         "bytes": 17668,
         "sha256": "35d8767071c0d155864e1abbceb6c874b6c461986092e0bceb9f8bdf6dfdf0cc",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/framer.md"
       },
       {
-        "path": "references/design/gpt-tasteskill.md",
-        "bytes": 7857,
-        "sha256": "2e64c269953f2656c21bf5a0fa6b4568e82fe0c72b36e8f84758e090349966a5",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/gpt-tasteskill.md"
+        "path": "references/design/friendly.md",
+        "bytes": 3046,
+        "sha256": "837c798e10342a6e1281fdeeb05fc80ce4b74d1467543155bf6db13c935c4ce2",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/friendly.md (MIT)"
+      },
+      {
+        "path": "references/design/futuristic.md",
+        "bytes": 3049,
+        "sha256": "7aca9e082a2c20876331e7aca13e3c16847e3f51c37db19612e009a247bde376",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/futuristic.md (MIT)"
+      },
+      {
+        "path": "references/design/github.md",
+        "bytes": 7621,
+        "sha256": "931769d326652380ea31e791a45c216bc1c04b614ec82d06b51b2d1a1ce829e3",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/github.md (MIT)"
+      },
+      {
+        "path": "references/design/glassmorphism.md",
+        "bytes": 3174,
+        "sha256": "e2c75dbd21f932336d59767c2042551cc859780248f17857b3da2334e82388f6",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/glassmorphism.md (MIT)"
+      },
+      {
+        "path": "references/design/gradient.md",
+        "bytes": 3051,
+        "sha256": "7af0a637064eb9b0bd4244e93792adc1948e79cd4939c0dd36610298ce496c54",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/gradient.md (MIT)"
       },
       {
         "path": "references/design/grounding.md",
-        "bytes": 3822,
-        "sha256": "5bc2dbdf5b2309e81633372f6c995e288301cea8608f8a716a0d6966050beef4",
+        "bytes": 4133,
+        "sha256": "80c41cdc3c8c8abe62feb563a582d1c58ee8fca49a96753a63abb071a736bd20",
         "source": "mhc clean-room (base lazycodex@e809c369 MIT where present): skills/frontend/references/design/grounding.md"
       },
       {
@@ -932,34 +1166,22 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/hashicorp.md"
       },
       {
+        "path": "references/design/hud.md",
+        "bytes": 6812,
+        "sha256": "63edbd0d98b521e71a84d32ce7e982740247f5e148dd65d499ea78b9919fcfaa",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/hud.md (MIT)"
+      },
+      {
+        "path": "references/design/huggingface.md",
+        "bytes": 6962,
+        "sha256": "33f4633058c7cd6b46fb9737de91c370315033dfeca9e0a67bdca7f091b3ed47",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/huggingface.md (MIT)"
+      },
+      {
         "path": "references/design/ibm.md",
         "bytes": 19654,
         "sha256": "eab18ea70c2e4da497a2e90a25e6e9919ac18a4136f1dcd35ce838c37c2586da",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/ibm.md"
-      },
-      {
-        "path": "references/design/image-to-code-skill.md",
-        "bytes": 36461,
-        "sha256": "ad8a258b12fd4c959152c2be5d6d7e7e5965d3e9ada342d08c45a86a04f37814",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/image-to-code-skill.md"
-      },
-      {
-        "path": "references/design/imagegen-brandkit.md",
-        "bytes": 15992,
-        "sha256": "b0c4837e1bd140ca816ae54948754ddd2ac1e2a4d3619363777a80caf00b2ede",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/imagegen-brandkit.md"
-      },
-      {
-        "path": "references/design/imagegen-frontend-mobile.md",
-        "bytes": 40326,
-        "sha256": "8a33389979f3074fa0926678e266ad2eb9234624472254469fc1ad916b9caa24",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/imagegen-frontend-mobile.md"
-      },
-      {
-        "path": "references/design/imagegen-frontend-web.md",
-        "bytes": 36854,
-        "sha256": "6b5c2256522fdba1e3313eafa3d743b960a7b13ec029d3e6586e04b23327c1f8",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/imagegen-frontend-web.md"
       },
       {
         "path": "references/design/interaction-skill.md",
@@ -972,6 +1194,12 @@
         "bytes": 6524,
         "sha256": "00015191406ee315f7d9ef97a72f5272d9f47ce6fa7899332584a1990800aa72",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/intercom.md"
+      },
+      {
+        "path": "references/design/kami.md",
+        "bytes": 22066,
+        "sha256": "8c4708f5967de6f91037be59b9ecfd956023ebe3a3f9a16649c7646f03512273",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/kami.md (MIT)"
       },
       {
         "path": "references/design/kraken.md",
@@ -987,8 +1215,8 @@
       },
       {
         "path": "references/design/layout-skill.md",
-        "bytes": 8528,
-        "sha256": "f52884e2aa5404c2aa02f3904180f9262aa3e3a0e79c3827a920ce12c55127f4",
+        "bytes": 8442,
+        "sha256": "de79bd29ac070ea79a67eb5e860470efb84d6a7ff9a0be2ecdf4a14866e4840d",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/layout-skill.md"
       },
       {
@@ -998,10 +1226,28 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/lazyweb.md"
       },
       {
+        "path": "references/design/levels.md",
+        "bytes": 3042,
+        "sha256": "84c9e015136ad981bf1c4c67e9268d489abfac45d31153f6771d7d3549a2fc56",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/levels.md (MIT)"
+      },
+      {
         "path": "references/design/linear.app.md",
         "bytes": 22540,
         "sha256": "4c7264d8bc0e26de761c550e9f0445b0e7d92078c1a288f3fdb604b4f6df8fb7",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/linear.app.md"
+      },
+      {
+        "path": "references/design/lingo.md",
+        "bytes": 3073,
+        "sha256": "9d86b1386ecc5d568e5b708b442aa126a6405d94f3b15087b4b75d0c040af4c0",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/lingo.md (MIT)"
+      },
+      {
+        "path": "references/design/loom.md",
+        "bytes": 7271,
+        "sha256": "fbecdab1694568940729aee118c0bbcac9676668d9fdda70b68e1e8f2fa3b057",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/loom.md (MIT)"
       },
       {
         "path": "references/design/lovable.md",
@@ -1010,10 +1256,22 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/lovable.md"
       },
       {
+        "path": "references/design/luxury.md",
+        "bytes": 3043,
+        "sha256": "e7f76af89a7233b000373b5ca00f23b62ab1450c895f664d7d829647ddcde6f0",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/luxury.md (MIT)"
+      },
+      {
         "path": "references/design/mastercard.md",
         "bytes": 27110,
         "sha256": "ba5a4f889cd52286b87cd06ebb9646ed91ea631dc6249491c0d27dde940f05c6",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/mastercard.md"
+      },
+      {
+        "path": "references/design/material.md",
+        "bytes": 3082,
+        "sha256": "689368b14fc1c48c4d792f9c90e4369a582d9259e05a768d3d4966484fd56a1c",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/material.md (MIT)"
       },
       {
         "path": "references/design/meta.md",
@@ -1022,10 +1280,10 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/meta.md"
       },
       {
-        "path": "references/design/minimalist-skill.md",
-        "bytes": 7901,
-        "sha256": "36bc7328f085405f43b476938e62460fa573bf7e984e949e072bcf014831a44c",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/minimalist-skill.md"
+        "path": "references/design/minimal.md",
+        "bytes": 3064,
+        "sha256": "70f28c2c184ed4634d1d1ab03a88fd940aca526f4c04603209caf03561d6d6bb",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/minimal.md (MIT)"
       },
       {
         "path": "references/design/minimax.md",
@@ -1046,16 +1304,52 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/miro.md"
       },
       {
+        "path": "references/design/mission-control.md",
+        "bytes": 13082,
+        "sha256": "d3af3a0bc546a2c2f4901d36337c51a1d69406798926694182bb3b2c4308086d",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/mission-control.md (MIT)"
+      },
+      {
         "path": "references/design/mistral.ai.md",
         "bytes": 15726,
         "sha256": "59424032ca98c9d00103a9dc65e3a0a25de1bf44c7e618cdb094376af72b84c1",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/mistral.ai.md"
       },
       {
+        "path": "references/design/modern.md",
+        "bytes": 3064,
+        "sha256": "f3ac67da20238e79f0b63fd90b03aa75d08d1263780602b360b5d2eac215de1f",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/modern.md (MIT)"
+      },
+      {
         "path": "references/design/mongodb.md",
         "bytes": 15113,
         "sha256": "8ade6a733fe3d4d264d3ce13dc8720203898c514568f39e9fcd26438c34a2ec7",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/mongodb.md"
+      },
+      {
+        "path": "references/design/mono.md",
+        "bytes": 3111,
+        "sha256": "e9f9b45362e23e70c7147003ade1214a83f524b623f5c29ab7174d8eb45ffdd9",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/mono.md (MIT)"
+      },
+      {
+        "path": "references/design/neobrutalism.md",
+        "bytes": 3062,
+        "sha256": "f6f9e7021c231dcb42ab647770c5a5ff2df485e06bc582acae44fbb7ebb6583e",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/neobrutalism.md (MIT)"
+      },
+      {
+        "path": "references/design/neon.md",
+        "bytes": 3002,
+        "sha256": "0e118c1a6b97210dac891eb7bd3a5047e0abc247aa8942542131053b89b7dc52",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/neon.md (MIT)"
+      },
+      {
+        "path": "references/design/neumorphism.md",
+        "bytes": 3112,
+        "sha256": "e0dbc739d3ddedcc43e04462a29cedb4ab97ab4fc4c68c7692fbdbf853334863",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/neumorphism.md (MIT)"
       },
       {
         "path": "references/design/nike.md",
@@ -1082,16 +1376,40 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/ollama.md"
       },
       {
+        "path": "references/design/openai.md",
+        "bytes": 6898,
+        "sha256": "8dc42258ca6c5dea1c498068b6054abdd40b9b81d1607887b5c0a3a1d788a505",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/openai.md (MIT)"
+      },
+      {
         "path": "references/design/opencode.ai.md",
         "bytes": 15600,
         "sha256": "beaa5092524e38e89825f4f59818e2b2dfdf86b6344c734c1fba3295d2d7bc90",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/opencode.ai.md"
       },
       {
-        "path": "references/design/output-skill.md",
-        "bytes": 2592,
-        "sha256": "e5bf48b1ae561511439cf71672209a10a88cee0968cc925909ff861dfa0a96a7",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/output-skill.md"
+        "path": "references/design/pacman.md",
+        "bytes": 3136,
+        "sha256": "61e11bcf09a3f3943739d07f16248d9cdfc8e98892c2a9a4a1d09b60a5a7e243",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/pacman.md (MIT)"
+      },
+      {
+        "path": "references/design/paper.md",
+        "bytes": 3050,
+        "sha256": "aa4d8b38f35a8264b90d3a8a216857860a32fa4d870f3fa8c6d77bd53955923f",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/paper.md (MIT)"
+      },
+      {
+        "path": "references/design/perplexity.md",
+        "bytes": 11366,
+        "sha256": "e747bcc529b74d82c52549a2355f6b8a546bd4a90a09f91e22f74a1a142564fd",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/perplexity.md (MIT)"
+      },
+      {
+        "path": "references/design/perspective.md",
+        "bytes": 3093,
+        "sha256": "69196e2707b397e70c43cab0b4f2affe0830c04eae9bda2149be734deab3435e",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/perspective.md (MIT)"
       },
       {
         "path": "references/design/pinterest.md",
@@ -1112,10 +1430,28 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/posthog.md"
       },
       {
+        "path": "references/design/premium.md",
+        "bytes": 3047,
+        "sha256": "4bece56047e4faac9efc18afc38f067d4087fa33cf8a62477b2878beb794bbad",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/premium.md (MIT)"
+      },
+      {
         "path": "references/design/print-paged-media.md",
         "bytes": 6767,
         "sha256": "b055f46385fb3bc5e350aba23e3e2ac00ba778d2096ce556243141f087991c42",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/print-paged-media.md"
+      },
+      {
+        "path": "references/design/professional.md",
+        "bytes": 3064,
+        "sha256": "c3c652fdf2c08441088b79b859ed0e25a48c0bcd679333b7bc909e7199e61cb6",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/professional.md (MIT)"
+      },
+      {
+        "path": "references/design/publication.md",
+        "bytes": 3065,
+        "sha256": "f0aaeed691caeecf624bb510482baee6a5d1fe2593ac72b87e691c3009e37b03",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/publication.md (MIT)"
       },
       {
         "path": "references/design/raycast.md",
@@ -1130,10 +1466,10 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/react-dev-tooling-skill.md"
       },
       {
-        "path": "references/design/redesign-skill.md",
-        "bytes": 15060,
-        "sha256": "98ad3e5b051bfb71b2795f7e8a6aa0d32b51ee095606c098a4b2822ac07926c9",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/redesign-skill.md"
+        "path": "references/design/refined.md",
+        "bytes": 3059,
+        "sha256": "04d7d749077655c0007bcd91851df1a6b9620d898c66c0213a531b5a9f7389be",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/refined.md (MIT)"
       },
       {
         "path": "references/design/renault.md",
@@ -1152,6 +1488,12 @@
         "bytes": 18513,
         "sha256": "c6c22baba6e185d30e8da94dac45ebf5d1ae0f21ec88f5e1b3ceeacc14bfe00e",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/resend.md"
+      },
+      {
+        "path": "references/design/retro.md",
+        "bytes": 3060,
+        "sha256": "ba3fdc8e5be058513ea6ff5f19938db831e94d7bbfc03da8383327a2f7e3a86e",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/retro.md (MIT)"
       },
       {
         "path": "references/design/revolut.md",
@@ -1178,22 +1520,52 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/sentry.md"
       },
       {
+        "path": "references/design/shadcn.md",
+        "bytes": 2996,
+        "sha256": "6fcc1709c608fd815944c17a8919c8ed4e28a29f02f6a4927a9bcb0ecc9aa943",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/shadcn.md (MIT)"
+      },
+      {
         "path": "references/design/shopify.md",
         "bytes": 20098,
         "sha256": "ab10135212d6d8a0eaf4003f29cf5072f9390c27fb5e109a7bb8d4e2a28f4931",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/shopify.md"
       },
       {
-        "path": "references/design/soft-skill.md",
-        "bytes": 10561,
-        "sha256": "e1e32f5e2d420872c6c7332b53d5ff7721946766b78c4822b424c2d512c8fdbc",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/soft-skill.md"
+        "path": "references/design/simple.md",
+        "bytes": 3055,
+        "sha256": "20f4214be65d854fb71da9fabcb5256d3bbc8a1a4de8e4a32b7a03e70a450af7",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/simple.md (MIT)"
+      },
+      {
+        "path": "references/design/skeumorphism.md",
+        "bytes": 3075,
+        "sha256": "258614e400520f95a4c1d722ad5633c4a2a10be52de8e326e68837260aabd3ff",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/skeumorphism.md (MIT)"
+      },
+      {
+        "path": "references/design/slack.md",
+        "bytes": 12356,
+        "sha256": "5eb2a9646e9916d3f36df34e466b1a37dddaa20283d2370b54f3a1eef3ceea42",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/slack.md (MIT)"
+      },
+      {
+        "path": "references/design/sleek.md",
+        "bytes": 3071,
+        "sha256": "cf29cb7c9e679f02c2311a664d95cffd64009b858b363fdd19b492ad1a98649f",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/sleek.md (MIT)"
       },
       {
         "path": "references/design/spacex.md",
         "bytes": 11425,
         "sha256": "ead7689f96a1c44f43cee4831b1525d52757c6aca820b9cf85569651d46ab0b7",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/spacex.md"
+      },
+      {
+        "path": "references/design/spacious.md",
+        "bytes": 3052,
+        "sha256": "6dc6e07b5890d214c171cc74c8a7491f3e26ab1294921fac0b089b29229f93a0",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/spacious.md (MIT)"
       },
       {
         "path": "references/design/spotify.md",
@@ -1208,16 +1580,10 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/starbucks.md"
       },
       {
-        "path": "references/design/stitch-design-example.md",
-        "bytes": 12053,
-        "sha256": "0ab6740c4ebb1966dbceddb823a66d4bf027e960efbd73faca56cbf8370ae2ad",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/stitch-design-example.md"
-      },
-      {
-        "path": "references/design/stitch-skill.md",
-        "bytes": 11851,
-        "sha256": "46bdb08fee2dded38b6ba0a051230a502d6ac6e4044afd47592cb40c256028b5",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/stitch-skill.md"
+        "path": "references/design/storytelling.md",
+        "bytes": 3086,
+        "sha256": "79089b7ba5171656f2576e39425b9557afe392af4167395192527a8f338af1bc",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/storytelling.md (MIT)"
       },
       {
         "path": "references/design/stripe.md",
@@ -1244,9 +1610,15 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/superhuman.md"
       },
       {
+        "path": "references/design/taste-copywriting.md",
+        "bytes": 2332,
+        "sha256": "2066e934cad8567d3350055a645802d09f76a4312b77f13d16d21547e8869fbe",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/taste-copywriting.md (MIT)"
+      },
+      {
         "path": "references/design/taste-skill.md",
-        "bytes": 87253,
-        "sha256": "aa194351b246b8b4799099d4ed7b033d29eab6e6e3d58d8d2172978be7b3ec89",
+        "bytes": 5875,
+        "sha256": "eb02bf1f1b24813f44bcf548d7036327dd0860379e2fc8699a2b1bbfb8c71e78",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/taste-skill.md"
       },
       {
@@ -1254,6 +1626,12 @@
         "bytes": 22321,
         "sha256": "ee98b4b8acb7a0e5d25921e085661bb855e3dbd04c98a5f2885c458a680594e3",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/tesla.md"
+      },
+      {
+        "path": "references/design/tetris.md",
+        "bytes": 3079,
+        "sha256": "1df18ad978601796a78740a7705a41b7793fc8ad65041e46218d406b09c5dec8",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/tetris.md (MIT)"
       },
       {
         "path": "references/design/theverge.md",
@@ -1268,16 +1646,52 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/together.ai.md"
       },
       {
+        "path": "references/design/tom-modern.md",
+        "bytes": 12969,
+        "sha256": "846b9a5a138814473ae7dd217938f9a8d95e7afd025c23c8ae00c1956eef8472",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/tom-modern.md (MIT)"
+      },
+      {
+        "path": "references/design/totality-festival.md",
+        "bytes": 9058,
+        "sha256": "0b334c8a1aeaff1cc72bf5036357d41cdffcefd283b180282592705907964ac6",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/totality-festival.md (MIT)"
+      },
+      {
+        "path": "references/design/trading-terminal.md",
+        "bytes": 6524,
+        "sha256": "6b4ae69f76fb4f697af01e335c61c4b8d4114a36871d134eec62f665c2170f18",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/trading-terminal.md (MIT)"
+      },
+      {
         "path": "references/design/uber.md",
         "bytes": 18753,
         "sha256": "1defaaf4677a0ffd9bcd799ac58a8558dedd08e0066900741e1992d99f860dbc",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/uber.md"
       },
       {
+        "path": "references/design/urdu.md",
+        "bytes": 27551,
+        "sha256": "5f081207895f86e1c874ff11322ac1aeec62efba1a18af1fd1592ce33cb414a2",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/urdu.md (MIT)"
+      },
+      {
         "path": "references/design/vercel.md",
         "bytes": 19545,
         "sha256": "17d533f0ff2e1b5d9be3e69335ab7fc599d1ddf52bc9ac2f2dd36479676cbd3d",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/vercel.md"
+      },
+      {
+        "path": "references/design/vibrant.md",
+        "bytes": 3021,
+        "sha256": "9490208fa86bfb8733d23979741bdf2a8b18db6caf4ea4cb7402fb0d3ceb1f45",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/vibrant.md (MIT)"
+      },
+      {
+        "path": "references/design/vintage.md",
+        "bytes": 3029,
+        "sha256": "e6fcac37919ecb4458748a814ec39b6038ca85d1ee5e1acf2d36b6e133ca894a",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/vintage.md (MIT)"
       },
       {
         "path": "references/design/vodafone.md",
@@ -1292,16 +1706,34 @@
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/voltagent.md"
       },
       {
+        "path": "references/design/warm-editorial.md",
+        "bytes": 4008,
+        "sha256": "d478c0b23c15f0ef6b8863048d7ac809d0627216aa1efd6c303c242c6c470a5d",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/warm-editorial.md (MIT)"
+      },
+      {
         "path": "references/design/warp.md",
         "bytes": 16765,
         "sha256": "41e2006c2ee0c018673f8eed59de198d8ae08b0a4d3bca2a6bdf90a323e6463c",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/warp.md"
       },
       {
+        "path": "references/design/webex.md",
+        "bytes": 10344,
+        "sha256": "86613900466a274e192ff2bd61759c2a82569df5cf2269a1d24a20554ff34fe2",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/webex.md (MIT)"
+      },
+      {
         "path": "references/design/webflow.md",
         "bytes": 4222,
         "sha256": "0610a10e26546550ee70e8e1804d1222aaff6b355b68eacf8cab95f395516aba",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/webflow.md"
+      },
+      {
+        "path": "references/design/wechat.md",
+        "bytes": 6251,
+        "sha256": "cf050a372ba152b8e979a1da93b3cc120beeb89118cf4a2f3375226e8a02aadf",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/wechat.md (MIT)"
       },
       {
         "path": "references/design/wired.md",
@@ -1320,6 +1752,12 @@
         "bytes": 16367,
         "sha256": "83107b1981e877d7e772f6bfc383b68d1349a84882e22e0c2cba0409e70d82e6",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/design/x.ai.md"
+      },
+      {
+        "path": "references/design/xiaohongshu.md",
+        "bytes": 25221,
+        "sha256": "e1a103ef765f4dd20d814372d7d18f3a5e99bfcce085537bb289d5d59b4bc2d9",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/frontend/references/design/xiaohongshu.md (MIT)"
       },
       {
         "path": "references/design/zapier.md",
@@ -1342,7 +1780,7 @@
       {
         "path": "references/designpowers/UPSTREAM.md",
         "bytes": 2232,
-        "sha256": "f93d1721841e2e82bf1f23992d3478b72515baedbf2229cd4a040b46973ab9cd",
+        "sha256": "8314be8f5d2811b0ebcd1952d1c0be828125f4490476a390ccb08ca3f76231ab",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/designpowers/UPSTREAM.md"
       },
       {
@@ -1617,8 +2055,8 @@
       },
       {
         "path": "references/perfection/craft-floor.md",
-        "bytes": 7283,
-        "sha256": "770e8812ce530bbfc047925ab9954afd811024ab2517969e3208a4dc771dbb9d",
+        "bytes": 8008,
+        "sha256": "174dd4ee80123f187e8d57a8bc99f81d9099e01d90f3e1eace0df6a01f17b916",
         "source": "mhc clean-room (base lazycodex@e809c369 MIT where present): skills/frontend/references/perfection/craft-floor.md"
       },
       {
@@ -1638,174 +2076,6 @@
         "bytes": 8141,
         "sha256": "6ae6185ead4d3540c977ba343daae34a2a602645eaad689b45a0fc152f5c6266",
         "source": "packages/shared-skills/skills/frontend/references/perfection/state-and-flow.md"
-      },
-      {
-        "path": "references/ui-ux-db/README.md",
-        "bytes": 44776,
-        "sha256": "9bd26c52dfd10dfd613dd3cc85df217dc25a172e380bde41fdfa6fedda288b2a",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/README.md"
-      },
-      {
-        "path": "references/ui-ux-db/data/charts.csv",
-        "bytes": 19365,
-        "sha256": "a70ef7460b0eaaea8614f86a0d09a4bc38b467804179762464b5ca45b491baac",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/charts.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/colors.csv",
-        "bytes": 32271,
-        "sha256": "5a6cb6c5d6f19b5f5e51865ae1e643e4baa05d04304d0bab976f064632149a6a",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/colors.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/icons.csv",
-        "bytes": 20637,
-        "sha256": "f376c29fb4df37b4bdb366a5aa70cb211ba3dd8b435390aaa03152a64b07d2e8",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/icons.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/landing.csv",
-        "bytes": 16685,
-        "sha256": "121a2cac7cf21050234b5f80e7b4e182f10123536032e0f9ad862ad3aec9677d",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/landing.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/products.csv",
-        "bytes": 58006,
-        "sha256": "9fd9e776ba847cf44c1ea78f95fe5e33b2c56bb7e186e3cfff9c49bc7fcb691b",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/products.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/react-performance.csv",
-        "bytes": 14822,
-        "sha256": "904c8afcda229629545912dde0e8ac37503757131f0169f80b016f1f58c4fd3f",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/react-performance.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/stacks/astro.csv",
-        "bytes": 11868,
-        "sha256": "ad18dae3ab6d148d37d144592df80dc1825b6c9e86d9d2d68fdda77434206a37",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/stacks/astro.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/stacks/flutter.csv",
-        "bytes": 10416,
-        "sha256": "fe36d404c799781e8ba6e9a8179b45799ed5126a545528550cd2eb0f2346e8c5",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/stacks/flutter.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/stacks/html-tailwind.csv",
-        "bytes": 11305,
-        "sha256": "7aef38e75c53559470afcfa91580a9917ca8b7dbf8b92110389e23e93703ac52",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/stacks/html-tailwind.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/stacks/jetpack-compose.csv",
-        "bytes": 8195,
-        "sha256": "6c8fd4b0391c342c12b0af15610cd5becbeccaef0bbe8dcfc01d928c3195d93e",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/stacks/jetpack-compose.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/stacks/nextjs.csv",
-        "bytes": 12493,
-        "sha256": "e828ccc04843742f52f545a068e8a9ab0d2b97c0e771f7e93bf0cef74da05554",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/stacks/nextjs.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/stacks/nuxt-ui.csv",
-        "bytes": 14010,
-        "sha256": "05d6e74501b2b6a636faed32450622759f49a5bcafad971f5f4e7eba0eb7be71",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/stacks/nuxt-ui.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/stacks/nuxtjs.csv",
-        "bytes": 16539,
-        "sha256": "f7a3f2d9542856d00199f85c6c023b7c284cc698e2e6e12d61afce2edacb24d6",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/stacks/nuxtjs.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/stacks/react-native.csv",
-        "bytes": 9983,
-        "sha256": "077aefc81d194895ecf7936b3ed298b978e36961f183e3a275f8acda19b5f621",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/stacks/react-native.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/stacks/react.csv",
-        "bytes": 12962,
-        "sha256": "e5624ab41d33427d88e41d07581ce4eca59b37b36ab72a6ad43a9c8e2d0a1c72",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/stacks/react.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/stacks/shadcn.csv",
-        "bytes": 15921,
-        "sha256": "395c2e415ef6f48a474acccdc8eb2c7258a6ed751a5037ba171a2d8823e02ded",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/stacks/shadcn.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/stacks/svelte.csv",
-        "bytes": 11009,
-        "sha256": "71af52d64f266c88070b91dbbaa900c2f8074b6baae9f35eaea6ba9cec6fd803",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/stacks/svelte.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/stacks/swiftui.csv",
-        "bytes": 10821,
-        "sha256": "c9c2d2510f8e66281a2514e8dd0125a6b653b9ef53a71281b5e7dfe003d5b569",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/stacks/swiftui.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/stacks/vue.csv",
-        "bytes": 11006,
-        "sha256": "c2724915d3c11cd67263f25896cff721f787a0fdd8326002d31e9f5806dfd8f8",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/stacks/vue.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/styles.csv",
-        "bytes": 142605,
-        "sha256": "f37eb20e7403a715d440efd45ce6952ea6a445d6143fd130c52e219a4bec9911",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/styles.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/typography.csv",
-        "bytes": 49667,
-        "sha256": "dbea262a54e3bfa2e6c3b15989a365d5ef4c43349316aff46635e82ca825adce",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/typography.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/ui-reasoning.csv",
-        "bytes": 52908,
-        "sha256": "06e4369445388ba9b7a57347510b125b7a2145bbf8546a327ba50292503b204a",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/ui-reasoning.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/ux-guidelines.csv",
-        "bytes": 18667,
-        "sha256": "e01943c433b2cad3040f19389b3b0455673758a569b7a927b5bedf65c989cb96",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/ux-guidelines.csv"
-      },
-      {
-        "path": "references/ui-ux-db/data/web-interface.csv",
-        "bytes": 9743,
-        "sha256": "2a17ef810dab715ce1f339861817a8fbe3ccc38142b70517301e874803e838ac",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/data/web-interface.csv"
-      },
-      {
-        "path": "references/ui-ux-db/scripts/core.py",
-        "bytes": 12393,
-        "sha256": "772b4d567c7a948c5d4a10343473b4123fec04238d250c9ffce31d0733f752c0",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/references/ui-ux-db/scripts/core.py"
-      },
-      {
-        "path": "references/ui-ux-db/scripts/design_system.py",
-        "bytes": 47112,
-        "sha256": "93e9af66d94ae6bbce8771aede53fcd0d5720e587de1a83dccad9849978e3fa3",
-        "source": "lazycodex@e809c369:plugins/omo/skills/frontend/references/ui-ux-db/scripts/design_system.py (MIT)"
-      },
-      {
-        "path": "references/ui-ux-db/scripts/search.py",
-        "bytes": 5525,
-        "sha256": "d60109a67e11cb1cc569fcdeff68f25cffb03326dc84d1336e05dad9de821ade",
-        "source": "mhc clean-room (base lazycodex@e809c369 MIT where present): skills/frontend/references/ui-ux-db/scripts/search.py"
       },
       {
         "path": "scripts/detect/LICENSE.md",
@@ -4077,8 +4347,8 @@
     "ultimate-browsing": [
       {
         "path": "ATTRIBUTION.md",
-        "bytes": 2539,
-        "sha256": "d571e85a9a15c054f011f59680b1e15b2387747eb0fd59bcb9adc0affa66952c",
+        "bytes": 3933,
+        "sha256": "62f6a3d06bd2112200b8853801bd478bd8cb9a232e6f67e981d2522ae71ad59c",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/ATTRIBUTION.md"
       },
       {
@@ -4089,26 +4359,26 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 12122,
-        "sha256": "80dbc542e0e3a4032cffb8da735c5eda3bdd0becd7da22d13b6be2138a89be5b",
+        "bytes": 13765,
+        "sha256": "58bfa9e09a8948278ba8200781646ff53f22a0abec441f0d3d2d2311ae1e8a61",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/SKILL.md"
       },
       {
         "path": "engine/AGENTS.md",
-        "bytes": 10673,
-        "sha256": "92896ff0125ac6c86f564629838619a03813f4e607dcbac317870d5778e0bf26",
+        "bytes": 11870,
+        "sha256": "3fbf155df574d2d0f6a8c6165f8482e93c80d17e320fedc677b26b14ed82a4b0",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/engine/AGENTS.md"
       },
       {
         "path": "engine/__init__.py",
-        "bytes": 668,
-        "sha256": "eee4946f8900d64c842cdc0747c186c935464d813b2cc6800ba9cc69f1e78fba",
+        "bytes": 1228,
+        "sha256": "a2d3c5e43d06e21652f128cfee5894b507e80bfe9c02f8ddf488da22a1f7c119",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/engine/__init__.py"
       },
       {
         "path": "engine/__main__.py",
-        "bytes": 5095,
-        "sha256": "150a39d79900aedb15bd32ee7c70bbd9b21cd6a9f6623ae212dfc48141c9896f",
+        "bytes": 6984,
+        "sha256": "76846f74a584078b254cd01033ffce53fb5413b4a834e18e80e82d4481fc174a",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/engine/__main__.py"
       },
       {
@@ -4116,6 +4386,12 @@
         "bytes": 7318,
         "sha256": "7b0235b22131ee58d1efcc5ff4ee0e6f554b14b22761a307306c2a7ca4a4c9d1",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/engine/bias_check.py"
+      },
+      {
+        "path": "engine/content_safety.py",
+        "bytes": 4895,
+        "sha256": "cd852bf2aa0461b8109382a7c7ca64ab57ee4f8fa6e8f483c26f0655e90b3f98",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/ultimate-browsing/engine/content_safety.py (MIT)"
       },
       {
         "path": "engine/curl_probe.py",
@@ -4131,9 +4407,15 @@
       },
       {
         "path": "engine/fetch_chain.py",
-        "bytes": 13360,
-        "sha256": "fd0648f06514318aad0a13e69bc4045fc89d2f2de1a903d42efe9d176030b167",
+        "bytes": 14540,
+        "sha256": "98a27bb7c470973ef08be5ed96a3c8dfd40fc8efcd12e45eef179f57c6205e9c",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/engine/fetch_chain.py"
+      },
+      {
+        "path": "engine/field_extract.py",
+        "bytes": 2713,
+        "sha256": "5f6674a6f8d742b6998cc2a82e7c288d482b1cc892aed7bfdecb307b64edd472",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/ultimate-browsing/engine/field_extract.py (MIT)"
       },
       {
         "path": "engine/referers.py",
@@ -4143,8 +4425,8 @@
       },
       {
         "path": "engine/result_schema.py",
-        "bytes": 1571,
-        "sha256": "eedd62c042522e3c4f37a2fdbd838683c4feb1f816b6dc0e78eeae843a084956",
+        "bytes": 4121,
+        "sha256": "7995650c947841d2d0dccc4bcd63bc054e7b3101efaa37a59954f60af7b5c867",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/engine/result_schema.py"
       },
       {
@@ -4182,6 +4464,12 @@
         "bytes": 5710,
         "sha256": "f2dd18cbd4b9ad5eb0fd0cd9e2611cb52b8d73b5f5311f028d7b0716526e3b8b",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/engine/templates/playwright_real_chrome.js"
+      },
+      {
+        "path": "engine/url_masking.py",
+        "bytes": 2041,
+        "sha256": "384c4badfeb24167396b280dbb6aa74a7c994d29e00c54a5ff6a77fbd98d16e9",
+        "source": "lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/ultimate-browsing/engine/url_masking.py (MIT)"
       },
       {
         "path": "engine/url_transforms.py",
@@ -4257,8 +4545,8 @@
       },
       {
         "path": "references/insane-search/README.md",
-        "bytes": 20101,
-        "sha256": "0beb341e6d207f9031cf8e71003607d166ca3fc348cf67b9786a2091767a2ada",
+        "bytes": 21478,
+        "sha256": "3631d2af1578d2725076489581862181c45b94c32a381d633becfee2cdce71a9",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/references/insane-search/README.md"
       },
       {
@@ -4329,8 +4617,8 @@
       },
       {
         "path": "references/insane-search/twitter.md",
-        "bytes": 3601,
-        "sha256": "4cf41599a1cf41d57ea1a09e57a0c820bc8ca89c6573b66c6406bf640e9e29bd",
+        "bytes": 5509,
+        "sha256": "1badc0d9b49302cdfcdc45d2bb36204595b455bbb886608f5c600623d38aa244",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/references/insane-search/twitter.md"
       },
       {
@@ -4471,14 +4759,14 @@
       },
       {
         "path": "ATTRIBUTION.md",
-        "bytes": 2423,
-        "sha256": "27a9ce59d41688c07ff35c92648fb5a53c22726186c6c56bdd90485cec4a213b",
+        "bytes": 3031,
+        "sha256": "b56696bb94dd0f20a9f483c08c2a2a3562ed7c48ec9cf92c47b13b79fa10186e",
         "source": "lazycodex@75b01747:plugins/omo/skills/ulw-research/ATTRIBUTION.md (MIT)"
       },
       {
         "path": "SKILL.md",
-        "bytes": 26428,
-        "sha256": "5bde15b1c4052cdfc7eaf0d57883306f78be86c7aa8261a30f62b03c39ca08dc",
+        "bytes": 27017,
+        "sha256": "eb96722e4d4df7dec7250b5df09e4856ac0b9bc8ae515a5553732dc4d0b6423a",
         "source": "lazycodex@e809c369:plugins/omo/skills/ulw-research/SKILL.md (MIT), mhc-adapted"
       },
       {
@@ -4489,8 +4777,8 @@
       },
       {
         "path": "references/epistemic.md",
-        "bytes": 2752,
-        "sha256": "7fb55ed7eb0434dbf9043f51d885db45ff43e35f9af5eaf59ca4e31b7631d4f9",
+        "bytes": 3128,
+        "sha256": "6d1d248bacd30ecfc64ebb9498fde096e03575dcbc106c724d36c0d6b9c210c3",
         "source": "packages/shared-skills/skills/ulw-research/references/epistemic.md"
       },
       {
@@ -4501,8 +4789,8 @@
       },
       {
         "path": "references/fact-ledger.md",
-        "bytes": 25873,
-        "sha256": "64a7c4d5b8b5c9ae4b34b90ed7b3c94616726a497fa24397fb7548fda03d9818",
+        "bytes": 26459,
+        "sha256": "3ba18eae6a08d547e0fe27b4b74ecff670ea5d84e2bb2317435fe638c43d0c3d",
         "source": "lazycodex@e809c369:plugins/omo/skills/ulw-research/references/fact-ledger.md (MIT)"
       },
       {
@@ -4531,8 +4819,8 @@
       },
       {
         "path": "references/report-gates.md",
-        "bytes": 32918,
-        "sha256": "e116be267aa4fec547cd424513b44264e2d5d346b219ba16b2011d91c876cf5b",
+        "bytes": 34135,
+        "sha256": "25a1b09b056a0dc4f276100c8f128d16c5823ef5c4ad66dbc7309488addfaf5d",
         "source": "lazycodex@e809c369:plugins/omo/skills/ulw-research/references/report-gates.md (MIT)"
       },
       {
@@ -4543,14 +4831,14 @@
       },
       {
         "path": "references/research-collection.md",
-        "bytes": 15233,
-        "sha256": "521ea7792d26ceb3e4e63ec1d8904aed2a8fd8dc65b990e609cb85882896bca0",
+        "bytes": 16371,
+        "sha256": "96cc85a9e551b4a7cc2f85dfdcfd86085a7d0d8980633f31a8870e20d9d5fc90",
         "source": "lazycodex@e809c369:plugins/omo/skills/ulw-research/references/research-collection.md (MIT), mhc-adapted"
       },
       {
         "path": "references/research-delivery.md",
-        "bytes": 15660,
-        "sha256": "90205b52853262e9e1aa810f05b859a5185f3295132644cc7969e7a154a5dbba",
+        "bytes": 17664,
+        "sha256": "21e319831fea9c84d4403da2c170eaa691d619f5d9422fe3d0879765169d30ba",
         "source": "lazycodex@e809c369:plugins/omo/skills/ulw-research/references/research-delivery.md (MIT), mhc-adapted"
       },
       {
@@ -5097,8 +5385,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 55625,
-        "sha256": "58af629a31bcd531417a83ddc358ff68fb30772344ff9138d9bc0075a0b77d67",
+        "bytes": 55956,
+        "sha256": "c8108d111a040df1cdf08f9c4d137f8b5e8a989eab25127219b435800ba759d4",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/visual-qa/SKILL.md"
       },
       {
@@ -9013,8 +9301,8 @@
     "invocation": "bun tools/package-native.mjs --binary <mhc> --output <install> --skill-source latest --git-bash-binary <omo-git-bash> --omowright-runtime <materialized runtime dir>; the installed tree is then exercised through the native app-server: `mhc app-server --listen stdio://` with MAHO_CODING_AGENT_DIR=<install> and JSON-RPC `skills/list` (crates/maho-server/src/app_server/skills.rs). The OMO packaged root itself (OMO_SENPI_SKILLS_ROOT -> builtin_skills_root()) is consumed by the onboarding, init-deep-advisor and skill-pointers components and by the telemetry skill_loaded event (crates/omo/components/maho-omo-telemetry/src/omo_native_tools.rs::builtin_skill_name); it has no CLI/RPC list surface of its own."
   },
   "contentBinding": {
-    "files": 971,
-    "declaredSha256": 971,
+    "files": 1019,
+    "declaredSha256": 1019,
     "unbound": 0,
     "mechanism": "The skills map declares each selected skill's complete file set; staging refuses a set that differs (a missing or extra file is `latest overlay is incomplete`). Every staged file is hashed into the package manifest at stage time, and every declared sha256 is checked against the overlay bytes before staging."
   }

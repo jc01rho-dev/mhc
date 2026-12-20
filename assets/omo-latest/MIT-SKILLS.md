@@ -58,6 +58,11 @@ Written by implementers who were given only a functional spec and the MIT base
 filtered by `skill-source-filter.mjs` (drops `.npmignore`, `*.test.ts` and test directories) and
 byte-identical apart from one local edit: line 3 of `SKILL.md` names `git-master` instead of the
 upstream `git`, so the pointer resolves inside this bundle.
+On 2026-12-21 the deltas of later omo commits were applied on top of that copy: `963d67b859`
+(repo.view fork parent and source), `b101c805d2` (collaborators and invitations), `30269caa6e`
+(run.logs `empty_log`), `90fd6fb64a` (`pr.attach`, adding `scripts/src/pr-attach.ts`), `a0d5787408`
+(user-attachments flow) and the setup-node pin of `2c19d723a3` in `references/workflows.md`. The
+files they touch are v5.1.101 plus those deltas, not any single upstream revision.
 It is not a clean-room rewrite and carries no MIT base; its per-file source fields in
 `manifest.json` record the upstream revision and license.
 
@@ -65,9 +70,12 @@ The skill ships hand-written TypeScript under `scripts/` (including `scripts/src
 `salsa20.ts`, `poly1305.ts`, `blake2b.ts`) that handles GitHub tokens. It is carried as an
 upstream byte copy and has had no independent security review in this repository. Upstream's own
 tests for that code (`*.test.ts` and `scripts/tests/`) are dropped by the filter, so the staged
-bundle carries no coverage of the crypto or token paths either.
+bundle carries no coverage of the crypto or token paths either. The behaviour the 2026-12-21
+deltas change is covered from the Rust side instead:
+`crates/omo/components/maho-omo-bundled-skills/tests/github_skill_*.rs` run the shipped modules
+under bun with a stubbed HTTP layer and port the upstream test cases of those commits.
 
-No whole skill under `assets/omo-latest/skills` is SUL-1.0 apart from `github`. One subtree is: `frontend/scripts/detect/**` and `frontend/references/perfection/detect.md` (the detect SDK) are copied unchanged from oh-my-openagent v5.1.52 (`354bcf9fc4`) and stay SUL-1.0 (`frontend/scripts/detect/LICENSE.md`, `frontend/ATTRIBUTION.md` section 7). The MIT profile (`package-native --mit`) stages no skills, so they never ship there. Out of scope
+No whole skill under `assets/omo-latest/skills` is SUL-1.0 apart from `github`. One subtree is: `frontend/scripts/detect/**` and `frontend/references/perfection/detect.md` (the detect SDK) are copied from oh-my-openagent v5.1.52 (`354bcf9fc4`) plus the 2026-12-21 `hover-layout-shift` rules from `d6cd0295df` (v5.1.152) and stay SUL-1.0 (`frontend/scripts/detect/LICENSE.md`, `frontend/ATTRIBUTION.md` section 6). The MIT profile (`package-native --mit`) stages no skills, so they never ship there. Out of scope
 for this file: the runtime crates under `crates/omo/**` (for example
 `maho-omo-skill-pointers`,
 `maho-omo-onboarding`, `maho-omo-init-deep-advisor`) remain
@@ -102,3 +110,27 @@ Manifest sources keep their clean-room label; the bytes below are what changed.
 | browser/scripts/omowright.mjs | after the staged runtime, a `node_modules/omowright` checkout resolves in the stager's layout order (`src/index.ts`, `src/index.js`, `dist/index.js`), and only together with the page bundle the entry reads at import time |
 | visual-qa/references/browser-setup.md, debugging/references/tools/browser-qa.md | byte-equal to lazycodex@ebf7c57 |
 | ultimate-browsing/SKILL.md | the one-line `connectPipe` browser path from lazycodex@ebf7c57; the mhc routing text is kept |
+
+## Sync to omo v5.1.152 (2026-12-21)
+
+The MIT skills below follow `code-yeongyu/lazycodex` @ `1010e52` (2026-12-18, "sync Codex marketplace
+v5.1.152"; MIT), which carries omo `2c19d723a3`, `4e4f2ce0a8` and `d6cd0295df` (plus `37047912f8`,
+a wording fix inside the new Dribbble row of `frontend/SKILL.md`). Each file is the lazycodex@`4cd5bd4`
+-> lazycodex@`1010e52` delta (v5.1.149 -> v5.1.152) merged three-way over the fork's file, so the mhc
+adaptations and the clean-room wording stay; a file the fork held byte-equal to lazycodex@`4cd5bd4` is
+now byte-equal to lazycodex@`1010e52`. The merged text comes only from lazycodex and the fork's own
+files. New files carry the manifest source `lazycodex@1010e52a5bfed0ccead96f020ac0ec5e3391fab2:plugins/omo/skills/<name>/<path> (MIT)`;
+changed files keep their label.
+
+| Skill | What changed |
+| --- | --- |
+| browser | `references/commands.md`, `references/install.md` and `ATTRIBUTION.md` for BrowserSkill 0.7 (omo `2c19d723a3`); the `OMO_BROWSER_ENGINE` policy and the typed guard errors are kept |
+| ultimate-browsing | insane-search v0.19 defenses (omo `4e4f2ce0a8`): 3 new engine modules (`content_safety.py`, `field_extract.py`, `url_masking.py`) and the matching `__init__.py`, `__main__.py`, `fetch_chain.py`, `result_schema.py`, `engine/AGENTS.md`, `SKILL.md`, `ATTRIBUTION.md` and `references/insane-search/{README,twitter}.md`. lazycodex ships no engine tests for them, so the upstream cases run from `crates/omo/components/maho-omo-bundled-skills/tests/ultimate_browsing_engine.rs` against the shipped modules |
+| ulw-research | insane-research v2.14 verification gates (omo `4e4f2ce0a8`): `SKILL.md`, `ATTRIBUTION.md` and `references/{epistemic,fact-ledger,report-gates,research-collection,research-delivery}.md`; the mhc tool notes are kept |
+| frontend | design upstream upgrade (omo `d6cd0295df`): 85 design references added (among them the Dribbble guide `references/design/dribbble.md`) and 40 removed (the whole `references/ui-ux-db/` database, which left with ui-ux-pro-max, and the retired `image-to-code`, `imagegen-*`, `stitch-*` and older `*-skill.md` style notes); `SKILL.md`, `references/design/` index and guides, `references/designpowers/UPSTREAM.md`, `references/perfection/craft-floor.md` and `ATTRIBUTION.md` follow |
+| visual-qa | `SKILL.md`: the detect pre-check reports `hover-layout-shift`, mapped to G2/H5 (omo `d6cd0295df`) |
+| programming | `scripts/typescript/check-test-junk-rules.ts`: the TypeScript `fixed-sleep` pattern is now the one in lazycodex@`6c2725f` (v5.1.144, byte-equal line), which carries omo `20ea026494`, `6e145d6811`, `99b816311b`, `221745f0e0` and `810b26b5f3`: any non-zero delay expression is a fixed sleep, a zero-delay tick yield is not, also across a line break or behind comments |
+
+Not ported: the `coding-agent-sessions` part of omo `2c19d723a3` (`scripts/vendor/surface/**`). The
+fork still ships the Python session finder; the TypeScript surface SDK that commit updates arrived with
+omo `1991b8c6a6`, which was never ported.
