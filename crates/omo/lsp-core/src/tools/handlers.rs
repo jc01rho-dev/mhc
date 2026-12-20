@@ -109,14 +109,26 @@ pub async fn execute_lsp_diagnostics(
                 .iter()
                 .map(|failure| json!({ "file": failure.file, "error": failure.error }))
                 .collect();
-            return Ok(ToolExecutionResult::text(
-                output.output,
-                details(json!({
-                    "filePath": file_path, "severity": severity_text, "mode": "directory",
-                    "diagnostics": [], "totalDiagnostics": output.total_diagnostics,
-                    "truncated": false, "fileFailures": failures,
-                })),
-            ));
+            let mut directory_details = details(json!({
+                "filePath": file_path, "severity": severity_text, "mode": "directory",
+                "diagnostics": [], "totalDiagnostics": output.total_diagnostics,
+                "truncated": false, "fileFailures": failures,
+            }));
+            if !output.unconfirmed_files.is_empty() {
+                let unconfirmed: Vec<Value> = output
+                    .unconfirmed_files
+                    .iter()
+                    .map(|unconfirmed| {
+                        json!({
+                            "file": unconfirmed.file,
+                            "kind": unconfirmed.kind,
+                            "message": unconfirmed.message,
+                        })
+                    })
+                    .collect();
+                directory_details.insert("unconfirmedFiles".to_string(), Value::Array(unconfirmed));
+            }
+            return Ok(ToolExecutionResult::text(output.output, directory_details));
         }
 
         let result = with_lsp_client(
@@ -139,7 +151,7 @@ pub async fn execute_lsp_diagnostics(
         let diagnostics = filter_diagnostics_by_severity(result.items, Some(severity));
         let total = diagnostics.len();
         let truncated = total > DEFAULT_MAX_DIAGNOSTICS;
-        let output = if total == 0 {
+        let found = if total == 0 {
             "No diagnostics found".to_string()
         } else {
             let mut lines = Vec::new();
@@ -156,17 +168,23 @@ pub async fn execute_lsp_diagnostics(
             );
             lines.join("\n")
         };
+        let unconfirmed_message = result.unconfirmed.map(|unconfirmed| unconfirmed.message);
+        let output = match unconfirmed_message.as_deref() {
+            Some(message) => format!("{message}\n{found}"),
+            None => found,
+        };
         let entries: Vec<Value> = diagnostics
             .iter()
             .map(|diagnostic| json!({ "file": abs_path, "diagnostic": diagnostic }))
             .collect();
-        Ok(ToolExecutionResult::text(
-            output,
-            details(json!({
-                "filePath": file_path, "severity": severity_text, "mode": "file",
-                "diagnostics": entries, "totalDiagnostics": total, "truncated": truncated,
-            })),
-        ))
+        let mut file_details = details(json!({
+            "filePath": file_path, "severity": severity_text, "mode": "file",
+            "diagnostics": entries, "totalDiagnostics": total, "truncated": truncated,
+        }));
+        if let Some(message) = unconfirmed_message {
+            file_details.insert("unconfirmed".to_string(), json!(message));
+        }
+        Ok(ToolExecutionResult::text(output, file_details))
     }
     .await;
     outcome.or_else(|error| {

@@ -80,7 +80,7 @@ async fn post_change_versionless_publish_waits_for_quiescence_and_is_returned() 
 }
 
 #[tokio::test]
-async fn pre_generation_versionless_publish_is_ignored_for_newer_version() {
+async fn pre_generation_versionless_publish_is_returned_as_unconfirmed_for_newer_version() {
     let context = make_client_with(
         json!({ "publishDiagnostics": [{
             "trigger": "didOpen", "diagnostics": [diagnostic_json("pre-generation-versionless")],
@@ -115,13 +115,19 @@ async fn pre_generation_versionless_publish_is_ignored_for_newer_version() {
         .await
         .expect("diagnostics");
 
-    assert_eq!(result.items, vec![]);
-    assert_eq!(transient_kind(&result), Some("freshness_timeout"));
+    // #9271: a push-only server may skip republishing an unchanged result after an edit, so its
+    // silence is not a failure. The answer is its last published diagnostics, flagged unconfirmed.
+    assert_eq!(result.items, vec![diagnostic("pre-generation-versionless")]);
+    assert_eq!(
+        result.unconfirmed.as_ref().map(|error| error.kind),
+        Some("not_republished")
+    );
+    assert_eq!(result.transient_error, None);
     context.stop().await;
 }
 
 #[tokio::test]
-async fn stale_and_future_publish_versions_do_not_satisfy_current_version() {
+async fn stale_publish_is_returned_only_as_unconfirmed_and_future_never_satisfies() {
     for (version, label, content) in [
         (1, "stale", "const stale = 1;\n"),
         (3, "future", "const future = 1;\n"),
@@ -147,12 +153,22 @@ async fn stale_and_future_publish_versions_do_not_satisfy_current_version() {
             .await
             .expect("diagnostics");
 
-        assert_eq!(result.items, vec![], "{label}");
-        assert_eq!(
-            transient_kind(&result),
-            Some("freshness_timeout"),
-            "{label}"
-        );
+        if version == 1 {
+            assert_eq!(result.items, vec![diagnostic(label)], "{label}");
+            assert_eq!(
+                result.unconfirmed.as_ref().map(|error| error.kind),
+                Some("not_republished"),
+                "{label}"
+            );
+            assert_eq!(result.transient_error, None, "{label}");
+        } else {
+            assert_eq!(result.items, vec![], "{label}");
+            assert_eq!(
+                transient_kind(&result),
+                Some("freshness_timeout"),
+                "{label}"
+            );
+        }
         context.stop().await;
     }
 }

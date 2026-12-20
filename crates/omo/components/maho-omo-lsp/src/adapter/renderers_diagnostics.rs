@@ -79,6 +79,26 @@ pub fn render_diagnostics_result(
         .get("totalDiagnostics")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    if details
+        .get("unconfirmed")
+        .and_then(Value::as_str)
+        .is_some_and(|message| !message.is_empty())
+        || details
+            .get("unconfirmedFiles")
+            .and_then(Value::as_array)
+            .is_some_and(|files| !files.is_empty())
+    {
+        // The daemon text includes per-file caveats, even when the previous publish was empty.
+        let summary = theme.fg(
+            "warning",
+            &format!("Unconfirmed diagnostics ({total}). Results may be out of date."),
+        );
+        let output = result_text(result, 0).filter(|output| !output.is_empty());
+        return Text::new(match (options.expanded, output) {
+            (true, Some(output)) => format!("{summary}\n{output}"),
+            _ => summary,
+        });
+    }
     if total == 0 {
         return Text::new(theme.fg("success", "No diagnostics"));
     }
@@ -289,6 +309,60 @@ mod tests {
             .text,
             "<success>No diagnostics</success>"
         );
+    }
+    #[test]
+    fn warns_about_unconfirmed_file_result_in_both_views() {
+        let message = "Earlier diagnostics for a.ts may not reflect this edit.";
+        let details = json!({
+            "mode": "file", "filePath": "a.ts", "severity": "all",
+            "diagnostics": [], "totalDiagnostics": 0, "truncated": false,
+            "unconfirmed": message,
+        });
+        for expanded in [false, true] {
+            let result =
+                json!({"details": details.clone(), "content": [{"type": "text", "text": message}]});
+            let text = render_diagnostics_result(
+                &result,
+                RenderResultOptions {
+                    expanded,
+                    is_partial: false,
+                },
+                &TagTheme,
+            )
+            .text;
+            assert!(text.contains("warning"), "{text}");
+            assert!(!text.contains("success"), "{text}");
+            if expanded {
+                assert!(text.contains(message), "{text}");
+            }
+        }
+    }
+    #[test]
+    fn warns_about_unconfirmed_directory_result_in_both_views() {
+        let message = "Earlier diagnostics for a.ts may not reflect this edit.";
+        let details = json!({
+            "mode": "directory", "filePath": ".", "severity": "all",
+            "diagnostics": [], "totalDiagnostics": 0, "truncated": false,
+            "unconfirmedFiles": [{"file": "a.ts", "kind": "not_republished", "message": message}],
+        });
+        for expanded in [false, true] {
+            let result =
+                json!({"details": details.clone(), "content": [{"type": "text", "text": message}]});
+            let text = render_diagnostics_result(
+                &result,
+                RenderResultOptions {
+                    expanded,
+                    is_partial: false,
+                },
+                &TagTheme,
+            )
+            .text;
+            assert!(text.contains("warning"), "{text}");
+            assert!(!text.contains("success"), "{text}");
+            if expanded {
+                assert!(text.contains(message), "{text}");
+            }
+        }
     }
     #[test]
     fn collapsed_summary_counts_diagnostics_and_files() {

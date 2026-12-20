@@ -35,15 +35,28 @@ pub struct DirectoryDiagnosticsFileFailure {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryDiagnosticsUnconfirmedFile {
+    pub file: String,
+    pub kind: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryDiagnosticsResult {
     pub output: String,
     pub total_diagnostics: usize,
     pub file_failures: Vec<DirectoryDiagnosticsFileFailure>,
+    pub unconfirmed_files: Vec<DirectoryDiagnosticsUnconfirmedFile>,
 }
 
 pub type ListFiles = Arc<dyn Fn(&str, &str, usize) -> Vec<String> + Send + Sync>;
 
-type FileOutcome = (String, Result<Vec<Diagnostic>, String>);
+type FileOutcome = (String, CheckedFileDiagnostics);
+
+struct CheckedFileDiagnostics {
+    outcome: Result<Vec<Diagnostic>, String>,
+    unconfirmed: Option<DirectoryDiagnosticsUnconfirmedFile>,
+}
 
 /// TS `DirectoryDiagnosticsOptions`.
 #[derive(Clone, Default)]
@@ -150,6 +163,7 @@ pub async fn aggregate_diagnostics_for_directory(
             output,
             total_diagnostics: 0,
             file_failures: Vec::new(),
+            unconfirmed_files: Vec::new(),
         });
     }
 
@@ -211,14 +225,26 @@ pub async fn aggregate_diagnostics_for_directory(
         let collected = Arc::clone(&collected);
         let check_signal = check_signal.clone();
         Box::pin(async move {
-            let outcome = match client.diagnostics(&file, check_signal.as_ref()).await {
-                Ok(result) => Ok(result.items),
-                Err(error) => Err(error.to_string()),
+            let checked = match client.diagnostics(&file, check_signal.as_ref()).await {
+                Ok(result) => CheckedFileDiagnostics {
+                    outcome: Ok(result.items),
+                    unconfirmed: result.unconfirmed.map(|unconfirmed| {
+                        DirectoryDiagnosticsUnconfirmedFile {
+                            file: file.clone(),
+                            kind: unconfirmed.kind,
+                            message: unconfirmed.message,
+                        }
+                    }),
+                },
+                Err(error) => CheckedFileDiagnostics {
+                    outcome: Err(error.to_string()),
+                    unconfirmed: None,
+                },
             };
             collected
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push((file, outcome));
+                .push((file, checked));
         }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
     });
     let unavailable_errors: Arc<Mutex<Vec<DirectoryDiagnosticsFileFailure>>> =
@@ -251,6 +277,7 @@ pub async fn aggregate_diagnostics_for_directory(
     .await?;
 
     let mut diagnostics: Vec<(String, Diagnostic)> = Vec::new();
+    let mut unconfirmed_files: Vec<DirectoryDiagnosticsUnconfirmedFile> = Vec::new();
     let mut errors = file_errors;
     errors.extend(std::mem::take(
         &mut *unavailable_errors
@@ -258,8 +285,11 @@ pub async fn aggregate_diagnostics_for_directory(
             .unwrap_or_else(PoisonError::into_inner),
     ));
     let checked = std::mem::take(&mut *outcomes.lock().unwrap_or_else(PoisonError::into_inner));
-    for (file, outcome) in checked {
-        match outcome {
+    for (file, entry) in checked {
+        if let Some(unconfirmed) = entry.unconfirmed {
+            unconfirmed_files.push(unconfirmed);
+        }
+        match entry.outcome {
             Ok(items) => {
                 let filtered = filter_diagnostics_by_severity(items, severity);
                 diagnostics.extend(
@@ -284,6 +314,15 @@ pub async fn aggregate_diagnostics_for_directory(
         format!("Files with errors: {}", errors.len()),
         format!("Total diagnostics: {}", diagnostics.len()),
     ];
+    if !unconfirmed_files.is_empty() {
+        lines.push(String::new());
+        lines.push("Unconfirmed diagnostics:".to_string());
+        lines.extend(
+            unconfirmed_files
+                .iter()
+                .map(|unconfirmed| format!("  {}", unconfirmed.message)),
+        );
+    }
     if !errors.is_empty() {
         lines.push(String::new());
         lines.push("File processing errors:".to_string());
@@ -313,6 +352,7 @@ pub async fn aggregate_diagnostics_for_directory(
         output: lines.join("\n"),
         total_diagnostics: diagnostics.len(),
         file_failures: errors,
+        unconfirmed_files,
     })
 }
 
