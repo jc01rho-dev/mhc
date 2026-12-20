@@ -30,7 +30,10 @@ fn registration(
     if client_id.is_empty() || client_secret.is_empty() {
         return None;
     }
-    let user_agent = user_agent.to_owned();
+    let user_agent = get("GOOGLE_PER_USER_QUOTA_USER_AGENT")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| user_agent.to_owned());
     Some(GooglePerUserQuotaProviderOptions {
         client: GooglePerUserQuotaClient {
             client_id: client_id.to_owned(),
@@ -102,5 +105,34 @@ mod tests {
         assert!(registration(&env, "default/1", secrets.clone()).is_some());
         env.insert(env_name("GOOGLE_PER_USER_QUOTA_CLIENT_SECRET"), "  ".into());
         assert!(registration(&env, "default/1", secrets).is_none());
+    }
+
+    #[test]
+    fn host_user_agent_override_reaches_provider_models() {
+        let env = HashMap::from([
+            (env_name("GOOGLE_PER_USER_QUOTA"), "1".to_owned()),
+            (env_name("GOOGLE_PER_USER_QUOTA_CLIENT_ID"), "id".to_owned()),
+            (
+                env_name("GOOGLE_PER_USER_QUOTA_CLIENT_SECRET"),
+                "secret".to_owned(),
+            ),
+            (
+                env_name("GOOGLE_PER_USER_QUOTA_USER_AGENT"),
+                " custom/2 ".to_owned(),
+            ),
+        ]);
+        let options = registration(&env, "default/1", Arc::new(UnavailableSecrets)).unwrap();
+        let provider = google_per_user_quota_provider(options).unwrap();
+        let models = provider.get_models();
+        assert!(!models.is_empty());
+        for model in models {
+            assert_eq!(
+                model
+                    .headers
+                    .as_ref()
+                    .and_then(|headers| headers.get("User-Agent")),
+                Some(&"custom/2".to_owned())
+            );
+        }
     }
 }
