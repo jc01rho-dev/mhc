@@ -57,6 +57,9 @@ pub struct HostProtocolInfo {
 pub enum HostLifecycle {
     Ready,
     Stopping,
+    /// A supervisor whose child stopped answering new connections (oh-my-openagent#14659): it refuses new work until
+    /// a successor takes over.
+    Unresponsive,
 }
 
 pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
@@ -103,6 +106,7 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
         lifecycle: match object.get("lifecycle").and_then(Value::as_str) {
             Some("ready") => Some(HostLifecycle::Ready),
             Some("stopping") => Some(HostLifecycle::Stopping),
+            Some("unresponsive") => Some(HostLifecycle::Unresponsive),
             _ => None,
         },
         protocol_version: object

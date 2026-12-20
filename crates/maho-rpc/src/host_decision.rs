@@ -73,6 +73,9 @@ pub enum RefuseReason {
     Protocol,
     Capability,
     HostStopping,
+    /// Its supervisor answers `lifecycle: "unresponsive"` (oh-my-openagent#14659).
+    #[serde(rename = "host_unresponsive")]
+    HostUnresponsive,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,6 +108,9 @@ pub enum HostRefusalReason {
     HostBusy,
     HostStopping,
     HostStalled,
+    HostUnresponsive,
+    /// The unresponsive generation recorded no launch profile, so its isolation is unknown (senpi#8586).
+    LaunchProfileUnknown,
 }
 impl HostRefusalReason {
     pub const fn as_str(self) -> &'static str {
@@ -116,6 +122,8 @@ impl HostRefusalReason {
             Self::HostBusy => "host_busy",
             Self::HostStopping => "host_stopping",
             Self::HostStalled => "host_stalled",
+            Self::HostUnresponsive => "host_unresponsive",
+            Self::LaunchProfileUnknown => "launch_profile_unknown",
         }
     }
 }
@@ -146,6 +154,8 @@ impl HostEnsureRefusedError {
             HostRefusalReason::HostBusy => "its socket accepts connections but did not answer inside the probe budget: a live host under load, which is never ended to make room for a replacement".into(),
             HostRefusalReason::HostStopping => "this generation is stopping; wait for its exit before launching a successor".into(),
             HostRefusalReason::HostStalled => "nothing reaches its socket, but its process is alive and its own loop-lag watchdog measured a recent stall: a stalled host is still serving its sessions, so it is neither stopped nor replaced".into(),
+            HostRefusalReason::HostUnresponsive => "its supervisor answers, but the host behind it stopped answering new connections; new work is refused there, and the turns it holds keep running until a successor takes the socket".into(),
+            HostRefusalReason::LaunchProfileUnknown => "its supervisor answers that the host stopped answering, but it recorded no launch profile, so whether its sessions ran without extension discovery is unknown; it is not replaced - stop it explicitly and ensure again".into(),
         };
         Self {
             socket: socket.into(),
@@ -247,6 +257,13 @@ pub fn decide_host_action(
     if host.lifecycle == Some(HostLifecycle::Stopping) {
         return HostDecision::Refuse {
             reason: RefuseReason::HostStopping,
+            upgradeable: false,
+        };
+    }
+    // Never attached to: it refuses every request a new client sends (oh-my-openagent#14659).
+    if host.lifecycle == Some(HostLifecycle::Unresponsive) {
+        return HostDecision::Refuse {
+            reason: RefuseReason::HostUnresponsive,
             upgradeable: false,
         };
     }

@@ -112,6 +112,27 @@ pub async fn ensure_prepared_host(
         prepared.protocol = protocol;
         prepared.decision = decision;
     }
+    // senpi `ensureHostLocked`: an unresponsive generation is replaced, never attached to (oh-my-openagent#14659).
+    if let Some(protocol) = prepared.protocol.clone().filter(|protocol| {
+        protocol.lifecycle == Some(crate::host_protocol_info::HostLifecycle::Unresponsive)
+    }) {
+        let registered = prepared.registration.clone().filter(|owner| {
+            owner
+                .socket
+                .as_deref()
+                .is_none_or(|recorded| recorded == socket)
+        });
+        let result = crate::host_ensure_handoff::replace_unresponsive_generation(
+            socket,
+            agent_dir,
+            handoff,
+            &protocol,
+            registered.as_ref(),
+        )
+        .await;
+        prepared.lock.release().map_err(std::io::Error::other)?;
+        return result;
+    }
     let attached_pid = prepared
         .registration
         .as_ref()
@@ -151,6 +172,7 @@ pub async fn ensure_prepared_host(
                 RefuseReason::Protocol => "protocol",
                 RefuseReason::Capability => "capability",
                 RefuseReason::HostStopping => "host_stopping",
+                RefuseReason::HostUnresponsive => "host_unresponsive",
             }));
         }
         HostDecision::Handoff { .. } => {
