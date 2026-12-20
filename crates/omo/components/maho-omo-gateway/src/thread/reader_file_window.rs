@@ -253,3 +253,210 @@ pub fn read_recovery_page(
         },
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_line_classifies_objects_blanks_and_non_objects() {
+        assert_eq!(parse_line(""), ParsedLine::Blank);
+        assert_eq!(parse_line("   \t  "), ParsedLine::Blank);
+        assert_eq!(
+            parse_line(r#"{"id":"e0","type":"message"}"#),
+            ParsedLine::Entry(json!({ "id": "e0", "type": "message" }))
+        );
+        assert_eq!(parse_line("[1,2,3]"), ParsedLine::Skipped);
+        assert_eq!(parse_line("42"), ParsedLine::Skipped);
+        assert_eq!(parse_line(r#""scalar""#), ParsedLine::Skipped);
+        assert_eq!(parse_line("{not json"), ParsedLine::Skipped);
+        assert_eq!(parse_line("\u{fffd}"), ParsedLine::Skipped);
+        let lossy = String::from_utf8_lossy(&[0xff, 0xfe]);
+        assert_eq!(parse_line(&lossy), ParsedLine::Skipped);
+    }
+
+    #[test]
+    fn file_revision_changes_on_mtime_or_size_change() {
+        let base = FileSnapshot {
+            dev: 1,
+            ino: 2,
+            size: 100,
+            mtime_nanos: 1_000_000_000,
+            ctime_nanos: 2_000_000_000,
+        };
+        let revision = file_revision(&base);
+        let (size, hex) = revision.split_once('.').expect("revision is <size>.<hash>");
+        assert_eq!(size, "100");
+        assert_eq!(hex.len(), 64);
+        assert!(hex.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_eq!(revision, format!("100.{hex}"));
+        assert_eq!(
+            file_revision(&base),
+            revision,
+            "the revision is deterministic"
+        );
+        let changes = [
+            ("size", FileSnapshot { size: 101, ..base }),
+            (
+                "mtime_nanos",
+                FileSnapshot {
+                    mtime_nanos: 1_000_000_001,
+                    ..base
+                },
+            ),
+            (
+                "ctime_nanos",
+                FileSnapshot {
+                    ctime_nanos: 2_000_000_001,
+                    ..base
+                },
+            ),
+            ("dev", FileSnapshot { dev: 9, ..base }),
+            ("ino", FileSnapshot { ino: 9, ..base }),
+        ];
+        for (label, changed) in changes {
+            let next = file_revision(&changed);
+            assert_ne!(next, revision, "{label} change must change the revision");
+            let (next_size, next_hex) = next.split_once('.').expect("revision is <size>.<hash>");
+            assert_eq!(next_size, changed.size.to_string().as_str(), "{label}");
+            assert_eq!(next_hex.len(), 64, "{label}");
+            assert!(next_hex.chars().all(|ch| ch.is_ascii_hexdigit()), "{label}");
+        }
+    }
+
+    #[test]
+    fn read_file_window_handles_missing_offset_bounds_and_tail_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing.jsonl");
+        let absent: WindowOutcome<(u64, u64)> =
+            read_file_window(&missing, FileWindowOffset::Offset(0), |_, _, start, end| {
+                Ok(WindowOutcome::Ok((start, end)))
+            });
+        assert_eq!(absent, WindowOutcome::Missing);
+        let directory: WindowOutcome<(u64, u64)> =
+            read_file_window(dir.path(), FileWindowOffset::Tail, |_, _, start, end| {
+                Ok(WindowOutcome::Ok((start, end)))
+            });
+        assert_eq!(directory, WindowOutcome::Missing);
+
+        let small = dir.path().join("small.jsonl");
+        std::fs::write(&small, b"1234567890").expect("write small file");
+        let size = 10u64;
+        let beyond: WindowOutcome<(u64, u64)> = read_file_window(
+            &small,
+            FileWindowOffset::Offset(size + 10),
+            |_, _, start, end| Ok(WindowOutcome::Ok((start, end))),
+        );
+        assert_eq!(beyond, WindowOutcome::Changed);
+        let at_end: WindowOutcome<(u64, u64)> = read_file_window(
+            &small,
+            FileWindowOffset::Offset(size),
+            |_, _, start, end| Ok(WindowOutcome::Ok((start, end))),
+        );
+        assert_eq!(at_end, WindowOutcome::Ok((size, size)));
+
+        let big = dir.path().join("big.jsonl");
+        let big_size = THREAD_READ_MAX_BYTES + 4_096;
+        std::fs::write(&big, vec![b'a'; big_size]).expect("write large file");
+        let tail: WindowOutcome<(u64, u64)> =
+            read_file_window(&big, FileWindowOffset::Tail, |_, _, start, end| {
+                Ok(WindowOutcome::Ok((start, end)))
+            });
+        let expected_start = (big_size - THREAD_READ_MAX_BYTES) as u64;
+        assert_eq!(
+            tail,
+            WindowOutcome::Ok((expected_start, big_size as u64)),
+            "a tail window starts one capped window back from the end"
+        );
+    }
+
+    #[test]
+    fn read_range_errors_on_truncated_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("short.jsonl");
+        std::fs::write(&path, b"abc").expect("write short file");
+        let mut file = File::open(&path).expect("open short file");
+        let inside = read_range(&mut file, 1, 2).expect("read inside the file");
+        assert_eq!(inside, b"bc".to_vec());
+        let past_end = read_range(&mut file, 0, 10).expect_err("a short file is an error");
+        assert_eq!(past_end.kind(), std::io::ErrorKind::UnexpectedEof);
+        let at_eof = read_range(&mut file, 3, 1).expect_err("reading at EOF is an error");
+        assert_eq!(at_eof.kind(), std::io::ErrorKind::UnexpectedEof);
+        let beyond_eof = read_range(&mut file, 10, 1).expect_err("seeking past EOF is an error");
+        assert_eq!(beyond_eof.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn read_recovery_page_handles_revision_mismatch_oversized_skip_and_budget_paging() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("recovery.jsonl");
+        let line_a =
+            json!({ "id": "a", "message": { "role": "user", "content": "aaa" } }).to_string();
+        let line_huge = json!({ "id": "huge", "content": "x".repeat(4_000) }).to_string();
+        let line_b =
+            json!({ "id": "b", "message": { "role": "user", "content": "bbb" } }).to_string();
+        let line_c =
+            json!({ "id": "c", "message": { "role": "user", "content": "ccc" } }).to_string();
+        assert_eq!(line_a.len(), line_b.len());
+        assert_eq!(line_b.len(), line_c.len());
+        let content = format!("{line_a}\n{line_huge}\n{line_b}\n{line_c}\n");
+        std::fs::write(&path, content.as_bytes()).expect("write recovery file");
+        let snapshot = snapshot_of(&std::fs::metadata(&path).expect("metadata"));
+        let revision = file_revision(&snapshot);
+
+        let stale = read_recovery_page(&path, "stale-revision", 0, false, 10, 1_024);
+        assert!(matches!(stale, WindowOutcome::Changed));
+
+        let skipped = read_recovery_page(&path, &revision, 0, false, 10, 1_024);
+        let WindowOutcome::Ok(page) = skipped else {
+            panic!("oversized recovery page");
+        };
+        let ids: Vec<&str> = page
+            .items
+            .iter()
+            .filter_map(|item| item.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, vec!["a", "b", "c"]);
+        assert_eq!(page.skipped_lines, 1);
+        assert_eq!(
+            page.encoded_bytes,
+            line_a.len() + line_b.len() + line_c.len()
+        );
+        assert_eq!(page.next_offset, None);
+        assert!(!page.next_skip);
+
+        let budget = line_a.len();
+        let mut offset = 0u64;
+        let mut seen: Vec<String> = Vec::new();
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            assert!(pages <= 4, "recovery paging must terminate");
+            let outcome = read_recovery_page(&path, &revision, offset, false, 10, budget);
+            let WindowOutcome::Ok(page) = outcome else {
+                panic!("paged recovery window at offset {offset}");
+            };
+            assert!(page.encoded_bytes <= budget);
+            assert!(!page.next_skip);
+            assert_eq!(page.items.len(), 1, "each page carries one entry");
+            let expected_skipped = if pages == 1 { 1usize } else { 0 };
+            assert_eq!(page.skipped_lines, expected_skipped);
+            for item in &page.items {
+                seen.push(
+                    item.get("id")
+                        .and_then(Value::as_str)
+                        .expect("entry id")
+                        .to_owned(),
+                );
+            }
+            let Some(next) = page.next_offset else {
+                break;
+            };
+            assert!(next > offset, "next_offset advances past the paged entries");
+            offset = next;
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(seen, vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]);
+    }
+}
