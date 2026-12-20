@@ -111,6 +111,7 @@ pub fn thread_operation_failure(
         next_action: next_action.into(),
         details,
         uncertain: None,
+        template: None,
     }
 }
 

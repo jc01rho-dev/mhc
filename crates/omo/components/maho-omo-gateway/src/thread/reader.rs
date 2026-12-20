@@ -20,7 +20,6 @@ use sha2::{Digest, Sha256};
 use super::contracts_results::ThreadReadSource;
 use super::errors::{ThreadToolFailure, thread_tool_failure};
 use super::operation_errors::thread_operation_failure;
-pub use super::paged_reader::stale_entry_cursor;
 pub use super::read_cursor::{
     CursorDirection, THREAD_TAIL_MAX_ITEMS, cursor_direction, decode_transcript_cursor,
     is_read_cursor,
@@ -206,6 +205,16 @@ fn missing_transcript(path: &Path) -> Box<ThreadToolFailure> {
         "not_found",
         format!("No session transcript exists at {}.", path.display()),
         "Call thread_list (tool.thread_list() in an eval cell) to get a current thread value, then read that thread instead.",
+    )
+}
+
+/// The one `cursor_stale` refusal (upstream `staleEntryCursor`): every reader whose cursor no longer names the same
+/// entries answers it, the transcript read here and an entry page read elsewhere alike.
+pub fn stale_entry_cursor() -> Box<ThreadToolFailure> {
+    fail(
+        "cursor_stale",
+        "The transcript changed after this cursor was issued, so its position no longer names the same entries.",
+        "Re-read the thread without a cursor to restart from a current revision.",
     )
 }
 
@@ -512,12 +521,12 @@ pub fn read_transcript_window(
     }) = &cursor
     {
         let ReadSource::Jsonl { path, .. } = &source else {
-            return Err(Box::new(stale_entry_cursor()));
+            return Err(stale_entry_cursor());
         };
         let page = match read_recovery_page(path, revision, *offset, *skip, tail_items, max_bytes) {
             WindowOutcome::Ok(page) => page,
             WindowOutcome::Missing => return Err(missing_transcript(path)),
-            WindowOutcome::Changed => return Err(Box::new(stale_entry_cursor())),
+            WindowOutcome::Changed => return Err(stale_entry_cursor()),
         };
         return Ok(TranscriptReadSlice {
             source: source_kind,
@@ -558,12 +567,12 @@ pub fn read_transcript_window(
         let tail = match load_jsonl_tail(path, count, message_view) {
             WindowOutcome::Ok(tail) => tail,
             WindowOutcome::Missing => return Err(missing_transcript(path)),
-            WindowOutcome::Changed => return Err(Box::new(stale_entry_cursor())),
+            WindowOutcome::Changed => return Err(stale_entry_cursor()),
         };
         let revision = view_revision(tail_revision_of(&tail));
         if let Some((cursor_revision, before, _)) = file_tail {
             if cursor_revision != &revision || before > tail.entries.len() {
-                return Err(Box::new(stale_entry_cursor()));
+                return Err(stale_entry_cursor());
             }
         }
         let has_message = if message_view {
@@ -614,7 +623,7 @@ pub fn read_transcript_window(
         });
     }
     if file_tail.is_some() {
-        return Err(Box::new(stale_entry_cursor()));
+        return Err(stale_entry_cursor());
     }
 
     let (loaded_entries, skipped_lines, read_source_kind, read_source_incomplete) = match &source {
@@ -638,7 +647,7 @@ pub fn read_transcript_window(
         .as_ref()
         .is_some_and(|cursor| cursor.revision() != revision)
     {
-        return Err(Box::new(stale_entry_cursor()));
+        return Err(stale_entry_cursor());
     }
     let entries = viewed(loaded_entries);
     let page_older =
@@ -788,7 +797,7 @@ mod tests {
         let grown = entries(4);
         let stale =
             read_transcript(ReadSource::Live(&grown), Some(1), Some(&cursor)).expect_err("stale");
-        assert_eq!(stale.code.as_str(), "cursor_stale");
+        assert_eq!(stale, stale_entry_cursor());
         let invalid =
             read_transcript(ReadSource::Live(&grown), None, Some("zz")).expect_err("invalid");
         assert_eq!(invalid.code.as_str(), "cursor_invalid");

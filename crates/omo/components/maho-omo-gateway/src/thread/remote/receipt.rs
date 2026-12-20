@@ -58,17 +58,50 @@ fn outcome_of(
     if sent["thread_id"].as_str() != Some(thread) {
         return Ok(ReceiptOutcome::OutcomeUnavailable);
     }
-    let (Some(sent_id), Some(device)) = (sent["delivery_id"].as_str(), sent["device"].as_str())
+    let reconciled = reconcile_remote_receipt(store, caller, &retained.idempotency_key, sent)?;
+    Ok(serde_json::from_value(reconciled["outcome"].clone())
+        .unwrap_or(ReceiptOutcome::OutcomeUnavailable))
+}
+
+/// A remote send answered from its own retained receipt, as the sender's relay transport answers a keyed repeat and
+/// `thread_read { delivery_id }` reads the outcome: `first` is the send's recorded success. A success whose peer gave
+/// no usable delivery id already proves the key was used, so it is marked deduplicated with the outcome unavailable
+/// and the receipt is not consulted (omo 6ca0716463). Otherwise the retained outcome is reconciled; this build's
+/// sessions port has no receipt query to the peer, so the peer is never asked and what the receipt holds stands.
+pub fn reconcile_remote_receipt(
+    store: &dyn GatewayStoreApi,
+    caller: &str,
+    key: &str,
+    first: &Value,
+) -> Result<Value, StoreError> {
+    let unavailable =
+        || serde_json::to_value(ReceiptOutcome::OutcomeUnavailable).unwrap_or(Value::Null);
+    let mut answer = first.clone();
+    let Some(delivery_id) = first["delivery_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
     else {
-        return Ok(ReceiptOutcome::OutcomeUnavailable);
+        if let Some(object) = answer.as_object_mut() {
+            object.insert("deduplicated".to_owned(), Value::Bool(true));
+            object.insert("outcome".to_owned(), unavailable());
+        }
+        return Ok(answer);
     };
-    store.reconcile_remote_receipt(&ReconcileRemoteReceiptRequest {
+    let outcome = store.reconcile_remote_receipt(&ReconcileRemoteReceiptRequest {
         now: store.now(),
-        principal,
-        idempotency_key: retained.idempotency_key.clone(),
-        delivery_id: sent_id.to_owned(),
-        target_durable_id: thread.to_owned(),
-        device: device.to_owned(),
+        principal: format!("session:{caller}"),
+        idempotency_key: key.to_owned(),
+        delivery_id: delivery_id.to_owned(),
+        target_durable_id: first["thread_id"].as_str().unwrap_or_default().to_owned(),
+        device: first["device"].as_str().unwrap_or_default().to_owned(),
         outcome: ReceiptOutcome::OutcomeUnavailable,
-    })
+    })?;
+    if let Some(object) = answer.as_object_mut() {
+        object.insert("deduplicated".to_owned(), Value::Bool(true));
+        object.insert(
+            "outcome".to_owned(),
+            serde_json::to_value(outcome).unwrap_or_else(|_| unavailable()),
+        );
+    }
+    Ok(answer)
 }

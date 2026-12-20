@@ -1674,12 +1674,12 @@ async fn thread_create_same_key_recovery_14569_keeps_worktree_first_cause_and_un
         });
         let first = run_tool(&component, "thread_create", args.clone()).await;
         assert_eq!(first["error"]["code"], "idempotency_uncertain", "{first}");
-        let first_msg = first["error"]["message"].clone();
+        let first_code = first["error"]["code"].clone();
         let first_details = first["error"]["details"].clone();
         for _ in 0..2 {
             let retry = run_tool(&component, "thread_create", args.clone()).await;
             assert_eq!(retry["error"]["code"], "idempotency_uncertain", "{retry}");
-            assert_eq!(retry["error"]["details"]["error_note"], first_msg);
+            assert_eq!(retry["error"]["details"]["error_note"], first_code);
             assert_eq!(retry["error"]["details"]["first_cause"], first_details);
         }
         assert_eq!(create_opens(&daemon).len(), 1);

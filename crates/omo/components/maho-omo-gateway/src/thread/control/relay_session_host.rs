@@ -32,6 +32,7 @@ use super::port::{
     ControlError, ControlResult, SessionAdoptRequest, SessionHost, SessionOpenOptions,
     SessionOpenRequest, refuse,
 };
+use super::refusal_texts::{Slots, refusal};
 use super::session_host::{OPEN_SESSION_FORK, opened_thread};
 
 const ROUTE_UNLISTED: &str = "route_unlisted";
@@ -176,30 +177,34 @@ impl RelaySessionHost {
         };
         let shown = escape_for_display(reason);
         let device = &self.device;
-        let session_msg = if created {
+        let kept = worktree.is_some() && (created || left.is_some());
+        let (sentence, with_worktree) = if created {
             if routing_id.is_none() {
-                format!(
-                    "Device {device} made thread {thread}, but its route does not reach it ({shown}), and its open named no routing id to end it by: it is left with no live owner."
+                (
+                    "control.relay_made_unowned",
+                    "control.relay_made_unowned_worktree",
                 )
             } else {
-                format!(
-                    "Device {device} made thread {thread}, but its route does not reach it ({shown}), and ending it there failed: it is left with no live owner."
+                (
+                    "control.relay_made_end_failed",
+                    "control.relay_made_end_failed_worktree",
                 )
             }
         } else {
-            format!(
-                "Device {device} took the open, but its route does not reach the session it made ({shown}): no thread host there that this account reaches takes new threads."
+            (
+                "control.relay_open_unreachable",
+                "control.relay_open_unreachable_worktree",
             )
         };
-        let kept = worktree.is_some() && (created || left.is_some());
-        let remains = match (kept, worktree) {
-            (true, Some(wt)) => format!(
-                " The worktree {} made for it is still on that device.",
-                wt.path
-            ),
-            _ if created => String::new(),
-            _ => " Nothing was left behind.".to_owned(),
-        };
+        let mut slots = Slots::new();
+        slots.insert("device".to_owned(), device.clone());
+        slots.insert("reason".to_owned(), shown.clone());
+        if created {
+            slots.insert("thread".to_owned(), thread.to_owned());
+        }
+        if kept && let Some(wt) = worktree {
+            slots.insert("worktree".to_owned(), wt.path.clone());
+        }
         let mut details = Map::new();
         details.insert("device".to_owned(), json!(device));
         details.insert("reason".to_owned(), json!(shown));
@@ -222,12 +227,11 @@ impl RelaySessionHost {
                 );
             }
         }
-        refuse(
-            "device_unavailable",
-            format!("{session_msg}{remains}"),
-            "Start omo on that device (an omo session, or omo daemon run), or create the thread on another device.",
+        ControlError::Refused(Box::new(refusal(
+            if kept { with_worktree } else { sentence },
+            &slots,
             Some(Value::Object(details)),
-        )
+        )))
     }
 
     pub async fn held_under(&self, durable: Option<&str>) -> Option<String> {

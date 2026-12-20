@@ -130,6 +130,8 @@ mod intake_tests;
 mod ledger_change_tests;
 #[path = "live_surface_endpoints_tests.rs"]
 mod live_surface_endpoints_tests;
+#[path = "live_surface_tui_tests.rs"]
+mod live_surface_tui_tests;
 #[path = "local_entry_page_tests.rs"]
 mod local_entry_page_tests;
 #[path = "native_thread_host_tests.rs"]
@@ -164,6 +166,8 @@ mod thread_create_tests;
 mod thread_message_size_limit_tests;
 #[path = "thread_operation_errors_tests.rs"]
 mod thread_operation_errors_tests;
+#[path = "thread_send_book_tests.rs"]
+mod thread_send_book_tests;
 #[path = "tool_receipts_tests.rs"]
 mod tool_receipts_tests;
 #[path = "wake_carrier_tests.rs"]

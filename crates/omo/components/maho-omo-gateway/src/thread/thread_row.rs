@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 
 use super::address_book::{AddressEntry, HostSessionStatus};
 use super::contracts_results::{ThreadResultSummary, ThreadStatus, thread_link};
+use super::errors::RPC_HOST_UNAVAILABLE;
 use super::host_view::ThreadHostSession;
 use super::thread_state::{activity_detail, retry_wait, thread_state};
 
@@ -159,10 +160,30 @@ pub fn opened_result(opened: &ThreadResultSummary, deduplicated: bool) -> Value 
     Value::Object(result)
 }
 
+/// A thread result code as the current build names it (senpi-task `host-refusal.ts` `currentThreadCode`). A result
+/// stored before #16510 (a tool receipt replays it for 30 days) may carry the host's wire code where today's result
+/// answers `device_unavailable`; any other value is kept.
+pub fn current_thread_code(code: &mut Value) {
+    if code.as_str() == Some(RPC_HOST_UNAVAILABLE) {
+        *code = Value::String("device_unavailable".to_owned());
+    }
+}
+
+/// A stored failure (an error, a warning, an undelivered prompt) with the code a current call answers, in place.
+fn stored_failure(failure: &mut Value) {
+    if let Some(code) = failure
+        .as_object_mut()
+        .and_then(|failure| failure.get_mut("code"))
+    {
+        current_thread_code(code);
+    }
+}
+
 /// A stored tool receipt in today's shape (upstream `currentResult`): receipts live 30 days, so a retry under the same
 /// idempotency key can replay a result a build before #14044 wrote, with a nested `thread` object or `thread_id`, rows
-/// carrying routing ids and endpoint internals, an endpoint kind on a delivery, and candidates named `id`. Each is mapped
-/// to the shape a current call answers; a current result comes back unchanged.
+/// carrying routing ids and endpoint internals, an endpoint kind on a delivery, and candidates named `id`; or one a build
+/// before #16510 wrote, with the retired unavailable code in an error, a warning, an undelivered prompt or
+/// `local_name_unavailable`. Each is mapped to the shape a current call answers; a current result comes back unchanged.
 pub fn current_result(result: Value) -> Value {
     let Value::Object(mut value) = result else {
         return result;
@@ -172,6 +193,9 @@ pub fn current_result(result: Value) -> Value {
             return Value::Object(value);
         };
         let mut error = error;
+        if let Some(code) = error.get_mut("code") {
+            current_thread_code(code);
+        }
         if let Some(candidates) = value.get("candidates") {
             let mapped = stored_candidates(candidates);
             value.insert("candidates".to_owned(), mapped);
@@ -234,6 +258,19 @@ pub fn current_result(result: Value) -> Value {
         let mut prompt = prompt;
         prompt.remove("endpoint");
         value.insert("prompt".to_owned(), Value::Object(prompt));
+    }
+    if let Some(error) = value
+        .get_mut("prompt")
+        .and_then(Value::as_object_mut)
+        .and_then(|prompt| prompt.get_mut("error"))
+    {
+        stored_failure(error);
+    }
+    if let Some(Value::Array(warnings)) = value.get_mut("warnings") {
+        warnings.iter_mut().for_each(stored_failure);
+    }
+    if let Some(code) = value.get_mut("local_name_unavailable") {
+        current_thread_code(code);
     }
     Value::Object(value)
 }
@@ -594,6 +631,68 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn a_receipt_a_build_before_16510_stored_replays_device_unavailable_in_every_code_field() {
+        // tools.test.ts (#16510): the retired wire code in an error, a warning, an undelivered prompt and
+        // local_name_unavailable comes back as device_unavailable; every other field as stored.
+        let retired = ["host", "unavailable"].join("_");
+        let refusal = |code: &str, message: &str| serde_json::json!({ "code": code, "message": message, "next_action": "Retry when the host runs." });
+        let closed = current_result(serde_json::json!({
+            "kind": "error",
+            "error": {
+                "code": retired,
+                "message": "The thread host is unavailable.",
+                "next_action": "Retry when the host runs.",
+                "details": { "reason": "host_not_answering" },
+            },
+        }));
+        assert_eq!(
+            closed,
+            serde_json::json!({
+                "kind": "error",
+                "error": {
+                    "code": "device_unavailable",
+                    "message": "The thread host is unavailable.",
+                    "next_action": "Retry when the host runs.",
+                    "details": { "reason": "host_not_answering" },
+                },
+            })
+        );
+        let row = serde_json::json!({
+            "kind": "ok",
+            "thread": "dur-made",
+            "name": "made",
+            "status": "live",
+            "cwd": "/w",
+            "created_at": "2026-12-01T00:00:00.000Z",
+            "updated_at": null,
+            "link": "[made](omo-thread://v1/dur-made)",
+            "surface": "daemon",
+            "state": "idle",
+            "deduplicated": false,
+        });
+        let mut stored = row.clone();
+        stored["prompt"] =
+            serde_json::json!({ "error": refusal(&retired, "The prompt was not delivered.") });
+        stored["warnings"] = serde_json::json!([refusal(&retired, "The alias was not claimed.")]);
+        stored["local_name_unavailable"] = serde_json::json!(retired);
+        let mut expected = row;
+        expected["prompt"] = serde_json::json!({
+            "error": refusal("device_unavailable", "The prompt was not delivered."),
+        });
+        expected["warnings"] =
+            serde_json::json!([refusal("device_unavailable", "The alias was not claimed.")]);
+        expected["local_name_unavailable"] = serde_json::json!("device_unavailable");
+        assert_eq!(current_result(stored), expected);
+
+        // Any other code, and a prompt with no error, are kept.
+        let mut other = serde_json::json!({ "code": "name_conflict" });
+        current_thread_code(&mut other["code"]);
+        assert_eq!(other, serde_json::json!({ "code": "name_conflict" }));
+        let none = serde_json::json!({ "kind": "ok", "thread": "t", "prompt": null });
+        assert_eq!(current_result(none.clone()), none);
     }
 
     #[test]

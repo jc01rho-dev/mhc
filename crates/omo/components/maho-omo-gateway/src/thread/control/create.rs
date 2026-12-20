@@ -36,7 +36,9 @@ use super::port::{
     ControlError, ControlResult, SessionAdoptRequest, SessionHost, SessionOpenOptions,
     SessionOpenRequest,
 };
+use super::prompt_guidance::{BEHIND_CAP_GUIDANCE, queued_prompt_guidance};
 use super::prompt_start::PromptStart;
+use super::refusal_texts::{Slots, with_guidance};
 use super::session_host::created_thread_id;
 
 const RENAME_REASON_MAX_CHARS: usize = 300;
@@ -549,6 +551,16 @@ fn record_creator(
     }
 }
 
+/// `String(value)` of a JSON scalar as upstream renders it: a string as it is, a number or a bool as JSON writes it, and
+/// `undefined` when absent.
+fn scalar_text(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(other @ (Value::Number(_) | Value::Bool(_))) => other.to_string(),
+        _ => "undefined".to_owned(),
+    }
+}
+
 /// The answer says who opened the new thread, `created_by: null` when no session made the call (a script or
 /// the CLI), never leaving it out (#15221 row 25).
 fn with_created_by(mut created: Value, creator: Option<&str>) -> Value {
@@ -798,14 +810,30 @@ async fn prompt_that_ran(
         .device
         .as_deref()
         .map_or_else(String::new, |device| format!(" on device {device}"));
-    if waiting_kind.as_deref() == Some("wake") {
-        prompt.insert(
-            "next_action".to_owned(),
-            json!(format!(
-                "The prompt is stored{where_text} and runs when {} wakes: do not send it again. Check it with thread_read (tool.thread_read({{ thread }}) in an eval cell).",
-                thread.thread
-            )),
-        );
+    // The guidance is a template (control/refusal-texts.ts), so a receipt records its id and slots, never the sentence.
+    if waiting_kind.as_deref() == Some("wake")
+        && let Some(queued) = queued_prompt_guidance(
+            Some(&delivery),
+            thread.thread.as_str(),
+            thread.device.as_deref(),
+        )
+    {
+        prompt = with_guidance(prompt, "next_action", queued.id, &queued.slots);
+        return Ok(PromptOutcome::Prompt(Value::Object(prompt)));
+    }
+    if !local
+        && kind == "follow_up"
+        && let Some(wait) = waiting_on
+            .as_ref()
+            .filter(|wait| wait.get("kind").and_then(Value::as_str) == Some("engine_turn_cap"))
+    {
+        // A prompt its thread holds behind its engine-turn cap: the guidance is a template, so a receipt records its id
+        // and slots and a repeat replays the sentence byte-equal.
+        let mut slots = Slots::new();
+        slots.insert("thread".to_owned(), thread.thread.clone());
+        slots.insert("reason".to_owned(), scalar_text(wait.get("reason")));
+        slots.insert("count".to_owned(), scalar_text(wait.get("count")));
+        prompt = with_guidance(prompt, "next_action", BEHIND_CAP_GUIDANCE, &slots);
         return Ok(PromptOutcome::Prompt(Value::Object(prompt)));
     }
     if !local && kind == "follow_up" {

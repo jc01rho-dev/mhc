@@ -28,7 +28,10 @@ use super::bare::{BareResolved, device_name_of, resolve_bare};
 use super::device::{AccountDevice, AccountDevices, device_rows, resolve_account_device};
 use super::on_device::resolve_on_device;
 use super::probe::pinned;
-use super::refusals::{ThreadRefusal, refusal, tool_refusal, with_addresses};
+use super::refusals::{
+    DEVICE_ADDRESS_HINT, LISTING_UNREACHABLE, ThreadRefusal, as_refusal, listing_failure, refusal,
+    tool_refusal, with_addresses,
+};
 use super::types::{Found, ResolveContext, ResolveOptions, Resolved, ResolvedWhere};
 use maho_thread_address_core::{DeviceListing, DeviceRef};
 
@@ -56,12 +59,11 @@ async fn roster_for(
     }
     match account_devices(remote.client.as_ref()).await {
         Ok(read) => Ok(read.devices),
-        Err(message) => Err(refusal(
-            "device_unavailable",
+        Err(message) => Err(as_refusal(listing_failure(
+            message,
             "This device's device service could not list the account's devices.",
-            "Retry when the device service is reachable.",
-            Some(json!({ "device": device, "reason": message })),
-        )),
+            Some(device),
+        ))),
     }
 }
 
@@ -200,12 +202,11 @@ async fn other_holder(
         AccountAttempt::None => return None,
         AccountAttempt::Unavailable(unavailable) => return Some(unavailable),
         AccountAttempt::Failed(message) => {
-            return Some(refusal(
-                "device_unavailable",
+            return Some(as_refusal(listing_failure(
+                message,
                 "The account's session listing could not be read to confirm the session's device.",
-                "Retry when the device service is reachable.",
-                Some(json!({ "reason": message })),
-            ));
+                None,
+            )));
         }
         AccountAttempt::Account(account) => account,
     };
@@ -247,7 +248,7 @@ async fn other_holder(
         format!(
             "Session {thread} is listed on more than one device and nothing names which one sent it; none was picked."
         ),
-        "Address the session on one device with <device>/<session id>.",
+        DEVICE_ADDRESS_HINT,
         Some(json!({ "candidates": candidates })),
     );
     Some(with_addresses(
@@ -361,12 +362,11 @@ pub async fn resolve_address(
             Ok(AccountRead::Account(account)) => OneRead::Account(account),
             Ok(AccountRead::None) => OneRead::None,
             Ok(AccountRead::Unavailable(unavailable)) => OneRead::Refused(unavailable),
-            Err(message) => OneRead::Refused(refusal(
-                "device_unavailable",
-                "The account's session listing could not be reached.",
-                "Retry when the device service is reachable.",
-                Some(json!({ "reason": message })),
-            )),
+            Err(message) => OneRead::Refused(as_refusal(listing_failure(
+                message,
+                LISTING_UNREACHABLE,
+                None,
+            ))),
         }
     };
     let one = match one {

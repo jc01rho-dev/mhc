@@ -919,3 +919,34 @@ async fn recovery_state_read_racing_failure_delivers_first_replacement_record() 
         recovery_state_read_racing_its_failure(reason, retry, loss).await;
     }
 }
+
+// omo#17199: a status kept by compaction stays behind the snapshot queued before it.
+#[tokio::test]
+async fn new_snapshot_and_overflow_keep_the_retained_status_after_the_resync_once() {
+    let device = FakeDevice::new(idle_state(), false, 5_000);
+    let seen = Recorder::new();
+    let watch = watching(&device, seen.handlers(), true).await;
+    let status = json!({ "type": "session_status", "status": "idle" });
+    let mut batch: Vec<Value> = (0..256)
+        .map(|_| json!({ "type": "message_update" }))
+        .collect();
+    batch.push(status.clone());
+    let seqs: Vec<u64> = (1..=batch.len() as u64).collect();
+    device.snapshot(2);
+    device.records(2, batch, Some(seqs));
+    device.records(
+        2,
+        vec![status, json!({ "type": "agent_start", "turnId": "8" })],
+        Some(vec![257, 258]),
+    );
+    seen.until(3).await;
+    watch.stop();
+    assert_eq!(
+        seen.entries(),
+        vec![
+            "resync idle -> idle settled=[]",
+            "record session_status",
+            "record agent_start 8",
+        ]
+    );
+}

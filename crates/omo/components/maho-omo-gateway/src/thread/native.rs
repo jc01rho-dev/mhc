@@ -343,10 +343,16 @@ impl Extension for NativeThreadComponent {
                             runtime,
                         );
                         let tools = match remote_thread_port {
-                            Some(port) => super::remote::with_remote_thread_tools(
-                                component.tools.clone(),
-                                port,
-                            ),
+                            Some(port) => {
+                                let remote_caller = caller.clone();
+                                super::remote::with_remote_thread_tools_receipted(
+                                    component.tools.clone(),
+                                    port,
+                                    component.store.clone(),
+                                    Arc::new(move || remote_caller.clone()),
+                                    component.engine.unexpected_port(),
+                                )
+                            }
                             None => component.tools.clone(),
                         };
                         component.register_tools(&mut session_api, tools, caller)?;
