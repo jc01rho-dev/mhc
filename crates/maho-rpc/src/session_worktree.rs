@@ -13,14 +13,24 @@ pub struct SessionWorktree {
 }
 
 fn metadata_line(path: &str) -> Option<String> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return None,
+    };
     if !meta.file_type().is_file() {
         return None;
     }
     let mut file = std::fs::File::open(path).ok()?;
     let mut buf = vec![0u8; 4097];
     use std::io::Read;
-    let n = file.read(&mut buf).ok()?;
+    let mut n = 0usize;
+    while n < buf.len() {
+        match file.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(_) => return None,
+        }
+    }
     if n == buf.len() {
         return None;
     }
@@ -45,7 +55,6 @@ fn read_head(root: &str, git: &str) -> SessionWorktree {
         Some(s) => s,
         None => return SessionWorktree::default(),
     };
-    let head = head.trim().to_owned();
     // detached HEAD: 40 or 64 hex chars
     if (head.len() == 40 || head.len() == 64) && is_hex(&head) {
         return SessionWorktree {
@@ -71,7 +80,7 @@ fn read_head(root: &str, git: &str) -> SessionWorktree {
         || branch.contains("@{")
         || branch
             .chars()
-            .any(|c| c.is_control() || " \t\n\r\0~^:?*[\\".contains(c))
+            .any(|c| c.is_control() || " \t\n\r\0~^:?*[]\\".contains(c))
         || branch
             .split('/')
             .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
@@ -85,21 +94,34 @@ fn read_head(root: &str, git: &str) -> SessionWorktree {
 }
 
 fn normalize_join(dir: &Path, target: &str) -> PathBuf {
-    let p = Path::new(target);
-    if p.is_absolute() {
-        p.to_path_buf()
+    let p = if Path::new(target).is_absolute() {
+        PathBuf::from(target)
     } else {
         dir.join(target)
+    };
+    // Lexical normalization, matching Node path.resolve.
+    let mut out = PathBuf::new();
+    for component in p.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
     }
 }
 
 fn inspect(dir: &str, cache: &mut BTreeMap<String, SessionWorktree>) -> SessionWorktree {
     let marker = format!("{}/.git", dir.trim_end_matches('/'));
-    let stat = std::fs::symlink_metadata(&marker);
-    let stat = match stat {
+    let stat = match std::fs::symlink_metadata(&marker) {
         Ok(m) => m,
-        Err(_) => {
-            // ENOENT -> parent traversal; other errors -> no metadata
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let parent = Path::new(dir)
                 .parent()
                 .map(|p| p.to_string_lossy().to_string())
@@ -107,9 +129,9 @@ fn inspect(dir: &str, cache: &mut BTreeMap<String, SessionWorktree>) -> SessionW
             if parent.is_empty() || parent == dir {
                 return SessionWorktree::default();
             }
-            // We don't know if ENOENT; attempt parent traversal anyway (matches upstream ENOENT path).
             return lookup(&parent, cache);
         }
+        Err(_) => return SessionWorktree::default(),
     };
     if stat.file_type().is_symlink() {
         return SessionWorktree::default();
@@ -136,15 +158,13 @@ fn inspect(dir: &str, cache: &mut BTreeMap<String, SessionWorktree>) -> SessionW
 }
 
 fn regex_gitdir(s: &str) -> Option<String> {
-    // parse "gitdir: (.+)"
-    let trimmed = s.trim();
     // upstream regex /^gitdir: (.+)$/ applied to metadataLine(marker) (already no newline)
     let prefix = "gitdir: ";
-    if let Some(rest) = trimmed.strip_prefix(prefix) {
-        Some(rest.to_owned())
-    } else {
-        None
+    let rest = s.strip_prefix(prefix)?;
+    if rest.is_empty() {
+        return None;
     }
+    Some(rest.to_owned())
 }
 
 fn lookup(dir: &str, cache: &mut BTreeMap<String, SessionWorktree>) -> SessionWorktree {

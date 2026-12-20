@@ -226,11 +226,6 @@ impl SessionStatusStream {
         let locations = crate::session_worktree::session_worktrees_sync(&cwds);
         let mut result = Vec::with_capacity(rows.len());
         for (index, row) in rows.iter().enumerate() {
-            let session_id = row
-                .get("sessionId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_owned();
             let cwd = row
                 .get("cwd")
                 .and_then(|v| v.as_str())
@@ -255,7 +250,6 @@ impl SessionStatusStream {
             if let Some(b) = &fields.branch {
                 obj.insert("branch".into(), serde_json::Value::String(b.clone()));
             }
-            let _ = session_id;
             result.push(serde_json::Value::Object(obj));
         }
         result
