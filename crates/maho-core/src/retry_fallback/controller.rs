@@ -4,6 +4,7 @@ use super::{
     cooldown::{SelectorCooldowns, SelectorFailure},
     expansion::FallbackAuthTiers,
     settings::{FallbackRevertPolicy, ResolvedRetryFallbackSettings},
+    transient_network::is_pure_network_transient,
 };
 use maho_ai::types::{Model, ModelThinkingLevel};
 use std::collections::{HashMap, HashSet};
@@ -166,6 +167,62 @@ mod tests {
         );
         assert!(!controller.can_try_fallback());
         assert_eq!(controller.exhausted_chain_key.as_deref(), Some("p/a"));
+    }
+    /// senpi#3709 x #3302: a head that blipped earlier this turn shows no recovery, so an exhausted ladder
+    /// never wraps back to it, not even once the blip's own hold is gone.
+    #[tokio::test]
+    async fn an_exhausted_ladder_never_wraps_to_a_head_that_blipped_this_turn() {
+        let mut controller = controller();
+        // The ladder retries the head at another level first and names the head again at its tail: the
+        // walk from `p/b` can reach `p/a` (the fork's wrap back to the head).
+        controller.deps.chains = FallbackChains::from([(
+            "p/a".to_owned(),
+            vec!["p/a:high".to_owned(), "p/b".to_owned(), "p/a".to_owned()],
+        )]);
+        assert!(
+            controller
+                .try_fallback(
+                    FallbackReason::Transient,
+                    SelectorFailure {
+                        retry_after_ms: None,
+                        error_message: Some("Request timed out"),
+                    },
+                )
+                .await
+                .expect("fallback")
+        );
+        assert_eq!(controller.deps.current.0.id, "b");
+        // The blip's own cooldown is gone; only the turn's blip record keeps the ladder off `p/a`.
+        controller.cooldowns.clear_all();
+        assert!(
+            !controller
+                .try_fallback(
+                    FallbackReason::Transient,
+                    SelectorFailure {
+                        retry_after_ms: None,
+                        error_message: Some("503 service unavailable"),
+                    },
+                )
+                .await
+                .expect("exhausted ladder")
+        );
+        assert_eq!(controller.deps.current.0.id, "b");
+        assert_eq!(controller.exhausted_chain_key.as_deref(), Some("p/a"));
+        // The record lives for its turn only: the next turn finds the head again.
+        controller.reset_turn();
+        assert!(
+            controller
+                .try_fallback(
+                    FallbackReason::Transient,
+                    SelectorFailure {
+                        retry_after_ms: None,
+                        error_message: Some("503 service unavailable"),
+                    },
+                )
+                .await
+                .expect("fallback")
+        );
+        assert_eq!(controller.deps.current.0.id, "a");
     }
     /// senpi controller.ts `applyCandidate`/`maybeRestorePrimary`: a usage-limited switch names who the limit binds, and a
     /// fallback that is itself unusable while the original is not returns early as `fallback-unusable` (senpi#2376).
@@ -440,6 +497,9 @@ pub struct RetryFallbackController<D> {
     pub state: Option<ActiveFallbackState>,
     pub exhausted_chain_key: Option<String>,
     tried: HashSet<String>,
+    /// senpi `turnBlips`: the bases that failed on a pure network blip this turn. A blip leaves no hold to
+    /// clear, so none of them has "recovered" (senpi#3709).
+    turn_blips: HashSet<String>,
     cache: Option<(FallbackChains, FallbackChains)>,
     /// Conservatively skip the refused provider for this turn: this synchronous scan cannot resolve
     /// asynchronously prepared request credentials, including per-model endpoints or keys (senpi#2491).
@@ -457,6 +517,7 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
             state: None,
             exhausted_chain_key: None,
             tried: HashSet::new(),
+            turn_blips: HashSet::new(),
             cache: None,
             refused_providers: HashSet::new(),
             account_errors: HashMap::new(),
@@ -465,6 +526,7 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
     }
     pub fn reset_turn(&mut self) {
         self.tried.clear();
+        self.turn_blips.clear();
         self.refused_providers.clear();
         self.exhausted_chain_key = None;
     }
@@ -548,6 +610,12 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
                 continue;
             }
             let base = base_selector(&selector);
+            // A model that blipped earlier this turn shows no recovery: wrapping an exhausted ladder
+            // back to it would skip the outage backoff (senpi#3709).
+            if self.turn_blips.contains(&base) {
+                self.skip(raw, "network-blip");
+                continue;
+            }
             if self.tried.contains(&base) {
                 self.skip(raw, "tried");
                 continue;
@@ -624,6 +692,10 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
         let Some((current, current_thinking)) = self.deps.current() else {
             return Ok(false);
         };
+        // senpi `tryFallback`: a pure network blip names the model it failed on for the rest of the turn.
+        if reason == FallbackReason::Transient && is_pure_network_transient(failure.error_message) {
+            self.turn_blips.insert(format_selector(&current, None));
+        }
         let Some((key, selector, model)) = self.next_candidate(true, None) else {
             return Ok(false);
         };
