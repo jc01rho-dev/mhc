@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use maho_ext_api::{
     EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, ExtensionFailure,
-    LoadedExtension, NotificationType,
+    ExtensionHandlerOptions, LoadedExtension, NotificationType,
 };
 
 use super::adapter::{
@@ -28,11 +28,13 @@ use super::engine::{GatewayResolution, GatewayResolve, resolve_from_entries};
 use super::host_view::ThreadHost;
 use super::live_surface::{LiveThreadSurface, LiveThreadSurfaceOptions, SharedEnumeration};
 use super::registration::{
-    ControlEndpoint, SessionActivity, SessionControlActionsPort, control_endpoint_reachable,
-    host_socket_of, register_control_endpoint, session_runtime_port, waits_for_answer,
+    ControlEndpoint, ControlTurnHandle, SessionActivity, SessionControlActionsPort,
+    control_endpoint_reachable, host_socket_of, register_control_endpoint_with_turn,
+    session_runtime_port, waits_for_answer,
 };
 use super::store::{GatewayStoreOptions, create_gateway_store};
 use super::store_api::GatewayStoreApi;
+use super::tui_turn::TuiTurnSession;
 use super::types::{AdmissionLedger, Provenance};
 use super::wake_wiring::{WakeStartAtSessionArgs, start_wake_at_session_wired};
 
@@ -61,11 +63,13 @@ pub struct NativeThreadComponent {
     pub host: NativeThreadHost,
 }
 
-/// The session that started last: its component, and its control endpoint once registered.
+/// The session that started last: its component, its control endpoint once registered, and the
+/// shared turn heartbeat handle the engine events drive.
 #[derive(Default)]
 struct Active {
     component: Option<Arc<GatewayThreadComponent>>,
     endpoint: Option<ControlEndpoint>,
+    turn: Option<ControlTurnHandle>,
 }
 
 type ActiveSlot = Arc<Mutex<Active>>;
@@ -78,8 +82,24 @@ fn current(active: &ActiveSlot) -> Option<Arc<GatewayThreadComponent>> {
         .clone()
 }
 
+fn current_turn(active: &ActiveSlot) -> Option<ControlTurnHandle> {
+    active
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .turn
+        .clone()
+}
+
 async fn release(active: Active) {
-    let (Some(component), Some(endpoint)) = (active.component, active.endpoint) else {
+    let Active {
+        component,
+        endpoint,
+        turn,
+    } = active;
+    if let Some(turn) = &turn {
+        turn.stop();
+    }
+    let (Some(component), Some(endpoint)) = (component, endpoint) else {
         return;
     };
     if let Err(error) = endpoint.release(&component).await {
@@ -208,12 +228,19 @@ impl Extension for NativeThreadComponent {
                     ))
                     .map_err(|error| ExtensionFailure::new(error.to_string()))?;
                     let caller = ctx.session_manager.session_id().to_owned();
-                    let session_path = ctx
+                    let session_file = ctx
                         .session_manager
                         .session_file()
                         .map(|path| path.to_string_lossy().into_owned());
+                    let session_path: Arc<dyn Fn() -> Option<String> + Send + Sync> =
+                        Arc::new(move || session_file.clone());
                     let project = ctx.cwd.to_string_lossy().into_owned();
                     let workspace_root = project.clone();
+                    let turn = ControlTurnHandle::new(TuiTurnSession {
+                        durable_id: caller.clone(),
+                        session_path: session_path.clone(),
+                        cwd: project.clone(),
+                    });
                     let sessions_directory = ctx.agent_dir.join("sessions");
                     // The registry reader for this device's agent dir: every endpoint that bound a
                     // socket there, including the shards and terminals the engine does not report.
@@ -273,7 +300,7 @@ impl Extension for NativeThreadComponent {
                             store,
                             runtime: runtime_port,
                             durable_id: caller.clone(),
-                            session_path: Arc::new(move || session_path.clone()),
+                            session_path: session_path.clone(),
                             caller_session_id: Arc::new(move || caller_id.clone()),
                             caller_name: Some(Arc::new(move || manager.get_session_name())),
                             caller_provenance: Arc::new(move || Provenance {
@@ -329,6 +356,7 @@ impl Extension for NativeThreadComponent {
                         Active {
                             component: Some(component.clone()),
                             endpoint: None,
+                            turn: Some(turn.clone()),
                         },
                     );
                     release(previous).await;
@@ -337,11 +365,12 @@ impl Extension for NativeThreadComponent {
                         // Off the session_start path, as upstream registers: the engine may run a pass while it
                         // registers, and that pass must not wait on this handler.
                         let registering = async move {
-                            let Some(endpoint) = register_control_endpoint(
+                            let Some(endpoint) = register_control_endpoint_with_turn(
                                 control,
                                 component.clone(),
                                 &agent_dir,
                                 Arc::new(maho_ext_api::diagnostic),
+                                Some(turn.clone()),
                             )
                             .await
                             else {
@@ -365,6 +394,7 @@ impl Extension for NativeThreadComponent {
                                 release(Active {
                                     component: Some(component),
                                     endpoint: Some(endpoint),
+                                    turn: Some(turn),
                                 })
                                 .await;
                             }
@@ -380,12 +410,31 @@ impl Extension for NativeThreadComponent {
                 })
             }),
         );
+        let before_agent_start = active.clone();
+        api.on_with_options(
+            EventKind::BeforeAgentStart,
+            Arc::new(move |event, _| {
+                if let ExtensionEvent::BeforeAgentStart(event) = event
+                    && let Some(turn) = current_turn(&before_agent_start)
+                {
+                    turn.note_before_agent_start(event.preview);
+                }
+                Box::pin(async { Ok(EventResult::None) })
+            }),
+            ExtensionHandlerOptions {
+                preview_safe: true,
+                ..Default::default()
+            },
+        );
         let agent_start = active.clone();
         api.on(
             EventKind::AgentStart,
             Arc::new(move |_, _| {
                 if let Some(component) = current(&agent_start) {
                     component.note_agent_start();
+                }
+                if let Some(turn) = current_turn(&agent_start) {
+                    turn.note_turn_started();
                 }
                 Box::pin(async { Ok(EventResult::None) })
             }),
@@ -476,8 +525,12 @@ impl Extension for NativeThreadComponent {
             EventKind::AgentSettled,
             Arc::new(move |_, ctx| {
                 let component = current(&settled_active);
+                let turn = current_turn(&settled_active);
                 let durable_id = ctx.session_manager.session_id().to_owned();
                 Box::pin(async move {
+                    if let Some(turn) = turn {
+                        turn.note_turn_settled();
+                    }
                     if let Some(component) = component {
                         component.note_settled();
                         if !durable_id.is_empty() {
