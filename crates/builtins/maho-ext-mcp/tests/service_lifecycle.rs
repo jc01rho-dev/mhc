@@ -1062,3 +1062,38 @@ async fn a_private_refresh_lists_the_server_once() {
     handle.lock().await.dispose().await.unwrap();
     registry.dispose().await.unwrap();
 }
+
+/// senpi a1a20e97ce (list-changed-non-shared-catalog.test.ts "registers the changed listing even when the
+/// catalog cache cannot be written (#2875)"): a failed catalog cache write is reported after registration,
+/// never before it. A regular file where the cache directory belongs makes every later cache write fail.
+#[tokio::test]
+async fn a_private_refresh_registers_even_when_the_catalog_cache_cannot_be_written() {
+    let root = tempfile::tempdir().unwrap();
+    let (handle, registry, recording) = attach_private_counting_server(root.path(), "before").await;
+    std::fs::write(root.path().join("tool.txt"), "after_change").unwrap();
+    let cache = root.path().join("cache");
+    std::fs::remove_dir_all(&cache).unwrap();
+    std::fs::write(&cache, "blocked").unwrap();
+    let failure = handle
+        .lock()
+        .await
+        .handle_server_tools_changed("fx")
+        .await
+        .expect_err("the failed cache write is reported");
+    assert!(
+        failure
+            .to_string()
+            .contains("catalog cache write failed; the refreshed tools are registered"),
+        "{failure}"
+    );
+    assert!(
+        recording
+            .registered
+            .lock()
+            .unwrap()
+            .contains(&"mcp_fx_after_change".to_owned()),
+        "the changed listing registered despite the failed write"
+    );
+    handle.lock().await.dispose().await.unwrap();
+    registry.dispose().await.unwrap();
+}

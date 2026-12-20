@@ -4,6 +4,7 @@
 //! `McpService` holds exactly one binding, so the target is the service's own registration, passed in as one
 //! `McpToolsRefreshTarget`.
 use crate::{
+    catalog_cache::CacheError,
     config_schema::ResolvedMcpConfig,
     connection::{ServerConnectionState, ServerConnectionToolsChangedCause},
     errors::McpError,
@@ -208,6 +209,9 @@ pub async fn refresh_mcp_tools_on_list_changed(
     {
         entry.lock().await.cached_catalog = Some(refreshed.clone());
     }
+    // Persisting the live catalog is best effort: a failed write is reported after registration, never before it
+    // (senpi#2875).
+    let mut persistence_failure: Option<CacheError> = None;
     if !stale.is_empty() {
         // Registration reads the entry's cached catalog. A shared lease refreshed it above; nothing else
         // refreshes a non-shared connection's catalog after its startup connect (#2188).
@@ -230,10 +234,10 @@ pub async fn refresh_mcp_tools_on_list_changed(
             entry.lock().await.cached_catalog = Some(next.clone());
             if let Some(agent_dir) = &agent_dir
                 && owns_catalog()
+                && let Err(error) =
+                    crate::catalog_cache::write_mcp_cached_server(agent_dir, &name, next)
             {
-                crate::catalog_cache::write_mcp_cached_server(agent_dir, &name, next).map_err(
-                    |error| McpError::new(crate::errors::McpErrorKind::Connect, error.to_string()),
-                )?;
+                persistence_failure = Some(error);
             }
         }
         if !owns_catalog() {
@@ -288,5 +292,14 @@ pub async fn refresh_mcp_tools_on_list_changed(
     let mut entry = entry.lock().await;
     entry.known_tool_names = Some(new_names);
     entry.last_list_changed_delta = Some(format_mcp_list_changed_delta(&diff));
+    drop(entry);
+    if let Some(error) = persistence_failure {
+        return Err(McpError::new(
+            crate::errors::McpErrorKind::Connect,
+            format!(
+                "MCP {name} catalog cache write failed; the refreshed tools are registered: {error}"
+            ),
+        ));
+    }
     Ok(())
 }
