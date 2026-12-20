@@ -101,6 +101,10 @@ fn builtin_apis() -> Vec<(&'static str, Arc<dyn ProviderStreams>)> {
             api::google_vertex_lazy::google_vertex_api(),
         ),
         (
+            "google-interactions",
+            api::google_interactions_lazy::google_interactions_api(),
+        ),
+        (
             "mistral-conversations",
             api::mistral_conversations_lazy::mistral_conversations_api(),
         ),

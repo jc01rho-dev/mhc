@@ -37,6 +37,7 @@ pub const KNOWN_APIS: &[&str] = &[
     "bedrock-converse-stream",
     "google-generative-ai",
     "google-vertex",
+    "google-interactions",
     "pi-messages",
 ];
 
