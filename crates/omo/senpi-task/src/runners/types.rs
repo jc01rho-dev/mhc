@@ -120,6 +120,7 @@ pub struct RpcRunnerSpec {
     /// The child's own place in the task tree (`--spawned-by` ancestry, #10782).
     pub parent_session_id: Option<String>,
     pub root_session_id: Option<String>,
+    pub require_ancestry: bool,
     /// `taskStoreDir`: the task record store the child's identified inputs are persisted in.
     pub task_store_dir: Option<String>,
 }

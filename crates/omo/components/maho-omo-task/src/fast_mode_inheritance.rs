@@ -35,38 +35,43 @@ fn split_model_reference(reference: &str) -> Option<ModelReference> {
     })
 }
 
-/// `isPriorityAliasOf`: a catalog priority-tier alias of the base model. Same provider, a
-/// `<base>-fast` id, `serviceTier: "priority"`, and an upstream id pointing back at the base. A model
-/// that merely ENDS in `-fast` (a different Cursor composer SKU, a user entry with its own upstream
-/// id) is not an alias and must not replace the planned model.
-pub fn is_priority_alias_of(candidate: Option<&Value>, base: &ModelReference) -> bool {
-    let Some(candidate) = candidate.and_then(Value::as_object) else {
-        return false;
-    };
-    if candidate.get("provider").and_then(Value::as_str) != Some(base.provider.as_str()) {
-        return false;
-    }
-    if candidate.get("id").and_then(Value::as_str)
-        != Some(format!("{}{FAST_MODEL_SUFFIX}", base.id).as_str())
-    {
-        return false;
-    }
-    if candidate.get("serviceTier").and_then(Value::as_str) != Some("priority") {
-        return false;
-    }
-    let upstream = candidate
-        .get("upstreamModelId")
-        .or_else(|| candidate.get("upstream_model_id"))
-        .and_then(Value::as_str);
-    match upstream {
-        None => true,
-        Some(upstream) => upstream == base.id,
-    }
+fn text<'a>(entry: &'a Value, key: &str) -> Option<&'a str> {
+    entry.get(key).and_then(Value::as_str)
 }
 
-fn as_fast_variant(candidate: Option<&Value>, base: &ModelReference) -> Option<String> {
-    is_priority_alias_of(candidate, base)
-        .then(|| format!("{}/{}{FAST_MODEL_SUFFIX}", base.provider, base.id))
+fn upstream_of(entry: &Value) -> Option<&str> {
+    text(entry, "upstreamModelId").or_else(|| text(entry, "upstream_model_id"))
+}
+
+/// `isPriorityAliasOf`: a catalog priority-tier alias of the base model (#11104). Same provider
+/// and API, a `<base>-fast` id, `serviceTier: "priority"`, and the same upstream id as the base
+/// (each falling back to its own catalog id when it lacks a mapping).
+pub fn is_priority_alias_of(candidate: Option<&Value>, base: Option<&Value>) -> bool {
+    let (Some(candidate), Some(base)) = (candidate, base) else {
+        return false;
+    };
+    let (Some(provider), Some(id)) = (text(candidate, "provider"), text(candidate, "id")) else {
+        return false;
+    };
+    let (Some(base_provider), Some(base_id)) = (text(base, "provider"), text(base, "id")) else {
+        return false;
+    };
+    if provider != base_provider {
+        return false;
+    }
+    let (Some(api), Some(base_api)) = (text(candidate, "api"), text(base, "api")) else {
+        return false;
+    };
+    if api != base_api {
+        return false;
+    }
+    if id.strip_suffix(FAST_MODEL_SUFFIX) != Some(base_id) {
+        return false;
+    }
+    if text(candidate, "serviceTier") != Some("priority") {
+        return false;
+    }
+    upstream_of(candidate).unwrap_or(id) == upstream_of(base).unwrap_or(base_id)
 }
 
 /// `inheritParentFastMode`: only a priority parent with a true sibling changes the plan.
@@ -84,15 +89,18 @@ pub fn inherit_parent_fast_mode(
     if base.id.ends_with(FAST_MODEL_SUFFIX) {
         return plan;
     }
-    let candidate = registry.find(&base.provider, &format!("{}{FAST_MODEL_SUFFIX}", base.id));
-    let Some(model) = as_fast_variant(candidate.as_ref(), &base) else {
+    let fast_id = format!("{}{FAST_MODEL_SUFFIX}", base.id);
+    let base_entry = registry.find(&base.provider, &base.id);
+    let candidate = registry.find(&base.provider, &fast_id);
+    if !is_priority_alias_of(candidate.as_ref(), base_entry.as_ref()) {
         return plan;
-    };
+    }
+    let model = format!("{}/{fast_id}", base.provider);
     let resolved_model = plan
         .resolved_model
         .clone()
         .map(|record| ResolvedModelRecord {
-            model_id: format!("{}{FAST_MODEL_SUFFIX}", base.id),
+            model_id: fast_id.clone(),
             display: model.clone(),
             ..record
         });
@@ -101,7 +109,7 @@ pub fn inherit_parent_fast_mode(
         resolved_model: resolved_model.or(Some(ResolvedModelRecord::new(
             ResolvedModelSource::Explicit,
             &base.provider,
-            &format!("{}{FAST_MODEL_SUFFIX}", base.id),
+            &fast_id,
         ))),
         ..plan
     }
@@ -112,33 +120,43 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn base() -> ModelReference {
-        ModelReference {
-            provider: "openai".into(),
-            id: "gpt-5".into(),
-        }
+    const API: &str = "openai-codex-responses";
+
+    fn base_entry() -> Value {
+        json!({"provider":"openai","id":"gpt-5","api":API})
     }
 
     #[test]
-    fn a_priority_alias_needs_the_tier_and_the_upstream_pointer() {
+    fn a_priority_alias_needs_the_tier_the_upstream_and_the_same_api() {
+        let base = base_entry();
         assert!(is_priority_alias_of(
             Some(
-                &json!({"provider":"openai","id":"gpt-5-fast","serviceTier":"priority","upstreamModelId":"gpt-5"})
+                &json!({"provider":"openai","id":"gpt-5-fast","api":API,"serviceTier":"priority","upstreamModelId":"gpt-5"})
             ),
-            &base()
+            Some(&base)
         ));
         // A different SKU that merely ends in -fast is NOT an alias.
         assert!(!is_priority_alias_of(
             Some(
-                &json!({"provider":"cursor","id":"gpt-5-fast","serviceTier":"priority","upstreamModelId":"composer"})
+                &json!({"provider":"cursor","id":"gpt-5-fast","api":API,"serviceTier":"priority","upstreamModelId":"gpt-5"})
             ),
-            &base()
+            Some(&base)
         ));
         assert!(!is_priority_alias_of(
-            Some(&json!({"provider":"openai","id":"gpt-5-fast","upstreamModelId":"gpt-5"})),
-            &base()
+            Some(
+                &json!({"provider":"openai","id":"gpt-5-fast","api":API,"upstreamModelId":"gpt-5"})
+            ),
+            Some(&base)
         ));
-        assert!(!is_priority_alias_of(None, &base()));
+        // A shared upstream id only pairs priority siblings on the same API.
+        let shared_base =
+            json!({"provider":"openai","id":"luna","api":API,"upstreamModelId":"wire-luna"});
+        let alias = json!({"provider":"openai","id":"luna-fast","api":API,"serviceTier":"priority","upstreamModelId":"wire-luna"});
+        assert!(is_priority_alias_of(Some(&alias), Some(&shared_base)));
+        let other_api = json!({"provider":"openai","id":"luna-fast","api":"openai-completions","serviceTier":"priority","upstreamModelId":"wire-luna"});
+        assert!(!is_priority_alias_of(Some(&other_api), Some(&shared_base)));
+        assert!(!is_priority_alias_of(None, Some(&base)));
+        assert!(!is_priority_alias_of(Some(&alias), None));
     }
 
     #[test]

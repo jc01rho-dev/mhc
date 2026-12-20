@@ -22,6 +22,10 @@ pub enum RunnerFailureKind {
     ChildTurnFailed,
     #[serde(rename = "session-create-failed")]
     SessionCreateFailed,
+    /// The child session was refused (e.g. the pin check failed) and shutting it down failed; the
+    /// Kibitzer ladder must not read this as a pin refusal and skip an innocent model (#11104).
+    #[serde(rename = "session-teardown-failed")]
+    SessionTeardownFailed,
     #[serde(rename = "depth-exceeded")]
     DepthExceeded,
     #[serde(rename = "model_unavailable")]
@@ -46,6 +50,7 @@ impl RunnerFailureKind {
             Self::ChildPromptFailed => "child-prompt-failed",
             Self::ChildTurnFailed => "child-turn-failed",
             Self::SessionCreateFailed => "session-create-failed",
+            Self::SessionTeardownFailed => "session-teardown-failed",
             Self::DepthExceeded => "depth-exceeded",
             Self::ModelUnavailable => "model_unavailable",
             Self::ToolsUnavailable => "tools_unavailable",
@@ -209,6 +214,13 @@ pub trait ChildSession: Send + Sync {
     }
     fn park_idle_memory(&self) {}
     fn dispose(&self);
+    /// `dispose` as the rejection cleanup sees it: an engine whose teardown can fail reports the
+    /// failure instead of dropping it, so a refused session that cannot be shut down fails as
+    /// `session-teardown-failed` (#11104) rather than as a model refusal.
+    fn dispose_checked(&self) -> Result<(), String> {
+        self.dispose();
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -937,8 +949,8 @@ impl InProcessChildHandle {
     }
 }
 
-pub fn dispose_rejected_session(session: &dyn ChildSession) {
-    session.dispose();
+pub fn dispose_rejected_session(session: &dyn ChildSession) -> Result<(), String> {
+    session.dispose_checked()
 }
 
 impl ManagedChildHandle for InProcessChildHandle {

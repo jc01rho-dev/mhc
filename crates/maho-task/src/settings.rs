@@ -96,6 +96,9 @@ pub struct TaskSettings {
     pub completion_transport_limit: usize,
     /// Parent wake batch limit in UTF-16 code units (§9.2).
     pub completion_batch_limit: usize,
+    /// Providers a child may run on (`task.allowedProviders`, omo #16403); `None` = every provider,
+    /// an empty list = none.
+    pub allowed_providers: Option<Vec<String>>,
 }
 
 impl Default for TaskSettings {
@@ -110,6 +113,7 @@ impl Default for TaskSettings {
             wait_max: Duration::from_millis(600_000),
             completion_transport_limit: DEFAULT_COMPLETION_TRANSPORT_LIMIT,
             completion_batch_limit: DEFAULT_COMPLETION_BATCH_LIMIT,
+            allowed_providers: None,
         }
     }
 }
@@ -168,6 +172,7 @@ impl TaskSettings {
             settings.completion_batch_limit =
                 val.clamp(MIN_COMPLETION_BATCH_LIMIT, MAX_COMPLETION_BATCH_LIMIT);
         }
+        settings.allowed_providers = maho_config::allowed_providers::allowed_providers(view);
         settings
     }
 

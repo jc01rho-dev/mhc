@@ -35,10 +35,15 @@ pub fn open_task_host_session(
                 .cloned()
                 .and_then(|model| serde_json::from_value::<CatalogModelIdentity>(model).ok());
             if let Some(pin) = pinned {
-                let catalog = if effective.as_ref().is_some_and(|model| {
-                    differs_only_by_priority_alias(&model.identity(), &pin.identity())
-                }) {
-                    match client.get_available_models() {
+                let pinned_identity = pin.identity();
+                let pin_entry = CatalogModelIdentity::new(pin.provider.clone(), pin.id.clone());
+                let mut honoured = effective.as_ref().is_some_and(|model| {
+                    started_on_pinned_model(model, &pinned_identity, Some(&pin_entry), None)
+                });
+                if let Some(model) = &effective
+                    && differs_only_by_priority_alias(&model.identity(), &pinned_identity)
+                {
+                    let catalog = match client.get_available_models() {
                         Ok(catalog) => catalog,
                         Err(error) => {
                             if let Err(close) = client.close() {
@@ -46,23 +51,20 @@ pub fn open_task_host_session(
                             }
                             return Err(error);
                         }
-                    }
-                } else {
-                    Vec::new()
-                };
-                let entry = catalog
-                    .iter()
-                    .find(|entry| entry.provider == pin.provider && entry.id == pin.id)
-                    .unwrap_or(pin);
-                if !effective.as_ref().is_some_and(|model| {
-                    started_on_pinned_model(&model.identity(), &pin.identity(), Some(entry), None)
-                        || catalog
-                            .iter()
-                            .find(|entry| entry.provider == model.provider && entry.id == model.id)
-                            .is_some_and(|entry| {
-                                is_priority_alias_of(Some(entry), &pin.identity(), None)
-                            })
-                }) {
+                    };
+                    let started_entry = find_catalog_model(&catalog, &model.identity());
+                    let pinned_entry = find_catalog_model(&catalog, &pinned_identity);
+                    honoured = started_entry.is_some_and(|started_entry| {
+                        (model.api.is_none() || model.api == started_entry.api)
+                            && started_on_pinned_model(
+                                started_entry,
+                                &pinned_identity,
+                                pinned_entry,
+                                None,
+                            )
+                    });
+                }
+                if !honoured {
                     if let Err(error) = client.close() {
                         eprintln!("failed pinned-session cleanup: {error}");
                     }

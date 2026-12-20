@@ -205,43 +205,49 @@ pub fn checkpoint_ulw_loop(
             let final_candidate = is_final_run_completion_candidate(&plan, &plan.goals[goal_idx]);
             let closes_batch = batch_closed_by(&plan, &plan.goals[goal_idx].id).is_some();
 
-            if closes_batch {
-                require_batch_final_ready(&plan, &plan.goals[goal_idx])?;
-            }
-            if closes_batch && args.quality_gate_json.is_none() {
-                return Err(UlwLoopError::new(
-                    "Validation batch final checkpoint requires --quality-gate-json.",
-                    "ULW_LOOP_VALIDATION_BATCH_GATE_REQUIRED",
-                ));
-            }
-
-            if final_candidate {
-                require_all_criteria_pass(&plan.goals[goal_idx])?;
-                require_all_plan_criteria_pass(&plan)?;
-                require_all_validation_batches_closed(&plan, Some(&plan.goals[goal_idx].id))?;
-            } else if is_aggregate {
-                require_essential_criteria_pass(&plan.goals[goal_idx])?;
-            } else {
-                require_all_criteria_pass(&plan.goals[goal_idx])?;
-            }
-
-            let mut codex_validation_error = None;
-            match validate_checkpoint_codex_goal(
+            // An unparsable driver snapshot is an argument error: it is reported before the batch
+            // and criteria preconditions, so one round trip fixes it. Only a quality-gate defect
+            // (the gate validation below) is reported together with it (upstream 69025cd1ba).
+            let codex_validation = validate_checkpoint_codex_goal(
                 root,
                 &plan,
                 &plan.goals[goal_idx],
                 args.codex_goal_json.as_deref(),
                 trimmed_evidence,
                 scope,
-            ) {
-                Ok(v) => {
+            );
+            let preconditions = (|| -> Result<(), UlwLoopError> {
+                if closes_batch {
+                    require_batch_final_ready(&plan, &plan.goals[goal_idx])?;
+                }
+                if closes_batch && args.quality_gate_json.is_none() {
+                    return Err(UlwLoopError::new(
+                        "Validation batch final checkpoint requires --quality-gate-json.",
+                        "ULW_LOOP_VALIDATION_BATCH_GATE_REQUIRED",
+                    ));
+                }
+                if final_candidate {
+                    require_all_criteria_pass(&plan.goals[goal_idx])?;
+                    require_all_plan_criteria_pass(&plan)?;
+                    require_all_validation_batches_closed(&plan, Some(&plan.goals[goal_idx].id))?;
+                } else if is_aggregate {
+                    require_essential_criteria_pass(&plan.goals[goal_idx])?;
+                } else {
+                    require_all_criteria_pass(&plan.goals[goal_idx])?;
+                }
+                Ok(())
+            })();
+
+            let mut codex_validation_error = None;
+            match (codex_validation, preconditions) {
+                (Err(codex_error), Err(_)) => return Err(codex_error),
+                (Ok(_), Err(precondition_error)) => return Err(precondition_error),
+                (Err(codex_error), Ok(())) => codex_validation_error = Some(codex_error),
+                (Ok(v), Ok(())) => {
                     codex_goal = v.raw;
                     next_actions = v.next_actions;
                     warnings = v.warnings;
                     acknowledge_driver_objective(&mut plan, v.unacknowledged_objective.as_deref());
-                }
-                Err(err) => {
-                    codex_validation_error = Some(err);
                 }
             }
 

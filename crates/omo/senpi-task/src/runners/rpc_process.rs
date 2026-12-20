@@ -68,6 +68,7 @@ pub struct RpcProcessRunnerOptions {
     pub on_warning: Option<Arc<dyn Fn(String) + Send + Sync>>,
     /// omo.json `task.allowedProviders` (live): when set, the child gets its model scope from it.
     pub allowed_providers: Option<crate::child_model_scope::AllowedProvidersGetter>,
+    pub engine_refuses_provider_requests: Option<crate::provider_request_gate::EngineRefusalProbe>,
     /// The parent's available model values at launch, for the allowedProviders scope.
     pub model_scope_source: Option<crate::child_model_scope::AvailableModelsGetter>,
 }
@@ -93,6 +94,7 @@ pub struct RpcProcessRunner {
     inherited_extensions: Vec<String>,
     designated_chain_only: bool,
     allowed_providers: Option<crate::child_model_scope::AllowedProvidersGetter>,
+    engine_refuses_provider_requests: Option<crate::provider_request_gate::EngineRefusalProbe>,
     model_scope_source: Option<crate::child_model_scope::AvailableModelsGetter>,
 }
 
@@ -143,6 +145,7 @@ impl RpcProcessRunner {
             inherited_extensions: options.inherited_extensions,
             designated_chain_only: options.designated_chain_only,
             allowed_providers: options.allowed_providers,
+            engine_refuses_provider_requests: options.engine_refuses_provider_requests,
             model_scope_source: options.model_scope_source,
         }
     }
@@ -169,6 +172,24 @@ impl RpcProcessRunner {
     pub fn start(&self, spec_input: &RpcRunnerSpec) -> Result<Arc<RpcChildHandle>, RunnerFailure> {
         let mut spec = spec_input.clone();
         let allowed = self.allowed_providers.as_ref().and_then(|getter| getter());
+        crate::provider_request_gate::refuse_child_when_engine_cannot_enforce(
+            allowed.as_deref(),
+            self.engine_refuses_provider_requests.as_ref(),
+        )
+        .map_err(|error| RunnerFailure::new(error.failure.kind, error.failure.message))?;
+        if allowed.is_some() {
+            spec.require_ancestry = true;
+        }
+        crate::provider_request_gate::refuse_launch_outside_allowed_providers(
+            spec.model.as_deref(),
+            allowed.as_deref(),
+        )
+        .map_err(|error| RunnerFailure::new(error.failure.kind, error.failure.message))?;
+        crate::provider_request_gate::refuse_ungated_dag_child(
+            allowed.is_some() && crate::runners::rpc::spawn::is_dag_owned_child(&spec),
+            allowed.as_deref(),
+        )
+        .map_err(|error| RunnerFailure::new(error.failure.kind, error.failure.message))?;
         crate::child_model_scope::scope_rpc_spec(&mut spec, allowed.as_deref(), || {
             self.model_scope_source
                 .as_ref()

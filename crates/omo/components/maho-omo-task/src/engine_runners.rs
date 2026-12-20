@@ -74,6 +74,21 @@ pub fn without_excluded_fallbacks(
 struct ExclusionFilteredRunner {
     inner: std::sync::Arc<dyn senpi_task::manager::types::ManagedRunner>,
     exclude: Vec<String>,
+    allowed_providers: Option<senpi_task::child_model_scope::AllowedProvidersGetter>,
+}
+
+impl ExclusionFilteredRunner {
+    fn filter_spec(
+        &self,
+        spec: &senpi_task::manager::types::ManagedStartSpec,
+    ) -> senpi_task::manager::types::ManagedStartSpec {
+        let allowed = self.allowed_providers.as_ref().and_then(|getter| getter());
+        senpi_task::manager::runner::without_excluded_fallbacks_with_allowed(
+            spec,
+            &self.exclude,
+            allowed.as_deref(),
+        )
+    }
 }
 
 impl senpi_task::manager::types::ManagedRunner for ExclusionFilteredRunner {
@@ -81,16 +96,14 @@ impl senpi_task::manager::types::ManagedRunner for ExclusionFilteredRunner {
         &self,
         spec: &senpi_task::manager::types::ManagedStartSpec,
     ) -> senpi_task::manager::types::ManagedRunnerResult {
-        self.inner
-            .start(&without_excluded_fallbacks(spec, &self.exclude))
+        self.inner.start(&self.filter_spec(spec))
     }
     fn resume(
         &self,
         spec: &senpi_task::manager::types::ManagedStartSpec,
         path: &str,
     ) -> Option<senpi_task::manager::types::ManagedRunnerResult> {
-        self.inner
-            .resume(&without_excluded_fallbacks(spec, &self.exclude), path)
+        self.inner.resume(&self.filter_spec(spec), path)
     }
     fn settle_teardowns(&self) -> Result<(), senpi_task::manager::types::ManagedRunnerError> {
         self.inner.settle_teardowns()
@@ -104,8 +117,7 @@ impl senpi_task::manager::types::ManagedRunner for ExclusionFilteredRunner {
             senpi_task::manager::types::ManagedRunnerError,
         >,
     > {
-        self.inner
-            .start_staged(&without_excluded_fallbacks(spec, &self.exclude))
+        self.inner.start_staged(&self.filter_spec(spec))
     }
 }
 
@@ -114,12 +126,21 @@ pub fn without_excluded_fallbacks_runner(
     inner: std::sync::Arc<dyn senpi_task::manager::types::ManagedRunner>,
     exclude: &[String],
 ) -> std::sync::Arc<dyn senpi_task::manager::types::ManagedRunner> {
-    if exclude.is_empty() {
+    without_excluded_fallbacks_runner_with_allowed(inner, exclude, None)
+}
+
+pub fn without_excluded_fallbacks_runner_with_allowed(
+    inner: std::sync::Arc<dyn senpi_task::manager::types::ManagedRunner>,
+    exclude: &[String],
+    allowed_providers: Option<senpi_task::child_model_scope::AllowedProvidersGetter>,
+) -> std::sync::Arc<dyn senpi_task::manager::types::ManagedRunner> {
+    if exclude.is_empty() && allowed_providers.is_none() {
         return inner;
     }
     std::sync::Arc::new(ExclusionFilteredRunner {
         inner,
         exclude: exclude.to_vec(),
+        allowed_providers,
     })
 }
 pub fn build_in_process_runner(
@@ -135,11 +156,15 @@ pub fn build_in_process_runner(
                 .collect(),
             max_depth: Some(build.max_depth.saturating_add(1).max(1)),
             create_session: build.create_session,
-            allowed_providers: build.allowed_providers,
+            allowed_providers: build.allowed_providers.clone(),
         },
     );
     let runner=senpi_task::manager::runner::create_in_process_managed_runner(runner,senpi_task::manager::parent_registry_context::create_parent_registry_session_context_with_exclusions(build.parent_registry,build.exclude_models.clone()));
-    without_excluded_fallbacks_runner(runner, &build.exclude_models)
+    without_excluded_fallbacks_runner_with_allowed(
+        runner,
+        &build.exclude_models,
+        build.allowed_providers,
+    )
 }
 pub type SharedParentTools = std::sync::Arc<
     dyn Fn() -> Vec<senpi_task::runners::in_process::shared_tool_filter::ChildToolRef>
@@ -260,11 +285,14 @@ pub fn build_task_runners(
             create_session,
             parent_registry,
             exclude_models: exclude_models.clone(),
-            allowed_providers,
+            allowed_providers: allowed_providers.clone(),
         }),
     };
-    let process =
-        without_excluded_fallbacks_runner(build_process_runner(rpc_options), &exclude_models);
+    let process = without_excluded_fallbacks_runner_with_allowed(
+        build_process_runner(rpc_options),
+        &exclude_models,
+        allowed_providers,
+    );
     senpi_task::manager::types::ManagedRunners {
         in_process,
         process,

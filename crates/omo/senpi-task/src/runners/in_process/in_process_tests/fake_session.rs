@@ -33,6 +33,8 @@ struct FakeState {
     idle: Option<bool>,
     hold_timing: Option<HoldTiming>,
     pending_polls: usize,
+    model: Option<crate::runners::pinned_model_equivalence::ModelIdentity>,
+    dispose_fails: bool,
 }
 
 pub(super) type OnPrompt = Box<dyn Fn() + Send + Sync>;
@@ -81,6 +83,14 @@ impl FakeSession {
     pub(super) fn resolve_prompt(&self) {
         self.lock().releases += 1;
         self.changed.notify_all();
+    }
+
+    pub(super) fn set_model(&self, model: crate::runners::pinned_model_equivalence::ModelIdentity) {
+        self.lock().model = Some(model);
+    }
+
+    pub(super) fn fail_dispose(&self) {
+        self.lock().dispose_fails = true;
     }
 
     pub(super) fn set_pending_work(&self, work: Option<PendingAsyncWork>) {
@@ -161,6 +171,18 @@ impl FakeSession {
 impl ChildSession for FakeSession {
     fn session_id(&self) -> String {
         self.session_id.clone()
+    }
+
+    fn model(&self) -> Option<crate::runners::pinned_model_equivalence::ModelIdentity> {
+        self.lock().model.clone()
+    }
+
+    fn dispose_checked(&self) -> Result<(), String> {
+        if self.lock().dispose_fails {
+            return Err("dispose exploded".to_string());
+        }
+        self.dispose();
+        Ok(())
     }
 
     fn prompt(&self, _text: &str) -> Result<(), HostError> {

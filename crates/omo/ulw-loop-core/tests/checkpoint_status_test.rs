@@ -212,3 +212,43 @@ fn blocked_skips_criteria_gate() {
     );
     assert_eq!(r.unwrap().goal.status, "blocked");
 }
+
+/// Upstream 69025cd1ba: an unparsable driver snapshot is reported before the criteria gate, and
+/// the story is left unchanged.
+#[test]
+fn a_bad_snapshot_is_reported_before_pending_criteria() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = setup(&plan(vec![goal(
+        "G001",
+        "in_progress",
+        None,
+        vec![criterion("pending")],
+    )]));
+    let mut complete = args("G001", "complete", "done, I think");
+    complete.codex_goal_json = Some("not-json-and-no-file".into());
+    let error = checkpoint_ulw_loop(tmp.path(), &complete, None, None)
+        .expect_err("snapshot error must come before the criteria gate");
+    assert_eq!(error.code, "CODEX_GOAL_SNAPSHOT_ERROR");
+    let reread = ulw_loop_core::plan_io::read_ulw_loop_plan(tmp.path(), None)?;
+    assert_eq!(reread.goals[0].status, "in_progress");
+    Ok(())
+}
+
+/// Upstream 7a6ae96a2b: the read-only peek returns the plan without refreshing the materialized
+/// views, unlike read_ulw_loop_plan, which does.
+#[test]
+fn peek_reads_the_plan_without_materializing_views() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = setup(&plan(vec![goal(
+        "G001",
+        "in_progress",
+        None,
+        vec![criterion("pending")],
+    )]));
+    let goals = tmp.path().join(".omo/ulw-loop/goals.json");
+    let _ = std::fs::remove_file(&goals);
+    let peeked = ulw_loop_core::plan_io::peek_ulw_loop_plan(tmp.path(), None)?;
+    assert_eq!(peeked.goals.len(), 1);
+    assert!(!goals.exists(), "peek must not write the materialized view");
+    let _ = ulw_loop_core::plan_io::read_ulw_loop_plan(tmp.path(), None)?;
+    assert!(goals.exists(), "read refreshes the materialized view");
+    Ok(())
+}

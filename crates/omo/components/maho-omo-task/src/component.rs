@@ -226,6 +226,40 @@ impl TaskComponent {
         ));
         Ok(())
     }
+    fn live_config_of(engine: &TaskEngine) -> crate::planner::ResolveOmoConfig {
+        engine
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .live_config()
+            .unwrap_or_else(|| {
+                let snapshot = engine.config.clone();
+                Arc::new(move || snapshot.clone())
+            })
+    }
+
+    fn is_dag_child_session(api: &ExtensionApi) -> bool {
+        api.profile.session_context.get("role").map(String::as_str) == Some("dag_child")
+    }
+
+    fn register_gate_for_session(
+        api: &mut ExtensionApi,
+        engine: &TaskEngine,
+        member_process: bool,
+    ) {
+        let mut env: BTreeMap<String, String> = std::env::vars().collect();
+        if member_process {
+            env.entry("SENPI_TASK_MEMBER".to_string())
+                .or_insert_with(|| "1".to_string());
+        }
+        crate::delegated_provider_gate::register_delegated_provider_gate_with_env(
+            api,
+            Self::live_config_of(engine),
+            None,
+            &env,
+        );
+    }
+
     pub fn register_with_process_sweep(
         api: &mut ExtensionApi,
         engine: TaskEngine,
@@ -234,7 +268,8 @@ impl TaskComponent {
         member_process: bool,
         sweep: crate::process_sweep::SessionStartProcessSweepOptions,
     ) -> Result<Option<Arc<Self>>, maho_ext_api::ExtensionFailure> {
-        if member_process {
+        if member_process || Self::is_dag_child_session(api) {
+            Self::register_gate_for_session(api, &engine, member_process);
             return Ok(None);
         }
         crate::process_sweep::wire_session_start_process_sweep(api, sweep);
@@ -289,7 +324,8 @@ impl TaskComponent {
             Arc<dyn crate::status_ui::StatusUiTimers>,
         ),
     ) -> Result<Option<Arc<Self>>, maho_ext_api::ExtensionFailure> {
-        if member_process {
+        Self::register_gate_for_session(api, &engine, member_process);
+        if member_process || Self::is_dag_child_session(api) {
             return Ok(None);
         }
         crate::registration::register_task_flags(api);
@@ -380,9 +416,10 @@ impl TaskComponent {
         component.set_pause_custody(
             api,
             crate::event_bridge::TaskPauseCustody {
-                bridge: Arc::new(crate::run_pause_bridge::EngineRunPauseBridge::new(
-                    component.engine.pause.clone(),
-                )),
+                bridge: Arc::new(
+                    crate::run_pause_bridge::EngineRunPauseBridge::new(component.engine.pause.clone())
+                        .with_native(component.engine.runtime.clone()),
+                ),
                 session_id: custody_session,
                 fail_resume: {
                     let store = component.engine.store.clone();

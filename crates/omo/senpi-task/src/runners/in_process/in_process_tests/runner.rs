@@ -43,6 +43,45 @@ fn started(
     handle
 }
 
+/// #11104: a refused session whose teardown also fails is its own failure kind, never a model
+/// refusal, so the Kibitzer ladder does not blame and skip an innocent model.
+#[test]
+fn given_a_mismatch_whose_session_teardown_also_fails_when_start_runs_then_the_failure_is_its_own_kind()
+ {
+    use crate::runners::in_process::child_options::HostHandle;
+    use crate::runners::pinned_model_equivalence::CatalogModelIdentity;
+    let dir = tmp();
+    let fake = FakeSession::new("child-session-1");
+    fake.set_model(
+        crate::runners::pinned_model_equivalence::ModelIdentity::new("vendor-a", "other")
+            .with_api("openai-completions"),
+    );
+    fake.fail_dispose();
+    let (runner, _captured) = fake_runner(&fake);
+    let mut spec = base_spec(&dir.path().to_string_lossy());
+    spec.model = Some(Arc::new(
+        CatalogModelIdentity::new("vendor-a", "luna").with_api("openai-completions"),
+    ) as HostHandle);
+    spec.resolved_model = Some(ResolvedModelRecord::new(
+        ResolvedModelSource::Explicit,
+        "vendor-a",
+        "luna",
+    ));
+    let error = match runner.start(&spec) {
+        Ok(_) => panic!("refused"),
+        Err(error) => error,
+    };
+    assert_eq!(error.failure.kind, RunnerFailureKind::SessionTeardownFailed);
+    assert!(
+        error
+            .failure
+            .message
+            .contains("shutting down its session failed"),
+        "{}",
+        error.failure.message
+    );
+}
+
 #[test]
 fn given_a_running_child_when_steered_while_the_prompt_is_in_flight_then_the_fake_session_receives_it()
  {

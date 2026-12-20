@@ -6766,6 +6766,7 @@ dependencies = [
 name = "maho-task"
 version = "0.0.0"
 dependencies = [
+ "maho-ai",
  "maho-config",
  "maho-ext-api",
  "maho-gateway",
