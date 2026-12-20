@@ -28035,6 +28035,109 @@ async fn abandoned_preflight_records_no_lifecycle_human_input_while_open_epoch_w
     session.dispose().await;
 }
 
+/// senpi#8536 (cc855a6f92): on a draining generation whose last turn settled, a person's input
+/// that cannot be handed over is refused without releasing the drain hold or starting a turn.
+#[tokio::test]
+async fn drained_settled_session_refuses_late_prompt_and_keeps_drain_hold() {
+    let session = retry_session(
+        vec![
+            maho_ai::providers::faux::faux_assistant_message("first", Default::default()),
+            maho_ai::providers::faux::faux_assistant_message("late", Default::default()),
+        ],
+        0,
+    );
+    session
+        .prompt("first", PromptOptions::default())
+        .await
+        .expect("first turn");
+    session.hold_automatic_turns();
+    assert!(session.drain_held());
+
+    let err = session
+        .prompt(
+            "late",
+            PromptOptions {
+                source: Some(InputSource::Rpc),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("drained session must refuse unhandoverable input");
+    assert!(
+        err.contains("handing the session to its successor"),
+        "{err}"
+    );
+    assert!(session.drain_held(), "refused input keeps the drain hold");
+    assert_eq!(session.pending_message_count(), 0);
+    assert!(
+        !session
+            .messages()
+            .iter()
+            .any(|msg| format!("{msg:?}").contains("late")),
+        "late prompt must not reach messages"
+    );
+    session.dispose().await;
+}
+
+/// senpi#8536 (cc855a6f92): on a successor reopened under the drain hold, restored queued input
+/// waits until extension binding finishes and then releases the drain hold once.
+#[tokio::test]
+async fn successor_runs_handed_over_input_once_after_binding_and_restore() {
+    let session = retry_session(
+        vec![maho_ai::providers::faux::faux_assistant_message(
+            "handed-over-reply",
+            Default::default(),
+        )],
+        0,
+    );
+    lock(&session.engine_turn_hold).add_hold(
+        crate::engine_turn_hold::HoldKind::Unattended,
+        Some(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY),
+        None,
+    );
+    session
+        .follow_up(
+            "handed over",
+            None,
+            QueuedInputOptions {
+                source: Some(InputSource::Rpc),
+                from_prompt: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("restore enqueue");
+    session.queued_input_restored();
+    assert!(lock(&session.hand_over).input_restored);
+    assert!(
+        !lock(&session.hand_over).ran,
+        "must not run before extension binding finishes"
+    );
+    assert!(
+        lock(&session.engine_turn_hold)
+            .get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
+            .is_some()
+    );
+
+    session
+        .bind_extensions(ExtensionBindings {
+            mode: Some(ExtensionMode::Rpc),
+            ..Default::default()
+        })
+        .await;
+    assert!(lock(&session.hand_over).reopened_drained);
+    assert!(lock(&session.hand_over).ran);
+    assert!(
+        lock(&session.engine_turn_hold)
+            .get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
+            .is_none(),
+        "handed-over input releases the drain hold"
+    );
+    session.queued_input_restored();
+    assert!(lock(&session.hand_over).ran);
+    session.dispose().await;
+}
+
 /// The same abandonment released *after* the hung step resolves still never starts the turn: the
 /// check after the await the preflight could not leave is what stops the write (#8062).
 #[tokio::test]

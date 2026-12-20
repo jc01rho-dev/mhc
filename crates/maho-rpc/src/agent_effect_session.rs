@@ -182,6 +182,8 @@ impl EffectSession for AgentEffectSession {
             });
             let options = QueuedInputOptions {
                 source: Some(InputSource::Rpc),
+                from_prompt: true,
+                client_message_id: prepared.client_message_id,
                 ..Default::default()
             };
             match prepared.mode {
@@ -195,6 +197,14 @@ impl EffectSession for AgentEffectSession {
                 }
             }
         })
+    }
+
+    fn queued_input_restored(&self) {
+        self.session.queued_input_restored();
+    }
+
+    fn drain_held(&self) -> bool {
+        self.session.drain_held()
     }
 
     fn clear_queue(&self, abort_will_follow: bool) -> usize {

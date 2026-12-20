@@ -535,6 +535,9 @@ impl ClientAdmissions {
                 break;
             }
         }
+        if restored.is_ok() {
+            self.session.queued_input_restored();
+        }
         self.lock().restoring = false;
         restored
     }
@@ -564,8 +567,10 @@ impl ClientAdmissions {
             self.has_identities
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        // An id-less steer/follow_up is still made durable under a host-minted id, so a reopen restores it.
-        let host_minted = client_message_id.is_none() && command["type"] != "prompt";
+        // An id-less steer/follow_up is still made durable under a host-minted id, so a reopen restores it;
+        // on a draining generation a prompt is also host-minted so the successor can restore it (senpi#8533).
+        let host_minted = client_message_id.is_none()
+            && (command["type"] != "prompt" || self.session.drain_held());
         if client_message_id.is_none() && !host_minted {
             invoke(AdmissionHooks {
                 client_message_id: None,

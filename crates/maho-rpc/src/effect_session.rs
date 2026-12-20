@@ -129,6 +129,12 @@ pub trait EffectSession: Send + Sync {
         &self,
         prepared: PreparedAdmissionInput,
     ) -> BoxFuture<'_, Result<(), String>>;
+    /// `queuedInputRestored()`: the ledger restored its queued input into the session (senpi#8533).
+    fn queued_input_restored(&self) {}
+    /// `drainHeld`: a draining generation holds this session (senpi#8533).
+    fn drain_held(&self) -> bool {
+        false
+    }
     /// `clearQueue({ abortWillFollow })`: the number of steering plus follow-up inputs drained.
     fn clear_queue(&self, abort_will_follow: bool) -> usize;
     /// `getQueuedInputs()`.

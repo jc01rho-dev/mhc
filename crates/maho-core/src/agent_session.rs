@@ -614,6 +614,20 @@ pub struct ModelCycleResult {
     pub system_prompt_change: Option<SystemPromptChangeEvent>,
 }
 
+#[derive(Default)]
+struct HandOver {
+    reopened_drained: bool,
+    input_restored: bool,
+    ran: bool,
+}
+
+/// senpi#8536: whether the RPC prompt path journals queued input through `ClientAdmissions::admit`.
+/// Until wired, a draining host refuses person input on a settled session instead of losing it at park.
+#[inline]
+fn handover_journal_wired() -> bool {
+    false
+}
+
 #[derive(Clone, Debug)]
 pub struct PendingModelSwitch {
     pub model: Model,
@@ -1588,6 +1602,8 @@ pub struct AgentSessionInner {
     lifecycle_human_pending: std::sync::atomic::AtomicBool,
     lifecycle_restart_continues: std::sync::atomic::AtomicBool,
     restart_continued: std::sync::atomic::AtomicBool,
+    draining_here: std::sync::atomic::AtomicBool,
+    hand_over: Mutex<HandOver>,
     continued_start: std::sync::atomic::AtomicBool,
     /// Mirrors `state.disposed` for the lifecycle write gate: lifecycle records are written while the
     /// caller may hold the state lock (the AgentStart arm), so the gate must not lock state again.
@@ -2927,7 +2943,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
             };
             let session = AgentSession { inner };
             session.human_input_admitted(HumanInputKind::Answer);
-            {
+            if !session.draining_here.load(Ordering::SeqCst) {
                 let mut hold = lock(&session.engine_turn_hold);
                 lock(&session.engine_turn_input).begin(&mut hold);
             }
@@ -5653,6 +5669,8 @@ impl AgentSession {
                 lifecycle_human_pending: std::sync::atomic::AtomicBool::new(false),
                 lifecycle_restart_continues: std::sync::atomic::AtomicBool::new(false),
                 restart_continued: std::sync::atomic::AtomicBool::new(false),
+                draining_here: std::sync::atomic::AtomicBool::new(false),
+                hand_over: Mutex::new(HandOver::default()),
                 continued_start: std::sync::atomic::AtomicBool::new(false),
                 lifecycle_disposed: std::sync::atomic::AtomicBool::new(false),
                 last_provider_failure: Mutex::new(None),
@@ -7036,6 +7054,7 @@ impl AgentSession {
         let held_by = crate::peer_delivery_hold::holds_keeping_peer_delivery(
             &self.holds(),
             self.requires_human_continuation(),
+            self.draining_here.load(Ordering::SeqCst),
         );
         let hold = &self.engine_turn_hold;
         let admitted = self.external_admission.admit_with_position(
@@ -8797,6 +8816,70 @@ impl AgentSession {
             }
             return Ok(PromptDisposition::Queued);
         }
+        if options
+            .input_origin
+            .unwrap_or_else(|| input_origin_of(options.source))
+            == InputOrigin::Person
+            && self.drain_holds_next_turn()
+        {
+            let command = match text.strip_prefix('/') {
+                Some(command_text) => {
+                    let name = command_text
+                        .split_once(' ')
+                        .map_or(command_text, |(name, _)| name);
+                    self.extension_runner
+                        .lock()
+                        .await
+                        .as_ref()
+                        .is_some_and(|runner| runner.get_command(name).is_some())
+                }
+                None => false,
+            };
+            if !handover_journal_wired() || options.client_message_id.is_none() || command {
+                if let Some(outcome) = &outcome {
+                    outcome.settle(false);
+                }
+                input_hold.end();
+                return Err(
+                    "This host is handing the session to its successor; send the input again once the session reopens there."
+                        .into(),
+                );
+            }
+            self.begin_person_input();
+            if let Err(error) = heap_future(|| {
+                self.queue_user_input(
+                    text,
+                    options.images.take(),
+                    options
+                        .streaming_behavior
+                        .unwrap_or(StreamingBehavior::FollowUp),
+                    QueuedInputOptions {
+                        source: options.source,
+                        client_message_id: options.client_message_id.clone(),
+                        person_started: options.person_started,
+                        from_prompt: true,
+                        ..Default::default()
+                    },
+                )
+            })
+            .await
+            {
+                if let Some(outcome) = &outcome {
+                    outcome.settle(false);
+                }
+                input_hold.end();
+                return Err(error);
+            }
+            if let Some(outcome) = &outcome {
+                outcome.settle(true);
+            }
+            input_hold.accepted();
+            if let Some(admitted) = options.prompt_admitted.take() {
+                admitted(PromptDisposition::Queued);
+            }
+            input_hold.end();
+            return Ok(PromptDisposition::Queued);
+        }
         // Preparation runs before prompt admission locks; a held command may itself submit input.
         let (held_messages, held_ids) = if options.hold_after_preparation {
             (Vec::new(), Vec::new())
@@ -8912,8 +8995,65 @@ impl AgentSession {
             tracker.clear_hold();
         }
         self.engine_resume_window.store(false, Ordering::SeqCst);
-        let mut hold = lock(&self.engine_turn_hold);
-        lock(&self.engine_turn_input).begin(&mut hold);
+        if !self.draining_here.load(Ordering::SeqCst) {
+            let mut hold = lock(&self.engine_turn_hold);
+            lock(&self.engine_turn_input).begin(&mut hold);
+        }
+    }
+
+    /// Whether a draining generation holds this session in this process (senpi#8533).
+    pub fn drain_held(&self) -> bool {
+        self.draining_here.load(Ordering::SeqCst)
+            && lock(&self.engine_turn_hold)
+                .get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
+                .is_some()
+    }
+
+    /// Whether a draining generation holds this session with no active run input could join (senpi#8533).
+    fn drain_holds_next_turn(&self) -> bool {
+        self.drain_held() && !self.agent_run_active.load(Ordering::SeqCst)
+    }
+
+    /// Called by the RPC admission ledger once its queued input is restored into this session (senpi#8533).
+    pub fn queued_input_restored(&self) {
+        lock(&self.hand_over).input_restored = true;
+        self.run_handed_over_input();
+    }
+
+    /// senpi#8536: starts handed-over input once both extension binding finished on a session
+    /// reopened under the drain hold and the ledger restored the queued input, in either order.
+    fn run_handed_over_input(&self) {
+        {
+            let mut hand_over = lock(&self.hand_over);
+            if !hand_over.input_restored
+                || !hand_over.reopened_drained
+                || hand_over.ran
+                || self.draining_here.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            hand_over.ran = true;
+        }
+        if self.is_streaming() || self.pending_message_count() == 0 {
+            return;
+        }
+        let released = {
+            let mut hold = lock(&self.engine_turn_hold);
+            hold.get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
+                .is_some()
+                && hold
+                    .release(
+                        &[crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY.to_owned()],
+                        crate::engine_turn_hold::HoldReleaseCause::Input,
+                    )
+                    .is_ok()
+        };
+        if released {
+            self.refresh_lifecycle();
+        }
+        if self.agent.has_queued_messages() {
+            self.run_kept_queue();
+        }
     }
 
     /// Every input release settles here, once nothing could still admit it: no prompt in flight and no run
@@ -9321,6 +9461,7 @@ impl AgentSession {
     }
 
     pub fn hold_automatic_turns(&self) {
+        self.draining_here.store(true, Ordering::SeqCst);
         lock(&self.engine_turn_hold).add_hold(
             crate::engine_turn_hold::HoldKind::Unattended,
             Some(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY),
@@ -23542,9 +23683,16 @@ impl AgentSession {
                 Ok(()) | Err(_) => {}
             }
         }
+        let reopened_drained = lock(&self.engine_turn_hold)
+            .get_hold(crate::host_restart_continuation::HOST_DRAIN_HOLD_KEY)
+            .is_some();
         let continue_restart: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> =
             Box::pin(self.continue_after_host_restart());
         continue_restart.await;
+        if reopened_drained {
+            lock(&self.hand_over).reopened_drained = true;
+            self.run_handed_over_input();
+        }
     }
 
     /// Whether the first extension lifecycle dispatch has completed.
@@ -24418,6 +24566,7 @@ impl AgentSession {
                 crate::peer_delivery_hold::holds_keeping_peer_delivery(
                     &hold.holds(),
                     self.requires_human_continuation(),
+                    self.draining_here.load(Ordering::SeqCst),
                 )
             } else {
                 Vec::new()
