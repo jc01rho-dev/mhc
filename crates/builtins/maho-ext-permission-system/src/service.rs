@@ -138,7 +138,8 @@ impl PermissionService {
     /// re-checks the requests still pending (TS `dispatchDecision`). External paths are decided
     /// separately for the absolute lexical path, the physical-prefix spellings from the component
     /// walk and their proven on-disk case; the most restrictive decision wins (deny > ask > allow),
-    /// and more than 16 spellings or 40 hops asks instead (senpi#4351). Remembered approvals match
+    /// and more than 16 spellings asks instead (senpi#4351). A path the walk cannot resolve is still
+    /// decided by the rules; past 40 hops they can deny but not allow (senpi#6509). Remembered approvals match
     /// only the resolved target, so they cannot override a deny from any spelling.
     pub fn decide(&self, permission: &str, pattern: &str, options: &DecisionOptions) -> Decision {
         let decision = self.decide_inner(permission, pattern, options);

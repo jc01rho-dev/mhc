@@ -57,7 +57,9 @@ type PathDecision<'a> = dyn FnMut(&str, &str, &dyn Fn(&str) -> String) -> Decisi
 /// prepended without normalizing away dots. A `..` moves to the physical parent's directory. Keep
 /// the absolute request, the physical prefix plus unresolved suffix at each followed link, and the
 /// final physical path, with proven case forms. Never combine a relative target with an unresolved
-/// lexical parent. Discovery uses only lstat/readlink; case recovery is separate.
+/// lexical parent. Discovery uses only lstat/readlink; case recovery is separate. A network root is
+/// decided on its text and never probed; a path the walk cannot resolve is still decided by the
+/// rules, never asked ahead of them (senpi#6509).
 pub fn decide_external_paths(
     targets: &[&str],
     aliases: &[String],
@@ -112,23 +114,43 @@ pub fn decide_external_paths(
         }
         true
     };
+    let mut values: Vec<&str> = Vec::new();
+    for value in targets
+        .iter()
+        .copied()
+        .chain(aliases.iter().map(String::as_str))
+    {
+        if !values.contains(&value) {
+            values.push(value);
+        }
+    }
+    let local: Vec<&str> = values
+        .iter()
+        .copied()
+        .filter(|value| !crate::external_dir::network_root(value))
+        .collect();
+    for value in values
+        .iter()
+        .copied()
+        .filter(|value| !local.contains(value))
+    {
+        if spellings.iter().any(|(known, _)| known.as_str() == value) {
+            continue;
+        }
+        if spellings.len() >= MAX_SPELLINGS {
+            return Decision::ask();
+        }
+        spellings.push((value.to_owned(), value.to_owned()));
+    }
     let mut hops = 0;
     let walked = (|| -> io::Result<bool> {
         let resolved_targets: Vec<String> = targets
             .iter()
+            .copied()
+            .filter(|target| local.contains(target))
             .map(|target| resolve(target))
             .collect::<io::Result<_>>()?;
-        let mut values: Vec<&str> = Vec::new();
-        for value in targets
-            .iter()
-            .copied()
-            .chain(aliases.iter().map(String::as_str))
-        {
-            if !values.contains(&value) {
-                values.push(value);
-            }
-        }
-        for value in values {
+        for &value in &local {
             let resolved = resolve(value)?;
             // A multi-path request's aliases belong only to their own resolved target.
             let mut lexical_unavailable = false;
@@ -172,7 +194,7 @@ pub fn decide_external_paths(
                     Ok(_) => {
                         hops += 1;
                         if hops > MAX_HOPS {
-                            return Ok(false);
+                            return Err(maho_tools::bounded_realpath::symlink_loop_error());
                         }
                         // Concatenate the unresolved suffix verbatim: a join would collapse `S/..`
                         // before S was followed and could erase a genuine intermediate deny.
@@ -225,11 +247,31 @@ pub fn decide_external_paths(
         }
         Ok(true)
     })();
-    // Missing tails are supported by the strict resolver; loops, hop exhaustion and unavailable
-    // metadata cannot establish the complete spelling set.
-    if !matches!(walked, Ok(true)) {
-        return Decision::ask();
-    }
+    let complete = match walked {
+        Ok(true) => true,
+        Ok(false) => return Decision::ask(),
+        Err(error) if crate::path_facts::is_worker_unavailable(&error) => return Decision::ask(),
+        Err(error) => {
+            // The rules still decide each request's lexical spelling and the physical prefix the walk
+            // reached, so a deny on a followed link's target applies. A name too long for any
+            // filesystem call reaches nothing past that prefix, so those spellings are complete;
+            // loops, hop exhaustion and unavailable metadata may hide one, so there the rules can
+            // deny but never allow (senpi#6509).
+            for &value in &local {
+                let spelling = absolute(value);
+                if !add(&mut spellings, spelling.clone(), &spelling) {
+                    return Decision::ask();
+                }
+                let reached = crate::external_dir::resolve_without_open(Path::new(&spelling))
+                    .to_string_lossy()
+                    .into_owned();
+                if !add(&mut spellings, reached.clone(), &reached) {
+                    return Decision::ask();
+                }
+            }
+            error.kind() == io::ErrorKind::InvalidFilename
+        }
+    };
     let mut action = Action::Allow;
     let mut rules = Vec::new();
     for (spelling, resolved) in &spellings {
@@ -241,7 +283,7 @@ pub fn decide_external_paths(
         }
         rules.extend(decision.rules);
     }
-    if worker_unavailable.get() && action == Action::Allow {
+    if (worker_unavailable.get() || !complete) && action == Action::Allow {
         action = Action::Ask;
     }
     Decision { action, rules }
