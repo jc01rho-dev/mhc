@@ -611,11 +611,13 @@ mod tests {
             .flat_map(|diagnostic| diagnostic.issues.clone())
             .collect();
         noticed.sort();
+        // With `[native]` set, the fork ignores the legacy `[senpi]` block as a whole and names the
+        // block once, so its inner key gets no notice of its own.
         assert_eq!(
             noticed,
             [
                 "[native].task.process_runner",
-                "[senpi].task.host_idle_exit_ms",
+                "[senpi]",
                 "profiles.work.[native].task.host_engine_policy",
                 "profiles.work.task.residency_max_children",
             ],

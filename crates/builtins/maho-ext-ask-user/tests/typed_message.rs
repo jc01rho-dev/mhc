@@ -14,7 +14,8 @@ fn pending(wait_for_answer: bool) -> PendingQuestion {
         AskUserVariant::Claude,
         &json!({
             "waitForAnswer": wait_for_answer,
-            "questions": [{"header": "Auth", "question": "Pick?", "multiSelect": false}]
+            "questions": [{"header": "Auth", "question": "Pick?", "multiSelect": false,
+                "options": [{"label": "A"}, {"label": "B"}]}]
         }),
         "r".into(),
         None,
@@ -45,7 +46,8 @@ fn typed_message_format_drops_unanswered_line() {
         AskUserVariant::Claude,
         &json!({
             "waitForAnswer": true,
-            "questions": [{"header": "Auth", "question": "Pick?", "multiSelect": false}]
+            "questions": [{"header": "Auth", "question": "Pick?", "multiSelect": false,
+                "options": [{"label": "A"}, {"label": "B"}]}]
         }),
         "r".into(),
         None,
