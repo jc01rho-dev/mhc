@@ -450,7 +450,7 @@ senpi	232ee83f35	2026-12-16	n/a	-	docs(changes): record Google session replay fi
 senpi	b936d629a4	2026-12-16	port	maho-ai	fix(ai): clamp Interactions effort to the target model (#8812)	재판정(fam1): Google per-user quota Interactions 이식 시 target model effort clamp 동작도 함께 필요하므로 port.
 senpi	eb1c43ebc7	2026-12-16	port	maho-ai	fix(ai): exclude foreign reasoning from Google replay (#8812)	외부 모델 thinking을 텍스트로 변환하는 구 로직과 URL-safe base64 서명 미허용, Google replay 외부 thinking 드롭 없음
 senpi	6db80eef8d	2026-12-16	n/a	-	chore: track Claude to Google session replay (#8812)	기계 선분류: 변경 파일 없음
-senpi	6be8483c6d	2026-12-16	port	maho-core	docs(changes): add the #8811 fragment for the #8804 re-land	재적용 커밋, 원 커밋 edcebec09c 의 port 판정 승계: 같은 #8804 기능: 유예 초과 강제 종결·무효화된 필수 압축 재실행·turn_deadline_stop 표시가 포크에 없음
+senpi	6be8483c6d	2026-12-16	n/a	-	docs(changes): add the #8811 fragment for the #8804 re-land	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	cbb6d60a35	2026-12-16	port	maho-core	fix(coding-agent): keep the deadline-stop and compaction-rerun paths off new sync edges (fixes #8804)	deadline-stop 후 queued input 실행 및 compaction rerun 변경이 포크에 없음
 senpi	49385b18b1	2026-12-16	port	maho-core	fix(coding-agent): re-land #8808 deadline-stop delivery fix (refs #8804)	데드라인 중지 후 미종결 실행을 강제 종결(abandonRun/abandonTurnForDeadline)·deadline_unsettled 이벤트·stopped 상태 표시 없음
 senpi	f9e6f2dfa7	2026-12-16	n/a	-	docs(changes): name the reverted runtime files in the #8809 fragment	기계 선분류: 문서·CI·변경 조각·락파일 전용
@@ -462,7 +462,7 @@ senpi	dc5d1b4dc7	2026-12-16	n/a	-	test(coding-agent): drop per-test timeout over
 senpi	0907243baf	2026-12-16	n/a	-	Add [Unreleased] section for next cycle	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	b32e814bee	2026-12-16	n/a	-	release: v2026.12.16-4	기계 선분류: 릴리스 버전 커밋
 senpi	c4f582e4f4	2026-12-16	n/a	-	docs(changes): add the senpi#8804 change fragment (fixes #8804)	e85cfa0645 로 되돌려진 뒤 6be8483c6d 로 재적용됨(재적용 커밋에서 판정)
-senpi	edcebec09c	2026-12-16	n/a	-	fix(coding-agent): force-settle unsettled deadline stops, rerun invalidated compaction, show stopped state (fixes #8804)	e85cfa0645 로 되돌려진 뒤 6be8483c6d 로 재적용됨(재적용 커밋에서 판정)
+senpi	edcebec09c	2026-12-16	n/a	-	fix(coding-agent): force-settle unsettled deadline stops, rerun invalidated compaction, show stopped state (fixes #8804)	e85cfa0645 로 되돌려진 뒤 49385b18b1 로 재적용됨(재적용 커밋에서 판정)
 senpi	f41c990087	2026-12-16	n/a	-	docs(changes): add the change fragment for tool-card streaming	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	c9078bcb40	2026-12-16	n/a	-	perf(coding-agent): stream apply_patch and write cards incrementally instead of rebuilding them per delta	TS 전용 tool card streaming perf; Rust 포크 해당 렌더러 없음
 senpi	508acb7381	2026-12-16	n/a	-	perf(coding-agent): keep a tool card's content box across rebuilds and build fallbacks only on failure	TS 전용 tool card content box perf; Rust 포크 해당 없음
@@ -597,11 +597,11 @@ senpi	cd73250daa	2026-12-15	n/a	-	fix(release): restore bot stamp after session 
 senpi	b1dce09563	2026-12-15	n/a	-	Revert "Merge pull request #8742 from code-yeongyu/fix/dori-release-stamp-author"	되돌림 커밋(대상 2da7ad8fcb,f89e399d23)
 senpi	a71cb83963	2026-12-15	already-present	maho-core	fix(session): share one entry stream across history snapshots (#8743)	동기 Vec 기반 entries/entries_tail이 히스토리 스냅샷을 한 번만 읽어 bounded tail을 처리함
 senpi	e98b0b6501	2026-12-15	n/a	-	test: decouple first-turn Anthropic transport from reminder wording	git show 확인: packages/coding-agent/test/ 하위 테스트 파일만 변경한 TS 테스트 인프라 정비 커밋으로 프로덕션 동작 변경 없음
-senpi	2da7ad8fcb	2026-12-15	n/a	-	docs(changes): name the fragment for #8742	b1dce09563 로 되돌려진 뒤 6be8483c6d 로 재적용됨(재적용 커밋에서 판정)
+senpi	2da7ad8fcb	2026-12-15	n/a	-	docs(changes): name the fragment for #8742	b1dce09563 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
 senpi	637e932264	2026-12-15	n/a	-	test: validate fixture IDs before paging and branching	git show 확인: packages/coding-agent/test/ 하위 테스트 파일만 변경한 TS 테스트 인프라 정비 커밋으로 프로덕션 동작 변경 없음
 senpi	4a3e492b34	2026-12-15	n/a	-	docs: record tail read behavior for #8741	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	49e9e20733	2026-12-15	already-present	maho-rpc	fix(rpc): read uncursored get_entries tails from the session index	senpi#8731 주석과 함께 tail+1만 읽고 SessionManager::entries_tail(verbatim suffix)로 응답
-senpi	f89e399d23	2026-12-15	n/a	-	fix(release): attribute Dori stamps to the bot (#8733)	b1dce09563 로 되돌려진 PR 이 6be8483c6d 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 6be8483c6d 에서 판정)
+senpi	f89e399d23	2026-12-15	n/a	-	fix(release): attribute Dori stamps to the bot (#8733)	b1dce09563 로 되돌려졌고 그대로의 재적용은 없음, 같은 번호의 대체 커밋 cd73250daa (n/a)
 senpi	d86cede7b1	2026-12-15	n/a	-	docs(rpc): record dormant listing change (#8740)	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	b23ccf3843	2026-12-15	n/a	-	docs(changes): name the fragment for #8738	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	faf40b708b	2026-12-15	n/a	-	docs(changes): record admission fix in #8739	기계 선분류: 문서·CI·변경 조각·락파일 전용
@@ -778,7 +778,7 @@ senpi	ec21a2a7bd	2026-12-14	n/a	-	release: v2026.12.13-7	기계 선분류: 릴�
 senpi	d3dc6e7571	2026-12-14	n/a	-	changes: fragment for #8637	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	ae7cdc1609	2026-12-14	port	maho-rpc	fix(rpc): keep the handoff park record ahead of retirement and transport close (#8634)	admission on_stop이 responses 포워딩 완료를 합류하지 않고 host_handoff half-close·finalizer 대기도 없음
 senpi	8407e839b6	2026-12-14	n/a	-	test(rpc): drain every attachment of a bare-registry session before deleting its directory (#8606)	git show 확인: packages/coding-agent/test/ 하위 테스트 파일만 변경한 TS 테스트 인프라 정비 커밋으로 프로덕션 동작 변경 없음
-senpi	8a8313e79a	2026-12-14	n/a	-	changes: fragment for #8635	c6aa9eb60e 로 되돌려진 PR 이 6e58213781 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 6e58213781 에서 판정)
+senpi	8a8313e79a	2026-12-14	n/a	-	changes: fragment for #8635	c6aa9eb60e 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
 senpi	4263d048c8	2026-12-14	n/a	-	ci(release): run Build Binaries' GitHub Release jobs on dedicated runners	c6aa9eb60e 로 되돌려진 뒤 6e58213781 로 재적용됨(재적용 커밋에서 판정)
 senpi	3a9878f0cb	2026-12-14	n/a	-	docs: record the TUI memory changes for #8633	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	57cfec0f0b	2026-12-14	port	maho-interactive	perf(coding-agent): keep only the painted transcript window materialized	TranscriptRetention·DormantTranscriptRun·TranscriptRun 계층이 없어 painted 창만 materialize하는 보존 구조 미이식
@@ -1195,7 +1195,7 @@ senpi	146431c33d	2026-11-21	n/a	-	chore(deps): Bun 1.4.5 and every outdated npm/
 senpi	9b10b652bc	2026-11-21	n/a	-	chore(knip): count the warm-up globalSetup's default export as used, like the evals reporter (#7147)	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	486c398147	2026-11-21	n/a	-	chore(knip): list the WebView warm-up globalSetup as a codemode entry (#7147)	기계 선분류: 문서·CI·변경 조각·락파일 전용
 senpi	f45f516d4a	2026-11-21	n/a	-	test(codemode): let WebView warm-ups take turns so the run's cold Chrome cost is paid by one Chrome alone (#7147)	codemode WebView 워밍업 vitest 픽스처/설정 변경(TS 테스트 인프라)
-senpi	3389dad7e6	2026-11-10	n/a	-	docs(changes): add change fragment for #6320	e139f225aa 로 되돌려진 뒤 6be8483c6d 로 재적용됨(재적용 커밋에서 판정)
+senpi	3389dad7e6	2026-11-10	n/a	-	docs(changes): add change fragment for #6320	e139f225aa 로 되돌려진 PR 이 32ed70f53f 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 32ed70f53f 에서 판정)
 senpi	e125f2c48c	2026-11-10	n/a	-	fix(coding-agent): log rotation follow-ups from #2977	e139f225aa 로 되돌려진 뒤 32ed70f53f 로 재적용됨(재적용 커밋에서 판정)
 senpi	ac52fd4ec0	2026-11-09	n/a	-	fix(coding-agent): classify special files through configured machines	configured machine 분류는 포크 도구에 해당 없음
 senpi	f61ad25b30	2026-11-03	n/a	-	test(rpc): an agent shell never hands the host's internal-key sentinel to a descendant CLI	agent 셸이 host internal-key 센티널을 후손 CLI에 넘기지 않는지 보는 회귀 TS 테스트·픽스처 추가(test-only)
@@ -1530,7 +1530,7 @@ omo	1a90d6f098	2026-12-18	n/a	-	chore(web): delete dead UI shells, the unused ou
 omo	510443cf6a	2026-12-18	port	maho-omo-feedback	fix(feedback): the crash-report offer is a notice, never a dialog that takes the first input (#17092)	포크에 crash marker/abnormal-exit 안내 자체가 없어, 다이얼로그 대신 공지+다음 /bug 호출에 crash 섹션을 싣는 동작 미이식
 omo	7376ebe520	2026-12-18	n/a	-	test(thread): cover the relay receipt-release fallback (#12952)	TS 테스트 전용 추가(relay-receipt-release.test.ts 90행 신규). 대응 동작은 crates/omo/components/maho-omo-gateway/src/thread/remote/receipt.rs에 이미 있으나 이 커밋은 동작 변경 없음.
 omo	6c4e98d55f	2026-12-18	n/a	-	style: format files flagged by fmt:check	fmt:check 포맷팅
-omo	501c1cd045	2026-12-18	n/a	-	test(senpi-qa): store the debug log as debug.log	b1b44559a0 로 되돌려진 뒤 3aed8c9223 로 재적용됨(재적용 커밋에서 판정)
+omo	501c1cd045	2026-12-18	n/a	-	test(senpi-qa): store the debug log as debug.log	b1b44559a0 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
 omo	f71207008d	2026-12-17	n/a	-	docs(changes): name #17088 in its fragment	기계 선분류: 문서·CI·변경 조각·락파일 전용
 omo	76449ad099	2026-12-17	n/a	-	chore(generated): regenerate after merging dev (#17076)	생성 번들·runtime 청크만 갱신(#17076 dev 머지 후 재생성)
 omo	6595ca9ccb	2026-12-17	n/a	-	docs(changes): fragment for #17088	기계 선분류: 문서·CI·변경 조각·락파일 전용
@@ -1543,7 +1543,7 @@ omo	6f8a1be1af	2026-12-18	n/a	-	chore(senpi): regenerate the extension bundle an
 omo	3a0d1f4983	2026-12-18	port	maho-omo-onboarding	fix(setup): never persist test fixture keys; test runs cannot reach the real home (#16885)	write_auth_store·read 단계에 SK-SENTINEL-/<redacted> 픽스처 키 거부·무시 가드 없음(credentials.rs, opencode_providers.rs 동반)
 omo	52f5650c55	2026-12-17	n/a	-	release: v5.1.145	기계 선분류: 릴리스 버전 커밋
 omo	22417885e3	2026-12-17	n/a	-	chore(generated): regenerate after merging dev (#17076)	생성 번들·runtime 청크만 갱신(dev 머지 후 재생성)
-omo	73e8b3f9a6	2026-12-18	n/a	-	test(senpi-qa): retain senpi-debug.log for failed fallback scenarios	b1b44559a0 로 되돌려진 뒤 3aed8c9223 로 재적용됨(재적용 커밋에서 판정)
+omo	73e8b3f9a6	2026-12-18	n/a	-	test(senpi-qa): retain senpi-debug.log for failed fallback scenarios	b1b44559a0 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
 omo	3113574038	2026-12-18	n/a	-	docs(changes): fragment for #17084	기계 선분류: 문서·CI·변경 조각·락파일 전용
 omo	4a91b0ff44	2026-12-18	n/a	-	Reapply #17078: name GPT-6 as native in the Sisyphus toast and pin astra-ultrafast	omo-opencode 호스트 훅
 omo	80ea52d233	2026-12-17	n/a	-	fix(account): sign-in polls a device code the caller minted, instead of taking a starter token (dori-web#3868)	3a9591737e 로 되돌려진 뒤 72dce6acb0 로 재적용됨(재적용 커밋에서 판정)
@@ -1556,9 +1556,9 @@ omo	a2f80e59c8	2026-12-17	n/a	-	chore(generated): regenerate bundle inputs and t
 omo	236bd414f0	2026-12-17	n/a	-	release: v5.1.144	기계 선분류: 릴리스 버전 커밋
 omo	13bb277401	2026-12-17	n/a	-	chore: format account-sign-in and regenerate the omo-senpi SDK bundle (#17079)	3a9591737e 로 되돌려진 PR 이 72dce6acb0 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 72dce6acb0 에서 판정)
 omo	a0962ae560	2026-12-17	n/a	-	docs(changes): device code requests can name their starter device (#17079)	3a9591737e 로 되돌려진 PR 이 72dce6acb0 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 72dce6acb0 에서 판정)
-omo	c7a2362687	2026-12-17	n/a	-	fix(account): mint a device code with the starter device's token when the caller passes one (dori-web#3868)	3a9591737e 로 되돌려진 뒤 72dce6acb0 로 재적용됨(재적용 커밋에서 판정)
+omo	c7a2362687	2026-12-17	n/a	-	fix(account): mint a device code with the starter device's token when the caller passes one (dori-web#3868)	3a9591737e 로 되돌려진 PR 이 72dce6acb0 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 72dce6acb0 에서 판정)
 omo	47cb81f0a5	2026-12-17	n/a	-	chore(bundles): regenerate the omo-senpi bundle for #17076	생성 번들(omo.js) 재생성만
-omo	6f2ff0c35f	2026-12-18	n/a	-	docs(changes): add fragment for #17078	1057698d2d 로 되돌려진 뒤 87621ec76a 로 재적용됨(재적용 커밋에서 판정)
+omo	6f2ff0c35f	2026-12-18	n/a	-	docs(changes): add fragment for #17078	1057698d2d 로 되돌려진 뒤 4a91b0ff44 로 재적용됨(재적용 커밋에서 판정)
 omo	a6384f2438	2026-12-17	n/a	-	chore(changes): fragment for #17076	기계 선분류: 문서·CI·변경 조각·락파일 전용
 omo	1402adeacc	2026-12-17	n/a	-	fix(thread): thread_rename moves a held alias in one transfer (#13923)	포크 rename.rs는 원격 별칭 레지스트리가 없어 별칭을 로컬 이름으로만 처리(alias_scope local)이고 AliasRegistry도 resolve/aliases_of뿐 — 계정 별칭 transfer(계약 1.47.0) 경로 자체가 포크에 없음
 omo	03941552e9	2026-12-18	n/a	-	chore(changes): #17074 changelog fragment (code-yeongyu/senpi#8850)	기계 선분류: 문서·CI·변경 조각·락파일 전용
@@ -1581,17 +1581,17 @@ omo	d0b8dbf98c	2026-12-17	already-present	maho-omo-task	fix(omo-senpi): ride the
 omo	fb24d08726	2026-12-18	n/a	-	chore(deps): reland pin Senpi 2026.12.17-7	senpi 2026.12.17-7 핀 재적용(reland) + 생성 번들·bundle-inputs·문서; TS 의존성 핀
 omo	5488845715	2026-12-18	n/a	-	fix(release): identify the release's own CI run by its dispatcher, not its latest rerun	릴리스 CI 런 식별을 dispatcher 기준으로 고친 .github/publish.yml 수정. 릴리스 CI 인프라로 포크 없음.
 omo	e01783e2fd	2026-12-17	n/a	-	Revert "Merge pull request #17061 from code-yeongyu/chore/pin-senpi-2026.12.17-7"	되돌림 커밋(대상 9daf2872db,0a93237647,980389081a,5882592af6,4916b05460)
-omo	9daf2872db	2026-12-17	n/a	-	test: record Senpi 2026.12.17-7 runtime build and regenerate the RPC relay parity table	e01783e2fd 로 되돌려진 PR 이 1935f7ea9a 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 1935f7ea9a 에서 판정)
+omo	9daf2872db	2026-12-17	n/a	-	test: record Senpi 2026.12.17-7 runtime build and regenerate the RPC relay parity table	e01783e2fd 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
 omo	1adad4a14b	2026-12-17	n/a	-	chore(changes): name the C6 re-land fragment after #17058	기계 선분류: 문서·CI·변경 조각·락파일 전용
 omo	ecd68ed18d	2026-12-17	n/a	-	build: regenerate committed bundles after merging dev	생성 번들(install-local.mjs, *.generated.js, omo-senpi plugin .mjs) 재생성만
 omo	0a93237647	2026-12-17	n/a	-	test: re-record goldens for the senpi pin bump	e01783e2fd 로 되돌려진 뒤 1935f7ea9a 로 재적용됨(재적용 커밋에서 판정)
 omo	3a0f5b05cb	2026-12-17	n/a	-	test(omo-home): runtime-build.json for senpi 2026.12.17-7; launcher fallback honours OMO_HOME	런처 테스트 단언 한 줄과 runtime-build 골든 갱신뿐, OMO_HOME 지원 본체는 상위 커밋 9a7711f1d4 소관이고 포크에 대응 QA 없음
-omo	980389081a	2026-12-17	n/a	-	test: re-record darwin-arm64 EQ.omo goldens for Senpi 2026.12.17-7	e01783e2fd 로 되돌려진 PR 이 1935f7ea9a 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 1935f7ea9a 에서 판정)
+omo	980389081a	2026-12-17	n/a	-	test: re-record darwin-arm64 EQ.omo goldens for Senpi 2026.12.17-7	e01783e2fd 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
 omo	708bd6f872	2026-12-17	n/a	-	chore(changes): fragment for #17062	기계 선분류: 문서·CI·변경 조각·락파일 전용
 omo	756af16bc3	2026-12-17	n/a	-	fix(keychain-helper): create missing store ancestors under the home (#17060)	macOS omo-native C 키체인 헬퍼 dedicated-lifecycle.c의 상위 폴더 생성 — 포크는 TS 클라이언트만 포팅하고 C 헬퍼 없음
 omo	276b9aa5bf	2026-12-17	n/a	-	fix(omo-home): codex plugin typecheck (posix/win32 resolve) and unused import	omo-config-core commit.ts는 미사용 import join 제거뿐, 나머지는 codex 플러그인 타입체크(posix/win32 resolve)와 생성 omo.js
-omo	5882592af6	2026-12-17	n/a	-	docs: record Senpi 2026.12.17-7 changes (#17061)	e01783e2fd 로 되돌려진 PR 이 1935f7ea9a 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 1935f7ea9a 에서 판정)
-omo	4916b05460	2026-12-17	n/a	-	chore(deps): pin Senpi 2026.12.17-7	e01783e2fd 로 되돌려진 뒤 fb24d08726 로 재적용됨(재적용 커밋에서 판정)
+omo	5882592af6	2026-12-17	n/a	-	docs: record Senpi 2026.12.17-7 changes (#17061)	e01783e2fd 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
+omo	4916b05460	2026-12-17	n/a	-	chore(deps): pin Senpi 2026.12.17-7	e01783e2fd 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
 omo	cd3aa8fb36	2026-12-17	n/a	-	fix(omo-home): row --omo-home in the SDK parity registry, refresh bundle inputs, fix fragment link	SDK parity 레지스트리 행 추가, 포크에 해당 도구 없음
 omo	600f33243c	2026-12-17	n/a	-	test: re-record goldens for the senpi pin bump	senpi 핀 고정용 EQ.omo 골든 E21-E24·baseline JSON 재기록뿐이며 포크에는 대응 QA 하네스가 없음
 omo	ecbd70fc48	2026-12-17	n/a	-	build(deps): pin senpi 2026.12.17-7 (OMO_HOME engine support, senpi#8853)	senpi 2026.12.17-7 핀 + 생성 번들(install-local.mjs 등)만; OMO_HOME 지원은 별도 커밋 9a7711f1의 소스이고 이 커밋은 그 번들 반영
@@ -1610,8 +1610,8 @@ omo	600ffcee80	2026-12-17	n/a	-	build(omo-senpi): regenerate the senpi plugin bu
 omo	111d6d69ee	2026-12-17	n/a	-	test(omo-senpi): give the feedback collection fixture a sandbox cwd (#14187)	feedback collect-host TS 테스트 픽스처에 cwd 추가만(테스트 인프라)
 omo	a813bd11c1	2026-12-17	n/a	-	chore(changes): add the #17046 fragment	기계 선분류: 문서·CI·변경 조각·락파일 전용
 omo	90f021491f	2026-12-17	port	maho-omo-telemetry	fix(omo-senpi): judge queued telemetry records by the injected account home (#14187)	전송 게이트 is_scope_consented가 주입된 account_home_dir를 HOME으로 채우지 않아 큐 레코드가 프로세스 홈 설정으로 판정됨
-omo	ccd63e4cc9	2026-12-17	n/a	-	fix(release): summarize the beta commit selection	16b7c00755 로 되돌려진 PR 이 87621ec76a 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 87621ec76a 에서 판정)
-omo	cd57655c3f	2026-12-17	n/a	-	fix(release): serialize the beta dispatch per commit	16b7c00755 로 되돌려진 PR 이 87621ec76a 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 87621ec76a 에서 판정)
+omo	ccd63e4cc9	2026-12-17	n/a	-	fix(release): summarize the beta commit selection	16b7c00755 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
+omo	cd57655c3f	2026-12-17	n/a	-	fix(release): serialize the beta dispatch per commit	16b7c00755 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
 omo	e222697bc0	2026-12-17	n/a	-	chore(changes): name the fragment after #17044	기계 선분류: 문서·CI·변경 조각·락파일 전용
 omo	919c9dcefe	2026-12-17	n/a	-	fix(codex): keep dotted and inline plugin MCP settings valid in config.toml	다른 호스트 전용 플러그인 표면(packages/omo-codex)과 package.json 테스트 스크립트만 변경
 omo	b2ed9cdcb1	2026-12-17	n/a	-	chore(changes): point the #17041 package-log heading at this PR	기계 선분류: 문서·CI·변경 조각·락파일 전용
@@ -1636,20 +1636,20 @@ omo	27a4926307	2026-12-17	n/a	-	chore(deps): pin Senpi 2026.12.17-3	senpi 2026.1
 omo	edcc7d9b02	2026-12-17	n/a	-	Revert "Merge pull request #17024 from code-yeongyu/chore/pin-senpi-2026.12.17"	되돌림 커밋(대상 cb38f77467,600cadf956,653fdc40c6,f06e2050dc,971fc4e60c,43c5e51981,8e2d00aa0d,f8bc7bbb24,43f7fa00f0,f5b080edea,bd93576751)
 omo	1ca0ad2bfe	2026-12-17	port	maho-omo-task	fix(senpi-task): stop recovery before settling shutdown launches	SessionShutdown 처리가 settle_launches_for_shutdown 뒤에야 lifecycle.dispose로 recovery를 닫아 선행 중단(stopRecovery) 없음
 omo	8ae6dae802	2026-12-17	n/a	-	test(senpi): record Linux E21-E24 on the pinned 2026.12.17-2 engine	d56d7aafe6 로 되돌려진 뒤 fc333b1dd5 로 재적용됨(재적용 커밋에서 판정)
-omo	cb38f77467	2026-12-17	n/a	-	chore: regenerate generated artifacts after merging dev	edcc7d9b02 로 되돌려진 PR 이 fb24d08726 로 다시 들어옴(이 커밋 자체의 재적용은 없음, fb24d08726 에서 판정)
-omo	600cadf956	2026-12-17	n/a	-	docs(changes): update the fragment for the Senpi 2026.12.17-2 pin	edcc7d9b02 로 되돌려진 PR 이 fb24d08726 로 다시 들어옴(이 커밋 자체의 재적용은 없음, fb24d08726 에서 판정)
-omo	653fdc40c6	2026-12-17	n/a	-	test: record the Senpi 2026.12.17-2 runtime build id	edcc7d9b02 로 되돌려진 PR 이 fb24d08726 로 다시 들어옴(이 커밋 자체의 재적용은 없음, fb24d08726 에서 판정)
-omo	f06e2050dc	2026-12-17	n/a	-	chore: regenerate generated artifacts for the Senpi 2026.12.17-2 pin	edcc7d9b02 로 되돌려진 뒤 fb24d08726 로 재적용됨(재적용 커밋에서 판정)
-omo	971fc4e60c	2026-12-17	n/a	-	chore(deps): pin Senpi 2026.12.17-2	edcc7d9b02 로 되돌려진 뒤 fb24d08726 로 재적용됨(재적용 커밋에서 판정)
+omo	cb38f77467	2026-12-17	n/a	-	chore: regenerate generated artifacts after merging dev	edcc7d9b02 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
+omo	600cadf956	2026-12-17	n/a	-	docs(changes): update the fragment for the Senpi 2026.12.17-2 pin	edcc7d9b02 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
+omo	653fdc40c6	2026-12-17	n/a	-	test: record the Senpi 2026.12.17-2 runtime build id	edcc7d9b02 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
+omo	f06e2050dc	2026-12-17	n/a	-	chore: regenerate generated artifacts for the Senpi 2026.12.17-2 pin	edcc7d9b02 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
+omo	971fc4e60c	2026-12-17	n/a	-	chore(deps): pin Senpi 2026.12.17-2	edcc7d9b02 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
 omo	e9a663709a	2026-12-17	n/a	-	release: v5.1.139	기계 선분류: 릴리스 버전 커밋
-omo	6a7e51c49b	2026-12-17	n/a	-	docs(changes): note the beta sweep	16b7c00755 로 되돌려진 뒤 87621ec76a 로 재적용됨(재적용 커밋에서 판정)
-omo	678958afb9	2026-12-17	n/a	-	fix(release): carry a beta skipped while a release was in flight	16b7c00755 로 되돌려진 PR 이 87621ec76a 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 87621ec76a 에서 판정)
-omo	43c5e51981	2026-12-17	n/a	-	test: re-record the darwin-arm64 EQ.omo goldens for Senpi 2026.12.17	edcc7d9b02 로 되돌려진 PR 이 fb24d08726 로 다시 들어옴(이 커밋 자체의 재적용은 없음, fb24d08726 에서 판정)
+omo	6a7e51c49b	2026-12-17	n/a	-	docs(changes): note the beta sweep	16b7c00755 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
+omo	678958afb9	2026-12-17	n/a	-	fix(release): carry a beta skipped while a release was in flight	16b7c00755 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
+omo	43c5e51981	2026-12-17	n/a	-	test: re-record the darwin-arm64 EQ.omo goldens for Senpi 2026.12.17	edcc7d9b02 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
 omo	8e2d00aa0d	2026-12-17	n/a	-	test: re-record goldens for the senpi pin bump	edcc7d9b02 로 되돌려진 뒤 1935f7ea9a 로 재적용됨(재적용 커밋에서 판정)
-omo	f8bc7bbb24	2026-12-17	n/a	-	docs(changes): add the fragment for the Senpi 2026.12.17 pin	edcc7d9b02 로 되돌려진 뒤 87621ec76a 로 재적용됨(재적용 커밋에서 판정)
-omo	43f7fa00f0	2026-12-17	n/a	-	test: record the Senpi 2026.12.17 runtime build id	edcc7d9b02 로 되돌려진 PR 이 fb24d08726 로 다시 들어옴(이 커밋 자체의 재적용은 없음, fb24d08726 에서 판정)
-omo	f5b080edea	2026-12-17	n/a	-	chore: regenerate generated artifacts for the Senpi 2026.12.17 pin	edcc7d9b02 로 되돌려진 뒤 fb24d08726 로 재적용됨(재적용 커밋에서 판정)
-omo	bd93576751	2026-12-17	n/a	-	chore(deps): pin Senpi 2026.12.17	edcc7d9b02 로 되돌려진 뒤 fb24d08726 로 재적용됨(재적용 커밋에서 판정)
+omo	f8bc7bbb24	2026-12-17	n/a	-	docs(changes): add the fragment for the Senpi 2026.12.17 pin	edcc7d9b02 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
+omo	43f7fa00f0	2026-12-17	n/a	-	test: record the Senpi 2026.12.17 runtime build id	edcc7d9b02 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
+omo	f5b080edea	2026-12-17	n/a	-	chore: regenerate generated artifacts for the Senpi 2026.12.17 pin	edcc7d9b02 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
+omo	bd93576751	2026-12-17	n/a	-	chore(deps): pin Senpi 2026.12.17	edcc7d9b02 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
 omo	bd7c678622	2026-12-17	n/a	-	fix(release): re-land the 275 MiB per-binary size budget (#16994)	업스트림 build-omo-binary.ts 275 MiB 예산의 재적용(#16994)이다. 포크는 Rust 릴리스 빌드(scripts/release-*.sh)라 대응하지 않는다.
 omo	b71d5eabe4	2026-12-17	n/a	-	fix(qa): keep the recording commit out of the committed EQ.omo baseline	fused-equivalence QA e2e에서 기록 커밋 제외 수정과 baseline 골든 갱신뿐, 포크에 대응 QA 없음
 omo	49cc9b7cb2	2026-12-17	n/a	-	test: re-record goldens for the senpi pin bump	senpi 핀 고정용 EQ.omo 골든 baseline.json 재기록뿐이며 포크에는 fused-equivalence 골든 QA 하네스가 없음
@@ -1738,12 +1738,12 @@ omo	e412caa8b1	2026-12-16	n/a	-	ci(release): refresh a release-state landing tha
 omo	e7e3af66fd	2026-12-16	n/a	-	chore(bundles): regenerate the omo-senpi and omo-native SDK bundles over dev f0e38bbbe6 (#15901)	생성 번들(service-auth·plugin/extensions·omo-sdk account·런타임 청크) 재생성만 있어 포트 대상 아님
 omo	6dc966f31e	2026-12-16	n/a	-	test(ci): count only credentials Git sends as workflow push credentials	TS 워크플로 푸시 자격증명 검사 테스트(script/workflow-push-credential.test.ts)만 변경 — 포크에 script/ 없음
 omo	d4ce91a6d7	2026-12-16	n/a	-	chore(bundles): regenerate generated bundles after dev merge (#14702)	생성 번들(bundle-inputs.json, plugin extensions, omo-sdk) 재생성만; 공유 코어 동작 변경 없음
-omo	c379b5b7fc	2026-12-16	n/a	-	build(omo-senpi): rebuild the plugin bundles, SDK and bundle inputs for #16579	e3e5c5d31f 로 되돌려진 PR 이 87621ec76a 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 87621ec76a 에서 판정)
-omo	16b086645b	2026-12-16	n/a	-	docs(changes): fragment for #17005	e3e5c5d31f 로 되돌려진 뒤 87621ec76a 로 재적용됨(재적용 커밋에서 판정)
-omo	6fa4af42c2	2026-12-16	n/a	-	fix(thread): a session file here answers on a plan with no relay (#16579)	e3e5c5d31f 로 되돌려진 PR 이 87621ec76a 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 87621ec76a 에서 판정)
-omo	21e767269e	2026-12-16	n/a	-	test(thread): a free plan reading a session file here answers the paid-plan refusal (#16579)	e3e5c5d31f 로 되돌려진 PR 이 87621ec76a 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 87621ec76a 에서 판정)
+omo	c379b5b7fc	2026-12-16	n/a	-	build(omo-senpi): rebuild the plugin bundles, SDK and bundle inputs for #16579	e3e5c5d31f 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
+omo	16b086645b	2026-12-16	n/a	-	docs(changes): fragment for #17005	e3e5c5d31f 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
+omo	6fa4af42c2	2026-12-16	n/a	-	fix(thread): a session file here answers on a plan with no relay (#16579)	e3e5c5d31f 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
+omo	21e767269e	2026-12-16	n/a	-	test(thread): a free plan reading a session file here answers the paid-plan refusal (#16579)	e3e5c5d31f 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
 omo	5408d803f6	2026-12-16	n/a	-	Revert "Merge pull request #16994 from code-yeongyu/fix/release-binary-budget-275"	되돌림 커밋(대상 c21b57d8b2,835890ac01)
-omo	222fd602fd	2026-12-16	n/a	-	feat(sdk): serve T1b thread inspection, wait, unload and cancellable locate (#14951)	d56d7aafe6 로 되돌려진 뒤 8e29e2ff8b 로 재적용됨(재적용 커밋에서 판정)
+omo	222fd602fd	2026-12-16	n/a	-	feat(sdk): serve T1b thread inspection, wait, unload and cancellable locate (#14951)	d56d7aafe6 로 되돌려진 뒤 fc333b1dd5 로 재적용됨(재적용 커밋에서 판정)
 omo	ca06253007	2026-12-16	n/a	-	build(omo-senpi): ship the failed-launch release with its source digests	생성 번들 소스 다이제스트 갱신만
 omo	41f2bcfd9d	2026-12-16	n/a	-	chore(bundles): rebuild the omo-senpi extensions against the Senpi 2026.12.16-5 install (#15901)	생성 번들 1건 재빌드(설치 핀 반영)만
 omo	be0393e3bc	2026-12-16	n/a	-	test(sdk): exercise T1b port effects and locate cancellation (#14951)	d56d7aafe6 로 되돌려진 뒤 8e29e2ff8b 로 재적용됨(재적용 커밋에서 판정)
@@ -1798,7 +1798,7 @@ omo	79107060bf	2026-12-16	n/a	-	chore(bundles): regenerate generated bundles aft
 omo	417872d37f	2026-12-16	n/a	-	build: regenerate bundles after the dev merge (#16770)	생성 번들만 갱신(omo-native/bin/lib/*.generated.js, plugin/extensions/*.js, plugin/runtime 청크, bundle-inputs.json) — 생성물이라 판정 대상 아님
 omo	fbabdd32a3	2026-12-16	n/a	-	fix(release): report the auto beta's outcome on its dev commit (#16984)	결정: 자동 베타 결과를 dev 커밋에 보고(beta-release-status·publish.yml) — omo 릴리스 CI 전용
 omo	060b4c67cb	2026-12-16	n/a	-	build: regenerate bundles after the dev merge (#14694)	생성 번들(omo-side-panel.js) 재생성만
-omo	15d8bee066	2026-12-16	n/a	-	fix(computer): keep backend citations on their lines after adding reduced_motion (v4 C6)	2219feda5c 로 되돌려진 PR 이 cd7e48d0b9 로 다시 들어옴(이 커밋 자체의 재적용은 없음, cd7e48d0b9 에서 판정)
+omo	15d8bee066	2026-12-16	n/a	-	fix(computer): keep backend citations on their lines after adding reduced_motion (v4 C6)	2219feda5c 로 되돌려진 PR 이 6a10a06738 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 6a10a06738 에서 판정)
 omo	334e6eced0	2026-12-16	n/a	-	build: regenerate bundles after the dev merge (#14688)	생성 번들 2건 재생성만
 omo	3bf75df3db	2026-12-16	n/a	-	build: regenerate bundles after the dev merge (#14690)	생성 번들·plugin/runtime/omo-sdk 청크만 갱신(dev 머지 후 재생성)
 omo	f67d0b4bc1	2026-12-16	n/a	-	ci: push pin-bump goldens with the bundle bot App token	업스트림 pin-bump-goldens.yml이 번들 봇 App 토큰으로 푸시하게 바꾼 CI 변경과 push credential 테스트뿐이다.
@@ -1808,7 +1808,7 @@ omo	20a8f2a74a	2026-12-16	n/a	-	test(senpi-task): remove owned agent dirs again 
 omo	d08b54dd4f	2026-12-16	n/a	-	test: re-record goldens for the senpi pin bump	senpi 핀 고정용 EQ.omo 골든 baseline.json 재기록뿐이며 포크에는 fused-equivalence 골든 QA 하네스가 없음
 omo	705174331a	2026-12-16	n/a	-	fix(omo-senpi): match Windows notepad paths; changelog fragment; regenerate bundles (#16972)	재판정(ulwNotepad): notepad 경로 regex·Windows 경로 확장은 복구 기능 자체가 포크에서 제거된 대상(R20-R27, ULW-3); maho-ultrawork에 notepad 경로 복구 코드 없음
 omo	23008a6726	2026-12-16	n/a	-	docs(changes): name senpi#7528 in the Senpi 2026.12.16-3 note	기계 선분류: 문서·CI·변경 조각·락파일 전용
-omo	ba131e6ea4	2026-12-16	n/a	-	chore(changes): name the C6 fragment after #16981	2219feda5c 로 되돌려진 뒤 cd7e48d0b9 로 재적용됨(재적용 커밋에서 판정)
+omo	ba131e6ea4	2026-12-16	n/a	-	chore(changes): name the C6 fragment after #16981	2219feda5c 로 되돌려진 PR 이 6a10a06738 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 6a10a06738 에서 판정)
 omo	3314387e08	2026-12-16	n/a	-	feat(computer): send input after the cursor lands on visible targets (v4 C6)	2219feda5c 로 되돌려진 뒤 6a10a06738 로 재적용됨(재적용 커밋에서 판정)
 omo	b397c06402	2026-12-16	n/a	-	build(senpi): record the recovery clock in the SDK root inventory	SDK 루트 인벤토리 json 한 줄 기록만
 omo	841b862ab1	2026-12-16	n/a	-	build(account): refresh native and plugin bundles for keyed recovery	생성 번들 재생성만(service-auth/omo-sdk generated, plugin extensions/runtime, bundle-inputs) — keyed recovery 원본 코드 변경 아님
@@ -1969,8 +1969,8 @@ omo	62cf1b0a70	2026-12-15	n/a	-	chore(omo-senpi): regenerate bundles after mergi
 omo	3ee29c04de	2026-12-15	n/a	-	docs(changes): fragment for #16905	기계 선분류: 문서·CI·변경 조각·락파일 전용
 omo	394e111f1e	2026-12-15	n/a	-	fix(senpi-task): wait for a late failed-rung close before failing a runtime fallback	포크 host_session_close는 동기 확정/거부만이라 pending-close 유예가 필요 없고 closing-child 모듈 없음
 omo	368997f097	2026-12-15	n/a	-	Revert "Merge pull request #12121 from code-yeongyu/fix/12118-autocontinue-after-completed-turn"	되돌림 커밋(대상 cb3eb712ec,8f71124ddd,7256bc7100,55920e72af)
-omo	cb3eb712ec	2026-12-15	n/a	-	test(compaction): name the todo-read cases by their expected outcome	368997f097 로 되돌려진 PR 이 3607e97f0b 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 3607e97f0b 에서 판정)
-omo	8f71124ddd	2026-12-15	n/a	-	fix(compaction): keep autocontinue when the todo read fails without throwing	368997f097 로 되돌려진 PR 이 3607e97f0b 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 3607e97f0b 에서 판정)
+omo	cb3eb712ec	2026-12-15	n/a	-	test(compaction): name the todo-read cases by their expected outcome	368997f097 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
+omo	8f71124ddd	2026-12-15	n/a	-	fix(compaction): keep autocontinue when the todo read fails without throwing	368997f097 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
 omo	f74662594a	2026-12-15	n/a	-	Revert "Merge pull request #16875 from code-yeongyu/test/cu-v4-p3-windows-placement-report"	되돌림 커밋(대상 acf6364c06,6ef7e272d5)
 omo	820e6a9780	2026-12-15	n/a	-	release: v5.1.127	기계 선분류: 릴리스 버전 커밋
 omo	0d4aa82c66	2026-12-15	n/a	-	ci(lint-workflows): install actionlint from its release archive with a pinned SHA-256	기계 선분류: 문서·CI·변경 조각·락파일 전용
@@ -3050,8 +3050,8 @@ omo	e718a26729	2026-11-02	n/a	-	refactor(memory): name the resolver for what it 
 omo	84a7f9e25b	2026-11-02	n/a	-	test(memory): assert the guard denial shape in typed form	guard.test.ts의 거절 형태를 타입화해 단언하도록 바꾼 테스트 전용 변경
 omo	a38ccd62ad	2026-11-02	port	maho-omo-memory	fix(memory): deny a dot-dot path that cannot be canonicalized	포크 guard는 canonicalize 실패 시 lexical 후보만으로 허용해 .. 포함 미해석 경로를 거절하지 않으므로 None+.. 거절 추가 필요
 omo	6bf0887a19	2026-11-02	already-present	utils,maho-omo-memory	fix(memory): resolve containment through symlinks instead of collapsing dot-dot	포크는 native canonicalize가 심링크를 먼저 풀고 ..를 해석하며 누락 구간의 ./..를 거절해 세 경로 판정이 이미 같은 동작
-omo	7256bc7100	2026-11-02	n/a	-	changes: fragment for #12121	368997f097 로 되돌려진 뒤 3607e97f0b 로 재적용됨(재적용 커밋에서 판정)
-omo	55920e72af	2026-11-02	n/a	-	fix(compaction): veto post-compaction autocontinue after a completed turn (#12118)	368997f097 로 되돌려진 PR 이 3607e97f0b 로 다시 들어옴(이 커밋 자체의 재적용은 없음, 3607e97f0b 에서 판정)
+omo	7256bc7100	2026-11-02	n/a	-	changes: fragment for #12121	368997f097 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
+omo	55920e72af	2026-11-02	n/a	-	fix(compaction): veto post-compaction autocontinue after a completed turn (#12118)	368997f097 로 되돌려졌고 이 구간에 재적용·대체 커밋 없음
 omo	1e1785f497	2026-11-01	port	senpi-task	fix(senpi-task): model_not_found advances the designated chain instead of ending the task	재판정(mnf): crates/omo/senpi-task/src/manager/model_refusals.rs·credential_failure.rs에 is_model_not_found·model_not_found 거부 사유가 없어 지정 체인을 넘지 않는다.
 omo	95f253d230	2026-11-01	n/a	-	test(senpi-task): model_not_found walks the designated chain per model, then fails typed	재판정(mnf): TS 테스트·픽스처 전용; 포크는 model_refusals.rs/credential_failure.rs에 model_not_found 분류가 없고 designated_chain_error.rs는 ChainNotHeld 전용이다.
 omo	6e3e19538d	2026-11-01	n/a	-	fix(mcp): add release fragment for PR #12033	기계 선분류: 문서·CI·변경 조각·락파일 전용
