@@ -20,8 +20,8 @@ use maho_tui::utils::{truncate_to_width, visible_width};
 
 use super::keybinding_hints::{key_hint, key_text};
 use super::session_selector_search::{
-    NameFilter, SessionInfo, SortMode, filter_and_sort_sessions_with_text, get_session_search_text,
-    has_session_name,
+    NameFilter, SessionInfo, SessionSearchText, SortMode, filter_and_sort_sessions_with_text,
+    get_session_search_text, has_session_name,
 };
 use super::theme_selector::dynamic_border;
 use crate::theme::theme::{Theme, ThemeBg, ThemeColor};
@@ -59,14 +59,14 @@ enum LoadUpdate {
     },
 }
 
-/// A loaded row and its `get_session_search_text`.
+/// A loaded row and its [`SessionSearchText`] carrier.
 // PERF-DIVERGENCE(components/session-selector-search.ts): upstream builds each session's search
-// text on the UI thread when it filters; the loader thread builds it as rows are published, so the
-// first search keystroke only matches.
+// text and its lower-cased copy on the UI thread when it filters; the loader thread builds both as
+// rows are published, so the first search keystroke only matches.
 #[derive(Clone)]
 struct LoadedSession {
     info: SessionInfo,
-    search_text: Arc<str>,
+    search_text: Arc<SessionSearchText>,
 }
 
 /// Search texts the loader thread built, keyed by `(path, modified_ms)`.
@@ -76,17 +76,16 @@ struct LoadedSession {
 /// built on first sight.
 #[derive(Default)]
 struct SearchTextCache {
-    text_by_row: HashMap<(String, i64), Arc<str>>,
+    text_by_row: HashMap<(String, i64), Arc<SessionSearchText>>,
 }
 
 impl SearchTextCache {
     fn loaded_session(&mut self, info: SessionInfo) -> LoadedSession {
         let key = (info.path.clone(), info.modified_ms);
-        let search_text = Arc::clone(
-            self.text_by_row
-                .entry(key)
-                .or_insert_with(|| Arc::from(get_session_search_text(&info))),
-        );
+        let search_text =
+            Arc::clone(self.text_by_row.entry(key).or_insert_with(|| {
+                Arc::new(SessionSearchText::new(get_session_search_text(&info)))
+            }));
         LoadedSession { info, search_text }
     }
 
@@ -547,9 +546,9 @@ pub struct SessionList {
     all_sessions: Vec<Rc<SessionInfo>>,
     /// Canonical path of each session in `all_sessions`, resolved once per session set.
     canonical_paths: HashMap<String, String>,
-    /// Search text of each session in `all_sessions`: built by the loader thread for loaded rows,
-    /// else on the first non-empty query.
-    search_texts: Option<Vec<Arc<str>>>,
+    /// Search text carrier of each session in `all_sessions`: built by the loader thread for
+    /// loaded rows, else on the first non-empty query.
+    search_texts: Option<Vec<Arc<SessionSearchText>>>,
     filtered_sessions: Vec<FlatSessionNode>,
     selected_index: usize,
     search_input: Input,
@@ -665,17 +664,18 @@ impl SessionList {
 
     /// [`Self::set_sessions`] with the search texts the loader thread already built.
     fn set_loaded_sessions(&mut self, sessions: Vec<LoadedSession>, show_cwd: bool) {
-        let (sessions, search_texts): (Vec<Rc<SessionInfo>>, Vec<Arc<str>>) = sessions
-            .into_iter()
-            .map(|session| (Rc::new(session.info), session.search_text))
-            .unzip();
+        let (sessions, search_texts): (Vec<Rc<SessionInfo>>, Vec<Arc<SessionSearchText>>) =
+            sessions
+                .into_iter()
+                .map(|session| (Rc::new(session.info), session.search_text))
+                .unzip();
         self.install_sessions(sessions, Some(search_texts), show_cwd);
     }
 
     fn install_sessions(
         &mut self,
         sessions: Vec<Rc<SessionInfo>>,
-        search_texts: Option<Vec<Arc<str>>>,
+        search_texts: Option<Vec<Arc<SessionSearchText>>>,
         show_cwd: bool,
     ) {
         self.canonical_paths = canonical_session_paths(&sessions);
@@ -713,12 +713,14 @@ impl SessionList {
                 self.search_texts = Some(
                     self.all_sessions
                         .iter()
-                        .map(|session| Arc::from(get_session_search_text(session)))
+                        .map(|session| {
+                            Arc::new(SessionSearchText::new(get_session_search_text(session)))
+                        })
                         .collect(),
                 );
             }
             let search_texts = self.search_texts.as_deref();
-            let candidates: Vec<(&Rc<SessionInfo>, &str)> = self
+            let candidates: Vec<(&Rc<SessionInfo>, &SessionSearchText)> = self
                 .all_sessions
                 .iter()
                 .enumerate()
@@ -731,7 +733,7 @@ impl SessionList {
                         session,
                         search_texts
                             .and_then(|texts| texts.get(index))
-                            .map_or("", |text| text.as_ref()),
+                            .map_or(SessionSearchText::empty(), |text| &**text),
                     )
                 })
                 .collect();
@@ -1775,7 +1777,7 @@ mod tests {
         let _entered = runtime.enter();
         let mut session = loaded_session();
         session.all_messages_text = "Needle in the transcript".to_owned();
-        let expected: Arc<str> = Arc::from(get_session_search_text(&session));
+        let expected = Arc::new(SessionSearchText::new(get_session_search_text(&session)));
         let loader: SessionsLoader = Box::new(move |_progress| vec![session.clone()]);
         let mut component = SessionSelectorComponent::new(
             &theme(),
@@ -1797,7 +1799,7 @@ mod tests {
         assert_eq!(
             list.borrow().search_texts.as_deref(),
             Some(&[Arc::clone(&expected)][..]),
-            "loaded rows must arrive with their search text"
+            "loaded rows must arrive with their search text carrier"
         );
         list.borrow_mut().filter_sessions("needle");
         assert_eq!(
@@ -1830,9 +1832,9 @@ mod tests {
         let newest = row("newest", 3_000);
         let middle = row("middle", 2_000);
         let oldest = row("oldest", 1_000);
-        let newest_text: Arc<str> = Arc::from(get_session_search_text(&newest));
-        let middle_text: Arc<str> = Arc::from(get_session_search_text(&middle));
-        let oldest_text: Arc<str> = Arc::from(get_session_search_text(&oldest));
+        let newest_text = Arc::new(SessionSearchText::new(get_session_search_text(&newest)));
+        let middle_text = Arc::new(SessionSearchText::new(get_session_search_text(&middle)));
+        let oldest_text = Arc::new(SessionSearchText::new(get_session_search_text(&oldest)));
         let (step_tx, step_rx) = mpsc::sync_channel(0);
         let (go_tx, go_rx) = mpsc::channel::<()>();
         let loader_newest = newest.clone();
@@ -1950,8 +1952,8 @@ mod tests {
         all.path = "/s/all.jsonl".to_owned();
         all.id = "all".to_owned();
         all.all_messages_text = "all needle".to_owned();
-        let current_text: Arc<str> = Arc::from(get_session_search_text(&current));
-        let all_text: Arc<str> = Arc::from(get_session_search_text(&all));
+        let current_text = Arc::new(SessionSearchText::new(get_session_search_text(&current)));
+        let all_text = Arc::new(SessionSearchText::new(get_session_search_text(&all)));
         let current_loader: SessionsLoader = Box::new(move |_progress| vec![current.clone()]);
         let all_loader: SessionsLoader = Box::new(move |_progress| vec![all.clone()]);
         let mut component = SessionSelectorComponent::new(
