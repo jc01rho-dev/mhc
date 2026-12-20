@@ -3,6 +3,7 @@ use super::{
         CHILD_EXIT_FILENAME, ChildExit, RunChildExit, RunLaunchManifest, RunOutcome, read_run_json,
         unlink_run_artifact, update_run_ledger, write_run_json_atomic,
     },
+    supervisor_deadline::{SupervisorDeadline, supervisor_deadline},
     supervisor_group_guard::{GroupGuard, start_group_guard, wait_until_only_own_children_remain},
     supervisor_process_identity::{
         SupervisorRuntimePlatform, get_supervisor_process_start, get_supervisor_runtime_platform,
@@ -136,6 +137,37 @@ type GraceSlot = std::sync::Arc<std::sync::Mutex<GraceSlotInner>>;
 fn grace_slot() -> GraceSlot {
     std::sync::Arc::new(std::sync::Mutex::new(None))
 }
+/// Arms the bootstrap's forced kill of its own group (upstream `armGraceKill`).
+fn arm_bootstrap_grace_kill(
+    slot: &GraceSlot,
+    grace_ms: f64,
+    own_pid: u32,
+    env: &BTreeMap<String, String>,
+) {
+    let kill_platform = runtime_platform(env);
+    let kill_env = env.clone();
+    GraceKill::arm(slot, grace_ms, move || {
+        let result = if kill_platform == SupervisorRuntimePlatform::Win32 {
+            taskkill_tree(own_pid, false, &kill_env)
+        } else {
+            signal_own_supervisor_group(own_pid, "SIGKILL", &kill_env)
+        };
+        if let Err(error) = result {
+            maho_ext_api::diagnostic(&error.to_string());
+        }
+    });
+}
+/// Startup deadline: the evidence is recorded before the group is killed, and the kill is
+/// sent even when recording fails (upstream `stopStartup`).
+fn stop_startup(
+    deadline: &SupervisorDeadline,
+    own_pid: u32,
+    env: &BTreeMap<String, String>,
+) -> std::io::Result<()> {
+    let recorded = deadline.record();
+    signal_own_supervisor_group(own_pid, "SIGKILL", env)?;
+    recorded
+}
 
 /// The native bootstrap uses its stdout pipe for the source's fd 3 status
 /// channel. Model stdout/stderr are opened separately from the launch manifest.
@@ -163,7 +195,17 @@ pub async fn run_child_bootstrap_with_entry(
     }
     let manifest: RunLaunchManifest =
         read_run_json(&run_dir.join("launch.json")).map_err(|error| error.to_string())?;
-    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let deadline = supervisor_deadline(run_dir, &manifest);
+    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    // Test seam (upstream `supervisor-split-clock.cjs`): pin the bootstrap to its own clock so
+    // only one enforcer observes the deadline.
+    if env
+        .get("OMO_MEMORY_SUPERVISOR_ALLOW_TEST_SEAMS")
+        .is_some_and(|value| value == "1")
+        && let Some(clock) = env.get("TEST_BOOTSTRAP_CLOCK").cloned()
+    {
+        env.insert("OMO_MEMORY_SUPERVISOR_CLOCK_PATH".into(), clock);
+    }
     let platform = runtime_platform(&env);
     let own_pid = std::process::id();
 
@@ -175,9 +217,10 @@ pub async fn run_child_bootstrap_with_entry(
         && let Some(executable) = executable
     {
         let startup_env = env.clone();
+        let startup_deadline = deadline.clone();
         let mut cancel_startup =
             schedule_supervisor_deadline(manifest.hard_deadline_at, &env, wall_now, move || {
-                if let Err(error) = signal_own_supervisor_group(own_pid, "SIGKILL", &startup_env) {
+                if let Err(error) = stop_startup(&startup_deadline, own_pid, &startup_env) {
                     maho_ext_api::diagnostic(&error.to_string());
                 }
             })
@@ -185,9 +228,10 @@ pub async fn run_child_bootstrap_with_entry(
         let started = start_group_guard(executable, prefix, own_pid).await;
         cancel_startup.cancel();
         finish_guard = Some(started?);
-        if read_supervisor_clock_now(&env, wall_now) >= manifest.hard_deadline_at {
-            signal_own_supervisor_group(own_pid, "SIGKILL", &env)
-                .map_err(|error| error.to_string())?;
+        if read_supervisor_clock_now(&env, wall_now) >= manifest.hard_deadline_at
+            || deadline.fired().map_err(|error| error.to_string())?
+        {
+            stop_startup(&deadline, own_pid, &env).map_err(|error| error.to_string())?;
         }
     }
 
@@ -221,32 +265,30 @@ pub async fn run_child_bootstrap_with_entry(
     let term_grace = grace.clone();
     let term_env = env.clone();
     let (graceful_sent, mut graceful_received) = tokio::sync::oneshot::channel();
-    let deadline_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let term_fired = deadline_fired.clone();
     let graceful = graceful_sent;
+    let grace_ms = manifest.termination_grace_ms;
+    let term_deadline = deadline.clone();
     let mut cancel_term =
         schedule_supervisor_deadline(manifest.hard_deadline_at, &env, wall_now, move || {
-            term_fired.store(true, std::sync::atomic::Ordering::SeqCst);
             // The grace runs on a monotonic timer from the moment the deadline fired, so a clock
             // that steps back during termination cannot postpone the forced kill (dfa940a211).
-            let kill_platform = runtime_platform(&term_env);
-            let kill_env = term_env.clone();
-            GraceKill::arm(&term_grace, manifest.termination_grace_ms, move || {
-                let result = if kill_platform == SupervisorRuntimePlatform::Win32 {
-                    taskkill_tree(own_pid, false, &kill_env)
-                } else {
-                    signal_own_supervisor_group(own_pid, "SIGKILL", &kill_env)
-                };
-                if let Err(error) = result {
+            arm_bootstrap_grace_kill(&term_grace, grace_ms, own_pid, &term_env);
+            // The evidence is published before the TERM, so the supervisor and a later signal
+            // handler see this deadline even if this clock steps back (4bdf2cef7f).
+            if runtime_platform(&term_env) == SupervisorRuntimePlatform::Posix {
+                if let Err(error) = term_deadline
+                    .record()
+                    .and_then(|()| signal_own_supervisor_group(own_pid, "SIGTERM", &term_env))
+                {
                     maho_ext_api::diagnostic(&error.to_string());
                 }
-            });
-            if kill_platform == SupervisorRuntimePlatform::Posix {
-                if let Err(error) = signal_own_supervisor_group(own_pid, "SIGTERM", &term_env) {
+            } else {
+                if let Err(error) = term_deadline.record() {
                     maho_ext_api::diagnostic(&error.to_string());
                 }
-            } else if graceful.send(()).is_err() {
-                maho_ext_api::diagnostic("bootstrap graceful deadline receiver closed");
+                if graceful.send(()).is_err() {
+                    maho_ext_api::diagnostic("bootstrap graceful deadline receiver closed");
+                }
             }
         })
         .map_err(|error| error.to_string())?;
@@ -257,8 +299,12 @@ pub async fn run_child_bootstrap_with_entry(
             status = child.wait() => break status.map_err(|error| error.to_string()),
             signal = signals.receive() => {
                 signal.map_err(|error| error.to_string())?;
+                // A plain TERM is not a timeout. A TERM backed by the supervisor's deadline keeps
+                // its grace bound even if the supervisor dies and this clock never sees the crossing.
                 if runtime_platform(&env) == SupervisorRuntimePlatform::Win32 || cfg!(windows) {
                     kill_model_tree(&mut tree_kill, model_pid, &env).await?;
+                } else if deadline.fired().map_err(|error| error.to_string())? {
+                    arm_bootstrap_grace_kill(&grace, grace_ms, own_pid, &env);
                 }
             }
             _ = &mut graceful_received, if runtime_platform(&env) == SupervisorRuntimePlatform::Win32 => {
@@ -271,7 +317,6 @@ pub async fn run_child_bootstrap_with_entry(
             }
         }
     };
-    let deadline_expired = deadline_fired.load(std::sync::atomic::Ordering::SeqCst);
     cancel_term.cancel();
     // The model can close while taskkill is still killing its descendants, so the tree kill finishes
     // before child-exit is recorded. If it failed, record nothing: without a child exit the timed-out
@@ -283,11 +328,14 @@ pub async fn run_child_bootstrap_with_entry(
     let status = exit_status(status?);
     // Durable before it is reported: a supervisor that dies after this point loses the pipe message,
     // and recovery may only trust a tip whose child is recorded as having finished cleanly in time.
-    let timed_out = deadline_expired
+    let timed_out = deadline.fired().map_err(|error| error.to_string())?
         || reached_deadline(
             read_supervisor_clock_now(&env, wall_now),
             manifest.hard_deadline_at,
         );
+    if timed_out {
+        deadline.record().map_err(|error| error.to_string())?;
+    }
     let child_exit = RunChildExit {
         version: 1,
         run_id: manifest.run_id.clone(),
@@ -393,6 +441,7 @@ pub async fn run_supervisor(
     // deadlines by the queue duration. The manifest the child reads is the rebased one.
     let admission = super::supervisor_admission::admit_supervisor(run_dir)?;
     let manifest: RunLaunchManifest = admission.manifest.clone();
+    let deadline = supervisor_deadline(run_dir, &manifest);
     let env: BTreeMap<String, String> = std::env::vars().collect();
     let platform = runtime_platform(&env);
 
@@ -509,6 +558,7 @@ pub async fn run_supervisor(
     let model_pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(pid));
     let kill_pid = model_pid.clone();
     let (kill_finished, killed) = tokio::sync::oneshot::channel();
+    let term_deadline = deadline.clone();
     let mut cancel_term =
         schedule_supervisor_deadline(manifest.hard_deadline_at, &env, wall_now, move || {
             expired.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -537,16 +587,20 @@ pub async fn run_supervisor(
                     maho_ext_api::diagnostic("supervisor hard-kill receiver closed");
                 }
             });
-            let result = match runtime_platform(&term_env) {
-                SupervisorRuntimePlatform::Posix => {
-                    crate::worker::supervisor_process_identity::signal_supervisor_process_group(
-                        pid, "SIGTERM", &term_env,
-                    )
-                }
-                SupervisorRuntimePlatform::Win32 => {
-                    record_supervisor_graceful_deadline(Some(pid), &term_env)
-                }
-            };
+            // Record the deadline before the TERM (4bdf2cef7f): the bootstrap's handler and both
+            // durable results then keep the timeout even if a clock steps back.
+            let result = term_deadline
+                .record()
+                .and_then(|()| match runtime_platform(&term_env) {
+                    SupervisorRuntimePlatform::Posix => {
+                        crate::worker::supervisor_process_identity::signal_supervisor_process_group(
+                            pid, "SIGTERM", &term_env,
+                        )
+                    }
+                    SupervisorRuntimePlatform::Win32 => {
+                        record_supervisor_graceful_deadline(Some(pid), &term_env)
+                    }
+                });
             if let Err(error) = result {
                 maho_ext_api::diagnostic(&error.to_string());
             }
@@ -595,9 +649,11 @@ pub async fn run_supervisor(
     GraceKill::cancel(&grace);
     let wrapper_exit = exit_status(wrapper_exit.map_err(|error| error.to_string())?);
     containment.pid = None;
+    // The bootstrap can enforce the deadline and exit before our own timer ever runs.
     let clock_now = read_supervisor_clock_now(&env, wall_now);
     let deadline_reached = timed_out.load(std::sync::atomic::Ordering::SeqCst)
-        || (clock_now.is_finite() && clock_now >= manifest.hard_deadline_at);
+        || (clock_now.is_finite() && clock_now >= manifest.hard_deadline_at)
+        || deadline.fired().map_err(|error| error.to_string())?;
     // If the pipe was lost after the atomic write, keep the model's recorded status, not the
     // bootstrap's exit code or the signal that ended the group (16cc79539c, da148eb298).
     let recorded_exit = if platform == SupervisorRuntimePlatform::Posix && parsed.is_none() {
@@ -832,6 +888,33 @@ mod tests {
         assert_eq!(ledger["launching"], false);
         assert_eq!(ledger["pid"], std::process::id());
         assert!(ledger["childPid"].as_u64().is_some());
+    }
+
+    /// Supervisor half of upstream "#given the deadline fired (bootstrap) #when the clock steps
+    /// back before the child closes #then both records retain timedOut": the supervisor's own
+    /// clock never reaches the deadline, but the bootstrap's recorded evidence keeps the outcome
+    /// timed out. The real-process cases live in examples/memory_worker_qa.rs.
+    #[tokio::test]
+    async fn the_bootstrap_deadline_evidence_retains_timed_out_without_the_supervisor_clock() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = fixture(root.path());
+        let marker = supervisor_deadline(root.path(), &manifest);
+        // The marker stands in for the bootstrap's exclusive-create evidence, as the upstream
+        // integration test's bootstrap clock crossing would produce it.
+        std::fs::write(marker.path(), b"").unwrap();
+        let prefix = vec![
+            "-c".into(),
+            "read release; printf '%s\\n' '{\"code\":0,\"signal\":null}'".into(),
+        ];
+        run_supervisor(root.path(), Path::new("/bin/sh"), &prefix, |operation| {
+            operation()
+        })
+        .await
+        .unwrap();
+        let outcome: RunOutcome = read_run_json(&root.path().join("outcome.json")).unwrap();
+        assert_eq!(outcome.child_exit.code, Some(0));
+        assert_eq!(outcome.child_exit.signal, None);
+        assert!(outcome.timed_out);
     }
 
     #[tokio::test]

@@ -29,6 +29,11 @@ impl SupervisorDeadline {
         }
     }
 
+    /// The marker path, for test fixtures that stand in for one enforcer.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Records that this attempt's deadline was reached. Idempotent across both enforcers:
     /// an existing marker is the same evidence. An inaccessible path is an error.
     pub fn record(&self) -> std::io::Result<()> {
