@@ -880,7 +880,9 @@ impl McpService {
                 let self_weak = self.self_weak.clone();
                 let registration_inputs = self.registration_inputs.clone();
                 let deferred_registration = self.deferred_registration.clone();
-                let background_cancel = self.background_cancel.clone();
+                // Taken at the connect's spawn, so a shutdown during the connect cancels the
+                // registration that follows it.
+                let registration_cancel = self.background_cancel.token();
                 let race_window_closed = race_window_closed.clone();
                 let timeout = crate::startup_race::resolve_mcp_startup_timeout_ms(
                     server_config.startup_timeout_ms,
@@ -937,8 +939,11 @@ impl McpService {
                     if (credentials_stale || settled_after_race)
                         && let Some(service) = self_weak.as_ref().and_then(std::sync::Weak::upgrade)
                     {
+                        // Only the catalog registration is cancellable. A stale-credentials resync
+                        // runs to the end: cancelled mid-await it could drop a removed connection
+                        // before its registry detach, or a new one between creation and insertion.
                         if credentials_stale {
-                            let resync = background_cancel.cancellable(async move {
+                            deferred_registration.track(async move {
                                 let mut service = service.lock().await;
                                 if !(credentials_current)()
                                     && let Err(error) = service.resync_current_config().await
@@ -946,35 +951,38 @@ impl McpService {
                                     service.report_registration_error(&error.to_string());
                                 }
                             });
-                            deferred_registration.track(async move {
-                                resync.await;
-                            });
                         } else if let Some(inputs) = registration_inputs {
-                            let registration = background_cancel.cancellable(async move {
-                                let mut service = service.lock().await;
+                            deferred_registration.track(async move {
+                                // A registration cancelled before it took the lock settles its waiters.
+                                let Some(mut service) =
+                                    registration_cancel.cancellable(service.lock_owned()).await
+                                else {
+                                    return;
+                                };
                                 if !(credentials_current)() {
                                     if let Err(error) = service.resync_current_config().await {
                                         service.report_registration_error(&error.to_string());
                                     }
                                 } else {
-                                    let mut tool_search = match &inputs.tool_search {
-                                        Some(tool_search) => Some(tool_search.lock().await),
-                                        None => None,
-                                    };
-                                    if let Err(error) = service
-                                        .register_session_tools(
-                                            inputs.registrar.clone(),
-                                            tool_search.as_deref_mut(),
-                                        )
-                                        .await
-                                    {
+                                    let service = &mut *service;
+                                    let registered = registration_cancel
+                                        .cancellable(async {
+                                            let mut tool_search = match &inputs.tool_search {
+                                                Some(tool_search) => Some(tool_search.lock().await),
+                                                None => None,
+                                            };
+                                            service
+                                                .register_session_tools(
+                                                    inputs.registrar.clone(),
+                                                    tool_search.as_deref_mut(),
+                                                )
+                                                .await
+                                        })
+                                        .await;
+                                    if let Some(Err(error)) = registered {
                                         service.report_registration_error(&error.to_string());
                                     }
                                 }
-                            });
-                            // A cancelled registration drops its sender, which settles its waiters too.
-                            deferred_registration.track(async move {
-                                registration.await;
                             });
                         }
                     }

@@ -883,14 +883,20 @@ async fn first_turn_does_not_wait_for_a_slow_server_whose_tools_and_instructions
         .unwrap();
 }
 
-#[tokio::test]
-async fn before_agent_start_does_not_wait_behind_a_held_service_lock() {
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(root.path().join("mcp.json"), "{}").unwrap();
+/// The fork attaches at session_start (it has no lazy turn attach), so the setup runs it before the turn.
+async fn instructions_turn_setup(
+    root: &Path,
+) -> (
+    ExtensionApi,
+    Arc<tokio::sync::Mutex<maho_ext_mcp::service::McpService>>,
+    ExtensionContext,
+    ExtensionEvent,
+) {
+    std::fs::write(root.join("mcp.json"), "{}").unwrap();
     let mut ctx = context();
-    ctx.cwd = root.path().into();
-    ctx.agent_dir = root.path().into();
-    let registered = LoadedExtension::new("builtin:mcp", root.path().into(), SourceInfo::default());
+    ctx.cwd = root.into();
+    ctx.agent_dir = root.into();
+    let registered = LoadedExtension::new("builtin:mcp", root.into(), SourceInfo::default());
     let mut api = ExtensionApi::new(
         registered,
         ExtensionSessionProfile::default(),
@@ -902,8 +908,6 @@ async fn before_agent_start_does_not_wait_behind_a_held_service_lock() {
         Arc::new(HostMcpRegistry::default()),
         1,
     );
-    // The session_start attach rebuilds the session's instructions block, which a turn then composes
-    // without the service lock.
     let mut start = ExtensionEvent::SessionStart(SessionStartEvent {
         sizes_only: false,
         reason: SessionReason::New,
@@ -914,7 +918,7 @@ async fn before_agent_start_does_not_wait_behind_a_held_service_lock() {
     (api.registered.handlers[&EventKind::SessionStart][0])(&mut start, &ctx)
         .await
         .expect("session_start attaches");
-    let mut before = ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
+    let before = ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
         prompt: "hello".into(),
         trigger: "prompt".into(),
         preview: false,
@@ -922,6 +926,13 @@ async fn before_agent_start_does_not_wait_behind_a_held_service_lock() {
         system_prompt: "base".into(),
         system_prompt_options: BuildSystemPromptOptions::default(),
     });
+    (api, service, ctx, before)
+}
+
+#[tokio::test]
+async fn before_agent_start_does_not_wait_behind_a_held_service_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, service, ctx, mut before) = instructions_turn_setup(root.path()).await;
     let handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
     handler(&mut before, &ctx)
         .await
@@ -938,4 +949,40 @@ async fn before_agent_start_does_not_wait_behind_a_held_service_lock() {
     .expect("the turn must not wait for the held service lock")
     .expect("the turn composes its prompt");
     drop(held);
+}
+
+#[tokio::test]
+async fn session_shutdown_does_not_wait_for_a_background_job_holding_the_service_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, service, ctx, mut before) = instructions_turn_setup(root.path()).await;
+    let handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    handler(&mut before, &ctx)
+        .await
+        .expect("the first turn composes its prompt");
+    // A late registration or tools-changed refresh: holds the service lock across a server round
+    // trip that does not finish before the session shuts down.
+    let cancel = service.lock().await.background_cancel();
+    let (locked_send, locked) = tokio::sync::oneshot::channel();
+    let held = service.clone();
+    let job = tokio::spawn(cancel.cancellable(async move {
+        let _guard = held.lock_owned().await;
+        locked_send.send(()).unwrap();
+        std::future::pending::<()>().await;
+    }));
+    locked.await.unwrap();
+    let mut shutdown = ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+        reason: SessionReason::New,
+        target_session_file: None,
+        signal: None,
+        closed: false,
+    });
+    let dispose = &api.registered.handlers[&EventKind::SessionShutdown][0];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        dispose(&mut shutdown, &ctx),
+    )
+    .await
+    .expect("the dispose must not queue behind the background job")
+    .expect("the dispose succeeds");
+    assert_eq!(job.await.unwrap(), None);
 }
