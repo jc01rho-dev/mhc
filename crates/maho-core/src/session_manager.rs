@@ -1779,6 +1779,26 @@ impl SessionManager {
         self.set_session_file_inner(session_file, options, true)
     }
 
+    /// Rejects a replacement session file that holds no session while it is not empty, the same error a load
+    /// of it reports, so the live session goes on writing where it was (senpi#8483).
+    fn reject_invalid_switch_candidate(&self, session_file: &str) -> Result<(), String> {
+        let Ok(metadata) = std::fs::metadata(session_file) else {
+            return Ok(());
+        };
+        if metadata.is_dir() || metadata.len() == 0 {
+            return Ok(());
+        }
+        if read_session_header(session_file).is_some()
+            || !load_entries_from_file(session_file).is_empty()
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "Session file is not a valid {} session: {session_file}",
+            app_name()
+        ))
+    }
+
     fn set_session_file_inner(
         &mut self,
         session_file: &str,
@@ -1786,8 +1806,10 @@ impl SessionManager {
         trim_at_load: bool,
     ) -> Result<(), String> {
         self.owned_header_file = None;
-        let session_file = resolve_moved_session_path(session_file);
-        let session_file = session_file.as_str();
+        let candidate = resolve_moved_session_path(session_file);
+        // senpi#8483: a headerless replacement is rejected before the writer's path, fence or resident history move.
+        self.reject_invalid_switch_candidate(&candidate)?;
+        let session_file = candidate.as_str();
         if self.persist {
             let resolved = resolve_path(session_file, session_file, &PathInputOptions::default());
             crate::session_write_reservation::reserve_session_write(&resolved);
@@ -4620,6 +4642,34 @@ mod tests {
                 manager.session_id(),
             ))
             .join(format!("{}.json", std::process::id()))
+    }
+
+    /// senpi test/suite/regressions/8483-live-transcript.test.ts: a rejected switch keeps the writer on the
+    /// original session and leaves the invalid file untouched.
+    #[test]
+    fn a_rejected_switch_keeps_writing_to_the_original_session() {
+        let dir = tempfile::tempdir().expect("session dir");
+        let dir = dir.to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        let first =
+            manager.append_message(json!({"role":"user","content":"original","timestamp":1}));
+        let original = manager.session_file().expect("file").to_owned();
+        let other = format!("{original}.invalid");
+        let tail = "{\"type\":\"custom\",\"customType\":\"orphan\"}\n";
+        std::fs::write(&other, tail).expect("write invalid");
+        let error = manager
+            .set_session_file(&other, None)
+            .expect_err("rejected");
+        assert!(error.contains("is not a valid"), "{error}");
+        let next = manager
+            .append_message(json!({"role":"user","content":"after rejection","timestamp":2}));
+        assert_eq!(std::fs::read_to_string(&other).expect("read invalid"), tail);
+        let ids = load_entries_from_file(&original)
+            .iter()
+            .map(|entry| entry["id"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ids.first(), Some(&first["id"]));
+        assert!(ids.contains(&next["id"]));
     }
 
     #[test]
