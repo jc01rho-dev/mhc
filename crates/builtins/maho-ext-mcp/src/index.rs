@@ -28,6 +28,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
     mcp.set_session_kind(api.profile.session_kind);
     let skill_access = mcp.skill_reveal_access();
     let mcp_instructions = mcp.mcp_instructions_handle();
+    let background_cancel = mcp.background_cancel();
     let service = Arc::new(tokio::sync::Mutex::new(mcp));
     let publish_events = api.events.clone();
     let inventory_service = service.clone();
@@ -376,6 +377,9 @@ pub fn register_mcp_lifecycle_with_tool_search(
             {
                 watcher.abort();
             }
+            // A late connect's catalog refresh or registration holds the service lock across a
+            // server round trip; the dispose below would otherwise queue behind it.
+            background_cancel.cancel_all();
             let service = shutdown.clone();
             shutdown_reveal.forget_scope(ctx.session_manager.session_id());
             Box::pin(async move {

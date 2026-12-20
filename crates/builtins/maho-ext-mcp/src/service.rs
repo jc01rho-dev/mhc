@@ -117,6 +117,7 @@ pub struct McpService {
     skill_server_warnings: std::collections::BTreeSet<String>,
     deferred: Arc<crate::startup_race::McpDeferredAttach>,
     deferred_registration: Arc<crate::startup_race::McpDeferredAttach>,
+    background_cancel: crate::startup_race::McpBackgroundCancel,
     pending_auth:
         Arc<std::sync::Mutex<BTreeMap<String, crate::auth::oauth_provider::McpOAuthProvider>>>,
     interactive_auth_servers: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
@@ -447,6 +448,7 @@ impl McpService {
             skill_server_warnings: Default::default(),
             deferred: Default::default(),
             deferred_registration: Default::default(),
+            background_cancel: Default::default(),
             pending_auth: Arc::default(),
             interactive_auth_servers: Arc::default(),
             policy_notices: Default::default(),
@@ -878,6 +880,7 @@ impl McpService {
                 let self_weak = self.self_weak.clone();
                 let registration_inputs = self.registration_inputs.clone();
                 let deferred_registration = self.deferred_registration.clone();
+                let background_cancel = self.background_cancel.clone();
                 let race_window_closed = race_window_closed.clone();
                 let timeout = crate::startup_race::resolve_mcp_startup_timeout_ms(
                     server_config.startup_timeout_ms,
@@ -935,7 +938,7 @@ impl McpService {
                         && let Some(service) = self_weak.as_ref().and_then(std::sync::Weak::upgrade)
                     {
                         if credentials_stale {
-                            deferred_registration.track(async move {
+                            let resync = background_cancel.cancellable(async move {
                                 let mut service = service.lock().await;
                                 if !(credentials_current)()
                                     && let Err(error) = service.resync_current_config().await
@@ -943,8 +946,11 @@ impl McpService {
                                     service.report_registration_error(&error.to_string());
                                 }
                             });
-                        } else if let Some(inputs) = registration_inputs {
                             deferred_registration.track(async move {
+                                resync.await;
+                            });
+                        } else if let Some(inputs) = registration_inputs {
+                            let registration = background_cancel.cancellable(async move {
                                 let mut service = service.lock().await;
                                 if !(credentials_current)() {
                                     if let Err(error) = service.resync_current_config().await {
@@ -965,6 +971,10 @@ impl McpService {
                                         service.report_registration_error(&error.to_string());
                                     }
                                 }
+                            });
+                            // A cancelled registration drops its sender, which settles its waiters too.
+                            deferred_registration.track(async move {
+                                registration.await;
                             });
                         }
                     }
@@ -1175,6 +1185,7 @@ impl McpService {
         let entry_handle = connection.entry.clone();
         let mut entry = entry_handle.lock().await;
         let weak = self.self_weak.clone();
+        let cancel = self.background_cancel.clone();
         let name_owned = name.to_owned();
         // senpi#8310: forward every state transition to the service's #serverStateListeners; the listener is wired
         // here, when the connection is registered, before its first connect starts.
@@ -1203,7 +1214,7 @@ impl McpService {
             move |connect_only| {
                 let weak = weak.clone();
                 let name = name_owned.clone();
-                async move {
+                let refresh = cancel.cancellable(async move {
                     let Some(service) = weak.as_ref().and_then(std::sync::Weak::upgrade) else {
                         return Ok(());
                     };
@@ -1217,7 +1228,9 @@ impl McpService {
                                 error.to_string(),
                             )
                         })
-                }
+                });
+                // A refresh the session shutdown cancelled has nothing left to publish.
+                async move { refresh.await.unwrap_or(Ok(())) }
             },
             sink,
         );
@@ -1640,6 +1653,10 @@ impl McpService {
     }
     pub fn deferred_registration(&self) -> Arc<crate::startup_race::McpDeferredAttach> {
         self.deferred_registration.clone()
+    }
+    /// The shutdown cancel for background refreshes and late registrations, used without the lock.
+    pub fn background_cancel(&self) -> crate::startup_race::McpBackgroundCancel {
+        self.background_cancel.clone()
     }
     pub async fn wait_for_deferred_attach(
         &self,
