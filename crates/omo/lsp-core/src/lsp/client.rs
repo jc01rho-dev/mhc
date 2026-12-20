@@ -611,6 +611,9 @@ impl LspClient {
             if !push_fallback_only {
                 continue;
             }
+            let probed = probed_document
+                .as_ref()
+                .is_some_and(|probed| probed.0 == snapshot.path && probed.1 == snapshot.version);
             let remaining = remaining_ms();
             if remaining <= 0.0 {
                 // A server that never advertised (or rejected) pull diagnostics and never
@@ -629,10 +632,12 @@ impl LspClient {
                             unconfirmed: None,
                         });
                     }
-                    // A push-only server that published for an earlier state and stayed silent after the
-                    // edit is allowed to skip an unchanged result (#9271): its last publish is the answer,
-                    // flagged as unconfirmed for this edit.
-                    if let Some(previous) = self.documents.previous_publish(&snapshot) {
+                    // A failed TypeScript confirmation can mean tsserver found new errors. Keep its
+                    // timeout instead of reporting the earlier clean publish for the document we
+                    // just probed. Otherwise a push-only server that published for an earlier state
+                    // and stayed silent after the edit answers with its last publish, flagged
+                    // unconfirmed (#9271).
+                    if !probed && let Some(previous) = self.documents.previous_publish(&snapshot) {
                         return Ok(self.not_republished(&abs_path, previous));
                     }
                 }
@@ -641,9 +646,7 @@ impl LspClient {
             if matches!(push, PushDiagnosticsResolution::Missing)
                 && !self.transport.is_diagnostic_pull_supported()
                 && self.transport.supports_typescript_server_requests()
-                && probed_document
-                    .as_ref()
-                    .is_none_or(|probed| probed != &(snapshot.path.clone(), snapshot.version))
+                && !probed
                 && self
                     .documents
                     .has_earlier_versionless_clean_publish(&snapshot)
