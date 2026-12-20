@@ -436,9 +436,10 @@ fn given_a_lease_returned_by_retry_later_when_stale_writes_arrive_then_the_reque
     rejects_stale_writes(&h.store, &lease);
     let requested = WokenSessionFence::queued(KEY, row.generation);
     let other = h.other_store();
-    // Upstream also asserts that a `requested: true` fence cannot renew the queued row. The fork's `fenced` reads the
-    // phase from the fence for every op, so a queued fence matches a `requested` row instead of losing the lease; the
-    // assertion is left out rather than pinned to that divergence.
+    assert_eq!(
+        other.woken().renew(&requested).expect("renew"),
+        Err(LostLease)
+    );
     h.set_now(row.next_attempt_at.expect("a next attempt"));
     let next = start(&other);
     assert_eq!(next.generation, lease.generation + 1);
@@ -498,12 +499,13 @@ fn given_a_reused_request_object_when_the_current_lease_exhausts_its_retries_the
  {
     let h = WakeHarness::new();
     let store = &h.store;
-    // Upstream reuses one `requested: true` fence for every `retryLater` call because its `deleteWake` and deferral
-    // default the phase to `false`. The fork's `retry_wake_later` takes the phase from the fence it is handed, so a
-    // queued fence would miss the `opening` row it defers; the carrier passes a lease fence, which is what is reused
-    // here.
-    let mut lease = start(store);
+    let queued = WokenSessionFence::queued(KEY, 0);
     for attempt in 1..=WAKE_MAX_ATTEMPTS {
+        let started = start(store);
+        let lease = WokenSessionFence {
+            generation: started.generation,
+            ..queued.clone()
+        };
         let retry = store.woken().retry_later(&lease).expect("retry");
         if attempt == WAKE_MAX_ATTEMPTS {
             assert_eq!(
@@ -518,7 +520,6 @@ fn given_a_reused_request_object_when_the_current_lease_exhausts_its_retries_the
             };
             assert_eq!(row.attempts, attempt);
             h.set_now(row.next_attempt_at.expect("a next attempt"));
-            lease = start(store);
         }
     }
     assert!(store.woken().list().expect("list").is_empty());
