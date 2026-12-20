@@ -46,6 +46,7 @@ pub mod local_transport;
 pub mod model_match;
 pub mod native;
 pub mod opened_by;
+pub mod operation_errors;
 pub mod provenance;
 pub mod provenance_config;
 pub mod provenance_record;
@@ -105,6 +106,10 @@ pub use engine::{
     GatewayTarget,
 };
 pub use errors::{ThreadErrorCode, ThreadToolFailure, thread_tool_failure};
+pub use operation_errors::{
+    THREAD_OPERATION_ERROR_CODES, THREAD_WIRE_ONLY_CODES, ThreadOperationErrorCode,
+    is_thread_operation_error_code,
+};
 pub use provenance::{delivery_provenance_line, delivery_sender, render_delivery_text};
 pub use provenance_record::{PROVENANCE_MIGRATION, is_provenance};
 pub use provenance_resolver::{ProvenanceRuntime, ProvenanceWorkspace, resolve_provenance};
