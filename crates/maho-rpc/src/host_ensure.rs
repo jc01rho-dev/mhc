@@ -632,7 +632,9 @@ pub async fn refuse_if_foreign_held(
     registered: &crate::host_daemon_registration::RegisteredHost,
     socket: &str,
 ) -> Result<(), ForeignWriterRefusal> {
-    if !public_endpoint_accepts(socket).await {
+    if !public_endpoint_accepts(socket).await
+        && crate::host_ensure_liveness::registered_entry_may_be_absent(socket).await
+    {
         return Ok(());
     }
     Err(ForeignWriterRefusal {
