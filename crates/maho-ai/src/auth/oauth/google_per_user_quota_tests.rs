@@ -565,6 +565,50 @@ async fn code_exchange_retries_with_the_server_nonce() {
 }
 
 #[tokio::test]
+async fn the_exchange_nonce_is_sent_with_the_first_refresh() {
+    for challenge in [false, true] {
+        let mut run = harness(PromptBehavior::Pending);
+        let authorize = run.authorize_url().await;
+        let nonce = query_param(&authorize, "nonce");
+        let state = query_param(&authorize, "state");
+        let mut expected_requests = 2;
+        if challenge {
+            run.mock.push_reply(json_response(
+                400,
+                json!({ "error": "use_dpop_nonce" }),
+                vec![("DPoP-Nonce", "challenge-nonce")],
+            ));
+            expected_requests = 3;
+        }
+        run.mock.push_reply(exchange_success(
+            &nonce,
+            vec![("DPoP-Nonce", "exchange-nonce")],
+        ));
+        let response = callback(&authorize, &[("code", "auth-code-1"), ("state", &state)]).await;
+        assert_eq!(response.status().as_u16(), 200, "challenge={challenge}");
+        let credential = run.finish().await.expect("sign-in credential");
+        let signal = AbortController::new().signal();
+        run.oauth
+            .refresh(&credential, &signal)
+            .await
+            .expect("refresh");
+        let requests = run.mock.requests();
+        assert_eq!(requests.len(), expected_requests, "challenge={challenge}");
+        let last = requests.last().expect("refresh request");
+        let form = form_params(last);
+        assert_eq!(
+            form.get("grant_type").map(String::as_str),
+            Some("refresh_token")
+        );
+        assert_eq!(
+            dpop_claims(last)["nonce"].as_str(),
+            Some("exchange-nonce"),
+            "challenge={challenge}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn refresh_rotates_handles_and_reuses_the_stored_nonce() {
     let (credential, _authorize, run) = sign_in().await;
     run.mock.advance(3_600_000.0);

@@ -372,7 +372,7 @@ impl GooglePerUserQuotaFlow {
             access,
             refresh,
             dpop_key: session.dpop_key.clone(),
-            dpop_nonce: None,
+            dpop_nonce: result.nonce.clone(),
         };
         self.write_secrets(&keyring_id, &secrets).await?;
         let signed_in_at = self.now_ms();
