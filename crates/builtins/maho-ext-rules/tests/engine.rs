@@ -58,6 +58,39 @@ fn static_root_single_file_uses_first_source() {
     assert_eq!(loaded.rules.len(), 1);
     assert_eq!(loaded.rules[0].candidate.source, "AGENTS.md");
 }
+
+#[test]
+fn session_brand_home_selects_its_rules_and_invalidates_the_previous_home() {
+    let root = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    let first = tempfile::tempdir().expect("first brand home");
+    let second = tempfile::tempdir().expect("second brand home");
+    fs::write(root.path().join("Cargo.toml"), "").expect("project marker");
+    for (brand, text) in [(&first, "first"), (&second, "second")] {
+        fs::create_dir_all(brand.path().join("rules")).expect("rules directory");
+        fs::write(
+            brand.path().join("rules/agent.md"),
+            format!("---\nalwaysApply: true\n---\n{text}"),
+        )
+        .expect("rule");
+    }
+    let env_for = |brand: &tempfile::TempDir| {
+        std::collections::BTreeMap::from([(
+            maho_core::config::env_home_var(),
+            brand.path().to_string_lossy().into_owned(),
+        )])
+    };
+    let mut engine = Engine::new(config_from_environment(|_| None), home.path().into());
+    engine.set_session_env(Some(&env_for(&first)));
+    let first_load = engine.load_static_rules(root.path());
+    assert_eq!(first_load.rules.len(), 1);
+    assert!(std::path::Path::new(&first_load.rules[0].candidate.path).starts_with(first.path()));
+    engine.set_session_env(Some(&env_for(&second)));
+    let second_load = engine.load_static_rules(root.path());
+    assert_eq!(second_load.rules.len(), 1);
+    assert!(std::path::Path::new(&second_load.rules[0].candidate.path).starts_with(second.path()));
+}
+
 #[test]
 fn dynamic_targets_deduplicate_shared_rule() {
     let root = tempfile::tempdir().unwrap();

@@ -21,6 +21,8 @@ pub struct LoadResult {
     pub diagnostics: Vec<RuleDiagnostic>,
 }
 pub trait EngineDeps: Send + Sync {
+    fn set_brand_home(&mut self, _brand_home: PathBuf) {}
+
     fn find_candidates(
         &self,
         options: FinderOptions<'_>,
@@ -93,8 +95,15 @@ pub trait EngineDeps: Send + Sync {
         }
     }
 }
-struct NativeEngineDeps;
+#[derive(Default)]
+struct NativeEngineDeps {
+    brand_home: Option<PathBuf>,
+}
 impl EngineDeps for NativeEngineDeps {
+    fn set_brand_home(&mut self, brand_home: PathBuf) {
+        self.brand_home = Some(brand_home);
+    }
+
     fn find_candidates(
         &self,
         options: FinderOptions<'_>,
@@ -102,10 +111,15 @@ impl EngineDeps for NativeEngineDeps {
     ) -> Vec<RuleCandidate> {
         // The brand's own user rules live in its home, which `<ENV_PREFIX>_HOME` relocates (oh-my-openagent#17049).
         let subdir = format!("{}/rules", maho_core::config::config_dir_name());
-        let directory = PathBuf::from(maho_core::config::brand_home_dir(
-            &super::finder::absolute(options.home_dir).to_string_lossy(),
-        ))
-        .join("rules");
+        let directory = self
+            .brand_home
+            .clone()
+            .unwrap_or_else(|| {
+                PathBuf::from(maho_core::config::brand_home_dir(
+                    &super::finder::absolute(options.home_dir).to_string_lossy(),
+                ))
+            })
+            .join("rules");
         find_rule_candidates(
             FinderOptions {
                 project_root: options.project_root,
@@ -148,6 +162,7 @@ pub struct Engine {
     pub state: SessionState,
     pub config: PiRulesConfig,
     home_dir: PathBuf,
+    brand_home: Option<PathBuf>,
     matcher: MatcherCache,
     dynamic_matches: VecDeque<(String, Option<MatchReason>)>,
     static_load: Option<StaticLoad>,
@@ -155,13 +170,14 @@ pub struct Engine {
 }
 impl Engine {
     pub fn new(config: PiRulesConfig, home_dir: PathBuf) -> Self {
-        Self::with_deps(config, home_dir, Box::new(NativeEngineDeps))
+        Self::with_deps(config, home_dir, Box::new(NativeEngineDeps::default()))
     }
     pub fn with_deps(config: PiRulesConfig, home_dir: PathBuf, deps: Box<dyn EngineDeps>) -> Self {
         Self {
             state: SessionState::default(),
             config,
             home_dir,
+            brand_home: None,
             matcher: MatcherCache::default(),
             dynamic_matches: VecDeque::new(),
             static_load: None,
@@ -175,6 +191,32 @@ impl Engine {
         if let Some(cwd) = cwd {
             self.state.cwd = Some(cwd.into());
         }
+    }
+    pub fn set_session_env(&mut self, env: Option<&BTreeMap<String, String>>) {
+        let home = super::finder::absolute(&self.home_dir);
+        let brand_home = match env {
+            Some(env) => {
+                let env = env
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                PathBuf::from(maho_core::config::brand_home_dir_with(
+                    &home.to_string_lossy(),
+                    &env,
+                ))
+            }
+            None => PathBuf::from(maho_core::config::brand_home_dir(&home.to_string_lossy())),
+        };
+        if self.brand_home.as_ref() != Some(&brand_home) {
+            self.deps.set_brand_home(brand_home.clone());
+            self.brand_home = Some(brand_home);
+            self.reset_session(None);
+        }
+    }
+    pub(crate) fn preview_for_session_env(&self, env: Option<&BTreeMap<String, String>>) -> Self {
+        let mut preview = Self::new(self.config.clone(), self.home_dir.clone());
+        preview.set_session_env(env);
+        preview
     }
     fn disabled_sources(&self) -> BTreeSet<String> {
         let EnabledSources::Explicit(enabled) = &self.config.enabled_sources else {

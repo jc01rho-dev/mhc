@@ -6,7 +6,7 @@ use crate::{
 use maho_ext_api::{
     BeforeAgentStartEventResult, EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent,
     ExtensionFailure, ExtensionHandlerOptions, ExtensionRuntime, FlagType, FlagValue,
-    SessionCompactEvent, ToolContent, ToolResultEventResult,
+    SessionCompactEvent, ToolContent, ToolContext, ToolResultEventResult,
 };
 use maho_ext_rule_activation::{
     index::{append_rule_activation, register_rule_activation_renderer},
@@ -73,6 +73,7 @@ impl Rules {
                         let mut engine = engine
                             .lock()
                             .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                        engine.set_session_env(ctx.session_env().as_ref());
                         let reason = if kind == EventKind::SessionStart {
                             sync_config(&mut engine, &runtime, env_disabled);
                             if engine.config.disabled {
@@ -130,6 +131,7 @@ impl Rules {
                         return Ok(EventResult::None);
                     };
                     let cwd = ctx.cwd.clone();
+                    let session_env = ctx.session_env();
                     // A preview composes the same block but leaves the injection marks untouched: no turn follows it.
                     let commit = !event.preview;
                     let context_paths: Vec<_> = event
@@ -153,6 +155,15 @@ impl Rules {
                             {
                                 return Ok(None);
                             }
+                            let mut preview = (!commit)
+                                .then(|| engine.preview_for_session_env(session_env.as_ref()));
+                            let engine = match &mut preview {
+                                Some(preview) => preview,
+                                None => {
+                                    engine.set_session_env(session_env.as_ref());
+                                    &mut *engine
+                                }
+                            };
                             let loaded = engine.load_static_rules(&cwd);
                             let native: BTreeSet<_> = context_paths
                                 .iter()
@@ -229,6 +240,7 @@ impl Rules {
                     let mut engine = engine
                         .lock()
                         .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                    engine.set_session_env(ctx.session_env().as_ref());
                     sync_config(&mut engine, &runtime, env_disabled);
                     if engine.config.disabled
                         || matches!(engine.config.mode, RulesMode::Off | RulesMode::Static)

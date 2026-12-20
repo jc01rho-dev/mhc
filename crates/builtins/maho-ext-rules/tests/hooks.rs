@@ -50,6 +50,38 @@ impl SessionManager for TestSession {
         None
     }
 }
+
+struct EnvSession(std::collections::BTreeMap<String, String>);
+impl ToolSessionManager for EnvSession {
+    fn session_id(&self) -> &str {
+        "session"
+    }
+    fn session_file(&self) -> Option<&Path> {
+        None
+    }
+}
+impl SessionManager for EnvSession {
+    fn get_entries(&self) -> Vec<SessionEntry> {
+        Vec::new()
+    }
+    fn get_branch(&self) -> Vec<SessionEntry> {
+        Vec::new()
+    }
+    fn get_leaf_id(&self) -> Option<String> {
+        None
+    }
+    fn get_session_name(&self) -> Option<String> {
+        None
+    }
+    fn extension_context_actions(&self) -> Option<&dyn ExtensionContextActions> {
+        Some(self)
+    }
+}
+impl ExtensionContextActions for EnvSession {
+    fn get_session_env(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        Some(self.0.clone())
+    }
+}
 struct TestRegistry;
 impl ModelRegistry for TestRegistry {
     fn get_all(&self) -> Vec<Model> {
@@ -160,6 +192,129 @@ fn with_cwd(mut ctx: ExtensionContext, cwd: &std::path::Path) -> ExtensionContex
         }
     });
     ctx
+}
+
+#[tokio::test]
+async fn static_hook_uses_the_current_session_brand_home() {
+    let root = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    let first = tempfile::tempdir().expect("first brand home");
+    let second = tempfile::tempdir().expect("second brand home");
+    std::fs::write(root.path().join("Cargo.toml"), "").expect("project marker");
+    for (brand, body) in [(&first, "RULE_SESSION_ONE"), (&second, "RULE_SESSION_TWO")] {
+        std::fs::create_dir_all(brand.path().join("rules")).expect("rules directory");
+        std::fs::write(
+            brand.path().join("rules/agent.md"),
+            format!("---\nalwaysApply: true\n---\n{body}"),
+        )
+        .expect("rule");
+    }
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("rules", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    maho_ext_rules::Rules::register_with_config(
+        &mut api,
+        maho_ext_rules::config::config_from_environment(|_| None),
+        home.path().into(),
+    );
+    let hook = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    for (brand, present, absent) in [
+        (&first, "RULE_SESSION_ONE", "RULE_SESSION_TWO"),
+        (&second, "RULE_SESSION_TWO", "RULE_SESSION_ONE"),
+    ] {
+        let mut ctx = with_cwd(context(), root.path());
+        ctx.session_manager = Arc::new(EnvSession(std::collections::BTreeMap::from([(
+            maho_core::config::env_home_var(),
+            brand.path().to_string_lossy().into_owned(),
+        )])));
+        for preview in [true, false] {
+            let mut event = ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
+                prompt: String::new(),
+                trigger: "prompt".into(),
+                preview,
+                images: None,
+                system_prompt: "base".into(),
+                system_prompt_options: (ctx.get_system_prompt_options_fn)(),
+            });
+            let EventResult::BeforeAgentStart(result) = hook(&mut event, &ctx).await.expect("hook")
+            else {
+                panic!("missing rules");
+            };
+            let prompt = result.system_prompt.expect("prompt");
+            assert!(prompt.contains(present));
+            assert!(!prompt.contains(absent));
+        }
+    }
+}
+
+#[tokio::test]
+async fn preview_from_another_brand_home_preserves_committed_rule_marks() {
+    let root = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    let first = tempfile::tempdir().expect("first brand home");
+    let second = tempfile::tempdir().expect("second brand home");
+    write_file(root.path(), "Cargo.toml", "");
+    write_file(
+        root.path(),
+        ".omo/rules/always.md",
+        "---\nalwaysApply: true\nglobs: '*.rs'\n---\nRULE_MARK\n",
+    );
+    let target = write_file(root.path(), "file.rs", "target");
+    let make_context = |brand: &tempfile::TempDir| {
+        let mut ctx = with_cwd(context(), root.path());
+        ctx.session_manager = Arc::new(EnvSession(std::collections::BTreeMap::from([(
+            maho_core::config::env_home_var(),
+            brand.path().to_string_lossy().into_owned(),
+        )])));
+        ctx
+    };
+    let first_ctx = make_context(&first);
+    let second_ctx = make_context(&second);
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("rules", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    api.runtime.bind(Arc::new(RecordingActions::default()));
+    maho_ext_rules::Rules::register_with_config(
+        &mut api,
+        maho_ext_rules::config::config_from_environment(|_| None),
+        home.path().into(),
+    );
+    for (ctx, preview) in [(&first_ctx, false), (&second_ctx, true)] {
+        let mut event = ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
+            prompt: String::new(),
+            trigger: "prompt".into(),
+            preview,
+            images: None,
+            system_prompt: "base".into(),
+            system_prompt_options: (ctx.get_system_prompt_options_fn)(),
+        });
+        let result = api.registered.handlers[&EventKind::BeforeAgentStart][0](&mut event, ctx)
+            .await
+            .expect("before agent start");
+        assert!(
+            matches!(result, EventResult::BeforeAgentStart(BeforeAgentStartEventResult { system_prompt: Some(ref prompt), .. }) if prompt.contains("RULE_MARK"))
+        );
+    }
+    let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
+        tool_name: "read".into(),
+        tool_call_id: "call".into(),
+        parent_tool_call_id: None,
+        input: serde_json::json!({"path": target}),
+        content: vec![ToolContent::text("target")],
+        details: None,
+        is_error: false,
+        usage: None,
+    });
+    let result = api.registered.handlers[&EventKind::ToolResult][0](&mut event, &first_ctx)
+        .await
+        .expect("tool result");
+    assert!(matches!(result, EventResult::None));
 }
 
 #[tokio::test]
