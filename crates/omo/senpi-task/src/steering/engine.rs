@@ -79,6 +79,10 @@ fn not_found(id_or_name: &str) -> SendOutcome {
     }
 }
 
+fn run_moved(record: &TaskRecord, expected_run_epoch: Option<i64>) -> bool {
+    expected_run_epoch.is_some_and(|expected| record.notification.run_epoch != expected)
+}
+
 fn stale_send(record: &TaskRecord) -> SendOutcome {
     SendOutcome::Stale {
         task_id: record.task_id.clone(),
@@ -251,7 +255,7 @@ impl SteeringEngine {
             }
         }
         if record.status == TaskStatus::Pending {
-            return self.enqueue_pending(&record, &input.message, deliver_as);
+            return self.enqueue_pending(&record, input, deliver_as, None);
         }
         // An accepted cancel is final: nothing may revive or steer the child it is stopping (omo#9403).
         if record.status == TaskStatus::Running && record.cancel_requested.is_some() {
@@ -303,7 +307,7 @@ impl SteeringEngine {
         }
         if let Some(liveness) = handle.liveness().filter(|liveness| !liveness.is_running()) {
             if record.status == TaskStatus::Running {
-                return self.enqueue_pending(&record, &input.message, deliver_as);
+                return self.enqueue_pending(&record, input, deliver_as, None);
             }
             // Terminal-pending never returns to running: it ends killed and a later send revives
             // it cold (#11347).
@@ -330,7 +334,7 @@ impl SteeringEngine {
         if mode == Messageability::Steer {
             match deliver(handle.as_ref(), deliver_as, &input.message) {
                 Err(error) if is_host_session_unresponsive(&error) => {
-                    return self.enqueue_pending(&record, &input.message, deliver_as);
+                    return self.enqueue_pending(&record, input, deliver_as, None);
                 }
                 delivered => delivered?,
             }
@@ -421,12 +425,24 @@ impl SteeringEngine {
     fn enqueue_pending(
         &self,
         record: &TaskRecord,
-        message: &str,
+        input: &SendInput,
         deliver_as: DeliverAs,
+        detach_reason: Option<crate::state::SuspensionReason>,
     ) -> Result<SendOutcome, SteeringError> {
         let mut position = 0;
+        let mut stale: Option<SendOutcome> = None;
+        let message = &input.message;
         let now = (self.port.now)();
         let updated = self.port.store.mutate(&record.task_id, |fresh| {
+            // A send may survive reattachment within a run, but only the refusing epoch can be
+            // parked: check the run again inside the mutation (6526fd466c).
+            if run_moved(fresh, input.expected_run_epoch)
+                || (detach_reason.is_some()
+                    && fresh.notification.run_epoch != record.notification.run_epoch)
+            {
+                stale = Some(stale_send(fresh));
+                return fresh.clone();
+            }
             if !matches!(fresh.status, TaskStatus::Pending | TaskStatus::Running)
                 || fresh.killed == Some(true)
                 || fresh.cancel_requested.is_some()

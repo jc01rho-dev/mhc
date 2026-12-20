@@ -48,6 +48,7 @@ pub mod state_lock;
 pub mod status_next_actions;
 pub mod steering;
 pub mod steering_batch;
+pub mod steering_directive;
 pub mod steering_mutations;
 pub mod steering_snapshot;
 pub mod steering_types;

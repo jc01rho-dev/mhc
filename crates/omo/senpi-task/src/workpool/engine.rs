@@ -177,6 +177,39 @@ impl WorkpoolEngine {
         }) {
             return Ok(false);
         }
+        // A lost acknowledgment can still be replaced by the worker's durable yield when its
+        // turn ends (bc07b85921): hold delivery while that worker is still busy on the same run.
+        if pool.status == super::types::WorkpoolStatus::Closing {
+            for item in &pool.items {
+                let Some(binding) = item.binding.as_ref() else {
+                    continue;
+                };
+                let delivery_uncertain = item.error.as_ref().is_some_and(|error| {
+                    error.code == super::types::WorkpoolErrorCode::DeliveryUncertain.as_str()
+                });
+                if !delivery_uncertain
+                    || item.yield_sha256.is_some()
+                    || binding.generation != pool.generation
+                {
+                    continue;
+                }
+                let Some(worker) = pool
+                    .workers
+                    .iter()
+                    .find(|worker| worker.task_id == binding.task_id)
+                else {
+                    continue;
+                };
+                if worker.status == super::types::WorkpoolWorkerStatus::Busy
+                    && worker.run_epoch == binding.run_epoch
+                    && self.admission.get(&binding.task_id).is_some_and(|record| {
+                        record.notification.run_epoch == i64::from(binding.run_epoch)
+                    })
+                {
+                    return Ok(false);
+                }
+            }
+        }
         let store = self.store.clone();
         let id = pool.pool_id.clone();
         let generation = pool.generation;

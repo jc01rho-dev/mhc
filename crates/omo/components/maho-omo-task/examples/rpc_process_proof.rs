@@ -17,6 +17,7 @@ impl Drop for ProcessCleanup {
             &self.0,
             TerminateOptions {
                 sigkill_delay_ms: Some(100),
+                ..Default::default()
             },
         ) {
             eprintln!("RPC proof cleanup failed: {error}");

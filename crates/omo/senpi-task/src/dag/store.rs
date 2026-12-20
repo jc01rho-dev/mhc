@@ -40,6 +40,7 @@ pub const DEFAULT_STATE_DIR: &str = ".senpi/tasks";
 
 pub type DagNowFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 pub type IsProcessAliveFn = Arc<dyn Fn(i64) -> bool + Send + Sync>;
+pub type DagHasLiveChildrenFn = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
 
 /// `Partial<DagSettings>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -236,6 +237,9 @@ pub struct DagStoreOptions {
     /// Ordering-focused tests can disable fsync without bypassing real filesystem writes.
     pub fsync: Option<bool>,
     pub fs: Option<Arc<dyn DagFs>>,
+    /// A run's own manager says whether a child still owns it; without one the store reads the
+    /// checkpoint's running/scheduled nodes.
+    pub has_live_children: Option<DagHasLiveChildrenFn>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -388,6 +392,7 @@ pub struct DagFileStore {
     platform: String,
     fsync_writes: bool,
     fs: Arc<dyn DagFs>,
+    has_live_children: Option<DagHasLiveChildrenFn>,
     max_runs_per_session: usize,
     retention_days: u64,
     #[cfg(test)]
@@ -416,6 +421,7 @@ pub fn create_dag_file_store(
         platform: options.platform.unwrap_or_else(default_platform),
         fsync_writes: options.fsync.unwrap_or(true),
         fs: options.fs.unwrap_or_else(|| Arc::new(RealDagFs)),
+        has_live_children: options.has_live_children,
         max_runs_per_session: dag
             .and_then(|dag| dag.max_runs_per_session)
             .unwrap_or(DAG_SETTINGS_DEFAULTS.max_runs_per_session),
@@ -717,6 +723,16 @@ impl DagFileStore {
     }
 
     pub fn prune_expired(&self, prune_now: Option<i64>) -> Result<Vec<DagRunId>, DagStoreError> {
+        self.prune_expired_reporting(prune_now, None)
+    }
+
+    /// [`Self::prune_expired`], reporting each run whose reclamation failed so one bad checkpoint
+    /// never hides the others.
+    pub fn prune_expired_reporting(
+        &self,
+        prune_now: Option<i64>,
+        on_failure: Option<&dyn Fn(&str, &DagStoreError)>,
+    ) -> Result<Vec<DagRunId>, DagStoreError> {
         let prune_now = prune_now.unwrap_or_else(|| (self.now)());
         let retention_ms = i64::try_from(self.retention_days)
             .unwrap_or(i64::MAX)
@@ -726,33 +742,94 @@ impl DagFileStore {
         let artifacts = self.index_run_artifacts()?;
         for name in list_files(&self.paths.runs, ".json")? {
             let stem = name.strip_suffix(".json").unwrap_or(&name);
-            let path = self.paths.runs.join(&name);
-            let Some(checkpoint) = read_json_file(&path, Some(stem), self.clock())? else {
-                continue;
+            let run_id = stem.to_string();
+            let attempt = || -> Result<bool, DagStoreError> {
+                let lock_path = self.paths.run_lock(&run_id);
+                let reclaimed = self.try_with_lock(&lock_path, Some(&run_id), || {
+                    let path = self.paths.run(&run_id);
+                    let Some(checkpoint) = read_json_file(&path, Some(&run_id), self.clock())?
+                    else {
+                        return Ok(false);
+                    };
+                    assert_supported_schema(&checkpoint, &path, Some(&run_id), self.clock())?;
+                    if !checkpoint_expired(&checkpoint, cutoff) {
+                        return Ok(false);
+                    }
+                    let lease = checkpoint
+                        .get("leaseHolderPid")
+                        .or_else(|| checkpoint.get("previousLeaseHolderPid"))
+                        .and_then(Value::as_i64);
+                    // Unlike re-entry, GC cannot take over even our own lease.
+                    if lease.is_some_and(|pid| pid == host_pid() || self.alive(pid)) {
+                        return Ok(false);
+                    }
+                    let live = self.has_live_children.as_ref().map_or_else(
+                        || {
+                            checkpoint
+                                .get("nodes")
+                                .and_then(Value::as_array)
+                                .is_some_and(|nodes| {
+                                    nodes.iter().any(|node| {
+                                        matches!(
+                                            node.get("state").and_then(Value::as_str),
+                                            Some("running" | "scheduled")
+                                        )
+                                    })
+                                })
+                        },
+                        |has_live| has_live(&checkpoint),
+                    );
+                    if live {
+                        return Ok(false);
+                    }
+                    self.prune_run_artifacts_fenced(&run_id, &artifacts)
+                })?;
+                reclaimed.unwrap_or(Ok(false))
             };
-            let run_id =
-                read_optional_string(&checkpoint, "runId").unwrap_or_else(|| stem.to_string());
-            assert_supported_schema(&checkpoint, &path, Some(&run_id), self.clock())?;
-            let terminal = read_optional_string(&checkpoint, "status")
-                .is_some_and(|status| TERMINAL_STATUSES.contains(&status.as_str()));
-            if !terminal {
-                continue;
+            match attempt() {
+                Ok(true) => pruned.push(run_id),
+                Ok(false) => {}
+                Err(error) => match on_failure {
+                    Some(report) => report(&run_id, &error),
+                    None => eprintln!("DAG retention failed for {run_id}: {error}"),
+                },
             }
-            let terminal_at = read_optional_string(&checkpoint, "completedAt")
-                .or_else(|| read_optional_string(&checkpoint, "updatedAt"));
-            let Some(terminal_at) = terminal_at else {
-                continue;
-            };
-            // `Date.parse` of an unparsable timestamp is NaN, which never compares greater.
-            if let Some(terminal_ms) = parse_date_ms(&terminal_at)
-                && terminal_ms > cutoff
-            {
-                continue;
-            }
-            self.prune_run_artifacts(&checkpoint, &run_id, &artifacts)?;
-            pruned.push(run_id);
         }
         Ok(pruned)
+    }
+
+    /// [`Self::with_lock`] without waiting: `Ok(None)` when the lock is held by a live owner.
+    fn try_with_lock<T>(
+        &self,
+        path: &Path,
+        run_id: Option<&str>,
+        operation: impl FnOnce() -> T,
+    ) -> Result<Option<T>, DagStoreError> {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        assert_safe_segment(&name, "lock name")?;
+        let content = self.lock_content(run_id);
+        let acquired = if self.try_create_lock(path, &content)? {
+            Some(LockHolder {
+                pid: Some(host_pid()),
+                content,
+            })
+        } else {
+            match read_lock_holder(path)? {
+                Some(observed) if observed.pid.is_none_or(|pid| !self.alive(pid)) => {
+                    self.reclaim_observed_lock(path, &observed, run_id)?
+                }
+                _ => None,
+            }
+        };
+        let Some(acquired) = acquired else {
+            return Ok(None);
+        };
+        let result = operation();
+        self.remove_observed_lock(path, Some(&acquired), |_| true)?;
+        Ok(Some(result))
     }
 
     fn write_checkpoint_within_session_limit(
@@ -1253,6 +1330,9 @@ impl DagFileStore {
         }
         let mut lock_files_by_run: HashMap<String, Vec<String>> = HashMap::new();
         for name in list_files(&self.paths.locks, ".lock")? {
+            if !name.starts_with("task-owner-") {
+                continue;
+            }
             match fs::read(self.paths.locks.join(&name)) {
                 Ok(bytes) => {
                     if let Ok(value) = serde_json::from_slice::<Value>(&bytes)
@@ -1274,12 +1354,49 @@ impl DagFileStore {
         })
     }
 
-    fn prune_run_artifacts(
+    fn prune_run_artifacts_fenced(
         &self,
-        checkpoint: &Value,
         run_id: &str,
         artifacts: &RunArtifactIndex,
-    ) -> Result<(), DagStoreError> {
+    ) -> Result<bool, DagStoreError> {
+        let keys: Vec<String> = artifacts
+            .key_files_by_run
+            .get(run_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut locks: Vec<String> = keys
+            .iter()
+            .map(|name| format!("key-{}.lock", name.strip_suffix(".json").unwrap_or(name)))
+            .collect();
+        locks.extend(
+            artifacts
+                .lock_files_by_run
+                .get(run_id)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        self.prune_run_artifacts_under_locks(&keys, &locks, 0, run_id)
+    }
+
+    fn prune_run_artifacts_under_locks(
+        &self,
+        keys: &[String],
+        locks: &[String],
+        index: usize,
+        run_id: &str,
+    ) -> Result<bool, DagStoreError> {
+        let Some(lock) = locks.get(index) else {
+            self.remove_run_artifacts(keys, run_id)?;
+            return Ok(true);
+        };
+        let path = self.paths.locks.join(lock);
+        let reclaimed = self.try_with_lock(&path, None, || {
+            self.prune_run_artifacts_under_locks(keys, locks, index + 1, run_id)
+        })?;
+        reclaimed.unwrap_or(Ok(false))
+    }
+
+    fn remove_run_artifacts(&self, keys: &[String], run_id: &str) -> Result<(), DagStoreError> {
         remove_force(&self.paths.event(run_id))?;
         remove_dir_force(&self.paths.results.join(run_id))?;
         remove_force(
@@ -1289,26 +1406,21 @@ impl DagFileStore {
                 .join("skills")
                 .join(format!("{run_id}.json")),
         )?;
-        remove_force(&self.paths.run_lock(run_id))?;
-        for name in artifacts.key_files_by_run.get(run_id).into_iter().flatten() {
-            remove_force(&self.paths.keys.join(name))?;
-            let stem = name.strip_suffix(".json").unwrap_or(name);
-            remove_force(&self.paths.locks.join(format!("key-{stem}.lock")))?;
-        }
-        if let Some(nodes) = checkpoint.get("nodes").and_then(Value::as_array) {
-            for node in nodes {
-                if let Some(task_id) = node.get("taskId").and_then(Value::as_str) {
-                    remove_force(&self.paths.task_owner_lock(task_id))?;
-                }
+        for name in keys {
+            let path = self.paths.keys.join(name);
+            // A key can be rebound after the directory scan: only remove it while it still names this run.
+            if read_json_file(&path, None, self.clock())?
+                .and_then(|value| {
+                    value
+                        .get("runId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .as_deref()
+                == Some(run_id)
+            {
+                remove_force(&path)?;
             }
-        }
-        for name in artifacts
-            .lock_files_by_run
-            .get(run_id)
-            .into_iter()
-            .flatten()
-        {
-            remove_force(&self.paths.locks.join(name))?;
         }
         remove_force(&self.paths.run(run_id))?;
         Ok(())
@@ -1597,6 +1709,19 @@ fn assert_safe_segment(value: &str, label: &str) -> Result<(), DagStoreError> {
         return Err(DagStoreError::Message(format!("Invalid {label}")));
     }
     Ok(())
+}
+
+fn checkpoint_expired(checkpoint: &Value, cutoff: i64) -> bool {
+    checkpoint
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| TERMINAL_STATUSES.contains(&status))
+        && checkpoint
+            .get("completedAt")
+            .and_then(Value::as_str)
+            .or_else(|| checkpoint.get("updatedAt").and_then(Value::as_str))
+            .and_then(parse_date_ms)
+            .is_some_and(|at| at <= cutoff)
 }
 
 fn read_optional_string(value: &Value, key: &str) -> Option<String> {

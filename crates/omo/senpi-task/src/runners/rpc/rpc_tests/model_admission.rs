@@ -118,6 +118,7 @@ fn terminate_all(spawned: &Mutex<Vec<Arc<RpcChildProcess>>>) {
             &child,
             TerminateOptions {
                 sigkill_delay_ms: Some(200),
+                ..Default::default()
             },
         );
     }

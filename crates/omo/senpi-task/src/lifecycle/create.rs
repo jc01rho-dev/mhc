@@ -38,6 +38,7 @@ pub struct TaskLifecycle {
     context: LifecycleContext,
     _recovery: std::sync::Arc<super::live_parent_recovery::RecoverySubscription>,
     disposed: Arc<AtomicBool>,
+    recovery_stop: Arc<Mutex<()>>,
     generations: Generations,
 }
 
@@ -50,6 +51,7 @@ pub fn create_task_lifecycle(mut deps: LifecycleDeps) -> TaskLifecycle {
         context,
         _recovery: recovery,
         disposed: Arc::default(),
+        recovery_stop: Arc::default(),
         generations: Arc::default(),
     }
 }
@@ -113,13 +115,25 @@ impl TaskLifecycle {
         super::residency::admit_resident(&self.context, parent_session_id)
     }
 
-    /// Parent shutdown: every startup pass in flight is invalidated for good.
-    pub fn dispose(&self) {
-        self.disposed.store(true, Ordering::Release);
+    /// Retires recovery before a shutdown wait can park a launch that only the next session should
+    /// revive (omo 1ca0ad2bfe, TS `stopRecovery`). Idempotent: the first caller closes the worker.
+    pub fn stop_recovery(&self) {
+        let _stop = self
+            .recovery_stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.disposed.swap(true, Ordering::AcqRel) {
+            return;
+        }
         // The recovery worker scans the store on a timer, so shut it down before the caller may
         // reclaim the store directory.
         self._recovery.close();
         super::deferred_revival::dispose_scoped_retries(&self.context);
+    }
+
+    /// Parent shutdown: every startup pass in flight is invalidated for good.
+    pub fn dispose(&self) {
+        self.stop_recovery();
     }
 
     pub fn reconcile_on_session_start(

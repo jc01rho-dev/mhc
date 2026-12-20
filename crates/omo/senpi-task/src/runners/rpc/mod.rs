@@ -8,6 +8,7 @@ pub mod model_admission;
 pub mod model_scope;
 pub mod native_run_pause;
 pub mod parent_extensions;
+pub mod park_descendants;
 pub mod process;
 pub mod protocol_client;
 pub mod spawn;

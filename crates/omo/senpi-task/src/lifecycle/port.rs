@@ -53,6 +53,11 @@ pub trait ResidentHandle: Send + Sync {
     fn abort(&self) -> Result<(), HostError>;
     fn dispose(&self) -> Result<(), HostError>;
     fn terminate(&self) -> Result<(), HostError>;
+    /// Suspend-time termination: a parked RPC child closes its input (EOF) so its host can finish
+    /// its last write and exit before the tree kill (#16856). Other residents end as usual.
+    fn terminate_parked(&self) -> Result<(), HostError> {
+        self.terminate()
+    }
     fn mark_stopping(&self) {}
     fn is_host_session(&self) -> bool {
         false

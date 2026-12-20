@@ -40,7 +40,6 @@ pub fn salvage_crashed_isolation(ports: &SalvagePorts<'_>, record: &TaskRecord) 
         state_dir: ports.state_dir,
         task_id: &record.task_id,
         isolation: &isolation.spec,
-        merge: false,
         reason: Some("host_crashed"),
         baseline: None,
         handle: None,

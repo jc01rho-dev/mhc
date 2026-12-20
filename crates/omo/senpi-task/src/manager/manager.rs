@@ -4,6 +4,7 @@
 pub type FailedTurnsState = HashMap<String, Arc<Mutex<(Option<String>, Vec<String>)>>>;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -39,7 +40,7 @@ use crate::manager::isolation_wiring::{
     IsolationWiring, IsolationWiringPorts, create_isolation_wiring,
 };
 use crate::manager::launch_fence::{launch_run_of, owns_run};
-use crate::manager::names::NameRegistry;
+use crate::manager::names::{NameRegistry, names_for_state_dir};
 use crate::manager::outcome::{ErrorOutcomeInput, OutcomeTrackerPorts, track_outcome};
 use crate::manager::residency_signal::{ResidencyChange, ResidencySignal};
 use crate::manager::respawn::{RespawnInput, respawn_managed_task};
@@ -287,9 +288,13 @@ struct Inner {
     trusted_respawn_launch: Option<crate::manager::types::TrustedRespawnLaunchResolver>,
     host_pid: i64,
     rpc_respawn_runner: Arc<dyn RpcRespawnRunner>,
-    names: Mutex<NameRegistry>,
+    names: Arc<Mutex<NameRegistry>>,
     concurrency: Mutex<TaskConcurrency>,
     state: Mutex<State>,
+    /// Set once the parent session starts shutting down. A launch that fails after this with the
+    /// parent retired is parked for the next session instead of failing the task (#16646).
+    shutdown_started: AtomicBool,
+    park_launches_on_shutdown: AtomicBool,
     steering: SteeringEngine,
     isolation: IsolationWiring,
     pauses_pending: PendingStops,
@@ -665,8 +670,10 @@ impl TaskManager {
                     .host_pid
                     .unwrap_or_else(|| i64::from(std::process::id())),
                 rpc_respawn_runner,
-                names: Mutex::new(NameRegistry::default()),
+                names: names_for_state_dir(store.state_dir()),
                 state: Mutex::new(State::default()),
+                shutdown_started: AtomicBool::new(false),
+                park_launches_on_shutdown: AtomicBool::new(false),
                 steering: SteeringEngine::new(port),
                 isolation,
                 pauses_pending: PendingStops::default(),
@@ -2232,6 +2239,25 @@ impl TaskManager {
         reason: Option<&str>,
         options: CancelOptions,
     ) -> Result<CancelOutcome, SteeringError> {
+        // Once merge can change the checkout, join that run. Steering again after the wait could
+        // stop a newer run (926a044c49).
+        if let Some(task_id) = self.inner.resolve_cancel_id(id_or_name)
+            && let Some(record) = self.inner.try_load(&task_id)
+            && self.inner.isolation.applying(&task_id)
+            && options
+                .expected_run_epoch
+                .is_none_or(|expected| record.notification.run_epoch == expected)
+        {
+            let status = match self.wait_for(&task_id, None, None) {
+                Ok(terminal) => terminal.status,
+                Err(_) => record.status,
+            };
+            return Ok(CancelOutcome::Noop {
+                task_id: task_id.clone(),
+                status,
+                reason: format!("Task {task_id} had already started merging isolated changes."),
+            });
+        }
         // Only isolated live runs need settlement after cancellation releases handle ownership.
         let armed = self
             .inner
@@ -2989,7 +3015,17 @@ impl TaskManager {
         }
     }
 
+    /// Marks the parent session as shutting down: `park_launches` keeps a background launch that
+    /// never reached a child for the next session (`resume_children` is on).
+    pub fn begin_shutdown(&self, park_launches: bool) {
+        self.inner
+            .park_launches_on_shutdown
+            .store(park_launches, Ordering::SeqCst);
+        self.inner.shutdown_started.store(true, Ordering::SeqCst);
+    }
+
     pub fn settle_launches_for_shutdown(&self, bound: Duration) {
+        self.inner.shutdown_started.store(true, Ordering::SeqCst);
         let deadline = std::time::Instant::now() + bound;
         let inner = Arc::clone(&self.inner);
         let (tx, rx) = channel();
@@ -3749,6 +3785,11 @@ impl Inner {
         let registration = requested_registration.unwrap_or_else(|| {
             lock(&self.names).register(&spec.parent_session_id, None, Some(&claimed.task_id))
         });
+        lock(&self.names).bind(
+            &spec.parent_session_id,
+            &registration.name,
+            &claimed.task_id,
+        );
         let claimed_name = claimed.name.clone().unwrap_or_default();
         let renamed = if registration.name == claimed_name {
             claimed.clone()
@@ -4208,7 +4249,17 @@ impl Inner {
             }
         };
         let handle = match started {
-            Ok(handle) => handle,
+            Ok(Some(handle)) => handle,
+            Ok(None) => {
+                // The parent session retired while the launch was in flight: the task is parked
+                // for the next session, so this session records no failure.
+                self.release_slot(&record.task_id, &context.model, epoch);
+                if let Some(admission) = &context.managed_spec.admission {
+                    admission.leave();
+                }
+                self.drop_pending(&record.task_id);
+                return Ok(());
+            }
             Err(error) => {
                 let (message, failure_kind) = self.start_failure_fields(&record.task_id, &error);
                 self.release_slot(&record.task_id, &context.model, epoch);
@@ -4309,13 +4360,21 @@ impl Inner {
         (Arc::clone(self.runners.get(local_fallback_mode)), None)
     }
 
-    fn start_marked(&self, context: &LaunchContext) -> crate::manager::types::ManagedRunnerResult {
+    fn start_marked(
+        &self,
+        context: &LaunchContext,
+    ) -> Result<Option<Arc<dyn ManagedChildHandle>>, crate::manager::types::ManagedRunnerError>
+    {
         lock(&self.state)
             .launching
             .insert(context.record.task_id.clone());
         let mut attempt = context.clone();
         let started = loop {
             let context = &attempt;
+            if self.shutdown_started.load(Ordering::SeqCst) && self.park_unadmitted_launch(context)
+            {
+                break Ok(None);
+            }
             let started = if let Some(created) = context.runner.start_staged(&context.managed_spec)
             {
                 created.and_then(|staged| {
@@ -4423,9 +4482,12 @@ impl Inner {
                     lock(&self.state)
                         .started_contexts
                         .insert(context.record.task_id.clone(), context.clone());
-                    break Ok(handle);
+                    break Ok(Some(handle));
                 }
                 Err(error) => {
+                    if self.park_unadmitted_launch(context) {
+                        break Ok(None);
+                    }
                     let Some(next) = self.advance_start_fallback(context, &error) else {
                         break Err(error);
                     };
@@ -4433,10 +4495,71 @@ impl Inner {
                 }
             }
         };
-        if started.is_err() {
+        if started.is_err() || started.as_ref().is_ok_and(|handle| handle.is_none()) {
             self.end_launch(&context.record.task_id);
         }
         started
+    }
+
+    /// Parks a background launch that never reached a child because its parent session retired:
+    /// the record goes back to `persisted_only` without a host claim or start time, so the next
+    /// session revives it fresh instead of reading a transcript that never existed. A launch
+    /// cancelled, killed or admitted meanwhile is left alone.
+    fn park_unadmitted_launch(&self, context: &LaunchContext) -> bool {
+        if !self.shutdown_started.load(Ordering::SeqCst)
+            || !self.park_launches_on_shutdown.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let task_id = context.record.task_id.clone();
+        if !lock(&self.state).background.contains(&task_id) {
+            return false;
+        }
+        let epoch = context.record.notification.run_epoch;
+        let host_pid = self.host_pid;
+        let mut parked = false;
+        let mutated = self.store.mutate(&task_id, |fresh| {
+            if fresh.status != TaskStatus::Running
+                || fresh.host_pid != Some(host_pid)
+                || fresh.notification.run_epoch != epoch
+                || fresh.killed == Some(true)
+                || fresh.cancel_requested.is_some()
+                || fresh.child_session_id.is_some()
+                || fresh.host_session.is_some()
+                || fresh.pid.is_some()
+            {
+                return fresh.clone();
+            }
+            parked = true;
+            TaskRecord {
+                host_pid: None,
+                host_claim: None,
+                started_at: None,
+                residency_state: ResidencyState::PersistedOnly,
+                updated_at: now_iso(self.now_ms()),
+                ..fresh.clone()
+            }
+        });
+        if !matches!(mutated, Ok(Some(_))) {
+            parked = false;
+        }
+        if parked {
+            lock(&self.state).background.remove(&task_id);
+            if let Err(error) = self.store.append_event(
+                &task_id,
+                &PersistedTaskEvent {
+                    event_type: "task_suspended".to_string(),
+                    payload: json!({ "reason": "session_shutdown_before_admission" }),
+                },
+            ) {
+                log(
+                    "senpi-task park unadmitted launch event failed",
+                    &task_id,
+                    &error,
+                );
+            }
+        }
+        parked
     }
 
     fn advance_start_fallback(
@@ -5527,7 +5650,7 @@ impl Inner {
         match self.start_marked(context) {
             // The start blocked: a cancel, interrupt or another owner may have moved the task meanwhile.
             // A late child of a run that is no longer this one's is discarded, never attached.
-            Ok(handle)
+            Ok(Some(handle))
                 if !owns_run(
                     &launch_run_of(&context.record),
                     self.try_load(task_id).as_ref(),
@@ -5536,9 +5659,13 @@ impl Inner {
                 self.discard_stale_launch(context, handle);
                 self.end_launch(task_id);
             }
-            Ok(handle) => {
+            Ok(Some(handle)) => {
                 self.attach_launched(context, &handle);
                 self.end_launch(task_id);
+            }
+            Ok(None) => {
+                self.release_slot(task_id, &context.model, epoch);
+                self.settle_waiters(task_id);
             }
             Err(error) => {
                 let message = public_start_failure_message(&error);
@@ -5685,10 +5812,12 @@ impl Inner {
     }
 
     fn settle_waiters(&self, task_id: &str) {
+        self.isolation.release_apply(task_id);
         let Some(record) = self.try_load(task_id) else {
             return;
         };
         if is_terminal_record(&record) {
+            lock(&self.names).release_task(&record);
             if let Some(handle) = self.live_handle(task_id) {
                 let status = record.status;
                 let task_id = task_id.to_string();

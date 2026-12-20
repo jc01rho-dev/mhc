@@ -421,6 +421,7 @@ impl Drop for ChildGuard {
             &self.0,
             TerminateOptions {
                 sigkill_delay_ms: Some(200),
+                ..Default::default()
             },
         );
     }

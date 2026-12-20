@@ -13,6 +13,10 @@ use std::path::{Path, PathBuf};
 /// `Write`/`Remove` (their boolean upstream form is `try_write_boulder_state` /
 /// `try_clear_boulder_state`).
 ///
+/// `write_boulder_state` replaces the document through a temp file and a rename, so a
+/// failed write leaves the previous `boulder.json` byte for byte and the error carries
+/// the path and the reason; disk-full failures also carry what to do.
+///
 /// [`read_boulder_state`]: crate::read_boulder_state
 /// [`write_boulder_state`]: crate::write_boulder_state
 /// [`clear_boulder_state`]: crate::clear_boulder_state
@@ -72,7 +76,16 @@ impl std::fmt::Display for BoulderStateError {
                 )
             }
             Self::Write { path, source } => {
-                write!(formatter, "failed to write {}: {source}", path.display())
+                let advice = if is_disk_full(source) {
+                    " Free disk space, then retry."
+                } else {
+                    ""
+                };
+                write!(
+                    formatter,
+                    "Could not save the boulder state to {}: {source}. The previous state is unchanged.{advice}",
+                    path.display()
+                )
             }
             Self::Remove { path, source } => {
                 write!(formatter, "failed to remove {}: {source}", path.display())
@@ -91,4 +104,12 @@ impl std::error::Error for BoulderStateError {
             Self::InvalidShape { .. } => None,
         }
     }
+}
+
+/// ENOSPC / EDQUOT: writing stopped because the filesystem or quota is full.
+fn is_disk_full(source: &std::io::Error) -> bool {
+    matches!(
+        source.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    )
 }

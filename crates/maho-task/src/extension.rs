@@ -284,6 +284,39 @@ pub trait TaskAddon: Send + Sync {
 
 static MANAGERS: Mutex<Option<HashMap<PathBuf, Arc<TaskManager>>>> = Mutex::new(None);
 
+/// The background tasks of every task manager of this process, offered to other extensions
+/// (`thread_interrupt` stops the tasks of the turn it aborts).
+struct TaskBackgroundJobs;
+
+impl TaskBackgroundJobs {
+    fn managers() -> Vec<Arc<TaskManager>> {
+        lock(&MANAGERS)
+            .as_ref()
+            .map(|managers| managers.values().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+impl maho_ext_api::BackgroundJobs for TaskBackgroundJobs {
+    fn running(&self, session_id: &str, since_ms: u64) -> Vec<maho_ext_api::BackgroundJob> {
+        Self::managers()
+            .iter()
+            .flat_map(|manager| manager.background_jobs_of(session_id, since_ms))
+            .map(|record| maho_ext_api::BackgroundJob {
+                id: record.id,
+                description: record.description,
+                started_at_ms: record.started_at_ms,
+            })
+            .collect()
+    }
+
+    fn stop(&self, session_id: &str, job_id: &str) -> bool {
+        Self::managers()
+            .iter()
+            .any(|manager| manager.stop_background_job(session_id, job_id))
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -967,6 +1000,7 @@ fn register_delegated_inbox(api: &mut ExtensionApi) {
 impl Extension for TaskExtension {
     fn register(&self, api: &mut ExtensionApi) {
         register_delegated_inbox(api);
+        maho_ext_api::register_background_jobs("task", Arc::new(TaskBackgroundJobs));
         let Some(shared) = self.shared(api) else {
             return;
         };

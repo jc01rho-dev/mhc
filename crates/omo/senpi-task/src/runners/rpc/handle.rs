@@ -761,6 +761,19 @@ impl ManagedChildHandle for CloudChildHandle {
         self.inner.terminate()
     }
 
+    fn terminate_with_options(&self, options: TerminateOptions) -> Result<(), HostError> {
+        let mut operation = self
+            .operation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        operation.closing = true;
+        self.inner
+            .terminate_with(options)
+            .map_err(|error| HostError {
+                message: error.to_string(),
+            })
+    }
+
     fn dispose(&self) -> Result<(), HostError> {
         let mut operation = self
             .operation
@@ -879,6 +892,12 @@ impl ManagedChildHandle for RpcChildHandle {
             .map_err(|error| HostError {
                 message: error.to_string(),
             })
+    }
+
+    fn terminate_with_options(&self, options: TerminateOptions) -> Result<(), HostError> {
+        self.terminate_with(options).map_err(|error| HostError {
+            message: error.to_string(),
+        })
     }
 
     fn dispose(&self) -> Result<(), HostError> {

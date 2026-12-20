@@ -174,6 +174,7 @@ mod win32 {
 
     type Handle = *mut c_void;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_TERMINATE: u32 = 0x0001;
     const TH32CS_SNAPPROCESS: u32 = 0x2;
     const INVALID_HANDLE_VALUE: Handle = -1_isize as Handle;
 
@@ -233,6 +234,7 @@ mod win32 {
             kernel: *mut FileTime,
             user: *mut FileTime,
         ) -> i32;
+        fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
         fn CloseHandle(object: Handle) -> i32;
         fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
         fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
@@ -267,6 +269,41 @@ mod win32 {
             kernel: kernel.ticks(),
             user: user.ticks(),
         })
+    }
+
+    /// Terminates `pid` only while its creation time is still `born`, so a pid that changed hands
+    /// is left alone (the Windows half of an owned parked descendant's end).
+    pub(super) fn terminate_matching(pid: u32, born: u64) -> bool {
+        // SAFETY: `OpenProcess` reads plain integer arguments; a null handle is checked first.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            return false;
+        }
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        // SAFETY: `handle` is live and the four out-pointers are valid stack locals.
+        let ok =
+            unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+        let matched = ok != 0 && creation.ticks() == born;
+        if matched {
+            // SAFETY: `handle` was opened with PROCESS_TERMINATE above.
+            unsafe {
+                TerminateProcess(handle, 1);
+            }
+        }
+        // SAFETY: `handle` was opened above and is closed once here.
+        unsafe {
+            CloseHandle(handle);
+        }
+        matched
     }
 
     /// Every live process's parent pid from one toolhelp snapshot, or `None` when it cannot be taken.
@@ -339,6 +376,19 @@ pub fn read_process_start_time(pid: u32) -> Option<u64> {
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         None
+    }
+}
+
+/// Ends one owned parked descendant when its start time still names the same process.
+pub fn end_windows_descendant(pid: u32, born: u64) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32::terminate_matching(pid, born)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (pid, born);
+        false
     }
 }
 

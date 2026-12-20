@@ -117,6 +117,8 @@ mod state_lock_test;
 mod status_next_actions_surface_test;
 #[path = "steering_batch_test.rs"]
 mod steering_batch_test;
+#[path = "steering_directive_test.rs"]
+mod steering_directive_test;
 #[path = "steering_snapshot_test.rs"]
 mod steering_snapshot_test;
 #[path = "steering_test.rs"]

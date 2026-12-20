@@ -143,6 +143,7 @@ impl FactsChildSessionSpawner for CliFactsChildSpawner {
                 let retry_settings =
                     senpi_task::runners::in_process::runtime_fallback_settings::RetryFallbackSettings {
                         model_fallback: false,
+                        model_config_fallback: false,
                         chains: std::collections::BTreeMap::new(),
                         max_retries: Some(0),
                         base_delay_ms: None,

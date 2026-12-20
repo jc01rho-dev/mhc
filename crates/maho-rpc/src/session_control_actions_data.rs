@@ -100,7 +100,25 @@ pub fn merge_stop_outcomes(
 pub async fn stop_background_set(session: &AgentSession) -> RunBackgroundStopOutcome {
     let bash = session.stop_all_run_background_jobs().await;
     let cells = stop_eval_cells(session).await;
-    merge_stop_outcomes(bash, cells)
+    let tasks = stop_task_background_jobs(&session.session_id());
+    merge_stop_outcomes(merge_stop_outcomes(bash, cells), tasks)
+}
+
+/// The delegated background tasks (`maho-task`) of this session, stopped through the
+/// `maho-ext-api` registry and named as `task` jobs.
+fn stop_task_background_jobs(session_id: &str) -> RunBackgroundStopOutcome {
+    let stopped = maho_ext_api::stop_background_jobs(session_id, 0)
+        .into_iter()
+        .map(|job| maho_ext_api::StoppedRunBackgroundJob {
+            kind: maho_ext_api::RunBackgroundJobKind::Task,
+            id: job.id,
+            description: Some(job.description),
+        })
+        .collect();
+    RunBackgroundStopOutcome {
+        stopped,
+        failed: Vec::new(),
+    }
 }
 
 /// codemode's handler for the engine's background stop; the name is the cross-package contract.

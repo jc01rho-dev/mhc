@@ -185,6 +185,7 @@ fn native_child_settings_forward_retry_policy_without_disk_settings() {
     use senpi_task::runners::in_process::runtime_fallback_settings::RetryFallbackSettings;
     let retry = RetryFallbackSettings {
         model_fallback: true,
+        model_config_fallback: true,
         chains: BTreeMap::from([(
             "provider/selected".into(),
             vec!["provider/fallback:low".into()],
@@ -201,6 +202,12 @@ fn native_child_settings_forward_retry_policy_without_disk_settings() {
         maho_cli::cli::task_runners::native_child_settings(&RetryFallbackSettings::default());
 
     assert!(resolved.model_fallback);
+    assert_eq!(
+        settings
+            .get_value("retry")
+            .and_then(|retry| retry.get("modelConfigFallback")),
+        Some(&serde_json::json!(true))
+    );
     assert_eq!(
         resolved.chains["provider/selected"],
         ["provider/fallback:low"]
@@ -320,6 +327,7 @@ fn native_child_settings_project_optional_retry_budgets_independently() {
     use senpi_task::runners::in_process::runtime_fallback_settings::RetryFallbackSettings;
     let both = maho_cli::cli::task_runners::native_child_settings(&RetryFallbackSettings {
         model_fallback: false,
+        model_config_fallback: false,
         chains: BTreeMap::new(),
         max_retries: Some(0),
         base_delay_ms: Some(250),
@@ -335,6 +343,7 @@ fn native_child_settings_project_optional_retry_budgets_independently() {
 
     let max_only = maho_cli::cli::task_runners::native_child_settings(&RetryFallbackSettings {
         model_fallback: true,
+        model_config_fallback: false,
         chains: BTreeMap::new(),
         max_retries: Some(3),
         base_delay_ms: None,
@@ -356,6 +365,7 @@ fn native_child_settings_project_optional_retry_budgets_independently() {
 
     let base_only = maho_cli::cli::task_runners::native_child_settings(&RetryFallbackSettings {
         model_fallback: true,
+        model_config_fallback: false,
         chains: BTreeMap::new(),
         max_retries: None,
         base_delay_ms: Some(0),

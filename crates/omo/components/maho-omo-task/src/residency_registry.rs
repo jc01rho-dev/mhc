@@ -52,6 +52,21 @@ impl ResidentHandle for ManagedResident {
         }
         self.0.terminate()
     }
+    fn terminate_parked(&self) -> Result<(), HostError> {
+        if self.kind() == ResidentKind::InProcess {
+            return Ok(());
+        }
+        if !self.0.has_terminate() {
+            return Err(HostError {
+                message: format!("rpc resident {} has no terminate port", self.0.task_id()),
+            });
+        }
+        self.0
+            .terminate_with_options(senpi_task::runners::types::TerminateOptions {
+                park: true,
+                ..Default::default()
+            })
+    }
 }
 impl ResidencyRegistry for ManagerResidencyRegistry {
     fn get(&self, task_id: &str) -> Option<Arc<dyn ResidentHandle>> {

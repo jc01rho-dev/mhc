@@ -183,6 +183,9 @@ impl WorkpoolAdmission for ManagerWorkpoolAdmission {
                 Some(record)
                     if i64::from(worker.run_epoch).checked_add(1)
                         == record.notification.run_epoch.checked_add(1)
+                        // A worker whose revive delivery is still uncertain must not be reused
+                        // before the unresolved batch is settled (1a11d17038).
+                        && record.revive_delivery_uncertain.is_none()
                         && request.item().binding.as_ref().is_some_and(|binding| {
                             binding.task_id == task_id
                                 && i64::from(binding.run_epoch)

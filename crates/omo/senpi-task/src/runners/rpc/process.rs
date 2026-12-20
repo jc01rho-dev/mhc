@@ -134,6 +134,13 @@ impl RpcChildProcess {
             .take()
     }
 
+    /// Close the child's input (EOF): a parked stdio RPC host can then dispose its session and
+    /// exit before the tree is killed. `false` when the pipe was already closed.
+    pub fn end_stdin(&self) -> bool {
+        let mut stdin = self.stdin.lock().unwrap_or_else(PoisonError::into_inner);
+        stdin.take().is_some()
+    }
+
     /// Write one newline-terminated line to the child's stdin.
     pub fn write_line(&self, line: &str) -> io::Result<()> {
         let mut stdin = self.stdin.lock().unwrap_or_else(PoisonError::into_inner);

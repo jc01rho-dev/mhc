@@ -20,6 +20,7 @@ use crate::runners::types::TerminateOptions;
 fn delay(ms: u64) -> TerminateOptions {
     TerminateOptions {
         sigkill_delay_ms: Some(ms),
+        ..Default::default()
     }
 }
 

@@ -96,6 +96,7 @@ impl Drop for Processes {
                 child,
                 TerminateOptions {
                     sigkill_delay_ms: Some(100),
+                    ..Default::default()
                 },
             ) {
                 eprintln!("native proof cleanup failed: {error}");

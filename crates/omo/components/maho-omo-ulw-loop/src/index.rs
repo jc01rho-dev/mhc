@@ -5,6 +5,8 @@ use maho_omo_start_work_continuation::agent_end_eligibility::read_agent_end_outc
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+use ulw_loop_core::paths::{UlwLoopScope, normalize_ulw_loop_session_id};
+use ulw_loop_core::steering_directive::{Report, apply_prompt, scan};
 
 pub const STEERING_REMINDER: &str = "<omo-senpi-ulw-loop>\nAn active ulw-loop run is present in this working directory.\nBefore continuing, inspect `mhc ulw-loop status --json` and use the existing .omo/ulw-loop ledger as the source of truth.\nContinue the current ulw-loop story with evidence-bound execution; do not start unrelated work until the active run is complete or checkpointed.\n</omo-senpi-ulw-loop>";
 pub const CONTINUATION_PROMPT: &str = "Continue the active ulw-loop run.\nRun `mhc ulw-loop status --json` in this session cwd, inspect the active incomplete goals, and keep working until the run is complete or safely checkpointed.";
@@ -81,6 +83,90 @@ fn log_warn(logger: &Option<Arc<dyn ComponentLogger>>, message: &str, details: O
     if let Some(logger) = logger {
         logger.warn(message, details.as_ref());
     }
+}
+
+const DIRECTIVE_LINE_LIMIT: usize = 120;
+
+fn shorten_directive(text: &str) -> String {
+    if text.chars().count() <= DIRECTIVE_LINE_LIMIT {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(DIRECTIVE_LINE_LIMIT).collect();
+    format!("{head}…")
+}
+
+fn directive_block(lines: &[String]) -> String {
+    format!(
+        "<omo-senpi-ulw-loop>\nSteering directives in this message, as applied to this session's ulw-loop plan (`mhc ulw-loop status --json` shows the plan now):\n{}\n</omo-senpi-ulw-loop>",
+        lines.join("\n")
+    )
+}
+
+fn directive_note(reports: &[Report]) -> String {
+    let lines: Vec<String> = reports
+        .iter()
+        .map(|report| {
+            let text = shorten_directive(&report.directive_text);
+            match (report.accepted, report.deduped) {
+                (true, true) => format!("- {text}: already applied earlier; nothing changed."),
+                (true, false) => format!("- {text}: applied."),
+                (false, _) => format!(
+                    "- {text}: not applied ({}).",
+                    report.rejected_reasons.join("; ")
+                ),
+            }
+        })
+        .collect();
+    directive_block(&lines)
+}
+
+fn directive_failure_note(reason: &str) -> String {
+    directive_block(&[format!(
+        "- none of them were applied: {reason}. The plan is unchanged."
+    )])
+}
+
+fn apply_directives(
+    cwd: &std::path::Path,
+    session: &str,
+    text: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(sid) = normalize_ulw_loop_session_id(Some(session)) else {
+        let found = scan(text);
+        if found.directives.is_empty() && found.malformed.is_empty() {
+            return (None, None);
+        }
+        let reason = "this session has no id a ulw-loop plan can belong to";
+        return (
+            Some(directive_failure_note(reason)),
+            Some(format!(
+                "ulw-loop: steering directives were not applied: {reason}"
+            )),
+        );
+    };
+    match apply_prompt(cwd, Some(&UlwLoopScope::new(sid)), text) {
+        Ok(reports) if reports.is_empty() => (None, None),
+        Ok(reports) => (Some(directive_note(&reports)), None),
+        Err(error) => (
+            Some(directive_failure_note(&format!(
+                "{} ({})",
+                error.message, error.code
+            ))),
+            Some(format!(
+                "ulw-loop: steering directives for session {session} were not applied: {error}"
+            )),
+        ),
+    }
+}
+
+fn plan_continuation_disabled(runtime: &ExtensionRuntime) -> bool {
+    [
+        "ulw-execute-continuation-disabled",
+        "omo-senpi-ulw-execute-continuation-disabled",
+        "omo-senpi-start-work-continuation-disabled",
+    ]
+    .iter()
+    .any(|flag| runtime.get_flag(flag) == Some(FlagValue::Boolean(true)))
 }
 
 async fn status(
@@ -251,7 +337,7 @@ impl Extension for UlwLoopComponent {
 
                     if !matches!(
                         e.tool_name.as_str(),
-                        "create_goal" | "update_goal" | "bash" | "interactive_bash"
+                        "create_goal" | "update_goal" | "bash" | "interactive_bash" | "eval"
                     ) {
                         return Ok(EventResult::None);
                     }
@@ -317,11 +403,30 @@ impl Extension for UlwLoopComponent {
 
         for kind in [EventKind::SessionBeforeSwitch, EventKind::SessionShutdown] {
             let footer = Arc::clone(&footer);
+            let shutdown_state = Arc::clone(&state);
+            let shutdown_mtime_cache = Arc::clone(&mtime_cache);
+            let shutdown_pending = Arc::clone(&pending_run);
             api.on(
                 kind,
-                Arc::new(move |_, _| {
+                Arc::new(move |_, ctx| {
                     let footer = Arc::clone(&footer);
+                    let state = Arc::clone(&shutdown_state);
+                    let mtime_cache = Arc::clone(&shutdown_mtime_cache);
+                    let pending_run = Arc::clone(&shutdown_pending);
                     Box::pin(async move {
+                        let session_id = ctx.session_manager.session_id().to_owned();
+                        state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .sessions
+                            .remove(&session_id);
+                        mtime_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&session_id);
+                        *pending_run
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                         footer
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -357,6 +462,27 @@ impl Extension for UlwLoopComponent {
                     if input.source == InputSource::Extension {
                         return Ok(EventResult::Input(InputEventResult::Continue));
                     }
+                    let directive_session = ctx.session_manager.session_id().to_owned();
+                    let directive_cwd = ctx.cwd.clone();
+                    let directive_text = input.text.clone();
+                    let directive_session_for_log = directive_session.clone();
+                    let applied = tokio::task::spawn_blocking(move || {
+                        apply_directives(&directive_cwd, &directive_session, &directive_text)
+                    })
+                    .await;
+                    let (steering_note, warning) = match applied {
+                        Ok(result) => result,
+                        Err(error) => (
+                            None,
+                            Some(format!(
+                                "ulw-loop: reading the prompt of session {directive_session_for_log} failed: {error}"
+                            )),
+                        ),
+                    };
+                    if let Some(warning) = warning {
+                        let warning_logger = ctx.logger.clone().or(logger.clone());
+                        log_warn(&warning_logger, &warning, None);
+                    }
                     *state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = State::default();
@@ -378,10 +504,16 @@ impl Extension for UlwLoopComponent {
                         crate::footer_status::sync_shared(&footer, ctx, active);
                         if active {
                             return Ok(EventResult::Input(InputEventResult::Transform {
-                                text: format!("{}\n\n{STEERING_REMINDER}", input.text),
+                                text: format!("{}{}\n\n{STEERING_REMINDER}", input.text, steering_note.as_ref().map(|note| format!("\n\n{note}")).unwrap_or_default()),
                                 images: input.images.clone(),
                             }));
                         }
+                    }
+                    if let Some(note) = steering_note {
+                        return Ok(EventResult::Input(InputEventResult::Transform {
+                            text: format!("{}\n\n{note}", input.text),
+                            images: input.images.clone(),
+                        }));
                     }
                     Ok(EventResult::Input(InputEventResult::Continue))
                 })
@@ -400,6 +532,7 @@ impl Extension for UlwLoopComponent {
         let agent_end_logger = logger.clone();
         let agent_end_pending = Arc::clone(&pending_run);
         let agent_end_mtime_cache = Arc::clone(&mtime_cache);
+        let agent_end_runtime = api.runtime.clone();
 
         api.on(EventKind::AgentEnd, Arc::new(move |event, ctx| {
             let completion = Arc::clone(&agent_end_completion);
@@ -410,6 +543,7 @@ impl Extension for UlwLoopComponent {
             let logger = ctx.logger.clone().or(agent_end_logger.clone());
             let pending_run = Arc::clone(&agent_end_pending);
             let mtime_cache = Arc::clone(&agent_end_mtime_cache);
+            let runtime = agent_end_runtime.clone();
             Box::pin(async move {
                 *pending_run.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 {
@@ -424,7 +558,8 @@ impl Extension for UlwLoopComponent {
                         return Ok(EventResult::None);
                     }
                 }
-                if !ctx.session_manager.session_id().is_empty()
+                if !plan_continuation_disabled(&runtime)
+                    && !ctx.session_manager.session_id().is_empty()
                     && maho_omo_start_work_continuation::boulder_eligibility::find_continuable_boulder_work(&ctx.cwd, ctx.session_manager.session_id())
                         .map_err(|e| ExtensionFailure::new(e.to_string()))?
                         .is_some()

@@ -86,6 +86,8 @@ pub struct RunnerErrorFacts {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TerminateOptions {
     pub sigkill_delay_ms: Option<u64>,
+    /// A parked child hands its session to another process. Give it a chance to finish its last write.
+    pub park: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -6,7 +6,9 @@ use std::sync::Arc;
 use crate::host::HostError;
 pub type ExactTurnOutcome = Box<dyn FnOnce() -> crate::runners::RunnerOutcome + Send>;
 use crate::runners::RunnerOutcome;
-use crate::runners::types::{RpcEntriesResult, RpcSpawnSpec, RpcSwitchSessionResult};
+use crate::runners::types::{
+    RpcEntriesResult, RpcSpawnSpec, RpcSwitchSessionResult, TerminateOptions,
+};
 
 pub use crate::shared::ManagedChildEvent;
 
@@ -108,6 +110,11 @@ pub trait ManagedChildHandle: Send + Sync {
     }
     fn terminate(&self) -> Result<(), HostError> {
         Ok(())
+    }
+    /// Terminate with options: a parked child closes its input so its RPC host can dispose its
+    /// session before the tree is killed. Handles without a park path ignore the options.
+    fn terminate_with_options(&self, _options: TerminateOptions) -> Result<(), HostError> {
+        self.terminate()
     }
     fn dispose(&self) -> Result<(), HostError>;
     /// True while the child's transport is down and being recovered (TS `transportRecovering`).

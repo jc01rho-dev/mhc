@@ -97,6 +97,7 @@ impl Drop for Cleanup {
                 child,
                 TerminateOptions {
                     sigkill_delay_ms: Some(100),
+                    ..Default::default()
                 },
             ) {
                 eprintln!("native process cleanup failed: {error}");

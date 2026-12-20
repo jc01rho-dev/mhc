@@ -1,6 +1,10 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::{DagRetentionSweepLogger, DagRetentionSweepOptions, schedule_dag_retention_sweep};
+use super::{
+    DagRetentionSweepLogger, DagRetentionSweepOptions, DagRetentionSweepRepeat,
+    schedule_dag_retention_sweep,
+};
 
 #[derive(Default)]
 struct Log(Mutex<Vec<String>>);
@@ -37,6 +41,7 @@ fn given_expired_run_when_sweep_prunes_then_reclaimed_count_is_logged() {
     schedule_dag_retention_sweep(
         store,
         DagRetentionSweepOptions {
+            repeat: None,
             schedule: Some(Arc::new(|sweep| sweep())),
             logger: logger.clone(),
         },
@@ -65,6 +70,7 @@ fn given_prune_failure_when_sweep_runs_then_failure_is_warned_without_propagatio
     schedule_dag_retention_sweep(
         store,
         DagRetentionSweepOptions {
+            repeat: None,
             schedule: Some(Arc::new(|sweep| sweep())),
             logger: logger.clone(),
         },
@@ -99,6 +105,7 @@ fn given_injected_scheduler_when_scheduled_then_prune_runs_once_and_reports_recl
     schedule_dag_retention_sweep(
         store,
         DagRetentionSweepOptions {
+            repeat: None,
             schedule: Some(Arc::new(move |sweep| {
                 *scheduler_queue.lock().expect("scheduler mutex") = Some(sweep)
             })),
@@ -154,6 +161,7 @@ fn given_deferred_sweep_when_joined_then_store_directory_is_removable_afterwards
     let sweep = schedule_dag_retention_sweep(
         store,
         DagRetentionSweepOptions {
+            repeat: None,
             schedule: None,
             logger: logger.clone(),
         },
@@ -179,4 +187,69 @@ fn given_deferred_sweep_when_joined_then_store_directory_is_removable_afterwards
             }
         })
         .expect("remove fixture after the sweep settled");
+}
+
+#[test]
+fn given_a_long_lived_runtime_when_the_repeat_fires_then_later_history_is_reclaimed_until_cancelled()
+ {
+    let root = std::env::temp_dir().join(format!(
+        "dag-retention-repeat-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let store = Arc::new(
+        senpi_task::dag::store::create_dag_file_store(
+            &senpi_task::dag::store::DagStoreConfig::new(&root),
+            senpi_task::dag::store::DagStoreOptions::default(),
+        )
+        .expect("create store"),
+    );
+    let old = "2000-01-01T00:00:00.000Z";
+    let seed = |run_id: &str| {
+        store
+            .write_checkpoint(
+                run_id,
+                &serde_json::json!({"schemaVersion":1,"runId":run_id,"parentSessionId":"p","status":"completed","completedAt":old,"updatedAt":old,"nodes":[]}),
+            )
+            .expect("seed terminal run");
+    };
+    seed("expired-now");
+    let logger = Arc::new(Log::default());
+    let sweeps: Arc<Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(Mutex::new(Vec::new()));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let captured = Arc::clone(&sweeps);
+    let cancel_flag = Arc::clone(&cancelled);
+    let sweep = schedule_dag_retention_sweep(
+        Arc::clone(&store),
+        DagRetentionSweepOptions {
+            repeat: Some(Arc::new(move |sweep| {
+                captured.lock().expect("sweeps").push(sweep);
+                let cancel_flag = Arc::clone(&cancel_flag);
+                DagRetentionSweepRepeat {
+                    cancel: Box::new(move || cancel_flag.store(true, Ordering::SeqCst)),
+                    thread: None,
+                }
+            })),
+            schedule: Some(Arc::new(|sweep| sweep())),
+            logger: logger.clone(),
+        },
+    );
+    assert!(!store.paths.run("expired-now").exists());
+    seed("expired-later");
+    let later = sweeps
+        .lock()
+        .expect("sweeps")
+        .first()
+        .cloned()
+        .expect("repeat registered");
+    assert!(store.paths.run("expired-later").exists());
+
+    later();
+
+    assert!(!store.paths.run("expired-later").exists());
+    assert!(!cancelled.load(Ordering::SeqCst));
+    drop(sweep);
+    assert!(cancelled.load(Ordering::SeqCst));
+    let _ = std::fs::remove_dir_all(&root);
 }

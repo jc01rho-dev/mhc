@@ -1511,11 +1511,6 @@ fn given_expired_terminal_artifacts_and_equally_old_live_artifacts_when_retentio
             definition_fingerprint: None,
         })
         .expect("live key");
-    let holder = json!({ "hostPid": 1, "runId": RUN_ID }).to_string();
-    fs::write(store.paths.run_lock(RUN_ID), &holder).expect("run lock");
-    fs::write(store.paths.key_lock("parent-session", "key-run-1"), &holder).expect("key lock");
-    fs::write(store.paths.task_owner_lock(task_id), &holder).expect("task owner lock");
-
     // when
     let pruned = store.prune_expired(Some(now)).expect("prune");
 
@@ -1525,13 +1520,109 @@ fn given_expired_terminal_artifacts_and_equally_old_live_artifacts_when_retentio
     assert!(!store.paths.event(RUN_ID).exists());
     assert!(!store.paths.results.join(RUN_ID).exists());
     assert!(!terminal_key.exists());
-    assert!(!store.paths.run_lock(RUN_ID).exists());
-    assert!(!store.paths.key_lock("parent-session", "key-run-1").exists());
-    assert!(!store.paths.task_owner_lock(task_id).exists());
     assert!(store.paths.run(OTHER_RUN_ID).exists());
     assert!(store.paths.event(OTHER_RUN_ID).exists());
     assert!(store.paths.results.join(OTHER_RUN_ID).exists());
     assert!(live_key.exists());
+}
+
+#[test]
+fn given_expired_run_with_live_lease_or_running_child_when_retention_runs_then_run_is_preserved() {
+    let project = temp_project();
+    let store = retention_store(project.path());
+    let old = "2000-01-01T00:00:00.000Z";
+    store.write_checkpoint(RUN_ID, &json!({"schemaVersion":1,"runId":RUN_ID,"status":"failed","completedAt":old,"updatedAt":old,"leaseHolderPid":std::process::id(),"nodes":[]})).expect("leased run");
+    store.write_checkpoint(OTHER_RUN_ID, &json!({"schemaVersion":1,"runId":OTHER_RUN_ID,"status":"failed","completedAt":old,"updatedAt":old,"nodes":[{"state":"running"}]})).expect("running child");
+    assert!(
+        store
+            .prune_expired(Some(retention_now()))
+            .expect("prune")
+            .is_empty()
+    );
+    assert!(store.paths.run(RUN_ID).exists());
+    assert!(store.paths.run(OTHER_RUN_ID).exists());
+}
+
+#[test]
+fn given_expired_run_under_revival_lock_when_retention_runs_then_its_checkpoint_survives_until_released()
+ {
+    let project = temp_project();
+    let store = retention_store(project.path());
+    let old = "2000-01-01T00:00:00.000Z";
+    store
+        .write_checkpoint(
+            RUN_ID,
+            &json!({"schemaVersion":1,"runId":RUN_ID,"status":"failed","completedAt":old,"updatedAt":old,"nodes":[]}),
+        )
+        .expect("locked run");
+    store
+        .write_checkpoint(
+            OTHER_RUN_ID,
+            &json!({"schemaVersion":1,"runId":OTHER_RUN_ID,"status":"failed","completedAt":old,"updatedAt":old,"nodes":[]}),
+        )
+        .expect("other run");
+
+    let held = store.with_run_lock(RUN_ID, || {
+        assert_eq!(
+            store.prune_expired(Some(retention_now())).expect("prune"),
+            vec![OTHER_RUN_ID.to_string()]
+        );
+        assert!(store.paths.run(RUN_ID).exists());
+    });
+    held.expect("run lock");
+
+    assert_eq!(
+        store.prune_expired(Some(retention_now())).expect("prune"),
+        vec![RUN_ID.to_string()]
+    );
+    assert!(
+        store
+            .prune_expired(Some(retention_now()))
+            .expect("prune")
+            .is_empty()
+    );
+}
+
+#[test]
+fn given_an_undeletable_event_file_when_retention_runs_then_other_runs_are_reclaimed_and_the_failed_one_retries()
+ {
+    let project = temp_project();
+    let store = retention_store(project.path());
+    let old = "2000-01-01T00:00:00.000Z";
+    store
+        .write_checkpoint(
+            RUN_ID,
+            &json!({"schemaVersion":1,"runId":RUN_ID,"status":"failed","completedAt":old,"updatedAt":old,"nodes":[]}),
+        )
+        .expect("blocked run");
+    store
+        .write_checkpoint(
+            OTHER_RUN_ID,
+            &json!({"schemaVersion":1,"runId":OTHER_RUN_ID,"status":"failed","completedAt":old,"updatedAt":old,"nodes":[]}),
+        )
+        .expect("other run");
+    fs::create_dir_all(store.paths.event(RUN_ID)).expect("directory where the event file goes");
+    let failures = std::sync::Mutex::new(Vec::new());
+    let report = |run_id: &str, error: &crate::dag::store::DagStoreError| {
+        failures
+            .lock()
+            .expect("failures")
+            .push((run_id.to_string(), error.to_string()));
+    };
+
+    let pruned = store
+        .prune_expired_reporting(Some(retention_now()), Some(&report))
+        .expect("prune");
+
+    assert_eq!(pruned, vec![OTHER_RUN_ID.to_string()]);
+    assert_eq!(failures.lock().expect("failures").len(), 1);
+    assert_eq!(failures.lock().expect("failures")[0].0, RUN_ID);
+    assert!(store.paths.run(RUN_ID).exists());
+    fs::remove_dir_all(store.paths.event(RUN_ID)).expect("remove blocker");
+    assert_eq!(
+        store.prune_expired(Some(retention_now())).expect("prune"),
+        vec![RUN_ID.to_string()]
+    );
 }
 
 #[test]
