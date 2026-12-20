@@ -91,6 +91,9 @@ static NON_RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| 
         "billing",
         "credits_required",
         "credits are required",
+        // Google per-user quota route (senpi#8485): the monthly allowance all plan models share is
+        // used up until it resets, so neither a retry nor another plan model can serve the request.
+        "Monthly Google AI Ultra plan allowance reached",
     ]);
     patterns.extend(owned(USAGE_LIMIT_EXHAUSTION.markers));
     patterns.push(regex::escape(ANTHROPIC_THIRD_PARTY_BILLING_MARKER));
@@ -100,6 +103,9 @@ static NON_RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| 
         r"tools\.[^ ]*function\.parameters",
         r"tools\.\d+\.function\.parameters",
         "invalid tool schema",
+        // Google per-user quota route (senpi#8485): a model or feature the plan does not include
+        // is refused the same way on every attempt.
+        r"(?:is not|are not) (?:supported|available) on the Google AI Ultra plan",
     ]));
     provider_error_pattern(&patterns)
 });
@@ -1872,6 +1878,28 @@ mod tests {
             ErrorMessageClass::Retryable
         );
         assert!(is_retryable_error_message(&message));
+    }
+
+    #[test]
+    fn google_plan_allowance_and_refusals_are_terminal() {
+        assert_eq!(
+            classify_error_message(
+                "429 Monthly Google AI Ultra plan allowance reached. Use an API key until then."
+            ),
+            ErrorMessageClass::NonRetryable
+        );
+        assert_eq!(
+            classify_error_message(
+                "400 gemini-4-carbon is not available on the Google AI Ultra plan. Choose another model."
+            ),
+            ErrorMessageClass::NonRetryable
+        );
+        assert_eq!(
+            classify_error_message(
+                "400 Search grounding is not supported on the Google AI Ultra plan."
+            ),
+            ErrorMessageClass::NonRetryable
+        );
     }
 
     #[test]

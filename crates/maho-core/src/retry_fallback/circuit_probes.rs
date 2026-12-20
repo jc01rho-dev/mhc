@@ -23,6 +23,7 @@ static QUOTA_EXHAUSTION_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
         "billing",
         "credits_required",
         "credits are required",
+        "Monthly Google AI Ultra plan allowance reached",
     ]
     .map(str::to_owned)
     .to_vec();
