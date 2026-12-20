@@ -108,6 +108,7 @@ pub fn create_gateway_thread_component_with_alerts(
             run.clone(),
         ),
         installed_engine_version: options.installed_engine_version.clone(),
+        on_read_failure: options.log.clone(),
     });
     let notices = Arc::new(super::tools::notice_deps(
         &tool_options,

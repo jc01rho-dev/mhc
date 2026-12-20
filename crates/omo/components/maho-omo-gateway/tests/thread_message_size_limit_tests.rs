@@ -119,6 +119,7 @@ impl World {
             caller_reply_targets: Arc::new(Vec::new),
             caller_reply_senders: Arc::new(Vec::new),
             installed_engine_version: None,
+            on_read_failure: None,
         });
         let remote = Arc::new(RecordingRemote::default());
         let tools = with_remote_thread_tools(

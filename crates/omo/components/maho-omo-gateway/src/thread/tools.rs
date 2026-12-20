@@ -68,6 +68,8 @@ pub struct ThreadToolsOptions {
     /// The newest engine version installed on this device (#15901); absent, or answering `None`, no version is
     /// known and no `engine_outdated` is claimed.
     pub installed_engine_version: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// Receives one diagnostic line per failed local read (upstream `ThreadToolSurfaceOptions.onReadFailure`).
+    pub on_read_failure: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl ThreadToolsOptions {
