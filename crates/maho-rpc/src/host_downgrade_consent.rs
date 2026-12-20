@@ -43,6 +43,11 @@ pub fn grant_downgrade_consent(generation_dir: &Path) -> Option<String> {
 }
 
 /// Whether `nonce` names the fresh consent in `generation_dir`; a matching consent is used up.
+///
+/// The record is CLAIMED before it is read: one atomic rename moves it to a name only this call knows, so of any number
+/// of concurrent admits exactly one holds it and the rest find nothing (senpi#8571 review). Only a holder whose nonce
+/// matches a fresh record uses it up. Any other holder puts it back with a hard link, which fails rather than replace a
+/// consent written meanwhile, so a wrong nonce or a late request never spends the operator's consent.
 pub fn take_downgrade_consent(
     generation_dir: Option<&Path>,
     nonce: Option<&Value>,
@@ -61,20 +66,27 @@ pub fn take_downgrade_consent(
     if !own_record(&file) {
         return false;
     }
-    let record =
-        crate::host_daemon_state::parse_json(std::fs::read_to_string(&file).ok().as_deref());
-    let Some(record) = record else {
+    let claimed = generation_dir.join(format!("{CONSENT_FILE}.claimed-{}", uuid::Uuid::new_v4()));
+    if std::fs::rename(&file, &claimed).is_err() {
         return false;
+    }
+    let record = if own_record(&claimed) {
+        crate::host_daemon_state::parse_json(std::fs::read_to_string(&claimed).ok().as_deref())
+    } else {
+        None
     };
-    if record.get("nonce").and_then(Value::as_str) != Some(nonce) {
-        return false;
+    let age = match &record {
+        Some(record) if record.get("nonce").and_then(Value::as_str) == Some(nonce) => {
+            age_of(record.get("at"), now_ms)
+        }
+        _ => None,
+    };
+    let used = age.is_some_and(|age| age <= CONSENT_MAX_AGE_MS);
+    if !used && record.is_some() {
+        let _ = std::fs::hard_link(&claimed, &file);
     }
-    let age = age_of(record.get("at"), now_ms);
-    if !age.is_some_and(|age| age <= CONSENT_MAX_AGE_MS) {
-        return false;
-    }
-    let _ = std::fs::remove_file(&file);
-    true
+    let _ = std::fs::remove_file(&claimed);
+    used
 }
 
 fn age_of(at: Option<&Value>, now_ms: i64) -> Option<i64> {
