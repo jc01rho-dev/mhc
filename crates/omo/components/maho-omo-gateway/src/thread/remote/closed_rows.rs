@@ -163,6 +163,10 @@ impl RemoteSessionsPort for ClosedRowsPort {
         self.inner.can_wake()
     }
 
+    fn endpoint_keys(&self, device: String) -> BoxFuture<Option<Vec<Value>>> {
+        self.inner.endpoint_keys(device)
+    }
+
     fn endpoint_command(&self, device: String, rpc: Value) -> BoxFuture<RemoteCommandOutcome> {
         self.inner.endpoint_command(device, rpc)
     }
