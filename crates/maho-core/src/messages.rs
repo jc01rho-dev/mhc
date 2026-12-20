@@ -682,6 +682,55 @@ mod tests {
     }
 
     #[test]
+    fn convert_to_llm_leaves_incomplete_text_blocks_without_a_marker_untouched() {
+        for block in [
+            json!({ "type": "text" }),
+            json!({ "type": "text", "text": 42 }),
+            Value::Null,
+        ] {
+            let saved = json!({
+                "role": "assistant",
+                "content": [block],
+                "stopReason": "stop",
+                "timestamp": 1,
+            });
+            let converted = convert_to_llm(&[saved.clone()]);
+            assert_eq!(converted[0], saved);
+        }
+    }
+
+    #[test]
+    fn convert_to_llm_rewrites_only_the_saved_action_among_incomplete_blocks() {
+        let leak = "[Tool Call: read (id: toolu_old)]\nArguments: {\"path\":\"old.txt\"}";
+        let missing = json!({ "type": "text" });
+        let invalid = json!({ "type": "text", "text": 42 });
+        let plain = json!({ "type": "text", "text": "Checking.", "textSignature": "keep" });
+        let call = json!({ "type": "toolCall", "id": "toolu_live", "name": "read", "arguments": { "path": "live.txt" } });
+        let signed =
+            json!({ "type": "text", "text": format!("Checking.\n{leak}"), "textSignature": "old" });
+        let saved = json!({
+            "role": "assistant",
+            "content": [signed.clone(), missing.clone(), invalid.clone(), Value::Null, plain.clone(), call.clone()],
+            "stopReason": "stop",
+            "timestamp": 1,
+        });
+        let converted = convert_to_llm(&[saved.clone()]);
+        let Some(blocks) = converted[0]["content"].as_array() else {
+            panic!("expected content blocks")
+        };
+        assert_eq!(
+            blocks[0],
+            json!({ "type": "text", "text": "Checking.\nThe read call did not run. Proposed input: {\"path\":\"old.txt\"}" })
+        );
+        assert_eq!(blocks[1], missing);
+        assert_eq!(blocks[2], invalid);
+        assert_eq!(blocks[3], Value::Null);
+        assert_eq!(blocks[4], plain);
+        assert_eq!(blocks[5], call);
+        assert_eq!(saved["content"][0], signed);
+    }
+
+    #[test]
     fn convert_to_llm_copies_context_provenance_onto_projected_messages() {
         let provenance = json!({ "origin": "extension" });
         let messages = vec![

@@ -3,8 +3,8 @@
 use crate::google_fixtures;
 
 use google_fixtures::{
-    assistant, context, text, text_model, tool_call, tool_call_with_signature, tool_result,
-    user_text,
+    assistant, context, text, text_model, text_with_signature, tool_call, tool_call_with_signature,
+    tool_result, user_text,
 };
 use maho_ai::api::anthropic_messages::{
     AnthropicMessageParamsOptions, to_anthropic_message_params,
@@ -14,6 +14,7 @@ use maho_ai::api::openai_responses_shared::{
     ConvertResponsesMessagesOptions, convert_responses_messages,
 };
 use maho_ai::types::{Message, Model, StopReason};
+use maho_ai::utils::replay_header::describe_replay_history;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -37,6 +38,49 @@ fn leaked() -> Message {
 
 fn live_call() -> Value {
     json!({ "path": "live.txt" })
+}
+
+#[test]
+fn leaves_history_without_a_replay_marker_untouched() {
+    // The TS cases feed incomplete blocks ({type:"text"} without text, text:42, null);
+    // Rust's typed ContentBlock cannot carry any of them, so the equivalent input is
+    // ordinary text without the marker.
+    let plain = assistant(
+        &fixture_message_model(),
+        vec![
+            text("Checking."),
+            tool_call("toolu_live", "read", live_call()),
+        ],
+        StopReason::Stop,
+    );
+    let Message::Assistant(saved) = &plain else {
+        panic!("expected an assistant message")
+    };
+    let described = describe_replay_history(saved);
+    assert_eq!(&described, saved.as_ref());
+}
+
+#[test]
+fn rewrites_only_the_saved_action_without_changing_the_original_history() {
+    let signed = text_with_signature(LEAK, "old");
+    let plain = text_with_signature("Checking.", "keep");
+    let call = tool_call("toolu_live", "read", live_call());
+    let saved = assistant(
+        &fixture_message_model(),
+        vec![signed, plain.clone(), call.clone()],
+        StopReason::Stop,
+    );
+    let Message::Assistant(saved) = &saved else {
+        panic!("expected an assistant message")
+    };
+    let described = describe_replay_history(saved);
+    assert_eq!(
+        described.content[0],
+        text("The read call did not run. Proposed input: {\"path\":\"old.txt\"}")
+    );
+    assert_eq!(described.content[1], plain);
+    assert_eq!(described.content[2], call);
+    assert_eq!(saved.content[0], text_with_signature(LEAK, "old"));
 }
 
 #[test]
