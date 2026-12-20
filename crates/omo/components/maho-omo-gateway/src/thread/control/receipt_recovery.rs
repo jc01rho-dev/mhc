@@ -20,6 +20,12 @@ pub struct RecoverySlots {
     admitting: HashMap<String, usize>,
 }
 
+impl Default for RecoverySlots {
+    fn default() -> Self {
+        Self::new(RECEIPT_RECOVERY_MAX_KEYS)
+    }
+}
+
 impl RecoverySlots {
     pub fn new(max_keys: usize) -> Self {
         Self {
