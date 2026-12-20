@@ -769,8 +769,10 @@ async fn first_turn_does_not_wait_for_a_slow_server_whose_tools_and_instructions
     let cwd: PathBuf = temp.path().to_path_buf();
     std::fs::write(
         cwd.join("mcp.json"),
+        // upstream races every attach with `deadlineMs: 0`: a long `startupTimeoutMs` must not hold
+        // the attach (and with it the first turn) for the still-connecting server.
         json!({"mcpServers": {"slow": {"type": "http", "url": url, "auth": false,
-            "exposure": "direct", "connectTimeoutMs": 10000}}})
+            "exposure": "direct", "connectTimeoutMs": 10000, "startupTimeoutMs": 60000}}})
         .to_string(),
     )
     .unwrap();
