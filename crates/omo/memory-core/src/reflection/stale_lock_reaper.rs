@@ -713,15 +713,20 @@ fn truthy(value: Option<&Value>) -> bool {
     }
 }
 
-/// Legacy run ids could recur across reservations, including another attempt 1. A failed final can
-/// therefore hide an unfinished ledger from the session scan. Never adopt that final as the new
-/// attempt's result. Only release after the holder, publisher, supervisor and child are all gone
+/// Legacy run ids could recur across reservations, including another attempt 1. An earlier final of
+/// any outcome (failed, timed_out, merged, ...) can therefore hide an unfinished ledger from the
+/// session scan, which skips every run dir holding a terminal record. Never adopt that final as the
+/// new attempt's result. Only release after the holder, publisher, supervisor and child are all gone
 /// (omo #16844).
-fn shadowed_failure(reflection_dir: &Path, run_id: &str, probe: &StaleLockProbe<'_>) -> bool {
+fn shadowed_by_earlier_final(
+    reflection_dir: &Path,
+    run_id: &str,
+    probe: &StaleLockProbe<'_>,
+) -> bool {
     let dir = reflection_dir.join("runs").join(run_id);
     let final_record = evidence_fields(&dir.join("final.json"), probe);
     if final_record.get("runId").and_then(Value::as_str) != Some(run_id)
-        || final_record.get("outcome").and_then(Value::as_str) != Some("failed")
+        || !final_record.get("outcome").is_some_and(Value::is_string)
     {
         return false;
     }
@@ -800,12 +805,12 @@ pub fn decide_stale_reflection_lock(
         ReflectionLockVerdict::None | ReflectionLockVerdict::Live { .. } => StaleLockDecision::None,
         // rule:shadowed-failure
         ReflectionLockVerdict::Dead { run_id }
-            if shadowed_failure(reflection_dir, run_id, probe) =>
+            if shadowed_by_earlier_final(reflection_dir, run_id, probe) =>
         {
             reap_decision(
                 StaleLockReapAction::ReleaseShadowed,
                 run_id,
-                "a prior failure shadows an expired attempt with no live processes",
+                "an earlier run's final record shadows an expired attempt with no live processes",
             )
         }
         // rule:finalize

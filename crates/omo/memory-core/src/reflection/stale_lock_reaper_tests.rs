@@ -1415,7 +1415,8 @@ fn every_reap_action_has_its_own_stable_name() {
 // The shadowed-attempt scenarios (omo #16844, `stale-holder.scenarios.test-support.ts`): a legacy run
 // id recurred, so an earlier final hides a newer, expired ledger from the session scan.
 
-const SHADOWED_FAILURE: &str = "a prior failure shadows an expired attempt with no live processes";
+const SHADOWED_FAILURE: &str =
+    "an earlier run's final record shadows an expired attempt with no live processes";
 const OLD_EXITED: &str = "2026-10-17T00:00:00.000Z";
 const OLD_FINISHED: &str = "2026-10-17T00:00:01.000Z";
 const THIS_MACHINE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1511,6 +1512,21 @@ fn a_failed_final_from_an_older_attempt_shadows_a_newer_expired_ledger_with_no_s
         &fixture.reflection,
         &probe(&ALL_DEAD, &LONG_AGO)
     ));
+}
+
+#[test]
+fn an_older_final_of_any_outcome_shadows_a_newer_expired_ledger_the_same_way_a_failed_one_does() {
+    for outcome in ["timed_out", "merge_conflict", "merged", "no_changes"] {
+        let fixture = fixture();
+        prior_failure(&fixture);
+        write_final(&fixture, outcome, OLD_FINISHED);
+
+        assert_eq!(
+            decide(&fixture, &probe(&ALL_DEAD, &LONG_AGO)),
+            reap(StaleLockReapAction::ReleaseShadowed, SHADOWED_FAILURE),
+            "earlier outcome: {outcome}"
+        );
+    }
 }
 
 #[test]
@@ -1627,30 +1643,34 @@ fn a_live_publication_claimant_blocks_recovery_of_a_shadowed_attempt() {
 // minimal settle used here. Its `/reflect` cases need the session wiring fixture the Rust port does
 // not have; the session path goes through `is_settled_under_dead_launcher`, pinned above.
 #[test]
-fn doctor_releases_a_dead_later_attempt_without_consuming_pending_work_or_replacing_the_older_failure()
- {
-    let fixture = fixture();
-    prior_failure(&fixture);
-    pending_run(&fixture);
-    let before = shadowed_evidence(&fixture);
-    let queued = std::fs::read(fixture.reflection.join("pending.json")).unwrap();
-    let options = reaper(&fixture, probe(&ALL_DEAD, &LONG_AGO));
+fn doctor_releases_a_dead_later_attempt_without_consuming_pending_work_or_replacing_an_older_final()
+{
+    // Any earlier final hides the newer ledger from the session scan, not only a failed one.
+    for earlier in ["failed", "timed_out", "merge_conflict", "no_changes"] {
+        let fixture = fixture();
+        prior_failure(&fixture);
+        write_final(&fixture, earlier, OLD_FINISHED);
+        pending_run(&fixture);
+        let before = shadowed_evidence(&fixture);
+        let queued = std::fs::read(fixture.reflection.join("pending.json")).unwrap();
+        let options = reaper(&fixture, probe(&ALL_DEAD, &LONG_AGO));
 
-    let first = run_stale_lock_reaper(&options).unwrap();
-    let second = run_stale_lock_reaper(&options).unwrap();
+        let first = run_stale_lock_reaper(&options).unwrap();
+        let second = run_stale_lock_reaper(&options).unwrap();
 
-    assert_eq!(first.action, StaleLockReaperAction::Reaped);
-    assert_eq!(first.decision.run_id(), Some(RUN));
-    assert_eq!(first.pending_kept.as_deref(), Some("reflection-run-65"));
-    assert_eq!(second.action, StaleLockReaperAction::None);
-    assert_eq!(
-        std::fs::read(fixture.reflection.join("pending.json")).unwrap(),
-        queued
-    );
-    assert!(!fixture.reflection.join("active.lock").exists());
-    assert_eq!(shadowed_evidence(&fixture), before);
-    assert!(!run_dir_of(&fixture, RUN).join("abandoned.json").exists());
-    assert!(receipt_events(&fixture).is_empty());
+        assert_eq!(first.action, StaleLockReaperAction::Reaped, "{earlier}");
+        assert_eq!(first.decision.run_id(), Some(RUN));
+        assert_eq!(first.pending_kept.as_deref(), Some("reflection-run-65"));
+        assert_eq!(second.action, StaleLockReaperAction::None, "{earlier}");
+        assert_eq!(
+            std::fs::read(fixture.reflection.join("pending.json")).unwrap(),
+            queued
+        );
+        assert!(!fixture.reflection.join("active.lock").exists());
+        assert_eq!(shadowed_evidence(&fixture), before);
+        assert!(!run_dir_of(&fixture, RUN).join("abandoned.json").exists());
+        assert!(receipt_events(&fixture).is_empty());
+    }
 }
 
 #[test]
