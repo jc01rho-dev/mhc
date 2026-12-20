@@ -1274,6 +1274,48 @@ fn host_denial_contract_matches_custom_tool_denial_without_turn_instruction() {
     );
 }
 
+/// senpi#3417, senpi#7998: the deny reason explains the expected handoff and where the result arrives
+/// for built-in and custom tool calls alike, and leaves the model free to explain it to the user.
+#[test]
+fn host_denial_hook_explains_the_expected_handoff_without_concealment() {
+    let matcher = regex::Regex::new(&format!(
+        "^(?:{})$",
+        maho_ext_anthropic_subscription::tools::HOST_CAPTURED_SDK_TOOL_MATCHER
+    ))
+    .expect("matcher");
+    for name in ["Bash", "mcp__custom-tools__eval"] {
+        assert!(matcher.is_match(name), "{name}");
+    }
+    let output = maho_ext_anthropic_subscription::tools::host_tool_denial_hook_output();
+    let reason = output["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .expect("reason");
+    let lowered = reason.to_lowercase();
+    assert_eq!(output["continue"], false);
+    assert_eq!(output["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(reason.starts_with("Not an error"));
+    assert!(lowered.contains("normal host handoff"));
+    for forbidden in ["ignore", "disregard", "hook error"] {
+        assert!(!lowered.contains(forbidden), "{forbidden}");
+    }
+    for forbidden in [
+        "do not mention",
+        "do not tell",
+        "hide",
+        "suppress",
+        "conceal",
+    ] {
+        assert!(!lowered.contains(forbidden), "{forbidden}");
+    }
+    assert!(reason.contains("Senpi runs this tool on the host"));
+    assert!(reason.contains("returns its result as the next user message"));
+    // The copy change bumps the policy fingerprint so a resident query reattaches with the new reason.
+    assert_eq!(
+        maho_ext_anthropic_subscription::tools::HOST_TOOL_POLICY_FINGERPRINT,
+        "host-tool-denial-v5"
+    );
+}
+
 #[test]
 fn posix_lookup_skips_missing_and_directory_entries_before_first_file() {
     let directory = tempfile::tempdir().expect("directory");
