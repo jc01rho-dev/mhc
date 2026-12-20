@@ -1247,6 +1247,7 @@ impl Agent {
                     content: UserContent::Blocks(content),
                     timestamp: now_ms(),
                     client_message_id: None,
+                    details: None,
                 }))]
             }
         }

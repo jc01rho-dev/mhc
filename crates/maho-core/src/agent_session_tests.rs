@@ -2461,6 +2461,7 @@ async fn session_context_entry_ids_stamp_projected_messages_only() {
             client_message_id: None,
             content: maho_ai::types::UserContent::Text("live".into()),
             timestamp: 1,
+            details: None,
         },
     )));
     assert_eq!(
@@ -6462,6 +6463,46 @@ async fn extension_user_message_text_blocks_are_separated_by_newlines() {
     assert_eq!(text, "first\nsecond");
 }
 
+#[tokio::test]
+async fn extension_user_message_details_are_delivered_on_the_user_message() {
+    use maho_ext_api::ExtensionActions;
+    let session = test_session();
+    let provider =
+        maho_ai::providers::faux::faux_provider(Default::default()).expect("valid faux provider");
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::Agent(maho_agent::types::AgentEvent::MessageStart {
+            message, ..
+        }) = event
+            && message.role() == "user"
+            && let Some(maho_ai::types::Message::User(user)) = message.try_as_llm()
+        {
+            let _ = sender.send(user.details.clone());
+        }
+    }));
+    let details = serde_json::json!({"origin": "ask-user-answer", "requestId": "req-1"});
+    SessionExtensionActions(Arc::downgrade(&session.inner))
+        .send_user_message(
+            maho_ext_api::UserMessageContent::Text("engine answer".into()),
+            maho_ext_api::SendUserMessageOptions {
+                deliver_as: Some(maho_ext_api::StreamingBehavior::FollowUp),
+                details: Some(details.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("bounded delivery")
+        .expect("delivered message");
+    assert_eq!(delivered, Some(details));
+}
+
 #[test]
 fn extension_append_entry_publishes_saved_entry_without_changing_messages() {
     use maho_ext_api::ExtensionActions;
@@ -8833,6 +8874,7 @@ fn message_fingerprint_formats_correctly() {
         client_message_id: None,
         content: maho_ai::types::UserContent::Text("hello".to_owned()),
         timestamp: 0,
+        details: None,
     }));
     assert_eq!(
         message_fingerprint(Some(&msg)),
@@ -18381,6 +18423,7 @@ fn a_session_without_compact_updates_mints_no_recovery_carrier() {
         client_message_id: None,
         content: maho_ai::types::UserContent::Text("hi".into()),
         timestamp: 1,
+        details: None,
     }));
     assert!(
         session
@@ -23254,6 +23297,32 @@ async fn a_queued_prompt_keeps_its_client_message_id() {
     );
 }
 
+#[tokio::test]
+async fn a_queued_prompt_keeps_its_details() {
+    // senpi#3888: the metadata stamped on a queued user message (an ask-user answer's origin) has to survive
+    // queueing, both on the queue record's message and through the paths that later hand it out.
+    let session = test_session();
+    let details = serde_json::json!({"origin": "ask-user-answer", "requestId": "q-1"});
+    session.queue_expanded_input(
+        "hello".to_string(),
+        None,
+        StreamingBehavior::FollowUp,
+        None,
+        Some(InputSource::Interactive),
+        Some("sl:C1:1.2".to_string()),
+        Some(details.clone()),
+        false,
+    );
+    let queued = session.state().queued_messages.clone();
+    assert_eq!(queued.len(), 1, "the prompt is queued");
+    match queued[0].1.try_as_llm() {
+        Some(maho_ai::types::Message::User(user)) => {
+            assert_eq!(user.details, Some(details))
+        }
+        other => panic!("expected a user message, got {other:?}"),
+    }
+}
+
 /// senpi#4064 (ledger row 110): when queued image-only inputs arrive out of order, the delivered one leaves by
 /// identity, not by the first empty text. The state-level twin of
 /// test/suite/regressions/issue-3588-multi-block-queued-input-leaves-queue.test.ts.
@@ -28057,6 +28126,7 @@ async fn a_filled_secret_in_the_transcript_is_masked_in_the_next_request_context
         content: maho_ai::types::UserContent::Text(format!("code {value}")),
         timestamp: 0,
         client_message_id: None,
+        details: None,
     }));
     session.agent.set_messages(vec![message]);
     // The gate the request path runs: installed with the runner, masked for the provider copy.
@@ -28086,6 +28156,7 @@ fn the_request_scrub_leaves_an_unfilled_session_untouched() {
         content: maho_ai::types::UserContent::Text("plain text".into()),
         timestamp: 0,
         client_message_id: None,
+        details: None,
     }));
     let scrubbed = session.secret_scrub_messages(vec![message]);
     let AgentMessage::Llm(maho_ai::types::Message::User(user)) = &scrubbed[0] else {

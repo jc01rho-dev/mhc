@@ -132,12 +132,14 @@ fn build_params_caps_replayed_cache_markers_at_four() -> anyhow::Result<()> {
                 content: UserContent::Text("upload".into()),
                 timestamp: 1,
                 client_message_id: None,
+                details: None,
             }),
             Message::Assistant(Arc::new(assistant)),
             Message::User(crate::types::UserMessage {
                 content: UserContent::Text("continue".into()),
                 timestamp: 2,
                 client_message_id: None,
+                details: None,
             }),
         ],
         ..Context::default()
