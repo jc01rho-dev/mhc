@@ -126,6 +126,8 @@ pub mod tier_b;
 pub mod tool_hook_targets;
 #[path = "transport.rs"]
 pub mod transport;
+#[path = "worker_host_sharing.rs"]
+pub mod worker_host_sharing;
 #[path = "wrap.rs"]
 pub mod wrap;
 

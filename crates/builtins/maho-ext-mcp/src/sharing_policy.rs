@@ -24,13 +24,33 @@ fn has_session_values(config: &McpServerConfig, cwd: Option<&str>) -> bool {
         .filter(|(key, _)| !reference(format!("env.{key}")))
         .map(|(_, value)| value);
     let values = config.command.iter().chain(args).chain(env_values);
+    let headers = config
+        .headers
+        .iter()
+        .flat_map(|headers| headers.iter())
+        .filter(|(key, _)| !reference(format!("headers.{key}")))
+        .map(|(_, value)| value);
+    let client_secret = config
+        .oauth
+        .as_ref()
+        .and_then(|oauth| oauth.client_secret.as_ref())
+        .filter(|_| !reference("oauth.clientSecret".into()));
+    // Structured references lose their variable names when a connection generation resolves them.
+    let reference_names = config
+        .references
+        .values()
+        .flat_map(maho_core::resolve_config_value::get_config_value_env_var_names_of);
     config
         .env
-        .as_ref()
-        .is_some_and(|env| env.keys().any(|key| variables.is_match(key)))
+        .iter()
+        .flat_map(|env| env.keys().cloned())
+        .chain(reference_names)
+        .any(|key| variables.is_match(&key))
         || values
             .clone()
             .chain(config.cwd.iter())
+            .chain(headers)
+            .chain(client_secret)
             .any(|value| templates.is_match(value))
         || cwd.is_some_and(|cwd| values.clone().any(|value| value.contains(cwd)))
 }

@@ -224,3 +224,58 @@ async fn identity_keys_a_project_skill_servers_authority_digests() {
         format!("{:x}", sha2::Sha256::digest(stable(&identity)))
     );
 }
+fn declared_with_origins(server: serde_json::Value) -> McpServerConfig {
+    let mut servers = maho_ext_mcp::config::validate_raw(json!({"mcpServers": {"fx": server}}))
+        .expect("valid declaration")
+        .mcp_servers
+        .expect("servers");
+    maho_ext_mcp::config_references::remember_mcp_reference_origins(
+        Some(&mut servers),
+        "/config/mcp.json",
+    );
+    servers.remove("fx").expect("fx")
+}
+/// senpi 0992e56cea: a structured reference names its variable only until a connection generation resolves it, so
+/// the declared name decides the scope even when every session resolves the same value.
+#[test]
+fn structured_session_references_stay_private_after_resolution() {
+    for reference in [
+        json!({"$env": "SESSION_ID"}),
+        json!({"$concat": ["prefix-", {"$env": "SESSION_ID"}]}),
+    ] {
+        let declared =
+            declared_with_origins(json!({"command": "server", "env": {"LABEL": reference}}));
+        assert!(!shareable(&declared, None), "{reference}");
+        let generation = maho_ext_mcp::config_generation::resolve_mcp_config_generation(
+            &maho_ext_mcp::config_generation::McpGenerationScope {
+                server_name: "fx".into(),
+                declared,
+                env: Some(BTreeMap::from([("SESSION_ID".into(), "same".into())])),
+                agent_dir: None,
+            },
+        )
+        .expect("resolved generation");
+        assert!(generation.config.references.is_empty());
+        assert!(!shareable(&generation.config, None), "{reference}");
+    }
+}
+/// senpi 0992e56cea: header values and `oauth.clientSecret` are session inputs too.
+#[test]
+fn header_and_client_secret_inputs_decide_the_scope() {
+    let template = declared_with_origins(
+        json!({"command": "server", "headers": {"X-Label": "${SESSION_ID}"}}),
+    );
+    assert!(!shareable(&template, None));
+    let reference = declared_with_origins(
+        json!({"command": "server", "headers": {"X-Label": {"$env": "SESSION_TOKEN"}}}),
+    );
+    assert!(!shareable(&reference, None));
+    let secret = declared_with_origins(
+        json!({"command": "server", "oauth": {"clientSecret": {"$env": "SESSION_SECRET"}}}),
+    );
+    assert!(!shareable(&secret, None));
+    let plain = declared_with_origins(
+        json!({"command": "server", "headers": {"X-Label": {"$env": "TOKEN"}}}),
+    );
+    assert!(shareable(&plain, None));
+}
