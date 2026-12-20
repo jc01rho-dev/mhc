@@ -385,7 +385,9 @@ pub fn register_mcp_lifecycle_with_tool_search(
         }),
     );
     // Prompt preparation reuses the in-flight attach, then reads skill declarations on real
-    // turns (never previews) before composing the known MCP instructions.
+    // turns (never previews) before composing the known MCP instructions. Like upstream, it does
+    // not wait for connects the startup race backgrounded: their deferred registration publishes
+    // the tools for the next provider request and their instructions join the next turn's prompt.
     let before = service.clone();
     let before_events = publish_events.clone();
     let before_reveal = skill_reveal.clone();
@@ -399,16 +401,9 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 let ExtensionEvent::BeforeAgentStart(event) = event else {
                     return Ok(EventResult::None);
                 };
-                // PERF-DIVERGENCE(senpi mcp index.ts): upstream awaits `whenAttachSettled` lock-free; this port held the service Mutex across the wait. Now the guard is dropped before awaiting. Output is identical.
-                let (deferred, deferred_reg) = {
-                    let service = service.lock().await;
-                    (service.deferred_attach(), service.deferred_registration())
-                };
-                let timeout = std::time::Duration::from_millis(
-                    crate::startup_race::MCP_ATTACH_SETTLE_TIMEOUT_MS,
-                );
-                deferred.wait(timeout).await;
-                deferred_reg.wait(timeout).await;
+                // Like upstream, prompt preparation does not wait for connects the startup race
+                // backgrounded: their deferred registration publishes the tools for the next provider
+                // request and their instructions join the next turn's prompt.
                 let mut service = service.lock().await;
                 if !event.preview && !event.system_prompt_options.skills.is_empty() {
                     let skills = event
