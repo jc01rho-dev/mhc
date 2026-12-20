@@ -67,14 +67,22 @@ pub async fn admit_and_record_goal_continuation(
                     stop_recorded: false,
                 });
             }
-            let (current, stop_recorded) = crate::store::record_goal_continuation_stopped(
-                reference,
-                goal,
-                now.saturating_mul(1000),
-                blocked_reason_for_continuation_guard(reason),
-            )
-            .await
-            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+            let detail = crate::types::GoalContinuationStoppedDetail {
+                reason: deny_reason_name(reason).to_owned(),
+                consecutive_continuations: input.consecutive_continuations,
+                unattended_continuations: goal.unattended_continuations.unwrap_or(0),
+                no_progress_continuations: goal.no_progress_continuations.unwrap_or(0),
+            };
+            let (current, stop_recorded) =
+                crate::store::record_goal_continuation_stopped_with_detail(
+                    reference,
+                    goal,
+                    now.saturating_mul(1000),
+                    blocked_reason_for_continuation_guard(reason),
+                    Some(detail),
+                )
+                .await
+                .map_err(|error| ExtensionFailure::new(error.to_string()))?;
             Ok(GoalContinuationAdmission {
                 goal: current,
                 verdict,

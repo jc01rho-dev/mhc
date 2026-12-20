@@ -179,8 +179,18 @@ pub fn did_agent_end_cleanly(messages: &[maho_agent::types::AgentMessage]) -> bo
         );
     !messages[index + 1..].iter().filter_map(maho_agent::types::AgentMessage::as_tool_result).any(|result| result.is_error && result.content.iter().any(|content| matches!(content, maho_ai::types::ContentBlock::Text(text) if aborted.is_match(&text.text))))
 }
+/// True when the persisted continuation stop specifically paused an unanswered question (#5160).
+pub fn is_awaiting_input_stop(goal: &Goal) -> bool {
+    goal.continuation_stopped_detail
+        .as_ref()
+        .is_some_and(|detail| detail.reason == "awaiting-input")
+}
 pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalContinuationVerdict {
     use GoalContinuationVerdict::Deny;
+    // A reloaded monitor starts with fresh counters. The saved stop lasts until input or an explicit resume (#5160).
+    if input.goal.is_some_and(is_awaiting_input_stop) {
+        return Deny(DenyReason::NotEligible);
+    }
     let active = input.goal.is_some_and(|g| g.status == GoalStatus::Active);
     if active && input.last_turn_stuck_on_context_overflow {
         return Deny(DenyReason::ContextOverflow);
@@ -466,6 +476,7 @@ mod tests {
             no_progress_continuations: None,
             last_continuation_signature: None,
             continuation_stopped_at: None,
+            continuation_stopped_detail: None,
             created_at: 1,
             updated_at: 1,
             last_started_at: None,
@@ -516,6 +527,36 @@ mod tests {
             evaluate_goal_continuation(&input),
             GoalContinuationVerdict::Deny(DenyReason::Idle)
         );
+    }
+    /// senpi d43c3359ac (#5160): an awaiting-input stop stays ineligible on every path until the user resumes.
+    #[test]
+    fn keeps_an_awaiting_input_stop_ineligible_until_the_user_resumes() {
+        let paused = Goal {
+            continuation_stopped_at: Some(123),
+            continuation_stopped_detail: Some(crate::types::GoalContinuationStoppedDetail {
+                reason: "awaiting-input".into(),
+                consecutive_continuations: 2,
+                unattended_continuations: 0,
+                no_progress_continuations: 0,
+            }),
+            ..goal()
+        };
+        for path in [
+            GoalContinuationPath::Immediate,
+            GoalContinuationPath::UserGrace,
+            GoalContinuationPath::MonitorDelayed,
+            GoalContinuationPath::SessionStart,
+            GoalContinuationPath::ProviderRecovery,
+            GoalContinuationPath::SystemRecovery,
+        ] {
+            let mut input = input(&paused);
+            input.path = path;
+            assert_eq!(
+                evaluate_goal_continuation(&input),
+                GoalContinuationVerdict::Deny(DenyReason::NotEligible),
+                "{path:?}"
+            );
+        }
     }
     /// senpi a451f43b48 (#5160): a goal parked on a still-pending question gets two monitor-delayed wakes at
     /// the question's idle deadline, and the third pauses it instead of waking the model again; no other path

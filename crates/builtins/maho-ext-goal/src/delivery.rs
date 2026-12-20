@@ -634,6 +634,8 @@ impl GoalDelivery {
                             &self.queue_callback(),
                         )
                         .await?
+                        && (start.reason != maho_ext_api::SessionReason::Reload
+                            || goal.continuation_stopped_at.is_none())
                     {
                         let active = self
                             .runtime
@@ -2701,6 +2703,31 @@ mod tests {
             }
         }
 
+        /// senpi d43c3359ac (#5160): reload must leave a goal with a persisted continuation stop parked.
+        #[tokio::test(start_paused = true)]
+        async fn reload_keeps_a_stopped_goal_parked() {
+            let harness = Reopen::start(Vec::new(), false, None).await;
+            let mut stored = harness.goal();
+            stored.continuation_stopped_at = Some(123);
+            stored.continuation_stopped_detail =
+                Some(crate::types::GoalContinuationStoppedDetail {
+                    reason: "awaiting-input".into(),
+                    consecutive_continuations: 2,
+                    unattended_continuations: 0,
+                    no_progress_continuations: 0,
+                });
+            crate::store::write_goal(&harness.reference, Some(&stored))
+                .await
+                .unwrap();
+            harness.reopen(SessionReason::Reload).await;
+            assert!(
+                harness.sent().is_empty(),
+                "reload must not re-engage a stopped goal"
+            );
+            assert_eq!(harness.goal(), stored);
+            harness.finish().await;
+        }
+
         #[tokio::test(start_paused = true)]
         async fn reopen_admits_a_refused_wake_despite_stored_counters() {
             for counters in [(Some(8), None), (None, Some(60))] {
@@ -3599,6 +3626,13 @@ mod tests {
             let paused = harness.goal();
             assert_eq!(paused.status, GoalStatus::Active);
             assert!(paused.continuation_stopped_at.is_some());
+            assert_eq!(
+                paused
+                    .continuation_stopped_detail
+                    .as_ref()
+                    .map(|detail| detail.reason.as_str()),
+                Some("awaiting-input")
+            );
             assert_eq!(paused.blocked_reason, None);
             let tripped = harness.tripped.lock().unwrap().clone();
             assert_eq!(tripped.len(), 1);
@@ -3629,6 +3663,69 @@ mod tests {
                 "{:?}",
                 harness.notices()
             );
+            harness.finish().await;
+        }
+
+        /// senpi d43c3359ac (3007): an old monitor snapshot held across an awaiting-input stop must send nothing.
+        #[tokio::test]
+        async fn rejects_an_old_monitor_wake_after_a_question_has_paused_the_stored_goal() {
+            let harness = Harness::start().await;
+            harness
+                .wait_on_pending_question(ASK_USER_WAIT_WAKE_LIMIT)
+                .await;
+            let stale_active = harness.goal();
+            harness.fire_armed_wait().await;
+            let paused = harness.goal();
+            assert_eq!(
+                paused
+                    .continuation_stopped_detail
+                    .as_ref()
+                    .map(|detail| detail.reason.as_str()),
+                Some("awaiting-input")
+            );
+
+            let stale_input = crate::continuation::GoalContinuationInput {
+                goal: Some(&stale_active),
+                is_idle: true,
+                has_pending_messages: false,
+                path: crate::continuation::GoalContinuationPath::MonitorDelayed,
+                last_stop_reason: Some(StopReason::Stop),
+                last_turn_was_malformed_tool_use: false,
+                consecutive_continuations: stale_active.consecutive_continuations.unwrap_or(0),
+                last_continuation_signature: stale_active.last_continuation_signature.as_deref(),
+                current_signature: Some("stale-wake-signature"),
+                consecutive_length_recoveries: 0,
+                recent_normalized_output_hashes: &[],
+                idle_reply_streak: 0,
+                ask_user_wait_wakes: 0,
+                toolless_continuation_streak: 0,
+                continuation_pending: false,
+                last_turn_stuck_on_context_overflow: false,
+                limit_wait: false,
+            };
+            let recorded = crate::lifecycle_helpers::admit_and_queue_goal_continuation(
+                &harness.owner.api,
+                &harness.reference,
+                &stale_input,
+                10,
+                || {},
+                |_| "stale".into(),
+            )
+            .await
+            .unwrap();
+            assert!(recorded.is_none());
+            harness
+                .owner
+                .queue_limit_wait(
+                    &harness.context,
+                    &stale_active,
+                    crate::continuation::GoalContinuationPath::MonitorDelayed,
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(harness.sent(), ASK_USER_WAIT_WAKE_LIMIT);
+            assert_eq!(harness.goal(), paused);
             harness.finish().await;
         }
 

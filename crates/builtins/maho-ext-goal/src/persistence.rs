@@ -174,6 +174,50 @@ pub fn parse_goal_file(raw: &str, legacy: bool) -> Result<GoalFile, GoalError> {
     if fields.get("continuationStoppedAt").is_none_or(|v| !safe(v)) {
         fields.remove("continuationStoppedAt");
     }
+    if let Some(detail) = fields.get_mut("continuationStoppedDetail") {
+        let valid = detail.as_object_mut().is_some_and(|object| {
+            let reason_ok = object
+                .get("reason")
+                .and_then(Value::as_str)
+                .is_some_and(|reason| {
+                    matches!(
+                        reason,
+                        "stale"
+                            | "cap"
+                            | "no-progress"
+                            | "repetition"
+                            | "idle"
+                            | "awaiting-input"
+                            | "length-exhausted"
+                            | "context-overflow"
+                    )
+                });
+            let counts_ok = [
+                "consecutiveContinuations",
+                "unattendedContinuations",
+                "noProgressContinuations",
+            ]
+            .iter()
+            .all(|key| object.get(*key).is_some_and(safe));
+            if reason_ok && counts_ok {
+                for key in [
+                    "consecutiveContinuations",
+                    "unattendedContinuations",
+                    "noProgressContinuations",
+                ] {
+                    if let Some(number) = object.get(key).and_then(Value::as_f64) {
+                        object.insert(key.into(), Value::from(number as u64));
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        });
+        if !valid {
+            fields.remove("continuationStoppedDetail");
+        }
+    }
     for key in [
         "tokensUsed",
         "createdAt",
@@ -901,6 +945,43 @@ mod tests {
             .unwrap();
         assert_eq!(result.consecutive_continuations, None);
         assert_eq!(result.last_continuation_signature, None);
+    }
+    #[test]
+    fn continuation_stopped_detail_roundtrips_and_invalid_detail_is_sanitized() {
+        let mut valid: Value = serde_json::from_str(&raw()).unwrap();
+        valid["goal"]["continuationStoppedAt"] = serde_json::json!(123.0);
+        valid["goal"]["continuationStoppedDetail"] = serde_json::json!({
+            "reason": "awaiting-input",
+            "consecutiveContinuations": 2.0,
+            "unattendedContinuations": 0.0,
+            "noProgressContinuations": 0.0
+        });
+        let parsed = parse_goal_file(&valid.to_string(), false)
+            .unwrap()
+            .goal
+            .unwrap();
+        assert_eq!(
+            parsed.continuation_stopped_detail,
+            Some(crate::types::GoalContinuationStoppedDetail {
+                reason: "awaiting-input".into(),
+                consecutive_continuations: 2,
+                unattended_continuations: 0,
+                no_progress_continuations: 0,
+            })
+        );
+
+        let mut invalid: Value = serde_json::from_str(&raw()).unwrap();
+        invalid["goal"]["continuationStoppedDetail"] = serde_json::json!({
+            "reason": "unknown",
+            "consecutiveContinuations": -1,
+            "unattendedContinuations": 0,
+            "noProgressContinuations": 0
+        });
+        let sanitized = parse_goal_file(&invalid.to_string(), false)
+            .unwrap()
+            .goal
+            .unwrap();
+        assert_eq!(sanitized.continuation_stopped_detail, None);
     }
     #[test]
     fn legacy_budget_status_resumes_without_budget() {
