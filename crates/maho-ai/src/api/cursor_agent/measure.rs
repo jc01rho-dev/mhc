@@ -8,7 +8,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::cursor::composer_prompt::{CURSOR_COMPOSER_PROMPT, is_cursor_composer_model};
+use crate::cursor::composer_prompt::CURSOR_MCP_PROVIDER_IDENTIFIER;
 use crate::types::{AssistantMessage, ContentBlock, Message, ToolCall, ToolResultMessage};
 
 use super::r#gen::agent_pb::{
@@ -215,28 +215,6 @@ fn find_last_user_message_index(messages: &[Message]) -> Option<usize> {
         .rposition(|message| matches!(message, Message::User(_)))
 }
 
-pub fn build_cursor_system_prompt_jsons(
-    system_prompt: Option<&str>,
-    model_id: Option<&str>,
-) -> Vec<String> {
-    let trimmed = system_prompt
-        .map(str::trim)
-        .filter(|prompt| !prompt.is_empty());
-    let host = vec![match trimmed {
-        Some(prompt) => json!({ "role": "system", "content": prompt }).to_string(),
-        None => json!({ "role": "system", "content": "You are a helpful assistant." }).to_string(),
-    }];
-    match model_id {
-        Some(model_id) if is_cursor_composer_model(model_id) => {
-            let mut result =
-                vec![json!({ "role": "system", "content": CURSOR_COMPOSER_PROMPT }).to_string()];
-            result.extend(host);
-            result
-        }
-        _ => host,
-    }
-}
-
 fn build_root_prompt_messages_json(
     messages: &[Message],
     system_prompt_ids: &[Vec<u8>],
@@ -403,7 +381,7 @@ fn create_cursor_tool_call_step(
                 .map(|(k, v)| (k, v.into()))
                 .collect(),
             tool_call_id: tool_call.id.clone(),
-            provider_identifier: "pi-agent".to_owned(),
+            provider_identifier: CURSOR_MCP_PROVIDER_IDENTIFIER.to_owned(),
             tool_name: tool_call.name.clone(),
             ..McpArgs::default()
         }),
