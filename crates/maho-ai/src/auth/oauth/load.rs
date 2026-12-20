@@ -1,5 +1,6 @@
 //! Port of senpi packages/ai/src/auth/oauth/load.ts.
 
+use crate::auth::oauth::google_per_user_quota::GooglePerUserQuotaOAuthOptions;
 use crate::auth::types::OAuthAuth;
 use std::future::Future;
 use std::pin::Pin;
@@ -15,6 +16,8 @@ pub struct RadiusOAuthOptions {
 }
 
 pub type RadiusFlowLoader = Arc<dyn Fn(RadiusOAuthOptions) -> FlowFuture + Send + Sync>;
+pub type GooglePerUserQuotaFlowLoader =
+    Arc<dyn Fn(GooglePerUserQuotaOAuthOptions) -> FlowFuture + Send + Sync>;
 
 #[derive(Clone)]
 pub struct OAuthFlowLoaders {
@@ -28,6 +31,7 @@ pub struct OAuthFlowLoaders {
     pub cursor: FlowLoader,
     pub devin: FlowLoader,
     pub radius: RadiusFlowLoader,
+    pub google_per_user_quota: GooglePerUserQuotaFlowLoader,
 }
 
 static BUNDLED_LOADERS: Mutex<Option<OAuthFlowLoaders>> = Mutex::new(None);
@@ -53,6 +57,14 @@ fn bundled_radius_loader() -> Option<RadiusFlowLoader> {
         .unwrap_or_else(|p| p.into_inner())
         .as_ref()
         .map(|loaders| loaders.radius.clone())
+}
+
+fn bundled_google_per_user_quota_loader() -> Option<GooglePerUserQuotaFlowLoader> {
+    BUNDLED_LOADERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map(|loaders| loaders.google_per_user_quota.clone())
 }
 
 pub async fn load_chatgpt_subscription_oauth() -> anyhow::Result<Arc<dyn OAuthAuth>> {
@@ -127,6 +139,16 @@ pub async fn load_radius_oauth(options: RadiusOAuthOptions) -> anyhow::Result<Ar
         &options.gateway,
         crate::auth::oauth::transport::default_transport(),
     )))
+}
+
+/// Google per-user quota sign-in for the host app's own client; senpi ships none (senpi#8485).
+pub async fn load_google_per_user_quota_oauth(
+    options: GooglePerUserQuotaOAuthOptions,
+) -> anyhow::Result<Arc<dyn OAuthAuth>> {
+    if let Some(loader) = bundled_google_per_user_quota_loader() {
+        return loader(options).await;
+    }
+    Ok(crate::auth::oauth::google_per_user_quota::create_google_per_user_quota_oauth(options))
 }
 
 pub const BUILTIN_OAUTH_PROVIDERS: [(&str, &str); 10] = [
@@ -224,6 +246,9 @@ mod tests {
                 Box::pin(async move {
                     Ok(Arc::new(NamedOAuth(options.name.leak())) as Arc<dyn OAuthAuth>)
                 })
+            }),
+            google_per_user_quota: Arc::new(move |_options| {
+                Box::pin(async move { Ok(Arc::new(NamedOAuth(prefix)) as Arc<dyn OAuthAuth>) })
             }),
         }
     }

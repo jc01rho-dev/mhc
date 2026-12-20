@@ -27,6 +27,14 @@ pub fn register_bun_oauth_flows() {
             })
         }),
         devin: flow(crate::auth::oauth::devin::devin_oauth),
+        google_per_user_quota: Arc::new(
+            |options: crate::auth::oauth::google_per_user_quota::GooglePerUserQuotaOAuthOptions|
+             -> crate::auth::oauth::load::FlowFuture {
+                Box::pin(async move {
+                    Ok(crate::auth::oauth::google_per_user_quota::create_google_per_user_quota_oauth(options))
+                })
+            },
+        ),
         radius: Arc::new(|options: RadiusOAuthOptions| {
             Box::pin(async move {
                 Ok(Arc::new(crate::auth::oauth::radius::create_radius_oauth(
