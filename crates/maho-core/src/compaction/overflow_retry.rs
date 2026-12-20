@@ -399,7 +399,7 @@ mod tests {
     fn non_wire_details_do_not_pay_the_cjk_surcharge() {
         let base = json!({"role":"user","content":"\u{d55c}\u{ae00}","timestamp":0});
         let with_details = json!({"role":"user","content":"한글","details":{"note":"\u{6f22}\u{5b57}"},"timestamp":0});
-        assert_eq!(estimate_total_tokens(&[base.clone()]), 2);
+        assert_eq!(estimate_total_tokens(std::slice::from_ref(&base)), 2);
         assert_eq!(
             estimate_total_tokens(std::slice::from_ref(&with_details)),
             2

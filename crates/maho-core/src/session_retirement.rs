@@ -2022,8 +2022,7 @@ mod tests {
             .await
             .unwrap()
             .expect("first admission");
-        let middle = open_with_host(dir, id, false, &host);
-        tokio::pin!(middle);
+        let mut middle = Box::pin(open_with_host(dir, id, false, &host));
         let last = open_with_host(dir, id, false, &host);
         tokio::pin!(last);
         assert!(poll_once(middle.as_mut()).is_pending());

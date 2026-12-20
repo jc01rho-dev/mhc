@@ -4850,8 +4850,7 @@ mod tests {
             }));
         });
         let err = SessionManager::open(&path.to_string_lossy(), Some(&dir), None, None)
-            .err()
-            .expect("migration must refuse changed source");
+            .expect_err("migration must refuse changed source");
         assert!(err.to_lowercase().contains("changed"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), replacement);
         let entries: Vec<String> = std::fs::read_dir(tmp.path())
