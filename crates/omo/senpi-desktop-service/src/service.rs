@@ -272,6 +272,16 @@ impl DesktopService {
             .await
     }
 
+    /// Whether the last stop-path status the engine reported is suspended. Reads host memory only,
+    /// so it never starts an engine; the latch outlives `close` and engine death.
+    pub fn latched_stop(&self) -> bool {
+        self.last_stop_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|status| status.suspended)
+    }
+
     pub async fn close(&self) -> Result<(), DesktopError> {
         let _guard = self.lifecycle.lock().await;
         *self.desired.write().await = None;
@@ -449,16 +459,15 @@ impl DesktopService {
 
         let caps = self.open_session(conn, &desired.params).await?;
 
+        // Read before `stopPath.start`: a fresh engine answers unsuspended, which would clobber it.
+        let relatch = self.latched_stop();
         if let Some(ref chord) = desired.chord {
             self.call_stop_path(conn, "stopPath.start", json!({ "chord": chord }))
                 .await?;
             *conn.armed_chord.lock().await = Some(chord.clone());
         }
 
-        let last_status = self.last_stop_path.lock().unwrap().clone();
-        if let Some(ref status) = last_status
-            && status.suspended
-        {
+        if relatch {
             self.call_stop_path(conn, "stopPath.stop", json!({ "source": "host-relay" }))
                 .await?;
         }

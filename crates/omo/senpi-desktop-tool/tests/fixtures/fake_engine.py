@@ -167,6 +167,11 @@ for line in sys.stdin:
         suspended = True
         send({"method": "stopPath.changed", "params": get_status()})
         reply(req_id, get_status())
+    elif method == "fake.chord":
+        # The user presses the stop chord: the engine latches the stop and reports it unasked.
+        suspended = True
+        send({"method": "stopPath.changed", "params": get_status()})
+        reply(req_id, None)
     elif method == "stopPath.resume":
         if params.get("token") != resume_token:
             fail(req_id, -32000, "InvalidTarget", "wrong resume token")

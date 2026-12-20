@@ -17,6 +17,11 @@ pub const ACTION_NAMES: &[&str] = &[
     "wait",
 ];
 
+/// Longest `wait` action, in milliseconds.
+pub const MAX_WAIT_MS: u64 = 30_000;
+/// Most actions in one `computer_actions` batch.
+pub const MAX_BATCH_STEPS: usize = 50;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenshotBounds {
@@ -414,6 +419,11 @@ fn parse_single_action(
                     )));
                 }
             };
+            if ms > MAX_WAIT_MS {
+                return Err(ComputerArgumentsError::new(format!(
+                    "{label}: `ms` is at most {MAX_WAIT_MS} per wait"
+                )));
+            }
             Ok(ComputerAction::Wait {
                 ms,
                 timeout,
@@ -467,6 +477,11 @@ pub fn parse_computer_actions(
                 ));
             }
         };
+        if actions_arr.len() > MAX_BATCH_STEPS {
+            return Err(ComputerArgumentsError::new(format!(
+                "computer_actions: a batch holds at most {MAX_BATCH_STEPS} actions"
+            )));
+        }
 
         let mut actions = Vec::new();
         for (idx, item) in actions_arr.iter().enumerate() {
