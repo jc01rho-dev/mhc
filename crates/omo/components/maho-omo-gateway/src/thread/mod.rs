@@ -64,6 +64,7 @@ pub mod run_context;
 pub mod same_device_wake;
 pub mod schema;
 pub mod sdk;
+pub mod send_book;
 pub mod session_args_schema;
 pub mod session_wait_types;
 pub mod store;
