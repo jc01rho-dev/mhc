@@ -5,6 +5,7 @@
 //! it, and asserts on the events, the assembled assistant message, and the frames
 //! the client sent back. Ported by todo 12.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,21 +16,24 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 use maho_ai::api::cursor_agent::r#gen::agent_pb::{
-    AgentClientMessage, AgentServerMessage, ConversationAction, ExecServerMessage,
-    InteractionUpdate, ReadArgs, ReadSuccess, TextDeltaUpdate, ThinkingDeltaUpdate,
-    TokenDeltaUpdate, TurnEndedUpdate, agent_client_message, agent_server_message,
-    conversation_action, exec_client_message, exec_server_message, interaction_update, read_result,
+    AgentClientMessage, AgentServerMessage, ConversationAction, ConversationStateStructure,
+    ExecServerMessage, GetBlobArgs, InteractionUpdate, KvServerMessage, ReadArgs, ReadSuccess,
+    SubagentPersistedState, TextDeltaUpdate, ThinkingDeltaUpdate, TodoItem, TokenDeltaUpdate,
+    TurnEndedUpdate, agent_client_message, agent_server_message, conversation_action,
+    exec_client_message, exec_server_message, interaction_update, kv_client_message,
+    kv_server_message, read_result, request_context_result,
 };
 use maho_ai::api::cursor_agent::types::{
     CursorAgentOptions, CursorExecHandlerResult, CursorExecHandlers, CursorToolResultHandler,
 };
 use maho_ai::api::cursor_agent::{
     build_cursor_system_prompt_jsons, build_mcp_tool_definitions, frame_connect_message,
-    stream_with_options,
+    get_cursor_conversation_cache_stats, stream as cursor_stream, stream_with_options,
 };
+use maho_ai::session_resources::cleanup_session_resources;
 use maho_ai::types::{
     AssistantMessageEvent, ContentBlock, Context, InputModality, Message, Model, ModelCost,
-    StopReason, Tool, ToolResultMessage, UserContent, UserMessage,
+    StopReason, SystemMessage, Tool, ToolResultMessage, UserContent, UserMessage,
 };
 
 const CONNECT_END_STREAM_FLAG: u8 = 0b0000_0010;
@@ -1038,57 +1042,182 @@ fn assert_tool_map(prefix: &str) {
     }
 }
 
-#[tokio::test]
-async fn leads_the_run_request_root_prompt_with_the_tool_map_blob_for_a_non_composer_model() {
-    let captured: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
-    let captured_handler = captured.clone();
+struct ToolMapTurn {
+    state: ConversationStateStructure,
+    todos: Vec<TodoItem>,
+    head: String,
+    catalog: Vec<String>,
+}
+
+fn tool_map_initial_context() -> Context {
+    Context {
+        system_prompt: Some("Host system prompt.".to_owned()),
+        tools: Some(host_tools()),
+        ..hello_context()
+    }
+}
+
+fn clear_tool_map_session(session_id: &str) {
+    // The conversation-cache cleanup registers lazily, so touch the stats seam first.
+    let _ = get_cursor_conversation_cache_stats();
+    cleanup_session_resources(Some(session_id)).expect("cleanup");
+}
+
+fn decode_root_prompt_head(blob: &[u8]) -> String {
+    let json: serde_json::Value = serde_json::from_slice(blob).expect("root prompt blob is JSON");
+    json["content"]
+        .as_str()
+        .expect("root prompt content")
+        .to_owned()
+}
+
+async fn run_tool_map_turn(session_id: &str, model_id: &str, context: Context) -> ToolMapTurn {
+    let observed: Arc<Mutex<Option<ToolMapTurn>>> = Arc::new(Mutex::new(None));
+    let observed_handler = observed.clone();
     let base_url = start_server(move |mut stream| {
-        let captured_handler = captured_handler.clone();
+        let observed_handler = observed_handler.clone();
         async move {
             let reader = stream.reader.clone();
-            let request = reader
+            let run = reader
                 .wait_for(|message| match message.message.as_ref() {
-                    Some(agent_client_message::Message::RunRequest(_)) => Some(message.clone()),
+                    Some(agent_client_message::Message::RunRequest(run)) => Some(run.clone()),
                     _ => None,
                 })
                 .await;
-            if let Some(agent_client_message::Message::RunRequest(run_request)) = request.message {
-                let state = run_request.conversation_state.expect("state");
-                *captured_handler
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = state
-                    .root_prompt_messages_json
-                    .first()
-                    .map(|id| id.to_vec());
-            }
+            let state = run.conversation_state.expect("Missing Run state");
+            let head_id = state
+                .root_prompt_messages_json
+                .first()
+                .cloned()
+                .expect("Run request carries no root prompt");
+            stream
+                .send(server_frame(AgentServerMessage {
+                    message: Some(agent_server_message::Message::KvServerMessage(
+                        KvServerMessage {
+                            id: 1,
+                            message: Some(kv_server_message::Message::GetBlobArgs(GetBlobArgs {
+                                blob_id: head_id,
+                            })),
+                            ..Default::default()
+                        },
+                    )),
+                }))
+                .await;
+            stream
+                .send(exec_frame(
+                    exec_server_message::Message::RequestContextArgs(Default::default()),
+                ))
+                .await;
+            let blob = reader
+                .wait_for(|message| match message.message.as_ref() {
+                    Some(agent_client_message::Message::KvClientMessage(kv)) => {
+                        match kv.message.as_ref() {
+                            Some(kv_client_message::Message::GetBlobResult(result)) => {
+                                Some(result.clone())
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .await;
+            let catalog = reader
+                .wait_for(|message| match message.message.as_ref() {
+                    Some(agent_client_message::Message::ExecClientMessage(exec)) => {
+                        match exec.message.as_ref() {
+                            Some(exec_client_message::Message::RequestContextResult(result)) => {
+                                Some(result.clone())
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .await;
+            let blob_data = blob.blob_data.expect("Missing prompt blob");
+            let catalog = match catalog.result.expect("Missing MCP catalog") {
+                request_context_result::Result::Success(success) => success
+                    .request_context
+                    .expect("Missing MCP catalog")
+                    .tools
+                    .into_iter()
+                    .map(|tool| tool.name)
+                    .collect::<Vec<_>>(),
+                other => panic!("expected a successful requestContextResult, got {other:?}"),
+            };
+            let head = decode_root_prompt_head(&blob_data);
+            let todo = TodoItem {
+                id: "t1".to_owned(),
+                content: "Review the change".to_owned(),
+                ..Default::default()
+            };
+            let mut file_states = BTreeMap::new();
+            file_states.insert("src/main.ts".to_owned(), Bytes::from(vec![1u8]));
+            let mut subagent_states = BTreeMap::new();
+            subagent_states.insert(
+                "reviewer".to_owned(),
+                SubagentPersistedState {
+                    created_timestamp_ms: 42,
+                    ..Default::default()
+                },
+            );
+            let todos = state
+                .todos
+                .iter()
+                .map(|bytes| TodoItem::decode(bytes.to_vec()).expect("todo item decodes"))
+                .collect::<Vec<_>>();
+            *observed_handler
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ToolMapTurn {
+                state: state.clone(),
+                todos,
+                head,
+                catalog,
+            });
+            stream
+                .send(server_frame(AgentServerMessage {
+                    message: Some(agent_server_message::Message::ConversationCheckpointUpdate(
+                        ConversationStateStructure {
+                            root_prompt_messages_json: state.root_prompt_messages_json.clone(),
+                            todos: vec![Bytes::from(todo.encode_to_vec())],
+                            file_states,
+                            summary_archives: vec![Bytes::from(vec![2u8])],
+                            subagent_states,
+                            ..Default::default()
+                        },
+                    )),
+                }))
+                .await;
             stream.send(turn_ended_frame()).await;
             stream.end();
         }
     })
     .await;
-
     let model = Model {
-        id: "claude-4.5-sonnet".to_owned(),
-        name: "claude-4.5-sonnet".to_owned(),
+        id: model_id.to_owned(),
+        name: model_id.to_owned(),
         ..build_model(&base_url)
     };
-    let context = Context {
-        system_prompt: Some("Host system prompt.".to_owned()),
-        tools: Some(host_tools()),
-        ..hello_context()
-    };
-    let stream = stream_with_options(
-        &model,
-        &context,
-        Some(CursorAgentOptions {
-            base: options_with_key("test-token"),
-            ..CursorAgentOptions::default()
-        }),
-    );
+    let mut options = options_with_key("test-token");
+    options.session_id = Some(session_id.to_owned());
+    let stream = cursor_stream(&model, &context, Some(options));
     let _events = stream.collect().await.expect("events");
     let message = stream.result().await.expect("result");
     assert_eq!(message.stop_reason, StopReason::Stop);
+    observed
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .expect("server observed the turn")
+}
 
+#[tokio::test]
+async fn leads_the_run_request_root_prompt_with_the_tool_map_blob_for_a_non_composer_model() {
+    let session_id = "cursor-tool-map-3624-leads";
+    clear_tool_map_session(session_id);
+    let first =
+        run_tool_map_turn(session_id, "claude-4.5-sonnet", tool_map_initial_context()).await;
+    assert_tool_map(&first.head);
     let prefix_json = build_cursor_system_prompt_jsons(
         Some("Host system prompt."),
         Some("claude-4.5-sonnet"),
@@ -1097,20 +1226,135 @@ async fn leads_the_run_request_root_prompt_with_the_tool_map_blob_for_a_non_comp
     .into_iter()
     .next()
     .expect("tool map prefix");
-    let prefix_content =
-        serde_json::from_str::<serde_json::Value>(&prefix_json).expect("json")["content"]
-            .as_str()
-            .expect("content")
-            .to_owned();
-    assert_tool_map(&prefix_content);
     let expected_id = {
         use sha2::Digest as _;
         sha2::Sha256::digest(prefix_json.as_bytes())
     };
-    let head = captured
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
-        .expect("Run request carries no root prompt");
-    assert_eq!(head.as_slice(), expected_id.as_slice());
+    assert_eq!(
+        first.state.root_prompt_messages_json[0].as_ref(),
+        expected_id.as_slice()
+    );
+    assert_eq!(
+        first.catalog,
+        vec!["edit".to_owned(), "eval".to_owned(), "task".to_owned()]
+    );
+    clear_tool_map_session(session_id);
+}
+
+#[tokio::test]
+async fn refreshes_the_map_and_mcp_catalog_without_losing_a_native_todo_when_discovery_activates_a_tool()
+ {
+    let session_id = "cursor-tool-map-3624-discovery";
+    clear_tool_map_session(session_id);
+    let initial = tool_map_initial_context();
+    let first = run_tool_map_turn(session_id, "claude-4.5-sonnet", initial.clone()).await;
+    assert!(!first.head.contains("lookup_issue"));
+    assert!(
+        !first
+            .catalog
+            .iter()
+            .any(|name| name.as_str() == "lookup_issue")
+    );
+    let mut messages = initial.messages.clone();
+    messages.push(Message::System(SystemMessage {
+        content: UserContent::Text(String::new()),
+        sections: Default::default(),
+        tools_added: vec![host_tool("lookup_issue")],
+        tools_removed: Vec::new(),
+        timestamp: 1,
+    }));
+    messages.push(Message::User(UserMessage {
+        content: UserContent::Text("check the issue".to_owned()),
+        timestamp: 2,
+        client_message_id: None,
+    }));
+    let next = run_tool_map_turn(
+        session_id,
+        "claude-4.5-sonnet",
+        Context {
+            messages,
+            ..initial.clone()
+        },
+    )
+    .await;
+    assert!(next.head.contains("lookup_issue"));
+    assert_eq!(
+        next.catalog,
+        vec![
+            "edit".to_owned(),
+            "eval".to_owned(),
+            "task".to_owned(),
+            "lookup_issue".to_owned(),
+        ]
+    );
+    assert_eq!(next.todos.len(), 1);
+    assert_eq!(next.todos[0].id, "t1");
+    assert_eq!(next.todos[0].content, "Review the change");
+    assert_eq!(
+        next.state
+            .file_states
+            .get("src/main.ts")
+            .map(|bytes| bytes.to_vec()),
+        Some(vec![1u8])
+    );
+    assert_eq!(
+        next.state
+            .summary_archives
+            .iter()
+            .map(|id| id.to_vec())
+            .collect::<Vec<_>>(),
+        vec![vec![2u8]]
+    );
+    assert_eq!(
+        next.state
+            .subagent_states
+            .get("reviewer")
+            .map(|state| state.created_timestamp_ms),
+        Some(42)
+    );
+    clear_tool_map_session(session_id);
+}
+
+#[tokio::test]
+async fn retains_the_checkpoint_when_the_tool_prefix_disappears_or_returns() {
+    let session_id = "cursor-tool-map-3624-prefix";
+    clear_tool_map_session(session_id);
+    let initial = tool_map_initial_context();
+    let _first = run_tool_map_turn(session_id, "claude-4.5-sonnet", initial.clone()).await;
+    let empty = run_tool_map_turn(
+        session_id,
+        "claude-4.5-sonnet",
+        Context {
+            tools: Some(Vec::new()),
+            ..initial.clone()
+        },
+    )
+    .await;
+    assert_eq!(empty.head, "Host system prompt.");
+    assert!(empty.catalog.is_empty());
+    assert_eq!(empty.todos.len(), 1);
+    assert_eq!(empty.todos[0].id, "t1");
+    assert_eq!(empty.todos[0].content, "Review the change");
+    let returned = run_tool_map_turn(session_id, "claude-4.5-sonnet", initial).await;
+    assert_eq!(returned.todos.len(), 1);
+    assert_eq!(returned.todos[0].id, "t1");
+    assert_eq!(returned.todos[0].content, "Review the change");
+    clear_tool_map_session(session_id);
+}
+
+#[tokio::test]
+async fn starts_fresh_when_the_host_prompt_or_composer_operating_rules_change() {
+    let session_id = "cursor-tool-map-3624-fresh";
+    clear_tool_map_session(session_id);
+    let initial = tool_map_initial_context();
+    let _first = run_tool_map_turn(session_id, "claude-4.5-sonnet", initial.clone()).await;
+    let changed = Context {
+        system_prompt: Some("New host prompt.".to_owned()),
+        ..initial
+    };
+    let changed_run = run_tool_map_turn(session_id, "claude-4.5-sonnet", changed.clone()).await;
+    assert!(changed_run.todos.is_empty());
+    let composer_run = run_tool_map_turn(session_id, "composer-2.6", changed).await;
+    assert!(composer_run.todos.is_empty());
+    clear_tool_map_session(session_id);
 }
