@@ -28,9 +28,10 @@ pub fn post_edit_outcome_from_daemon_result(
     // A push-only server's last publish carries a warning string and the post-filter diagnostic
     // count; the warning alone never requests a fix.
     if let Some(details) = result.details.as_ref()
-        && let Some(unconfirmed) = details
+        && details
             .get("unconfirmed")
             .and_then(serde_json::Value::as_str)
+            .is_some()
         && let Some(total) = details
             .get("totalDiagnostics")
             .and_then(serde_json::Value::as_u64)
