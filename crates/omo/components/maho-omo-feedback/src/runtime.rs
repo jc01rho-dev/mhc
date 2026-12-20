@@ -14,10 +14,13 @@ use maho_omo_memory::device_session::credential_store::OsCredentialStore;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::collect_host::{HostFacts, HostSessionView, collect_host_sections};
+use crate::collect_host::{
+    HostFacts, HostSessionView, IdentityHashConsentFacts, collect_host_sections,
+    identity_hashes_allowed,
+};
 use crate::draft::{
-    BuildDraftOptions, CollectedSection, FeedbackDestination, FeedbackDraft, FeedbackKind,
-    FeedbackSectionId, UploadRedactor, build_draft,
+    BuildDraftOptions, CollectedSection, FeedbackDestination, FeedbackDraft, FeedbackDraftSection,
+    FeedbackKind, FeedbackSectionId, UploadRedactor, build_draft, byte_length,
 };
 use crate::submit::{
     FeedbackSubmitRefusal, ReportClient, ReportTransport, ServiceRefusal, SubmitOptions,
@@ -49,7 +52,41 @@ struct StoredDraft {
     client: ReportClient,
     install_hash: Option<String>,
     session_hash: Option<String>,
+    /// The session cwd the hashes' consent was read for; submit reads it again for the same scope.
+    cwd: Option<String>,
     expires_at: i64,
+}
+
+/// The draft without the identity lines that carry a withheld hash, so the value leaves the machine
+/// nowhere.
+fn without_identity_hashes(draft: &FeedbackDraft, hashes: &[String]) -> FeedbackDraft {
+    let sections: Vec<_> = draft
+        .sections
+        .iter()
+        .map(|section| {
+            if section.id != FeedbackSectionId::Identity {
+                return section.clone();
+            }
+            let text = section
+                .text
+                .split('\n')
+                .filter(|line| !hashes.iter().any(|hash| line.contains(hash.as_str())))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let bytes = byte_length(&text);
+            FeedbackDraftSection {
+                text,
+                bytes,
+                ..section.clone()
+            }
+        })
+        .collect();
+    let total_bytes = sections.iter().map(|section| section.bytes).sum();
+    FeedbackDraft {
+        sections,
+        total_bytes,
+        ..draft.clone()
+    }
 }
 
 pub struct FeedbackCore {
@@ -215,6 +252,7 @@ impl FeedbackCore {
     ) -> FeedbackDraft {
         let config = &self.config;
         let now = (config.now)();
+        let cwd = session.as_ref().and_then(|session| session.cwd.clone());
         let host = collect_host_sections(&HostFacts {
             env: config.env.clone(),
             omo_version: config.omo_version.clone(),
@@ -274,6 +312,7 @@ impl FeedbackCore {
                 },
                 install_hash: host.install_hash,
                 session_hash: host.session_hash,
+                cwd,
                 expires_at: now_ms + DRAFT_TTL_MS,
             },
         ));
@@ -292,8 +331,25 @@ impl FeedbackCore {
         let Some(stored) = stored else {
             return SubmitResult::Refused(FeedbackSubmitRefusal::Unavailable);
         };
+        // Consent is read again at send time, fresh, through the gate prepare used: a withdrawal after
+        // the draft was prepared drops the hashes (and their identity lines) and the rest of the report
+        // is still sent (#11638).
+        let captured: Vec<String> = [stored.install_hash.clone(), stored.session_hash.clone()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let keep_hashes = !captured.is_empty()
+            && identity_hashes_allowed(&IdentityHashConsentFacts {
+                env: &self.config.env,
+                cwd: stored.cwd.as_deref(),
+            });
+        let draft = if keep_hashes || captured.is_empty() {
+            stored.draft.clone()
+        } else {
+            without_identity_hashes(&stored.draft, &captured)
+        };
         let result = submit_report(SubmitOptions {
-            draft: stored.draft.clone(),
+            draft,
             kind: FeedbackKind::from_wire(string_field(input, "kind")),
             description: string_field(input, "description").unwrap_or("").to_string(),
             redact: Arc::clone(redact),
@@ -303,8 +359,16 @@ impl FeedbackCore {
             api_origin: (self.config.api_origin)(),
             access_token: string_field(input, "accessToken").map(str::to_string),
             transport: Arc::clone(&self.config.transport),
-            install_hash: stored.install_hash.clone(),
-            session_hash: stored.session_hash.clone(),
+            install_hash: if keep_hashes {
+                stored.install_hash.clone()
+            } else {
+                None
+            },
+            session_hash: if keep_hashes {
+                stored.session_hash.clone()
+            } else {
+                None
+            },
             idempotency_key: string_field(input, "idempotencyKey").map(str::to_string),
         })
         .await;
