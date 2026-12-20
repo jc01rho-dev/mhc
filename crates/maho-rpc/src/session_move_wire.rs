@@ -29,6 +29,22 @@ pub const MOVE_SESSION_STATUS_LANDING_CAPABILITY: &str = "move_session_status_la
 
 pub const RPC_ERROR_INVALID_MOVE_REQUEST: &str = "invalid_move_request";
 pub const RPC_ERROR_SESSION_OPEN_HERE: &str = "session_open_here";
+
+/// `session_open_here`'s `errorData` beside `detail` (senpi#8900): how many attachments hold the session open, the
+/// asking client's own (`self`) apart from anyone else's (`other`). A caller whose own hold is the only one can
+/// release it; any `other` is a session someone may be using, which a caller must never close.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcMoveOpenHereData {
+    pub holders: RpcMoveOpenHereHolders,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcMoveOpenHereHolders {
+    #[serde(rename = "self")]
+    pub self_count: u64,
+    pub other: u64,
+}
 pub const RPC_ERROR_MOVE_NOT_RELEASED: &str = "move_not_released";
 /// `ownership` of a path with no session file (missing, or no session header): never read as a writable session.
 pub const RPC_ERROR_NOT_A_SESSION_FILE: &str = "not_a_session_file";

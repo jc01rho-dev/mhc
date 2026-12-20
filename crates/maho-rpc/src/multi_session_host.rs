@@ -2322,11 +2322,25 @@ impl HostCore {
         // is advertised (`move_session` capability) and implemented in `session_move_commands`, and is not an
         // `RpcCommand` variant, so it is answered here before the typed parse that would call it unknown.
         if value["type"] == "move_session" {
+            let release = HostReleasePort {
+                core: self.as_ref(),
+                connection,
+            };
             let hosted = self
                 .list_rows(true)
                 .await
                 .iter()
-                .filter_map(|row| row["sessionPath"].as_str().map(str::to_owned))
+                .filter_map(|row| {
+                    let path = row["sessionPath"].as_str()?.to_owned();
+                    let session_id = row["sessionId"].as_str()?.to_owned();
+                    let attachments = row["attachments"].as_i64().unwrap_or(0).max(0) as u64;
+                    let other = release.other_attachments(&session_id);
+                    Some(crate::session_move_commands::HostedOpenSession {
+                        path,
+                        self_count: attachments.saturating_sub(other),
+                        other_count: other,
+                    })
+                })
                 .collect::<Vec<_>>();
             let agent_dir = std::path::absolute(&self.options.agent_dir)
                 .unwrap_or_else(|_| self.options.agent_dir.clone());
