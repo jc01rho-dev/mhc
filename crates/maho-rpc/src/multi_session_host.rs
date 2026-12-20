@@ -789,12 +789,16 @@ impl HostCore {
             .unwrap_or(0)
     }
     /// The successor's reopen of a handoff-parked session (senpi `reopenParked`): the same open as an
-    /// `open_session`, with no requesting connection and nothing to reply to.
+    /// `open_session`, with no requesting connection and nothing to reply to. A session that was live when its host
+    /// ended continues as that host left it (senpi#7020); any other park reopens unattended, holding automatic turns.
+    /// A `wake` is a client asking for the session (senpi#7609): it opens attended and continues, so a park the
+    /// restore left parked releases the restart's own holds, such as the drain hold a handoff wrote into it, once it
+    /// loads (senpi#8551).
     pub async fn reopen_parked(
         self: &std::sync::Arc<Self>,
         entry: crate::host_handover_parked::HandoverParkedEntry,
     ) -> Result<(), crate::host_handover_reopen::ReopenError> {
-        self.reopen_parked_under_handle(entry, None).await
+        self.reopen_parked_under_handle(entry, None, false).await
     }
     /// [`Self::reopen_parked`] under a handle this generation already listed the session with (senpi
     /// `openUnderDormantHandle`): a wake of a listed dormant row keeps the handle the client listed.
@@ -802,12 +806,16 @@ impl HostCore {
         self: &std::sync::Arc<Self>,
         entry: crate::host_handover_parked::HandoverParkedEntry,
         reserved_handle: Option<String>,
+        wake: bool,
     ) -> Result<(), crate::host_handover_reopen::ReopenError> {
         let refused = |message: String, code: Option<String>| {
             crate::host_handover_reopen::ReopenError { code, message }
         };
+        let continued = entry.live == Some(true) || wake;
         let mut wire = crate::host_handover_parked_open::parked_open_command(&entry);
-        wire["attended"] = false.into();
+        if !continued {
+            wire["attended"] = false.into();
+        }
         let command = serde_json::from_value::<crate::rpc_types::RpcCommand>(wire)
             .map_err(|error| refused(format!("open_failed: {error}"), None))?;
         let designated = entry.designated_answerer == Some(true);
@@ -816,6 +824,7 @@ impl HostCore {
             &command.body,
             entry.context_overlay.as_ref(),
             reserved_handle,
+            continued,
         )
         .await
         .map(|reply| {
@@ -890,7 +899,7 @@ impl HostCore {
         .park;
         // Boxed: the open seam's future is large, and inlining it into every caller's state (`handle` runs this on
         // each command) would overflow a test thread's stack in debug builds.
-        match Box::pin(self.reopen_parked_under_handle(park, Some(handle.clone()))).await {
+        match Box::pin(self.reopen_parked_under_handle(park, Some(handle.clone()), true)).await {
             Ok(()) => None,
             Err(failure) => Some(serde_json::json!({
                 "type": "response",
@@ -2402,7 +2411,7 @@ impl HostCore {
                                 value.get("id").and_then(serde_json::Value::as_str),
                             );
                             match self
-                                .open_session_inner(connection, &open_cmd.body, None, None)
+                                .open_session_inner(connection, &open_cmd.body, None, None, false)
                                 .await
                             {
                                 Ok(open_data) => {
@@ -3169,7 +3178,10 @@ impl HostCore {
                 // Settles once the open answered (dropped at the end of this arm).
                 let _barrier = self.open_barrier(connection, command.id.as_deref());
                 let body = self.with_parked_choices(&command.body).await;
-                match self.open_session_inner(connection, &body, None, None).await {
+                match self
+                    .open_session_inner(connection, &body, None, None, false)
+                    .await
+                {
                     Ok(data) => {
                         self.success(
                             connection,
@@ -3911,6 +3923,7 @@ impl HostCore {
         body: &crate::rpc_types::RpcCommandBody,
         overlay: Option<&serde_json::Value>,
         reserved_handle: Option<String>,
+        continued: bool,
     ) -> Result<serde_json::Value, OpenRefusal> {
         let crate::rpc_types::RpcCommandBody::OpenSession {
             session_path,
@@ -4212,6 +4225,7 @@ impl HostCore {
             memory_only: crate::session_persistence::is_memory_only(persistence.as_ref()),
             speculative: false,
             telemetry_consent: opener_consent,
+            continued,
         };
         // senpi `dispatchSessionBinding`: a reopen of a path or durable id another process still
         // holds is refused before admission, an early, explained refusal; the holder lease taken when
@@ -6580,7 +6594,7 @@ impl HostCore {
             }),
         };
         if let Err(failure) =
-            Box::pin(self.reopen_parked_under_handle(park.clone(), handle.clone())).await
+            Box::pin(self.reopen_parked_under_handle(park.clone(), handle.clone(), true)).await
         {
             maho_core::output_guard::maho_write_stderr(&format!(
                 "senpi rpc attach could not load parked session {}: {}\n",
@@ -12577,7 +12591,7 @@ mod tests {
         )
         .unwrap();
         let refusal = core
-            .open_session_inner(None, &with_path.body, None, None)
+            .open_session_inner(None, &with_path.body, None, None, false)
             .await
             .unwrap_err();
         assert!(
@@ -12626,7 +12640,7 @@ mod tests {
         ] {
             let command: crate::rpc_types::RpcCommand = serde_json::from_value(open).unwrap();
             let refusal = core
-                .open_session_inner(None, &command.body, None, None)
+                .open_session_inner(None, &command.body, None, None, false)
                 .await
                 .unwrap_err();
             assert!(
@@ -12723,7 +12737,7 @@ mod tests {
         )
         .unwrap();
         let refusal = core
-            .open_session_inner(None, &command.body, None, None)
+            .open_session_inner(None, &command.body, None, None, false)
             .await
             .unwrap_err();
         assert!(
@@ -13179,7 +13193,9 @@ mod tests {
         let cmd1: crate::rpc_types::RpcCommand =
             serde_json::from_value(serde_json::json!({"type":"open_session","provider":"openai"}))
                 .unwrap();
-        let res1 = core.open_session_inner(None, &cmd1.body, None, None).await;
+        let res1 = core
+            .open_session_inner(None, &cmd1.body, None, None, false)
+            .await;
         assert_eq!(
             res1.err().unwrap().message,
             "invalid_launch_profile: provider and modelId must be given together"
@@ -13188,7 +13204,9 @@ mod tests {
         let cmd2: crate::rpc_types::RpcCommand =
             serde_json::from_value(serde_json::json!({"type":"open_session","modelId":"gpt-4"}))
                 .unwrap();
-        let res2 = core.open_session_inner(None, &cmd2.body, None, None).await;
+        let res2 = core
+            .open_session_inner(None, &cmd2.body, None, None, false)
+            .await;
         assert_eq!(
             res2.err().unwrap().message,
             "invalid_launch_profile: provider and modelId must be given together"
@@ -13206,7 +13224,7 @@ mod tests {
         }))
         .unwrap();
         let refusal = core
-            .open_session_inner(None, &command.body, None, None)
+            .open_session_inner(None, &command.body, None, None, false)
             .await
             .err()
             .unwrap();
@@ -13238,7 +13256,7 @@ mod tests {
         }))
         .unwrap();
         let refusal = core
-            .open_session_inner(None, &command.body, None, None)
+            .open_session_inner(None, &command.body, None, None, false)
             .await
             .err();
         let refusal = refusal.expect("a held path is refused");
@@ -13258,7 +13276,7 @@ mod tests {
         )
         .unwrap();
         let refusal = core
-            .open_session_inner(None, &command.body, None, None)
+            .open_session_inner(None, &command.body, None, None, false)
             .await
             .err()
             .unwrap();
@@ -14381,7 +14399,7 @@ mod dormant_tests {
         let entry = parks(&scene).await.into_iter().next().expect("park");
         let core = scene.core.clone();
         let reopening =
-            tokio::spawn(async move { core.reopen_parked_under_handle(entry, None).await });
+            tokio::spawn(async move { core.reopen_parked_under_handle(entry, None, false).await });
         // Drive the in-flight open to registration, then list while it is still opening: the park reads of the
         // listing race the stored entry, whichever side wins the session is named once.
         let answer = send(

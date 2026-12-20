@@ -702,6 +702,9 @@ pub struct CliRuntimeRequest {
     pub tool_runtime: Option<maho_core::tool_dispatch::tool_dispatcher::ToolRuntimeKind>,
     /// senpi#7944 `launchProfile.persona.grants`: the session's grant policy, in force before its resources load.
     pub session_grants: Option<Vec<String>>,
+    /// Host-internal: the open continues a session that was live on its predecessor (senpi#7020), so binding
+    /// releases the restart's holds instead of holding its turns (senpi#8551). Never set from the wire.
+    pub continued: bool,
 }
 
 /// The mounted session runtime plus the diagnostics senpi reports before the first turn.
@@ -755,6 +758,7 @@ pub async fn mount_agent_session_runtime(
         extension_ui,
         tool_runtime,
         session_grants,
+        continued,
     } = request;
     // Session-role policy (`memory_write`, `effect_tools`, `tools_exclude`): validated, unioned with
     // what this session recorded on earlier opens, and enforced at construction - excluded names
@@ -991,6 +995,11 @@ pub async fn mount_agent_session_runtime(
         );
         created.session.set_extension_command_gate(Some(gate));
         created.session.set_user_bash_denied(true);
+    }
+    // senpi#7020/senpi#8551: a successor reopens a session that was live on its predecessor, and a client's wake of
+    // a parked session, as a continued start: binding releases the restart's holds, the handoff drain's included.
+    if continued {
+        created.session.set_continued_start(true);
     }
     let mut bindings = extension_bindings
         .map(|factory| factory(&created.session))
@@ -1587,6 +1596,7 @@ pub fn host_runtime_factory_with_mcp_registry(
                         .persona
                         .as_ref()
                         .and_then(|persona| persona.grants.clone()),
+                    continued: profile.continued,
                     ..Default::default()
                 };
                 let missed_request = !is_continuing

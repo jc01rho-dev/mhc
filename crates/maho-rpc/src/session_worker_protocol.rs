@@ -633,6 +633,7 @@ pub fn profile_from_wire(
         persona: crate::session_persona::parse_session_persona(value.get("persona")),
         memory_only: value.get("persistence").and_then(serde_json::Value::as_str) == Some("none"),
         speculative: false,
+        continued: false,
     })
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -925,6 +926,7 @@ mod tests {
             memory_only: true,
             speculative: false,
             telemetry_consent: None,
+            continued: false,
         };
         assert_eq!(
             profile_from_wire(&profile_to_wire(&profile)).unwrap(),
