@@ -6,12 +6,20 @@
 //! coalesced after authentication included. The supervisor-side client bounds a line by the normal RPC ceiling; its
 //! deadline is the caller's: the readiness probe and the activity observer pass one, while the proxy forwarding a
 //! public connection passes none, so a host whose event loop stalls still serves the connections made meanwhile.
+//!
+//! The host's 2 s is charged only for time its runtime could run (`served_deadline`, senpi#7168): frames the
+//! supervisor sent during a stall are read before the deadline is judged. A peer that stays silent is answered
+//! `host_busy` with `retry_after_ms` as a frame, so the supervisor can tell a busy host from a dead one. Widening the
+//! 2 s would only move the stall that trips it.
 use crate::internal_record_stream::{
     InternalRecordStream, InternalRole, create_internal_record_stream,
 };
 use crate::jsonl::MAX_RPC_LINE_CHARACTERS;
 use crate::rpc_auth_proof::{is_rpc_auth_hex, rpc_auth_proof, rpc_proof_matches};
+use crate::served_deadline::run_with_served_deadline;
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 type Frame = Map<String, Value>;
@@ -20,10 +28,46 @@ const HOST_PRE_AUTH_MAX_BYTES: usize = 8192;
 const HOST_PRE_AUTH_TIMEOUT_MS: u64 = 2000;
 
 /// The refusal or failure code of a handshake (`auth_required`, `auth_failed`, `host_identity_unproven`,
-/// `internal_auth_timeout`, `internal_auth_oversized`, `internal_hop_lost`).
+/// `internal_auth_timeout`, `internal_auth_oversized`, `internal_hop_lost`). The second field is set only when the
+/// host answered the hop `host_busy` before authenticating it (senpi `InternalHopBusyError`, senpi#7168): the
+/// connection may be retried after that many milliseconds, and the first field is [`INTERNAL_HOP_BUSY`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
-pub struct InternalChannelError(pub &'static str);
+pub struct InternalChannelError(pub &'static str, pub Option<u64>);
+
+impl InternalChannelError {
+    /// The delay the host asked for when it answered a hop `host_busy` (senpi#7168); `None` for every other failure.
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        self.1
+    }
+}
+
+/// senpi `InternalHopBusyError`'s message.
+pub const INTERNAL_HOP_BUSY: &str =
+    "the host answered its connection busy before authenticating it";
+
+/// senpi `busyRefusal`: the host's typed answer to a hop it could not take in its pre-auth budget.
+fn busy_refusal(retry_after_ms: u64) -> Value {
+    json!({"type":"response","success":false,"error":"host_busy","errorCode":"host_busy","errorData":{"reason":"internal_auth_timeout","retry_after_ms":retry_after_ms}})
+}
+
+/// senpi `throwIfBusy`: a frame is the host's typed busy refusal; anything else is left to the caller's checks.
+fn throw_if_busy(frame: Frame) -> Result<Frame, InternalChannelError> {
+    if frame.get("errorCode") != Some(&json!("host_busy")) {
+        return Ok(frame);
+    }
+    let retry_after_ms = frame
+        .get("errorData")
+        .and_then(Value::as_object)
+        .and_then(|data| data.get("retry_after_ms"))
+        .and_then(Value::as_f64)
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .map_or(0, |ms| ms as u64);
+    Err(InternalChannelError(
+        INTERNAL_HOP_BUSY,
+        Some(retry_after_ms),
+    ))
+}
 
 /// One HMAC for both endpoints; the hop's launch id is "internal".
 fn proof(key: &[u8], label: &str, first: &str, second: &str) -> String {
@@ -32,7 +76,7 @@ fn proof(key: &[u8], label: &str, first: &str, second: &str) -> String {
 
 fn random_nonce() -> Result<String, InternalChannelError> {
     let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|_| InternalChannelError("internal_hop_lost"))?;
+    getrandom::fill(&mut bytes).map_err(|_| InternalChannelError("internal_hop_lost", None))?;
     Ok(hex::encode(bytes))
 }
 
@@ -41,6 +85,8 @@ struct Handshake<S> {
     buffer: Vec<u8>,
     read_bytes: usize,
     max_bytes: usize,
+    /// Bytes taken from the socket, readable while the exchange holds the hop: the served deadline's progress.
+    received: Arc<AtomicUsize>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Handshake<S> {
@@ -54,7 +100,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Handshake<S> {
                 let used = scanned + newline + 1;
                 self.read_bytes += newline + 1;
                 if self.read_bytes > self.max_bytes {
-                    return Err(InternalChannelError("internal_auth_oversized"));
+                    return Err(InternalChannelError("internal_auth_oversized", None));
                 }
                 let line: Vec<u8> = self.buffer.drain(..used).collect();
                 return serde_json::from_slice::<Value>(&line)
@@ -63,11 +109,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Handshake<S> {
                         Value::Object(frame) => Some(frame),
                         _ => None,
                     })
-                    .ok_or(InternalChannelError("auth_failed"));
+                    .ok_or(InternalChannelError("auth_failed", None));
             }
             self.read_bytes += self.buffer.len() - scanned;
             if self.read_bytes > self.max_bytes {
-                return Err(InternalChannelError("internal_auth_oversized"));
+                return Err(InternalChannelError("internal_auth_oversized", None));
             }
             scanned = self.buffer.len();
             let mut chunk = [0u8; 4096];
@@ -75,10 +121,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Handshake<S> {
                 .socket
                 .read(&mut chunk)
                 .await
-                .map_err(|_| InternalChannelError("internal_hop_lost"))?;
+                .map_err(|_| InternalChannelError("internal_hop_lost", None))?;
             if count == 0 {
-                return Err(InternalChannelError("internal_hop_lost"));
+                return Err(InternalChannelError("internal_hop_lost", None));
             }
+            self.received.fetch_add(count, Ordering::Relaxed);
             self.buffer.extend_from_slice(&chunk[..count]);
         }
     }
@@ -89,11 +136,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Handshake<S> {
         self.socket
             .write_all(line.as_bytes())
             .await
-            .map_err(|_| InternalChannelError("internal_hop_lost"))?;
+            .map_err(|_| InternalChannelError("internal_hop_lost", None))?;
         self.socket
             .flush()
             .await
-            .map_err(|_| InternalChannelError("internal_hop_lost"))
+            .map_err(|_| InternalChannelError("internal_hop_lost", None))
+    }
+
+    /// senpi `Promise.all([read().then(throwIfBusy), send(frame)])`: a busy refusal already on the wire wins over a
+    /// write the closing host no longer takes.
+    async fn exchange(&mut self, frame: Value) -> Result<Frame, InternalChannelError> {
+        let sent = self.send(frame).await;
+        match self.read().await.and_then(throw_if_busy) {
+            Err(busy) if busy.1.is_some() => Err(busy),
+            read => sent.and(read),
+        }
     }
 }
 
@@ -104,7 +161,7 @@ async fn bounded<T>(
     match timeout_ms {
         Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), run)
             .await
-            .map_err(|_| InternalChannelError("internal_auth_timeout"))?,
+            .map_err(|_| InternalChannelError("internal_auth_timeout", None))?,
         None => run.await,
     }
 }
@@ -121,14 +178,14 @@ pub async fn connect_internal_connection<S: AsyncRead + AsyncWrite + Unpin>(
         buffer: Vec::new(),
         read_bytes: 0,
         max_bytes: MAX_RPC_LINE_CHARACTERS,
+        received: Arc::default(),
     };
     let (client_nonce, server_nonce) = bounded(timeout_ms, async {
         let client_nonce = random_nonce()?;
-        hop.send(json!({"id":"internal-protocol","type":"get_protocol_info","observe":true,"auth":{"client_nonce":client_nonce}}))
+        let response = hop.exchange(json!({"id":"internal-protocol","type":"get_protocol_info","observe":true,"auth":{"client_nonce":client_nonce}}))
             .await?;
-        let response = hop.read().await?;
         // A reply without a server proof is a host that cannot prove the key (or speaks another protocol).
-        let unproven = InternalChannelError("host_identity_unproven");
+        let unproven = InternalChannelError("host_identity_unproven", None);
         let auth = response
             .get("data")
             .and_then(Value::as_object)
@@ -139,7 +196,7 @@ pub async fn connect_internal_connection<S: AsyncRead + AsyncWrite + Unpin>(
             .get("server_nonce")
             .and_then(Value::as_str)
             .filter(|nonce| is_rpc_auth_hex(nonce))
-            .ok_or(InternalChannelError("auth_failed"))?
+            .ok_or(InternalChannelError("auth_failed", None))?
             .to_owned();
         if response.get("id") != Some(&json!("internal-protocol"))
             || response.get("success") != Some(&Value::Bool(true))
@@ -151,14 +208,13 @@ pub async fn connect_internal_connection<S: AsyncRead + AsyncWrite + Unpin>(
         {
             return Err(unproven);
         }
-        hop.send(json!({"id":"internal-auth","type":"authenticate","client_proof":proof(key,"client",&server_nonce,&client_nonce)}))
+        let result = hop.exchange(json!({"id":"internal-auth","type":"authenticate","client_proof":proof(key,"client",&server_nonce,&client_nonce)}))
             .await?;
-        let result = hop.read().await?;
         if result.get("id") != Some(&json!("internal-auth"))
             || result.get("command") != Some(&json!("authenticate"))
             || result.get("success") != Some(&Value::Bool(true))
         {
-            return Err(InternalChannelError("auth_failed"));
+            return Err(InternalChannelError("auth_failed", None));
         }
         Ok((client_nonce, server_nonce))
     })
@@ -173,16 +229,104 @@ fn seal<S>(
     server_nonce: &str,
     role: InternalRole,
 ) -> Result<InternalRecordStream<S>, InternalChannelError> {
-    let client = hex::decode(client_nonce).map_err(|_| InternalChannelError("auth_failed"))?;
-    let server = hex::decode(server_nonce).map_err(|_| InternalChannelError("auth_failed"))?;
+    let client =
+        hex::decode(client_nonce).map_err(|_| InternalChannelError("auth_failed", None))?;
+    let server =
+        hex::decode(server_nonce).map_err(|_| InternalChannelError("auth_failed", None))?;
     Ok(create_internal_record_stream(
         hop.socket, key, &client, &server, role, hop.buffer,
     ))
 }
 
-/// senpi `acceptInternalConnection`. Wire contract frame 5: any other first frame, a first frame without a valid
-/// nonce, or a command before `authenticate` is answered `auth_required` naming that command, then the connection
-/// closes; a wrong proof is answered `auth_failed`.
+/// Wire contract frame 5: any other first frame, a first frame without a valid nonce, or a command before
+/// `authenticate` is answered `auth_required` naming that command, then the connection closes; a wrong proof is
+/// answered `auth_failed`.
+async fn refuse_auth_required<S: AsyncRead + AsyncWrite + Unpin>(
+    hop: &mut Handshake<S>,
+    frame: &Frame,
+) -> InternalChannelError {
+    let mut reply = Map::new();
+    if let Some(id) = frame.get("id") {
+        reply.insert("id".into(), id.clone());
+    }
+    reply.insert("type".into(), "response".into());
+    if let Some(command) = frame.get("type") {
+        reply.insert("command".into(), command.clone());
+    }
+    reply.insert("success".into(), false.into());
+    reply.insert("error".into(), "auth_required".into());
+    reply.insert("errorCode".into(), "auth_required".into());
+    let _ = hop.send(Value::Object(reply)).await;
+    InternalChannelError("auth_required", None)
+}
+
+async fn accept_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    hop: &mut Handshake<S>,
+    key: &[u8],
+    protocol: &Frame,
+) -> Result<(String, String), InternalChannelError> {
+    let first = hop.read().await?;
+    let offered = first
+        .get("auth")
+        .and_then(Value::as_object)
+        .and_then(|auth| auth.get("client_nonce"))
+        .and_then(Value::as_str)
+        .filter(|nonce| is_rpc_auth_hex(nonce))
+        .map(str::to_owned);
+    let Some(client_nonce) =
+        offered.filter(|_| first.get("type") == Some(&json!("get_protocol_info")))
+    else {
+        return Err(refuse_auth_required(hop, &first).await);
+    };
+    let server_nonce = random_nonce()?;
+    let mut data = protocol.clone();
+    let mut capabilities = data
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    capabilities.push("socket_auth".into());
+    data.insert("capabilities".into(), Value::Array(capabilities));
+    data.insert(
+        "auth".into(),
+        json!({"launch_id":INTERNAL_LAUNCH_ID,"server_nonce":server_nonce,"server_proof":proof(key,"server",&client_nonce,&server_nonce)}),
+    );
+    let mut reply = Map::new();
+    if let Some(id) = first.get("id") {
+        reply.insert("id".into(), id.clone());
+    }
+    reply.insert("type".into(), "response".into());
+    reply.insert("command".into(), "get_protocol_info".into());
+    reply.insert("success".into(), true.into());
+    reply.insert("data".into(), Value::Object(data));
+    hop.send(Value::Object(reply)).await?;
+    let frame = hop.read().await?;
+    if frame.get("type") != Some(&json!("authenticate")) {
+        return Err(refuse_auth_required(hop, &frame).await);
+    }
+    let valid = rpc_proof_matches(
+        &proof(key, "client", &server_nonce, &client_nonce),
+        frame.get("client_proof"),
+    );
+    let mut reply = Map::new();
+    if let Some(id) = frame.get("id") {
+        reply.insert("id".into(), id.clone());
+    }
+    reply.insert("type".into(), "response".into());
+    reply.insert("command".into(), "authenticate".into());
+    reply.insert("success".into(), valid.into());
+    if !valid {
+        reply.insert("error".into(), "auth_failed".into());
+        reply.insert("errorCode".into(), "auth_failed".into());
+    }
+    hop.send(Value::Object(reply)).await?;
+    if !valid {
+        return Err(InternalChannelError("auth_failed", None));
+    }
+    Ok((client_nonce, server_nonce))
+}
+
+/// senpi `acceptInternalConnection`.
 pub async fn accept_internal_connection<S: AsyncRead + AsyncWrite + Unpin>(
     socket: S,
     key: &[u8],
@@ -193,86 +337,33 @@ pub async fn accept_internal_connection<S: AsyncRead + AsyncWrite + Unpin>(
         buffer: Vec::new(),
         read_bytes: 0,
         max_bytes: HOST_PRE_AUTH_MAX_BYTES,
+        received: Arc::default(),
     };
-    let (client_nonce, server_nonce) = bounded(Some(HOST_PRE_AUTH_TIMEOUT_MS), async {
-        async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(
-            hop: &mut Handshake<S>,
-            frame: &Frame,
-        ) -> InternalChannelError {
-            let mut reply = Map::new();
-            if let Some(id) = frame.get("id") {
-                reply.insert("id".into(), id.clone());
-            }
-            reply.insert("type".into(), "response".into());
-            if let Some(command) = frame.get("type") {
-                reply.insert("command".into(), command.clone());
-            }
-            reply.insert("success".into(), false.into());
-            reply.insert("error".into(), "auth_required".into());
-            reply.insert("errorCode".into(), "auth_required".into());
-            let _ = hop.send(Value::Object(reply)).await;
-            InternalChannelError("auth_required")
-        }
-        let first = hop.read().await?;
-        let offered = first
-            .get("auth")
-            .and_then(Value::as_object)
-            .and_then(|auth| auth.get("client_nonce"))
-            .and_then(Value::as_str)
-            .filter(|nonce| is_rpc_auth_hex(nonce))
-            .map(str::to_owned);
-        let Some(client_nonce) = offered.filter(|_| first.get("type") == Some(&json!("get_protocol_info")))
-        else {
-            return Err(refuse(&mut hop, &first).await);
-        };
-        let server_nonce = random_nonce()?;
-        let mut data = protocol.clone();
-        let mut capabilities = data
-            .get("capabilities")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        capabilities.push("socket_auth".into());
-        data.insert("capabilities".into(), Value::Array(capabilities));
-        data.insert(
-            "auth".into(),
-            json!({"launch_id":INTERNAL_LAUNCH_ID,"server_nonce":server_nonce,"server_proof":proof(key,"server",&client_nonce,&server_nonce)}),
-        );
-        let mut reply = Map::new();
-        if let Some(id) = first.get("id") {
-            reply.insert("id".into(), id.clone());
-        }
-        reply.insert("type".into(), "response".into());
-        reply.insert("command".into(), "get_protocol_info".into());
-        reply.insert("success".into(), true.into());
-        reply.insert("data".into(), Value::Object(data));
-        hop.send(Value::Object(reply)).await?;
-        let frame = hop.read().await?;
-        if frame.get("type") != Some(&json!("authenticate")) {
-            return Err(refuse(&mut hop, &frame).await);
-        }
-        let valid = rpc_proof_matches(
-            &proof(key, "client", &server_nonce, &client_nonce),
-            frame.get("client_proof"),
-        );
-        let mut reply = Map::new();
-        if let Some(id) = frame.get("id") {
-            reply.insert("id".into(), id.clone());
-        }
-        reply.insert("type".into(), "response".into());
-        reply.insert("command".into(), "authenticate".into());
-        reply.insert("success".into(), valid.into());
-        if !valid {
-            reply.insert("error".into(), "auth_failed".into());
-            reply.insert("errorCode".into(), "auth_failed".into());
-        }
-        hop.send(Value::Object(reply)).await?;
-        if !valid {
-            return Err(InternalChannelError("auth_failed"));
-        }
-        Ok((client_nonce, server_nonce))
-    })
-    .await?;
+    let received = hop.received.clone();
+    let served = run_with_served_deadline(
+        HOST_PRE_AUTH_TIMEOUT_MS,
+        move || received.load(Ordering::Relaxed),
+        accept_handshake(&mut hop, key, &protocol),
+    )
+    .await;
+    let Some(handshake) = served else {
+        // Written straight to the socket, not through `send`: a peer that no longer takes the refusal only ends this
+        // hop, whose result stays `internal_auth_timeout`. The flush is bounded so a peer that never reads cannot
+        // hold the host's accept.
+        let mut line = busy_refusal(HOST_PRE_AUTH_TIMEOUT_MS).to_string();
+        line.push('\n');
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(HOST_PRE_AUTH_TIMEOUT_MS),
+            async {
+                if hop.socket.write_all(line.as_bytes()).await.is_ok() {
+                    let _ = hop.socket.shutdown().await;
+                }
+            },
+        )
+        .await;
+        return Err(InternalChannelError("internal_auth_timeout", None));
+    };
+    let (client_nonce, server_nonce) = handshake?;
     seal(hop, key, &client_nonce, &server_nonce, InternalRole::Server)
 }
 
