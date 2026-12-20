@@ -1,7 +1,7 @@
 //! Session digest storage (upstream `digest-store.ts`).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -86,18 +86,26 @@ impl SessionDigestStore for MemorySessionDigestStore {
 }
 
 /// Most scan directories kept under `<stateDir>/onboarding/scans`, the newest included; older ones
-/// are removed when a new scan writes its digests.
+/// are removed when a new scan writes its digests, except directories a running scan still holds
+/// locked.
 pub const KEPT_SCAN_DIRS: usize = 8;
+
+/// File inside a scan directory whose exclusive OS lock marks the directory as being written.
+const ACTIVE_SCAN_LOCK: &str = "active.lock";
 
 /// Digests stay on this machine under the engine's own state directory
 /// (`<stateDir>/onboarding/scans/<scanId>/`, owner-only permissions) and are never sent anywhere.
 pub struct FileSessionDigestStore {
     state_dir: PathBuf,
+    /// One scan's write holds this store (`execute_onboarding_session_history` creates it per call),
+    /// so dropping it releases the locks and finished scans return to ordinary retention.
+    active: Mutex<HashMap<String, fs::File>>,
 }
 
 pub fn create_session_digest_store(state_dir: impl Into<PathBuf>) -> FileSessionDigestStore {
     FileSessionDigestStore {
         state_dir: state_dir.into(),
+        active: Mutex::new(HashMap::new()),
     }
 }
 
@@ -117,6 +125,7 @@ impl SessionDigestStore for FileSessionDigestStore {
         let directory = scan_directory(&self.state_dir, scan_id)?;
         fs::create_dir_all(&directory)?;
         set_mode(&directory, 0o700)?;
+        self.lock_scan(scan_id, &directory)?;
         let file = directory.join("digests.jsonl");
         let mut handle = OpenOptions::new().create(true).append(true).open(&file)?;
         handle.write_all(format!("{}\n", digest.to_json_string()).as_bytes())?;
@@ -147,6 +156,11 @@ impl SessionDigestStore for FileSessionDigestStore {
             .collect()
     }
     fn drop_scan(&self, scan_id: &str) -> io::Result<()> {
+        let _ = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(scan_id);
         match fs::remove_dir_all(scan_directory(&self.state_dir, scan_id)?) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
@@ -154,9 +168,56 @@ impl SessionDigestStore for FileSessionDigestStore {
     }
 }
 
-/// Removes the scan directories under `scans` beyond the newest [`KEPT_SCAN_DIRS`], ranked by
-/// the modification time of their digests file; `current` is always kept. Removal is best
-/// effort: a directory that cannot be listed or removed now is retried by the next scan.
+impl FileSessionDigestStore {
+    fn lock_scan(&self, scan_id: &str, directory: &Path) -> io::Result<()> {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Entry::Vacant(slot) = active.entry(scan_id.to_owned()) else {
+            return Ok(());
+        };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join(ACTIVE_SCAN_LOCK))?;
+        match file.try_lock() {
+            Ok(()) => {
+                slot.insert(file);
+            }
+            // A second store for the same scan id finds it already protected.
+            Err(fs::TryLockError::WouldBlock) => {}
+            // A filesystem without advisory locks keeps the previous mtime-only behavior.
+            Err(fs::TryLockError::Error(error)) if error.kind() == io::ErrorKind::Unsupported => {}
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+        Ok(())
+    }
+}
+
+/// Whether a live store still holds the exclusive OS lock on `directory`'s activity file. The probe
+/// drops its own handle on return, so a finished scan's directory stays prunable.
+fn scan_is_active(directory: &Path) -> bool {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(directory.join(ACTIVE_SCAN_LOCK))
+    else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => false,
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(fs::TryLockError::Error(_)) => false,
+    }
+}
+
+/// Removes the finished scan directories under `scans` beyond the newest [`KEPT_SCAN_DIRS`], ranked
+/// by the modification time of their digests file; `current` and directories a running scan still
+/// holds locked are always kept. Removal is best effort: a directory that cannot be listed or
+/// removed now is retried by the next scan.
 fn prune_scans(scans: &Path, current: &str) {
     let Ok(entries) = fs::read_dir(scans) else {
         return;
@@ -175,6 +236,9 @@ fn prune_scans(scans: &Path, current: &str) {
         .collect();
     others.sort_by(|a, b| b.cmp(a));
     for (_, stale) in others.into_iter().skip(KEPT_SCAN_DIRS.saturating_sub(1)) {
+        if scan_is_active(&stale) {
+            continue;
+        }
         // Best effort by design (see above): a failure leaves the directory for the next scan.
         let _ = fs::remove_dir_all(&stale);
     }
@@ -270,12 +334,13 @@ mod tests {
     fn digest_files_are_private_and_old_scan_dirs_are_removed()
     -> Result<(), Box<dyn std::error::Error>> {
         let state = tempfile::tempdir()?;
-        let store = create_session_digest_store(state.path());
         let base = SystemTime::now() - std::time::Duration::from_secs(3_600);
-        // given more scans than are kept, each older than the next
+        // given more scans than are kept, each older than the next, each from its own store as the
+        // tool creates one per scan
         let total = KEPT_SCAN_DIRS + 3;
         for index in 0..total {
             let scan_id = format!("scan-{index:02}");
+            let store = create_session_digest_store(state.path());
             store.put(&scan_id, &digest("k"))?;
             let file = scan_directory(state.path(), &scan_id)?.join("digests.jsonl");
             std::fs::File::options()
@@ -298,6 +363,51 @@ mod tests {
             let mode = std::fs::metadata(latest)?.permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_running_scans_directory_survives_retention_pruning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let state = tempfile::tempdir()?;
+        let base = SystemTime::now() - std::time::Duration::from_secs(3_600);
+        // given a scan still running whose digests are older than every completed scan
+        let running = create_session_digest_store(state.path());
+        running.put("live-scan", &digest("live"))?;
+        let live_digests = scan_directory(state.path(), "live-scan")?.join("digests.jsonl");
+        std::fs::File::options()
+            .write(true)
+            .open(&live_digests)?
+            .set_modified(base)?;
+        // and more completed scans than are kept, each newer than the last
+        let total = KEPT_SCAN_DIRS + 2;
+        for index in 0..total {
+            let scan_id = format!("scan-{index:02}");
+            let store = create_session_digest_store(state.path());
+            store.put(&scan_id, &digest("k"))?;
+            let file = scan_directory(state.path(), &scan_id)?.join("digests.jsonl");
+            std::fs::File::options()
+                .write(true)
+                .open(&file)?
+                .set_modified(base + std::time::Duration::from_secs(index as u64 + 1))?;
+        }
+        // then the running scan keeps its directory and digest while only the newest completed
+        // scans remain
+        assert_eq!(running.list("live-scan")?.len(), 1);
+        let mut expected: Vec<String> = vec!["live-scan".into()];
+        expected.extend((total - KEPT_SCAN_DIRS..total).map(|index| format!("scan-{index:02}")));
+        expected.sort();
+        assert_eq!(entries(&state.path().join("onboarding/scans")), expected);
+        // and once the scan's store drops, its directory returns to ordinary retention
+        drop(running);
+        let later = create_session_digest_store(state.path());
+        later.put("scan-after", &digest("k"))?;
+        let mut expected = (total - KEPT_SCAN_DIRS + 1..total)
+            .map(|index| format!("scan-{index:02}"))
+            .collect::<Vec<_>>();
+        expected.push("scan-after".into());
+        expected.sort();
+        assert_eq!(entries(&state.path().join("onboarding/scans")), expected);
         Ok(())
     }
 }
