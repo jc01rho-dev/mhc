@@ -118,10 +118,15 @@ impl SupervisorActivity {
     }
 
     /// senpi `quiescent`: owner death never turns an unknown observer snapshot into permission to stop a turn.
+    /// Occupancy is the same holders count the idle decision uses (`clients.occupancy(this.sessionHolders)`, #8645):
+    /// an observer that saw the host holds no remaining lease or work.
     pub fn quiescent(&self) -> bool {
         self.observer.healthy()
             && self.runs.busy_sessions() == 0
-            && self.attached == 0
+            && self
+                .session_holders
+                .map_or(self.attached, |holders| self.attached.min(holders))
+                == 0
             && self.unclassified == 0
     }
 
@@ -513,6 +518,13 @@ impl SupervisorOwner {
         }
     }
 
+    /// senpi `reclaimable(activity)`: the bound owner is gone and the host is quiescent, so the supervisor reports
+    /// `reclaim_reason: "owner_gone"` while it waits out the exit grace. Observation only, never permission for
+    /// another process to stop this host (#8645).
+    pub fn reclaimable(&self, activity: &SupervisorActivity) -> bool {
+        self.gone && matches!(self.owner, OwnerRecord::Owned(_)) && activity.quiescent()
+    }
+
     /// senpi `shouldExit`: the owner is gone (pipe EOF or a probed identity), the host is quiescent, and both stayed
     /// so for `OWNER_EXIT_GRACE_MS`; the record is re-read before authorizing, so a new owner's write wins.
     pub fn should_exit(
@@ -610,6 +622,12 @@ impl OwnerCheck {
         let activity = &self.activity;
         self.owner
             .should_exit(|| lock_activity(activity).quiescent(), now, owner_gone)
+    }
+
+    /// senpi `owner.reclaimable(activity)`: the owner is gone and no lease or work remains, read from the same
+    /// activity snapshot the exit decision uses (#8645).
+    pub fn reclaimable(&self) -> bool {
+        self.owner.reclaimable(&lock_activity(&self.activity))
     }
 
     /// The supervisor's ticker pass: a due identity probe runs bounded off the select loop
@@ -762,6 +780,20 @@ mod activity_tests {
         assert_eq!(activity.current(100.).connections, 1);
     }
 
+    // oh-my-openagent#8645: quiescence uses the same holders count as the idle decision, so a healthy observer that
+    // saw the host's last lease end makes it reclaimable/exit-eligible while the observer connection still sits there.
+    #[test]
+    fn quiescence_uses_the_observed_holder_count_not_the_raw_attached_count() {
+        let mut activity = SupervisorActivity::new(1_000.);
+        activity.observer_opened(1);
+        activity.set_clients(1, 0);
+        assert!(!activity.quiescent());
+        assert!(activity.observe_host_event(r#"{"type":"host_occupancy","holders":0}"#));
+        assert!(activity.quiescent());
+        assert!(activity.observe_host_event(r#"{"type":"host_occupancy","holders":1}"#));
+        assert!(!activity.quiescent());
+    }
+
     fn owner_record(dir: &std::path::Path, owner: serde_json::Value) {
         std::fs::write(
             dir.join(OWNER_RECORD_FILE),
@@ -818,6 +850,31 @@ mod activity_tests {
         assert!(owner.should_exit(|| true, 6_000., |_| true));
         owner.stop();
         assert!(!owner.should_exit(|| true, 10_000., |_| true));
+    }
+
+    // oh-my-openagent#8645: the report names `reclaim_reason: "owner_gone"` only when the bound owner is gone and the
+    // host is quiescent; a live owner or any remaining lease/work clears it.
+    #[test]
+    fn a_gone_owner_of_a_quiescent_host_is_reclaimable() {
+        let temp = tempfile::tempdir().unwrap();
+        owner_record(temp.path(), this_owner());
+        let mut owner = SupervisorOwner::new(temp.path().into());
+        owner.start(None, 0.);
+        let mut activity = SupervisorActivity::new(1_000.);
+        activity.observer_opened(1);
+        activity.set_clients(0, 0);
+        assert!(!owner.reclaimable(&activity), "a live owner holds the host");
+        owner.gone = true;
+        assert!(owner.reclaimable(&activity));
+        activity.set_clients(1, 0);
+        assert!(
+            !owner.reclaimable(&activity),
+            "a remaining client lease or work blocks it"
+        );
+        // Losing the observer makes the holders unknown: never reclaimable on an unknown snapshot.
+        activity.set_clients(0, 0);
+        activity.observer_lost(1, false, 100.);
+        assert!(!owner.reclaimable(&activity));
     }
 
     #[test]

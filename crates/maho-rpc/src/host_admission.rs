@@ -3,6 +3,10 @@
 use serde_json::{Map, Value, json};
 use std::sync::Mutex;
 
+/// The `reclaim_reason` a ready protocol report carries when the supervisor lost its owner and sees no remaining
+/// lease or work (senpi `host-admission.ts`, #8645); observation only, never permission to stop the host.
+pub const RECLAIM_REASON_OWNER_GONE: &str = "owner_gone";
+
 pub struct HostAdmission {
     info: Mutex<Map<String, Value>>,
     stopped: tokio::sync::watch::Sender<bool>,
@@ -10,15 +14,25 @@ pub struct HostAdmission {
     replies: Mutex<Vec<tokio::sync::oneshot::Receiver<()>>>,
     /// Clients refused `host_unavailable` since the last hop to the host that connected (senpi#7388).
     hop_refused: std::sync::atomic::AtomicUsize,
+    /// senpi `HostAdmission.reclaimable`: whether the protocol report names `reclaim_reason: "owner_gone"` (#8645).
+    reclaimable: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl HostAdmission {
     pub fn new(info: Map<String, Value>) -> Self {
+        Self::with_reclaimable(info, None)
+    }
+
+    pub fn with_reclaimable(
+        info: Map<String, Value>,
+        reclaimable: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Self {
         Self {
             info: Mutex::new(info),
             stopped: tokio::sync::watch::channel(false).0,
             replies: Mutex::new(Vec::new()),
             hop_refused: std::sync::atomic::AtomicUsize::new(0),
+            reclaimable,
         }
     }
 
@@ -50,10 +64,19 @@ impl HostAdmission {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let stopping = self.stopping();
         info.insert(
             "lifecycle".into(),
-            if self.stopping() { "stopping" } else { "ready" }.into(),
+            if stopping { "stopping" } else { "ready" }.into(),
         );
+        if !stopping
+            && self
+                .reclaimable
+                .as_ref()
+                .is_some_and(|reclaimable| reclaimable())
+        {
+            info.insert("reclaim_reason".into(), RECLAIM_REASON_OWNER_GONE.into());
+        }
         info
     }
 
@@ -145,6 +168,28 @@ pub fn host_unavailable_response(id: Option<&Value>, command: &str, detail: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_reclaimable_ready_host_names_owner_gone_and_a_stopping_one_does_not() {
+        let info = json!({"instanceId":"i","capabilities":[]})
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let admission =
+            HostAdmission::with_reclaimable(info.clone(), Some(std::sync::Arc::new(|| true)));
+        assert_eq!(admission.protocol()["lifecycle"], "ready");
+        assert_eq!(
+            admission.protocol()["reclaim_reason"],
+            RECLAIM_REASON_OWNER_GONE
+        );
+        // A stopping host is never offered as reclaimable.
+        admission.stop();
+        assert_eq!(admission.protocol()["lifecycle"], "stopping");
+        assert!(!admission.protocol().contains_key("reclaim_reason"));
+        // A host whose owner still holds it names nothing either.
+        let held = HostAdmission::with_reclaimable(info, Some(std::sync::Arc::new(|| false)));
+        assert!(!held.protocol().contains_key("reclaim_reason"));
+    }
+
     #[test]
     fn stop_is_monotonic_and_reported_in_protocol_and_refusals() {
         let admission = HostAdmission::new(

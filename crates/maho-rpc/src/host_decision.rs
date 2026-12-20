@@ -388,6 +388,7 @@ mod tests {
             install_path: None,
             install_present: None,
             runtime_build_id: None,
+            reclaim_reason: None,
         }
     }
     #[test]
