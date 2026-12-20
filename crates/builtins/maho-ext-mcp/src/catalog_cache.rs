@@ -232,7 +232,6 @@ pub async fn collect_server_catalog_for_cache_in(
             connection.env(),
         )
     });
-    use crate::catalog::collect_client_pages;
     let client = connection.client()?;
     // Each list's pages fold into its caching hints (list-cache-hints.ts `McpListCacheHintsRecorder`).
     let hints = crate::list_cache_hints::McpListCacheHintsRecorder::new();
