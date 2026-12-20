@@ -34,7 +34,7 @@ pub type SettledAck = tokio::sync::oneshot::Receiver<()>;
 /// its waiters, so a transport can batch results without blocking a runtime thread.
 pub type SettledAckCallback = Arc<dyn Fn(&TaskRecord, &str) -> SettledAck + Send + Sync>;
 
-/// Reads a session's current permission mode for the children it starts.
+/// Reads a session's current permission mode and tool exclusions for the children it starts.
 pub type PermissionSource = Arc<dyn Fn() -> ChildPermissions + Send + Sync>;
 
 pub struct TaskManagerOptions {

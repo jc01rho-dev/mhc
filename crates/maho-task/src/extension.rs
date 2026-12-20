@@ -377,8 +377,9 @@ impl Shared {
             }))
         };
         manager.set_steer_channel(self.steer.clone());
-        if let Some(runtime) = &self.runtime {
-            manager.set_permission_source(session_id, permission_source(runtime.clone()));
+        // A stale instance whose runtime a reload retired must not replace the live session's source.
+        if let Some(source) = self.runtime.clone().and_then(permission_source) {
+            manager.set_permission_source(session_id, source);
         }
         if let Some(sender) = &self.sender {
             crate::transport::bind_settled_batcher(
@@ -396,31 +397,34 @@ impl Shared {
 const PERMISSION_PRESET_FLAG: &str = "permission-preset";
 const PERMISSION_RULES_FLAG: &str = "permission";
 
-/// The session's permission mode for its children, read live so a run that starts later (queued,
-/// resumed) gets the mode the session has then. Once the session's runtime is gone, the last mode
-/// read while it was active is kept rather than none.
-fn permission_source(runtime: ExtensionRuntime) -> crate::manager::PermissionSource {
+/// The session's permission mode and tool exclusions for its children, read live so a run that
+/// starts later (queued, resumed) gets what the session has then. Once the session's runtime is
+/// gone, the last values read while it was active are kept rather than none. `None` when the
+/// runtime is already retired: such a source could only ever report no mode.
+fn permission_source(runtime: ExtensionRuntime) -> Option<crate::manager::PermissionSource> {
     let read = move || {
-        let text = |name| match runtime.get_flag(name) {
-            Some(FlagValue::String(value)) if !value.trim().is_empty() => Some(value),
+        // Fails once the runtime is retired; the flag snapshot below never panics on a retired one.
+        let exclude_tools = runtime.excluded_tool_names().ok()?;
+        let flags = runtime.flag_values();
+        let text = |name: &str| match flags.get(name) {
+            Some(FlagValue::String(value)) if !value.trim().is_empty() => Some(value.clone()),
             _ => None,
         };
-        runtime
-            .assert_active()
-            .is_ok()
-            .then(|| crate::runner::ChildPermissions {
-                preset: text(PERMISSION_PRESET_FLAG),
-                rules: text(PERMISSION_RULES_FLAG),
-            })
+        Some(crate::runner::ChildPermissions {
+            preset: text(PERMISSION_PRESET_FLAG),
+            rules: text(PERMISSION_RULES_FLAG),
+            exclude_tools,
+        })
     };
-    let last = Mutex::new(read().unwrap_or_default());
-    Arc::new(move || {
+    let last = Mutex::new(read()?);
+    let source: crate::manager::PermissionSource = Arc::new(move || {
         let mut last = lock(&last);
         if let Some(current) = read() {
             *last = current;
         }
         last.clone()
-    })
+    });
+    Some(source)
 }
 
 fn text_result(text: String, details: Value) -> ToolResult {

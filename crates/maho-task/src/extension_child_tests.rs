@@ -1,15 +1,21 @@
-//! What a session hands the children it starts: its permission mode, read when each run starts.
-//! Runs are driven by a fake runner; every wait is on an exact event with a bounded timeout.
+//! What a session hands the children it starts: its permission mode and tool exclusions, read when
+//! each run starts. Runs are driven by a fake runner; every wait is on an exact event with a
+//! bounded timeout.
 use super::*;
 use crate::record::TaskRecord;
 use crate::runner::{BoxFuture, ProcessRunner, RunOutcome, RunSpec};
+use maho_ext_api::{
+    ExtensionActions, ExtensionFailure, SendUserMessageOptions, ToolInfo, UserMessageContent,
+};
+use tokio::sync::mpsc;
 
 const LIMIT: Duration = Duration::from_secs(10);
 
 /// Writes `echo:<prompt>` and exits 0; a prompt containing `hold` first waits for
-/// [`Fake::release`] (or a cancel). Each run's spec is kept.
+/// [`Fake::release`] (or a cancel). Each run's spec is kept and its task id reported on `started`.
 struct Fake {
     specs: Mutex<Vec<RunSpec>>,
+    started: mpsc::UnboundedSender<String>,
     release: tokio::sync::Semaphore,
 }
 
@@ -23,6 +29,7 @@ impl TaskRunner for Fake {
         Box::pin(async move {
             on_start(None);
             lock(&self.specs).push(spec.clone());
+            let _ = self.started.send(spec.task_id.clone());
             if spec.prompt.contains("hold") {
                 tokio::select! {
                     permit = self.release.acquire() => permit.expect("semaphore open").forget(),
@@ -57,14 +64,17 @@ struct Harness {
     _dir: tempfile::TempDir,
     scope: TaskScope,
     fake: Arc<Fake>,
+    started: mpsc::UnboundedReceiver<String>,
 }
 
 impl Harness {
     /// A session with the configuration `view` and `runtime` (its flags), as a live session has.
     fn with_runtime(view: Value, runtime: ExtensionRuntime) -> Self {
         let dir = tempfile::tempdir().expect("tmp");
+        let (sender, started) = mpsc::unbounded_channel();
         let fake = Arc::new(Fake {
             specs: Mutex::default(),
+            started: sender,
             release: tokio::sync::Semaphore::new(0),
         });
         let runner: Arc<dyn TaskRunner> = fake.clone();
@@ -81,6 +91,7 @@ impl Harness {
             _dir: dir,
             scope,
             fake,
+            started,
         }
     }
 
@@ -100,6 +111,13 @@ impl Harness {
             .expect("record");
         assert!(!record.status.is_active(), "{id} still {:?}", record.status);
         record
+    }
+
+    async fn next_start(&mut self) -> String {
+        tokio::time::timeout(LIMIT, self.started.recv())
+            .await
+            .expect("a run started in time")
+            .expect("runner alive")
     }
 
     fn spec_of(&self, id: &str) -> RunSpec {
@@ -152,14 +170,252 @@ async fn children_inherit_the_session_permission_mode() {
     );
 
     runtime.set_flag(PERMISSION_PRESET_FLAG, FlagValue::String("ask".into()));
-    harness
-        .scope
-        .manager()
-        .resume(&id, Some("more"), true)
-        .expect("resumed");
-    harness.settle(&id).await;
+    // A handle taken before the change: `scope.manager()` would register a fresh source and
+    // hide whether the registered one reads live.
+    let manager = harness.scope.manager();
+    manager.resume(&id, Some("more"), true).expect("resumed");
+    tokio::time::timeout(LIMIT, manager.wait(&id, Some(LIMIT)))
+        .await
+        .expect("settled in time");
     assert_eq!(
         value_of(&argv(&harness.spec_of(&id)), "--permission-preset").as_deref(),
         Some("ask")
+    );
+}
+
+/// A queued run takes the mode in force when it starts, not when it was queued. No call to
+/// `Shared::manager` happens after the change, so only the source's own live read can see it.
+#[tokio::test]
+async fn a_queued_run_reads_the_mode_when_it_starts() {
+    let runtime = ExtensionRuntime::default();
+    runtime.set_flag(
+        PERMISSION_PRESET_FLAG,
+        FlagValue::String("read-only".into()),
+    );
+    let mut harness =
+        Harness::with_runtime(json!({"task": {"default_concurrency": 1}}), runtime.clone());
+    let first_id = harness.start("hold the only slot");
+    assert_eq!(harness.next_start().await, first_id);
+    let second_id = harness.start("wait for a slot");
+    let manager = harness.scope.manager();
+    // Let the queued run's own task reach its slot wait before the mode changes, so a read
+    // taken anywhere before the slot is granted sees the old mode.
+    for _ in 0..3 {
+        tokio::task::yield_now().await;
+    }
+    runtime.set_flag(PERMISSION_PRESET_FLAG, FlagValue::String("ask".into()));
+    harness.fake.release.add_permits(1);
+    tokio::time::timeout(LIMIT, manager.wait(&first_id, Some(LIMIT)))
+        .await
+        .expect("first settled");
+    tokio::time::timeout(LIMIT, manager.wait(&second_id, Some(LIMIT)))
+        .await
+        .expect("second settled");
+    assert_eq!(
+        harness.spec_of(&first_id).permissions.preset.as_deref(),
+        Some("read-only")
+    );
+    assert_eq!(
+        harness.spec_of(&second_id).permissions.preset.as_deref(),
+        Some("ask")
+    );
+}
+
+/// A manager handle taken while the runtime was live keeps the last mode once it is retired.
+#[tokio::test]
+async fn a_retired_runtime_keeps_the_last_mode() {
+    let runtime = ExtensionRuntime::default();
+    runtime.set_flag(
+        PERMISSION_PRESET_FLAG,
+        FlagValue::String("read-only".into()),
+    );
+    let harness = Harness::with_runtime(json!({}), runtime.clone());
+    let id = harness.start("first");
+    harness.settle(&id).await;
+    let manager = harness.scope.manager();
+    runtime.invalidate("session replaced");
+    manager.resume(&id, Some("more"), true).expect("resumed");
+    tokio::time::timeout(LIMIT, manager.wait(&id, Some(LIMIT)))
+        .await
+        .expect("settled in time");
+    assert_eq!(
+        harness.spec_of(&id).permissions.preset.as_deref(),
+        Some("read-only")
+    );
+}
+
+/// NF-1: an extension instance whose runtime a reload retired asks for the manager (as the
+/// process-wide workflow scheduler does); it must not replace the live source with an empty one.
+#[tokio::test]
+async fn a_stale_registration_after_retirement_keeps_the_mode() {
+    let runtime = ExtensionRuntime::default();
+    runtime.set_flag(
+        PERMISSION_PRESET_FLAG,
+        FlagValue::String("read-only".into()),
+    );
+    let harness = Harness::with_runtime(json!({}), runtime.clone());
+    let id = harness.start("first");
+    harness.settle(&id).await;
+    runtime.invalidate("session replaced");
+    let manager = harness.scope.manager();
+    manager.resume(&id, Some("more"), true).expect("resumed");
+    tokio::time::timeout(LIMIT, manager.wait(&id, Some(LIMIT)))
+        .await
+        .expect("settled in time");
+    assert_eq!(
+        harness.spec_of(&id).permissions.preset.as_deref(),
+        Some("read-only")
+    );
+}
+
+/// The session's `--exclude-tools` entries as the bound session reports them.
+struct Excluding(Vec<String>);
+
+impl ExtensionActions for Excluding {
+    fn send_message(
+        &self,
+        _: CustomMessage,
+        _: SendMessageOptions,
+    ) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn send_user_message(
+        &self,
+        _: UserMessageContent,
+        _: SendUserMessageOptions,
+    ) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn append_entry(&self, _: &str, _: Option<Value>) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn get_all_tools(&self) -> Result<Vec<ToolInfo>, ExtensionFailure> {
+        Ok(Vec::new())
+    }
+    fn excluded_tool_names(&self) -> Result<Vec<String>, ExtensionFailure> {
+        Ok(self.0.clone())
+    }
+}
+
+/// A child inherits the parent's `--exclude-tools` (GOAT's `computer` ban), added to the
+/// exclusions of its own agent definition.
+#[tokio::test]
+async fn children_inherit_the_session_tool_exclusions() {
+    let runtime = ExtensionRuntime::default();
+    runtime.bind(Arc::new(Excluding(vec![
+        "computer".into(),
+        "computer_*".into(),
+        "bash".into(),
+    ])));
+    let harness = Harness::with_runtime(
+        json!({"agents": {"task": {"disallowed_tools": ["bash", "eval"]}}}),
+        runtime,
+    );
+    let id = harness.start("where is it");
+    harness.settle(&id).await;
+    let args = argv(&harness.spec_of(&id));
+    let at = args
+        .iter()
+        .position(|arg| arg == "--exclude-tools")
+        .expect("--exclude-tools");
+    let excluded: Vec<&str> = args[at + 1].split(',').collect();
+    for tool in ["bash", "eval", "computer", "computer_*"] {
+        assert_eq!(
+            excluded.iter().filter(|name| **name == tool).count(),
+            1,
+            "{tool} in {excluded:?}"
+        );
+    }
+}
+
+/// The real process runner: argv at the exec boundary carries the mode and nothing of
+/// `--mcp-config`.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_real_child_argv_has_the_mode_and_no_mcp_config() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tmp");
+    let dump = dir.path().join("argv.txt");
+    let script = dir.path().join("fake-mhc.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\nprintf done\n",
+            dump.display()
+        ),
+    )
+    .expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let runtime = ExtensionRuntime::default();
+    runtime.set_flag(
+        PERMISSION_PRESET_FLAG,
+        FlagValue::String("read-only".into()),
+    );
+    runtime.set_flag(
+        PERMISSION_RULES_FLAG,
+        FlagValue::String("bash=deny,edit=ask".into()),
+    );
+    runtime.set_flag(
+        "mcp-config",
+        FlagValue::String("/run/sentinel-token-file.json".into()),
+    );
+    let config = TaskExtension {
+        agent_dir: Some(dir.path().join("agent")),
+        runner: Arc::new(ProcessRunner::new(&script)),
+        available_models: Arc::new(|| vec!["p/m".to_owned()]),
+        isolation: None,
+        observers: Vec::new(),
+        hooks: HookChain::default(),
+        addons: Vec::new(),
+        project_trusted: false,
+    };
+    let mut scope = TaskScope::detached(
+        config,
+        dir.path().to_path_buf(),
+        "S",
+        json!({"task": {"state_dir": dir.path().join("state")}}),
+    );
+    Arc::get_mut(&mut scope.shared).expect("unshared").runtime = Some(runtime);
+    let result = run_task_tool(
+        Arc::clone(&scope.shared),
+        json!({"task": "where is it", "model": "p/m"}),
+        (*scope.info).clone(),
+        CancelToken::default(),
+    )
+    .await
+    .expect("task");
+    let ids = result
+        .details
+        .as_ref()
+        .and_then(|details| details.get("ids"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let id = ids.first().and_then(Value::as_str).expect("id");
+    let record = tokio::time::timeout(LIMIT, scope.manager().wait(id, Some(LIMIT)))
+        .await
+        .expect("in time")
+        .expect("record");
+    assert!(!record.status.is_active());
+    let argv_text = std::fs::read_to_string(&dump).expect("argv dump");
+    let lines: Vec<&str> = argv_text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| *l == "--permission-preset")
+        .expect("preset flag");
+    assert_eq!(
+        &lines[at..at + 5],
+        [
+            "--permission-preset",
+            "read-only",
+            "--permission",
+            "bash=deny,edit=ask",
+            "--"
+        ]
+    );
+    assert_eq!(lines.last().copied(), Some("where is it"));
+    assert!(
+        !argv_text.contains("mcp-config") && !argv_text.contains("sentinel-token-file"),
+        "{argv_text}"
     );
 }
