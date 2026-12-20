@@ -16,6 +16,8 @@ pub struct Ic8Run {
     pub root: PathBuf,
     pub clock: PathBuf,
     pub exit: ExitServer,
+    /// The bootstrap's own clock when a case pins the two observers apart, else `None`.
+    pub bootstrap_clock: Option<PathBuf>,
 }
 pub struct Ic8Harness {
     roots: Vec<tempfile::TempDir>,
@@ -96,7 +98,24 @@ impl Ic8Harness {
             root: path,
             clock,
             exit,
+            bootstrap_clock: None,
         })
+    }
+    /// Pins the bootstrap (the spawned `--child-bootstrap` child) to its own clock sequence, so
+    /// only one enforcer ever observes the deadline (upstream `splitSupervisorClocks`).
+    pub fn split_bootstrap_clock(&self, run: &mut Ic8Run, initial: f64) -> Result<(), String> {
+        run.bootstrap_clock = Some(
+            super::supervisor_test_signals::create_test_clock(&run.root.join("bootstrap"), initial)
+                .map_err(|error| error.to_string())?,
+        );
+        Ok(())
+    }
+    pub fn advance_bootstrap_clock(&self, run: &Ic8Run, instant: f64) -> Result<(), String> {
+        let Some(clock) = run.bootstrap_clock.as_ref() else {
+            return Err("no bootstrap clock was pinned for this run".into());
+        };
+        super::supervisor_test_signals::advance_test_clock(clock, instant)
+            .map_err(|error| error.to_string())
     }
     pub fn launch_supervisor(
         &mut self,
@@ -122,6 +141,9 @@ impl Ic8Harness {
                 "OMO_MEMORY_SUPERVISOR_TASKKILL_COMMAND",
                 serde_json::to_string(&taskkill).map_err(|error| error.to_string())?,
             );
+        if let Some(clock) = run.bootstrap_clock.as_ref() {
+            command.env("TEST_BOOTSTRAP_CLOCK", clock);
+        }
         #[cfg(unix)]
         command.process_group(0);
         #[cfg(windows)]
@@ -159,6 +181,25 @@ impl Ic8Harness {
     pub fn advance_clock(&self, run: &Ic8Run, instant: f64) -> Result<(), String> {
         super::supervisor_test_signals::advance_test_clock(&run.clock, instant)
             .map_err(|error| error.to_string())
+    }
+    /// The model child's pid from the ledger, bounded by the harness wait budget.
+    pub async fn wait_for_ledger_child(&self, run: &Ic8Run) -> Result<u32, String> {
+        let path = run.root.join("ledger.json");
+        super::supervisor_test_signals::wait_for_filesystem_state(
+            &run.root,
+            || async {
+                let Ok(ledger) = super::run_artifacts::read_run_json::<serde_json::Value>(&path)
+                else {
+                    return Ok(None);
+                };
+                Ok(ledger["childPid"]
+                    .as_u64()
+                    .and_then(|pid| u32::try_from(pid).ok()))
+            },
+            IC8_WAIT_MS,
+            "ledger child pid",
+        )
+        .await
     }
     pub fn track_process_group(&mut self, pid: u32) {
         self.live.insert(pid);
@@ -250,6 +291,15 @@ mod tests {
         assert_eq!(
             super::super::supervisor_process_identity::read_injected_clock(&run.clock),
             3000.0
+        );
+        assert!(run.bootstrap_clock.is_none());
+        harness.split_bootstrap_clock(&mut run, 1000.0).unwrap();
+        harness.advance_bootstrap_clock(&run, 2500.0).unwrap();
+        assert_eq!(
+            super::super::supervisor_process_identity::read_injected_clock(
+                run.bootstrap_clock.as_ref().expect("bootstrap clock")
+            ),
+            2500.0
         );
         assert!(harness.cleanup().await.is_ok());
         assert!(!run.root.exists());
