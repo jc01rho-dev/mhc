@@ -50,18 +50,27 @@ pub enum HandoffAdmission {
     },
 }
 
-/// A requester's stated engine `{ text, ordinal }`: `Ok(None)` when it sent none, `Err(())` when what it sent is
-/// malformed.
-pub fn parse_wire_engine(value: Option<&Value>) -> Result<Option<EngineBuildIdentity>, ()> {
+/// Why a stated successor engine was rejected: the request's `successor_engine` is not `{ text, ordinal }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireEngineError;
+
+/// A requester's stated engine `{ text, ordinal }`: `Ok(None)` when it sent none, `Err(WireEngineError)` when what it
+/// sent is malformed.
+pub fn parse_wire_engine(
+    value: Option<&Value>,
+) -> Result<Option<EngineBuildIdentity>, WireEngineError> {
     let Some(value) = value else {
         return Ok(None);
     };
-    let object = value.as_object().ok_or(())?;
-    let text = object.get("text").and_then(Value::as_str).ok_or(())?;
+    let object = value.as_object().ok_or(WireEngineError)?;
+    let text = object
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or(WireEngineError)?;
     let ordinal = object
         .get("ordinal")
         .and_then(crate::host_protocol_info::parse_engine_ordinal)
-        .ok_or(())?;
+        .ok_or(WireEngineError)?;
     Ok(Some(engine_identity_of(text, ordinal)))
 }
 
@@ -83,7 +92,7 @@ pub fn judge_handoff_admission(
     }
     let successor = match parse_wire_engine(record.get("successor_engine")) {
         Ok(successor) => successor,
-        Err(()) => {
+        Err(_) => {
             return HandoffAdmission::Refused {
                 reason: "invalid_request",
                 detail: "successor_engine must be { text, ordinal: [y, m, d, n, epoch] }".into(),
@@ -116,6 +125,8 @@ pub type PublicOwnerCallback = Box<dyn Fn() -> PublicOwnerFuture + Send + Sync>;
 /// The sessions this host holds; it drains with no successor in place only when there are none.
 pub type SessionCountFuture = Pin<Box<dyn std::future::Future<Output = usize> + Send>>;
 pub type SessionCountCallback = Box<dyn Fn() -> SessionCountFuture + Send + Sync>;
+/// Checks the presented nonce against the operator's fresh downgrade consent; uses it up.
+pub type DowngradeConsentCallback = Box<dyn Fn(Option<&Value>) -> bool + Send + Sync>;
 
 /// The host hooks a handoff admission needs: the host's own engine, the drain a used-up grant starts, its log, the
 /// operator's consent, who answers on the public socket now, the sessions this host holds, and the clock grants expire
@@ -126,7 +137,7 @@ pub struct HandoffAdmissionHooks {
     pub log: Box<dyn Fn(String) + Send + Sync>,
     /// Whether the presented nonce names the operator's fresh downgrade consent in this generation's directory; uses
     /// it up.
-    pub consent: Box<dyn Fn(Option<&Value>) -> bool + Send + Sync>,
+    pub consent: DowngradeConsentCallback,
     /// Who answers on this host's public socket now: the second value is `true` while it is still this host.
     pub public_owner: PublicOwnerCallback,
     /// The sessions this host holds.

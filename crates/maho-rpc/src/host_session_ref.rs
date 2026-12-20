@@ -169,7 +169,7 @@ pub(crate) async fn resolve_durable_id_within(
         return Some(ResolvedSessionRef::Ambiguous(files.into_iter().collect()));
     }
     if let Some(row) = live_rows.first() {
-        return Some(from_row(*row));
+        return Some(from_row(row));
     }
     transcripts.into_iter().next().map(parked)
 }
