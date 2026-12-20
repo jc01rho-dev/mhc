@@ -74,7 +74,7 @@ fn shared_identity_uses_pinned_locale_key_order() {
             "/agent",
             "/cwd"
         ),
-        "043e6fda079fa6a6e83e12ad7323deaebb4dabf05801d7b61a14a12789cf1887"
+        "2bded9c8fa8c7206cec37564906959bef28a7aee09d632bf4bc101e83c826273"
     );
 }
 #[test]
@@ -128,7 +128,7 @@ fn identity_keys_the_credential_identity() {
     );
     assert_eq!(
         none,
-        "576aa22c3430e3e2e7a7e4b7fdc0764b9bcb9ec6c4d81ad937b926d339213631"
+        "3bfba62976d2700a437d47a38011bbf0e546af3416afbbe2322adc7dce0a16fe"
     );
     assert_ne!(
         shared_mcp_key(
@@ -193,7 +193,7 @@ async fn identity_keys_a_project_skill_servers_authority_digests() {
         "agentDir":"/agent","args":plain.args,"auth":plain.auth,"bearer":null,"command":plain.command,"connectTimeoutMs":plain.connect_timeout_ms,
         "credentialIdentity":"none","cwd":plain.cwd.as_deref().unwrap_or("/cwd"),"declarationDigest":authority.identity,"env":plain.env.clone().unwrap_or_default(),
         "headers":plain.headers,"logLevel":plain.log_level,"name":"probe","oauth":plain.oauth,"policyDigest":authority.policy_digest,
-        "skillAuthorityDigest":authority.provenance_digest,"type":plain.transport,"url":null,
+        "protocol":"auto","skillAuthorityDigest":authority.provenance_digest,"type":plain.transport,"url":null,
     });
     // Every key here is ASCII lowercase-first, so plain byte order equals localeCompare order.
     let stable = |value: &serde_json::Value| -> String {
@@ -278,4 +278,126 @@ fn header_and_client_secret_inputs_decide_the_scope() {
         json!({"command": "server", "headers": {"X-Label": {"$env": "TOKEN"}}}),
     );
     assert!(shareable(&plain, None));
+}
+fn declared_server(server: serde_json::Value) -> McpServerConfig {
+    maho_ext_mcp::config::normalize_server(serde_json::from_value(server).expect("server config"))
+}
+/// senpi e1f59f0cd0: one classification names the narrowest scope; a session input wins even when another input
+/// names a common directory.
+#[test]
+fn sharing_scope_is_the_narrowest_input() {
+    use maho_ext_mcp::config_schema::McpSharingScope;
+    let scope = |server: serde_json::Value, cwd: Option<&str>| {
+        mcp_sharing_scope(&declared_server(server), cwd)
+    };
+    let http = scope(
+        json!({"type":"http","url":"http://127.0.0.1:1/mcp","env":{"SESSION_ID":"x"}}),
+        None,
+    );
+    assert_eq!(http, McpSharingScope::Host);
+    assert_eq!(
+        scope(json!({"command":"server"}), None),
+        McpSharingScope::Host
+    );
+    assert_eq!(
+        scope(
+            json!({"command":"server","env":{"PROJECT_CWD":"/work"}}),
+            None
+        ),
+        McpSharingScope::Directory
+    );
+    assert_eq!(
+        scope(json!({"command":"server","args":["${cwd}/data"]}), None),
+        McpSharingScope::Directory
+    );
+    assert_eq!(
+        scope(
+            json!({"command":"server","env":{"PROJECT_CWD":"/work"}}),
+            Some("/work")
+        ),
+        McpSharingScope::Directory
+    );
+    assert_eq!(
+        scope(
+            json!({"command":"server","env":{"PROJECT_CWD":"/work","LABEL":"${SESSION_ID:-private}"}}),
+            Some("/work")
+        ),
+        McpSharingScope::Session
+    );
+    assert_eq!(
+        scope(
+            json!({"command":"server","env":{"SESSION_ID":"private"}}),
+            None
+        ),
+        McpSharingScope::Session
+    );
+    assert_eq!(
+        scope(
+            json!({"command":"server","headers":{"X-Label":"${SESSION_ID}"}}),
+            None
+        ),
+        McpSharingScope::Session
+    );
+    assert!(!shareable(
+        &declared_server(json!({"command":"server","env":{"PROJECT_CWD":"/work"}})),
+        Some("/work")
+    ));
+    assert!(shareable(
+        &declared_server(json!({"command":"server"})),
+        Some("/work")
+    ));
+}
+/// senpi e1f59f0cd0: a resolved template still inherits its provenance's scope, narrowed to the scope enum.
+#[test]
+fn inherited_sharing_scope_narrows_to_the_source_scope() {
+    use maho_ext_mcp::config_schema::McpSharingScope;
+    let mut directory = declared_server(json!({"command":"server","args":["${cwd}"]}));
+    directory.sharing_scope = McpSharingScope::Directory;
+    let mut resolved = declared_server(json!({"command":"server","args":["resolved"]}));
+    inherit_mcp_sharing_scope(&directory, &mut resolved);
+    assert_eq!(resolved.sharing_scope, McpSharingScope::Directory);
+    assert!(!shareable(&resolved, None));
+    let mut session = declared_server(json!({"command":"server","env":{"SESSION_TOKEN":"x"}}));
+    session.sharing_scope = McpSharingScope::Session;
+    inherit_mcp_sharing_scope(&session, &mut resolved);
+    assert_eq!(resolved.sharing_scope, McpSharingScope::Session);
+    let host = declared_server(json!({"command":"server"}));
+    let mut plain = declared_server(json!({"command":"server"}));
+    inherit_mcp_sharing_scope(&host, &mut plain);
+    assert_eq!(plain.sharing_scope, McpSharingScope::Host);
+    assert!(shareable(&plain, None));
+}
+/// senpi e1f59f0cd0: `protocol` is a transport input, so two protocol settings never pool.
+#[test]
+fn shared_identity_keys_the_protocol_setting() {
+    let config = |protocol: Option<ProtocolSetting>| McpServerConfig {
+        transport: Some(Transport::Stdio),
+        protocol,
+        command: Some("fixture".into()),
+        ..Default::default()
+    };
+    let env = BTreeMap::new();
+    let auto = shared_mcp_key("fx", &config(None), Some(&env), None, "/agent", "/cwd");
+    assert_eq!(
+        auto,
+        shared_mcp_key(
+            "fx",
+            &config(Some(ProtocolSetting::Auto)),
+            Some(&env),
+            None,
+            "/agent",
+            "/cwd"
+        )
+    );
+    assert_ne!(
+        auto,
+        shared_mcp_key(
+            "fx",
+            &config(Some(ProtocolSetting::Legacy)),
+            Some(&env),
+            None,
+            "/agent",
+            "/cwd"
+        )
+    );
 }
