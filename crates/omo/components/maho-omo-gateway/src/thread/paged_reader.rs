@@ -50,9 +50,7 @@ pub fn stale_entry_cursor() -> ThreadToolFailure {
     )
 }
 
-pub fn is_entry_cursor(raw: &str) -> bool {
-    decode_entry_cursor(raw).is_some()
-}
+pub use super::read_cursor::is_entry_cursor;
 
 pub fn entry_read_window(read: &EntryRead) -> Option<usize> {
     if let Some(window) = read.window {

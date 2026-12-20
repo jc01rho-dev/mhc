@@ -32,7 +32,7 @@ const ENGINE_RETIRED_DIRECTORY: &str = "retired-sessions";
 
 /// Percent-encodes a durable id as JavaScript's `encodeURIComponent` does: the unreserved ASCII
 /// `A-Za-z0-9-_.!~*'()` stay as they are, and every other UTF-8 byte becomes uppercase `%XX`.
-fn encode_durable_id(durable_id: &str) -> String {
+pub(crate) fn encode_durable_id(durable_id: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(durable_id.len());
     for byte in durable_id.bytes() {
