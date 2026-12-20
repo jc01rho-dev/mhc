@@ -31,7 +31,7 @@ use protocols::antml::recovery_stream::create_antml_invoke_recovery_stream_parse
 use protocols::kimi_xtml::recovery_stream::create_xtml_recovery_stream_parser;
 use protocols::kimi_xtml::thinking_recovery_stream::wrap_stream_with_kimi_thinking_recovery;
 use recovery_stream_wrapper::{InvokeRecoveryOptions, wrap_stream_with_invoke_recovery};
-use replay_recovery::create_replay_recovery_parser;
+use replay_recovery::{create_replay_recovery_parser, quoted_replay_calls};
 use types::{RecoveryProtocol, ToolCallFormat};
 
 pub use context_transformer::{get_protocol, transform_context};
@@ -139,22 +139,32 @@ pub fn wrap_stream_with_model_recovery(
     if !enabled && (model.api == "google-generative-ai" || model.api == "google-vertex") {
         return recovered_stream;
     }
-    // A projection snapshots mutable partials and changes their timing. Native providers
-    // need no projection just because tools were declared. The low-level, history-less
-    // API remains an explicit request for recovery.
-    if !enabled
-        && let Some(history) = history
-        && !has_foreign_tool_history(model, history)
-    {
-        return recovered_stream;
-    }
+    // A valid header shows only that an action is well formed, not that the model meant to act (#8682).
+    // Promote one only where history from another model could have taught the syntax as an action,
+    // and never one the request itself showed as text. The low-level, history-less API remains an
+    // explicit request for recovery.
+    let quoted = match history {
+        None => Some(std::collections::HashSet::new()),
+        Some(history) => {
+            if has_foreign_tool_history(model, history) {
+                Some(quoted_replay_calls(history))
+            } else {
+                None
+            }
+        }
+    };
     if !enabled || uses_unsigned_replay(model) {
+        // A projection snapshots mutable partials and changes their timing. Native providers
+        // need no projection just because tools were declared.
+        let Some(quoted) = quoted else {
+            return recovered_stream;
+        };
         return wrap_stream_with_invoke_recovery(
             recovered_stream,
             tools.to_vec(),
             InvokeRecoveryOptions {
-                create_parser: Some(std::sync::Arc::new(|tools| {
-                    create_replay_recovery_parser(tools, None)
+                create_parser: Some(std::sync::Arc::new(move |tools| {
+                    create_replay_recovery_parser(tools, quoted.clone(), None)
                 })),
                 protocol: RecoveryProtocol::Replay,
             },
@@ -168,7 +178,10 @@ pub fn wrap_stream_with_model_recovery(
             } else {
                 create_antml_invoke_recovery_stream_parser(tools.clone(), None)
             };
-            create_replay_recovery_parser(tools, Some(primary))
+            match &quoted {
+                Some(quoted) => create_replay_recovery_parser(tools, quoted.clone(), Some(primary)),
+                None => primary,
+            }
         })),
         protocol: if kimi {
             ToolCallFormat::KimiXtml.into()

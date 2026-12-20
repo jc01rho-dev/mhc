@@ -9,8 +9,10 @@ use std::collections::HashSet;
 
 use crate::tool_call_middleware::protocols::anthropic_xml::recovery_stream::RecoveryStreamParser;
 use crate::tool_call_middleware::types::{StreamParser, StreamParserEvent};
-use crate::types::{Tool, ToolCall};
-use crate::utils::replay_header::{REPLAY_HEADER, REPLAY_MARKER};
+use crate::types::{ContentBlock, Message, Tool, ToolCall, UserContent};
+use crate::utils::replay_header::{
+    REPLAY_HEADER, REPLAY_MARKER, replay_call_key, replay_call_keys,
+};
 use crate::utils::validation::validate_tool_arguments;
 
 const MAX_LENGTH: usize = 64 * 1024;
@@ -27,8 +29,43 @@ fn split_batch(text: &str) -> Vec<&str> {
     parts
 }
 
+fn collect_text_block_keys(keys: &mut HashSet<String>, blocks: &[ContentBlock]) {
+    for block in blocks {
+        if let ContentBlock::Text(text) = block {
+            keys.extend(replay_call_keys(&text.text));
+        }
+    }
+}
+
+fn collect_user_content_keys(keys: &mut HashSet<String>, content: &UserContent) {
+    match content {
+        UserContent::Text(text) => keys.extend(replay_call_keys(text)),
+        UserContent::Blocks(blocks) => collect_text_block_keys(keys, blocks),
+    }
+}
+
+/// Headers the request itself showed the model as text: a document, a tool result or a user message.
+/// Repeating one is a quotation of that source, not a request to act (#8682).
+pub fn quoted_replay_calls(history: &[Message]) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    for message in history {
+        match message {
+            Message::System(system) => collect_user_content_keys(&mut keys, &system.content),
+            Message::User(user) => collect_user_content_keys(&mut keys, &user.content),
+            Message::Assistant(assistant) => collect_text_block_keys(&mut keys, &assistant.content),
+            Message::ToolResult(result) => collect_text_block_keys(&mut keys, &result.content),
+            Message::ConfigurationUpdate(_) => {}
+        }
+    }
+    keys
+}
+
 /// A raw line break cannot occur inside a JSON string. Validate the entire batch before emitting any call.
-fn parse_batch(text: &str, tools: &[Tool]) -> Option<Vec<StreamParserEvent>> {
+fn parse_batch(
+    text: &str,
+    tools: &[Tool],
+    quoted: &HashSet<String>,
+) -> Option<Vec<StreamParserEvent>> {
     let mut events = Vec::new();
     let mut ids: HashSet<String> = HashSet::new();
     for part in split_batch(text) {
@@ -44,7 +81,7 @@ fn parse_batch(text: &str, tools: &[Tool]) -> Option<Vec<StreamParserEvent>> {
         let [tool] = matches.as_slice() else {
             return None;
         };
-        if ids.contains(&source_id) {
+        if ids.contains(&source_id) || quoted.contains(&replay_call_key(&name, &source_id)) {
             return None;
         }
         let index = ids.len();
@@ -92,10 +129,12 @@ fn parse_batch(text: &str, tools: &[Tool]) -> Option<Vec<StreamParserEvent>> {
 /// Hold only a possible line-start suffix. Never feed its JSON through a second tool grammar.
 pub fn create_replay_recovery_parser(
     tools: Vec<Tool>,
+    quoted: HashSet<String>,
     primary: Option<Box<dyn RecoveryStreamParser + Send>>,
 ) -> Box<dyn RecoveryStreamParser + Send> {
     Box::new(ReplayRecoveryParser {
         tools,
+        quoted,
         primary,
         line_start: true,
         pending: String::new(),
@@ -107,6 +146,7 @@ pub fn create_replay_recovery_parser(
 
 struct ReplayRecoveryParser {
     tools: Vec<Tool>,
+    quoted: HashSet<String>,
     primary: Option<Box<dyn RecoveryStreamParser + Send>>,
     line_start: bool,
     pending: String,
@@ -201,7 +241,7 @@ impl StreamParser for ReplayRecoveryParser {
                 .iter()
                 .any(|event| !matches!(event, StreamParserEvent::Text { .. }))
         {
-            parse_batch(&self.pending, &self.tools)
+            parse_batch(&self.pending, &self.tools, &self.quoted)
         } else {
             None
         };
@@ -290,7 +330,7 @@ mod tests {
     }
 
     fn parser(tools: Vec<Tool>) -> Box<dyn RecoveryStreamParser + Send> {
-        create_replay_recovery_parser(tools, None)
+        create_replay_recovery_parser(tools, HashSet::new(), None)
     }
 
     fn feed_all(parser: &mut dyn RecoveryStreamParser, text: &str) -> Vec<StreamParserEvent> {

@@ -57,6 +57,8 @@ pub mod openai_completions;
 pub mod openai_responses;
 #[path = "provider_async_hooks.rs"]
 pub mod provider_async_hooks;
+#[path = "quoted_replay_transcript.rs"]
+pub mod quoted_replay_transcript;
 #[path = "replay_misc.rs"]
 pub mod replay_misc;
 #[path = "replay_recovery.rs"]

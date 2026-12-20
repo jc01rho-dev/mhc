@@ -10,11 +10,35 @@ use crate::types::{AssistantMessage, ContentBlock, TextContent};
 // Old unsigned-history rendering (#8575). Only the output parser may promote a call.
 pub const REPLAY_MARKER: &str = "[Tool Call: ";
 
+const REPLAY_CALL_PATTERN: &str = r"\[Tool Call: ([A-Za-z0-9_.-]+) \(id: ([^\s()\[\]]+)\)\]";
+
+static REPLAY_CALL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(REPLAY_CALL_PATTERN).expect("replay call is a valid fixed regex"));
+
 /// A saved action header at a line start, through its `Arguments:` label.
 pub static REPLAY_HEADER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\[Tool Call: ([A-Za-z0-9_.-]+) \(id: ([^\s()\[\]]+)\)\]\r?\nArguments:[ \t]*")
+    Regex::new(&format!(r"(?m)^{REPLAY_CALL_PATTERN}\r?\nArguments:[ \t]*"))
         .expect("replay header is a valid fixed regex")
 });
+
+pub fn replay_call_key(name: &str, source_id: &str) -> String {
+    format!("{name}\0{source_id}")
+}
+
+/// Every header named anywhere in the text, at any position and inside or outside code.
+pub fn replay_call_keys(text: &str) -> Vec<String> {
+    if !text.contains(REPLAY_MARKER) {
+        return Vec::new();
+    }
+    REPLAY_CALL
+        .captures_iter(text)
+        .map(|captures| {
+            let name = captures.get(1).map_or("", |matched| matched.as_str());
+            let source_id = captures.get(2).map_or("", |matched| matched.as_str());
+            replay_call_key(name, source_id)
+        })
+        .collect()
+}
 
 /// Keep the input for context, but do not present a saved text-only turn as an executed action.
 pub fn describe_replay_text(text: &str) -> String {
