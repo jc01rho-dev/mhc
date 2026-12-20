@@ -47,6 +47,7 @@ fn by_socket(listed: &[RegistryEndpoint]) -> BTreeMap<String, &RegistryEndpoint>
 }
 
 /// A pid that is provably gone: a child reaped before the registry is listed.
+#[cfg(unix)]
 fn dead_pid() -> u64 {
     let mut child = std::process::Command::new("true")
         .spawn()
@@ -239,6 +240,7 @@ fn claimed_session_paths_is_empty_without_a_reservations_directory() {
     assert!(claimed_session_paths(&endpoint_dir).is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_tui_endpoint_with_missing_socket_and_dead_owner_is_retired() {
     let dir = tempdir().unwrap();
@@ -261,6 +263,7 @@ fn a_tui_endpoint_with_live_owner_is_kept() {
     assert_eq!(listed[0].socket.as_deref(), Some(socket));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_tui_endpoint_whose_socket_exists_is_kept() {
     let dir = tempdir().unwrap();
@@ -275,6 +278,7 @@ fn a_tui_endpoint_whose_socket_exists_is_kept() {
     assert_eq!(listed[0].socket.as_deref(), Some(socket));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_tui_endpoint_with_mismatched_generation_owner_is_kept() {
     let dir = tempdir().unwrap();
@@ -299,6 +303,7 @@ fn a_tui_endpoint_with_mismatched_generation_owner_is_kept() {
     assert_eq!(list_registry_endpoints(&root).len(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn an_rpc_host_entry_with_missing_socket_is_never_retired() {
     let dir = tempdir().unwrap();
@@ -329,6 +334,7 @@ fn an_rpc_host_entry_with_missing_socket_is_never_retired() {
     assert_eq!(listed[0].socket.as_deref(), Some(socket));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_tui_endpoint_with_bad_pid_or_instance_is_kept() {
     for pid in [json!(0), json!(-1), json!(2_147_483_648i64)] {
@@ -344,6 +350,17 @@ fn a_tui_endpoint_with_bad_pid_or_instance_is_kept() {
     let socket = "/run/t-0123456789abcdef.sock";
     let bad_instance = "../x";
     tui_endpoint_with_owner(&root, socket, bad_instance, json!(dead_pid()));
+
+    assert_eq!(list_registry_endpoints(&root).len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_tui_endpoint_with_missing_socket_is_kept_on_windows() {
+    let dir = tempdir().unwrap();
+    let root = registry_root(&dir);
+    let socket = "/run/t-0123456789abcdef.sock";
+    tui_endpoint_with_owner(&root, socket, "g1", json!(12345));
 
     assert_eq!(list_registry_endpoints(&root).len(), 1);
 }
