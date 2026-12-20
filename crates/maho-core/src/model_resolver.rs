@@ -523,7 +523,9 @@ pub const DEFAULT_MODEL_PER_PROVIDER: &[(&str, &str)] = &[
     ("chatgpt-subscription", "gpt-6-sol"),
     ("ollama", "qwen3.5:397b"),
     ("cursor", "auto"),
-    ("radius", "balanced"),
+    // Radius resolves its catalog after discovery. Its router aliases (balanced, cheap, precise) left the catalog on
+    // 2026-12-15 (senpi#8508), so the default is a concrete model it serves.
+    ("radius", "claude-opus-5-5"),
     ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"),
     ("deepseek", "deepseek-v4-pro"),
     ("google", "gemini-3.1-pro-preview"),
