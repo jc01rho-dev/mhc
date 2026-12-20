@@ -7338,12 +7338,14 @@ impl HostCore {
                     }
                 }
             }
+            // Only the finalizer knows the runtime is gone and the terminal record is queued; a close it did not
+            // finalize keeps the surviving owner's view intact (senpi `finalizeClose`).
+            self.forget_session(&session_id);
         }
         self.fanout
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .detach(owner, &session_id);
-        self.forget_session(&session_id);
         Ok(session_id)
     }
     /// senpi `connectionLeft`: whenever a connection stops attaching (owner release, socket drop, reclaim), a
