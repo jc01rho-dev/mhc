@@ -679,6 +679,20 @@ fn store_cursor_blob(blob_store: &Arc<Mutex<ConversationBlobStore>>, data: Vec<u
     blob_id
 }
 
+/// Upstream maps user and tool-result blocks through `textOrImage` before every Cursor
+/// conversion, so audio and video become their omitted placeholder text.
+fn text_or_image_content(content: &crate::types::UserContent) -> crate::types::UserContent {
+    match content {
+        crate::types::UserContent::Text(text) => crate::types::UserContent::Text(text.clone()),
+        crate::types::UserContent::Blocks(blocks) => crate::types::UserContent::Blocks(
+            blocks
+                .iter()
+                .map(crate::utils::text::text_or_image)
+                .collect(),
+        ),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tool-result helpers
 // ---------------------------------------------------------------------------
@@ -690,6 +704,8 @@ fn tool_result_to_text(tool_result: &ToolResultMessage) -> String {
         .map(|item| match item {
             ContentBlock::Text(text) => text.text.clone(),
             ContentBlock::Image(image) => format!("[{} image]", image.mime_type),
+            ContentBlock::Audio(audio) => format!("[{} image]", audio.mime_type),
+            ContentBlock::Video(video) => format!("[{} image]", video.mime_type),
             ContentBlock::Thinking(_)
             | ContentBlock::ToolCall(_)
             | ContentBlock::ProviderNative(_) => "[undefined image]".to_owned(),
@@ -1622,7 +1638,8 @@ fn build_mcp_result_from_tool_result(tool_result: &ToolResultMessage) -> McpResu
     let content = tool_result
         .content
         .iter()
-        .map(|item| match item {
+        .map(crate::utils::text::text_or_image)
+        .map(|item| match &item {
             ContentBlock::Image(image) => McpToolResultContentItem {
                 content: Some(mcp_tool_result_content_item::Content::Image(
                     McpImageContent {
@@ -1643,6 +1660,8 @@ fn build_mcp_result_from_tool_result(tool_result: &ToolResultMessage) -> McpResu
                 )),
             },
             ContentBlock::Thinking(_)
+            | ContentBlock::Audio(_)
+            | ContentBlock::Video(_)
             | ContentBlock::ToolCall(_)
             | ContentBlock::ProviderNative(_) => McpToolResultContentItem {
                 content: Some(mcp_tool_result_content_item::Content::Text(
@@ -2620,8 +2639,9 @@ fn extract_user_message_text(message: &Message) -> String {
         crate::types::UserContent::Text(text) => text.trim().to_owned(),
         crate::types::UserContent::Blocks(blocks) => blocks
             .iter()
+            .map(crate::utils::text::text_or_image)
             .filter_map(|block| match block {
-                ContentBlock::Text(text) => Some(text.text.as_str()),
+                ContentBlock::Text(text) => Some(text.text),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -2647,7 +2667,7 @@ fn build_cursor_root_prompt_content(content: &crate::types::UserContent) -> Vec<
         }
         crate::types::UserContent::Blocks(blocks) => {
             let mut parts = Vec::new();
-            for block in blocks {
+            for block in blocks.iter().map(crate::utils::text::text_or_image) {
                 match block {
                     ContentBlock::Text(text) => {
                         let text = text.text.trim();
@@ -2660,9 +2680,7 @@ fn build_cursor_root_prompt_content(content: &crate::types::UserContent) -> Vec<
                         "image": format!("data:{};base64,{}", image.mime_type, image.data),
                         "mediaType": image.mime_type,
                     })),
-                    ContentBlock::Thinking(_)
-                    | ContentBlock::ToolCall(_)
-                    | ContentBlock::ProviderNative(_) => {
+                    _ => {
                         parts.push(json!({
                             "type": "image",
                             "image": "data:undefined;base64,undefined",
@@ -2690,8 +2708,8 @@ fn cursor_user_content_key(content: &crate::types::UserContent) -> String {
             use sha2::Digest as _;
             // PERF-DIVERGENCE(senpi cursor-agent.ts): upstream concatenates every block (incl. base64 images) into one string before hashing; this port feeds the hasher piecewise. The digest input bytes are identical.
             let mut hasher = sha2::Sha256::new();
-            for block in blocks {
-                match block {
+            for block in blocks.iter().map(crate::utils::text::text_or_image) {
+                match &block {
                     ContentBlock::Text(text) => {
                         hasher.update(b"text");
                         hasher.update(text.text.as_bytes());
@@ -2701,9 +2719,7 @@ fn cursor_user_content_key(content: &crate::types::UserContent) -> String {
                         hasher.update(image.mime_type.as_bytes());
                         hasher.update(image.data.as_bytes());
                     }
-                    ContentBlock::Thinking(_)
-                    | ContentBlock::ToolCall(_)
-                    | ContentBlock::ProviderNative(_) => {
+                    _ => {
                         hasher.update(b"imageundefinedundefined");
                     }
                 }
@@ -2728,9 +2744,7 @@ fn build_cursor_assistant_content(message: &AssistantMessage) -> Vec<Value> {
                 "toolName": call.name,
                 "args": call.arguments,
             })),
-            ContentBlock::Thinking(_)
-            | ContentBlock::Image(_)
-            | ContentBlock::ProviderNative(_) => {}
+            _ => {}
         }
     }
     content
@@ -2852,7 +2866,8 @@ fn create_cursor_mcp_result(result: &ToolResultMessage) -> McpToolResult {
     let content = result
         .content
         .iter()
-        .map(|item| match item {
+        .map(crate::utils::text::text_or_image)
+        .map(|item| match &item {
             ContentBlock::Image(image) => McpToolResultContentItem {
                 content: Some(mcp_tool_result_content_item::Content::Image(
                     McpImageContent {
@@ -2873,6 +2888,8 @@ fn create_cursor_mcp_result(result: &ToolResultMessage) -> McpToolResult {
                 )),
             },
             ContentBlock::Thinking(_)
+            | ContentBlock::Audio(_)
+            | ContentBlock::Video(_)
             | ContentBlock::ToolCall(_)
             | ContentBlock::ProviderNative(_) => McpToolResultContentItem {
                 content: Some(mcp_tool_result_content_item::Content::Text(
@@ -2955,13 +2972,14 @@ fn build_conversation_turns(
             index += 1;
             continue;
         }
+        let user_content = text_or_image_content(&user.content);
         let user_message = create_cursor_user_message(
-            &user.content,
+            &user_content,
             &user_text,
             deterministic_uuid(&format!(
                 "u:{}:{}",
                 turns.len(),
-                cursor_user_content_key(&user.content)
+                cursor_user_content_key(&user_content)
             )),
         );
         let user_message_blob_id = store_cursor_blob(blob_store, user_message.encode_to_vec());
@@ -2989,7 +3007,10 @@ fn build_conversation_turns(
                                 call,
                                 tool_results.get(&call.id).copied(),
                             )?,
-                            ContentBlock::Image(_) | ContentBlock::ProviderNative(_) => continue,
+                            ContentBlock::Image(_)
+                            | ContentBlock::Audio(_)
+                            | ContentBlock::Video(_)
+                            | ContentBlock::ProviderNative(_) => continue,
                         };
                         step_blob_ids.push(store_cursor_blob(blob_store, step.encode_to_vec()));
                     }
@@ -3146,19 +3167,21 @@ async fn build_grpc_request(
             Message::User(user) => Some(user),
             _ => None,
         });
-    let mut user_content: Option<&crate::types::UserContent> = None;
+    let mut active_content: Option<crate::types::UserContent> = None;
     let mut user_text = String::new();
     let mut user_has_images = false;
     if let Some(active_user_message) = active_user_message {
-        user_content = Some(&active_user_message.content);
-        match &active_user_message.content {
+        let content = text_or_image_content(&active_user_message.content);
+        match &content {
             crate::types::UserContent::Text(text) => user_text = text.trim().to_owned(),
             crate::types::UserContent::Blocks(blocks) => {
                 user_text = extract_text(blocks);
                 user_has_images = has_images(blocks);
             }
         }
+        active_content = Some(content);
     }
+    let user_content: Option<&crate::types::UserContent> = active_content.as_ref();
 
     let send_user_message = !state.force_resume_action
         && user_content.is_some_and(|_| !user_text.trim().is_empty() || user_has_images);

@@ -540,7 +540,7 @@ fn estimate_text_and_image_content_chars(content: &Value) -> usize {
                     .and_then(Value::as_str)
                     .map(weighted_chars)
                     .unwrap_or(0),
-                Some("image") => ESTIMATED_IMAGE_CHARS,
+                Some(kind) if kind != "text" => ESTIMATED_IMAGE_CHARS,
                 _ => 0,
             })
             .sum(),
@@ -551,7 +551,10 @@ fn estimate_text_and_image_content_chars(content: &Value) -> usize {
 /// Payload bytes of one content block: an image's base64 `data`, or the `source.data` of an
 /// Anthropic-shaped image block. Any other block contributes nothing.
 fn content_block_media_bytes(block: &Value) -> usize {
-    if block.get("type").and_then(Value::as_str) != Some("image") {
+    if !matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("image" | "audio" | "video")
+    ) {
         return 0;
     }
     block

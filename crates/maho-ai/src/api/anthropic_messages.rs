@@ -672,11 +672,9 @@ struct ProviderNativeToolPairing {
 fn user_message_closes_server_turn(message: &UserMessage) -> bool {
     match &message.content {
         UserContent::Text(text) => !crate::utils::js::trim(text).is_empty(),
-        UserContent::Blocks(blocks) => blocks.iter().any(|block| match block {
-            ContentBlock::Text(text) => !crate::utils::js::trim(&text.text).is_empty(),
-            ContentBlock::Image(_) => true,
-            _ => false,
-        }),
+        UserContent::Blocks(blocks) => blocks
+            .iter()
+            .any(|block| !matches!(block, ContentBlock::Text(text) if crate::utils::js::trim(&text.text).is_empty())),
     }
 }
 
@@ -824,10 +822,17 @@ fn collect_discarded_fallback_tool_call_ids(
 }
 
 /// Convert text/image content to Anthropic API format (a joined string, or content blocks).
+fn anthropic_media_block(kind: &str, mime_type: &str, data: &str) -> Value {
+    json!({
+        "type": kind,
+        "source": { "type": "base64", "media_type": mime_type, "data": data },
+    })
+}
+
 fn convert_content_blocks(content: &[ContentBlock]) -> Value {
     let has_images = content
         .iter()
-        .any(|block| matches!(block, ContentBlock::Image(_)));
+        .any(|block| !matches!(block, ContentBlock::Text(_)));
     if !has_images {
         let text = content
             .iter()
@@ -843,15 +848,22 @@ fn convert_content_blocks(content: &[ContentBlock]) -> Value {
     let mut blocks: Vec<Value> = content
         .iter()
         .map(|block| match block {
-            ContentBlock::Text(text) => json!({ "type": "text", "text": sanitize_surrogates(&text.text) }),
-            ContentBlock::Image(image) if crate::types::is_video_mime_type(&image.mime_type) => json!({
-                "type": "video",
-                "source": { "type": "base64", "media_type": image.mime_type, "data": image.data },
-            }),
-            ContentBlock::Image(image) => json!({
-                "type": "image",
-                "source": { "type": "base64", "media_type": image.mime_type, "data": image.data },
-            }),
+            ContentBlock::Text(text) => {
+                json!({ "type": "text", "text": sanitize_surrogates(&text.text) })
+            }
+            ContentBlock::Video(video) => {
+                anthropic_media_block("video", &video.mime_type, &video.data)
+            }
+            ContentBlock::Image(image) if crate::types::is_video_mime_type(&image.mime_type) => {
+                anthropic_media_block("video", &image.mime_type, &image.data)
+            }
+            ContentBlock::Image(image) => {
+                anthropic_media_block("image", &image.mime_type, &image.data)
+            }
+            // Upstream has no audio branch: a non-text, non-video block falls into the image shape.
+            ContentBlock::Audio(audio) => {
+                anthropic_media_block("image", &audio.mime_type, &audio.data)
+            }
             other => serde_json::to_value(other).unwrap_or(Value::Null),
         })
         .collect();
@@ -1219,56 +1231,64 @@ fn convert_messages(
             params.append(&mut pending_system_messages);
         }
         match message {
-            Message::User(user) => match &user.content {
-                UserContent::Text(text) => {
-                    if !crate::utils::js::trim(text).is_empty() {
-                        let content = sanitize_surrogates(text);
-                        let last_is_user = params
-                            .last()
-                            .and_then(|param| param.get("role"))
-                            .and_then(Value::as_str)
-                            == Some("user");
-                        if last_is_user {
-                            append_user_blocks(
-                                &mut params,
-                                vec![json!({ "type": "text", "text": content })],
-                            );
-                        } else {
-                            params.push(json!({ "role": "user", "content": content }));
+            Message::User(user) => {
+                match &user.content {
+                    UserContent::Text(text) => {
+                        if !crate::utils::js::trim(text).is_empty() {
+                            let content = sanitize_surrogates(text);
+                            let last_is_user = params
+                                .last()
+                                .and_then(|param| param.get("role"))
+                                .and_then(Value::as_str)
+                                == Some("user");
+                            if last_is_user {
+                                append_user_blocks(
+                                    &mut params,
+                                    vec![json!({ "type": "text", "text": content })],
+                                );
+                            } else {
+                                params.push(json!({ "role": "user", "content": content }));
+                            }
                         }
                     }
-                }
-                UserContent::Blocks(blocks) => {
-                    let blocks: Vec<Value> = blocks
+                    UserContent::Blocks(blocks) => {
+                        let blocks: Vec<Value> = blocks
                         .iter()
                         .map(|block| match block {
                             ContentBlock::Text(text) => json!({ "type": "text", "text": sanitize_surrogates(&text.text) }),
-                            ContentBlock::Image(image) if crate::types::is_video_mime_type(&image.mime_type) => json!({
-                                "type": "video",
-                                "source": { "type": "base64", "media_type": image.mime_type, "data": image.data },
-                            }),
-                            ContentBlock::Image(image) => json!({
-                                "type": "image",
-                                "source": { "type": "base64", "media_type": image.mime_type, "data": image.data },
-                            }),
+                            ContentBlock::Video(video) => {
+                                anthropic_media_block("video", &video.mime_type, &video.data)
+                            }
+                            ContentBlock::Image(image)
+                                if crate::types::is_video_mime_type(&image.mime_type) =>
+                            {
+                                anthropic_media_block("video", &image.mime_type, &image.data)
+                            }
+                            ContentBlock::Image(image) => {
+                                anthropic_media_block("image", &image.mime_type, &image.data)
+                            }
+                            // Upstream has no audio branch: it falls into the image shape.
+                            ContentBlock::Audio(audio) => {
+                                anthropic_media_block("image", &audio.mime_type, &audio.data)
+                            }
                             other => serde_json::to_value(other).unwrap_or(Value::Null),
                         })
                         .collect();
-                    let filtered: Vec<Value> = blocks
-                        .into_iter()
-                        .filter(|block| {
-                            block.get("type").and_then(Value::as_str) != Some("text")
-                                || block
-                                    .get("text")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|text| !crate::utils::js::trim(text).is_empty())
-                        })
-                        .collect();
-                    if !filtered.is_empty() {
-                        append_user_blocks(&mut params, filtered);
+                        let filtered: Vec<Value> = blocks
+                            .into_iter()
+                            .filter(|block| {
+                                block.get("type").and_then(Value::as_str) != Some("text")
+                                    || block.get("text").and_then(Value::as_str).is_some_and(
+                                        |text| !crate::utils::js::trim(text).is_empty(),
+                                    )
+                            })
+                            .collect();
+                        if !filtered.is_empty() {
+                            append_user_blocks(&mut params, filtered);
+                        }
                     }
                 }
-            },
+            }
             Message::Assistant(assistant) => {
                 let mut blocks: Vec<Value> = Vec::new();
                 let is_same_model = is_same_anthropic_model(assistant, model);
@@ -1371,7 +1391,9 @@ fn convert_messages(
                                 blocks.push(native.raw.clone());
                             }
                         }
-                        ContentBlock::Image(_) => {}
+                        ContentBlock::Image(_)
+                        | ContentBlock::Audio(_)
+                        | ContentBlock::Video(_) => {}
                     }
                 }
 

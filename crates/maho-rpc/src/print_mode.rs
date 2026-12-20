@@ -381,7 +381,11 @@ pub fn format_print_result(
                 )?);
                 output.stdout.push('\n');
             }
-            ContentBlock::Thinking(_) | ContentBlock::ToolCall(_) | ContentBlock::Image(_) => {}
+            ContentBlock::Thinking(_)
+            | ContentBlock::ToolCall(_)
+            | ContentBlock::Image(_)
+            | ContentBlock::Audio(_)
+            | ContentBlock::Video(_) => {}
         }
     }
     Ok(output)

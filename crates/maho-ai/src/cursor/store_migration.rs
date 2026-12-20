@@ -34,6 +34,7 @@ fn to_modality(value: &str) -> Option<InputModality> {
     match value {
         "text" => Some(InputModality::Text),
         "image" => Some(InputModality::Image),
+        "audio" => Some(InputModality::Audio),
         "video" => Some(InputModality::Video),
         _ => None,
     }
@@ -213,7 +214,9 @@ pub fn regroup_stored_cursor_models(models: &[Model]) -> Vec<Model> {
                 input: model
                     .input
                     .iter()
-                    .filter(|modality| **modality != InputModality::Video)
+                    .filter(|modality| {
+                        matches!(**modality, InputModality::Text | InputModality::Image)
+                    })
                     .map(|modality| match modality {
                         InputModality::Text => "text".to_owned(),
                         InputModality::Image => "image".to_owned(),

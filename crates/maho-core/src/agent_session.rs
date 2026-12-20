@@ -3914,6 +3914,9 @@ impl SessionExtensionActions {
                         maho_ext_api::ToolContent::Image { data, mime_type } => {
                             images.push(ImageContent { data, mime_type })
                         }
+                        // The extension sendMessage path carries text and images only.
+                        maho_ext_api::ToolContent::Audio { .. }
+                        | maho_ext_api::ToolContent::Video { .. } => {}
                     }
                 }
                 (text.join("\n"), images)

@@ -108,6 +108,8 @@ pub fn estimate_message_tokens(message: &Message) -> u64 {
                     }
                     // Assistant content never carries images in TS; count like the fallthrough branch.
                     ContentBlock::Image(image) => json_len(image),
+                    ContentBlock::Audio(audio) => json_len(audio),
+                    ContentBlock::Video(video) => json_len(video),
                 })
                 .sum(),
         ),

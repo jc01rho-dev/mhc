@@ -403,6 +403,12 @@ fn to_chat_messages(messages: &[Message], supports_images: bool) -> Vec<Value> {
                         ContentBlock::Image(image) => {
                             json!({ "type": "image_url", "imageUrl": format!("data:{};base64,{}", image.mime_type, image.data) })
                         }
+                        ContentBlock::Audio(audio) => {
+                            json!({ "type": "image_url", "imageUrl": format!("data:{};base64,{}", audio.mime_type, audio.data) })
+                        }
+                        ContentBlock::Video(video) => {
+                            json!({ "type": "image_url", "imageUrl": format!("data:{};base64,{}", video.mime_type, video.data) })
+                        }
                         other => serde_json::to_value(other).unwrap_or(Value::Null),
                     })
                     .collect();

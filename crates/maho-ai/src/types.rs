@@ -797,6 +797,23 @@ pub struct ImageContent {
     pub mime_type: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioContent {
+    /// base64 encoded audio
+    pub data: String,
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoContent {
+    /// base64 encoded video
+    pub data: String,
+    pub mime_type: String,
+}
+
+/// Older transcripts stored video bytes in image blocks.
 pub fn is_video_mime_type(mime_type: &str) -> bool {
     mime_type.to_lowercase().starts_with("video/")
 }
@@ -824,7 +841,8 @@ pub struct ProviderNativeContent {
 }
 
 /// Assistant content blocks (`TextContent | ThinkingContent | ToolCall | ProviderNativeContent`)
-/// plus `ImageContent`, which user/tool-result content shares.
+/// plus the input content blocks (`ImageContent`, `AudioContent`, `VideoContent`), which
+/// user/tool-result content shares.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ContentBlock {
@@ -834,6 +852,10 @@ pub enum ContentBlock {
     Thinking(ThinkingContent),
     #[serde(rename = "image")]
     Image(ImageContent),
+    #[serde(rename = "audio")]
+    Audio(AudioContent),
+    #[serde(rename = "video")]
+    Video(VideoContent),
     #[serde(rename = "toolCall")]
     ToolCall(ToolCall),
     #[serde(rename = "providerNative")]
@@ -846,6 +868,8 @@ impl ContentBlock {
             ContentBlock::Text(_) => "text",
             ContentBlock::Thinking(_) => "thinking",
             ContentBlock::Image(_) => "image",
+            ContentBlock::Audio(_) => "audio",
+            ContentBlock::Video(_) => "video",
             ContentBlock::ToolCall(_) => "toolCall",
             ContentBlock::ProviderNative(_) => "providerNative",
         }
@@ -969,7 +993,7 @@ pub enum AssistantStopDetails {
     Sensitive,
 }
 
-/// `string | (TextContent | ImageContent)[]`.
+/// `string | InputContent[]` (text, image, audio or video blocks).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum UserContent {

@@ -372,8 +372,8 @@ fn create_image_block(mime_type: &str, data: &str) -> Result<Value, String> {
 
 fn convert_tool_result_content(content: &[ContentBlock]) -> Result<Vec<Value>, String> {
     let mut result: Vec<Value> = Vec::new();
-    for block in content {
-        match block {
+    for block in content.iter().map(crate::utils::text::text_or_image) {
+        match &block {
             ContentBlock::Image(image) => {
                 result.push(json!({ "image": create_image_block(&image.mime_type, &image.data)? }))
             }

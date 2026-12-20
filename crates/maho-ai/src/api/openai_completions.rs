@@ -1165,6 +1165,18 @@ pub fn convert_messages(
                                         "image_url": { "url": format!("data:{};base64,{}", image.mime_type, image.data) },
                                     }));
                                 }
+                                ContentBlock::Audio(audio) => {
+                                    content.push(json!({
+                                        "type": "image_url",
+                                        "image_url": { "url": format!("data:{};base64,{}", audio.mime_type, audio.data) },
+                                    }));
+                                }
+                                ContentBlock::Video(video) => {
+                                    content.push(json!({
+                                        "type": "image_url",
+                                        "image_url": { "url": format!("data:{};base64,{}", video.mime_type, video.data) },
+                                    }));
+                                }
                                 _ => {}
                             }
                         }

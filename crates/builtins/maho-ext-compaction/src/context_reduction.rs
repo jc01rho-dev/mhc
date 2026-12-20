@@ -187,7 +187,7 @@ fn replace_result(message: &mut Message, replacement: &str) {
         let images = result
             .content
             .iter()
-            .filter(|block| matches!(block, ContentBlock::Image(_)))
+            .filter(|block| !matches!(block, ContentBlock::Text(_)))
             .cloned();
         result.content = std::iter::once(ContentBlock::text(replacement))
             .chain(images)

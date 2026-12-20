@@ -10,7 +10,9 @@ fn text(result: &ToolResult) -> String {
         .flatten()
         .filter_map(|b| match b {
             ToolContent::Text { text } => Some(text.as_str()),
-            ToolContent::Image { .. } => None,
+            ToolContent::Image { .. } | ToolContent::Audio { .. } | ToolContent::Video { .. } => {
+                None
+            }
         })
         .collect()
 }

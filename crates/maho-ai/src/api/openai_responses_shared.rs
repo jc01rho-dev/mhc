@@ -545,6 +545,16 @@ pub fn convert_responses_messages_with_provenance(
                                 "detail": "auto",
                                 "image_url": format!("data:{};base64,{}", image.mime_type, image.data),
                             }),
+                            ContentBlock::Audio(audio) => json!({
+                                "type": "input_image",
+                                "detail": "auto",
+                                "image_url": format!("data:{};base64,{}", audio.mime_type, audio.data),
+                            }),
+                            ContentBlock::Video(video) => json!({
+                                "type": "input_image",
+                                "detail": "auto",
+                                "image_url": format!("data:{};base64,{}", video.mime_type, video.data),
+                            }),
                             _ => json!({ "type": "input_image", "detail": "auto", "image_url": "data:;base64," }),
                         })
                         .collect();
@@ -629,7 +639,9 @@ pub fn convert_responses_messages_with_provenance(
                                 output.push(raw.clone());
                             }
                         }
-                        ContentBlock::Image(_) => {}
+                        ContentBlock::Image(_)
+                        | ContentBlock::Audio(_)
+                        | ContentBlock::Video(_) => {}
                         ContentBlock::Text(text) => {
                             push_assistant_text(
                                 &text.text,

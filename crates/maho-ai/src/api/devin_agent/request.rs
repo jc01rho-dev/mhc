@@ -295,8 +295,8 @@ fn tool_result_prompt(
 fn split_content(content: &[ContentBlock]) -> (String, Vec<ImageData>) {
     let mut text = String::new();
     let mut images: Vec<ImageData> = Vec::new();
-    for block in content {
-        match block {
+    for block in content.iter().map(crate::utils::text::text_or_image) {
+        match &block {
             ContentBlock::Text(block) => text.push_str(&block.text),
             ContentBlock::Image(block) => images.push(ImageData {
                 base64_data: block.data.clone(),

@@ -300,3 +300,74 @@ fn the_529_failure_normalizes_to_senpis_retry_profile_class() {
         Some(["overloaded_error".to_owned()].as_slice())
     );
 }
+
+/// Port of transform-messages-video.test.ts "sends first-class video in Kimi user and tool blocks":
+/// a first-class video block reaches the Anthropic wire as a base64 video source.
+#[test]
+fn first_class_video_reaches_anthropic_user_and_tool_blocks() {
+    use maho_ai::api::anthropic_messages::AnthropicMessageParamsOptions;
+    use maho_ai::types::{ContentBlock, ToolResultMessage, VideoContent};
+
+    let mut model = harness_haiku().clone();
+    model.provider = "kimi-coding".into();
+    model.input = vec![
+        InputModality::Text,
+        InputModality::Image,
+        InputModality::Video,
+    ];
+    let video = ContentBlock::Video(VideoContent {
+        data: "AAAA".into(),
+        mime_type: "video/mp4".into(),
+    });
+    let wire = serde_json::json!({
+        "type": "video",
+        "source": { "type": "base64", "media_type": "video/mp4", "data": "AAAA" },
+    });
+    let user = Message::User(UserMessage {
+        content: UserContent::Blocks(vec![video.clone()]),
+        timestamp: 1,
+        client_message_id: None,
+    });
+    let user_params = anthropic_messages::to_anthropic_message_params(
+        &[user],
+        &model,
+        &AnthropicMessageParamsOptions {
+            preserve_thinking: Some(true),
+            unsigned_thinking_replay: None,
+        },
+    );
+    let user_content = user_params.messages[0]["content"]
+        .as_array()
+        .expect("user content blocks");
+    assert!(user_content.contains(&wire), "{user_content:?}");
+
+    let tool = Message::ToolResult(ToolResultMessage {
+        tool_call_id: "a".into(),
+        tool_name: "read".into(),
+        content: vec![video],
+        details: None,
+        usage: None,
+        nested_calls: None,
+        added_tool_names: None,
+        is_error: false,
+        timestamp: 2,
+    });
+    let tool_params = anthropic_messages::to_anthropic_message_params(
+        &[tool],
+        &model,
+        &AnthropicMessageParamsOptions {
+            preserve_thinking: Some(true),
+            unsigned_thinking_replay: None,
+        },
+    );
+    let tool_result = tool_params.messages[0]["content"]
+        .as_array()
+        .expect("tool content blocks")
+        .iter()
+        .find(|block| block["type"] == "tool_result")
+        .expect("tool_result block");
+    let nested = tool_result["content"]
+        .as_array()
+        .expect("tool_result content array");
+    assert!(nested.contains(&wire), "{nested:?}");
+}
