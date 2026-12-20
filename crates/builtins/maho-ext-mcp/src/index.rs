@@ -27,6 +27,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
     }
     mcp.set_session_kind(api.profile.session_kind);
     let skill_access = mcp.skill_reveal_access();
+    let mcp_instructions = mcp.mcp_instructions_handle();
     let service = Arc::new(tokio::sync::Mutex::new(mcp));
     let publish_events = api.events.clone();
     let inventory_service = service.clone();
@@ -256,6 +257,10 @@ pub fn register_mcp_lifecycle_with_tool_search(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some(service.session_binding());
+                // index.ts `attach`: `refreshMcpInstructionsForSession(service)` once the attach settles.
+                service
+                    .refresh_mcp_instructions(Some(ctx.session_manager.session_id()))
+                    .await;
                 // Upstream `promptCommands.register()` after attach, then a re-register on every later catalog
                 // generation (`onMcpRegistrationChanged`): a prompt that arrives in a later generation still
                 // becomes a command (senpi#7249). The commands read the service's published prompt snapshot at
@@ -391,12 +396,14 @@ pub fn register_mcp_lifecycle_with_tool_search(
     let before = service.clone();
     let before_events = publish_events.clone();
     let before_reveal = skill_reveal.clone();
+    let before_instructions = mcp_instructions;
     api.on(
         EventKind::BeforeAgentStart,
         Arc::new(move |event, ctx| {
             let service = before.clone();
             let events = before_events.clone();
             let reveal = before_reveal.clone();
+            let instructions = before_instructions.clone();
             Box::pin(async move {
                 let ExtensionEvent::BeforeAgentStart(event) = event else {
                     return Ok(EventResult::None);
@@ -404,7 +411,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 // Like upstream, prompt preparation does not wait for connects the startup race
                 // backgrounded: their deferred registration publishes the tools for the next provider
                 // request and their instructions join the next turn's prompt.
-                let mut service = service.lock().await;
+                let session_id = ctx.session_manager.session_id().to_owned();
                 if !event.preview && !event.system_prompt_options.skills.is_empty() {
                     let skills = event
                         .system_prompt_options
@@ -452,6 +459,8 @@ pub fn register_mcp_lifecycle_with_tool_search(
                     if !declarations.servers.is_empty() {
                         warnings.extend(
                             service
+                                .lock()
+                                .await
                                 .attach_skill_mcp_servers(&declarations)
                                 .await
                                 .map_err(|error| ExtensionFailure::new(error.to_string()))?,
@@ -460,19 +469,36 @@ pub fn register_mcp_lifecycle_with_tool_search(
                     publish_skill_warnings(&events, &warnings);
                 }
                 // Upstream `injectMcpInstructions(service, event.systemPrompt, ctx.sessionManager?.getSessionId?.())`
-                // (senpi#8251): only this session's servers contribute. The block is rebuilt here every turn, so the
-                // upstream attach-time build has nothing to read it before this one replaces it.
-                let session_id = ctx.session_manager.session_id().to_owned();
-                let injected = crate::instructions::inject_mcp_instructions_for_session(
-                    &mut service,
-                    &event.system_prompt,
-                    Some(&session_id),
-                )
-                .await;
+                // (senpi#8251): only this session's servers contribute. Upstream composes the known instructions:
+                // a registration or tools-changed refresh holding the service lock updates the block for the next
+                // turn instead of gating this request.
+                // PERF-DIVERGENCE(senpi mcp index.ts): upstream always injects the kept block; the port rebuilds it
+                // per turn, so it still does when the lock is free and reads the kept block whenever anything else
+                // holds the lock, once the first rebuild has set it. Before that rebuild the turn waits for the lock.
+                let known = match service.try_lock() {
+                    Ok(service) => Some(service.refresh_mcp_instructions(Some(&session_id)).await),
+                    Err(_) => instructions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .current(Some(&session_id)),
+                };
+                let block = match known {
+                    Some(block) => block,
+                    None => {
+                        service
+                            .lock()
+                            .await
+                            .refresh_mcp_instructions(Some(&session_id))
+                            .await
+                    }
+                };
                 Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
                     system_prompt_parts: None,
                     message: None,
-                    system_prompt: injected,
+                    system_prompt: crate::instructions::inject_mcp_instructions(
+                        &block,
+                        &event.system_prompt,
+                    ),
                 }))
             })
         }),

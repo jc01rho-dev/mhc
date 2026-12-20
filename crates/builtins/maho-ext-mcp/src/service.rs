@@ -153,8 +153,11 @@ pub struct McpService {
     worker_session: bool,
     /// Each session's own instructions block, built from the servers it declares (senpi#8251): one service can
     /// serve several sessions, so a single merged block would leak a peer's server instructions into a prompt.
-    mcp_instructions: String,
-    mcp_instructions_by_session: BTreeMap<String, String>,
+    mcp_instructions: std::sync::Mutex<String>,
+    mcp_instructions_by_session: std::sync::Mutex<BTreeMap<String, String>>,
+    /// Upstream `#mcpInstructions`: the block the last rebuild built, readable by a turn the service lock does
+    /// not admit.
+    mcp_instructions_handle: crate::instructions::McpInstructionsHandle,
 }
 type ServerStateListeners = Arc<
     std::sync::Mutex<
@@ -464,8 +467,9 @@ impl McpService {
             server_state_listeners: Arc::default(),
             role_restricted: false,
             worker_session: false,
-            mcp_instructions: String::new(),
-            mcp_instructions_by_session: BTreeMap::new(),
+            mcp_instructions: std::sync::Mutex::new(String::new()),
+            mcp_instructions_by_session: std::sync::Mutex::new(BTreeMap::new()),
+            mcp_instructions_handle: Default::default(),
         }
     }
     /// Restrict this session to the builtin MCP extension's servers (a restricted session role).
@@ -540,6 +544,8 @@ impl McpService {
         // this binding now serves keeps one.
         let bound = self.binding.session_id();
         self.mcp_instructions_by_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|session_id, _| bound.as_deref() == Some(session_id.as_str()));
         self.project_trusted = project_trusted;
         let mut config = load_mcp_config(LoadMcpConfigOptions {
@@ -1371,6 +1377,10 @@ impl McpService {
             .as_ref()
             .map(|registration| registration.prompt_servers.clone())
             .unwrap_or_default();
+        // service.ts: the block was captured before a raced server connected; rebuild it so the next
+        // turn carries that server's instructions.
+        let session_id = self.binding.session_id();
+        self.refresh_mcp_instructions(session_id.as_deref()).await;
         // Upstream `for (const listener of this.#registrationListeners) listener()`.
         self.registration_events
             .send_modify(|generation| *generation += 1);
@@ -1785,13 +1795,20 @@ impl McpService {
     }
     /// Upstream `setMcpInstructions(instructions, sessionId?)`: a session id keeps that session's own block; none
     /// keeps the merged one.
-    pub fn set_mcp_instructions(&mut self, instructions: String, session_id: Option<&str>) {
+    pub fn set_mcp_instructions(&self, instructions: String, session_id: Option<&str>) {
         match session_id {
             Some(session_id) => {
                 self.mcp_instructions_by_session
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(session_id.to_owned(), instructions);
             }
-            None => self.mcp_instructions = instructions,
+            None => {
+                *self
+                    .mcp_instructions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = instructions;
+            }
         }
     }
     /// Upstream `getMcpInstructions(sessionId?)`: a session with no block yet reads `""`, as its own build would.
@@ -1799,11 +1816,50 @@ impl McpService {
         match session_id {
             Some(session_id) => self
                 .mcp_instructions_by_session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(session_id)
                 .cloned()
                 .unwrap_or_default(),
-            None => self.mcp_instructions.clone(),
+            None => self
+                .mcp_instructions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
         }
+    }
+    /// Upstream `refreshMcpInstructionsForSession`: rebuild the session's instructions block and keep it for a
+    /// turn that finds the service lock held.
+    pub async fn refresh_mcp_instructions(&self, session_id: Option<&str>) -> String {
+        let block =
+            crate::instructions::refresh_mcp_instructions_for_session(self, session_id).await;
+        let credentials = self
+            .connections
+            .values()
+            .map(|connection| connection.credentials_current.clone())
+            .collect();
+        let snapshot = crate::instructions::McpInstructionsSnapshot {
+            merged: self
+                .mcp_instructions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            by_session: self
+                .mcp_instructions_by_session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        };
+        *self
+            .mcp_instructions_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            crate::instructions::McpInstructionsCache::new(snapshot, credentials);
+        block
+    }
+    /// The instructions block cell, readable without the service lock.
+    pub fn mcp_instructions_handle(&self) -> crate::instructions::McpInstructionsHandle {
+        self.mcp_instructions_handle.clone()
     }
     pub async fn status(&self, title: &str) -> String {
         let mut rows = Vec::new();
@@ -2051,8 +2107,18 @@ impl McpService {
         self.deferred.wait(deadline).await;
         self.output_artifacts.cleanup()?;
         self.config = None;
-        self.mcp_instructions.clear();
-        self.mcp_instructions_by_session.clear();
+        self.mcp_instructions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.mcp_instructions_by_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        *self
+            .mcp_instructions_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
         self.agent_dir = None;
         self.session_cwd = None;
         self.session_env.clear();

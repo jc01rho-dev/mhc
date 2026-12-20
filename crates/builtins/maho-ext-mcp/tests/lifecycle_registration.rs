@@ -882,3 +882,60 @@ async fn first_turn_does_not_wait_for_a_slow_server_whose_tools_and_instructions
         .expect("stub stops in time")
         .unwrap();
 }
+
+#[tokio::test]
+async fn before_agent_start_does_not_wait_behind_a_held_service_lock() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("mcp.json"), "{}").unwrap();
+    let mut ctx = context();
+    ctx.cwd = root.path().into();
+    ctx.agent_dir = root.path().into();
+    let registered = LoadedExtension::new("builtin:mcp", root.path().into(), SourceInfo::default());
+    let mut api = ExtensionApi::new(
+        registered,
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    let service = maho_ext_mcp::index::register_mcp_lifecycle(
+        &mut api,
+        Arc::new(HostMcpRegistry::default()),
+        1,
+    );
+    // The session_start attach rebuilds the session's instructions block, which a turn then composes
+    // without the service lock.
+    let mut start = ExtensionEvent::SessionStart(SessionStartEvent {
+        sizes_only: false,
+        reason: SessionReason::New,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    });
+    (api.registered.handlers[&EventKind::SessionStart][0])(&mut start, &ctx)
+        .await
+        .expect("session_start attaches");
+    let mut before = ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
+        prompt: "hello".into(),
+        trigger: "prompt".into(),
+        preview: false,
+        images: None,
+        system_prompt: "base".into(),
+        system_prompt_options: BuildSystemPromptOptions::default(),
+    });
+    let handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    handler(&mut before, &ctx)
+        .await
+        .expect("the first turn composes its prompt");
+
+    // A deferred registration or tools-changed refresh holds the service lock across its awaits; the
+    // next turn composes the known instructions instead of waiting for it (upstream index.ts).
+    let held = service.lock().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        handler(&mut before, &ctx),
+    )
+    .await
+    .expect("the turn must not wait for the held service lock")
+    .expect("the turn composes its prompt");
+    drop(held);
+}
