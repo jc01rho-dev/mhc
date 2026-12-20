@@ -19284,6 +19284,295 @@ async fn a_model_config_error_is_emitted_once_and_never_retried() {
     );
 }
 
+/// senpi test/suite/regressions/omo-10832-model-config-hop-to-next-rung.test.ts: a gateway that still routes a
+/// model but has no account with capacity for it answers `400 unknown provider for model ...`, a model
+/// configuration error. With `retry.modelConfigFallback` on, the turn continues on the next designated rung that
+/// is another model, with the same transcript, so a tool that already ran is never run again. Off (the default),
+/// the turn ends as senpi#4282 requires.
+mod model_config_fallback_hop {
+    use super::*;
+    use maho_ai::providers::faux::{
+        FauxCore, FauxModelDefinition, FauxResponseStep, RegisterFauxProviderOptions,
+        faux_provider, faux_streams,
+    };
+
+    const ERROR_TEXT: &str = r#"400 {"error":{"message":"unknown provider for model faux-1","type":"invalid_request_error"}}"#;
+
+    fn unknown_provider() -> maho_ai::types::AssistantMessage {
+        maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some(ERROR_TEXT.to_owned()),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// `createHarness({ models: [faux-1, faux-2], settings: { retry } })`: a session over a faux provider carrying
+    /// both models, a configured key so the switch's auth gate admits it, and the given `retry` settings.
+    fn hop_session(retry: serde_json::Value) -> (AgentSession, Arc<FauxCore>) {
+        let provider = faux_provider(RegisterFauxProviderOptions {
+            tokens_per_second: Some(0.0),
+            models: Some(
+                ["faux-1", "faux-2"]
+                    .map(|id| FauxModelDefinition {
+                        id: id.into(),
+                        ..Default::default()
+                    })
+                    .into(),
+            ),
+            ..Default::default()
+        })
+        .expect("valid faux provider");
+        let streams = faux_streams(provider.core.clone());
+        let runtime = ModelRuntime::create_sync(crate::model_runtime::CreateModelRuntimeOptions {
+            providers: Some(vec![provider.provider.clone()]),
+            ..Default::default()
+        })
+        .expect("valid model runtime");
+        runtime
+            .credentials
+            .set("faux", Some(json!({"type":"api_key","key":"faux-test"})))
+            .expect("stored auth");
+        let mut settings_manager = SettingsManager::from_storage(
+            Box::new(crate::settings_manager::InMemorySettingsStorage::default()),
+            false,
+        );
+        settings_manager
+            .set(
+                crate::settings_manager::SettingsScope::Global,
+                &serde_json::from_value(json!({"retry": retry})).expect("settings"),
+            )
+            .expect("save settings");
+        let agent = stub_agent();
+        agent.set_convert_to_llm(Arc::new(|messages: Vec<AgentMessage>| {
+            Box::pin(async move { maho_agent::harness::messages::convert_to_llm(messages) })
+        }));
+        let session = AgentSession::new(AgentSessionConfig {
+            agent,
+            session_manager: SessionManager::in_memory("/tmp", None, None),
+            settings_manager,
+            cwd: "/tmp".to_owned(),
+            agent_dir: Some("/tmp/maho-agent".to_owned()),
+            fallback_now: None,
+            retry_random: None,
+            scoped_models: Vec::new(),
+            favorite_models: Vec::new(),
+            flag_values: BTreeMap::new(),
+            custom_tools: Vec::new(),
+            model_runtime: Some(runtime),
+            model_registry: None,
+            uses_default_stream_function: Some(false),
+            initial_active_tool_names: None,
+            default_tool_names: None,
+            eval_only_tool_names: None,
+            allowed_tool_names: None,
+            excluded_tool_names: None,
+            base_tools_override: None,
+            session_start_event: None,
+            auto_title_sessions: None,
+        })
+        .expect("session");
+        session
+            .agent
+            .set_model(provider.get_model(Some("faux-1")).expect("model"));
+        session
+            .agent
+            .set_stream_function(Arc::new(move |model, context, options| {
+                streams.stream_simple(model, context, options.map(|options| options.simple))
+            }));
+        (session, provider.core.clone())
+    }
+
+    fn retry_settings(chain: &[&str], model_config_fallback: Option<bool>) -> serde_json::Value {
+        let mut retry = json!({
+            "enabled": true, "maxRetries": 3, "baseDelayMs": 1,
+            "fallbackChains": { "faux/faux-1": chain },
+        });
+        if let Some(enabled) = model_config_fallback {
+            retry["modelConfigFallback"] = json!(enabled);
+        }
+        retry
+    }
+
+    /// A session for one case of the chain and setting, the counting tool registered, and the harness's three
+    /// responses queued: a tool call, the model configuration error, and the rung's answer.
+    fn tool_then_unknown_provider(
+        chain: &[&str],
+        model_config_fallback: Option<bool>,
+    ) -> (
+        AgentSession,
+        Arc<FauxCore>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (session, core) = hop_session(retry_settings(chain, model_config_fallback));
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tool = test_tool("count_once");
+        let counted = runs.clone();
+        tool.execute = Arc::new(move |_, _, _, _| {
+            let counted = counted.clone();
+            Box::pin(async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                AgentToolResult::text("ran")
+            })
+        });
+        session.register_tool_definition(test_definition("count_once"), empty_source_info(), tool);
+        session.set_active_tools_by_name(vec!["count_once".to_owned()]);
+        let mut tool_message =
+            maho_ai::providers::faux::faux_assistant_message("", Default::default());
+        tool_message.content = vec![maho_ai::types::ContentBlock::ToolCall(
+            maho_ai::types::ToolCall {
+                id: "count-1".into(),
+                name: "count_once".into(),
+                arguments: serde_json::Map::new(),
+                ..Default::default()
+            },
+        )];
+        tool_message.stop_reason = StopReason::ToolUse;
+        core.set_responses(vec![
+            FauxResponseStep::from(tool_message),
+            FauxResponseStep::from(unknown_provider()),
+            FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
+                "rung answer",
+                Default::default(),
+            )),
+        ]);
+        (session, core, runs)
+    }
+
+    /// The model configuration reports and the fallback switches the session emitted while the test drove it.
+    #[derive(Default)]
+    struct Observed {
+        model_config_errors: Vec<(String, String, String)>,
+        applied: Vec<String>,
+    }
+
+    fn watch(session: &AgentSession) -> (Arc<Mutex<Observed>>, AgentSessionSubscription) {
+        let observed = Arc::new(Mutex::new(Observed::default()));
+        let seen = observed.clone();
+        let subscription = session.subscribe(Arc::new(move |event| match event {
+            AgentSessionEvent::ModelConfigError {
+                model,
+                provider,
+                error_excerpt,
+            } => lock(&seen).model_config_errors.push((
+                model.clone(),
+                provider.clone(),
+                error_excerpt.clone(),
+            )),
+            AgentSessionEvent::RetryFallbackApplied { to, .. } => {
+                lock(&seen).applied.push(to.clone())
+            }
+            _ => {}
+        }));
+        (observed, subscription)
+    }
+
+    async fn prompt(session: &AgentSession) {
+        // A turn that ends on the error is not under test here: the transcript and the events are.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("hello", PromptOptions::default()),
+        )
+        .await
+        .expect("bounded prompt");
+    }
+
+    fn models_called(core: &Arc<FauxCore>) -> Vec<String> {
+        core.get_call_log()
+            .into_iter()
+            .map(|entry| entry.model_id)
+            .collect()
+    }
+
+    fn last_assistant(session: &AgentSession) -> maho_ai::types::AssistantMessage {
+        session
+            .messages()
+            .into_iter()
+            .rev()
+            .find_map(|message| message.as_assistant().cloned())
+            .expect("an assistant message")
+    }
+
+    #[tokio::test]
+    async fn on_continues_the_turn_on_the_next_rung_without_rerunning_the_tool() {
+        let (session, core, runs) = tool_then_unknown_provider(&["faux/faux-2"], Some(true));
+        let (observed, _subscription) = watch(&session);
+        prompt(&session).await;
+
+        assert_eq!(models_called(&core), vec!["faux-1", "faux-1", "faux-2"]);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(lock(&observed).applied, vec!["faux/faux-2"]);
+        assert_eq!(last_assistant(&session).stop_reason, StopReason::Stop);
+        assert_eq!(
+            session.get_last_assistant_text().as_deref(),
+            Some("rung answer")
+        );
+    }
+
+    #[tokio::test]
+    async fn on_still_reports_the_configuration_error_when_the_hop_handles_the_turn() {
+        let (session, _core, _runs) = tool_then_unknown_provider(&["faux/faux-2"], Some(true));
+        let (observed, _subscription) = watch(&session);
+        prompt(&session).await;
+
+        assert_eq!(
+            lock(&observed).model_config_errors,
+            vec![(
+                "faux/faux-1".to_owned(),
+                "faux".to_owned(),
+                ERROR_TEXT.to_owned()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn on_ends_the_turn_when_the_next_rung_is_the_same_model() {
+        let (session, core, runs) = tool_then_unknown_provider(&["faux/faux-1:high"], Some(true));
+        let (observed, _subscription) = watch(&session);
+        prompt(&session).await;
+
+        assert_eq!(models_called(&core), vec!["faux-1", "faux-1"]);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(lock(&observed).applied.is_empty());
+        let last = last_assistant(&session);
+        assert_eq!(last.stop_reason, StopReason::Error);
+        assert!(matches!(
+            last.error_cause,
+            Some(maho_ai::types::AssistantErrorCause::ModelConfig { .. })
+        ));
+    }
+
+    /// senpi#4282 stays the default: with the setting off, or unset, the turn ends with no fallback.
+    #[tokio::test]
+    async fn off_and_unset_end_the_turn_with_no_fallback() {
+        for setting in [Some(false), None] {
+            let (session, core, runs) = tool_then_unknown_provider(&["faux/faux-2"], setting);
+            let (observed, _subscription) = watch(&session);
+            prompt(&session).await;
+
+            assert_eq!(
+                models_called(&core),
+                vec!["faux-1", "faux-1"],
+                "{setting:?}"
+            );
+            assert_eq!(runs.load(Ordering::SeqCst), 1, "{setting:?}");
+            assert!(lock(&observed).applied.is_empty(), "{setting:?}");
+            assert_eq!(lock(&observed).model_config_errors.len(), 1, "{setting:?}");
+            let last = last_assistant(&session);
+            assert_eq!(last.stop_reason, StopReason::Error, "{setting:?}");
+            assert!(
+                matches!(
+                    last.error_cause,
+                    Some(maho_ai::types::AssistantErrorCause::ModelConfig { .. })
+                ),
+                "{setting:?}"
+            );
+        }
+    }
+}
+
 // senpi#7495: when the whole session lies inside keepRecentTokens, an automatic compaction splits the newest turn
 // (keepRecentTokens 0, as senpi#2925 does on the pre-prompt route) instead of stopping; a manual compaction still
 // refuses.

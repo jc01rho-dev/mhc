@@ -50,6 +50,7 @@ mod tests {
         chains: FallbackChains,
         events: Vec<FallbackEvent>,
         revert_policy: FallbackRevertPolicy,
+        model_config_fallback: bool,
         /// `(level, event, selector)` for every decision line the controller wrote.
         logs: Vec<(FallbackLogLevel, String, Option<String>)>,
     }
@@ -59,6 +60,7 @@ mod tests {
                 model_fallback: true,
                 chains: self.chains.clone(),
                 revert_policy: self.revert_policy,
+                model_config_fallback: self.model_config_fallback,
             }
         }
         fn models(&self) -> Vec<Model> {
@@ -111,6 +113,7 @@ mod tests {
             chains: FallbackChains::from([("p/a".into(), vec!["p/b".into()])]),
             events: Vec::new(),
             revert_policy: policy,
+            model_config_fallback: false,
             logs: Vec::new(),
         };
         RetryFallbackController::new(
@@ -363,6 +366,36 @@ mod tests {
         controller.reset_turn();
         assert!(controller.can_try_fallback());
     }
+    /// omo#10832 / senpi#8557: `retry.modelConfigFallback` is the opt-in for hopping past a model configuration
+    /// error, and the failing model's other thinking levels are excluded for the whole walk.
+    #[tokio::test]
+    async fn a_model_config_error_hops_only_with_the_setting_on_and_onto_another_model() {
+        let mut controller = controller();
+        assert!(!controller.can_hop_model_config_failure(None));
+        controller.deps.model_config_fallback = true;
+        assert!(controller.can_hop_model_config_failure(None));
+        controller.deps.chains = FallbackChains::from([("p/a".into(), vec!["p/a:high".into()])]);
+        assert!(!controller.can_hop_model_config_failure(None));
+        assert!(
+            !controller
+                .try_fallback_model_config(FallbackReason::HardError, Default::default())
+                .await
+                .expect("no hop onto the failing model")
+        );
+        // A rung of another model behind the failing model's other level is still reached, and the exclusion does
+        // not outlive the walk.
+        controller.deps.chains =
+            FallbackChains::from([("p/a".into(), vec!["p/a:high".into(), "p/b".into()])]);
+        assert!(controller.can_hop_model_config_failure(None));
+        assert!(
+            controller
+                .try_fallback_model_config(FallbackReason::HardError, Default::default())
+                .await
+                .expect("the model config walk")
+        );
+        assert_eq!(controller.deps.current.0.id, "b");
+        assert_eq!(controller.config_failed_model, None);
+    }
     /// senpi test/suite/regressions/3131-spent-account.test.ts "allows a deliberate manual model selection to
     /// probe an account again": an account limit spends the provider until a manual selection clears it.
     #[test]
@@ -410,6 +443,7 @@ mod tests {
             )]),
             events: Vec::new(),
             revert_policy: FallbackRevertPolicy::Turn,
+            model_config_fallback: false,
             logs: Vec::new(),
         };
         let mut controller = RetryFallbackController::new(
@@ -508,6 +542,10 @@ pub struct RetryFallbackController<D> {
     account_errors: HashMap<String, String>,
     /// senpi `UnusableEntries.upstreamErrors`: the failure text behind each gateway upstream hold (senpi#4577).
     upstream_errors: HashMap<String, String>,
+    /// senpi `configFailedModel`: the model a configuration error just failed on, so none of its rungs is tried in
+    /// that walk, rescans included (senpi#8557). Another thinking level of a model the route does not serve fails
+    /// the same way.
+    config_failed_model: Option<String>,
 }
 impl<D: RetryFallbackDeps> RetryFallbackController<D> {
     pub fn new(deps: D, cooldowns: SelectorCooldowns) -> Self {
@@ -522,6 +560,7 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
             refused_providers: HashSet::new(),
             account_errors: HashMap::new(),
             upstream_errors: HashMap::new(),
+            config_failed_model: None,
         }
     }
     pub fn reset_turn(&mut self) {
@@ -610,6 +649,10 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
                 continue;
             }
             let base = base_selector(&selector);
+            if self.config_failed_model.as_deref() == Some(base.as_str()) {
+                self.skip(raw, "model-config");
+                continue;
+            }
             // A model that blipped earlier this turn shows no recovery: wrapping an exhausted ladder
             // back to it would skip the outage backoff (senpi#3709).
             if self.turn_blips.contains(&base) {
@@ -665,6 +708,23 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
     pub fn can_try_fallback_refused(&mut self, refused_provider: Option<&str>) -> bool {
         self.next_candidate(false, refused_provider).is_some()
     }
+    /// senpi `canHopModelConfigFailure(refusedProvider)`: a model configuration error hops only with
+    /// `retry.modelConfigFallback` on, and only onto a rung that is another provider or another model id. The same
+    /// model at another thinking level would fail the same way, so this scans with the exclusion the
+    /// `try_fallback_model_config` walk applies to all of it (omo#10832).
+    pub fn can_hop_model_config_failure(&mut self, refused_provider: Option<&str>) -> bool {
+        if !self.deps.settings().model_config_fallback {
+            return false;
+        }
+        let Some((current, _)) = self.deps.current() else {
+            return false;
+        };
+        let previous = self.config_failed_model.take();
+        self.config_failed_model = Some(format_selector(&current, None));
+        let hop = self.next_candidate(false, refused_provider).is_some();
+        self.config_failed_model = previous;
+        hop
+    }
     /// senpi `tryFallback(.., {refusedProvider})`: records the refused provider for the rest of the turn.
     pub fn note_refused_provider(&mut self, provider: &str) {
         self.refused_providers.insert(provider.to_owned());
@@ -685,6 +745,36 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
         resolve_chain_key(&model, thinking, &self.canonical_chains()).is_some()
     }
     pub async fn try_fallback(
+        &mut self,
+        reason: FallbackReason,
+        failure: SelectorFailure<'_>,
+    ) -> Result<bool, String> {
+        self.try_fallback_for(reason, failure, false).await
+    }
+    /// senpi `tryFallback(reason, { ...failure, modelConfig: true })`: a model configuration error's walk, which
+    /// excludes every rung of the failing model (senpi#8557).
+    pub async fn try_fallback_model_config(
+        &mut self,
+        reason: FallbackReason,
+        failure: SelectorFailure<'_>,
+    ) -> Result<bool, String> {
+        self.try_fallback_for(reason, failure, true).await
+    }
+    async fn try_fallback_for(
+        &mut self,
+        reason: FallbackReason,
+        failure: SelectorFailure<'_>,
+        model_config: bool,
+    ) -> Result<bool, String> {
+        let previous = self.config_failed_model.take();
+        if model_config && let Some((model, _)) = self.deps.current() {
+            self.config_failed_model = Some(format_selector(&model, None));
+        }
+        let result = self.try_fallback_walk(reason, failure).await;
+        self.config_failed_model = previous;
+        result
+    }
+    async fn try_fallback_walk(
         &mut self,
         reason: FallbackReason,
         failure: SelectorFailure<'_>,

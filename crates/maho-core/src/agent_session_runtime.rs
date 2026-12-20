@@ -298,8 +298,8 @@ impl PartialEq for AgentSessionLaunchProfile {
     }
 }
 
-/// senpi `applyRetryFallbackProfile`: overlays `{ modelFallback, fallbackChains }` on the session's
-/// settings as an in-memory override that is never written to a settings file.
+/// senpi `applyRetryFallbackProfile`: overlays `{ modelFallback, fallbackChains, modelConfigFallback }` on the
+/// session's settings as an in-memory override that is never written to a settings file.
 pub fn apply_retry_fallback_profile(
     settings: &mut crate::settings_manager::SettingsManager,
     profile: &serde_json::Value,
@@ -310,6 +310,14 @@ pub fn apply_retry_fallback_profile(
     }
     if let Some(chains) = profile.get("fallbackChains") {
         retry.insert("fallbackChains".to_owned(), chains.clone());
+    }
+    // senpi#8557: a profile's own `modelConfigFallback` (omitted, `false` or `true`) decides this session's hop,
+    // so an explicit `false` overrides a host setting that enabled it.
+    if let Some(model_config_fallback) = profile.get("modelConfigFallback") {
+        retry.insert(
+            "modelConfigFallback".to_owned(),
+            model_config_fallback.clone(),
+        );
     }
     settings.apply_overrides(&serde_json::Map::from_iter([(
         "retry".to_owned(),
@@ -2274,6 +2282,57 @@ mod tests {
             1,
             "a removed listener and dispose() never run it"
         );
+    }
+
+    /// senpi#8557: `set_retry_fallback` keeps the profile's `modelConfigFallback` (omitted, `false` or `true`) in the
+    /// policy it applies and in the one a replacement keeps: a profile's `true` enables the hop, and its explicit
+    /// `false` overrides a host setting that enabled it.
+    #[tokio::test]
+    async fn a_set_retry_fallback_profile_keeps_model_config_fallback_over_the_host_setting() {
+        let (_dir, mut runtime) = runtime_fixture().await;
+        let host = serde_json::from_value::<crate::settings_manager::Settings>(
+            serde_json::json!({"retry": {"enabled": true, "modelConfigFallback": true}}),
+        )
+        .expect("host settings");
+        runtime
+            .session()
+            .with_settings_manager_mut(|settings| {
+                settings.set(crate::settings_manager::SettingsScope::Global, &host)
+            })
+            .expect("host settings");
+        let resolved = |runtime: &AgentSessionRuntime| {
+            runtime.session().with_settings_manager(|settings| {
+                crate::retry_fallback::settings::resolve_retry_fallback_settings(
+                    settings.get().get("retry"),
+                )
+                .model_config_fallback
+            })
+        };
+        for (model_config_fallback, expected) in
+            [(None, true), (Some(false), false), (Some(true), true)]
+        {
+            let mut profile = serde_json::json!({
+                "modelFallback": true,
+                "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+            });
+            if let Some(value) = model_config_fallback {
+                profile["modelConfigFallback"] = serde_json::json!(value);
+            }
+            runtime.set_retry_fallback(&profile);
+            assert_eq!(resolved(&runtime), expected, "{model_config_fallback:?}");
+        }
+        // A replacement starts on a fresh settings manager, where an explicit profile value still decides.
+        for (model_config_fallback, expected) in [(Some(false), false), (Some(true), true)] {
+            let profile = serde_json::json!({
+                "modelFallback": true,
+                "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+                "modelConfigFallback": model_config_fallback,
+            });
+            runtime.set_retry_fallback(&profile);
+            assert!(runtime.new_session(Default::default()).await.expect("new"));
+            assert_eq!(resolved(&runtime), expected, "{model_config_fallback:?}");
+        }
+        runtime.dispose().await;
     }
 
     #[tokio::test]
