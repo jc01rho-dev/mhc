@@ -31,7 +31,8 @@ pub fn assert_pinned_model_honoured(
         .and_then(|registry| registry.downcast_ref::<std::sync::Arc<dyn PriorityPairingRegistry>>())
         .map(|registry| registry.as_ref());
     let registry = session.priority_pairing_registry().or(registry);
-    if started_on_pinned_model(&effective, &selected, entry, registry) {
+    let started_entry = CatalogModelIdentity::from_identity(&effective);
+    if started_on_pinned_model(&started_entry, &selected, entry, registry) {
         return Ok(());
     }
     Err(RunnerError::new(

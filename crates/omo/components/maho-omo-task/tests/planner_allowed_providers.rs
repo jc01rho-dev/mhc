@@ -209,18 +209,21 @@ fn given_an_allowlist_when_parent_has_priority_tier_then_listed_fast_sibling_is_
     impl SenpiModelRegistry for FastRegistry {
         fn get_available(&self) -> Result<Value, HostError> {
             Ok(json!([
-                { "provider": "opencodex", "id": "glm-5.3" },
-                { "provider": "opencodex", "id": "glm-5.3-fast", "serviceTier": "priority", "upstreamModelId": "glm-5.3" },
+                { "provider": "opencodex", "id": "glm-5.3", "api": "openai-completions" },
+                { "provider": "opencodex", "id": "glm-5.3-fast", "api": "openai-completions", "serviceTier": "priority", "upstreamModelId": "glm-5.3" },
             ]))
         }
         fn find(&self, provider: &str, id: &str) -> Option<Value> {
             match (provider, id) {
-                ("opencodex", "glm-5.3") => {
-                    Some(json!({ "provider": "opencodex", "id": "glm-5.3" }))
-                }
+                ("opencodex", "glm-5.3") => Some(json!({
+                    "provider": "opencodex",
+                    "id": "glm-5.3",
+                    "api": "openai-completions"
+                })),
                 ("opencodex", "glm-5.3-fast") => Some(json!({
                     "provider": "opencodex",
                     "id": "glm-5.3-fast",
+                    "api": "openai-completions",
                     "serviceTier": "priority",
                     "upstreamModelId": "glm-5.3"
                 })),

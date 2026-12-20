@@ -228,8 +228,20 @@ impl InProcessRunner {
         )?;
         let session = (self.create_session)(options).map_err(create_failed)?;
         if let Err(error) = super::pin_check::assert_pinned_model_honoured(spec, session.as_ref()) {
-            super::child_handle::dispose_rejected_session(session.as_ref());
-            return Err(error);
+            // A failed shutdown of a refused session is its own failure (#11104): reporting it as
+            // model_unavailable made the Kibitzer ladder blame and skip an innocent model.
+            return Err(
+                match super::child_handle::dispose_rejected_session(session.as_ref()) {
+                    Ok(()) => error,
+                    Err(shutdown) => RunnerError::new(
+                        RunnerFailureKind::SessionTeardownFailed,
+                        format!(
+                            "{}; shutting down its session failed: {shutdown}",
+                            error.failure.message
+                        ),
+                    ),
+                },
+            );
         }
         // `"bare"` is the opt-out from the subagent ancestry wrapper: the spec's prompt is the whole
         // user message, byte-identical. Every other value (including absent) wraps it, which is what

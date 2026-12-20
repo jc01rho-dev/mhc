@@ -508,6 +508,9 @@ pub fn public_start_failure_message(error: &ManagedRunnerError) -> &'static str 
         ManagedRunnerError::Runner(failure) => match failure.kind {
             RunnerFailureKind::DepthExceeded => "In-process child depth limit exceeded.",
             RunnerFailureKind::SessionCreateFailed => "In-process child session creation failed.",
+            RunnerFailureKind::SessionTeardownFailed => {
+                "The child session was refused, and shutting it down failed; inspect the engine before respawning."
+            }
             RunnerFailureKind::ChildPromptFailed => "Child prompt failed to start.",
             RunnerFailureKind::ToolsUnavailable => {
                 "Parent kernel tools are unavailable for this child."
