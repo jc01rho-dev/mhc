@@ -30,6 +30,21 @@ fn older(running: &[i64], newest: &[i64]) -> bool {
     false
 }
 
+/// Whether a thread's engine is known to be the installed one or newer (#15901): both versions senpi CalVer and the
+/// engine not older. A mixed or unknown scheme is neither current nor outdated, so it answers false here and no claim
+/// elsewhere.
+pub fn engine_current(engine: Option<&str>, installed: Option<&str>) -> bool {
+    let (Some(engine), Some(installed)) = (engine, installed) else {
+        return false;
+    };
+    let (Some(running), Some(newest)) =
+        (senpi_calver_fields(engine), senpi_calver_fields(installed))
+    else {
+        return false;
+    };
+    !older(&running, &newest)
+}
+
 /// The gap between the engine a thread runs and the newest engine installed on the device that holds it. Only two
 /// senpi CalVer versions are compared, on `[year, month, day, post]`; a mixed or unknown scheme, or a gap in the
 /// build epoch alone, makes no claim.
@@ -48,7 +63,7 @@ pub fn engine_outdated(
         engine_version: engine.to_owned(),
         installed_version: installed.to_owned(),
         next_action: Some(format!(
-            "Thread {thread} runs engine {engine}, older than the {installed} installed on its device; it moves to {installed} only when it restarts: close it (tool.thread_close({{ thread: \"{thread}\" }}) in an eval cell) and reopen it (tool.thread_create({{ thread: \"{thread}\" }})), or quit and reopen it in its terminal."
+            "Thread {thread} runs engine {engine}, older than the {installed} installed on its device; it moves to {installed} only when it restarts: tool.thread_restart({{ thread: \"{thread}\" }}) in an eval cell restarts it there keeping its id, transcript and held messages (a thread in an interactive terminal is restarted by quitting and reopening omo there)."
         )),
     })
 }
@@ -114,7 +129,11 @@ mod tests {
     fn only_two_senpi_calver_versions_compare() {
         let gap = engine_outdated("t-1", Some("2026.11.1"), Some("2026.12.1")).expect("gap");
         assert_eq!(gap.engine_version, "2026.11.1");
-        assert!(gap.next_action.expect("next").contains("reopen"));
+        assert!(
+            gap.next_action
+                .expect("next")
+                .contains("tool.thread_restart")
+        );
         assert!(engine_outdated("t-1", Some("2026.12.1"), Some("2026.12.1")).is_none());
         assert!(engine_outdated("t-1", Some("2026.12.2"), Some("2026.12.1")).is_none());
         assert!(engine_outdated("t-1", Some("5.1.100"), Some("2026.12.1")).is_none());
@@ -122,6 +141,18 @@ mod tests {
         assert!(engine_outdated("t-1", None, Some("2026.12.1")).is_none());
         assert!(engine_outdated("t-1", Some("2026.11.1"), None).is_none());
         assert!(engine_outdated("t-1", Some("not-a-version"), Some("2026.12.1")).is_none());
+    }
+
+    #[test]
+    fn an_engine_is_current_or_newer_only_between_two_senpi_calver_versions() {
+        assert!(engine_current(Some("2026.12.1"), Some("2026.12.1")));
+        assert!(engine_current(Some("2026.12.2"), Some("2026.12.1")));
+        assert!(!engine_current(Some("2026.11.1"), Some("2026.12.1")));
+        // A mixed or unknown scheme is neither current nor outdated.
+        assert!(!engine_current(Some("5.1.100"), Some("2026.12.1")));
+        assert!(!engine_current(Some("2026.12.1"), Some("not-a-version")));
+        assert!(!engine_current(None, Some("2026.12.1")));
+        assert!(!engine_current(Some("2026.12.1"), None));
     }
 
     #[test]
@@ -149,7 +180,7 @@ mod tests {
             answered["engine_outdated"]["next_action"]
                 .as_str()
                 .expect("next")
-                .contains("tool.thread_close")
+                .contains("tool.thread_restart")
         );
 
         let remote = with_target_engine_outdated(

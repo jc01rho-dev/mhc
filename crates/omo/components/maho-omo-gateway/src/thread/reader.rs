@@ -190,6 +190,16 @@ fn fail(code: &str, message: impl Into<String>, next_action: &str) -> Box<Thread
     Box::new(thread_tool_failure(code, message, next_action, None))
 }
 
+/// The one `cursor_stale` refusal (upstream `staleEntryCursor`): every reader whose cursor no longer names the same
+/// entries answers it, the transcript read here and an entry page read elsewhere alike.
+pub fn stale_entry_cursor() -> Box<ThreadToolFailure> {
+    fail(
+        "cursor_stale",
+        "The transcript changed after this cursor was issued, so its position no longer names the same entries.",
+        "Re-read the thread without a cursor to restart from a current revision.",
+    )
+}
+
 /// A session file interleaves messages with bookkeeping (the header, model and thinking changes, names): only a
 /// message entry's user, assistant or tool-result payload is transcript.
 fn durable_message(entry: &Value) -> Option<Value> {
@@ -287,11 +297,7 @@ pub fn read_transcript(
         .as_ref()
         .is_some_and(|cursor| cursor.revision() != revision)
     {
-        return Err(fail(
-            "cursor_stale",
-            "The transcript changed after this cursor was issued, so its position no longer names the same entries.",
-            "Re-read the thread without a cursor to restart from a current revision.",
-        ));
+        return Err(stale_entry_cursor());
     }
     let entries: Vec<Value> = if messages_view {
         entries.iter().filter_map(durable_message).collect()
@@ -381,7 +387,7 @@ mod tests {
         let grown = entries(4);
         let stale =
             read_transcript(ReadSource::Live(&grown), Some(1), Some(&cursor)).expect_err("stale");
-        assert_eq!(stale.code.as_str(), "cursor_stale");
+        assert_eq!(stale, stale_entry_cursor());
         let invalid =
             read_transcript(ReadSource::Live(&grown), None, Some("zz")).expect_err("invalid");
         assert_eq!(invalid.code.as_str(), "cursor_invalid");

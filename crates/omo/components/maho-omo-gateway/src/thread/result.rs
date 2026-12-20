@@ -53,6 +53,7 @@ fn error(
             next_action: next_action.to_owned(),
             details: Some(serde_json::json!({ "delivery_id": delivery_id })),
             uncertain: None,
+            template: None,
         },
     }
 }
