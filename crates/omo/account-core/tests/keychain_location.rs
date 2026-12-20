@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use account_core::keychain_helper::creator_handoff::desktop_runtime_candidates;
 use account_core::keychain_helper::location::{
-    HelperLocation, bundle_candidates, locate_helper, machine_candidates,
+    HelperLocation, bundle_candidates, locate_helper, machine_candidates, store_candidates,
 };
 use account_core::keychain_helper::signature::SignatureVerdict;
 
@@ -144,6 +144,56 @@ fn no_candidate_on_the_machine_means_the_helper_is_missing() {
     assert_eq!(
         locate_helper(&["/a", "/b"], verdicts(&[])),
         HelperLocation::Missing
+    );
+}
+
+#[test]
+fn a_compiled_bundle_without_registered_candidates_finds_the_helper_beside_the_executable_before_machine_copies()
+ {
+    let exec_path = std::path::Path::new("/opt/omo/runtime/omo");
+    let beside = std::path::PathBuf::from("/opt/omo/runtime/omo-keychain");
+    let candidates = store_candidates(
+        &[],
+        std::path::Path::new("/$bunfs/root/omo.js"),
+        exec_path,
+        "/Users/someone",
+        "arm64",
+    );
+    // The beside-executable candidate is present...
+    let beside_index = candidates
+        .iter()
+        .position(|path| path == &beside)
+        .expect("helper beside the executable is a candidate");
+    // ...and is searched before the first machine-wide copy.
+    let machine = machine_candidates("/Users/someone", "arm64");
+    let first_machine = std::path::PathBuf::from(&machine[0]);
+    let machine_index = candidates
+        .iter()
+        .position(|path| path == &first_machine)
+        .expect("first machine candidate is present");
+    assert!(beside_index < machine_index);
+
+    // Only that copy verifies: locate_helper returns it, skipping the bundle and machine copies.
+    let found = locate_helper(
+        &candidates,
+        verdicts(&[("/opt/omo/runtime/omo-keychain", SignatureVerdict::Valid)]),
+    );
+    assert_eq!(found, HelperLocation::Found { path: beside });
+}
+
+#[test]
+fn a_registered_entry_candidate_still_comes_first() {
+    let registered = vec![std::path::PathBuf::from("/entry/omo-keychain")];
+    let candidates = store_candidates(
+        &registered,
+        std::path::Path::new("/mod/omo.js"),
+        std::path::Path::new("/exec/omo"),
+        "/Users/someone",
+        "arm64",
+    );
+    assert_eq!(
+        candidates[0],
+        std::path::PathBuf::from("/entry/omo-keychain")
     );
 }
 

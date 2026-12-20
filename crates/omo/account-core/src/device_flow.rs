@@ -8,6 +8,7 @@ use std::sync::Arc;
 use chrono::DateTime;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Either, select};
+use memory_core::sync::contract_version::sync_request_headers;
 use serde_json::{Value, json};
 use url::Url;
 
@@ -17,8 +18,10 @@ use crate::login_session::{
     abortable_sleep, aborted, credentials_of, invalid_response, system_now_ms, throw_if_aborted,
 };
 use crate::protocol::{
-    ApiRefusal, DeviceCode, DeviceTokenGrant, MachineDevice, Platform, SignInError, json_request,
+    ApiRefusal, Credentials, DeviceCode, DeviceTokenGrant, MachineDevice, Platform, SignInError,
+    json_request,
 };
+use crate::service_session::encode_uri_component;
 
 const REPLACE_UNSUPPORTED: &str = "This OmO service can't replace a computer's earlier device yet. Remove that device on the Devices page of your OmO account, then run omo login again.";
 const REPLACE_MISMATCH: &str = "The device chosen on the approval page is not this computer's earlier device, so nothing was replaced or saved. Run omo login again to start over, and choose this computer's device when replacing.";
@@ -98,6 +101,10 @@ pub struct DeviceLoginOptions {
     pub replacing: Option<MachineDevice>,
     /// This machine's hardware digest (#6503), sent only when the service advertises machine identity.
     pub machine_digest: Option<String>,
+    /// dori-web#3868: a device code the caller already minted with its own token. This sign-in only polls it: it
+    /// mints none, skips the replace prompt, and a `machine_exists` refusal is returned unchanged. The value is the
+    /// parsed code and carries no token, so the caller's token never reaches this flow.
+    pub minted: Option<DeviceCode>,
     pub now: Option<Now>,
     pub sleep: Option<Sleep>,
 }
@@ -114,6 +121,11 @@ pub async fn login_device<S: LoginSession>(
 ) -> Result<DeviceLoginResult, LoginError> {
     session.ready().await?;
     let keys = generate_device_keys()?;
+    // dori-web#3868: a code the caller minted is only polled. It mints no replacement, and a `machine_exists`
+    // refusal is returned unchanged instead of prompting to replace with a newly minted code.
+    if options.minted.is_some() {
+        return authorize_device(session, options, &keys, None).await;
+    }
     if let Some(existing) = &options.replacing {
         return replace_earlier_device(session, options, &keys, existing).await;
     }
@@ -159,21 +171,59 @@ async fn replace_earlier_device<S: LoginSession>(
     Err(error)
 }
 
+/// #14190: the service links the device when it grants the token, before anything is stored here. A grant this
+/// computer cannot store would otherwise leave a device nobody can use, and the next sign-in would meet
+/// `machine_exists`. Best-effort unlink with the new grant's own bearer; either outcome then reports the store
+/// failure, so the person fixes the credential store rather than leaving an orphaned device.
+async fn save_or_unlink<S: LoginSession>(
+    session: &S,
+    credentials: &Credentials,
+) -> Result<(), LoginError> {
+    if let Err(error) = session.save(credentials).await {
+        let reason = error.to_string();
+        let device_id = &credentials.grant.device.id;
+        let name = &credentials.grant.device.name;
+        let access_token = &credentials.grant.token.access_token;
+        let target = format!("/v1/devices/{}", encode_uri_component(device_id));
+        let headers = sync_request_headers(access_token);
+        let unlinked = session
+            .request(&target, &ApiCall::Delete { headers })
+            .await
+            .is_ok();
+        let message = if unlinked {
+            format!(
+                "The sign-in could not be stored on this computer ({reason}). The new device was unlinked, so nothing is left linked; fix the credential store and run omo login again."
+            )
+        } else {
+            format!(
+                "The sign-in could not be stored on this computer ({reason}), and unlinking the new device \"{name}\" failed. Remove it on the Devices page of your OmO account, then run omo login again."
+            )
+        };
+        return Err(Box::new(SignInError::new(message, false)));
+    }
+    Ok(())
+}
+
 async fn authorize_device<S: LoginSession>(
     session: &S,
     options: &DeviceLoginOptions,
     keys: &DeviceKeys,
     replace: Option<&MachineDevice>,
 ) -> Result<DeviceLoginResult, LoginError> {
-    let mut mint =
-        json!({ "client": { "name": options.name, "platform": options.platform.as_str() } });
-    if let Some(existing) = replace {
-        mint["replace"] = replace_target(existing);
-    }
-    let reply = session
-        .request("/v1/device/code", &ApiCall::Post(json_request(&mint)))
-        .await?;
-    let minted = parse_device_code(reply)?;
+    let minted = if let Some(minted) = options.minted.as_ref().cloned() {
+        // dori-web#3868: the caller already minted this code; polling it records the caller's device as starter.
+        minted
+    } else {
+        let mut mint =
+            json!({ "client": { "name": options.name, "platform": options.platform.as_str() } });
+        if let Some(existing) = replace {
+            mint["replace"] = replace_target(existing);
+        }
+        let reply = session
+            .request("/v1/device/code", &ApiCall::Post(json_request(&mint)))
+            .await?;
+        parse_device_code(reply)?
+    };
     ensure_safe_verification_uri(&minted.verification_uri)?;
     (options.show)(&DisplayCode {
         verification_uri: minted.verification_uri.clone(),
@@ -308,7 +358,8 @@ async fn request_grant<S: LoginSession>(
         grant,
         replaced_device_id,
     } = parse_device_token_grant(reply)?;
-    session.save(&credentials_of(grant, keys)).await?;
+    let credentials = credentials_of(grant, keys);
+    save_or_unlink(session, &credentials).await?;
     Ok(DeviceLoginResult { replaced_device_id })
 }
 

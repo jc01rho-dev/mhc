@@ -32,6 +32,38 @@ pub fn bundle_candidates(module_file: &Path) -> Vec<PathBuf> {
     ]
 }
 
+/// The helper that sits beside the running executable: `<dir of exec_path>/omo-keychain` (upstream
+/// `executableCandidates`). Under Bun or Node that copy may simply be missing and is skipped; a
+/// compiled binary ships its helper next to it.
+#[must_use]
+pub fn executable_candidates(exec_path: &Path) -> Vec<PathBuf> {
+    let dir = exec_path.parent().unwrap_or_else(|| Path::new("."));
+    vec![dir.join("omo-keychain")]
+}
+
+/// The ordered helper copies one store search tries (upstream `storeCandidates`): what entry points
+/// registered first, then the bundle's own copies, then the helper beside the running executable, then
+/// machine-wide copies. The registered slice order is preserved and the fork's standalone runtime
+/// versions stay inside `machine_candidates`; no extra sort or dedupe happens here.
+#[must_use]
+pub fn store_candidates(
+    registered: &[PathBuf],
+    module_file: &Path,
+    exec_path: &Path,
+    home: &str,
+    arch: &str,
+) -> Vec<PathBuf> {
+    let mut candidates = registered.to_vec();
+    candidates.extend(bundle_candidates(module_file));
+    candidates.extend(executable_candidates(exec_path));
+    candidates.extend(
+        machine_candidates(home, arch)
+            .into_iter()
+            .map(PathBuf::from),
+    );
+    candidates
+}
+
 /// The architecture directory the desktop app's copies live under. Upstream reads `process.arch`, which
 /// spells Apple Silicon `arm64`; a Rust caller passing `std::env::consts::ARCH` spells it `aarch64` and
 /// Intel `x86_64`, so both spellings answer the same directory.

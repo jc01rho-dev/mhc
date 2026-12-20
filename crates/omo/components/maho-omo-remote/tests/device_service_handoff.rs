@@ -1,0 +1,227 @@
+//! omo#14471 hand-off failure reporting, ported from the upstream
+//! `omo-native/test/device-service-handoff.test.ts` and the hand-off part of
+//! `login-handover-failure.test.ts`: a key hand-over that does not reach the device
+//! service says so with the typed cause and the step that clears it, instead of
+//! being flattened into "not running".
+//!
+//! The component-level persisted `notHanded()` getter from row 10 is not ported
+//! here: it would need a new field on `CliDeviceServiceHandoff`, which the
+//! exhaustive struct literals in `tests/account_cli.rs` (a file we may not touch)
+//! cannot accept. The log line, which is the behaviour the fork delivers and the
+//! hosted login guard would read, is asserted instead.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use device_service_core::hand_device_keys::device_service_endpoint_path;
+use device_service_core::local_api::LocalApiError;
+use maho_omo_remote::account_store::{BoxFuture, Credentials};
+use maho_omo_remote::device_service_handoff::{
+    CliDeviceServiceHandoff, DeviceServiceHandoff, HandoffClient, HeldDeviceCredential,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const REFUSED_ADOPT: &str = "synthetic adopt refusal";
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn credential(account_id: Option<&str>) -> Credentials {
+    let mut value = json!({
+        "accessToken": "at-dev-self",
+        "accessTokenExpiresAt": "2099-01-01T00:00:00Z",
+        "refreshToken": "rt-1",
+        "device": { "id": "dev-self", "name": "This Mac" },
+        "signingPrivateKey": "c2lnbmluZw==",
+        "sealingPrivateKey": "c2VhbGluZw==",
+    });
+    if let Some(account_id) = account_id {
+        value["accountId"] = json!(account_id);
+    }
+    Credentials::parse(&value).expect("valid credential")
+}
+
+fn endpoint_dir() -> (TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("ds");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    let endpoint = device_service_endpoint_path(&state_dir);
+    std::fs::write(&endpoint, b"").expect("endpoint file");
+    (dir, state_dir)
+}
+
+struct FakeHandoffClient {
+    adopted: Arc<Mutex<Vec<String>>>,
+    refuse_reason: Option<String>,
+}
+
+impl HandoffClient for FakeHandoffClient {
+    fn service_version(&self) -> &str {
+        "0.1.3"
+    }
+
+    fn status(&self) -> BoxFuture<'_, Result<Value, LocalApiError>> {
+        Box::pin(async { Ok(json!({ "state": "connected", "device": { "id": "dev-self" } })) })
+    }
+
+    fn adopt(
+        &self,
+        credential: &HeldDeviceCredential,
+    ) -> BoxFuture<'_, Result<Value, LocalApiError>> {
+        let adopted = Arc::clone(&self.adopted);
+        let refuse = self.refuse_reason.clone();
+        let account = credential.account.clone();
+        Box::pin(async move {
+            lock(&adopted).push(account);
+            match refuse {
+                Some(reason) => Err(LocalApiError::new("refused", reason)),
+                None => Ok(json!({ "adopted": true })),
+            }
+        })
+    }
+
+    fn forget(&self) -> BoxFuture<'_, Result<(), LocalApiError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+#[tokio::test]
+async fn dead_endpoint_connect_failure_names_cause_and_remediation() {
+    let (_tmp, state_dir) = endpoint_dir();
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let logs_ref = Arc::clone(&logs);
+    let handoff = CliDeviceServiceHandoff {
+        api: "http://127.0.0.1:9".into(),
+        state_dir,
+        log: Arc::new(move |line: &str| lock(&logs_ref).push(line.to_owned())),
+        connect: Arc::new(|| {
+            Box::pin(async {
+                Err(LocalApiError::new(
+                    "service_not_running",
+                    "connect ECONNREFUSED 127.0.0.1:1",
+                ))
+            })
+        }),
+        fetch_account: Arc::new(|_, _| {
+            Box::pin(async { Ok("acct_should_not_be_fetched".to_owned()) })
+        }),
+    };
+
+    handoff.adopt(&credential(Some("acct_42"))).await;
+
+    let lines = lock(&logs).clone();
+    let expected = "OmO device service: this sign-in did not reach it, so remote sessions stay signed out on this device: the device service is not running (dead_endpoint: connect ECONNREFUSED 127.0.0.1:1). Run `mhc remote enable`, then start mhc once to hand the sign-in over.";
+    assert_eq!(lines, vec![expected]);
+}
+
+#[tokio::test]
+async fn account_read_failure_is_reported_as_not_handed() {
+    let (_tmp, state_dir) = endpoint_dir();
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let connect_calls = Arc::new(Mutex::new(0u32));
+    let logs_ref = Arc::clone(&logs);
+    let connect_calls_ref = Arc::clone(&connect_calls);
+    let handoff = CliDeviceServiceHandoff {
+        api: "http://127.0.0.1:9".into(),
+        state_dir,
+        log: Arc::new(move |line: &str| lock(&logs_ref).push(line.to_owned())),
+        connect: Arc::new(move || {
+            *lock(&connect_calls_ref) += 1;
+            Box::pin(async {
+                Err(LocalApiError::new(
+                    "failed",
+                    "never reached: the account read fails first",
+                ))
+            })
+        }),
+        fetch_account: Arc::new(|_, _| {
+            Box::pin(async { Err::<String, String>("the account read failed (500)".to_owned()) })
+        }),
+    };
+
+    // No account id: adopt reads it from the service, and that read fails.
+    handoff.adopt(&credential(None)).await;
+
+    let lines = lock(&logs).clone();
+    let expected = "OmO device service: this sign-in did not reach it, so remote sessions stay signed out on this device: the account read failed (500). Run `mhc remote enable`, then start mhc once to hand the sign-in over.";
+    assert_eq!(lines, vec![expected]);
+    // The connect closure must never run: the account read fails first.
+    assert_eq!(*lock(&connect_calls), 0);
+}
+
+#[tokio::test]
+async fn refused_adopt_is_reported_with_the_refusal_and_remediation() {
+    let (_tmp, state_dir) = endpoint_dir();
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let adopted = Arc::new(Mutex::new(Vec::new()));
+    let logs_ref = Arc::clone(&logs);
+    let adopted_ref = Arc::clone(&adopted);
+    let handoff = CliDeviceServiceHandoff {
+        api: "http://127.0.0.1:9".into(),
+        state_dir,
+        log: Arc::new(move |line: &str| lock(&logs_ref).push(line.to_owned())),
+        connect: Arc::new(move || {
+            let adopted = Arc::clone(&adopted_ref);
+            Box::pin(async move {
+                Ok(Box::new(FakeHandoffClient {
+                    adopted,
+                    refuse_reason: Some(REFUSED_ADOPT.to_owned()),
+                }) as Box<dyn HandoffClient>)
+            })
+        }),
+        fetch_account: Arc::new(|_, _| Box::pin(async { Ok("acct_42".to_owned()) })),
+    };
+
+    handoff.adopt(&credential(Some("acct_42"))).await;
+
+    let lines = lock(&logs).clone();
+    assert_eq!(lines.len(), 1, "expected one remediation line: {lines:?}");
+    let line = &lines[0];
+    assert!(line.contains("did not reach it"), "line was: {line}");
+    assert!(line.contains(REFUSED_ADOPT), "line was: {line}");
+    assert!(line.contains("mhc remote enable"), "line was: {line}");
+    assert!(
+        line.contains("signed out"),
+        "the sign-in is told remote sessions stay signed out: {line}"
+    );
+    // The fake service saw exactly one adopt attempt carrying the in-memory account.
+    let seen = lock(&adopted).clone();
+    assert_eq!(seen, vec!["acct_42".to_owned()]);
+}
+
+#[tokio::test]
+async fn running_service_adopt_reports_no_failure() {
+    let (_tmp, state_dir) = endpoint_dir();
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let adopted = Arc::new(Mutex::new(Vec::new()));
+    let logs_ref = Arc::clone(&logs);
+    let adopted_ref = Arc::clone(&adopted);
+    let handoff = CliDeviceServiceHandoff {
+        api: "http://127.0.0.1:9".into(),
+        state_dir,
+        log: Arc::new(move |line: &str| lock(&logs_ref).push(line.to_owned())),
+        connect: Arc::new(move || {
+            let adopted = Arc::clone(&adopted_ref);
+            Box::pin(async move {
+                Ok(Box::new(FakeHandoffClient {
+                    adopted,
+                    refuse_reason: None,
+                }) as Box<dyn HandoffClient>)
+            })
+        }),
+        fetch_account: Arc::new(|_, _| Box::pin(async { Ok("acct_42".to_owned()) })),
+    };
+
+    handoff.adopt(&credential(Some("acct_42"))).await;
+
+    assert!(
+        lock(&logs).is_empty(),
+        "a successful adopt logs no failure line"
+    );
+    assert_eq!(lock(&adopted).len(), 1);
+}

@@ -3,15 +3,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use account_core::device_flow::{
-    DeviceLoginOptions, DeviceSignInRefusalCode, DeviceSignInRefused, DisplayCode,
+    DeviceLoginOptions, DeviceSignInRefusalCode, DeviceSignInRefused, DisplayCode, login_device,
 };
 use account_core::login_session::{DeviceChoice, LoginError};
+use account_core::protocol::{ApiRefusal, DeviceCode, MachineDevice, SignInError};
+use futures::executor::block_on;
 use serde_json::{Value, json};
 
 use crate::http::{FakeApi, Request, Response};
 use crate::support::{
-    Clock, choosing, device_options, grant, limit_detail, locked, minted, minted_with, refusal,
-    run_device,
+    Clock, TestSession, choosing, device_options, earlier_json, grant, limit_detail, locked,
+    minted, minted_with, opened, refusal, run_device,
 };
 
 fn device_code() -> String {
@@ -322,4 +324,225 @@ fn sends_machine_digest_with_the_token_poll_and_machine_exists_stops_without_ret
     assert_eq!(*locked(&digests), vec![json!(digest)]);
     assert!(session.saved().is_empty());
     assert!(locked(&offers).is_empty());
+}
+
+fn caller_minted_code() -> DeviceCode {
+    let mut value = minted();
+    value["deviceCode"] = json!(format!("dc.{}", "b".repeat(43)));
+    let code: DeviceCode = serde_json::from_value(value).expect("a valid device code");
+    code.normalized().expect("a normalized device code")
+}
+
+#[test]
+fn unlinks_the_new_device_when_the_grant_cannot_be_stored() {
+    let clock = Clock::new();
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let delete_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let (recorded_calls, recorded_auth) = (Arc::clone(&calls), Arc::clone(&delete_auth));
+    let api = FakeApi::start(move |request: &Request| {
+        locked(&recorded_calls).push(format!("{} {}", request.method, request.path));
+        if request.path.ends_with("/code") {
+            return Response::json(200, &minted());
+        }
+        if request.path.ends_with("/token") {
+            return Response::json(200, &grant());
+        }
+        if request.method == "DELETE" {
+            locked(&recorded_auth).push(request.header("authorization").map(str::to_string));
+            return Response::no_content();
+        }
+        Response::json(
+            404,
+            &json!({ "error": { "code": "not_found", "message": "unexpected", "retryable": false } }),
+        )
+    });
+    let options = device_options(&clock);
+    let session = TestSession::new(&api);
+    session.fail_save("macOS Keychain is locked");
+    let result = block_on(login_device(&session, &options));
+    let error = result.expect_err("the store failure is reported after unlinking");
+    assert!(error.downcast_ref::<SignInError>().is_some());
+    let message = error.to_string();
+    assert!(
+        message.contains("could not be stored on this computer"),
+        "{message}"
+    );
+    assert!(message.contains("macOS Keychain is locked"), "{message}");
+    assert!(message.contains("nothing is left linked"), "{message}");
+    let calls = locked(&calls);
+    assert!(
+        calls.iter().any(|c| c == "POST /v1/device/code"),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c == "POST /v1/device/token"),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c == "DELETE /v1/devices/device-1"),
+        "{calls:?}"
+    );
+    assert_eq!(
+        *locked(&delete_auth),
+        vec![Some("Bearer synthetic-access-token".to_string())]
+    );
+    assert!(session.saved().is_empty());
+}
+
+#[test]
+fn reports_a_failed_unlink_when_the_new_device_cannot_be_removed() {
+    let clock = Clock::new();
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let delete_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let (recorded_calls, recorded_auth) = (Arc::clone(&calls), Arc::clone(&delete_auth));
+    let api = FakeApi::start(move |request: &Request| {
+        locked(&recorded_calls).push(format!("{} {}", request.method, request.path));
+        if request.path.ends_with("/code") {
+            return Response::json(200, &minted());
+        }
+        if request.path.ends_with("/token") {
+            return Response::json(200, &grant());
+        }
+        if request.method == "DELETE" {
+            locked(&recorded_auth).push(request.header("authorization").map(str::to_string));
+            return Response::json(
+                500,
+                &json!({ "error": { "code": "internal_error", "message": "boom", "retryable": true } }),
+            );
+        }
+        Response::json(
+            404,
+            &json!({ "error": { "code": "not_found", "message": "unexpected", "retryable": false } }),
+        )
+    });
+    let options = device_options(&clock);
+    let session = TestSession::new(&api);
+    session.fail_save("macOS Keychain is locked");
+    let result = block_on(login_device(&session, &options));
+    let error = result.expect_err("the store failure is reported even when unlinking fails");
+    assert!(error.downcast_ref::<SignInError>().is_some());
+    let message = error.to_string();
+    assert!(
+        message.contains("could not be stored on this computer"),
+        "{message}"
+    );
+    assert!(message.contains("macOS Keychain is locked"), "{message}");
+    assert!(
+        message.contains("unlinking the new device \"Test CLI\" failed"),
+        "{message}"
+    );
+    assert!(!message.contains("nothing is left linked"), "{message}");
+    let calls = locked(&calls);
+    assert!(
+        calls.iter().any(|c| c == "DELETE /v1/devices/device-1"),
+        "{calls:?}"
+    );
+    assert_eq!(
+        *locked(&delete_auth),
+        vec![Some("Bearer synthetic-access-token".to_string())]
+    );
+    assert!(session.saved().is_empty());
+}
+
+#[test]
+fn polls_a_caller_minted_code_without_minting_or_sending_authorization() {
+    let clock = Clock::new();
+    let code = caller_minted_code();
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let polled = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let shown = Arc::new(Mutex::new(Vec::<DisplayCode>::new()));
+    let (rec_calls, rec_polled, rec_auth, rec_shown) = (
+        Arc::clone(&calls),
+        Arc::clone(&polled),
+        Arc::clone(&auth),
+        Arc::clone(&shown),
+    );
+    let api = FakeApi::start(move |request: &Request| {
+        locked(&rec_calls).push(format!("{} {}", request.method, request.path));
+        locked(&rec_auth).push(request.header("authorization").map(str::to_string));
+        if request.path.ends_with("/code") {
+            return Response::json(200, &minted());
+        }
+        if request.path.ends_with("/token") {
+            locked(&rec_polled).push(request.json()["deviceCode"].clone());
+            return Response::json(200, &grant());
+        }
+        Response::json(
+            404,
+            &json!({ "error": { "code": "not_found", "message": "unexpected", "retryable": false } }),
+        )
+    });
+    let options = DeviceLoginOptions {
+        minted: Some(code),
+        show: Arc::new(move |dc: &DisplayCode| locked(&rec_shown).push(dc.clone())),
+        ..device_options(&clock)
+    };
+    let (result, session) = run_device(&api, &options);
+    result.expect("the approved sign-in");
+    let calls = locked(&calls);
+    assert!(
+        !calls.iter().any(|c| c.ends_with("/v1/device/code")),
+        "no minting: {calls:?}"
+    );
+    assert_eq!(
+        *locked(&polled),
+        vec![json!(format!("dc.{}", "b".repeat(43)))]
+    );
+    assert!(
+        locked(&auth).iter().all(|h| h.is_none()),
+        "no authorization: {:?}",
+        locked(&auth)
+    );
+    let shown = locked(&shown);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].user_code, "BCDF-GHJK");
+    assert!(!format!("{:?}", *shown).contains(&format!("dc.{}", "b".repeat(43))));
+    assert_eq!(session.saved().len(), 1);
+}
+
+#[test]
+fn a_caller_minted_code_returns_machine_exists_without_reminting_or_replacing() {
+    let clock = Clock::new();
+    let code = caller_minted_code();
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let replace_calls = Arc::new(Mutex::new(Vec::<MachineDevice>::new()));
+    let (rec_calls, rec_replace) = (Arc::clone(&calls), Arc::clone(&replace_calls));
+    let api = FakeApi::start(move |request: &Request| {
+        locked(&rec_calls).push(format!("{} {}", request.method, request.path));
+        if request.path.ends_with("/code") {
+            return Response::json(200, &minted());
+        }
+        refusal("machine_exists", Some(earlier_json()), 409)
+    });
+    let options = DeviceLoginOptions {
+        minted: Some(code),
+        replace_device: Some(Arc::new(move |existing: &MachineDevice| {
+            locked(&rec_replace).push(existing.clone());
+            opened(true)
+        })),
+        ..device_options(&clock)
+    };
+    let (result, session) = run_device(&api, &options);
+    let error = result.expect_err("a machine_exists refusal");
+    let refusal = error
+        .downcast_ref::<ApiRefusal>()
+        .expect("the raw ApiRefusal is returned unchanged");
+    assert_eq!(refusal.status, 409);
+    assert_eq!(
+        refusal.machine_device().device_id,
+        Some("dev-earlier".to_string())
+    );
+    assert!(error.downcast_ref::<DeviceSignInRefused>().is_none());
+    let calls = locked(&calls);
+    assert!(
+        !calls.iter().any(|c| c.ends_with("/v1/device/code")),
+        "no remint: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c == "POST /v1/device/token"),
+        "{calls:?}"
+    );
+    assert!(locked(&replace_calls).is_empty(), "no replace prompt");
+    assert!(session.saved().is_empty());
 }

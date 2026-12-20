@@ -10,7 +10,7 @@ use super::darwin_read::{
     ACL_DENIAL_MESSAGE, DarwinReadDeps, HelperReadError, ReadFailure, read_through_helper,
 };
 use super::darwin_store::{DarwinSection, DarwinStoreDeps};
-use super::location::{bundle_candidates, machine_candidates};
+use super::location::store_candidates;
 use super::owner_marker::{MarkerVerdict, probe_owner_marker};
 use super::process_state::{keychain_process_state, process_approval_cache};
 use super::prompt_lock::{PromptLockGuard, PromptLockHooks, prompt_lock_at};
@@ -47,24 +47,27 @@ pub fn register_helper_candidates(paths: &[PathBuf]) {
     *candidates = front;
 }
 
-/// This process's candidates: what entry points registered, then the bundle's own copies, then the
-/// machine's.
+/// This process's candidates, in order: what entry points registered, the bundle's own copies, the
+/// helper beside the running executable, then the machine's.
 #[must_use]
 pub fn helper_candidates(module_file: &Path) -> Vec<PathBuf> {
-    let registered = keychain_process_state()
+    let registered: Vec<PathBuf> = keychain_process_state()
         .entry_candidates
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let mut candidates: Vec<PathBuf> = registered.into_iter().map(PathBuf::from).collect();
-    candidates.extend(bundle_candidates(module_file));
+        .clone()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
     let home = account_home();
-    candidates.extend(
-        machine_candidates(&home, std::env::consts::ARCH)
-            .into_iter()
-            .map(PathBuf::from),
-    );
-    candidates
+    let exec_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+    store_candidates(
+        &registered,
+        module_file,
+        &exec_path,
+        &home,
+        std::env::consts::ARCH,
+    )
 }
 
 /// One resolution per process, shared by every bundled copy. An `Unavailable` result (a transient pin
@@ -121,7 +124,7 @@ impl std::error::Error for HelperMissingForOwnedItem {}
 
 /// The error shapes keystore.ts already maps: a locked keychain carries -25308; a pending approval is
 /// its own kind.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum KeychainError {
     /// `-25308` upstream: the keychain is locked.
     Locked(String),
@@ -133,6 +136,9 @@ pub enum KeychainError {
     Dedicated(String),
     /// Any other helper answer.
     Store(String),
+    /// The helper's delete of the sign-in was refused while the keychain was not locked, carrying the
+    /// helper's OSStatus (upstream `KeychainDeleteRefusedError`).
+    DeleteRefused(String, Option<f64>),
 }
 
 impl std::fmt::Display for KeychainError {
@@ -142,7 +148,8 @@ impl std::fmt::Display for KeychainError {
             | Self::Pending(message)
             | Self::Acl(message)
             | Self::Dedicated(message)
-            | Self::Store(message) => f.write_str(message),
+            | Self::Store(message)
+            | Self::DeleteRefused(message, _) => f.write_str(message),
         }
     }
 }
@@ -157,6 +164,7 @@ impl From<KeychainError> for HelperReadError {
             KeychainError::Acl(_) => ReadFailure::Acl,
             KeychainError::Dedicated(_) => ReadFailure::Dedicated,
             KeychainError::Store(_) => ReadFailure::Store,
+            KeychainError::DeleteRefused(_, _) => ReadFailure::Store,
         };
         Self::new(failure, error.to_string())
     }
