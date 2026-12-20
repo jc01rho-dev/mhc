@@ -13,6 +13,7 @@ use super::engine::{GatewayDeliverRequest, GatewayEngine};
 use super::ledger_change::{LedgerAnswer, LedgerChange, apply_ledger_change};
 use super::provenance_resolver::{ProvenanceRuntime, ProvenanceWorkspace, resolve_provenance};
 use super::same_device_wake::SameDeviceWake;
+use super::send_book::{SendClass, deliver_through_book};
 use super::store_api::GatewayStoreApi;
 use super::store_extensions::{
     DeclaredSessionOp, SessionCaller, StoreExtensionRegistration, StoreExtensionResult,
@@ -100,6 +101,18 @@ impl ThreadSdk {
         text: &str,
         mode: Option<GatewayDeliveryMode>,
     ) -> BoxFuture<GatewayDeliveryResult> {
+        self.send_keyed(thread, text, mode, None)
+    }
+
+    /// `send` under a caller-named idempotency key: a key to a thread on this device admits through the one send
+    /// book (`send_book.rs`), so the same key sent through the tools delivers once (#15021).
+    pub fn send_keyed(
+        &self,
+        thread: &str,
+        text: &str,
+        mode: Option<GatewayDeliveryMode>,
+        idempotency_key: Option<&str>,
+    ) -> BoxFuture<GatewayDeliveryResult> {
         let provenance = sdk_provenance(
             &self.options.cwd,
             &self.options.env,
@@ -109,6 +122,7 @@ impl ThreadSdk {
         let options = self.options.clone();
         let request = GatewayDeliverRequest {
             mode,
+            idempotency_key: idempotency_key.map(str::to_owned),
             ..GatewayDeliverRequest::new(self.sender(), thread, text)
         };
         Box::pin(async move {
@@ -119,7 +133,7 @@ impl ThreadSdk {
                 resolve: options.engine.options().resolve.clone(),
                 now: options.engine.options().now.clone(),
             });
-            let result = engine.deliver(request).await;
+            let result = deliver_through_book(&engine, request, SendClass::Local).await;
             match &options.same_device_wake {
                 Some(wake) => wake.after_send(result),
                 None => result,

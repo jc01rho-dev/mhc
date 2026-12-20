@@ -1026,3 +1026,60 @@ fn a_receipt_read_of_a_remote_send_reports_the_outcome_its_retained_receipt_hold
         "another thread is not that send's target"
     );
 }
+
+/// omo 033ea2e5fb / 6ca0716463: a keyed repeat of a send to another device answers from that send's own retained
+/// receipt, as `deduplicated`; a success the peer gave no delivery id for is marked repeated with its outcome
+/// unavailable, and nothing is asked of the receipt.
+#[test]
+fn a_remote_send_replay_answers_from_its_retained_receipt_as_deduplicated() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let clock = clock(1_000);
+    let store = instance(&dir, "instance-a", &clock);
+    let connection =
+        rusqlite::Connection::open(gateway_database_path(dir.path())).expect("another connection");
+    remote_receipt_row(&connection, None);
+    let first = json!({ "kind": "ok", "thread_id": "t-1", "device": "peer", "delivery_id": "d-1" });
+    let reconcile_first = || {
+        maho_omo_gateway::thread::remote::receipt::reconcile_remote_receipt(
+            &*store, "caller", "key-1", &first,
+        )
+        .expect("reconcile")
+    };
+    let repeated = reconcile_first();
+    assert_eq!(repeated["deduplicated"], json!(true));
+    assert_eq!(repeated["delivery_id"], json!("d-1"));
+    assert_eq!(
+        repeated["outcome"],
+        json!({ "kind": "outcome_unavailable" })
+    );
+    store
+        .reconcile_remote_receipt(&reconcile(ReceiptOutcome::Applied, "peer", "key-1"))
+        .expect("the peer's terminal fact");
+    assert_eq!(
+        reconcile_first()["outcome"],
+        json!({ "kind": "applied" }),
+        "a repeat reports the retained terminal outcome"
+    );
+}
+
+#[test]
+fn a_remote_send_replay_without_a_delivery_id_is_marked_repeated_with_its_outcome_unavailable() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let clock = clock(1_000);
+    let store = instance(&dir, "instance-a", &clock);
+    let first = json!({ "kind": "ok", "thread_id": "t-1", "device": "peer" });
+    let repeated = maho_omo_gateway::thread::remote::receipt::reconcile_remote_receipt(
+        &*store, "caller", "key-1", &first,
+    )
+    .expect("reconcile");
+    assert_eq!(
+        repeated,
+        json!({
+            "kind": "ok",
+            "thread_id": "t-1",
+            "device": "peer",
+            "deduplicated": true,
+            "outcome": { "kind": "outcome_unavailable" },
+        })
+    );
+}

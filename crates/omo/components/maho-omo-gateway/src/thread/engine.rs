@@ -99,6 +99,14 @@ struct SenderFacts {
     origin: EnvelopeOrigin,
 }
 
+/// The gateway principal a sender's deliveries and receipts are keyed by.
+pub fn sender_principal(sender: &GatewaySender) -> String {
+    match sender {
+        GatewaySender::Session { durable_id, .. } => format!("session:{durable_id}"),
+        GatewaySender::Cli { uid, .. } => format!("cli:{uid}"),
+    }
+}
+
 fn sender_facts(sender: &GatewaySender, resolved: Provenance) -> SenderFacts {
     let session_label = match sender {
         GatewaySender::Session { name, .. } => name
@@ -119,8 +127,8 @@ fn sender_facts(sender: &GatewaySender, resolved: Provenance) -> SenderFacts {
             cause_delivery_id,
         } => SenderFacts {
             provenance,
-            principal: format!("session:{durable_id}"),
-            rate_principal: format!("session:{durable_id}"),
+            principal: sender_principal(sender),
+            rate_principal: sender_principal(sender),
             node: durable_id.clone(),
             turn: turn_id.clone(),
             cause: cause_delivery_id.clone(),
@@ -129,8 +137,8 @@ fn sender_facts(sender: &GatewaySender, resolved: Provenance) -> SenderFacts {
                 session: durable_id.clone(),
             },
         },
-        GatewaySender::Cli { uid, user } => {
-            let principal = format!("cli:{uid}");
+        GatewaySender::Cli { user, .. } => {
+            let principal = sender_principal(sender);
             SenderFacts {
                 provenance,
                 principal: principal.clone(),
