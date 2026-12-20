@@ -352,6 +352,33 @@ impl Carrier {
     pub fn stop(&self) {
         self.inner.stop();
     }
+
+    /// How many serial chains the carrier still holds; a settled chain is evicted, so this drops back to zero.
+    #[doc(hidden)]
+    pub fn serial_chain_count(&self) -> usize {
+        lock(&self.inner.chains).len()
+    }
+}
+
+/// Evicts a settled serial chain from the carrier's map: once this turn is over and no other caller waits on the
+/// chain (the map holds the only other reference), the entry goes. A waiter that already cloned the chain keeps it.
+struct ChainEviction<'a> {
+    chains: &'a Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    durable_id: &'a str,
+    chain: Arc<Mutex<()>>,
+}
+
+impl Drop for ChainEviction<'_> {
+    fn drop(&mut self) {
+        let mut chains = lock(self.chains);
+        if chains
+            .get(self.durable_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.chain))
+            && Arc::strong_count(&self.chain) == 2
+        {
+            chains.remove(self.durable_id);
+        }
+    }
 }
 
 impl CarrierInner {
@@ -360,6 +387,12 @@ impl CarrierInner {
             .entry(durable_id.to_owned())
             .or_default()
             .clone();
+        // Declared after `_turn`, so it drops first: the eviction sees the turn released and runs on a panic too.
+        let _evict = ChainEviction {
+            chains: &self.chains,
+            durable_id,
+            chain: chain.clone(),
+        };
         let _turn = lock(&chain);
         work()
     }
