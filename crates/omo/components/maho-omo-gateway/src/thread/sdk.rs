@@ -81,6 +81,11 @@ impl ThreadSdk {
         text: &str,
         mode: Option<GatewayDeliveryMode>,
     ) -> BoxFuture<GatewayDeliveryResult> {
+        let bytes = text.len();
+        if bytes > super::contracts_create_params::THREAD_MESSAGE_MAX_BYTES {
+            let error = super::contracts_create_params::oversized_message_failure("message", bytes);
+            return Box::pin(async move { GatewayDeliveryResult::Error { error } });
+        }
         let provenance = sdk_provenance(
             &self.options.cwd,
             &self.options.env,

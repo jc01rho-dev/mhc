@@ -27,6 +27,8 @@ use maho_thread_address_core::{HERE, ParsedAddress, parse_address};
 use serde_json::{Value, json};
 
 use super::adapter::BoxFuture;
+use super::contracts_create_params::{THREAD_MESSAGE_MAX_BYTES, oversized_message_failure};
+use super::control::operations::error_json;
 use super::errors::thread_tool_failure;
 use super::tools::ThreadTool;
 use super::types::GatewayDeliveryMode;
@@ -141,15 +143,53 @@ pub fn with_remote_thread_tools(
                     let Some(address) = address else {
                         return local(call_id, args);
                     };
-                    let message = args
+                    let Some(message_str) = args
                         .get("message")
                         .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    let mode = args
-                        .get("delivery")
-                        .and_then(Value::as_str)
-                        .and_then(GatewayDeliveryMode::parse);
+                        .filter(|message| !message.is_empty())
+                    else {
+                        return Box::pin(async move {
+                            remote_failure(
+                                "invalid_arguments",
+                                "message must be a non-empty string",
+                                "Fix the arguments and call again.",
+                                None,
+                            )
+                        });
+                    };
+                    let mode = match args.get("delivery") {
+                        Some(Value::String(raw_mode)) => {
+                            match GatewayDeliveryMode::parse(raw_mode) {
+                                Some(parsed) => Some(parsed),
+                                None => {
+                                    return Box::pin(async move {
+                                        remote_failure(
+                                            "invalid_arguments",
+                                            "delivery must be auto, steer or follow_up",
+                                            "Fix the arguments and call again.",
+                                            None,
+                                        )
+                                    });
+                                }
+                            }
+                        }
+                        Some(Value::Null) | None => None,
+                        Some(_) => {
+                            return Box::pin(async move {
+                                remote_failure(
+                                    "invalid_arguments",
+                                    "delivery must be auto, steer or follow_up",
+                                    "Fix the arguments and call again.",
+                                    None,
+                                )
+                            });
+                        }
+                    };
+                    if message_str.len() > THREAD_MESSAGE_MAX_BYTES {
+                        let failure = oversized_message_failure("message", message_str.len());
+                        return Box::pin(async move { error_json(failure) });
+                    }
+                    let message = message_str.to_owned();
                     let expected_turn_id = args.get("expected_turn_id").and_then(Value::as_i64);
                     let collapse_key = args
                         .get("collapse_key")
