@@ -1131,4 +1131,222 @@ mod tests {
             "{again}"
         );
     }
+
+    #[test]
+    fn legacy_pre_structured_refusal_on_read_reruns_on_repeat() {
+        let legacy = json!({
+            "kind": "error",
+            "error": {
+                "code": "not_found",
+                "message": "No thread matches that address.",
+                "next_action": "Call thread_list.",
+            },
+        });
+        assert!(reruns_on_repeat("thread_read", &legacy));
+        assert!(reruns_on_repeat("thread_list", &legacy));
+        let structured = json!({
+            "kind": "error",
+            "error": { "code": "not_found" },
+        });
+        assert!(!reruns_on_repeat("thread_read", &structured));
+        assert!(!reruns_on_repeat("thread_rename", &legacy));
+    }
+
+    #[test]
+    fn a_short_thread_address_keeps_stopped_and_failed_job_kind_and_id_on_replay() {
+        let first = json!({
+            "kind": "ok",
+            "thread": "t-1",
+            "interrupted": true,
+            "background": {
+                "status": "stopped",
+                "stopped": [{ "kind": "bash", "id": "job-a" }],
+                "failed": [{ "kind": "bash", "id": "job-b", "reason": "timeout" }],
+            },
+        });
+        for thread in ["a", "b", "bash"] {
+            let input = json!({ "thread": thread, "idempotency_key": "k" });
+            let record = encode_result("thread_interrupt", &first, &input);
+            if thread == "bash" {
+                assert!(
+                    !record.to_string().contains("\"bash\""),
+                    "expected input reference for kind, got {record}"
+                );
+            }
+            assert_eq!(decode_result(&record, &input), first, "thread={thread}");
+        }
+    }
+
+    #[test]
+    fn create_and_archive_short_names_retain_surface_and_controls_and_interrupt_scrubs_reason() {
+        let row = json!({
+            "kind": "ok",
+            "thread": "t-1",
+            "name": "d",
+            "link": thread_link("t-1", "d"),
+            "state": "idle",
+            "status": "live",
+            "cwd": "/work",
+            "created_at": "2026-12-14T00:00:00Z",
+            "updated_at": Value::Null,
+        });
+        let mut create_first = row.clone();
+        create_first["surface"] = json!("daemon");
+        create_first["controls"] = json!([
+            "send",
+            "read",
+            "rename",
+            "set_model",
+            "set_reasoning",
+            "interrupt",
+            "close"
+        ]);
+        create_first["deduplicated"] = json!(false);
+        let create_input = json!({ "name": "d", "prompt": "s", "idempotency_key": "o" });
+        let create_rec = encode_result("thread_create", &create_first, &create_input);
+        assert_eq!(decode_result(&create_rec, &create_input), create_first);
+
+        let archive_input = json!({ "thread": "o", "idempotency_key": "k" });
+        let archive_first = json!({
+            "kind": "ok",
+            "thread": "t-1",
+            "name": "o",
+            "link": thread_link("t-1", "o"),
+            "state": "archived",
+            "status": "live",
+            "cwd": "/work",
+            "created_at": "2026-12-14T00:00:00Z",
+            "updated_at": Value::Null,
+            "archived": true,
+            "surface": "desktop",
+            "controls": ["read", "close"],
+            "liveness": { "kind": "not_running", "evidence": "holder_confirmed" },
+        });
+        let archive_rec = encode_result("thread_archive", &archive_first, &archive_input);
+        assert_eq!(decode_result(&archive_rec, &archive_input), archive_first);
+
+        let interrupt_input = json!({ "thread": "interrupt-canary", "idempotency_key": "k" });
+        let interrupt_first = json!({
+            "kind": "ok",
+            "thread": "t-1",
+            "interrupted": true,
+            "background": {
+                "status": "stopped",
+                "failed": [{ "id": "job-1", "kind": "bash", "reason": "could not stop interrupt-canary" }],
+            },
+        });
+        let stored = encode_result("thread_interrupt", &interrupt_first, &interrupt_input);
+        assert!(!stored.to_string().contains("interrupt-canary"), "{stored}");
+        assert_eq!(
+            stored["background"]["failed"][0]["reason"], "unknown",
+            "{stored}"
+        );
+    }
+
+    #[test]
+    fn short_inputs_preserve_closed_fields_across_all_non_read_operations_and_colliding_paths() {
+        let base_row = json!({
+            "kind": "ok",
+            "thread": "t-1",
+            "name": "o",
+            "link": thread_link("t-1", "o"),
+            "state": "idle",
+            "status": "live",
+            "cwd": "/work",
+            "created_at": "2026-12-14T00:00:00Z",
+            "updated_at": Value::Null,
+        });
+        let delivery = json!({
+            "kind": "follow_up",
+            "queue_position": 1,
+            "waiting_on": { "kind": "wake" },
+        });
+        let model = json!({ "provider": "provider", "id": "model" });
+        let mut send_ans = base_row.clone();
+        send_ans["delivery"] = delivery.clone();
+        send_ans["deduplicated"] = json!(false);
+        send_ans["effective_mode"] = json!("follow_up");
+
+        let mut handoff_ans = base_row.clone();
+        handoff_ans["delivery"] = delivery;
+        handoff_ans["deduplicated"] = json!(false);
+        handoff_ans["resolved_by"] = json!("exact_name");
+
+        let mut archive_ans = base_row.clone();
+        archive_ans["archived"] = json!(true);
+
+        let mut unload_ans = base_row;
+        unload_ans["state"] = json!("inactive");
+
+        let cases = [
+            (
+                "thread_close",
+                json!({ "kind": "ok", "thread": "t-1", "closed": true, "reason": "closed", "dropped_deliveries": ["job-1"] }),
+            ),
+            ("thread_create", create_answer(queued())),
+            ("thread_send", send_ans),
+            ("thread_handoff", handoff_ans),
+            (
+                "thread_interrupt",
+                json!({ "kind": "ok", "thread": "t-1", "interrupted": true, "background": { "status": "not_supported" } }),
+            ),
+            (
+                "thread_retract",
+                json!({ "kind": "ok", "thread": "t-1", "turn_id": "1", "retracted": false, "reason": "too_late", "status": "completed" }),
+            ),
+            (
+                "thread_rename",
+                json!({ "kind": "ok", "thread": "t-1", "name": "o", "alias_scope": "local" }),
+            ),
+            (
+                "thread_set_model",
+                json!({ "kind": "ok", "thread": "t-1", "model": model, "model_switch": "applied", "in_effect": { "model": model, "thinking_level": "low" } }),
+            ),
+            (
+                "thread_set_reasoning",
+                json!({ "kind": "ok", "thread": "t-1", "level": "low", "scope": "session" }),
+            ),
+            ("thread_archive", archive_ans),
+            ("thread_unload", unload_ans),
+            (
+                "harnesses",
+                json!({ "kind": "ok", "device": "local", "harnesses": [], "rejected": [] }),
+            ),
+            (
+                "devices",
+                json!({ "kind": "ok", "transport": "relay", "devices": [] }),
+            ),
+        ];
+        for (operation, answer) in cases {
+            let mut expected = answer.clone();
+            strip_provenance(&mut expected);
+            for input in [
+                json!({ "idempotency_key": "k" }),
+                json!({ "idempotency_key": "o" }),
+                json!({ "thread": "o", "prompt": "w", "name": "o" }),
+            ] {
+                let record = encode_result(operation, &answer, &input);
+                assert_eq!(record["kind"], "ok", "{operation} {input} -> {record}");
+                assert_eq!(
+                    decode_result(&record, &input),
+                    expected,
+                    "{operation} {input}"
+                );
+            }
+        }
+
+        let colliding = json!({
+            "a.b": "flat-canary",
+            "a": { "b": "nested-canary" },
+        });
+        let answer = json!({
+            "kind": "ok",
+            "thread": "t-1",
+            "name": "flat-canary",
+            "alias": "nested-canary",
+        });
+        let stored = encode_result("thread_rename", &answer, &colliding);
+        assert!(!stored.to_string().contains("canary"), "{stored}");
+        assert_eq!(decode_result(&stored, &colliding), answer);
+    }
 }
