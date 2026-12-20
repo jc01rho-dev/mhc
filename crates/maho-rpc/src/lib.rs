@@ -87,6 +87,7 @@ pub mod host_downgrade_consent;
 pub mod host_drain_channels;
 pub mod host_endpoint_liveness;
 pub mod host_endpoint_names;
+pub mod host_endpoint_owner;
 pub mod host_endpoints;
 pub mod host_ensure;
 pub mod host_ensure_client;

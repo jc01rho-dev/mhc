@@ -11580,6 +11580,20 @@ async fn run_socket_host(
             }),
             draining: std::sync::Arc::new(move || *drain_state.borrow()),
             log: std::sync::Arc::new(|line: String| eprintln!("senpi rpc host: {line}")),
+            endpoint: {
+                let watchdog_socket = handoff_public_socket.clone();
+                let own_path = path.clone();
+                std::sync::Arc::new(move || {
+                    let socket = crate::host_internal_transport::host_watchdog_binding()
+                        .and_then(|binding| binding.public_socket)
+                        .or_else(|| watchdog_socket.clone())
+                        .unwrap_or_else(|| own_path.clone());
+                    (
+                        socket,
+                        crate::protocol_identity::host_instance_id().to_owned(),
+                    )
+                })
+            },
         },
     );
     #[cfg(unix)]
@@ -11590,8 +11604,7 @@ async fn run_socket_host(
             engine: maho_core::engine_build_identity::engine_build_identity().clone(),
             drain: Box::new(
                 move |admitted: crate::host_handoff_admission::AdmittedDrain| {
-                    let _ = &admitted;
-                    (admitted_drain)();
+                    (admitted_drain)(admitted);
                 },
             ),
             log: Box::new(|line: String| eprintln!("senpi rpc host: {line}")),
@@ -11640,8 +11653,6 @@ async fn run_socket_host(
             now: None,
         });
     }
-    #[cfg(not(unix))]
-    let _ = &drain_channels;
     // Armed BEFORE the listen: a supervisor death during the listen transition must still end this
     // host and clean its private endpoint (senpi multi-session-host.ts:470-490).
     let watchdog_task = tokio::spawn(crate::host_watchdog::arm_host_watchdog(
@@ -11916,6 +11927,8 @@ async fn run_socket_host(
                     draining=true;
                     tick=std::time::Duration::from_millis(crate::session_command_router::DRAIN_SWEEP_MS);
                     eprintln!("senpi rpc host: draining for a generation handoff");
+                    // No successor starts from a drain this host did not admit (senpi#7044).
+                    drain_channels.retire_endpoint();
                     let superseded=endpoint_superseded(&path,&bound_identity.lock().unwrap_or_else(std::sync::PoisonError::into_inner),handoff_public_socket.as_deref(),&public_owner);
                     let announced_socket=handoff_public_socket.clone().unwrap_or_else(||path.clone());
                     let generation=crate::protocol_identity::host_generation(&std::env::vars().collect::<std::collections::HashMap<String,String>>());

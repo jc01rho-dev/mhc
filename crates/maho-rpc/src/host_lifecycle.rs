@@ -655,6 +655,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         let public_socket = public_socket.clone();
         let generation_files = generation_files.clone();
         let drain_tx = drain_tx.clone();
+        let publication_paths = paths.clone();
+        let publication_instance = instance_id.clone();
         #[cfg(windows)]
         let public_secret = public_secret.clone();
         #[cfg(unix)]
@@ -675,6 +677,18 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                     endpoint.publish().map_err(std::io::Error::other)?;
                 }
                 if launch.bind_socket.is_some() && *bind_socket != public_socket {
+                    // A predecessor that drained leaves what may start after it on the endpoint record (senpi#7044).
+                    if let Some(refusal) = crate::host_endpoint_owner::retirement_refusal(
+                        &publication_paths,
+                        maho_core::engine_build_identity::engine_build_identity(),
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                    .map_err(|error| std::io::Error::other(error.to_string()))?
+                    {
+                        return Err(std::io::Error::other(format!(
+                            "{public_socket}: {refusal}; refusing to replace it"
+                        )));
+                    }
                     crate::socket_ownership::adopt_public_socket(
                         std::path::Path::new(bind_socket),
                         std::path::Path::new(&public_socket),
@@ -720,6 +734,9 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                     identity,
                 );
             }
+            // This generation owns the endpoint now: the record a successor checks names it, with no retirement.
+            crate::host_endpoint_owner::claim_endpoint(&publication_paths, &publication_instance)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
             // The signal-free drain request (senpi#3653): armed BEFORE it is advertised, so an asker that finds the
             // marker never writes into a generation that is not yet reading.
             let drain_request_watch =
