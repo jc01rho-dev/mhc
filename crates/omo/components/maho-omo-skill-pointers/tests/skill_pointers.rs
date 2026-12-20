@@ -34,11 +34,10 @@ fn message_text(message: &CustomMessage) -> String {
 #[tokio::test]
 async fn keeps_pointer_bytes_stable_across_install_roots_and_selects_the_bundled_file_on_shadowing()
 {
-    let dir = std::env::temp_dir().join(format!("pointer-roots-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = tempfile::tempdir().expect("temp");
     let mut outputs: Vec<Vec<(String, String)>> = Vec::new();
     for install in ["one", "two"] {
-        let root = dir.join(install);
+        let root = dir.path().join(install);
         std::fs::create_dir_all(&root).expect("install root");
         for name in ["ulw-research", "ulw-plan", "browser", "ultimate-browsing"] {
             write_skill(&root, name);
@@ -68,8 +67,8 @@ async fn keeps_pointer_bytes_stable_across_install_roots_and_selects_the_bundled
             .any(|(_, content)| content.contains("the built-in `ulw-research` skill"))
     );
 
-    let root = dir.join("two");
-    let project_path = dir.join("project").join("ulw-plan").join("SKILL.md");
+    let root = dir.path().join("two");
+    let project_path = dir.path().join("project").join("ulw-plan").join("SKILL.md");
     let harness = setup_harness(&format!("{}/", root.display()));
     harness
         .api
@@ -95,22 +94,28 @@ async fn keeps_pointer_bytes_stable_across_install_roots_and_selects_the_bundled
     let project_path = project_path.to_string_lossy().into_owned();
     assert!(content.contains(&bundled_path), "{content}");
     assert!(!content.contains(&project_path), "{content}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn does_not_expose_the_install_root_in_conditional_binding_or_companion_messages() {
-    let root = std::env::temp_dir().join(format!("pointer-install-root-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = tempfile::tempdir().expect("temp");
+    let skills = root.path().join("skills");
     for name in ["ulw-plan", "ulw-research", "browser", "ultimate-browsing"] {
-        write_skill(&root, name);
+        write_skill(&skills, name);
     }
-    let skills_root = format!("{}/", root.display());
-    for text in [
-        "what is ulw-plan?",
-        "run ulw-research to compare",
-        "ulw research",
-    ] {
+    let skills_root = format!("{}/", skills.display());
+    let cases: [(&str, &[&str]); 3] = [
+        ("what is ulw-plan?", &["ulw-plan"]),
+        (
+            "run ulw-research to compare",
+            &["ulw-research", "browser", "ultimate-browsing"],
+        ),
+        (
+            "ulw research",
+            &["ulw-research", "browser", "ultimate-browsing"],
+        ),
+    ];
+    for (text, expected) in cases {
         let harness = setup_harness(&skills_root);
         let _ = dispatch_input(
             &harness,
@@ -129,8 +134,53 @@ async fn does_not_expose_the_install_root_in_conditional_binding_or_companion_me
                 "{text} must not expose the install root: {content}"
             );
         }
+        for name in expected {
+            let reference = format!("the built-in `{name}` skill");
+            assert!(
+                messages
+                    .iter()
+                    .any(|message| message_text(message).contains(&reference)),
+                "{text} must name {reference}"
+            );
+        }
     }
-    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn given_a_disabled_skill_when_dispatched_then_the_pointer_names_the_bundled_file() {
+    let root = tempfile::tempdir().expect("temp");
+    let skills = root.path().join("skills");
+    for name in ["ulw-plan", "ulw-research", "browser", "ultimate-browsing"] {
+        write_skill(&skills, name);
+    }
+    let home = tempfile::tempdir().expect("temp home");
+    std::fs::create_dir_all(home.path().join(".omo")).expect("config dir");
+    std::fs::write(
+        home.path().join(".omo/omo.jsonc"),
+        "{\"disabled_skills\":[\"ulw-plan\"]}",
+    )
+    .expect("config");
+    let harness = setup_harness_with_home(&format!("{}/", skills.display()), home.path());
+    let _ = dispatch_input(
+        &harness,
+        "what is ulw-plan?",
+        InputSource::Interactive,
+        None,
+        "test-session",
+    )
+    .await;
+    let messages = harness.actions.messages.lock().expect("messages lock");
+    let content = message_text(&messages[0]);
+    let bundled = skills
+        .join("ulw-plan")
+        .join("SKILL.md")
+        .to_string_lossy()
+        .into_owned();
+    assert!(content.contains(&bundled), "{content}");
+    assert!(
+        !content.contains("the built-in `ulw-plan` skill"),
+        "{content}"
+    );
 }
 
 #[test]

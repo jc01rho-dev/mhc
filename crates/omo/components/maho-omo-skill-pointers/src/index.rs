@@ -2,6 +2,7 @@ use fancy_regex::Regex as FancyRegex;
 use maho_ext_api::*;
 use maho_omo_bundled_skills::{bundled_skill_reference, host_commands_from_runtime};
 use regex::Regex;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
@@ -263,6 +264,9 @@ pub fn skill_is_shipped(skills_root: &str, skill_name: &str) -> bool {
 #[derive(Clone, Debug)]
 pub struct SkillPointersComponent {
     pub skills_root: String,
+    /// Overrides the process environment the pointer text resolves against (`disabled_skills` and
+    /// the delegated-session markers); `None` reads `std::env::vars()` per dispatch.
+    pub env: Option<BTreeMap<String, String>>,
 }
 
 impl Default for SkillPointersComponent {
@@ -280,6 +284,7 @@ impl Default for SkillPointersComponent {
                 .unwrap_or_else(|| std::path::PathBuf::from("skills"))
                 .to_string_lossy()
                 .into_owned(),
+            env: None,
         }
     }
 }
@@ -288,7 +293,13 @@ impl SkillPointersComponent {
     pub fn new(skills_root: impl Into<String>) -> Self {
         Self {
             skills_root: skills_root.into(),
+            env: None,
         }
+    }
+
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = Some(env);
+        self
     }
 
     pub fn normalized_skills_root(&self) -> String {
@@ -305,6 +316,7 @@ impl SkillPointersComponent {
 impl Extension for SkillPointersComponent {
     fn register(&self, api: &mut ExtensionApi) {
         let skills_root = self.normalized_skills_root();
+        let env = self.env.clone();
         let role_delegated = api
             .profile
             .session_context
@@ -317,6 +329,7 @@ impl Extension for SkillPointersComponent {
             Arc::new(move |event, ctx| {
                 let skills_root = skills_root.clone();
                 let runtime = runtime.clone();
+                let env = env.clone();
                 let cwd = ctx.cwd.clone();
                 let raw_session_id = ctx.session_manager.session_id();
                 let session_scope = if raw_session_id.is_empty() {
@@ -336,19 +349,15 @@ impl Extension for SkillPointersComponent {
                         return Ok(EventResult::Input(InputEventResult::Continue));
                     }
 
+                    let env = env.unwrap_or_else(|| std::env::vars().collect());
+
                     // A delegated session (task child, DAG child, team member) is driven by its brief:
                     // a skill its brief names is context for the work, never a request (#9740).
                     // Mirrors `readSessionRole`: the session context role wins, the env is the fallback.
                     let delegated = role_delegated
-                        || std::env::var("SENPI_TASK_MEMBER")
-                            .ok()
-                            .is_some_and(|v| !v.is_empty())
-                        || std::env::var("SENPI_TASK_CHILD")
-                            .ok()
-                            .is_some_and(|v| !v.is_empty())
-                        || std::env::var("SENPI_TASK_ROLE")
-                            .ok()
-                            .is_some_and(|v| !v.is_empty());
+                        || env.get("SENPI_TASK_MEMBER").is_some_and(|v| !v.is_empty())
+                        || env.get("SENPI_TASK_CHILD").is_some_and(|v| !v.is_empty())
+                        || env.get("SENPI_TASK_ROLE").is_some_and(|v| !v.is_empty());
 
                     if delegated || input.source == InputSource::Extension {
                         return Ok(EventResult::Input(InputEventResult::Continue));
@@ -371,8 +380,6 @@ impl Extension for SkillPointersComponent {
                         return Ok(EventResult::Input(InputEventResult::Continue));
                     }
                     let commands = host_commands_from_runtime(runtime.clone())().ok().flatten();
-                    let env: std::collections::BTreeMap<String, String> =
-                        std::env::vars().collect();
                     let skill_reference = bundled_skill_reference(
                         Path::new(&skills_root),
                         &cwd,

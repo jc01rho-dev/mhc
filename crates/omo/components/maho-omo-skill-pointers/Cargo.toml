@@ -16,6 +16,7 @@ regex = "=1.12.3"
 [dev-dependencies]
 tokio = { version = "=1.52.3", features = ["macros", "rt"] }
 serde_json = "=1.0.157"
+tempfile = "=3.27.0"
 
 [lints]
 workspace = true

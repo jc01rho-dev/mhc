@@ -2,7 +2,8 @@
 use maho_ext_api::*;
 use maho_omo_skill_pointers::*;
 use std::{
-    path::Path,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -205,13 +206,13 @@ impl ExtensionSessionActions for TestSessionActions {
     }
 }
 
-pub fn make_context(session_id: &str) -> ExtensionContext {
+pub fn make_context(session_id: &str, cwd: &Path) -> ExtensionContext {
     ExtensionContext {
         ui: Arc::new(TestUi),
         mode: ExtensionMode::Print,
         has_ui: false,
-        cwd: "/tmp".into(),
-        agent_dir: "/tmp/agent".into(),
+        cwd: cwd.to_path_buf(),
+        agent_dir: cwd.join("agent"),
         session_manager: Arc::new(TestSession {
             session_id: session_id.to_string(),
         }),
@@ -246,6 +247,19 @@ pub fn make_context(session_id: &str) -> ExtensionContext {
 pub struct TestHarness {
     pub api: ExtensionApi,
     pub actions: Arc<TestActions>,
+    /// The isolated session cwd every dispatch runs with.
+    pub cwd: PathBuf,
+    /// Owns the fixture HOME when the harness created it itself.
+    _owned_home: Option<tempfile::TempDir>,
+}
+
+/// The environment a harness resolves `disabled_skills` from: only this HOME, never the host's.
+pub fn env_for_home(home: &Path) -> BTreeMap<String, String> {
+    let path = home.to_string_lossy().into_owned();
+    BTreeMap::from([
+        ("HOME".to_owned(), path.clone()),
+        ("USERPROFILE".to_owned(), path),
+    ])
 }
 
 pub fn setup_harness(skills_root: &str) -> TestHarness {
@@ -253,6 +267,36 @@ pub fn setup_harness(skills_root: &str) -> TestHarness {
 }
 
 pub fn setup_harness_with_role(skills_root: &str, role: Option<&str>) -> TestHarness {
+    let home = tempfile::tempdir().expect("temp home");
+    let env = env_for_home(home.path());
+    setup_harness_in(
+        skills_root,
+        role,
+        env,
+        home.path().to_path_buf(),
+        Some(home),
+    )
+}
+
+/// A harness whose HOME (and session cwd) is the caller's `home` directory, so a test can write
+/// its own `disabled_skills` config without touching the host environment.
+pub fn setup_harness_with_home(skills_root: &str, home: &Path) -> TestHarness {
+    setup_harness_in(
+        skills_root,
+        None,
+        env_for_home(home),
+        home.to_path_buf(),
+        None,
+    )
+}
+
+fn setup_harness_in(
+    skills_root: &str,
+    role: Option<&str>,
+    env: BTreeMap<String, String>,
+    cwd: PathBuf,
+    owned_home: Option<tempfile::TempDir>,
+) -> TestHarness {
     let actions = Arc::new(TestActions::default());
     let runtime = ExtensionRuntime::default();
     runtime.bind(actions.clone());
@@ -266,8 +310,15 @@ pub fn setup_harness_with_role(skills_root: &str, role: Option<&str>) -> TestHar
         EventBus::default(),
         runtime,
     );
-    SkillPointersComponent::new(skills_root).register(&mut api);
-    TestHarness { api, actions }
+    SkillPointersComponent::new(skills_root)
+        .with_env(env)
+        .register(&mut api);
+    TestHarness {
+        api,
+        actions,
+        cwd,
+        _owned_home: owned_home,
+    }
 }
 
 pub async fn dispatch_input(
@@ -284,7 +335,7 @@ pub async fn dispatch_input(
         source,
         streaming_behavior,
     });
-    let ctx = make_context(session_id);
+    let ctx = make_context(session_id, &harness.cwd);
     let handler = harness
         .api
         .registered
