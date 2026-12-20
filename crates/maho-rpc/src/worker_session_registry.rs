@@ -683,10 +683,16 @@ impl WorkerSessionRegistry {
             failure: Box::new(move |error| {
                 if let Some(state) = failure.upgrade() {
                     let mut state = lock(&state);
+                    let closing = state
+                        .entries
+                        .get(&failure_handle)
+                        .is_some_and(|entry| entry.close.state == RpcSessionState::Closing);
                     if let Some(entry) = state.entries.get_mut(&failure_handle) {
                         entry.failure = Some(error.to_owned());
                     }
-                    set_state(&mut state, &failure_handle, RpcSessionState::Quarantined);
+                    if !closing {
+                        set_state(&mut state, &failure_handle, RpcSessionState::Quarantined);
+                    }
                 }
                 eprintln!("senpi rpc session {failure_handle} quarantined: {error}");
                 (failure_routes.failure)(error);
@@ -701,7 +707,11 @@ impl WorkerSessionRegistry {
                     {
                         hook(state.entries.len());
                     }
-                    entry.and_then(|entry| entry.failure)
+                    entry.and_then(|entry| {
+                        (entry.close.state != RpcSessionState::Closing)
+                            .then_some(entry.failure)
+                            .flatten()
+                    })
                 });
                 if let Some(error) = failure {
                     (exit_routes.terminal_failure)(&error);
