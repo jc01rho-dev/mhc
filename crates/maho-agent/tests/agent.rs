@@ -3,11 +3,12 @@ use crate::support;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use maho_agent::agent::{QueuedDrain, QueuedGiveBack, QueuedInputPort};
 use maho_agent::{
-    Agent, AgentContinuationOptions, AgentMessage, AgentOptions, AgentPromptInput, AgentTool,
-    AgentTurnDecision, PartialAgentState, StreamFn,
+    Agent, AgentContinuationOptions, AgentEvent, AgentMessage, AgentOptions, AgentPromptInput,
+    AgentTool, AgentTurnDecision, PartialAgentState, PendingQueue, StreamFn,
 };
-use maho_ai::types::{ModelThinkingLevel, StopReason, Usage};
+use maho_ai::types::{BoxFuture, ModelThinkingLevel, StopReason, Usage};
 use maho_ai::utils::abort::AbortSignal;
 use maho_ai::utils::event_stream::AssistantMessageEventStream;
 use support::{
@@ -25,6 +26,25 @@ fn agent_with(stream_fn: StreamFn) -> Agent {
         stream_fn: Some(stream_fn),
         ..AgentOptions::default()
     })
+}
+
+/// The user text each message of a provider request carries, in transcript order.
+fn user_texts(context: &maho_ai::types::Context) -> Vec<String> {
+    use maho_ai::types::{ContentBlock, Message, UserContent};
+    context
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User(user) => match &user.content {
+                UserContent::Text(text) => Some(text.clone()),
+                UserContent::Blocks(blocks) => blocks.iter().find_map(|block| match block {
+                    ContentBlock::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                }),
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
@@ -350,8 +370,8 @@ async fn peek_and_remove_queued_messages() {
 #[tokio::test]
 async fn finish_turn_end_suppresses_queue_drain() {
     // Steering is consumed as input to the first turn, so it is not the observable
-    // marker here. The follow-up message is: without suppression the post-run drain
-    // would start a second turn and consume it.
+    // marker here. The follow-up is queued while the response streams: without
+    // suppression the post-run drain would start a second turn and consume it.
     let calls = Arc::new(AtomicUsize::new(0));
     let scripted = scripted_stream_fn(vec![assistant(
         vec![text_block("assistant response")],
@@ -374,7 +394,17 @@ async fn finish_turn_end_suppresses_queue_drain() {
 
     agent.steer(user_message("steering"));
     let follow_up = user_message("follow_up");
-    agent.follow_up(follow_up.clone());
+    let queued_agent = agent.clone();
+    let queued_follow_up = follow_up.clone();
+    agent.subscribe(Arc::new(move |event, _signal| {
+        if matches!(
+            &event,
+            AgentEvent::MessageEnd { message } if message.as_assistant().is_some()
+        ) {
+            queued_agent.follow_up(queued_follow_up.clone());
+        }
+        Box::pin(async {})
+    }));
 
     agent.prompt(AgentPromptInput::text("user prompt")).await;
 
@@ -444,12 +474,21 @@ async fn parked_follow_up_from_error_ended_run_joins_next_prompt_first_turn_even
         stream_fn: Some(stream_fn),
         ..AgentOptions::default()
     });
-    agent.follow_up(user_message("retained queued input"));
+    let queued_agent = agent.clone();
+    let queued_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    agent.subscribe(Arc::new(move |event, _signal| {
+        if matches!(&event, AgentEvent::AgentEnd { .. })
+            && !queued_once.swap(true, Ordering::SeqCst)
+        {
+            queued_agent.follow_up(user_message("retained queued input"));
+        }
+        Box::pin(async {})
+    }));
 
     agent
         .prompt(AgentPromptInput::text("initial request"))
         .await;
-    // The first run ended in StopReason::Error, so the follow-up remained parked in the queue.
+    // The first run ended in StopReason::Error, so the follow-up remained queued for the next prompt.
     assert!(agent.has_queued_messages());
 
     agent
@@ -457,6 +496,7 @@ async fn parked_follow_up_from_error_ended_run_joins_next_prompt_first_turn_even
         .await;
 
     assert!(!agent.has_queued_messages());
+    // Input the ended run retained reaches the later prompt's first request ahead of it, in submit order (senpi#6308).
     assert_eq!(
         *provider_user_texts
             .lock()
@@ -465,10 +505,193 @@ async fn parked_follow_up_from_error_ended_run_joins_next_prompt_first_turn_even
             vec!["initial request".to_owned()],
             vec![
                 "initial request".to_owned(),
-                "later admitted prompt".to_owned(),
                 "retained queued input".to_owned(),
+                "later admitted prompt".to_owned(),
             ],
         ]
+    );
+}
+
+#[tokio::test]
+async fn steering_and_follow_ups_queued_before_a_prompt_reach_the_prompt_in_submit_order() {
+    // One-at-a-time queue modes: every queued message is still taken whole ahead of the prompt.
+    let requests: Arc<std::sync::Mutex<Vec<Vec<String>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requests);
+    let stream_fn: StreamFn = Arc::new(move |_model, context, _options| {
+        recorded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(user_texts(context));
+        message_stream(assistant(vec![text_block("ok")], StopReason::Stop))
+    });
+    let agent = agent_with(stream_fn);
+    agent.steer(user_message("steer one"));
+    agent.steer(user_message("steer two"));
+    agent.follow_up(user_message("follow one"));
+    agent.follow_up(user_message("follow two"));
+
+    agent.prompt(AgentPromptInput::text("prompt")).await;
+
+    assert!(!agent.has_queued_messages());
+    assert_eq!(
+        *requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        vec![vec![
+            "steer one".to_owned(),
+            "steer two".to_owned(),
+            "follow one".to_owned(),
+            "follow two".to_owned(),
+            "prompt".to_owned(),
+        ]]
+    );
+}
+
+/// A queued-input port that writes what it claims, commits and releases to one log.
+struct LoggingPort {
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+    reject_commits: bool,
+}
+
+fn port_log() -> Arc<std::sync::Mutex<Vec<String>>> {
+    Arc::new(std::sync::Mutex::new(Vec::new()))
+}
+
+impl QueuedInputPort for LoggingPort {
+    fn claim(
+        &self,
+        queue: PendingQueue,
+        drain: QueuedDrain,
+    ) -> BoxFuture<'static, Vec<AgentMessage>> {
+        let messages = drain();
+        if !messages.is_empty() {
+            self.log
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(format!("claim:{}:{}", queue_name(queue), messages.len()));
+        }
+        Box::pin(async move { messages })
+    }
+
+    fn release(
+        &self,
+        queue: PendingQueue,
+        messages: Vec<AgentMessage>,
+        give_back: QueuedGiveBack,
+    ) -> BoxFuture<'static, ()> {
+        (give_back.restore)();
+        self.log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(format!("release:{}:{}", queue_name(queue), messages.len()));
+        Box::pin(async {})
+    }
+
+    fn commit_consumption(
+        &self,
+        queue: PendingQueue,
+        messages: Vec<AgentMessage>,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        self.log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(format!("commit:{}:{}", queue_name(queue), messages.len()));
+        let rejected = self.reject_commits;
+        Box::pin(async move {
+            if rejected {
+                Err("not durable".to_owned())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+fn queue_name(queue: PendingQueue) -> &'static str {
+    match queue {
+        PendingQueue::Steering => "steering",
+        PendingQueue::FollowUp => "followUp",
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_takes_queued_input_through_the_port_ahead_of_itself() {
+    let log = port_log();
+    let recorded = Arc::clone(&log);
+    let stream_fn: StreamFn = Arc::new(move |_model, context, _options| {
+        recorded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(format!("request:{}", user_texts(context).join("|")));
+        message_stream(assistant(vec![text_block("ok")], StopReason::Stop))
+    });
+    let agent = Agent::new(AgentOptions {
+        stream_fn: Some(stream_fn),
+        queued_input_port: Some(Arc::new(LoggingPort {
+            log: Arc::clone(&log),
+            reject_commits: false,
+        })),
+        ..AgentOptions::default()
+    });
+    agent.follow_up(user_message("later"));
+
+    agent.prompt(AgentPromptInput::text("first")).await;
+
+    // Queued before the prompt, it reaches the model ahead of it, in submit order (senpi#6308).
+    assert_eq!(
+        *log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+        vec![
+            "claim:followUp:1",
+            "commit:followUp:1",
+            "request:later|first"
+        ]
+    );
+    assert!(!agent.has_queued_messages());
+}
+
+#[tokio::test]
+async fn a_prompt_whose_claimed_queued_input_is_rejected_keeps_it_queued_and_out_of_the_model() {
+    let log = port_log();
+    let recorded = Arc::clone(&log);
+    let stream_fn: StreamFn = Arc::new(move |_model, context, _options| {
+        recorded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(format!("request:{}", user_texts(context).join("|")));
+        message_stream(assistant(vec![text_block("ok")], StopReason::Stop))
+    });
+    let agent = Agent::new(AgentOptions {
+        stream_fn: Some(stream_fn),
+        queued_input_port: Some(Arc::new(LoggingPort {
+            log: Arc::clone(&log),
+            reject_commits: true,
+        })),
+        ..AgentOptions::default()
+    });
+    agent.follow_up(user_message("later"));
+
+    agent.prompt(AgentPromptInput::text("first")).await;
+
+    assert_eq!(
+        *log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+        vec![
+            "claim:followUp:1",
+            "commit:followUp:1",
+            "release:followUp:1"
+        ]
+    );
+    assert!(
+        !agent
+            .state()
+            .messages()
+            .iter()
+            .any(|message| message.role() == "user"),
+        "the prompt never reached the model"
+    );
+    assert_eq!(
+        agent.queued_messages(PendingQueue::FollowUp),
+        vec![user_message("later")]
     );
 }
 

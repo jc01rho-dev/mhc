@@ -428,8 +428,6 @@ struct AgentInner {
     next_transport_activity_id: AtomicU64,
     steering_queue: Mutex<PendingMessageQueue>,
     follow_up_queue: Mutex<PendingMessageQueue>,
-    /// The last run ended in a provider error with follow-ups queued: the next run takes them at its first turn.
-    follow_ups_parked: AtomicBool,
     active_run: Mutex<Option<ActiveRun>>,
     settings: Mutex<AgentSettings>,
 }
@@ -557,7 +555,6 @@ impl Agent {
                 follow_up_queue: Mutex::new(PendingMessageQueue::new(
                     options.follow_up_mode.unwrap_or(QueueMode::OneAtATime),
                 )),
-                follow_ups_parked: AtomicBool::new(false),
                 active_run: Mutex::new(None),
                 settings: Mutex::new(settings),
             }),
@@ -1029,10 +1026,10 @@ impl Agent {
         }
         self.clear_follow_up_queue();
         self.clear_steering_queue();
-        self.inner.follow_ups_parked.store(false, Ordering::SeqCst);
     }
 
-    /// Start a new prompt from text, a single message, or a batch of messages.
+    /// Start a new prompt from text, a single message, or a batch of messages. Input still queued
+    /// when the run starts reaches the model ahead of this prompt (senpi#6308).
     pub async fn prompt(&self, input: AgentPromptInput) {
         if lock(&self.inner.active_run).is_some() {
             panic!(
@@ -1185,16 +1182,29 @@ impl Agent {
         self.run_with_lifecycle(|signal| {
             let messages = messages.clone();
             async move {
+                // Input queued before this prompt (a stopped or error-ended run left it) goes
+                // first, in submit order: steering, then follow-ups (senpi#6308).
+                let queued = match self.take_every_queued_message().await {
+                    Ok(queued) => queued,
+                    Err(error) => {
+                        let config = self.create_loop_config(options);
+                        crate::agent_loop::emit_run_failure(
+                            &config,
+                            error.0,
+                            true,
+                            &agent_event_sink(self.clone()),
+                        )
+                        .await;
+                        return;
+                    }
+                };
                 let context = self.create_context_snapshot();
-                let mut config = self.create_loop_config(options);
-                // A run started from new input takes follow-ups an error-ended run parked; a retry
-                // or other continuation leaves them for that run (omo#14428).
-                if self.inner.follow_ups_parked.swap(false, Ordering::SeqCst) {
-                    config.take_follow_ups_at_start = true;
-                }
+                let config = self.create_loop_config(options);
+                let mut prompts = queued;
+                prompts.extend(messages);
                 crate::heap_future::heap_future(|| {
                     run_agent_loop(
-                        messages,
+                        prompts,
                         context,
                         config,
                         agent_event_sink(self.clone()),
@@ -1226,8 +1236,6 @@ impl Agent {
         options: PromptRunOptions,
         signal: Option<AbortSignal>,
     ) {
-        // This run starts from the queue itself, so it takes the parked input in the queue's own drain order.
-        self.inner.follow_ups_parked.store(false, Ordering::SeqCst);
         let config = self.create_loop_config(options);
         let messages = match self.take_queued_messages(queue).await {
             Ok(messages) => messages,
@@ -1574,6 +1582,25 @@ impl Agent {
         Ok(messages)
     }
 
+    /// Every message still queued when new input starts a run, steering first: it was submitted
+    /// before that input, so the model reads it first (senpi#6308). Each queue drains whole,
+    /// whatever its mode, so none of it lands behind the prompt.
+    async fn take_every_queued_message(
+        &self,
+    ) -> Result<Vec<AgentMessage>, crate::local_failure::LocalFailure> {
+        let mut taken = Vec::new();
+        for queue in [PendingQueue::Steering, PendingQueue::FollowUp] {
+            while lock(self.pending_queue(queue)).has_items() {
+                let messages = self.take_queued_messages(queue).await?;
+                if messages.is_empty() {
+                    break;
+                }
+                taken.extend(messages);
+            }
+        }
+        Ok(taken)
+    }
+
     pub fn set_finish_turn(&self, callback: Option<crate::types::FinishTurn>) {
         lock(&self.inner.settings).finish_turn = callback;
     }
@@ -1634,7 +1661,7 @@ impl Agent {
 
         // A provider-returned terminal error/abort has no safe implicit owner for
         // queued work. Park it until an external retry/compaction owner continues,
-        // or until a later admitted prompt drains it through the normal queue poll.
+        // or until a later admitted prompt takes it ahead of its own input.
         loop {
             let run_continues = {
                 let active_run = lock(&self.inner.active_run);
@@ -1656,23 +1683,6 @@ impl Agent {
             self.emit_listener_failure(listener_failure_slot.as_ref())
                 .await;
         }
-
-        // Follow-ups an error-ended run parked join the next run's first turn boundary, so their
-        // entries are written even when that run's provider request fails too (omo#14428). A
-        // suppressed drain only hands this run's post-run decision to its owner (a retry, a
-        // compaction, agent_before_settle); the mark affects only the next run, so it holds either way.
-        let follow_ups_parked = !abort_controller.signal().aborted()
-            && lock(&self.inner.follow_up_queue).has_items()
-            && lock(&self.inner.state)
-                .messages()
-                .last()
-                .and_then(|last| last.as_assistant())
-                .is_some_and(|assistant| {
-                    assistant.stop_reason == maho_ai::types::StopReason::Error
-                });
-        self.inner
-            .follow_ups_parked
-            .store(follow_ups_parked, Ordering::SeqCst);
 
         guard.finished = true;
         Ok(())
