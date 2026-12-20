@@ -308,7 +308,7 @@ pub async fn backfill_account_links(agent_dir: &Path, accounts: &[AccountSlot]) 
     unrecorded
 }
 
-async fn read_account_links(agent_dir: &Path) -> Vec<AccountDirLink> {
+pub async fn read_account_links(agent_dir: &Path) -> Vec<AccountDirLink> {
     let root = maho_core::config::claude_cli_account_root(agent_dir);
     let mut dir = match tokio::fs::read_dir(root).await {
         Ok(dir) => dir,

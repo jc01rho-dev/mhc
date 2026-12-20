@@ -198,6 +198,23 @@ pub fn stream_anthropic_subscription(
             Err(error) => (None, Some(error)),
         };
         let mut pool_error = pool_error;
+        // senpi#5600: duplicate Claude CLI account dirs left by a re-link are signed out and removed after the
+        // pool load's re-link and backfill, outside its store lock.
+        let retire_executable = deps.executable.clone();
+        let retire_source = deps.source;
+        let retire_resolve: crate::executable::ExecutableResolver = Arc::new(
+            move || -> anyhow::Result<(PathBuf, Option<crate::executable::ExecutableSource>)> {
+                Ok((retire_executable.clone(), retire_source))
+            },
+        );
+        crate::claude_cli_account_retire::retire_duplicates_in_store(
+            deps.store.as_ref(),
+            &deps.agent_dir,
+            &deps.environment,
+            &retire_resolve,
+            &|message| maho_ext_api::diagnostic(&message),
+        )
+        .await;
         let session = options.as_ref().and_then(|options| {
             options
                 .stream
