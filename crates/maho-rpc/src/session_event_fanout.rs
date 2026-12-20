@@ -677,9 +677,26 @@ impl SessionEventFanout {
         } else {
             wire["type"].as_str()
         };
-        let mut targets = self
-            .targets
-            .targets(session, target, targeted, rendered, kind);
+        let last_detach = kind == Some("session_closed")
+            && !targeted
+            && wire["reason"] == crate::session_status::LAST_DETACH_REASON
+            && !self.targets.connections.is_empty();
+        let mut targets = if last_detach {
+            // senpi#8732: no holder remains. Only peers mirroring this session's status need its final record.
+            let status = std::sync::Arc::clone(&self.status);
+            let mut guard = status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let hub = &mut *guard;
+            hub.stream
+                .matching_connections(&hub.source, session)
+                .into_keys()
+                .map(Some)
+                .collect()
+        } else {
+            self.targets
+                .targets(session, target, targeted, rendered, kind)
+        };
         // Mirroring is an explicit per-subscription opt-in; it adds destinations, never an attachment.
         if !targeted {
             let status = std::sync::Arc::clone(&self.status);
