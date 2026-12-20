@@ -246,6 +246,11 @@ pub enum RpcCommandBody {
         parent_pause_seq: u64,
         run_ref: maho_core::run_holds::RunRef,
     },
+    CancelForRun {
+        parent_session_id: String,
+        parent_pause_seq: u64,
+        run_ref: maho_core::run_holds::RunRef,
+    },
     ResumeForRun {
         parent_session_id: String,
         parent_pause_seq: u64,

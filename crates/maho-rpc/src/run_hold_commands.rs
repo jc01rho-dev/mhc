@@ -29,6 +29,33 @@ pub async fn run_pause_for_run(
     }
 }
 
+pub async fn run_cancel_for_run(
+    session: &AgentSession,
+    command: &Value,
+    task_parent: bool,
+) -> Result<Value, String> {
+    if !task_parent {
+        return Err("task_parent_required: only the task parent may cancel its run hold".into());
+    }
+    let run: maho_core::run_holds::RunRef =
+        serde_json::from_value(command["runRef"].clone()).map_err(|error| error.to_string())?;
+    let parent = command["parentSessionId"].as_str().unwrap_or_default();
+    let parent_seq = command["parentPauseSeq"]
+        .as_u64()
+        .or_else(|| command["parentPauseSeq"].as_i64().map(|v| v as u64))
+        .unwrap_or_default();
+    let result = session.cancel_for_run(parent, parent_seq, &run).await?;
+    use maho_core::run_holds::CancelInheritedResult;
+    match result {
+        CancelInheritedResult::Released => Ok(json!({"released": true})),
+        CancelInheritedResult::WrongParent => {
+            Err("wrong_parent: this child is paused for another parent session".into())
+        }
+        CancelInheritedResult::Stale => Ok(json!({"released": false, "reason": "stale"})),
+        CancelInheritedResult::NotHeld => Ok(json!({"released": false, "reason": "not_held"})),
+    }
+}
+
 pub async fn run_resume_for_run(
     session: &AgentSession,
     command: &Value,

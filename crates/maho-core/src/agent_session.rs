@@ -5436,7 +5436,16 @@ impl AgentSession {
                     } => serde_json::json!({
                         "type": "session_resumed", "pauseSeq": pause_seq, "cause": cause.as_str(), "at": at }),
                 };
-                session.emit_extension_event(SESSION_HOLD_CHANNEL, &data);
+                // senpi#8949: a cancelled child must not propagate a resume to its own dependants.
+                if !matches!(
+                    event,
+                    crate::engine_turn_hold::SessionHoldEvent::SessionResumed {
+                        cause: crate::engine_turn_hold::HoldReleaseCause::RunCancelled,
+                        ..
+                    }
+                ) {
+                    session.emit_extension_event(SESSION_HOLD_CHANNEL, &data);
+                }
                 let session_event = match &event {
                     crate::engine_turn_hold::SessionHoldEvent::SessionNotice { .. } => return,
                     crate::engine_turn_hold::SessionHoldEvent::SessionPaused {
@@ -7897,6 +7906,21 @@ impl AgentSession {
             self.abort().await;
         }
         self.refresh_lifecycle();
+        Ok(result)
+    }
+
+    /// Retire a cancelled run's inherited hold without starting a turn or delivering pending notices (senpi#8949).
+    pub async fn cancel_for_run(
+        &self,
+        parent: &str,
+        pause_seq: u64,
+        run_ref: &crate::run_holds::RunRef,
+    ) -> Result<crate::run_holds::CancelInheritedResult, String> {
+        let result = crate::run_holds::RunHolds::new(&mut lock(&self.engine_turn_hold))
+            .cancel_inherited(parent, pause_seq, run_ref)?;
+        if matches!(result, crate::run_holds::CancelInheritedResult::Released) {
+            self.refresh_lifecycle();
+        }
         Ok(result)
     }
 

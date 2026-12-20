@@ -1561,10 +1561,10 @@ async fn handle_session_command_with_sink(
     last_abort_source: Option<&LastAbortSource>,
 ) -> Option<RpcResponse> {
     let (kind,result)=match &command.body{
-        RpcCommandBody::HoldInput{..}|RpcCommandBody::WithdrawHeldInput{..}|RpcCommandBody::PauseForRun{..}|RpcCommandBody::ResumeForRun{..}=>{
+        RpcCommandBody::HoldInput{..}|RpcCommandBody::WithdrawHeldInput{..}|RpcCommandBody::PauseForRun{..}|RpcCommandBody::CancelForRun{..}|RpcCommandBody::ResumeForRun{..}=>{
             let value=serde_json::to_value(command).unwrap_or(serde_json::Value::Null);
-            let kind=match &command.body{RpcCommandBody::HoldInput{..}=>"hold_input",RpcCommandBody::WithdrawHeldInput{..}=>"withdraw_held_input",RpcCommandBody::PauseForRun{..}=>"pause_for_run",_=>"resume_for_run"};
-            let result=match kind{"hold_input"=>crate::held_input_commands::run_hold_input(session,&value,false,false),"pause_for_run"=>crate::run_hold_commands::run_pause_for_run(session,&value,false).await,"resume_for_run"=>crate::run_hold_commands::run_resume_for_run(session,&value,false).await,_=>Err("withdraw_held_input_requires_interactive_client".into())};
+            let kind=match &command.body{RpcCommandBody::HoldInput{..}=>"hold_input",RpcCommandBody::WithdrawHeldInput{..}=>"withdraw_held_input",RpcCommandBody::PauseForRun{..}=>"pause_for_run",RpcCommandBody::CancelForRun{..}=>"cancel_for_run",_=>"resume_for_run"};
+            let result=match kind{"hold_input"=>crate::held_input_commands::run_hold_input(session,&value,false,false),"pause_for_run"=>crate::run_hold_commands::run_pause_for_run(session,&value,false).await,"cancel_for_run"=>crate::run_hold_commands::run_cancel_for_run(session,&value,false).await,"resume_for_run"=>crate::run_hold_commands::run_resume_for_run(session,&value,false).await,_=>Err("withdraw_held_input_requires_interactive_client".into())};
             (kind,result.map(Some))
         },
         RpcCommandBody::HostResponse{..}=>("host_response",Err("unknown_host_request".into())),
@@ -3524,6 +3524,14 @@ impl RpcConnectionHandler {
                     }),
                     "pause_for_run" => Some(
                         crate::run_hold_commands::run_pause_for_run(
+                            &self.session,
+                            value,
+                            task_parent,
+                        )
+                        .await,
+                    ),
+                    "cancel_for_run" => Some(
+                        crate::run_hold_commands::run_cancel_for_run(
                             &self.session,
                             value,
                             task_parent,

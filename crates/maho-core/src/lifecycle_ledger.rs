@@ -361,6 +361,10 @@ impl LifecycleLedger {
             return true;
         }
         if terminal && n["epoch"] == 0 {
+            // senpi#8949: a pre-turn pause was already durable; retire that snapshot without announcing completion.
+            if self.current["state"] == "paused" {
+                return self.write(n, append);
+            }
             self.current = n;
             return false;
         }

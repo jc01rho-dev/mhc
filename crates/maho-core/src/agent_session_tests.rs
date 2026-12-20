@@ -3835,6 +3835,77 @@ async fn run_resume_cutoff_cannot_release_a_newer_stop_or_another_parent() {
     assert!(!session.paused());
 }
 
+#[tokio::test]
+async fn cancel_for_run_retires_only_matching_hold_and_records_pre_turn_done() {
+    let session = test_session();
+    let run = crate::run_holds::RunRef {
+        kind: "task".into(),
+        id: "child".into(),
+    };
+    session
+        .pause_for_run("parent", 2, run.clone())
+        .await
+        .unwrap();
+    assert_eq!(lock(&session.lifecycle).current["state"], "paused");
+
+    // Cancelling before the first model turn retires the durable pre-turn paused snapshot.
+    assert_eq!(
+        session.cancel_for_run("parent", 2, &run).await.unwrap(),
+        crate::run_holds::CancelInheritedResult::Released
+    );
+    assert!(!session.paused());
+    assert_eq!(lock(&session.lifecycle).current["state"], "done");
+    assert_eq!(lock(&session.lifecycle).current["epoch"], 0);
+    let last_lifecycle =
+        session.with_session_manager(|manager| {
+            manager.entries().into_iter().rev().find(|entry| {
+                entry["type"] == "custom" && entry["customType"] == "session-lifecycle"
+            })
+        });
+    let last_lifecycle = last_lifecycle.expect("durable lifecycle record");
+    assert_eq!(last_lifecycle["data"]["state"], "done");
+    assert_eq!(last_lifecycle["data"]["epoch"], 0);
+
+    // Direct Stops survive cancellation, and stale older pause_for_run cannot retarget run_ref.
+    session
+        .pause_for_run("parent", 2, run.clone())
+        .await
+        .unwrap();
+    session.with_run_holds(|holds| holds.stamp());
+    session
+        .pause_for_run(
+            "parent",
+            1,
+            crate::run_holds::RunRef {
+                kind: "task".into(),
+                id: "old".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        session.cancel_for_run("foreign", 2, &run).await.unwrap(),
+        crate::run_holds::CancelInheritedResult::WrongParent
+    );
+    assert_eq!(
+        session.cancel_for_run("parent", 1, &run).await.unwrap(),
+        crate::run_holds::CancelInheritedResult::Stale
+    );
+    assert_eq!(
+        session.cancel_for_run("parent", 2, &run).await.unwrap(),
+        crate::run_holds::CancelInheritedResult::Released
+    );
+    assert!(session.paused());
+    assert_eq!(
+        session
+            .holds()
+            .into_iter()
+            .map(|h| h.kind)
+            .collect::<Vec<_>>(),
+        vec![crate::engine_turn_hold::HoldKind::SessionHold]
+    );
+}
+
 fn test_session() -> AgentSession {
     test_session_with_stream_function(true)
 }
