@@ -207,6 +207,12 @@ type SessionBindings = tokio::sync::Mutex<
     std::collections::BTreeMap<String, std::sync::Arc<crate::session_binding::RpcSessionBinding>>,
 >;
 
+/// Drains the host's shared MCP registry once its sessions are disposed on shutdown (senpi
+/// `disposeSessions` -> `mcpRegistry.dispose("exit")`). The registry belongs to the crate that builds the host.
+pub type HostMcpDrainer = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
 /// Process-local lifecycle owner for multi-session RPC runtimes (senpi's `createHostCore`
 /// result): one registry, one binding per session, and one event fanout every connection is
 /// registered with (senpi `SessionEventWriter`'s `SessionEventFanout`).
@@ -259,6 +265,8 @@ pub struct HostCore {
     /// `<daemonDir>` the handoff-parked record lives under (senpi `handoverParkedDir`); set once a socket host
     /// knows its endpoint.
     handover_parked_dir: std::sync::OnceLock<std::path::PathBuf>,
+    /// Drains the host's shared MCP registry once sessions are disposed (senpi `disposeSessions`).
+    mcp_drainer: std::sync::OnceLock<HostMcpDrainer>,
     /// Requests in flight per session routing handle, the release itself included (senpi `activeRequests`).
     active_requests: std::sync::Mutex<std::collections::BTreeMap<String, usize>>,
     /// Woken whenever a request settles (senpi `requestSettledListeners`).
@@ -495,6 +503,7 @@ impl HostCore {
             session_takeover: None,
             connection_roles: Default::default(),
             handover_parked_dir: std::sync::OnceLock::new(),
+            mcp_drainer: std::sync::OnceLock::new(),
             active_requests: Default::default(),
             request_settled: tokio::sync::Notify::new(),
             presenters,
@@ -717,6 +726,17 @@ impl HostCore {
     /// call wins.
     pub fn set_handover_parked_dir(&self, dir: std::path::PathBuf) {
         let _ = self.handover_parked_dir.set(dir);
+    }
+    /// The host builder owns the shared MCP registry; the host calls this drainer after its sessions
+    /// are disposed on shutdown (senpi `disposeSessions` -> `mcpRegistry.dispose("exit")`).
+    pub fn set_host_mcp_drainer(&self, drainer: HostMcpDrainer) {
+        let _ = self.mcp_drainer.set(drainer);
+    }
+    /// Only host shutdown drains the shared MCP registry; a session close releases just its leases.
+    pub async fn drain_host_mcp(&self) {
+        if let Some(drain) = self.mcp_drainer.get() {
+            drain().await;
+        }
     }
     /// senpi `createHostCore` `pathReservations`: the cross-generation claims the in-process registry publishes for
     /// its sessions' files, in the daemon directory of the endpoint clients dial (a told
@@ -11298,6 +11318,7 @@ async fn shut_down_stdio(core: &HostCore, mut commands: Vec<HostCommand>) {
             ()=&mut ending=>break,
         }
     }
+    core.drain_host_mcp().await;
 }
 type HostCommand = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
 async fn poll_host_commands(commands: &mut Vec<HostCommand>) -> Result<(), String> {
@@ -11877,6 +11898,7 @@ async fn run_socket_host(
     // senpi `await handoverAnswered()`: a handover that completed at once drains this host; its caller still gets the
     // answer.
     core.handover_answered().await;
+    core.drain_host_mcp().await;
     #[cfg(unix)]
     drop(presenter_dir);
     // Ownership-checked: only the entry THIS process bound is removed (senpi `unlinkOwnedSocket`).
