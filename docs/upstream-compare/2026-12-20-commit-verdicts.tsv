@@ -3079,21 +3079,21 @@ mhc	622ada987e	2026-12-20	n/a	-	test(machine-ops): pin rooted glob base splittin
 mhc	6b928cc5ef	2026-12-20	n/a	-	test(core,machine-ops): gate unix-only test helpers so Windows clippy is clean	테스트 헬퍼 unix cfg 게이팅(Windows clippy) 테스트 전용 변경
 mhc	76efa3c96e	2026-12-20	n/a	-	docs(cli): say --models narrows defaults and an explicit --model still applies	help.txt·docs/cli.md 문서만 바꾼 커밋.
 mhc	ff9eabda7e	2026-12-20	port	maho-task	fix(task): refuse a scoped launch by the length of its whole command line	포크 runner엔 scoped_models와 명령줄 길이 검사가 없음(4f6c425 이식 후 scoped 자식 거부 검사 필요)
-mhc	a2a1156502	2026-12-20	port	maho-cli	perf(task): keep the host model list while auth.json and models.json are unchanged	available_models가 호출마다 모델 런타임을 새로 만든다. auth.json/models.json의 mtime·길이 지문 캐시(read_when_changed)가 없다.
-mhc	aaeaa8c6d1	2026-12-20	port	maho-core	fix(compaction): hand the switch guard the reported figure when compaction is off	reduce_for_switch_target에 auto_compaction_enabled 조기 반환 없음(압축 꺼지면 보고 수치 반환해야)
+mhc	a2a1156502	2026-12-20	ported	maho-cli	perf(task): keep the host model list while auth.json and models.json are unchanged	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
+mhc	aaeaa8c6d1	2026-12-20	ported	maho-core	fix(compaction): hand the switch guard the reported figure when compaction is off	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	4fee2eba72	2026-12-20	port	maho-ext-compaction,maho-core	refactor(compaction): share the resume slice cut search between the switch reduction and the planner	포크에 공유 컷 검색 함수가 없고 ext preview가 컷마다 entries.to_vec()로 복사(업스트림은 push/pop 한 벌)
 mhc	a8e1538840	2026-12-20	n/a	-	perf(grep): skip the per-file identity probe when no identity file exists	재판정(fam3): 선행 포트 fa77d95715의 identity 모듈이 has_objects 최적화를 포함함
 mhc	fbbde57a26	2026-12-20	n/a	-	docs(grep): record that an identity alias is skipped with a warning, not refused	문서·주석 전용 변경이며 fork에는 identity alias skip 구현 자체가 없음
 mhc	3c87abcd7c	2026-12-20	port	maho-tools	fix(tools): compare rg identity candidates by file object on Windows	포크 rg 경로엔 정체성 파일 숨김과 Windows 핸들 비교가 없어 이 수정 미이식
 mhc	504eda3199	2026-12-20	n/a	-	test(machine-ops): drive the fd glob identity test with a stub fd	fd glob 신원 테스트 스텁 변경만, 제품 동작 변화 없음
 mhc	80820660fe	2026-12-20	n/a	-	test(tools): fail the rg identity test under root instead of passing vacuously	fork에 tests/identity_files.rs가 없고 nix user feature도 없어 테스트 전용 가드의 대상 파일이 없음
-mhc	bf52fcce0a	2026-12-20	port	maho-machine-ops	fix(machine-ops): bound the Windows identity opens by the filesystem answer deadline	Windows 신원 열기가 filesystem deadline으로 제한되지 않고 spawn_blocking에서 막힐 수 있음
-mhc	b3edca5444	2026-12-20	port	maho-ext-omo-zcode-oauth	test(zcode): serve only the fetch's own request when a stray connection reaches the ephemeral fixture port	포크 fixture가 첫 accept에서 바로 GET /models 단언; 임의 연결 건너뛰는 루프 없음
-mhc	40c377f6d8	2026-12-20	port	maho-ext-commandcode-provider	test(commandcode): bind callback test servers to an OS-assigned port instead of fixed ones	포크 auth_server 테스트 3곳이 고정 포트 52310/52320/52330 사용; OS 할당 포트(0)로 변경 없음
+mhc	bf52fcce0a	2026-12-20	port	maho-machine-ops	fix(machine-ops): bound the Windows identity opens by the filesystem answer deadline	Windows 신원 열기가 filesystem deadline으로 제한되지 않고 spawn_blocking에서 막힐 수 있음 / 인테이크 large: 충돌을 작게 풀 수 없음, 기능 재구현 대상
+mhc	b3edca5444	2026-12-20	ported	maho-ext-omo-zcode-oauth	test(zcode): serve only the fetch's own request when a stray connection reaches the ephemeral fixture port	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
+mhc	40c377f6d8	2026-12-20	ported	maho-ext-commandcode-provider	test(commandcode): bind callback test servers to an OS-assigned port instead of fixed ones	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	e54d9fb62d	2026-12-20	n/a	-	test(tools): run the quoted-path and core/local parity tests on Windows	fork에 tests/tools_core_parity.rs 테스트가 없어 Windows 조정 대상이 없음
 mhc	28f751554b	2026-12-20	n/a	-	test(machine-ops): skip the escape-symlink checks where the host refuses symlinks	호스트가 symlink를 거부하는 환경의 conformance 테스트 skip만 변경
 mhc	da7eb3fb7c	2026-12-20	n/a	-	fix(machine-ops): read info.process from the Windows kernel instead of ps	포크 maho-machine-ops에 info.process 오퍼레이션 자체가 없음(ps 경로도 없음)
-mhc	576b5ce8e4	2026-12-20	port	maho-machine-ops	fix(machine-ops): split rooted glob patterns after their Windows path prefix	포크 split_glob_base는 Windows 접두사/UNC 루트를 잘못 잘라 C:\dir\*.ts 등이 실패함
+mhc	576b5ce8e4	2026-12-20	port	maho-machine-ops	fix(machine-ops): split rooted glob patterns after their Windows path prefix	포크 split_glob_base는 Windows 접두사/UNC 루트를 잘못 잘라 C:\dir\*.ts 등이 실패함 / 인테이크 large: 포크에 없는 normalize_resolve 사용, 기능 재구현 대상
 mhc	85d859692b	2026-12-20	n/a	-	fix(followups3): gate the unix-only StatAccess import and use an octal mode in the identity test	fork에 identity_files.rs·tools_core_fake_machine.rs가 없어 수정 대상 파일이 없음
 mhc	37a31a00d8	2026-12-20	port	maho-tools	fix(followups3): keep identity files out of the rg pre-scan, re-check native descriptors, precompute identity objects	포크는 rg 사전 스캔 정체성 제외·네이티브 디스크립터 재확인 모두 없음(Windows 머신옵스 핸들 비교는 보유)
 mhc	c97d1b05de	2026-12-20	port	senpi-task	fix(task): refresh the child model scope per launch, cap its --models size, name a missing models source	ChildModelScopeUnknownError·--models argv 상한(16KiB/64KiB)이 없고 available_models를 생성 시점에 한 번만 읽는다(parent_registry_context.rs).
@@ -3111,11 +3111,11 @@ mhc	f9793503c1	2026-12-19	n/a	-	fix(machine-op): carry the unanswered-filesystem
 mhc	28490cf013	2026-12-19	n/a	-	docs: present deep as the one deep category and record c2b4348d7 provenance	기계 선분류: 문서·CI·변경 조각·락파일 전용
 mhc	edca2c079f	2026-12-19	port	maho-ext-api	feat(core): settle a limit-spent run as fallbackExhausted and mark deadline-stopped agent_end	fallbackExhausted·agent_end deadline/deadlineUnsettled·RetryFallbackUnavailable·ladder park 미이식(goal 4085 부분만 존재)
 mhc	7221a92fa8	2026-12-19	port	maho-machine-ops	fix(tools): fail a file-tool lookup the filesystem leaves unanswered (senpi#6736)	filesystem_answer/open_answered 5초 응답 데드라인과 FilesystemNotAnsweringError 미이식
-mhc	a0b435c087	2026-12-19	port	maho-interactive	perf(interactive): cache model search fields and skip document rerenders on dialog input	PreparedModelSearchItem/fuzzy_match_lower 캐시와 render_dialog_dock_if_cached가 없어 키 입력마다 소문자화·전체 재렌더가 반복된다.
-mhc	0cc111e6e8	2026-12-19	port	maho-ext-compaction	fix(compaction): keep the pinned brief beside the OpenAI remote checkpoint	포크 openai_remote_replay 분리·session_brief_matcher·pinned_brief_items 미이식
+mhc	a0b435c087	2026-12-19	ported	maho-interactive	perf(interactive): cache model search fields and skip document rerenders on dialog input	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
+mhc	0cc111e6e8	2026-12-19	port	maho-ext-compaction	fix(compaction): keep the pinned brief beside the OpenAI remote checkpoint	포크 openai_remote_replay 분리·session_brief_matcher·pinned_brief_items 미이식 / 인테이크 large: 업스트림이 재생 코드를 새 파일로 옮김, 기능 재구현 대상
 mhc	56e892dc78	2026-12-19	port	maho-core	fix(compaction): the switch-target and resume reduction drops an oldest turn larger than the window	포크엔 반감 루프만 있고 가장 이른 맞는 user turn 이진 탐색·core resume_slice 모듈 없음
 mhc	c2b4348d74	2026-12-19	port	senpi-task,maho-cli,omo-config-core	fix: discovery-off reflection child, stricter allowedProviders on reload	리로드 시 시작 목록과 실시간 목록의 더 엄격한 교집합 유지가 없음; 리플렉션 discovery-off는 이미 있음
-mhc	9e604cff37	2026-12-19	port	maho-ext-compaction	fix(compaction): a resume slice can drop a single oldest turn larger than the whole budget	포크 plan_resume_slice에 plan_at_earliest_fitting_user_turn 폴백 없음
+mhc	9e604cff37	2026-12-19	port	maho-ext-compaction	fix(compaction): a resume slice can drop a single oldest turn larger than the whole budget	포크 plan_resume_slice에 plan_at_earliest_fitting_user_turn 폴백 없음 / 인테이크 large: 포크 resume 슬라이스 DIVERGENCE와 겹침, 기능 재구현 대상
 mhc	0c247f7c38	2026-12-19	already-present	maho-interactive	fix(interactive): a compaction that pauses the running turn reads as a pause	포크에 AbortSource::Compaction·CompactionAbortError·is_compaction_pause·muted 렌더·미실행 툴 문구 이미 있음
 mhc	fea67de69b	2026-12-19	n/a	-	test: update port-affected tests to the new catalog, deep merge and first-message pin	테스트 기대값 갱신 전용(카탈로그 가격·딥 병합·첫 메시지 핀 픽스처)이고 포크는 자체 골든을 쓰므로 이식할 동작 없음
 mhc	61313f475b	2026-12-19	n/a	-	style: satisfy clippy on the merged upstream port	clippy 스타일 정리와 클린룸 maho-ulw-session 테스트, 포크 user_prose는 이미 is_multiple_of 사용
@@ -3123,13 +3123,13 @@ mhc	a7105e6d5e	2026-12-19	port	maho-interactive,maho-core	fix(compaction): repla
 mhc	9a9b0b96d4	2026-12-19	port	maho-task	fix(task): address review of the delegation port	재판정(misc9): 포크 maho-task엔 모델 거부 체인 순회(Refusal·UsageLimitScope·drops_provider)와 gate-reviewer 번들 에이전트가 없음; 포크는 단일 deep 카테고리(builtins.rs:133)와 legacy alias(deep-low/deep-high→deep)만 사용
 mhc	b77f3c15ce	2026-12-19	port	maho-core	fix(core): deliver provider_wait, mark force-settled deadline runs, close the abandon race	포크에 provider_wait 전달은 있으나 AgentDeadlineTracker.unsettled 표시와 abandon 경쟁(활성 런 확인) 수정 없음
 mhc	e02371db8e	2026-12-19	already-present	maho-agent	fix(compaction): keep the reply language on the typed compaction summary	포크 CompactionSummaryMessage에 user_language 필드와 to_llm 응답언어 노트가 이미 있어 typed 경로에서 언어 보존
-mhc	cae8637e62	2026-12-19	port	maho-core	fix(session): record a provider limit failure and its reset for the run	run_limit(RunLimit) 모듈과 observe_provider_error 계측이 포크에 없음
+mhc	cae8637e62	2026-12-19	port	maho-core	fix(session): record a provider limit failure and its reset for the run	run_limit(RunLimit) 모듈과 observe_provider_error 계측이 포크에 없음 / 인테이크 large: 포크에 없는 limit_reset 모듈 사용, 기능 재구현 대상
 mhc	aa7718777a	2026-12-19	n/a	-	fix(maho-ai): move the last catalog-backed tests off ids senpi cb62f860fd dropped	재판정(catalog): crates/maho-ai/data/models.json은 47333c26 기준(1992행)이라 cb62f860fd 전용 테스트 id 변경 해당 없음
 mhc	1e03245586	2026-12-19	port	maho-omo-ulw-loop	fix(maho-ulw-session): skip an evidence folder another session already removed	fork crates/omo에는 evidence 보존기간 sweep 자체가 없어 동시 삭제 NotFound 스킵 동작도 없음
 mhc	96f050da2b	2026-12-19	already-present	maho-core	feat(compaction): keep the reply language after compaction and long tool output	compaction/장기 툴 출력 응답 언어 보존이 user_language.rs·messages.rs와 함께 이미 포크에 있음
 mhc	1473053196	2026-12-19	already-present	maho-core	feat(compaction): keep the session's first user message verbatim across compaction	첫 사용자 메시지 핀(firstUserMessage) 저장·투영과 find_cut_point_with_pinned_brief·pin_before_kept_window가 포크에 이미 있음
 mhc	14fd7fef05	2026-12-19	port	maho-core	feat(core): make the hang protection live: silence bound, deadline abandon, stall retry	포크는 transportSilence 설정은 있으나 데드라인 abandon_turn_for_deadline·keep-alives stall 패턴·subscribe_unbounded 없음
-mhc	d619297b9a	2026-12-19	port	maho-ai	test(ai): cover the Anthropic 429 diagnostic wiring and the breakpoint cap	재판정(anth429): 포크 crates/maho-ai/src/api/anthropic_recovery_tests.rs에 rejected unified 429/breakpoint cap 테스트 없음
+mhc	d619297b9a	2026-12-19	port	maho-ai	test(ai): cover the Anthropic 429 diagnostic wiring and the breakpoint cap	재판정(anth429): 포크 crates/maho-ai/src/api/anthropic_recovery_tests.rs에 rejected unified 429/breakpoint cap 테스트 없음 / 인테이크 large: 89d5985904의 짝 테스트, 기능 재구현 대상
 mhc	62372a82ba	2026-12-19	port	omo-config-core	feat(config): describe evidence.retention_days in omo.schema.json	포크 omo.schema.json·omo-config-core에 evidence/retention_days 키 없음, 6개 섹션 스키마 추가 필요
 mhc	ec0188cd01	2026-12-19	already-present	ulw-loop-core	fix(maho-ulw-loop): keep untracked .omo/evidence artifacts out of git status	fork ulw-loop-core evidence_ignore.rs가 .omo/evidence/.gitignore 자동 생성·기존 파일 보존·심링크 거부 동작과 테스트를 이미 가짐
 mhc	818579babb	2026-12-19	already-present	maho-interactive	fix(grep): lead the interactive grep renderer with the INCOMPLETE headline	grep 렌더러가 이미 INCOMPLETE 헤드라인 선두 표시, "0 matches in the files searched so far.", resumedAfter 커서 문구 보유
@@ -3145,19 +3145,19 @@ mhc	10d0f6e77d	2026-12-19	already-present	senpi-task,omo-config-core	feat(catego
 mhc	cc283b8195	2026-12-19	already-present	maho-ext-permission-system	fix(permission): fail closed on unloadable settings and let an untrusted project only narrow	포크에 permission_settings_load_failures fail-closed와 honoured_project_parse/preset/rules 좁히기 이미 있음
 mhc	272824c244	2026-12-19	already-present	maho-tools	fix(grep): report INCOMPLETE with a resume cursor and search large files in full	fork에 resume/INCOMPLETE 형식·complete/resume 필드·ABI 2·--no-mmap 절대경로 배치·4MiB 초과 전체 검색이 이미 구현됨
 mhc	b7b886be93	2026-12-19	port	maho-ext-prompt-preset	feat(prompt-preset): add the gpt-6.3 preset for GPT-6.3 Astra	포크에 Gpt63 변형·gpt-6.3 preset·gpt_6_3_rules·rule_table 없음; gpt-6.3-astra가 Gpt6Astra로 라우팅됨
-mhc	89d5985904	2026-12-19	port	maho-ai	fix(ai): classify an Anthropic 429 with unified-status rejected as a usage limit	재판정(anth429): 포크 crates/maho-ai/src/utils/provider_diagnostic_sources.rs는 with_anthropic_unified_reset만 있고 anthropic_provider_diagnostic_from_error 없음
+mhc	89d5985904	2026-12-19	port	maho-ai	fix(ai): classify an Anthropic 429 with unified-status rejected as a usage limit	재판정(anth429): 포크 crates/maho-ai/src/utils/provider_diagnostic_sources.rs는 with_anthropic_unified_reset만 있고 anthropic_provider_diagnostic_from_error 없음 / 인테이크 large: Anthropic 429 진단 구조 차이, 기능 재구현 대상
 mhc	a32c145433	2026-12-19	n/a	-	docs(maho-ultrawork): keep requested outputs out of disposable scratch	기계 선분류: 문서·CI·변경 조각·락파일 전용
-mhc	4fd38973c9	2026-12-19	port	maho-ultrawork	fix(maho-ultrawork): treat noun negation and 'instead of' as a prohibition	fork advice.rs 정규식에 not/instead of와 관사 a/an이 없어 'not an ulw task'·'instead of ulw'가 금지로 처리되지 않음
+mhc	4fd38973c9	2026-12-19	ported	maho-ultrawork	fix(maho-ultrawork): treat noun negation and 'instead of' as a prohibition	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	2dc377c386	2026-12-19	already-present	maho-ai	fix(ai): cap Anthropic requests at the API's four cache breakpoints	포크에 anthropic_cache_breakpoints.rs와 build_params의 cap_cache_breakpoints 호출(4개 상한) 이미 있음
-mhc	f3570032a4	2026-12-19	port	maho-ext-compaction	fix(compaction): compaction.enabled false also stops the context-reduction handoff	포크 managed 조건에 settings.enabled가 없어 compaction.enabled false일 때 컨텍스트 감소 핸드오프가 멈추지 않음
+mhc	f3570032a4	2026-12-19	ported	maho-ext-compaction	fix(compaction): compaction.enabled false also stops the context-reduction handoff	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	b80f26c000	2026-12-19	port	maho-omo-memory	fix(maho-memory): run reflection and dream children with memory-scoped tools only	재판정(reflTools): 동일 spawn_payload.rs가 --tools bash,edit,read 사용; REFLECTION_CHILD_TOOLS=read,grep,find,ls,edit,write 및 자격증명 제거 없음
-mhc	8f8f91f45d	2026-12-19	port	maho-ai	fix(ai): omit empty tools and rejected Claude sampling on openai-completions	포크에 supports_sampling_params/claude_sampling 없고 빈 tools 생략은 명시 옵션만 있어 compat 자동 감지 미구현
+mhc	8f8f91f45d	2026-12-19	ported	maho-ai	fix(ai): omit empty tools and rejected Claude sampling on openai-completions	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	c247b3b099	2026-12-19	ported	maho-ai,tools	feat(maho-ai): regenerate the model catalog at senpi cb62f860fd for GPT-6.3 Astra	ported: SENPI_CATALOG_PIN 7c2bffbac4(v2026.12.20)로 models.json 재생성(docs/senpi-sync/v2026.12.20/catalog.md)
-mhc	8684db3fe5	2026-12-19	port	maho-ext-rules	fix(rules): inject path rules after apply_patch too	포크 TRACKED_BUILTIN_TOOLS에 apply_patch·PATCH_TOOLS 없음; apply_patch 후 경로 규칙 주입 미구현
+mhc	8684db3fe5	2026-12-19	ported	maho-ext-rules	fix(rules): inject path rules after apply_patch too	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	bcbed460ef	2026-12-19	n/a	-	fix(launcher): keep mhc TCC identity stable across payload updates	macOS TCC 코드 아이덴티티 유지(posix_spawn disclaim)는 서명·공증 계열 결정 범위이고 포크 런처(mhc_launcher.rs)는 단순 exec 래퍼다.
 mhc	fe2a696b36	2026-12-18	port	maho-interactive	perf(interactive): stop idle frame spin and double repaints for static selectors	is_animating 기반 프레임 게이트·is_release_only 키 릴리스 무시·set_ui_request_wake가 포크에 없어 유휴 60Hz 스핀과 이중 리페인트가 남는다.
 mhc	9760cfd451	2026-12-18	port	maho-ext-ask-user	review(ask-user): mark UX-11 divergence sites and cover option type errors	포크에 UX-11 옵션 필수화·SAFETY-DIVERGENCE 표기와 옵션 타입 오류 테스트 없음
-mhc	dca398853c	2026-12-18	port	maho-ext-ask-user	fix(ask-user): require options so every card shows its choices	포크 Claude 변형은 options 생략 허용(빈 선택지 카드), 2-4개 필수 검증·required 미이식
+mhc	dca398853c	2026-12-18	ported	maho-ext-ask-user	fix(ask-user): require options so every card shows its choices	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	67e343f563	2026-12-18	port	maho-ext-config-reload,maho-ext-api,maho-ext-host	perf(config-reload): reload only the model catalog for a models.json edit	포크에 request_models_reload·reload_models 경로가 전혀 없어 models.json 편집도 전체 세션 리로드로 처리함
 mhc	3eb3a4b1a6	2026-12-18	port	maho-interactive	perf(interactive): cache lowercased and normalized session search text	SessionSearchCache만 있고 SessionSearchText(소문자·정규화 캐시)·fuzzy_match_lower 캐시 없음
 mhc	69a1c1a771	2026-12-17	n/a	-	test(mcp): match merge_flag_mcp_servers return type in session_config helper	업스트림 테스트 전용(merge_flag_mcp_servers 반환형 맞춤); 포크에 --mcp-config 기능과 tests/session_config.rs가 없어 해당 없음.
@@ -3172,7 +3172,7 @@ mhc	68f831efc2	2026-12-17	n/a	-	test(maho-cli): keep a parent task's nesting dep
 mhc	d30008dde0	2026-12-17	port	maho-ext-mcp	fix(mcp): keep config values out of MCP schema error reasons	fork config.rs validate_raw가 serde_path_to_error의 e.inner().to_string()을 그대로 오류에 넣어 거절된 값(토큰 등)을 노출; 값 제거 필요.
 mhc	0d8bc7be71	2026-12-17	port	maho-ext-mcp	fix(mcp): skip only the invalid servers of an --mcp-config file	fork에 --mcp-config 병합(merge_flag_mcp_servers·merge_session_mcp_config)이 없음; 파일 내 불량 서버만 건너뛰고 나머지를 병합하는 동작 부재.
 mhc	a3e6432067	2026-12-17	port	maho-cli	fix(cli): invalidate the help flags cache when the mhc binary changes	캐시 입력 지문에 실행 중 바이너리(current_exe)가 없어 mhc 업데이트 후에도 옛 help 플래그 캐시가 남는다.
-mhc	e438cded18	2026-12-17	port	maho-ext-host	fix(ext-host): drop stale fire-and-forget UI updates instead of panicking	포크 LifecycleUi는 notify/set_status 등에서 self.active()로 패닉; live() 가드로 stale UI 갱신을 버리지 않음
+mhc	e438cded18	2026-12-17	ported	maho-ext-host	fix(ext-host): drop stale fire-and-forget UI updates instead of panicking	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	d8df398720	2026-12-17	n/a	-	fix(task): start a run without waiting on the refresh timer's first tick	포크 manager엔 live 카운터 refresh 타이머(REFRESH_INTERVAL)가 없어 interval_at 전환 대상이 없음
 mhc	5052e4f599	2026-12-17	port	maho-core	fix(gateway): inherit permission mode and tool exclusions in thread and schedule launches	포크 ScheduledJob에 permissions 필드 없고 schedule_delivery가 권한 모드/제외 인자를 전달하지 않음(스레드 런처는 포크 gateway에 없음)
 mhc	6bf02d2531	2026-12-17	n/a	-	fix(memory): let reflection edit its own worktree under any session mode	포크 리플렉션 자식은 --no-extensions로 권한 상속 없음, 업스트림 maho-memory reflection_lane(클린룸 복원 경로) 대상 수정
@@ -3181,19 +3181,19 @@ mhc	5a7eedcc23	2026-12-17	n/a	-	test(task): await the live result by type in the
 mhc	ec49e59158	2026-12-17	port	maho-task	fix(task): leave live bindings alone when a retired instance asks for the manager	포크 manager()는 공유 매니저에 set_steer_channel·bind_settled_batcher를 무조건 다시 걸어 은퇴 인스턴스가 살아있는 바인딩을 덮어씀(assert_active 가드 없음)
 mhc	d49ad5a4ec	2026-12-17	already-present	maho-ext-permission-system	refactor(ext-api): share the permission flag and exclude-tools names	플래그/옵션 이름 동작은 포크에 동일 존재(lib.rs, args.rs); 공유 상수 도입은 순수 리팩터
 mhc	8ff736e832	2026-12-17	n/a	-	test(golden): pin plain terminal capabilities in senpi golden tests	골든 테스트의 터미널 capability 고정(테스트 전용, 동작 변화 없음)
-mhc	0553cb8ae4	2026-12-17	port	maho-interactive	fix(ask-user): advance a multi-select question on Enter like a single-select one	멀티셀렉트에서 Enter가 토글만 하고 전진하지 않음; 업스트림은 체크 유지 후 전진(UX-10)
+mhc	0553cb8ae4	2026-12-17	ported	maho-interactive	fix(ask-user): advance a multi-select question on Enter like a single-select one	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	f49723fc15	2026-12-17	port	maho-ext-ferryx-agent-state	fix(ferryx-agent-state): report the maho agent id to Ferryx	포크 extension.rs:122가 agent:"omo"로 보고하고 테스트도 omo 단언; maho 보고로 변경 없음
 mhc	5dcb3803df	2026-12-17	port	maho-task	fix(task): keep the live permission source and pass the parent's tool exclusions to children	포크 task는 자식에게 세션 --exclude-tools를 상속하지 않고 라이브 권한 소스·excluded_tool_names API도 없음
-mhc	ec5ca70313	2026-12-17	port	maho-ext-mcp	fix(mcp): never echo an unresolvable --mcp-config value	fork에 --mcp-config 경로 해석(mcp_config_file)이 없음; bare/inline 값 거부와 cwd 소실 시 std::path::absolute 오류에 값이 노출되지 않는 처리 부재.
+mhc	ec5ca70313	2026-12-17	port	maho-ext-mcp	fix(mcp): never echo an unresolvable --mcp-config value	fork에 --mcp-config 경로 해석(mcp_config_file)이 없음; bare/inline 값 거부와 cwd 소실 시 std::path::absolute 오류에 값이 노출되지 않는 처리 부재. / 인테이크 large: 업스트림 McpServerSource::Flag 필요, 기능 재구현 대상
 mhc	4208e20d30	2026-12-17	port	maho-task,maho-ext-mcp	fix(task): children inherit the parent's permission preset and rules	fork maho-task ProcessRunner.args가 --permission-preset/--permission을 넘기지 않고 manager에 권한 소스 없음(senpi-task는 preset만 부분 상속). 같은 커밋의 legacy SSE 403 Auth 처리·--mcp-config 값 비노출도 포크에 없음.
 mhc	ad59739cdb	2026-12-17	port	maho-ext-mcp	fix(mcp): open unauthenticated notification streams and cover legacy SSE	fork transport_sdk.rs http_status_error는 401만 Auth로 보고 403 insufficient_scope를 처리 안 함; 알림 스트림은 토큰 없으면 시작 안 하고 401도 재시도.
 mhc	14a2011f09	2026-12-17	port	maho-ext-mcp	fix(mcp): connect header-less HTTP servers before asking for OAuth	fork transport_sdk.rs·legacy_sse.rs는 저장 토큰이 없으면 requires authorization 오류로 실패; 업스트림은 무인증 요청을 보내고 401/403 challenge에 인증.
-mhc	b8852dc90d	2026-12-17	port	maho-ext-host	fix(core): keep CLI flag values across new_session	recreate_with_context가 플래그 값을 이월하지 않고 rebuild_runtime_for_reload가 이전 러너에서 복사(new_session 시 CLI 플래그 유실)
+mhc	b8852dc90d	2026-12-17	ported	maho-ext-host	fix(core): keep CLI flag values across new_session	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	d3705203a0	2026-12-17	n/a	-	test(mcp): pin --mcp-config session wiring	업스트림 테스트 주입용 리팩터(read 클로저, merge_session_mcp_config)로 런타임 동작 동일; 포크에 --mcp-config 기능이 없어 이식할 동작 없음.
 mhc	28782ce903	2026-12-17	port	maho-ext-mcp	fix(mcp): report bare and inline --mcp-config values	fork에 --mcp-config FlagValue 검증(mcp_config_file)이 없음; bare/inline 값 거부·긴 값 컷·세션 mcp_config 전달 없음.
 mhc	24694b2cd8	2026-12-17	port	maho-ext-mcp	feat(mcp): attach session-scoped MCP servers with --mcp-config	포크에 --mcp-config 플래그/MCP_CONFIG_FLAG·McpServerSource::Flag·merge_flag_mcp_servers 없음; 세션 한정 MCP 서버 부착 미구현
 mhc	2e8f49f885	2026-12-17	n/a	-	docs(cli): document --mcp-config	기계 선분류: 문서·CI·변경 조각·락파일 전용
-mhc	96a1acf743	2026-12-16	port	maho-core	fix(maho-core): read macOS process identity in process instead of spawning ps/sysctl	포크는 macOS 신원을 ps/sysctl 스폰으로 읽어 샌드박스에서 실패, libproc·sysctlbyname in-process 판독 미이식
+mhc	96a1acf743	2026-12-16	port	maho-core	fix(maho-core): read macOS process identity in process instead of spawning ps/sysctl	포크는 macOS 신원을 ps/sysctl 스폰으로 읽어 샌드박스에서 실패, libproc·sysctlbyname in-process 판독 미이식 / 인테이크 large: 충돌을 작게 풀 수 없음, 기능 재구현 대상
 mhc	3cf0527696	2026-12-15	already-present	maho-ext-terminal	fix: close defects found in the 7-day MacBook session audit	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	e4751e3107	2026-12-15	n/a	-	docs(perf): record the measured Ctrl+L and Esc stalls for lat-input/mcp-batch-register	기계 선분류: 문서·CI·변경 조각·락파일 전용
 mhc	7cdd0de062	2026-12-14	already-present	maho-ext-mcp,maho-ext-tool-search,maho-ai,maho-core	perf(mcp): install an active-set registration as one batch so MCP catalogs stop stalling the UI (lat-input/mcp-batch-register)	기계 선분류: 포크 커밋 메시지가 해시 인용
@@ -3201,13 +3201,13 @@ mhc	c6959bfd9e	2026-12-14	already-present	maho-codemode	fix(codemode): keep the 
 mhc	257847008a	2026-12-14	already-present	maho-codemode	perf(codemode): share one bun --version run between the detector and the runtime-info probe (lat-probes/bun-1)	runtime_info probe_js_runtime_info가 이미 detector와 같은 InterpreterProbeCache를 공유해 바이너리당 bun --version 1회만 실행
 mhc	dfc6c43f8f	2026-12-14	already-present	maho-ext-mcp,maho-ext-tool-search,maho-ai,maho-core	perf(mcp): skip the shutdown grace when a transport has no process to reap (lat-regress/mcp-close-grace)	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	b255a8df47	2026-12-14	n/a	-	test(maho-task): wait for the live child's ready line before recovery reads its command line	테스트 대기 순서 조정뿐(tests/delivery.rs, 동작 변화 없음; 포크엔 해당 테스트 파일 없음)
-mhc	d911a7cf92	2026-12-14	port	maho-ext-mcp	fix(mcp): run a turn's lazy attach on its own task so an aborted turn does not end it (lat-regress/mcp-session-start-attach)	fork index.rs에는 턴의 lazy attach가 없음(SessionStart 동기 attach); 업스트림은 턴 lazy attach를 자체 태스크로 띄워 턴 중단이 attach를 끝내지 않게 함.
+mhc	d911a7cf92	2026-12-14	port	maho-ext-mcp	fix(mcp): run a turn's lazy attach on its own task so an aborted turn does not end it (lat-regress/mcp-session-start-attach)	fork index.rs에는 턴의 lazy attach가 없음(SessionStart 동기 attach); 업스트림은 턴 lazy attach를 자체 태스크로 띄워 턴 중단이 attach를 끝내지 않게 함. / 인테이크 large: 충돌을 작게 풀 수 없음, 기능 재구현 대상
 mhc	e4f74487c9	2026-12-14	n/a	-	test(mcp): hold only the instructions rebuild in the held-lock turn test (lat-regress/mcp-session-start-attach)	업스트림 테스트 전용(held-lock 턴 테스트에서 instructions rebuild만 잡도록 조정); 포크 lifecycle_registration.rs에 같은 테스트 없음, 동작 변경 없음.
 mhc	01384db959	2026-12-14	n/a	-	docs(perf): describe the markdown warm-up as compiling the rules (lat-regress/markdown-warm)	기계 선분류: 문서·CI·변경 조각·락파일 전용
 mhc	e199515647	2026-12-14	already-present	maho-ext-mcp,maho-ext-tool-search,maho-ai,maho-core	fix(mcp): let every registry dispose finish before reporting the first error (lat-regress/mcp-quit-close)	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	646dfc1cc7	2026-12-14	port	maho-ext-mcp	fix(mcp): keep a first-use attach running when a turn's bounded wait for it runs out (lat-regress/mcp-session-start-attach)	fork index.rs에 first-use(lazy) attach가 없음; 업스트림은 턴의 제한 대기가 끝나도 attach는 계속 실행하고 이후 턴이 결과를 기다림.
 mhc	458cdc4d48	2026-12-14	n/a	-	docs(perf): explain why main's quit paid no MCP close grace (lat-regress/mcp-quit-close)	기계 선분류: 문서·CI·변경 조각·락파일 전용
-mhc	af2535bbcd	2026-12-14	port	maho-ext-mcp	fix(mcp): track a server's registry lease before the sync awaits, so an aborted sync still releases it	fork service.rs는 connection을 entry 잠금·await 뒤 self.connections에 삽입(약 816행); 중단된 sync가 registry lease를 남기므로 await 전 등록 필요.
+mhc	af2535bbcd	2026-12-14	ported	maho-ext-mcp	fix(mcp): track a server's registry lease before the sync awaits, so an aborted sync still releases it	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	e155759377	2026-12-14	already-present	maho-ext-mcp	perf(mcp): close owned and shared connections together on registry dispose (lat-regress/mcp-quit-close)	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	74cd37893b	2026-12-14	already-present	maho-cli,maho-core,maho-tui	fix(tui): choose the idle input wait after advancing parked work (lat-regress/exit-wait)	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	a3e2fba6fe	2026-12-14	port	maho-ext-mcp	fix(mcp): log attach errors in prompt preparation and do not re-attach, like upstream (lat-regress/mcp-session-start-attach)	fork index.rs BeforeAgentStart는 skill attach 오류를 ExtensionFailure로 반환; 업스트림은 mcp.before_agent_start로 로깅하고 지침 없이 턴을 계속하며 재시도 안 함.
@@ -3255,7 +3255,7 @@ mhc	98688d578d	2026-12-13	already-present	maho-ext-ask-user,maho-core,maho-ext-a
 mhc	61c46a905f	2026-12-13	port	maho-ext-anthropic-subscription	perf(anthropic-subscription): fill the tool watch from a filtered branch tail and truncate without a UTF-16 copy	포크는 UTF-16 벡터 복사 truncate와 무필터 get_branch_tail 유지, get_branch_tail_where 필터·char 순회 미이식
 mhc	00b5ec0721	2026-12-13	port	maho-core	perf(core): open the RPC switch target off-thread and guard it on custom entries	switch_guard가 여전히 manager.entries() 전체를 받고 switch_session의 SessionManager::open이 인라인이다. custom 항목만 넘기고 spawn_blocking으로 옮겨야 한다.
 mhc	409275ef9a	2026-12-13	port	maho-ext-todotools	perf(todotools): restore the todo state from a filtered branch tail that materializes only todo entries	포크 todotools는 get_branch_tail(0,..)로 전체 materialize; get_branch_tail_where/is_todo_state_entry 미사용
-mhc	ca4f66f92d	2026-12-13	port	maho-core	perf(core): open the /resume switch target on the blocking pool	포크 switch_session_with_cwd_coded가 SessionManager::open과 cwd 존재 검사를 런타임 스레드에서 인라인 수행
+mhc	ca4f66f92d	2026-12-13	ported	maho-core	perf(core): open the /resume switch target on the blocking pool	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	c809ec8bec	2026-12-13	already-present	maho-ext-hooks,maho-ext-kill-guard,maho-ext-loop,maho-agent	perf(loop): skip the compaction-aware branch read on session start when no loop is scheduled	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	6ca2f6b50c	2026-12-13	already-present	maho-config,maho-skills	fix(config,memory): settle the load cache on status-change time; clippy auto-deref	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	d538a5bac4	2026-12-13	n/a	-	perf(memory,ext-api): bound the wake activity read with a newest-first history visitor	새 maho-memory의 newest-first 방문자와 recent_activity 웨이크 활동 읽기 기능이 포크에 없어 결정상 제외
@@ -3264,7 +3264,7 @@ mhc	f96b888f5b	2026-12-13	already-present	maho-agent,maho-core,maho-ext-ttsr,mah
 mhc	270a68a58e	2026-12-13	already-present	maho-agent,maho-core	perf(core): append idle custom and bash messages without hydrating the transcript	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	fde9467c5d	2026-12-13	already-present	maho-ext-look-at,maho-ext-todotools	perf(todotools,look-at): read only the branch suffix for the list ask and image references	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	c774d91d60	2026-12-13	already-present	maho-config,maho-skills	fix(config): key the load cache on inode and status-change time too	기계 선분류: 포크 커밋 메시지가 해시 인용
-mhc	8c2c89c26e	2026-12-13	port	maho-ext-handoff-hint	perf(handoff-hint): remember the first reply's prompt tokens across idle checks	첫 응답 prompt 토큰 메모(FirstReply)가 포크에 없어 유휴 검사마다 브랜치 전체를 다시 훑음
+mhc	8c2c89c26e	2026-12-13	port	maho-ext-handoff-hint	perf(handoff-hint): remember the first reply's prompt tokens across idle checks	첫 응답 prompt 토큰 메모(FirstReply)가 포크에 없어 유휴 검사마다 브랜치 전체를 다시 훑음 / 인테이크 large: 업스트림 SessionManager::get_latest_branch_entry_of_kind 필요, 기능 재구현 대상
 mhc	6531941a13	2026-12-13	already-present	maho-config,maho-skills	perf(config): cache load_native per cwd for the before_agent_start readers	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	16556d23bd	2026-12-13	already-present	maho-agent,maho-core,maho-rpc	fix(session): stop resident branch walks at a parentId cycle	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	f719a11b94	2026-12-13	already-present	maho-ext-goal	perf(goal): remember a todo-free branch prefix so agent_end reads only the new turn	기계 선분류: 포크 커밋 메시지가 해시 인용
@@ -3273,7 +3273,7 @@ mhc	a2b2edc792	2026-12-13	already-present	maho-ext-cache-keepalive	perf(cache-ke
 mhc	ee29d45959	2026-12-13	already-present	maho-ext-goal	perf(goal): read only the agent_end branch tail the turn-end checks need	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	4413623b16	2026-12-13	already-present	maho-agent,maho-core,maho-rpc	fix(session): fork from the full persisted branch after a compaction trim	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	6fe10f3e3a	2026-12-13	already-present	maho-agent,maho-core,maho-rpc	perf(rpc): read only the last assistant at print exit	기계 선분류: 포크 커밋 메시지가 해시 인용
-mhc	41fd991d67	2026-12-13	port	maho-interactive	perf(interactive): skip replay cache-miss serialization when no misses are pending	replay 시 history_cache_misses 비었는지 확인 없이 모든 assistant 메시지를 serde_json::to_value로 직렬화
+mhc	41fd991d67	2026-12-13	ported	maho-interactive	perf(interactive): skip replay cache-miss serialization when no misses are pending	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	73062dee7a	2026-12-13	already-present	maho-ext-compaction	perf(compaction): restore context-reduction state from the branch tail	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	b121342830	2026-12-13	n/a	-	fix(perf): clippy redundant_closure in custom-data lookups	find_latest_custom_data 등 custom-data 조회 코드가 포크에 없어 clippy 정리 대상 자체가 없음
 mhc	43da9235ba	2026-12-13	already-present	maho-core	perf(session): answer was_flushed without copying the history	포크 was_flushed는 any_entry 비물질화 방문으로 assistant 메시지를 찾아 히스토리를 복사하지 않음(senpi#7967)
@@ -3284,11 +3284,11 @@ mhc	d4ec671fad	2026-12-13	n/a	-	fix(perf): lifetime on BranchHasContext alias, a
 mhc	3ed2560be5	2026-12-13	n/a	-	style: cargo fmt	포맷 전용 커밋이고 대상 visit_replay_context_entries 함수가 포크에 없음
 mhc	a39442bc04	2026-12-13	n/a	-	fix(perf): name the replay entry visitor type for clippy	visit_replay_context_entries용 clippy 타입 별칭 정리로 대상 함수가 포크에 없음
 mhc	940df1ca08	2026-12-13	already-present	maho-ext-goal,maho-ext-todotools	perf(goal): read the branch once per agent_end and parse todo state in place	기계 선분류: 포크 커밋 메시지가 해시 인용
-mhc	ac88b3bf63	2026-12-13	port	maho-core	perf(agent): bind the prompt-cache tool slice before mapping it	포크는 declared_tools match 결과에 바로 .iter().map()을 체이닝하고 슬라이스 선바인딩이 없음
+mhc	ac88b3bf63	2026-12-13	ported	maho-core	perf(agent): bind the prompt-cache tool slice before mapping it	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	84478583d2	2026-12-13	already-present	maho-ext-todotools,maho-agent,maho-core	perf(agent): borrow tools and state fields instead of cloning AgentState	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	2a93f058cd	2026-12-13	n/a	-	perf(memory): share one history read per settle and run the reflection step off the runtime	포크 maho-memory에 facts lane/공유 history 읽기 구조가 없음
 mhc	8126527296	2026-12-13	n/a	-	perf(onboarding): read the tour's branch-context check lazily and stop at the newest match	결정: 클린룸 tour 미도입. tour의 branch-context 확인(get_branch_tail) 자체가 포크에 없어 해당 perf 이식 대상 없음
-mhc	1241a15824	2026-12-13	port	maho-ext-host	perf(ext-host): pin dispatch-time messages for lazy context entry ids	ContextEntryIds::set_original·context_event_messages 핀이 없고 fallback이 Arc가 아니라 messages.clone()
+mhc	1241a15824	2026-12-13	ported	maho-ext-host	perf(ext-host): pin dispatch-time messages for lazy context entry ids	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	bc4478bad0	2026-12-13	port	maho-ext-compaction	perf(compaction): convert context once and skip branch copies without a remote checkpoint	포크엔 1회 변환·get_latest_branch_entry_of_kind·브랜치 복사 생략 미이식
 mhc	dae20824f8	2026-12-13	already-present	maho-ext-anthropic-subscription,maho-ext-compaction,maho-ext-look-at,maho-ext-tool-search	perf(core,compaction): compute Context entry ids only when the replay boundary reads them	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	3c3f6691e2	2026-12-13	port	maho-core,maho-interactive	perf(core,interactive): walk the branch by reference for the footer and replay	포크에 walk_current_branch_from_leaf·visit_replay_context_entries·footer/replay 참조 순회 최적화가 없음
@@ -3309,12 +3309,12 @@ mhc	f4f1eeff27	2026-12-13	already-present	maho-core	style: cargo fmt	provider_co
 mhc	9a8e6a1e55	2026-12-13	already-present	maho-interactive	perf(maho-interactive): commit queued UI writes in queue order on one serial writer	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	0c1a216e85	2026-12-13	already-present	maho-interactive	perf(maho-interactive): build /resume search texts on the loader thread	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	925e3e0f8e	2026-12-13	n/a	-	fix(perf): compile and clippy fixes for the merged latency lanes	업스트림 latency lane의 컴파일·클리피 수정(타입 별칭/대여 회피)로 동작 변화 없음, 포크에 해당 레인 없음
-mhc	0b19a7b935	2026-12-13	port	maho-interactive	perf(maho-interactive): run /resume picker session renames off the UI thread	/resume 선택기의 세션 이름변경 콜백이 SessionManager::open+append_session_info를 UI 스레드에서 동기 실행
+mhc	0b19a7b935	2026-12-13	port	maho-interactive	perf(maho-interactive): run /resume picker session renames off the UI thread	/resume 선택기의 세션 이름변경 콜백이 SessionManager::open+append_session_info를 UI 스레드에서 동기 실행 / 인테이크 large: 업스트림 PendingWrite 큐 필요, 기능 재구현 대상
 mhc	1c84aa46cc	2026-12-13	already-present	maho-ai	perf(maho-ai): borrow text in sanitize_surrogates instead of copying it	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	7eacd28843	2026-12-13	n/a	-	perf(maho-interactive): queue /model favorites and thinking settings writes off the UI thread	업스트림이 06aed19에서 인라인 기록으로 되돌린 perf 변경(포크는 인라인 유지, 적용 대상 아님)
 mhc	2ee1819b6f	2026-12-13	n/a	-	docs(perf): record why incremental markdown lexing and blind segment skips stay out	기계 선분류: 문서·CI·변경 조각·락파일 전용
 mhc	5b9b58a4f0	2026-12-13	port	maho-core	perf(maho-core): move the history through convert_to_llm and image elision	포크 convert_to_llm·elide_old_images는 &[Value] 복사 유지, 소유권 이동 최적화 미이식
-mhc	f409ce716d	2026-12-13	port	maho-interactive	perf(maho-interactive): build streamed assistant segments without cloning the whole message	스트리밍 세그먼트가 ..message.clone()으로 전체 메시지를 복제; 업스트림은 세그먼트 블록과 필드만 복사
+mhc	f409ce716d	2026-12-13	ported	maho-interactive	perf(maho-interactive): build streamed assistant segments without cloning the whole message	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	8e383e6138	2026-12-13	already-present	maho-cli,maho-interactive,maho-tui	perf(maho-tui): skip the shared markdown parse/render caches while streaming	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	78f9a6b499	2026-12-13	n/a	-	perf(maho-memory): run memory_search's file reads on the blocking pool	포크 maho-memory extension에 memory_search 블로킹 풀 실행이 없음
 mhc	2280b70e8e	2026-12-13	n/a	-	perf(maho-memory): run the facts extraction's file, lock and git work off the runtime thread	포크 maho-memory에 facts extraction 런타임 분리 구조가 없음
@@ -3330,14 +3330,14 @@ mhc	a3cd69f2ff	2026-12-13	already-present	maho-format	perf(format): reuse the lo
 mhc	f966b37187	2026-12-13	already-present	maho-ext-rules	perf(rules): run the static before_agent_start hook on the blocking pool	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	a115e11792	2026-12-13	already-present	maho-ext-rules	perf(rules): reuse the static rule load until a file it read changes	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	2cd4373697	2026-12-13	already-present	maho-ext-omo-zcode-oauth,maho-core	perf(zcode): look up the OS version header once per process without uname	기계 선분류: 포크 커밋 메시지가 해시 인용
-mhc	2dd1f981ce	2026-12-13	port	maho-core	fix(core): fall back to the branch when the guard start leaf is off the resident path	latest_branch_after_of_types가 resident 경로 밖 after_id에서 None 반환; branch(None) 폴백 없음
+mhc	2dd1f981ce	2026-12-13	ported	maho-core	fix(core): fall back to the branch when the guard start leaf is off the resident path	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	b6bd460443	2026-12-13	already-present	maho-ai	perf(ai): read the kernel release once per process without spawning uname	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	a9d5f34914	2026-12-13	port	maho-ext-hooks	perf(hooks): load hook config through the async loader on every dispatch	포크 refresh_state/load_state가 동기 load_hook_config_files를 쓰고 command.rs에서 동기 호출함(업스트림은 load_hook_config_sources_async로 매 디스패치 비동기 로드)
 mhc	0e447c8cef	2026-12-13	already-present	maho-ext-pi-ast-grep,maho-ast-grep,maho-cli	perf(ast-grep): run each ast-grep candidate's --version once per process	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	f48f4fc707	2026-12-13	port	maho-ext-pi-comment-checker	fixup! perf(comment-checker): locate the checker in the background at session start	b3d5800d fixup: locate 시점을 세션 시작→첫 턴 시작으로 변경; 포크 index.rs에 prefetch/turn-start locate 없음
 mhc	c2cfb677c6	2026-12-13	n/a	-	perf(memory): run git --version once per process	포크 maho-memory engine에 git --version 캐시가 없음
 mhc	9cb224028a	2026-12-13	already-present	maho-ext-compaction,maho-ext-prompt-preset,maho-ext-todotools,maho-core	fix(skills): load identical skill copies once instead of reporting a collision	기계 선분류: 포크 커밋 메시지가 해시 인용
-mhc	984f506392	2026-12-13	port	maho-ext-ttsr	perf(ttsr): read the rule directories asynchronously when the watcher initializes	포크 initialize가 discover_ttsr_rules_sync_default를 동기 호출; async discover_ttsr_rules_default 미사용
+mhc	984f506392	2026-12-13	ported	maho-ext-ttsr	perf(ttsr): read the rule directories asynchronously when the watcher initializes	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	b3d5800d4b	2026-12-13	port	maho-ext-pi-comment-checker	perf(comment-checker): locate the checker in the background at session start	포크 확장은 tool result마다 동기 resolve_binary만 호출; 턴 시작 백그라운드 locate/prefetch 없음
 mhc	9e3b1a4a70	2026-12-13	already-present	maho-codemode	perf(codemode): run the bun and node version probes once per process	프로세스 단위 인터프리터 프로브 캐시(DEFAULT_INTERPRETER_PROBE_CACHE)가 이미 있다.
 mhc	b97ebbf885	2026-12-13	already-present	maho-workpool,maho-omo-memory,memory-core	perf(workpool): wake the tool-call bridge on directory changes instead of a 100 ms poll	기계 선분류: 포크 커밋 메시지가 해시 인용
@@ -3359,10 +3359,10 @@ mhc	ebb30d0fef	2026-12-13	already-present	maho-agent,maho-ai,maho-core	perf(maho
 mhc	499f589fbe	2026-12-13	n/a	-	fix(release): drop SCCACHE_NO_DIST_COMPILE, which sccache 0.21 does not read	릴리스 sccache 환경변수 스크립트 변경으로 정책상 범위 밖
 mhc	5f100a6676	2026-12-13	already-present	maho-ext-history-search	perf(maho-ext-history-search): filter history by index instead of cloning entries	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	163ebe52d8	2026-12-13	already-present	maho-ext-history-search	perf(maho-ext-history-search): cache parsed session files across /history opens	기계 선분류: 포크 커밋 메시지가 해시 인용
-mhc	dd37749488	2026-12-13	port	maho-interactive	perf(maho-interactive): count /compact messages without cloning the history	/compact 메시지 수가 manager.entries().iter() 전체 복제본으로 셈; visit_history_unmaterialized 미사용
+mhc	dd37749488	2026-12-13	ported	maho-interactive	perf(maho-interactive): count /compact messages without cloning the history	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	f326d167b7	2026-12-13	already-present	maho-ext-hooks,maho-ext-kill-guard,maho-ext-loop,maho-agent	perf(kill-guard): judge kill commands on the blocking pool, off the runtime thread	기계 선분류: 포크 커밋 메시지가 해시 인용
-mhc	0a0ae3679d	2026-12-13	port	maho-interactive	perf(maho-interactive): read compaction usage from an unmaterialized branch walk	compaction usage를 build_context_entries(&manager.entries(),leaf)로 구체화; visit_branch_unmaterialized 미사용
-mhc	24d9d1a201	2026-12-13	port	maho-interactive	perf(maho-interactive): gather reload shortcuts and tool renderers concurrently	reload 후 extension_shortcuts와 tool_renderers_snapshot을 순차 await; tokio::join! 동시 수집 아님
+mhc	0a0ae3679d	2026-12-13	ported	maho-interactive	perf(maho-interactive): read compaction usage from an unmaterialized branch walk	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
+mhc	24d9d1a201	2026-12-13	ported	maho-interactive	perf(maho-interactive): gather reload shortcuts and tool renderers concurrently	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	56ef8dc603	2026-12-13	n/a	-	perf(memory): read committed files once per HEAD for the turn's projection and recall	포크 maho-memory에 HEAD 기준 committed files 캐시가 없음
 mhc	c670d54c86	2026-12-13	already-present	maho-cli	perf(cli): seed the trust prompt's settings from the loaded startup settings	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	1b95a7844d	2026-12-13	n/a	-	perf(memory): skip the store's git identity checks while its config is unchanged	포크 maho-memory engine에 git identity 검사 skip이 없음
@@ -3371,7 +3371,7 @@ mhc	1ab78e3e3f	2026-12-13	already-present	maho-lsp	perf(lsp): run per-file diagn
 mhc	6e9d8e5646	2026-12-13	already-present	maho-agent,maho-ai,maho-core	perf(core): share the models store snapshot instead of cloning it per provider read	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	62a539413d	2026-12-13	already-present	maho-agent,maho-ai,maho-core	perf(core): check each provider's auth once per availability pass	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	9f33da94a8	2026-12-13	already-present	maho-lsp	perf(lsp): send initialize without the startup probe and settle sleeps	기계 선분류: 포크 커밋 메시지가 해시 인용
-mhc	8504bd41c6	2026-12-13	port	maho-interactive	perf(interactive): load syntax grammars on a background thread at startup	warm_syntax_set 같은 백그라운드 문법 로딩이 없고 interactive_entry에서 호출하지 않는다(load_all_highlight_languages만 존재).
+mhc	8504bd41c6	2026-12-13	ported	maho-interactive	perf(interactive): load syntax grammars on a background thread at startup	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	1e94e5a4f7	2026-12-13	already-present	maho-lsp	perf(lsp): wait for published diagnostics instead of fixed sleeps	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	c98b377765	2026-12-13	already-present	maho-cli,maho-interactive,maho-tui	perf(tui): match path completion prefixes without lowering ascii names	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	1549a24fa9	2026-12-13	already-present	maho-agent,maho-ai,maho-core	perf(session): read session headers only for files whose name id can match	기계 선분류: 포크 커밋 메시지가 해시 인용
@@ -3397,7 +3397,7 @@ mhc	ab65025bf7	2026-12-12	n/a	-	refactor(maho-chord): keep one wasm_rt task impl
 mhc	494daf41e2	2026-12-12	n/a	-	chore(parity): point maho-rpc's ledger at maho-rpc-proto for the moved wire modules	기계 선분류: 문서·CI·변경 조각·락파일 전용
 mhc	a48c2b566a	2026-12-12	n/a	-	refactor(maho-rpc): drop shim tests that duplicate maho-rpc-proto's	maho-rpc-proto와 중복되는 shim 테스트 1546줄 삭제뿐(동작 변화 없음); 포크엔 maho-rpc-proto 크레이트가 없음
 mhc	d37a4afce1	2026-12-11	already-present	maho-task	fix(maho-task): do not deliver a background result again after task_output returned it	기계 선분류: 포크 커밋 메시지가 해시 인용
-mhc	3372df2a94	2026-12-11	port	maho-lsp	fix(maho-lsp): say an untrusted project's own server is held back, not missing	find_server_for_extension의 NotInstalled 힌트에 node_modules/.bin 보류 문구가 없다. 포크는 프로젝트 신뢰(trusted_project)만 있고 held-back 안내가 없어 추가 필요
+mhc	3372df2a94	2026-12-11	ported	maho-lsp	fix(maho-lsp): say an untrusted project's own server is held back, not missing	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	df10cd0150	2026-12-11	already-present	maho-codemode	test(maho-codemode): drop explicit derefs clippy flags	포크 테스트가 이미 section_of(&alone, section)로 명시적 역참조 없이 작성된 상태
 mhc	82c2c1c3da	2026-12-11	n/a	-	docs(maho-config): record in PROVENANCE.md that OmO material was read for the exclude_models change	기계 선분류: 문서·CI·변경 조각·락파일 전용
 mhc	916eb30248	2026-12-11	already-present	maho-config	fix(maho-config): make the user-only tripwire match every segment of a key's path	기계 선분류: 포크 커밋 메시지가 해시 인용
@@ -3429,8 +3429,8 @@ mhc	03e628f76a	2026-12-11	already-present	maho-ext-terminal	test(maho-ext-termin
 mhc	ed77812432	2026-12-11	already-present	maho-ext-mcp	fix(maho-ext-mcp): skip a Claude config file mhc cannot parse instead of dropping every server	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	ac0bebcab4	2026-12-11	n/a	-	refactor(maho-memory): drop the maho-doctor dependency by moving the doctor extra-lines registry	포크 maho-memory는 maho-doctor 의존 없음, doctor extra-lines 레지스트리 자체가 없어 이동 대상 없음
 mhc	445b823e43	2026-12-11	already-present	maho-cli	build(maho-cli): pin tar like the rest of the workspace	기계 선분류: 포크 커밋 메시지가 해시 인용
-mhc	56698acea5	2026-12-11	port	maho-interactive	fix(maho-interactive): point the memory doctor tip at /memory doctor	메모리 doctor 팁이 아직 "/doctor"/requires_command=doctor; 업스트림은 "/memory doctor"·memory로 수정
-mhc	9f7e19f6db	2026-12-11	port	maho-config	fix(maho-config): give the no-effect runner notice inside harness blocks and profiles	포크에는 무효 실행기 키(TASK_KEYS_WITHOUT_EFFECT) 알림이 없어 하네스 블록·프로필 내 no-effect 통지 미구현
+mhc	56698acea5	2026-12-11	ported	maho-interactive	fix(maho-interactive): point the memory doctor tip at /memory doctor	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
+mhc	9f7e19f6db	2026-12-11	ported	maho-config	fix(maho-config): give the no-effect runner notice inside harness blocks and profiles	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	20e5183600	2026-12-11	already-present	maho-cli	test(maho-cli): check that every dispatched command is in the command table	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	47c07542d3	2026-12-11	n/a	-	test(maho-cli): compile the extension-flag argv subprocess tests	테스트 모듈 컴파일만 고친 커밋.
 mhc	c4627da70f	2026-12-11	already-present	maho-core	style(maho-core): rustfmt the lsp-client trust test	포크의 lsp-client trust 테스트가 이미 여러 줄 rustfmt 형태라 변경할 포맷 차이 없음
@@ -3481,7 +3481,7 @@ mhc	3ba3ce70df	2026-12-11	already-present	maho-model-select	fix(maho-model-selec
 mhc	a4f26c1ded	2026-12-11	already-present	maho-cli	fix(maho-cli): answer mhc host session --help and name mhc in host usage	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	11c9932b88	2026-12-11	already-present	maho-cli	fix(maho-cli): write senpi-install settings through a symlink and keep the file mode	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	46e730e64e	2026-12-11	port	maho-skills	fix(maho-skills): cancel routed Claude commands on abort, override models per session, log notes to the debug log	포크 maho-skills엔 claude_commands 라우팅 모듈이 없어 abort 시 명령 취소·세션 한정 모델 전환·디버그 로그 기록이 모두 없음
-mhc	bef6b9ec68	2026-12-11	port	maho-core	fix(maho-core): let a debug log entry go to a given log file	포크에는 경로 지정 append_debug_log_entry_to가 없어 항상 전역 디버그 로그 경로에만 기록
+mhc	bef6b9ec68	2026-12-11	ported	maho-core	fix(maho-core): let a debug log entry go to a given log file	ported: 2026-12-20 첫 인테이크 실행에서 체리픽(-x)으로 가져옴
 mhc	966f670bd5	2026-12-11	already-present	maho-agent,maho-ai,maho-core	fix(maho-core): give a running extension command a signal that a user abort fires	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	56ad07c7ab	2026-12-11	n/a	-	fix(maho-memory): push memory_apply_patch and legacy MCP commits	포크 maho-memory에 engine_tools/legacy MCP 커밋 푸시 경로가 없음
 mhc	b18caac8e9	2026-12-11	already-present	maho-omo-memory	fix(maho-cli): refuse onboarding fact writes in a session that may not write memory	메모리 쓰기 금지 세션의 제외 도구 목록에 onboarding_memory_apply가 들어 있어 온보딩 팩트 쓰기가 이미 거부된다.
@@ -3496,7 +3496,7 @@ mhc	6af68e3c22	2026-12-11	already-present	maho-cli,maho-rpc,maho-omo-comment-che
 mhc	239cb51233	2026-12-11	n/a	-	fix(maho-memory): resolve the advisor category through the built-in table	포크 maho-memory에 advisor 카테고리/내장 테이블 해석이 없음
 mhc	ad964bd977	2026-12-11	port	maho-codemode	fix(maho-codemode): keep eval agent() runs in the foreground and never return a promotion notice as the answer	포크 agent()는 promote 파라미터가 없어 foreground_wait.rs가 예산 초과 시 백그라운드로 승격하고 셀은 승격 안내문을 답으로 받는다.
 mhc	a26b402db5	2026-12-11	n/a	-	test(maho-cli): cover extension switches through the real argv path	테스트 파일 추가 커밋.
-mhc	b2d199a205	2026-12-11	port	maho-cli	fix(maho-cli): keep the prompt after a known extension switch	포크 파서는 no- 접두사·-disabled 접미사·등록된 boolean 플래그만 알고, 확장 로드 전 컴파일 내장 스위치 목록(BUILTIN_BOOLEAN_FLAGS)이 없어 --eni 같은 스위치 뒤 프롬프트가 값으로 먹힌다.
+mhc	b2d199a205	2026-12-11	port	maho-cli	fix(maho-cli): keep the prompt after a known extension switch	포크 파서는 no- 접두사·-disabled 접미사·등록된 boolean 플래그만 알고, 확장 로드 전 컴파일 내장 스위치 목록(BUILTIN_BOOLEAN_FLAGS)이 없어 --eni 같은 스위치 뒤 프롬프트가 값으로 먹힌다. / 인테이크 large: 충돌을 작게 풀 수 없음, 기능 재구현 대상
 mhc	4b93aaa32d	2026-12-11	already-present	maho-agent,maho-ai,maho-core	fix(maho-core): honour --no-<switch> and --<switch>=false for extension switches	기계 선분류: 포크 커밋 메시지가 해시 인용
 mhc	d52561be38	2026-12-11	n/a	-	fix(maho-cli): treat owner-registered legacy switches as effective and hidden	포크에 legacy_switches 레지스트리(레거시 스위치 등록·inert 보고)가 없다. 결정 범위의 클린룸 크레이트 표면.
 mhc	efbbe058d8	2026-12-11	port	maho-omo-onboarding	fix(maho-onboarding): bound kept scans, prune old scan dirs and write digests owner-only	포크는 RETAINED_SCANS=8 보관과 0o700/0o600 권한은 이미 있으나 scans/<id> 디렉터리 정리(prune)가 없어 무한 누적됨
