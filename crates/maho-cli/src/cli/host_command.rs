@@ -41,6 +41,9 @@ pub struct ParsedHostArgs {
     pub presenter_bootstrap_fd: Option<u32>,
     /// `ensure`/`handoff --mcp-presenter-enforcement`: deployment opt-in, default off for a new host.
     pub mcp_presenter_enforcement: bool,
+    /// `handoff --allow-downgrade`: the operator's explicit consent to hand a newer host down to an older engine
+    /// (senpi#7018); the host honours it only with the consent record this command writes (senpi#7044).
+    pub allow_downgrade: bool,
 }
 /// senpi `parseHostStopGeneration` (maho-rpc owns the parser; host_runner carries its own mirror type).
 fn parse_stop_generation(text: &str) -> Option<maho_rpc::host_runner::HostStopGeneration> {
@@ -94,6 +97,7 @@ pub fn parse_host_args(args: &[String]) -> Result<ParsedHostArgs, String> {
         key_root: None,
         presenter_bootstrap_fd: None,
         mcp_presenter_enforcement: false,
+        allow_downgrade: false,
     };
     let is_stop = result.subcommand == HostSubcommand::Stop;
     let is_handoff = result.subcommand == HostSubcommand::Handoff;
@@ -130,6 +134,7 @@ pub fn parse_host_args(args: &[String]) -> Result<ParsedHostArgs, String> {
             "--include-workers" => result.include_workers = true,
             "--drain" => result.drain = true,
             "--if-idle" if is_stop => result.if_idle = true,
+            "--allow-downgrade" if is_handoff => result.allow_downgrade = true,
             "--force" => result.force = true,
             "--immediate" if is_stop => result.immediate = true,
             "--kind"
@@ -264,7 +269,7 @@ const USAGE: &str = "usage: {app} host <ensure|status|stop|handoff|shard-path|gc
   status   [--include-workers] [--all] [--socket <path>]   (--all: every endpoint, ignores --socket)
   stop     [--drain [--instance <id>] [--wait-ms <n>] [--if-idle]] [--force] [--immediate] [--expected-generation <json>] [--socket <path>]   (--if-idle requires --drain and --instance; busy or attached generations refuse)
   stop --all  [--force] [--immediate] [--socket <path>]   (every live generation of the endpoint, each named)
-  handoff  [--launch-spec <file>] [--socket <path>]
+  handoff  [--launch-spec <file>] [--allow-downgrade] [--socket <path>]
   shard-path  --kind <p|i> --owner <id> [--root <dir>] [--json]   (no host contact)
   gc       [--agent-dir <dir>]
   session  <open|close|model|prompt|steer|abort|read|state|list|wait> [...]   (see \"{app} host session\")

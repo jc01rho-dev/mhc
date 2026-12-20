@@ -7,6 +7,29 @@ use std::collections::HashMap;
 /// Hidden internal launch route: wire-invisible, never advertised by the public CLI surface.
 pub const INTERNAL_SUPERVISOR_FLAG: &str = "--internal-rpc-host-supervisor";
 
+/// The supervisor argv that starts nothing: the program prints the engine it runs, `{ text, ordinal }`, as one JSON
+/// line on stdout and exits. A handoff asks the exact launch it is about to spawn (senpi#7044), so the engine a host
+/// judges is the successor binary's own, not the requester's build. A binary from before this flag finds no `--socket`
+/// and exits 2, which leaves its engine unknown, and an unknown engine is refused like an older one.
+pub const REPORT_ENGINE_FLAG: &str = "--report-engine";
+
+/// Answers a report-only argv (`REPORT_ENGINE_FLAG` alone) and exits once it is written; false for any other argv.
+pub fn report_engine_and_exit(argv: &[String]) -> bool {
+    if argv.len() != 1 || argv[0] != REPORT_ENGINE_FLAG {
+        return false;
+    }
+    use std::io::Write;
+    let build = maho_core::engine_build_identity::engine_build_identity();
+    let line = serde_json::json!({"text": build.text, "ordinal": build.ordinal});
+    let mut stdout = std::io::stdout();
+    let wrote = writeln!(stdout, "{line}").and_then(|()| stdout.flush());
+    if let Err(cause) = wrote {
+        eprintln!("cannot report the engine: {cause}");
+        std::process::exit(1);
+    }
+    std::process::exit(0)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct SupervisorLaunch {
     pub socket: String,

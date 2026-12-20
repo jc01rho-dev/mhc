@@ -1007,6 +1007,7 @@ async fn ensure_host_in_key_root(
         launch_profile_id,
         readiness_ms: options.readiness_ms,
         launch: None,
+        allow_downgrade: false,
     };
     let outcome =
         match ensure_prepared_host(prepared, &socket, &agent_dir, &launch, start, handoff).await {
@@ -1247,6 +1248,7 @@ mod tests {
                 launch_profile_id: String::new(),
                 readiness_ms: 1000,
                 launch: None,
+                allow_downgrade: false,
             },
         )
         .await

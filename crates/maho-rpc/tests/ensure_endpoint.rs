@@ -242,6 +242,7 @@ async fn host_runner_reuse_reports_identity_without_recording_spawn_environment(
             launch_profile_id: "profile".into(),
             readiness_ms: 2000,
             launch: None,
+            allow_downgrade: false,
         },
         env_keys: vec!["PATH".into()],
     };

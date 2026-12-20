@@ -233,7 +233,8 @@ pub(crate) fn generation_status_rows(
         })
         .collect()
 }
-/// The answering host's lifecycle (`ready` / `stopping`); `None` when nothing answers or it predates the field.
+/// The answering host's lifecycle (`ready` / `stopping` / `unresponsive`); `None` when nothing answers or it predates
+/// the field.
 fn host_lifecycle(host: Option<&HostProtocolInfo>) -> Option<&'static str> {
     host?.lifecycle.map(|lifecycle| match lifecycle {
         crate::host_protocol_info::HostLifecycle::Ready => "ready",

@@ -32,6 +32,10 @@ pub struct HandoffOptions {
     pub launch_profile_id: String,
     pub readiness_ms: u64,
     pub launch: Option<crate::host_launch::HostLaunch>,
+    /// The operator's explicit consent to hand a newer host down to an older (or unorderable) engine (senpi#7018).
+    /// Only an operator command sets it (`host handoff --allow-downgrade`); it writes that consent into the running
+    /// generation's directory for the host to check (senpi#7044).
+    pub allow_downgrade: bool,
 }
 pub async fn handoff_host(
     socket: &str,
@@ -73,13 +77,140 @@ pub async fn handoff_host_locked(
         Ok(context) => context,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    if context.owner.is_none() {
-        return crate::host_handoff_unregistered::handoff_unregistered_host(
-            socket, agent_dir, options, context,
-        )
-        .await;
+    // The engine of the binary this handoff will spawn, as that binary reports it (senpi#7044); unknown when it
+    // cannot.
+    let successor_engine = crate::host_successor_engine::read_successor_engine(
+        crate::host_successor::successor_launch(&options),
+        &options.env,
+    )
+    .await;
+    if let Some(downgrade) = downgrade_refusal(&options, &context.host, successor_engine.as_ref()) {
+        return Ok(Err(downgrade));
     }
-    launch_successor(socket, agent_dir, options, &context, None).await
+    // The running host's own grant, asked last so it judges only a handoff this requester would make (senpi#7044).
+    let mut admitted = if crate::host_decision::handoff_support(&context.host.capabilities)
+        == Some(crate::host_decision::HandoffSupport::Admitted)
+    {
+        match host_admission(
+            socket,
+            &options,
+            &context.host,
+            successor_engine.as_ref(),
+            &context.paths,
+        )
+        .await
+        {
+            HostAdmission::Granted(grant) => grant,
+            HostAdmission::Refused(refusal) => return Ok(Err(refusal)),
+        }
+    } else {
+        None
+    };
+    let result = if context.owner.is_none() {
+        crate::host_handoff_unregistered::handoff_unregistered_host(
+            socket,
+            agent_dir,
+            options,
+            context,
+            admitted.as_mut(),
+        )
+        .await
+    } else {
+        launch_successor(
+            socket,
+            agent_dir,
+            options,
+            &context,
+            None,
+            admitted.as_mut(),
+        )
+        .await
+    };
+    if let Some(admission) = admitted.as_mut() {
+        admission.close();
+    }
+    result
+}
+/// Why the successor this handoff would spawn is refused: strictly older than the running host by the engine it
+/// reports, unorderable against it, or unreported (senpi#7018/#7040/#7044). `allow_downgrade` is the caller's explicit
+/// consent, and a host that advertises no ordinal is not judged.
+fn downgrade_refusal(
+    options: &HandoffOptions,
+    host: &HostProtocolInfo,
+    successor: Option<&maho_core::engine_build_identity::EngineBuildIdentity>,
+) -> Option<HandoffRefusal> {
+    if options.allow_downgrade {
+        return None;
+    }
+    let ordinal = host.engine_ordinal?;
+    let running = maho_core::engine_build_identity::engine_identity_of(
+        host.engine_version.as_deref().unwrap_or_default(),
+        ordinal,
+    );
+    let detail = match successor {
+        None => format!(
+            "the successor binary did not report its engine, so it cannot be ordered against the running host's {}",
+            running.text
+        ),
+        Some(successor) => {
+            maho_core::engine_build_identity::older_engine_detail(successor, &running)?
+        }
+    };
+    Some(HandoffRefusal {
+        reason: "older_engine",
+        upgradeable: false,
+        detail: Some(detail),
+    })
+}
+/// What the running host made of this handoff: its grant (or `None` when it cannot be asked), or its refusal.
+enum HostAdmission {
+    Granted(Option<crate::host_handoff_admission_request::HeldAdmission>),
+    Refused(HandoffRefusal),
+}
+/// The grant of a host that issues them, or its refusal as this handoff's result. A child its supervisor reports
+/// `unresponsive` cannot be asked (the replacement oh-my-openagent#14659 needs): nothing is presented to it, and its
+/// supervisor drains on its own once the successor takes the public socket (`host_supersession`).
+async fn host_admission(
+    socket: &str,
+    options: &HandoffOptions,
+    host: &HostProtocolInfo,
+    successor_engine: Option<&maho_core::engine_build_identity::EngineBuildIdentity>,
+    paths: &crate::host_daemon_paths::HostDaemonPaths,
+) -> HostAdmission {
+    if host.lifecycle == Some(crate::host_protocol_info::HostLifecycle::Unresponsive) {
+        return HostAdmission::Granted(None);
+    }
+    let downgrade_consent = if options.allow_downgrade {
+        host.instance_id.as_deref().and_then(|id| {
+            crate::host_downgrade_consent::grant_downgrade_consent(
+                &crate::host_daemon_paths::generation_paths(paths, id).dir,
+            )
+        })
+    } else {
+        None
+    };
+    let outcome = crate::host_handoff_admission_request::request_handoff_admission(
+        socket,
+        crate::host_handoff_admission_request::HandoffAdmissionTerms {
+            successor_engine,
+            downgrade_consent: downgrade_consent.as_deref(),
+        },
+        HANDOFF_PROBE_TIMEOUT_MS,
+    )
+    .await;
+    match outcome {
+        crate::host_handoff_admission_request::HandoffAdmissionOutcome::Admitted { admission } => {
+            HostAdmission::Granted(Some(admission))
+        }
+        crate::host_handoff_admission_request::HandoffAdmissionOutcome::Refused {
+            refused,
+            detail,
+        } => HostAdmission::Refused(HandoffRefusal {
+            reason: refused,
+            upgradeable: false,
+            detail: Some(detail),
+        }),
+    }
 }
 /// Prepares and starts the successor generation for `context` (shared by the registered and unregistered paths).
 pub async fn launch_successor(
@@ -88,6 +219,7 @@ pub async fn launch_successor(
     options: HandoffOptions,
     context: &HandoffContext,
     drain_gate: Option<crate::host_successor::DrainGate>,
+    admission: Option<&mut crate::host_handoff_admission_request::HeldAdmission>,
 ) -> std::io::Result<Result<crate::host_successor::RunningSuccessor, HandoffRefusal>> {
     let generation = context
         .host
@@ -180,6 +312,7 @@ pub async fn launch_successor(
         },
         Some(boot_settings),
         drain_gate,
+        admission,
     )
     .await
 }
@@ -285,11 +418,7 @@ pub fn handoff_refusal(
     let reason = if platform == "win32" {
         Some(("upgrade_unsupported", false))
     } else if let Some(host) = host {
-        if !host
-            .capabilities
-            .iter()
-            .any(|capability| capability == crate::host_decision::GENERATION_HANDOFF_CAPABILITY)
-        {
+        if crate::host_decision::handoff_support(&host.capabilities).is_none() {
             Some(("handoff_unsupported", false))
         } else if !owner_proven {
             Some(("unknown_owner", true))
@@ -339,6 +468,7 @@ mod env_tests {
             launch_profile_id: String::new(),
             readiness_ms: 1,
             launch: None,
+            allow_downgrade: false,
         };
         let paths = crate::host_daemon_paths::host_daemon_directory_paths(std::path::Path::new(
             "/agent/rpc-host-daemon/abc",

@@ -7,6 +7,33 @@ use serde::Serialize;
 
 pub const HOST_PROTOCOL_VERSION: u32 = 1;
 pub const GENERATION_HANDOFF_CAPABILITY: &str = "generation_handoff";
+/// HOST capability (senpi#7044): this host can be handed off, and it grants every handoff itself: it drains only for
+/// `drain_for_handoff` presenting the grant `admit_handoff` issued on the same connection
+/// (`host_handoff_admission`), and ignores a bare SIGUSR1. It replaces `generation_handoff` on such a host, so a client
+/// from before the admission, which acts only on that name, never hands it off.
+pub const HANDOFF_ADMISSION_CAPABILITY: &str = "handoff_admission";
+
+/// How a host can be handed off: `Admitted` asks it for a grant and presents it back, `Legacy` (a host from before the
+/// admission) drains on SIGUSR1, and `None` is a host that cannot be handed off at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffSupport {
+    Admitted,
+    Legacy,
+}
+
+/// How a host can be handed off, by what it advertises (senpi `handoffSupport`).
+pub fn handoff_support(capabilities: &[String]) -> Option<HandoffSupport> {
+    if capabilities
+        .iter()
+        .any(|capability| capability == HANDOFF_ADMISSION_CAPABILITY)
+    {
+        return Some(HandoffSupport::Admitted);
+    }
+    capabilities
+        .iter()
+        .any(|capability| capability == GENERATION_HANDOFF_CAPABILITY)
+        .then_some(HandoffSupport::Legacy)
+}
 pub const REQUIRED_HOST_CAPABILITIES: [&str; 4] = [
     "multi_session",
     "extension_events",
@@ -294,11 +321,7 @@ pub fn decide_host_action(
             }
         };
     }
-    let upgradeable = client.platform != "win32"
-        && host
-            .capabilities
-            .iter()
-            .any(|capability| capability == GENERATION_HANDOFF_CAPABILITY);
+    let upgradeable = client.platform != "win32" && handoff_support(&host.capabilities).is_some();
     if policy == HostDecisionPolicy::Fallback
         && host.engine_version.as_deref() != Some(&client.identity.text)
     {
