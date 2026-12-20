@@ -69,6 +69,7 @@ pub(crate) fn parse_thinking_level(value: &str) -> Option<ThinkingLevel> {
         "high" => Some(ThinkingLevel::High),
         "xhigh" => Some(ThinkingLevel::Xhigh),
         "max" => Some(ThinkingLevel::Max),
+        "persistent" => Some(ThinkingLevel::Persistent),
         _ => None,
     }
 }
@@ -85,6 +86,7 @@ pub(crate) fn model_thinking_level_to_reasoning(
         ModelThinkingLevel::High => Some(ThinkingLevel::High),
         ModelThinkingLevel::Xhigh => Some(ThinkingLevel::Xhigh),
         ModelThinkingLevel::Max => Some(ThinkingLevel::Max),
+        ModelThinkingLevel::Persistent => Some(ThinkingLevel::Persistent),
     }
 }
 

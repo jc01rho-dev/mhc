@@ -10009,6 +10009,7 @@ impl AgentSession {
                 ThinkingLevel::High => ModelThinkingLevel::High,
                 ThinkingLevel::Xhigh => ModelThinkingLevel::Xhigh,
                 ThinkingLevel::Max => ModelThinkingLevel::Max,
+                ThinkingLevel::Persistent => ModelThinkingLevel::Persistent,
             });
         }
         let base_system_prompt = self.state().base_system_prompt.clone();
@@ -27963,7 +27964,7 @@ fn explicit_thinking_selection(level: ModelThinkingLevel) -> ThinkingSelection {
 }
 
 /// Thinking levels including the native max tier.
-const THINKING_LEVELS_WITH_MAX: [ModelThinkingLevel; 7] = [
+const THINKING_LEVELS_WITH_MAX: [ModelThinkingLevel; 8] = [
     ModelThinkingLevel::Off,
     ModelThinkingLevel::Minimal,
     ModelThinkingLevel::Low,
@@ -27971,6 +27972,7 @@ const THINKING_LEVELS_WITH_MAX: [ModelThinkingLevel; 7] = [
     ModelThinkingLevel::High,
     ModelThinkingLevel::Xhigh,
     ModelThinkingLevel::Max,
+    ModelThinkingLevel::Persistent,
 ];
 
 /// `"off" | ThinkingLevel` collapsed to the non-off union, or `None` for `Off`.
@@ -27983,6 +27985,7 @@ fn thinking_level_from_model_level(level: ModelThinkingLevel) -> Option<Thinking
         ModelThinkingLevel::High => Some(ThinkingLevel::High),
         ModelThinkingLevel::Xhigh => Some(ThinkingLevel::Xhigh),
         ModelThinkingLevel::Max => Some(ThinkingLevel::Max),
+        ModelThinkingLevel::Persistent => Some(ThinkingLevel::Persistent),
     }
 }
 
@@ -28299,6 +28302,7 @@ fn extension_thinking_level(level: ThinkingLevel) -> ModelThinkingLevel {
         ThinkingLevel::High => ModelThinkingLevel::High,
         ThinkingLevel::Xhigh => ModelThinkingLevel::Xhigh,
         ThinkingLevel::Max => ModelThinkingLevel::Max,
+        ThinkingLevel::Persistent => ModelThinkingLevel::Persistent,
     }
 }
 

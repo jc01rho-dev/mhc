@@ -320,6 +320,7 @@ fn map_thinking_level_to_effort(model: &Model, level: Option<ThinkingLevel>) -> 
             }
         }
         Some(ThinkingLevel::Max) => "max",
+        Some(ThinkingLevel::Persistent) => "high",
         None => "high",
     }
     .to_owned()

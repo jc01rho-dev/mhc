@@ -11,8 +11,16 @@ const OMO_HARNESS_ID: &str = "omo";
 pub const HARNESS_PRESETS: [&str; 4] = ["full-access", "auto", "accept-edits", "read-only"];
 
 /// The thinking levels every FAP harness row names.
-pub const HARNESS_REASONING: [&str; 7] =
-    ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const HARNESS_REASONING: [&str; 8] = [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessCapabilities {

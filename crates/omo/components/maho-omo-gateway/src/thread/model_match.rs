@@ -20,8 +20,16 @@ impl ModelChoice {
 }
 
 /// Thinking levels recognized when stripping `:level` suffixes from model patterns (`3d4af11b30`).
-pub const THINKING_SUFFIXES: [&str; 7] =
-    ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const THINKING_SUFFIXES: [&str; 8] = [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 
 /// What a catalog answers for a pattern: the one model, or the failure the tool answers.
 #[derive(Debug, Clone, PartialEq)]

@@ -77,6 +77,7 @@ fn reasoning_level(level: ModelThinkingLevel) -> Option<maho_ai::types::Thinking
         ModelThinkingLevel::High => Some(maho_ai::types::ThinkingLevel::High),
         ModelThinkingLevel::Xhigh => Some(maho_ai::types::ThinkingLevel::Xhigh),
         ModelThinkingLevel::Max => Some(maho_ai::types::ThinkingLevel::Max),
+        ModelThinkingLevel::Persistent => Some(maho_ai::types::ThinkingLevel::Persistent),
     }
 }
 

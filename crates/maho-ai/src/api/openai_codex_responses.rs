@@ -2432,6 +2432,7 @@ pub fn stream_simple(
                 ModelThinkingLevel::High => ThinkingLevel::High,
                 ModelThinkingLevel::Xhigh => ThinkingLevel::Xhigh,
                 ModelThinkingLevel::Max => ThinkingLevel::Max,
+                ModelThinkingLevel::Persistent => ThinkingLevel::Persistent,
             };
             clamp_max_for_openai(thinking, supports_xhigh(model))
                 .map(|level| ModelThinkingLevel::from(level).as_str().to_owned())

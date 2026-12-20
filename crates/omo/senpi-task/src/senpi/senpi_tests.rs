@@ -6,7 +6,16 @@ use super::{SenpiThinkingLevel, as_senpi_thinking_level};
 
 #[test]
 fn every_senpi_thinking_level_passes_through_verbatim() {
-    for level in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+    for level in [
+        "off",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "persistent",
+    ] {
         assert_eq!(
             as_senpi_thinking_level(Some(level)).map(SenpiThinkingLevel::as_str),
             Some(level)

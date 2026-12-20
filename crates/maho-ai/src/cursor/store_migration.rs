@@ -466,6 +466,7 @@ mod tests {
     fn level_map(observed: &[(ModelThinkingLevel, Option<&str>)]) -> ThinkingLevelMap {
         let mut map: ThinkingLevelMap = ModelThinkingLevel::ALL
             .into_iter()
+            .filter(|level| *level != ModelThinkingLevel::Persistent)
             .map(|level| (level, None))
             .collect();
         for (level, value) in observed {
