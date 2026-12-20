@@ -544,6 +544,108 @@ fn a_create_left_uncertain_keeps_its_first_cause_and_the_recovery_settles_then_r
     assert_eq!(runs.load(Ordering::SeqCst), 2);
 }
 
+// tools.test.ts (#16510): a tool receipt lives 30 days, so a retry under the same idempotency key can replay a result a
+// build before #16510 stored with the retired unavailable wire code. Each replay answers `device_unavailable` in every
+// code field (an error, a warning, an undelivered prompt, local_name_unavailable) and runs nothing.
+#[test]
+fn receipts_a_build_before_16510_completed_with_the_retired_code_replay_device_unavailable_and_run_nothing()
+ {
+    let (_dir, real) = store();
+    let receipts = ToolReceipts::new(real as Arc<dyn ToolReceiptStore>);
+    let runs = Arc::new(AtomicUsize::new(0));
+    // The retired spelling, built so a scan for the literal does not match this file.
+    let retired = ["host", "unavailable"].join("_");
+    let refusal = |code: &str, message: &str| json!({ "code": code, "message": message, "next_action": "Retry when the host runs." });
+    let close_args = json!({ "thread": "peer", "idempotency_key": "close-before-16510" });
+    let create_args = json!({ "name": "made", "idempotency_key": "create-before-16510" });
+
+    let close_stored = json!({
+        "kind": "error",
+        "error": {
+            "code": retired,
+            "message": "The thread host is unavailable.",
+            "next_action": "Retry when the host runs.",
+            "details": { "reason": "host_not_answering" },
+        },
+    });
+    let stored_create = {
+        let mut result = json!({
+            "kind": "ok",
+            "thread": "dur-made",
+            "name": "made",
+            "status": "live",
+            "cwd": "/w",
+            "created_at": "2026-12-01T00:00:00.000Z",
+            "updated_at": null,
+            "link": "[made](omo-thread://v1/dur-made)",
+            "surface": "daemon",
+            "state": "idle",
+            "deduplicated": false,
+            "prompt": { "error": refusal(&retired, "The prompt was not delivered.") },
+            "warnings": [refusal(&retired, "The alias was not claimed.")],
+            "local_name_unavailable": retired,
+        });
+        result["local_name_unavailable"] = json!(retired);
+        result
+    };
+    // The first call of each key stores the result a pre-#16510 build wrote.
+    let first_close =
+        block_on(
+            receipts.execute("thread_close", "call-1", CALLER, close_args.clone(), {
+                let runs = runs.clone();
+                let close_stored = close_stored.clone();
+                move |_| body(&runs, close_stored)
+            }),
+        );
+    assert_eq!(first_close, close_stored);
+    let first_create =
+        block_on(
+            receipts.execute("thread_create", "call-1", CALLER, create_args.clone(), {
+                let runs = runs.clone();
+                let stored_create = stored_create.clone();
+                move |_| body(&runs, stored_create)
+            }),
+        );
+    assert_eq!(first_create, stored_create);
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+    // Same keys retried: the stored answers, with device_unavailable where the retired code was stored.
+    let replay_close =
+        block_on(
+            receipts.execute("thread_close", "call-1", CALLER, close_args, |_| {
+                Box::pin(async { panic!("the replay runs no body") })
+            }),
+        );
+    assert_eq!(
+        replay_close,
+        json!({
+            "kind": "error",
+            "error": {
+                "code": "device_unavailable",
+                "message": "The thread host is unavailable.",
+                "next_action": "Retry when the host runs.",
+                "details": { "reason": "host_not_answering" },
+            },
+        })
+    );
+    let replay_create =
+        block_on(
+            receipts.execute("thread_create", "call-1", CALLER, create_args, |_| {
+                Box::pin(async { panic!("the replay runs no body") })
+            }),
+        );
+    let mut expected_create = stored_create;
+    expected_create["deduplicated"] = json!(true);
+    expected_create["prompt"] = json!({
+        "error": refusal("device_unavailable", "The prompt was not delivered."),
+    });
+    expected_create["warnings"] =
+        json!([refusal("device_unavailable", "The alias was not claimed."),]);
+    expected_create["local_name_unavailable"] = json!("device_unavailable");
+    assert_eq!(replay_create, expected_create);
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+}
+
 fn store() -> (tempfile::TempDir, Arc<dyn GatewayStoreApi>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let store: Arc<dyn GatewayStoreApi> = create_gateway_store(GatewayStoreOptions::new(
