@@ -619,6 +619,7 @@ pub struct PendingModelSwitch {
     pub model: Model,
     pub budget: maho_ext_api::ModelBudget,
     pub persist_default: bool,
+    pub requested_thinking_level: Option<ModelThinkingLevel>,
     pub notice: String,
     pub switch_token_scale: f64,
 }
@@ -10015,14 +10016,17 @@ impl AgentSession {
             // A held switch the target still cannot fit is refused once, not retried on every prompt.
             self.state().pending_model_switch = None;
             self.assert_model_usable_for_switch(&pending.model, admitted)?;
+            let requested_thinking_level = pending.requested_thinking_level;
             let Some(switch_res) = race_prep_abort(
                 &prep_signal,
                 heap_future(|| {
-                    self.set_model_internal(
+                    self.switch_model_with_thinking(
                         pending.model,
                         pending.persist_default,
                         maho_ext_api::ModelSelectSource::Set,
                         false,
+                        None,
+                        requested_thinking_level.map(|level| (Some(level), None)),
                     )
                 }),
             )
@@ -14906,6 +14910,24 @@ impl AgentSession {
             .await
     }
 
+    /// Session-only model selection with an optional requested reasoning effort (senpi#8700).
+    pub async fn set_session_model_with_thinking(
+        &self,
+        model: Model,
+        requested_thinking_level: Option<ModelThinkingLevel>,
+    ) -> Result<Option<SystemPromptChangeEvent>, String> {
+        self.cancel_probe_back();
+        self.switch_model_with_thinking(
+            model,
+            false,
+            maho_ext_api::ModelSelectSource::Set,
+            true,
+            None,
+            requested_thinking_level.map(|level| (Some(level), None)),
+        )
+        .await
+    }
+
     fn reduce_for_switch_target(
         &self,
         model: &Model,
@@ -15162,6 +15184,7 @@ impl AgentSession {
         {
             return Err(refusal);
         }
+        let requested_thinking_level = favorite_thinking.as_ref().and_then(|(level, _)| *level);
         let previous = self.model();
         let context_changed = !models_are_equal(Some(&previous), Some(&model))
             || previous.context_window != model.context_window
@@ -15201,6 +15224,7 @@ impl AgentSession {
                 model: model.clone(),
                 budget: budget.clone(),
                 persist_default,
+                requested_thinking_level,
                 notice: notice.clone(),
                 switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
             });
@@ -15332,6 +15356,7 @@ impl AgentSession {
                         model: model.clone(),
                         budget: post_hook_budget.clone(),
                         persist_default,
+                        requested_thinking_level,
                         notice: notice.clone(),
                         switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
                     });
@@ -15553,6 +15578,7 @@ impl AgentSession {
                     model: model.clone(),
                     budget: budget.clone(),
                     persist_default: true,
+                    requested_thinking_level: None,
                     notice: notice.clone(),
                     switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
                 });
@@ -15826,6 +15852,7 @@ impl AgentSession {
                 model,
                 budget,
                 persist_default: false,
+                requested_thinking_level: None,
                 notice: "Resume compaction required before the first provider request".into(),
                 switch_token_scale: 1.0,
             });

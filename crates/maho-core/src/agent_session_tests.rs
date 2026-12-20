@@ -20820,6 +20820,38 @@ async fn oversized_transcript_holds_repairable_switch_without_durable_change() {
 }
 
 #[tokio::test]
+async fn held_session_model_switch_keeps_requested_thinking_level_without_mutating_current() {
+    let session = keyed_test_session();
+    session.agent.set_model(test_model());
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"keepRecentTokens": 8000}),
+        )]))
+    });
+    session
+        .agent
+        .set_messages(vec![make_user_message(&"x".repeat(200_000), None, None)]);
+    let before = session.thinking_level();
+    let mut model = test_model();
+    model.id = "smaller".to_owned();
+    model.context_window = 64_000;
+    model.reasoning = true;
+    session
+        .set_session_model_with_thinking(model, Some(ModelThinkingLevel::High))
+        .await
+        .expect("held switch");
+    assert_eq!(session.model().id, "faux-1");
+    assert_eq!(session.thinking_level(), before);
+    let pending = session.pending_model_switch().expect("pending");
+    assert_eq!(pending.model.id, "smaller");
+    assert_eq!(
+        pending.requested_thinking_level,
+        Some(ModelThinkingLevel::High)
+    );
+}
+
+#[tokio::test]
 async fn equal_window_switch_accounts_for_smaller_usable_context() {
     let session = keyed_test_session();
     session.agent.set_model(test_model());
