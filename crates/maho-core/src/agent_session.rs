@@ -20226,6 +20226,7 @@ impl AgentSession {
             }))
         });
         let mut options = ToolDispatcherOptions::new(runtime);
+        options.cwd = Some(cwd.to_owned());
         let notify_logger = session_logger.clone();
         options.notify = Some(Arc::new(move |event, data| {
             notify_logger.info(event, data.as_ref());

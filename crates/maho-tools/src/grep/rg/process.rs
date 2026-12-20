@@ -51,6 +51,17 @@ pub async fn run(
     deadline: Instant,
     signal: &AbortSignal,
 ) -> Result<Vec<u8>, GrepEngineError> {
+    run_with_descriptors(args, cwd, input, deadline, signal, &[]).await
+}
+
+pub async fn run_with_descriptors(
+    args: &[String],
+    cwd: &Path,
+    input: Option<Vec<u8>>,
+    deadline: Instant,
+    signal: &AbortSignal,
+    descriptors: &[i32],
+) -> Result<Vec<u8>, GrepEngineError> {
     if signal.is_aborted() {
         return Err(GrepEngineError::Aborted);
     }
@@ -77,12 +88,19 @@ pub async fn run(
     }
     let mut command = tokio::process::Command::new(executable);
     command
+        .arg("--no-config")
         .args(args)
         .current_dir(cwd)
         .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    if !descriptors.is_empty() {
+        descriptors::attach(&mut command, descriptors);
+    }
+    #[cfg(not(unix))]
+    let _ = descriptors;
     let mut child = command
         .spawn()
         .map_err(|e| GrepEngineError::EngineUnavailable(format!("Failed to run ripgrep: {e}")))?;
@@ -212,5 +230,31 @@ mod tests {
             .await
             .expect("oversized stderr is drained");
         assert_eq!(stderr, vec![b'x'; MAX_STDERR_BYTES]);
+    }
+}
+
+#[cfg(unix)]
+mod descriptors {
+    #![allow(unsafe_code)]
+    pub(super) fn attach(command: &mut tokio::process::Command, fds: &[i32]) {
+        use std::os::unix::process::CommandExt;
+        let fds = fds.to_vec();
+        let mut staged = vec![0_i32; fds.len()];
+        let min_temp = 3 + i32::try_from(fds.len()).unwrap_or(i32::MAX - 3);
+        // SAFETY: runs post-fork pre-exec with pre-allocated buffers and calls only
+        // async-signal-safe fcntl(F_DUPFD_CLOEXEC) and dup2(2); caller keeps `fds` open
+        // until spawn completes.
+        unsafe {
+            command.as_std_mut().pre_exec(move || {
+                for (slot, &fd) in staged.iter_mut().zip(fds.iter()) {
+                    *slot = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_DUPFD_CLOEXEC(min_temp))?;
+                }
+                for (index, &temp) in staged.iter().enumerate() {
+                    let target = 3 + i32::try_from(index).unwrap_or(0);
+                    let _ = nix::unistd::dup2(temp, target)?;
+                }
+                Ok(())
+            });
+        }
     }
 }

@@ -14,7 +14,27 @@ pub async fn search(
     }
     let cancel = maho_grep::CancelToken::new(request.timeout_ms);
     let aborted = std::sync::Arc::clone(&cancel.aborted);
-    let mut operation = tokio::task::spawn_blocking(move || maho_grep::search(&request, &cancel));
+    let identities: Vec<String> = maho_machine_ops::identity_files_for_native_search()
+        .await
+        .map_err(|error| GrepEngineError::EngineUnavailable(error.message))?
+        .into_iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    let mut excluded = Vec::new();
+    for path in &request.paths {
+        let policy = maho_machine_ops::identity_walk(std::path::Path::new(path))
+            .await
+            .map_err(|error| GrepEngineError::EngineUnavailable(error.message))?;
+        for dir in policy.dirs {
+            let dir = dir.to_string_lossy().into_owned();
+            if !excluded.contains(&dir) {
+                excluded.push(dir);
+            }
+        }
+    }
+    let mut operation = tokio::task::spawn_blocking(move || {
+        maho_grep::search_guarded(&request, &cancel, &identities, &excluded)
+    });
     tokio::select! {
         result = &mut operation => result.map_err(|e| GrepEngineError::EngineUnavailable(e.to_string()))?,
         () = signal.cancelled() => {

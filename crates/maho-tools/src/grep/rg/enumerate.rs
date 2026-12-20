@@ -1,9 +1,9 @@
 use super::{
-    argv::{argv_budget, argv_cost, pack_argv, platform, room_after},
     paths::{path_order, relative_path},
     process::{check, run},
 };
 use crate::{definition::AbortSignal, grep::engine::*};
+use maho_machine_ops::identity_walk;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::{Component, Path, PathBuf},
@@ -118,21 +118,33 @@ pub async fn enumerate_candidates(
     cwd: &Path,
     walk: &[String],
     result: &mut GrepEngineResult,
-    budget: Option<usize>,
     deadline: Instant,
     signal: &AbortSignal,
 ) -> Result<Vec<Candidate>, GrepEngineError> {
-    let platform = platform();
-    let budget = budget.unwrap_or_else(|| argv_budget(platform));
     let mut candidates: BTreeMap<PathBuf, Candidate> = BTreeMap::new();
     for root in roots {
+        let policy = identity_walk(&root.path)
+            .await
+            .map_err(|error| GrepEngineError::EngineUnavailable(error.message))?;
+        let prune: Vec<String> = policy
+            .globs()
+            .iter()
+            .flat_map(|glob| ["-g".to_owned(), format!("!{glob}")])
+            .collect();
+        // rg --sort uses the serial ignore walker, which still opens rule files in skipped
+        // directories; the parallel walker prunes before add_child(). Order is sorted below.
+        let order: Vec<String> = if prune.is_empty() {
+            ["--sort", "path"].map(str::to_owned).to_vec()
+        } else {
+            ["--threads", "2"].map(str::to_owned).to_vec()
+        };
         let listed = if root.file {
             vec![root.path.to_string_lossy().into_owned()]
         } else {
-            let mut args: Vec<String> = ["--files", "--null", "--sort", "path"]
-                .map(str::to_owned)
-                .to_vec();
+            let mut args: Vec<String> = ["--files", "--null"].map(str::to_owned).to_vec();
+            args.extend(order);
             args.extend(walk.iter().cloned());
+            args.extend(prune);
             args.extend(["--".into(), root.path.to_string_lossy().into_owned()]);
             split_nul(&run(&args, &root.cwd, None, deadline, signal).await?)
         };
@@ -188,56 +200,11 @@ pub async fn enumerate_candidates(
         }
     }
     let mut binary_paths = BTreeSet::new();
-    // Explicit files share one scan per batch; a directory root keeps its own anchored walk.
-    let mut nul_scan: Vec<String> = [
-        "-a",
-        "-l",
-        "--null",
-        "--sort",
-        "path",
-        "--encoding",
-        "none",
-        "--no-mmap",
-    ]
-    .map(str::to_owned)
-    .to_vec();
-    nul_scan.extend(walk.iter().cloned());
-    nul_scan.extend(["-e".into(), "\\x00".into(), "--".into()]);
-    let room = room_after(&nul_scan, budget, platform);
-    let files: Vec<&Arc<Root>> = roots.iter().filter(|root| root.file).collect();
-    let mut scans: Vec<(PathBuf, Vec<String>)> = pack_argv(
-        files,
-        |root| argv_cost(&root.path.to_string_lossy(), platform),
-        room,
-    )
-    .into_iter()
-    .map(|batch| {
-        (
-            batch[0].cwd.clone(),
-            batch
-                .iter()
-                .map(|root| root.path.to_string_lossy().into_owned())
-                .collect(),
-        )
-    })
-    .collect();
-    scans.extend(roots.iter().filter(|root| !root.file).map(|root| {
-        (
-            root.cwd.clone(),
-            vec![root.path.to_string_lossy().into_owned()],
-        )
-    }));
-    // Scan the entire file, including NULs after rg's first search buffer.
-    for (scan_cwd, paths) in scans {
-        let mut args = nul_scan.clone();
-        args.extend(paths);
-        let output = run(&args, &scan_cwd, None, deadline, signal).await?;
-        for path in split_nul(&output) {
-            binary_paths.insert(
-                realpath(resolve(&scan_cwd, &path))
-                    .await
-                    .map_err(io_error)?,
-            );
+    // Every candidate is classified over its whole content through an identity-authorized descriptor.
+    for candidate in candidates.values() {
+        check(deadline, signal)?;
+        if super::pinned_files::contains_nul(&candidate.absolute).await? {
+            binary_paths.insert(candidate.canonical.clone());
         }
     }
     result.skipped_binary = u32::try_from(
@@ -254,4 +221,72 @@ pub async fn enumerate_candidates(
         candidate.binary = binary_paths.contains(&candidate.canonical);
     }
     Ok(ordered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn explicit_files_are_classified_in_process() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut paths = Vec::new();
+        for index in 0..60 {
+            let dir = temp.path().join(format!("dir {index}"));
+            std::fs::create_dir_all(&dir).expect("dir");
+            let file = dir.join(format!("file_{index}.ts"));
+            if index == 7 {
+                std::fs::write(&file, b"needle\0binary\n").expect("binary");
+            } else {
+                std::fs::write(&file, "needle\n").expect("text");
+            }
+            paths.push(file.to_string_lossy().into_owned());
+        }
+        let cwd = temp.path().to_string_lossy().into_owned();
+        let request = GrepEngineRequest {
+            pattern: "needle".into(),
+            cwd: cwd.clone(),
+            paths,
+            ..Default::default()
+        };
+        let mut result = GrepEngineResult {
+            matches: Vec::new(),
+            file_counts: Vec::new(),
+            counts: maho_grep::GrepCounts {
+                matches: Some(0),
+                files: 0,
+                exact: true,
+            },
+            files_searched: 0,
+            files_total: None,
+            resume_after: None,
+            limit_reached: false,
+            per_file_limit_reached: false,
+            skipped_binary: 0,
+            missing_paths: Vec::new(),
+            warnings: Vec::new(),
+            timed_out: false,
+            elapsed_ms: 0.0,
+            effective_pattern: "needle".into(),
+            pattern_kind: "regex".into(),
+            regex_engine: "rust".into(),
+        };
+        let roots = resolve_roots(&request, &mut result)
+            .await
+            .expect("resolve roots");
+        let ordered = enumerate_candidates(
+            &roots,
+            Path::new(&cwd),
+            &[],
+            &mut result,
+            Instant::now() + Duration::from_secs(30),
+            &AbortSignal::default(),
+        )
+        .await
+        .expect("enumerate");
+        assert_eq!(ordered.len(), 60);
+        assert_eq!(result.skipped_binary, 1);
+        assert_eq!(ordered.iter().filter(|c| c.binary).count(), 1);
+    }
 }

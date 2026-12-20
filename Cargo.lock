@@ -3891,6 +3891,7 @@ dependencies = [
  "maho-ext-host",
  "maho-ext-permission-system",
  "maho-ext-recommended-models",
+ "maho-machine-ops",
  "maho-tool-child",
  "maho-tools",
  "maho-tui",
@@ -5190,6 +5191,7 @@ dependencies = [
  "memchr",
  "rayon",
  "regex-syntax",
+ "same-file",
  "tempfile",
 ]
 
@@ -6929,6 +6931,7 @@ dependencies = [
  "maho-agent",
  "maho-ai",
  "maho-grep",
+ "maho-machine-ops",
  "maho-process-env",
  "nix 0.28.0",
  "percent-encoding",

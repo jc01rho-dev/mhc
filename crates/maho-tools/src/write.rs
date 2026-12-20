@@ -21,14 +21,23 @@ pub enum WriteBaseline {
     Present { content: String },
     Unavailable,
 }
-pub async fn read_local_write_baseline(path: &Path) -> WriteBaseline {
-    match tokio::fs::read(path).await {
-        Ok(content) => WriteBaseline::Present {
-            content: String::from_utf8_lossy(&content).into_owned(),
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => WriteBaseline::Missing,
-        Err(_) => WriteBaseline::Unavailable,
+pub async fn read_local_write_baseline_checked(path: &Path) -> Result<WriteBaseline, ToolError> {
+    match maho_machine_ops::read_tool_text(path).await {
+        Ok(content) => Ok(WriteBaseline::Present { content }),
+        Err(error) if error.code == maho_machine_ops::OpErrorCode::PolicyDenied => {
+            Err(ToolError::Message(error.message))
+        }
+        Err(error) if error.code == maho_machine_ops::OpErrorCode::NotFound => {
+            Ok(WriteBaseline::Missing)
+        }
+        Err(_) => Ok(WriteBaseline::Unavailable),
     }
+}
+
+pub async fn read_local_write_baseline(path: &Path) -> WriteBaseline {
+    read_local_write_baseline_checked(path)
+        .await
+        .unwrap_or(WriteBaseline::Unavailable)
 }
 pub fn create_write_details(
     path: &str,
@@ -76,9 +85,26 @@ pub struct LocalWriteOperations;
 impl WriteOperations for LocalWriteOperations {
     fn write_file<'a>(&'a self, path: &'a Path, content: &'a str) -> ToolFuture<'a, ()> {
         Box::pin(async move {
-            Ok(tokio::fs::write(path, content)
+            maho_machine_ops::write_whole(path, content.as_bytes())
                 .await
-                .map_err(|e| node_fs_error(e, "open", path))?)
+                .map_err(|error| {
+                    if error.code == maho_machine_ops::OpErrorCode::PolicyDenied {
+                        ToolError::Message(error.message)
+                    } else {
+                        let kind = match error.code {
+                            maho_machine_ops::OpErrorCode::NotFound => std::io::ErrorKind::NotFound,
+                            maho_machine_ops::OpErrorCode::PermissionDenied => {
+                                std::io::ErrorKind::PermissionDenied
+                            }
+                            _ => std::io::ErrorKind::Other,
+                        };
+                        ToolError::Io(node_fs_error(
+                            std::io::Error::new(kind, error.message),
+                            "open",
+                            path,
+                        ))
+                    }
+                })
         })
     }
     fn mkdir<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, ()> {
@@ -139,7 +165,7 @@ pub fn create_write_tool_definition(cwd: PathBuf, options: WriteToolOptions) -> 
                 .is_ok();
             call.signal.check()?;
             let baseline = if may_read {
-                read_local_write_baseline(&path).await
+                read_local_write_baseline_checked(&path).await?
             } else {
                 WriteBaseline::Unavailable
             };

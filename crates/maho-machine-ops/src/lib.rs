@@ -37,6 +37,7 @@ pub mod limits;
 pub mod local;
 pub mod node_path;
 pub mod policy;
+pub mod process;
 pub mod real_path;
 pub mod types;
 
@@ -79,6 +80,11 @@ pub use policy::filesystem::{
     canonicalize_filesystem_path, canonicalize_filesystem_path_with, compose_filesystem_policies,
 };
 pub use policy::gate::{check_path, gated, resolve_op_path};
+pub use process::identity_output::IdentityOutputStream;
+pub use process::identity_text::{
+    IDENTITY_MASK, is_private_field, is_secret_byte_array_str, is_secret_bytes, may_hold_identity,
+    redact_identity_text,
+};
 pub use real_path::spawn_path_in;
 pub use types::{
     AccessMode, AuditEntry, AuditSink, AuditVerdict, BoxFuture, EditRequest, EditResult, EntryType,

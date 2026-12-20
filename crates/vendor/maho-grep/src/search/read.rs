@@ -78,14 +78,45 @@ fn search_file(
     options: &GrepOptions,
     regex: &RegexMatcher,
     cancel: &CancelToken,
+    identities: &[String],
 ) -> io::Result<FileResult> {
     cancel.check(Checkpoint::BeforeRead)?;
     let file = open_candidate(&candidate.path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    for path in identities {
+        match same_identity(&file, &metadata, path) {
+            Ok(true) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("IDENTITY_FILE_REFUSED {path}"),
+                ));
+            }
+            Ok(false) => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.kind() == io::ErrorKind::NotADirectory => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if !metadata.is_file() {
         return Err(io::Error::other("candidate is no longer a regular file"));
     }
     cancel.check(Checkpoint::Read)?;
     search_reader(candidate, options, regex, cancel, file)
+}
+
+#[cfg(unix)]
+fn same_identity(_: &std::fs::File, info: &std::fs::Metadata, path: &str) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let protected = std::fs::metadata(path)?;
+    Ok((protected.dev(), protected.ino()) == (info.dev(), info.ino()))
+}
+
+#[cfg(not(unix))]
+fn same_identity(file: &std::fs::File, _: &std::fs::Metadata, path: &str) -> io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let protected = std::fs::File::options().access_mode(0).open(path)?;
+    Ok(same_file::Handle::from_file(protected)? == same_file::Handle::from_file(file.try_clone()?)?)
 }
 
 pub(super) fn search_one(
@@ -93,10 +124,12 @@ pub(super) fn search_one(
     options: &GrepOptions,
     regex: &RegexMatcher,
     cancel: &CancelToken,
+    identities: &[String],
 ) -> io::Result<FileResult> {
-    match search_file(candidate, options, regex, cancel) {
+    match search_file(candidate, options, regex, cancel, identities) {
         Ok(result) => Ok(result),
         Err(error) if cancel.is_aborted() || cancel.timed_out() => Err(error),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Err(error),
         Err(error) => Ok(FileResult {
             warning: Some(GrepWarning {
                 path: Some(candidate.display.clone()),
@@ -136,7 +169,7 @@ mod tests {
                 ..Default::default()
             };
             let regex = crate::matcher::compile(&options).expect("regex");
-            let result = search_file(&candidate, &options, &regex, &CancelToken::new(None));
+            let result = search_file(&candidate, &options, &regex, &CancelToken::new(None), &[]);
             tx.send(result.err().map(|error| error.kind())).expect("result");
         });
         let observed = rx.recv_timeout(Duration::from_secs(5));

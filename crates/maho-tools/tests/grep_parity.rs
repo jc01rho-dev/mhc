@@ -152,3 +152,111 @@ async fn ripgrep_searches_a_large_file_in_full() {
     assert_eq!(result.matches[0].path, "big.txt");
     assert_eq!(result.matches[0].line, 2);
 }
+
+#[tokio::test]
+async fn rg_engine_prunes_identity_directories_before_ignore_discovery() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let tree = directory.path().join("tree");
+    let protected = tree.join("private[1]");
+    let visible_dir = tree.join("elsewhere").join("private[1]");
+    std::fs::create_dir_all(&protected).expect("protected");
+    std::fs::create_dir_all(&visible_dir).expect("visible");
+    std::fs::write(protected.join(".gitignore"), "*\n").expect("gitignore");
+    std::fs::write(protected.join("not-for-discovery"), "needle\n").expect("hidden");
+    std::fs::write(visible_dir.join("visible"), "needle\n").expect("visible file");
+
+    maho_machine_ops::with_device_identity_directory(Some(protected.clone()), async {
+        let cwd = tree.to_string_lossy().into_owned();
+        let result = rg_engine::search(
+            GrepEngineRequest {
+                pattern: "needle".into(),
+                cwd: cwd.clone(),
+                paths: vec![cwd],
+                ..Default::default()
+            },
+            &AbortSignal::default(),
+        )
+        .await
+        .expect("search");
+        let matched: Vec<&str> = result.matches.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(matched, vec!["elsewhere/private[1]/visible"]);
+        assert!(result.warnings.is_empty());
+
+        let direct = rg_engine::search(
+            GrepEngineRequest {
+                pattern: "needle".into(),
+                cwd: protected.to_string_lossy().into_owned(),
+                paths: vec![protected.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+            &AbortSignal::default(),
+        )
+        .await
+        .expect_err("direct search of protected dir must be refused");
+        assert!(
+            direct.to_string().contains("IDENTITY_FILE_REFUSED"),
+            "{direct}"
+        );
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rg_engine_refuses_identity_hard_link() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let secret_dir = directory.path().join("secret");
+    let tree = directory.path().join("tree");
+    std::fs::create_dir_all(&secret_dir).expect("secret dir");
+    std::fs::create_dir_all(&tree).expect("tree dir");
+    let identity = secret_dir.join("device-identity.json");
+    std::fs::write(&identity, r#"{"signing":"needle"}"#).expect("identity");
+    std::fs::hard_link(&identity, tree.join("ordinary-name")).expect("hard link");
+
+    maho_machine_ops::with_device_identity_directory(Some(secret_dir.clone()), async {
+        let cwd = tree.to_string_lossy().into_owned();
+        let err = rg_engine::search(
+            GrepEngineRequest {
+                pattern: "needle".into(),
+                cwd: cwd.clone(),
+                paths: vec![cwd],
+                ..Default::default()
+            },
+            &AbortSignal::default(),
+        )
+        .await
+        .expect_err("hard link to identity must be refused");
+        assert!(err.to_string().contains("IDENTITY_FILE_REFUSED"), "{err}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ripgrep_searches_more_than_one_descriptor_batch() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut paths = Vec::new();
+    for index in 0..205 {
+        let path = directory.path().join(format!("f-{index:03}.txt"));
+        if index == 100 {
+            std::fs::write(&path, b"needle\0binary\n").expect("binary");
+        } else {
+            std::fs::write(&path, "needle\n").expect("text");
+        }
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    let cwd = directory.path().to_string_lossy().into_owned();
+    let result = rg_engine::search(
+        GrepEngineRequest {
+            pattern: "needle".into(),
+            cwd,
+            paths,
+            ..Default::default()
+        },
+        &AbortSignal::default(),
+    )
+    .await
+    .expect("search");
+    assert_eq!(result.skipped_binary, 1);
+    assert_eq!(result.files_searched, 205);
+    assert_eq!(result.counts.matches, Some(204));
+}

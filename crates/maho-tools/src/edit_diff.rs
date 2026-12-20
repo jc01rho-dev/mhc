@@ -456,20 +456,22 @@ pub async fn compute_edits_diff(
     cwd: &std::path::Path,
 ) -> Result<EditDiffResult, ToolError> {
     let absolute = crate::path_utils::resolve_to_cwd(path, cwd);
-    // Check if file exists and is readable.
-    if let Err(error) = tokio::fs::File::open(&absolute).await {
-        let code = match error.kind() {
-            std::io::ErrorKind::NotFound => "ENOENT",
-            std::io::ErrorKind::PermissionDenied => "EACCES",
-            std::io::ErrorKind::NotADirectory => "ENOTDIR",
-            _ => "UNKNOWN",
-        };
-        return Err(ToolError::Message(format!(
-            "Could not edit file: {path}. Error code: {code}."
-        )));
-    }
-    let bytes = tokio::fs::read(&absolute).await?;
-    let text = String::from_utf8_lossy(&bytes);
+    let text = match maho_machine_ops::read_tool_text(&absolute).await {
+        Ok(text) => text,
+        Err(error) if error.code == maho_machine_ops::OpErrorCode::PolicyDenied => {
+            return Err(ToolError::Message(error.message));
+        }
+        Err(error) => {
+            let code = match error.code {
+                maho_machine_ops::OpErrorCode::NotFound => "ENOENT",
+                maho_machine_ops::OpErrorCode::PermissionDenied => "EACCES",
+                _ => "UNKNOWN",
+            };
+            return Err(ToolError::Message(format!(
+                "Could not edit file: {path}. Error code: {code}."
+            )));
+        }
+    };
     // Strip BOM before matching (LLM won't include invisible BOM in oldText).
     let normalized = normalize_to_lf(text.strip_prefix('\u{feff}').unwrap_or(&text));
     let result = apply_edits_to_normalized_content(&normalized, edits, path)?;

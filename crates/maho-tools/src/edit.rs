@@ -17,15 +17,43 @@ pub trait EditOperations: Send + Sync {
     fn access<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, ()>;
 }
 pub struct LocalEditOperations;
+fn map_edit_op_error(error: maho_machine_ops::MachineOpError) -> ToolError {
+    if error.code == maho_machine_ops::OpErrorCode::PolicyDenied {
+        return ToolError::Message(error.message);
+    }
+    let kind = match error.code {
+        maho_machine_ops::OpErrorCode::NotFound => std::io::ErrorKind::NotFound,
+        maho_machine_ops::OpErrorCode::PermissionDenied => std::io::ErrorKind::PermissionDenied,
+        _ => std::io::ErrorKind::Other,
+    };
+    ToolError::Io(std::io::Error::new(kind, error.message))
+}
+
 impl EditOperations for LocalEditOperations {
     fn read_file<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, Vec<u8>> {
-        Box::pin(async move { Ok(tokio::fs::read(path).await?) })
+        Box::pin(async move {
+            use tokio::io::AsyncReadExt;
+            let mut file =
+                maho_machine_ops::open_tool_file(path, maho_machine_ops::ToolFileOpen::read())
+                    .await
+                    .map_err(map_edit_op_error)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).await?;
+            Ok(bytes)
+        })
     }
     fn write_file<'a>(&'a self, path: &'a Path, content: &'a str) -> ToolFuture<'a, ()> {
-        Box::pin(async move { Ok(tokio::fs::write(path, content).await?) })
+        Box::pin(async move {
+            maho_machine_ops::write_whole(path, content.as_bytes())
+                .await
+                .map_err(map_edit_op_error)
+        })
     }
     fn access<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, ()> {
         Box::pin(async move {
+            maho_machine_ops::check_identity_access(path)
+                .await
+                .map_err(map_edit_op_error)?;
             tokio::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -113,6 +141,9 @@ pub fn create_edit_tool_definition(cwd: PathBuf, options: EditToolOptions) -> To
             call.signal.check()?;
             if let Err(error) = ops.access(&path).await {
                 call.signal.check()?;
+                if error.to_string().contains("IDENTITY_FILE_REFUSED") {
+                    return Err(error);
+                }
                 let message = match &error {
                     ToolError::Io(error) => format!(
                         "Error code: {}",

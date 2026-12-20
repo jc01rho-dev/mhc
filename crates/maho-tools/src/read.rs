@@ -27,22 +27,49 @@ pub trait ReadOperations: Send + Sync {
         })
     }
 }
+fn map_open_error(
+    error: maho_machine_ops::MachineOpError,
+    syscall: &str,
+    path: &Path,
+) -> ToolError {
+    if error.code == maho_machine_ops::OpErrorCode::PolicyDenied {
+        return ToolError::Message(error.message);
+    }
+    let kind = match error.code {
+        maho_machine_ops::OpErrorCode::NotFound => std::io::ErrorKind::NotFound,
+        maho_machine_ops::OpErrorCode::PermissionDenied => std::io::ErrorKind::PermissionDenied,
+        _ => std::io::ErrorKind::Other,
+    };
+    ToolError::Io(node_fs_error(
+        std::io::Error::new(kind, error.message),
+        syscall,
+        path,
+    ))
+}
+
 pub struct LocalReadOperations;
 impl ReadOperations for LocalReadOperations {
     fn read_file<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, Vec<u8>> {
         Box::pin(async move {
+            use tokio::io::AsyncReadExt;
             reject_dataless(path).await?;
-            Ok(tokio::fs::read(path)
+            let mut file =
+                maho_machine_ops::open_tool_file(path, maho_machine_ops::ToolFileOpen::read())
+                    .await
+                    .map_err(|e| map_open_error(e, "open", path))?;
+            let mut buffer = Vec::new();
+            file.read_to_end(&mut buffer)
                 .await
-                .map_err(|e| node_fs_error(e, "open", path))?)
+                .map_err(|e| node_fs_error(e, "open", path))?;
+            Ok(buffer)
         })
     }
     fn access<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, ()> {
         Box::pin(async move {
             reject_dataless(path).await?;
-            tokio::fs::File::open(path)
+            maho_machine_ops::open_tool_file(path, maho_machine_ops::ToolFileOpen::read())
                 .await
-                .map_err(|e| node_fs_error(e, "access", path))?;
+                .map_err(|e| map_open_error(e, "access", path))?;
             Ok(())
         })
     }
@@ -50,9 +77,10 @@ impl ReadOperations for LocalReadOperations {
         Box::pin(async move {
             use tokio::io::AsyncReadExt;
             reject_dataless(path).await?;
-            let mut file = tokio::fs::File::open(path)
-                .await
-                .map_err(|e| node_fs_error(e, "open", path))?;
+            let mut file =
+                maho_machine_ops::open_tool_file(path, maho_machine_ops::ToolFileOpen::read())
+                    .await
+                    .map_err(|e| map_open_error(e, "open", path))?;
             let mut bytes = vec![0; 4100];
             let count = file.read(&mut bytes).await?;
             bytes.truncate(count);
@@ -61,8 +89,14 @@ impl ReadOperations for LocalReadOperations {
     }
     fn read_checked<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, (Option<String>, Vec<u8>)> {
         Box::pin(async move {
+            use tokio::io::AsyncReadExt;
             reject_dataless(path).await?;
-            let buffer = tokio::fs::read(path)
+            let mut file =
+                maho_machine_ops::open_tool_file(path, maho_machine_ops::ToolFileOpen::read())
+                    .await
+                    .map_err(|e| map_open_error(e, "open", path))?;
+            let mut buffer = Vec::new();
+            file.read_to_end(&mut buffer)
                 .await
                 .map_err(|e| node_fs_error(e, "open", path))?;
             let mime = detect_supported_image_mime_type(&buffer[..buffer.len().min(4100)])

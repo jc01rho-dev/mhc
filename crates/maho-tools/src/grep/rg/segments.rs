@@ -196,10 +196,10 @@ pub async fn search_segments(
         let mut batch: BTreeMap<String, FileRows<'_>> = BTreeMap::new();
         if let Some(&first) = searchable.first() {
             matcher_ran = true;
-            let output = run(
-                &segment_flags(&searchable, &request.pattern, walk, matcher),
+            let output = super::pinned_files::search_pinned(
+                &searchable,
+                &segment_flags(&[], &request.pattern, walk, matcher),
                 &first.root.cwd,
-                None,
                 deadline,
                 signal,
             )
