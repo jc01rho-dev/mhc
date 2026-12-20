@@ -7311,7 +7311,10 @@ mod tests {
             "goal-continuation-stopped",
             Some(json!({ "reason": "stopped", "at": 3 })),
         );
-        assert!(manager.mirror_trimmed, "compaction trims the resident mirror");
+        assert!(
+            manager.mirror_trimmed,
+            "compaction trims the resident mirror"
+        );
         // The reference: filter `branch(None)` after the start id, `None` when it is not on it.
         let expected = |after: &str| -> Option<Vec<Value>> {
             let branch = manager.branch(None);
