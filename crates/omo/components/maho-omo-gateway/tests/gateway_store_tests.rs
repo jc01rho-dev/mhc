@@ -695,3 +695,92 @@ fn a_state_filtered_list_returns_only_matching_rows_in_seq_order_using_the_targe
         ]
     );
 }
+
+#[test]
+fn reconcile_keeps_queued_markers_unlinks_orphans_and_skips_redundant_turn_epoch_writes() {
+    // Upstream: store.test.ts "reconcile fast paths" — "#given queued deliveries and inbox markers #when reconcile
+    // runs with unchanged turn_epoch and an orphan marker #then it keeps queued markers, unlinks orphan markers, and
+    // skips redundant turn-epoch writes". The fork's ReconcileOutcome intentionally omits turn_epoch_issued/reserved_through
+    // (types.rs), so the upstream `first.turn_epoch_issued === 2` / second-read floor assertions have no outcome field to
+    // check; the writes-delta-0 regression guard below covers the same skip.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = open(&dir);
+
+    let sent = store
+        .enqueue(&send("keep-my-marker", 1_000))
+        .expect("enqueue");
+    let delivery_id = match sent {
+        EnqueueOutcome::Inserted { row, .. } => row.delivery_id,
+        other => panic!("expected an inserted delivery, got {other:?}"),
+    };
+
+    let inbox = gateway_inbox_directory(dir.path(), "lead");
+    std::fs::write(inbox.join("orphan-marker-id"), []).expect("write orphan marker");
+
+    let me = store.identity().expect("identity");
+    let ledger = AdmissionLedger {
+        pending: vec![],
+        emitted: vec![],
+    };
+    let first = store
+        .reconcile(&ReconcileRequest {
+            now: 1_000,
+            target_durable_id: "lead".into(),
+            self_identity: me.clone(),
+            ledger: AdmissionLedger {
+                pending: ledger.pending.clone(),
+                emitted: ledger.emitted.clone(),
+            },
+            session_path: None,
+            turn_epoch: Some(2),
+        })
+        .expect("first reconcile");
+    assert_eq!(
+        first
+            .queued
+            .iter()
+            .map(|row| row.delivery_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![delivery_id.as_str()]
+    );
+    let mut names: Vec<String> = std::fs::read_dir(&inbox)
+        .expect("read inbox")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec![delivery_id.clone()]);
+
+    let writes_before = store.stats().writes;
+    let second = store
+        .reconcile(&ReconcileRequest {
+            now: 1_001,
+            target_durable_id: "lead".into(),
+            self_identity: me,
+            ledger,
+            session_path: None,
+            turn_epoch: Some(2),
+        })
+        .expect("second reconcile");
+    let writes_after = store.stats().writes;
+    assert_eq!(
+        second
+            .queued
+            .iter()
+            .map(|row| row.delivery_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![delivery_id.as_str()]
+    );
+    assert_eq!(
+        writes_after - writes_before,
+        0,
+        "an unchanged turn epoch must not rewrite session_meta"
+    );
+    let mut names: Vec<String> = std::fs::read_dir(&inbox)
+        .expect("read inbox")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec![delivery_id]);
+}

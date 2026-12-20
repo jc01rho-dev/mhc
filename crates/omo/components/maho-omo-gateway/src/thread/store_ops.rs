@@ -9,7 +9,7 @@
 //! fully published or fully rolled back.
 
 pub type AfterCommitCallback = Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -1667,12 +1667,13 @@ pub fn reconcile(
         let emitted: Vec<&String> = request.ledger.emitted.iter().collect();
         let mut transitions = Vec::new();
         let mut dual = Vec::new();
-        for row in select_rows(
+        let open_rows = select_rows(
             ctx,
             &format!("target_durable_id = ? AND state IN {OPEN_STATES}"),
             &[v_str(target)],
             Some("seq"),
-        )? {
+        )?;
+        for row in &open_rows {
             let to;
             if row.state == DeliveryState::Queued {
                 // A row taken in from another device that the session's ledger already wrote under its ledger key
@@ -1739,32 +1740,54 @@ pub fn reconcile(
                 to,
             });
         }
-        for name in marker_names(ctx, target) {
-            let state = ctx
-                .one(
-                    "SELECT state FROM deliveries WHERE delivery_id = ?",
-                    &[v_str(&name)],
-                )?
-                .map(|row| row_str(&row, "state"));
-            if state.as_deref() != Some("queued") {
-                unlink_marker(ctx, target, &name);
+        // When no row transitioned, the open-state read already holds every queued row in seq order: reuse it
+        // instead of running a second full select plus JSON parse. A transition may have changed states, so only
+        // then read queued rows fresh.
+        let queued: Vec<DeliveryRow> = if transitions.is_empty() {
+            open_rows
+                .iter()
+                .filter(|row| row.state == DeliveryState::Queued)
+                .cloned()
+                .collect()
+        } else {
+            select_rows(
+                ctx,
+                "target_durable_id = ? AND state = 'queued'",
+                &[v_str(target)],
+                Some("seq"),
+            )?
+        };
+        let markers = marker_names(ctx, target);
+        if !markers.is_empty() {
+            // A marker whose delivery is queued is the common case: test against the in-memory id set and only
+            // fall back to a per-marker state query for stale or orphan marker files.
+            let queued_ids: HashSet<&str> =
+                queued.iter().map(|row| row.delivery_id.as_str()).collect();
+            for name in markers {
+                if queued_ids.contains(name.as_str()) {
+                    continue;
+                }
+                let state = ctx
+                    .one(
+                        "SELECT state FROM deliveries WHERE delivery_id = ?",
+                        &[v_str(&name)],
+                    )?
+                    .map(|row| row_str(&row, "state"));
+                if state.as_deref() != Some("queued") {
+                    unlink_marker(ctx, target, &name);
+                }
             }
         }
-        // The session's current turn id is recorded as issued, so no reservation names it (#15871).
-        if let Some(issued) = request.turn_epoch
-            && issued > 0
-        {
+        // The session's current turn id is recorded as issued, so no reservation names it (#15871). The upsert
+        // already no-ops when the id does not rise, but the floor read skips the write entirely on an unchanged
+        // reconcile pass.
+        let issued = request.turn_epoch.unwrap_or(0);
+        if issued > crate::thread::turn_reservation::turn_epoch_issued(ctx, target)? {
             ctx.run(
                 crate::thread::turn_reservation::NOTE_TURN_ISSUED_SQL,
                 &[v_str(target), v_str(target), v_i64(issued)],
             )?;
         }
-        let queued = select_rows(
-            ctx,
-            "target_durable_id = ? AND state = 'queued'",
-            &[v_str(target)],
-            Some("seq"),
-        )?;
         Ok(ReconcileOutcome {
             queued,
             transitions,
