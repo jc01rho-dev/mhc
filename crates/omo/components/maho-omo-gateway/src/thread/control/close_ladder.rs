@@ -579,7 +579,6 @@ mod tests {
 
     use futures::executor::block_on;
 
-    use super::super::port::ControlError;
     use super::*;
 
     /// An engine that answers each record with the next scripted answer and keeps every record it was sent.

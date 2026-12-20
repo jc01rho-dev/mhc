@@ -40,6 +40,8 @@ const IDENTIFIERS: &[&str] = &[
     "repository",
     "base",
     "branch",
+    "dropped_deliveries",
+    "detached_children",
 ];
 
 /// The stored key: the scope's hash, so a lookup and the stored value agree and the key itself never lands on disk.
@@ -219,10 +221,20 @@ fn encode_object(object: &Map<String, Value>, leaves: &[(String, String)]) -> Op
             out.insert(key.clone(), Value::Object(record));
             continue;
         }
-        let encoded = if IDENTIFIERS.contains(&key.as_str())
-            && let Value::String(text) = item
-        {
-            Some(identifier(leaves, text))
+        let encoded = if IDENTIFIERS.contains(&key.as_str()) {
+            match item {
+                Value::String(text) => Some(identifier(leaves, text)),
+                Value::Array(items) => Some(Value::Array(
+                    items
+                        .iter()
+                        .filter_map(|entry| match entry {
+                            Value::String(text) => Some(identifier(leaves, text)),
+                            other => encode_value(other, leaves),
+                        })
+                        .collect(),
+                )),
+                _ => encode_value(item, leaves),
+            }
         } else {
             encode_value(item, leaves)
         };
