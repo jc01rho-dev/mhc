@@ -35,6 +35,56 @@ const VIEWPORT_RENDER_OVERSCAN: usize = 16;
 const MAX_SCROLL_DIFF_ROWS: usize = 4;
 const SEGMENT_RESET: &str = "\x1b[0m\x1b]8;;\x07";
 
+/// Whether `text` holds only printable characters and complete SGR sequences: no other escape, no
+/// C1 control.
+fn is_sgr_only(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if (0x80..=0x9f).contains(&byte) {
+            return false;
+        }
+        if byte != 0x1b {
+            index += 1;
+            continue;
+        }
+        if bytes.get(index + 1) != Some(&b'[') {
+            return false;
+        }
+        let mut end = index + 2;
+        while end < bytes.len() && (0x30..=0x3b).contains(&bytes[end]) {
+            end += 1;
+        }
+        if bytes.get(end) != Some(&b'm') {
+            return false;
+        }
+        index = end + 1;
+    }
+    true
+}
+
+/// senpi `rowFromDefaultState`: a row as written from the default terminal state. The segment
+/// reset that ends a normalized row is dropped where it cannot change that state.
+pub fn row_from_default_state(line: &str) -> String {
+    let Some(body) = line.strip_suffix(SEGMENT_RESET) else {
+        return line.to_string();
+    };
+    if !is_sgr_only(body) {
+        return line.to_string();
+    }
+    if !body.contains("\x1b") || body.ends_with("\x1b[0m") || body.ends_with("\x1b[m") {
+        return body.to_string();
+    }
+    format!("{body}\x1b[0m")
+}
+
+/// senpi `leavesDefaultState`: whether the terminal is in the default state after `line` is written.
+pub fn leaves_default_state(line: &str, started_in_default_state: bool) -> bool {
+    line.ends_with(SEGMENT_RESET)
+        || (started_in_default_state && !line.contains('\x1b') && is_sgr_only(line))
+}
+
 /// Byte estimate for one committed frame line, matching senpi's `8 + line.length * 2` (UTF-16).
 pub fn frame_line_bytes(line: &str) -> usize {
     8 + line.encode_utf16().count() * 2

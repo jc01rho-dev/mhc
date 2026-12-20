@@ -316,6 +316,9 @@ pub struct TuiAltScreen {
     previous_screen: Vec<String>,
     previous_screen_width: usize,
     previous_screen_height: usize,
+    /// Cursor position sequence and visibility the last written frame left the terminal in.
+    cursor_position: Option<String>,
+    cursor_visible: Option<bool>,
     last_document: Vec<String>,
     full_redraw_count: u64,
     image_protocol: ImageProtocol,
@@ -411,6 +414,8 @@ impl TuiAltScreen {
             previous_screen: Vec::new(),
             previous_screen_width: 0,
             previous_screen_height: 0,
+            cursor_position: None,
+            cursor_visible: None,
             last_document: Vec::new(),
             full_redraw_count: 0,
             image_protocol: ImageProtocol::None,
@@ -675,7 +680,7 @@ impl TuiAltScreen {
                 (screen.clone(), String::new())
             };
 
-        let mut buffer = String::from(BEGIN_SYNCHRONIZED_OUTPUT);
+        let mut buffer = String::new();
         if full_redraw {
             self.full_redraw_count += 1;
             let clear_images =
@@ -695,6 +700,10 @@ impl TuiAltScreen {
         }
         buffer.push_str(&evicted_image_deletion);
 
+        // The first written row starts from whatever state the terminal is in and keeps its whole
+        // segment reset; a later row starts from the default state its predecessor left, so it
+        // drops the part of the reset that changes nothing.
+        let mut default_state = false;
         for row in 0..height {
             let line = screen.get(row).map(String::as_str).unwrap_or("");
             let previous = self
@@ -706,23 +715,44 @@ impl TuiAltScreen {
                 continue;
             }
             let painted = prepared_lines.get(row).map(String::as_str).unwrap_or("");
-            buffer.push_str(&format!("\x1b[{};1H\x1b[2K{painted}", row + 1));
+            let row_text = if default_state {
+                crate::tui::row_from_default_state(painted)
+            } else {
+                painted.to_string()
+            };
+            buffer.push_str(&format!("\x1b[{};1H\x1b[2K{row_text}", row + 1));
+            default_state = crate::tui::leaves_default_state(painted, default_state);
         }
 
+        // Anything written above moved the cursor; with nothing written it is still where the last
+        // frame put it.
+        let wrote_cells = !buffer.is_empty();
         if let Some((row, col)) = cursor_pos {
-            buffer.push_str(&format!("\x1b[{};{}H", row + 1, col.min(width) + 1));
-            buffer.push_str(if self.base.get_show_hardware_cursor() {
+            let position = format!("\x1b[{};{}H", row + 1, col.min(width) + 1);
+            if wrote_cells || self.cursor_position.as_deref() != Some(position.as_str()) {
+                buffer.push_str(&position);
+            }
+            self.cursor_position = Some(position);
+        } else if wrote_cells {
+            self.cursor_position = None;
+        }
+        let cursor_visible = cursor_pos.is_some() && self.base.get_show_hardware_cursor();
+        if self.cursor_visible != Some(cursor_visible) {
+            buffer.push_str(if cursor_visible {
                 "\x1b[?25h"
             } else {
                 "\x1b[?25l"
             });
-        } else {
-            buffer.push_str("\x1b[?25l");
+            self.cursor_visible = Some(cursor_visible);
         }
-        let reports = self.base.frame_reports(&buffer);
-        buffer.push_str(&reports);
-        buffer.push_str(END_SYNCHRONIZED_OUTPUT);
-        terminal.write(&buffer);
+        // A frame that changes no cell, cursor position or visibility writes nothing: terminals
+        // present every synchronized update, even an empty one.
+        if !buffer.is_empty() {
+            let reports = self.base.frame_reports(&buffer);
+            buffer.push_str(&reports);
+            buffer.push_str(END_SYNCHRONIZED_OUTPUT);
+            terminal.write(&format!("{BEGIN_SYNCHRONIZED_OUTPUT}{buffer}"));
+        }
 
         self.previous_screen = screen;
         self.previous_screen_width = width;
@@ -944,6 +974,8 @@ impl TuiAltScreen {
         self.previous_screen_width = 0;
         self.previous_screen_height = 0;
         self.current_layout = None;
+        self.cursor_position = None;
+        self.cursor_visible = None;
     }
 
     fn delete_alt_screen_kitty_images(&self) -> String {

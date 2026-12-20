@@ -12,6 +12,18 @@ pub struct Text {
     cached_text: Option<String>,
     cached_width: Option<usize>,
     cached_lines: Option<Vec<String>>,
+    wrap_state: Option<WrapState>,
+}
+
+/// The last wrap, so a text that grew only on its last line rewraps just that line.
+struct WrapState {
+    text: String,
+    width: usize,
+    wrapped: Vec<String>,
+    /// Where the last source line starts; 0 when there is one line or the prefix holds ANSI codes.
+    last_line_start: usize,
+    /// Wrapped rows the source lines before the last one produced.
+    rows_before: usize,
 }
 
 impl Text {
@@ -28,6 +40,7 @@ impl Text {
             cached_text: None,
             cached_width: None,
             cached_lines: None,
+            wrap_state: None,
         }
     }
 
@@ -43,6 +56,7 @@ impl Text {
         self.cached_text = None;
         self.cached_width = None;
         self.cached_lines = None;
+        self.wrap_state = None;
     }
 }
 
@@ -51,6 +65,7 @@ impl Component for Text {
         self.cached_text = None;
         self.cached_width = None;
         self.cached_lines = None;
+        self.wrap_state = None;
     }
 
     fn render(&mut self, width: usize) -> Vec<String> {
@@ -73,7 +88,32 @@ impl Component for Text {
         let padding_x = self.padding_x.min(width.saturating_sub(1) / 2);
         let content_width = (width.saturating_sub(padding_x * 2)).max(1);
 
-        let wrapped_lines = wrap_text_with_ansi(&normalized_text, content_width);
+        // PERF-DIVERGENCE(senpi text.ts): upstream reuses the unchanged lines before the last one
+        // through `splitLinesWithAnsi` and its last-line wrap state; this port reuses the rows
+        // before the last source line when the prefix holds no ANSI codes and wraps the rest.
+        let reused = self.wrap_state.as_ref().and_then(|previous| {
+            if previous.width != width || previous.last_line_start == 0 {
+                return None;
+            }
+            let start = previous.last_line_start;
+            if self.text.len() < start
+                || self.text.as_bytes()[..start] != previous.text.as_bytes()[..start]
+                || previous.text[..start].contains('\x1b')
+            {
+                return None;
+            }
+            Some((
+                previous.wrapped[..previous.rows_before].to_vec(),
+                self.text[start..].replace('\t', "   "),
+            ))
+        });
+        let wrapped_lines = match reused {
+            Some((mut prefix, rest)) => {
+                prefix.extend(wrap_text_with_ansi(&rest, content_width));
+                prefix
+            }
+            None => wrap_text_with_ansi(&normalized_text, content_width),
+        };
 
         let left_margin = " ".repeat(padding_x);
         let right_margin = " ".repeat(padding_x);
@@ -109,6 +149,19 @@ impl Component for Text {
         self.cached_text = Some(self.text.clone());
         self.cached_width = Some(width);
         self.cached_lines = Some(result.clone());
+        let last_line_start = self.text.rfind('\n').map_or(0, |index| index + 1);
+        self.wrap_state = (last_line_start > 0 && !self.text[..last_line_start].contains('\x1b'))
+            .then(|| {
+                let prefix = &self.text[..last_line_start - 1];
+                WrapState {
+                    text: self.text.clone(),
+                    width,
+                    wrapped: wrapped_lines.clone(),
+                    last_line_start,
+                    rows_before: wrap_text_with_ansi(&prefix.replace('\t', "   "), content_width)
+                        .len(),
+                }
+            });
 
         if result.is_empty() {
             vec![String::new()]

@@ -9,7 +9,9 @@ use maho_tui::process_env::with_overrides;
 use maho_tui::program_status::{ProgramStatus, ProgramStatusState, encode_program_status};
 use maho_tui::terminal::{InputHandler, ResizeHandler, Terminal, TerminalError};
 use maho_tui::terminal_colors::{RgbColor, TerminalColorScheme};
-use maho_tui::tui::{Component, TuiBase, frame_line_bytes};
+use maho_tui::tui::{
+    Component, TuiBase, frame_line_bytes, leaves_default_state, row_from_default_state,
+};
 use maho_tui::tui_alt_screen::TuiAltScreen;
 
 #[derive(Default)]
@@ -393,4 +395,28 @@ fn take_program_status_from_keeps_the_report_without_rewriting_it() {
     // The previous renderer gave its record away, so setting the same status there writes again.
     previous.set_program_status(Some(&working), Some("omo"), &mut previous_terminal);
     assert_eq!(previous_terminal.out, working_sequence);
+}
+
+#[test]
+fn row_from_default_state_drops_only_a_reset_that_changes_nothing() {
+    let reset = "\x1b[0m\x1b]8;;\x07";
+    assert_eq!(
+        row_from_default_state(&format!("plain text{reset}")),
+        "plain text"
+    );
+    assert_eq!(
+        row_from_default_state(&format!("\x1b[31mred{reset}")),
+        "\x1b[31mred\x1b[0m"
+    );
+    assert_eq!(
+        row_from_default_state(&format!("\x1b[31mred\x1b[0m{reset}")),
+        "\x1b[31mred\x1b[0m"
+    );
+    // A hyperlink or another escape keeps the whole segment reset.
+    let linked = format!("\x1b]8;;https://example.com\x07link\x1b]8;;\x07{reset}");
+    assert_eq!(row_from_default_state(&linked), linked);
+    assert!(leaves_default_state(&format!("plain{reset}"), false));
+    assert!(leaves_default_state("plain", true));
+    assert!(!leaves_default_state("plain", false));
+    assert!(!leaves_default_state("\x1b[31mred", true));
 }
