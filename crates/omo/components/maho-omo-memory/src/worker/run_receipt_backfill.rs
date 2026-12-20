@@ -40,13 +40,24 @@ pub fn backfill_run_receipt_sync(
 }
 
 fn terminal_receipt(run_dir: &Path) -> Option<MemoryReceiptInput> {
-    let ledger = read_ledger(run_dir);
+    let (ledger, ledger_settled) = match read_ledger(run_dir) {
+        Some((ledger, settled)) => (Some(ledger), settled),
+        None => (None, false),
+    };
     let final_path = run_dir.join("final.json");
     if final_path.exists() {
         let final_val = read_sentinel(&final_path)?;
         let outcome_str = final_val.get("outcome")?.as_str()?;
         let outcome = parse_outcome(outcome_str)?;
         let ledger = ledger?;
+        // A settled ledger is itself evidence. An unfinished one cannot supply a legacy final's
+        // missing generation when the final predates the attempt (omo #16844).
+        if !ledger_settled
+            && !final_val.get("generation").is_some_and(|v| v.is_string())
+            && final_predates_attempt(&final_val, &ledger.started_at)
+        {
+            return None;
+        }
         let settled =
             if let Some(generation_str) = final_val.get("generation").and_then(|v| v.as_str()) {
                 RunReceiptLedger {
@@ -130,7 +141,18 @@ fn sentinel_ledger(sentinel: &serde_json::Value) -> Option<RunReceiptLedger> {
     })
 }
 
-fn read_ledger(run_dir: &Path) -> Option<RunReceiptLedger> {
+/// The final's `finishedAt` is earlier than the ledger's `startedAt`; anything unparseable is not.
+fn final_predates_attempt(final_val: &serde_json::Value, started_at: &str) -> bool {
+    let finished = final_val
+        .get("finishedAt")
+        .and_then(|v| v.as_str())
+        .and_then(memory_core::support::time::parse_rfc3339);
+    let started = memory_core::support::time::parse_rfc3339(started_at);
+    matches!((finished, started), (Some(finished), Some(started)) if finished < started)
+}
+
+/// The receipt ledger plus whether the run's finalization already reached `settled`.
+fn read_ledger(run_dir: &Path) -> Option<(RunReceiptLedger, bool)> {
     let path = run_dir.join("ledger.json");
     if !path.exists() {
         return None;
@@ -138,13 +160,17 @@ fn read_ledger(run_dir: &Path) -> Option<RunReceiptLedger> {
     let val: serde_json::Value = read_run_json(&path).ok()?;
     let ledger = parse_reservation_run_ledger(val).ok()?;
     let v = ledger.value();
-    Some(RunReceiptLedger {
-        kind: v.get("kind")?.as_str()?.to_string(),
-        run_id: v.get("runId")?.as_str()?.to_string(),
-        trigger: v.get("trigger")?.as_str()?.to_string(),
-        origin: v.get("origin").and_then(|x| x.as_str()).map(str::to_string),
-        started_at: v.get("startedAt")?.as_str()?.to_string(),
-    })
+    let settled = v.get("finalizePhase").and_then(|x| x.as_str()) == Some("settled");
+    Some((
+        RunReceiptLedger {
+            kind: v.get("kind")?.as_str()?.to_string(),
+            run_id: v.get("runId")?.as_str()?.to_string(),
+            trigger: v.get("trigger")?.as_str()?.to_string(),
+            origin: v.get("origin").and_then(|x| x.as_str()).map(str::to_string),
+            started_at: v.get("startedAt")?.as_str()?.to_string(),
+        },
+        settled,
+    ))
 }
 
 fn read_sentinel(path: &Path) -> Option<serde_json::Value> {
