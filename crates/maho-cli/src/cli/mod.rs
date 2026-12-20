@@ -40,6 +40,8 @@ pub mod first_run;
 #[cfg(not(feature = "omo"))]
 pub mod git_tools;
 pub mod global_default_shims;
+pub mod google_per_user_quota;
+pub mod google_per_user_quota_store;
 pub mod gpt_account_host;
 pub mod grok_neo_gate;
 pub mod held_session_attach;
