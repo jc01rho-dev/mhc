@@ -9771,6 +9771,99 @@ async fn a_reload_from_a_settled_handler_keeps_later_observers_live() {
         .expect("delivery signal");
 }
 
+#[tokio::test]
+async fn settled_reload_veto_keeps_observers_and_the_next_prompt_live_after_provider_error() {
+    use maho_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
+
+    let failed = faux_assistant_message(
+        "",
+        FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("request refused".into()),
+            ..Default::default()
+        },
+    );
+    let session = retry_session(
+        vec![
+            failed,
+            faux_assistant_message("second reply", Default::default()),
+        ],
+        0,
+    );
+    let decision = Arc::new(Mutex::new(None));
+    let called = Arc::new(AtomicBool::new(false));
+    let observed = Arc::new(AtomicU64::new(0));
+    let (settled_tx, mut settled_rx) = tokio::sync::mpsc::unbounded_channel();
+    let reload_session = session.clone();
+    let saved_decision = Arc::clone(&decision);
+    let reload_called = Arc::clone(&called);
+    let observer_count = Arc::clone(&observed);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:settled-reload-prompt>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::AgentSettled,
+        vec![
+            Arc::new(move |_, _| {
+                let session = reload_session.clone();
+                let decision = Arc::clone(&saved_decision);
+                let called = Arc::clone(&reload_called);
+                Box::pin(async move {
+                    if !called.swap(true, Ordering::SeqCst) {
+                        let result = session.reload().await.expect("reload");
+                        *lock(&decision) = Some(result);
+                    }
+                    Ok(maho_ext_api::EventResult::None)
+                })
+            }),
+            Arc::new(move |_, _| {
+                observer_count.fetch_add(1, Ordering::SeqCst);
+                let _ = settled_tx.send(());
+                Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+            }),
+        ],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+
+    for text in ["first", "second"] {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            session.prompt(text, PromptOptions::default()),
+        )
+        .await
+        .expect("bounded prompt")
+        .expect("prompt");
+        tokio::time::timeout(std::time::Duration::from_secs(10), settled_rx.recv())
+            .await
+            .expect("bounded settled observer")
+            .expect("settled observer");
+        tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_for_idle())
+            .await
+            .expect("bounded idle");
+    }
+
+    assert_eq!(observed.load(Ordering::SeqCst), 2);
+    assert!(lock(&decision).as_ref().is_some_and(|v| v.cancelled));
+    assert_eq!(
+        session
+            .messages()
+            .iter()
+            .rev()
+            .find_map(AgentMessage::as_assistant)
+            .map(assistant_text),
+        Some("second reply".to_owned())
+    );
+}
+
 /// A `turn_start` handler that tells `started` when it begins and never settles.
 fn held_turn_start_extension(
     session: &AgentSession,
