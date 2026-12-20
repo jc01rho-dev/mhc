@@ -251,7 +251,8 @@ fn strips_a_prefixed_tool_result_image_data_url_before_serializing() {
 
     let urls: Vec<&str> = converted
         .iter()
-        .flat_map(|message| message.get("content").and_then(Value::as_array))
+        .filter_map(|message| message.get("content").and_then(Value::as_array))
+        .flatten()
         .filter(|part| part.get("type").and_then(Value::as_str) == Some("image_url"))
         .filter_map(|part| {
             part.get("image_url")

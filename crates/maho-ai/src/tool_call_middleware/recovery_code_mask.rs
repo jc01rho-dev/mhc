@@ -237,10 +237,11 @@ impl RecoveryCodeMask {
         );
         if closes {
             self.state = MaskState::Plain;
-        } else if character != ' ' && character != '\t' {
-            if let MaskState::Fenced { closing_line, .. } = &mut self.state {
-                *closing_line = false;
-            }
+        } else if character != ' '
+            && character != '\t'
+            && let MaskState::Fenced { closing_line, .. } = &mut self.state
+        {
+            *closing_line = false;
         }
         self.update_line_position(character);
     }

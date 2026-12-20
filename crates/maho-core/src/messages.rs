@@ -671,8 +671,8 @@ mod tests {
             summary.clone(),
             json!({ "role": "user", "content": leak, "timestamp": 1 }),
         ]);
-        let resumed_json = serde_json::to_string(&resumed).expect("resumed JSON");
-        assert!(!resumed_json.contains("[Tool Call:"));
+        let resumed_summary = serde_json::to_string(&resumed[0]).expect("resumed summary JSON");
+        assert!(!resumed_summary.contains("[Tool Call:"));
         assert_eq!(resumed[1]["content"], json!(leak));
         assert!(
             summary["summary"]
