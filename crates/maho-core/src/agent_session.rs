@@ -19534,29 +19534,40 @@ impl AgentSession {
     /// session rebuild) pass `after_run = false`: a rebuild may run inside a run.
     ///
     /// The copy is tokenized into a private staging store, and its strings reach the session's
-    /// store and blob directory under the session manager lock, only while the session that was
-    /// read is still the open one. Run on the blocking pool, the walk can overlap a dispose or a
-    /// session switch, which clear that store and remove its directory; writing into either
-    /// afterwards would leave another session's strings behind. Inline, the checks always pass.
+    /// store under the session manager lock, only while the session that was read is still the
+    /// open one. Run on the blocking pool, the walk can overlap a dispose or a session switch,
+    /// which clear that store and remove its directory; writing into either afterwards would leave
+    /// another session's strings behind. Inline, the checks always pass.
+    ///
+    /// Both spills write their blob files after the manager lock is released, under a
+    /// `SpillTicket` taken while it was held: a clear or a blob directory release since then (a
+    /// dispose, `/new`, `/resume`, a fork) makes the ticket stale and the spill writes nothing,
+    /// and one that comes in during the writes waits for them. Until its blob is written a string
+    /// stays resident, so a reader taking the manager lock meanwhile still resolves its token.
+    // PERF-DIVERGENCE(senpi agent-session.ts _emitAgentIdleAfterDeferredTurns): upstream parks,
+    // tokenizes and writes the blobs in one synchronous step; the port writes the blobs outside
+    // the session manager lock the UI reads every frame.
     fn prepare_idle_release(
         &self,
         start: &IdleReleaseStart,
         after_run: bool,
     ) -> Option<IdleRelease> {
-        let spilled = {
+        let (store, ticket) = {
             // The lock order of `park_idle_child_memory`: the park generation, then the manager.
             let generation = lock(&self.idle_park_generation);
             self.with_session_manager_mut(|manager| {
                 if !self.idle_release_open(manager, *generation, start, after_run) {
-                    return false;
+                    return None;
                 }
-                let _ = manager.park_idle_memory();
-                let store = manager.resident_store();
-                store.spill_resident();
-                store.stats().evicted_count > 0
+                let _ = manager.park_idle_memory_unspilled();
+                let store = manager.resident_store().clone();
+                let ticket = store.spill_ticket();
+                Some((store, ticket))
             })
-        };
-        if !spilled {
+        }?;
+        // A stale ticket means the session was disposed or switched: the inline release would have
+        // found that at its install check and released nothing.
+        if !store.spill_resident_with_ticket(&ticket) || store.stats().evicted_count == 0 {
             return None;
         }
         let (revision, snapshot) = self
@@ -19578,20 +19589,22 @@ impl AgentSession {
             hook();
         }
         // The same checks as the park: a run or park since then discards this copy at the commit,
-        // so its strings must not be spilled under the lock the UI reads.
-        let installed = {
+        // so its strings must not reach the session's store; the spill runs after the lock.
+        let ticket = {
             let generation = lock(&self.idle_park_generation);
             self.with_session_manager(|manager| {
-                let open = self.idle_release_open(manager, *generation, start, after_run);
-                if open {
-                    manager.resident_store().absorb(&staging);
-                    manager.resident_store().spill_resident();
+                if !self.idle_release_open(manager, *generation, start, after_run) {
+                    return None;
                 }
-                open
+                manager.resident_store().absorb(&staging);
+                Some(manager.resident_store().spill_ticket())
             })
-        };
+        }?;
+        // Stale only if a dispose or switch came in since the absorb; the tokenized copy is still
+        // returned then, as the inline release returned it after spilling under the lock.
+        let _ = store.spill_resident_with_ticket(&ticket);
         let fingerprint_after = message_fingerprint(messages.last());
-        installed.then_some(IdleRelease {
+        Some(IdleRelease {
             revision,
             messages,
             fingerprint_before,
