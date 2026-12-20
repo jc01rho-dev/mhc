@@ -14,8 +14,9 @@ use crate::runner::{CancelToken, TaskRunner};
 use crate::settings::{Lineage, TASK_ID_ENV, TaskSettings, can_spawn_at_depth};
 use crate::summary::status_line;
 use maho_ext_api::{
-    CustomMessage, DeliverAs, Extension, ExtensionApi, NotificationType, SendMessageOptions,
-    ToolCall, ToolContent, ToolContext, ToolDefinition, ToolError, ToolResult,
+    CustomMessage, DeliverAs, Extension, ExtensionApi, ExtensionRuntime, FlagValue,
+    NotificationType, SendMessageOptions, ToolCall, ToolContent, ToolContext, ToolDefinition,
+    ToolError, ToolResult,
 };
 use maho_lsp::hooks::HookChain;
 use serde_json::{Value, json};
@@ -147,6 +148,7 @@ impl TaskScope {
             available: OnceLock::new(),
             sender: None,
             steer,
+            runtime: None,
         });
         Self {
             shared,
@@ -310,6 +312,9 @@ struct Shared {
     sender: Option<Arc<ExtensionApi>>,
     /// Steering channel into running children (task-control.md §1.1).
     steer: Option<Arc<dyn SteerChannel>>,
+    /// The session's extension runtime: its flags give the permission mode of the children it
+    /// starts. `None` outside a live session (embedding, tests).
+    runtime: Option<ExtensionRuntime>,
 }
 
 impl Shared {
@@ -372,6 +377,9 @@ impl Shared {
             }))
         };
         manager.set_steer_channel(self.steer.clone());
+        if let Some(runtime) = &self.runtime {
+            manager.set_permission_source(session_id, permission_source(runtime.clone()));
+        }
         if let Some(sender) = &self.sender {
             crate::transport::bind_settled_batcher(
                 &manager,
@@ -382,6 +390,37 @@ impl Shared {
         }
         manager
     }
+}
+
+/// The permission system's flags (`maho-ext-permission-system`), passed on to every child.
+const PERMISSION_PRESET_FLAG: &str = "permission-preset";
+const PERMISSION_RULES_FLAG: &str = "permission";
+
+/// The session's permission mode for its children, read live so a run that starts later (queued,
+/// resumed) gets the mode the session has then. Once the session's runtime is gone, the last mode
+/// read while it was active is kept rather than none.
+fn permission_source(runtime: ExtensionRuntime) -> crate::manager::PermissionSource {
+    let read = move || {
+        let text = |name| match runtime.get_flag(name) {
+            Some(FlagValue::String(value)) if !value.trim().is_empty() => Some(value),
+            _ => None,
+        };
+        runtime
+            .assert_active()
+            .is_ok()
+            .then(|| crate::runner::ChildPermissions {
+                preset: text(PERMISSION_PRESET_FLAG),
+                rules: text(PERMISSION_RULES_FLAG),
+            })
+    };
+    let last = Mutex::new(read().unwrap_or_default());
+    Arc::new(move || {
+        let mut last = lock(&last);
+        if let Some(current) = read() {
+            *last = current;
+        }
+        last.clone()
+    })
 }
 
 fn text_result(text: String, details: Value) -> ToolResult {
@@ -795,6 +834,7 @@ impl TaskExtension {
                 api.events.clone(),
                 api.runtime.clone(),
             ))),
+            runtime: Some(api.runtime.clone()),
         }))
     }
 
@@ -1260,3 +1300,7 @@ mod tests {
         assert!(!starts_project_agent(&scope));
     }
 }
+
+#[cfg(test)]
+#[path = "extension_child_tests.rs"]
+mod child_tests;
