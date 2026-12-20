@@ -602,6 +602,7 @@ pub async fn move_session(agent_dir: &str, hosted: &[HostedOpenSession], command
                 })
                 .await
                 .map(wire)
+                .map_err(MoveError::from)
             }
             "identity" => {
                 let repo = if let Some(cwd) = command.get("cwd").and_then(Value::as_str) {
@@ -634,7 +635,7 @@ pub async fn move_session(agent_dir: &str, hosted: &[HostedOpenSession], command
                 .decline(id, DeclineReason::Cancelled)
                 .await
                 .map(wire)
-                .map_err(|error| error.to_string()),
+                .map_err(|error| MoveError::from(error.to_string())),
             "status" => {
                 let asked_buf: Option<(PathBuf, StatusFileKind)> = if let Some(sp) =
                     command.get("sessionPath").and_then(Value::as_str)
@@ -868,7 +869,8 @@ pub async fn move_session(agent_dir: &str, hosted: &[HostedOpenSession], command
                     return Err(format!(
                         "{}: There is no session file at that path: the file is missing or has no session header.",
                         crate::session_move_wire::RPC_ERROR_NOT_A_SESSION_FILE
-                    ));
+                    )
+                    .into());
                 }
                 let (ownership, sealed_for_move) =
                     match session_ownership(&entries) {

@@ -2334,7 +2334,12 @@ impl HostCore {
                     let path = row["sessionPath"].as_str()?.to_owned();
                     let session_id = row["sessionId"].as_str()?.to_owned();
                     let attachments = row["attachments"].as_i64().unwrap_or(0).max(0) as u64;
-                    let other = release.other_attachments(&session_id);
+                    // `SessionReleasePort::other_attachments` is a trait method; the trait is not imported at this
+                    // scope, so name it fully qualified (same form as the `HostUnloadPort` forwarding impl).
+                    let other = crate::session_release::SessionReleasePort::other_attachments(
+                        &release,
+                        &session_id,
+                    );
                     Some(crate::session_move_commands::HostedOpenSession {
                         path,
                         session_id,
