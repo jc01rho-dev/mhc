@@ -54,6 +54,9 @@ pub struct HostProtocolInfo {
     pub install_present: Option<bool>,
     /// The runtime build id this host loaded (`runtimeBuildId` on the wire), when it reports one.
     pub runtime_build_id: Option<String>,
+    /// Supervisor observation only, never permission for another process to stop this host (#8645): present exactly
+    /// when `lifecycle` is `ready` and the supervisor lost its owner and sees no remaining lease or work.
+    pub reclaim_reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,11 +113,19 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
             },
         })
     });
+    let lifecycle = match object.get("lifecycle").and_then(Value::as_str) {
+        Some("ready") => Some(HostLifecycle::Ready),
+        Some("stopping") => Some(HostLifecycle::Stopping),
+        Some("unresponsive") => Some(HostLifecycle::Unresponsive),
+        _ => None,
+    };
     Some(HostProtocolInfo {
-        lifecycle: match object.get("lifecycle").and_then(Value::as_str) {
-            Some("ready") => Some(HostLifecycle::Ready),
-            Some("stopping") => Some(HostLifecycle::Stopping),
-            Some("unresponsive") => Some(HostLifecycle::Unresponsive),
+        lifecycle,
+        reclaim_reason: match (
+            lifecycle,
+            object.get("reclaim_reason").and_then(Value::as_str),
+        ) {
+            (Some(HostLifecycle::Ready), Some("owner_gone")) => Some("owner_gone".to_owned()),
             _ => None,
         },
         protocol_version: object
@@ -281,5 +292,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(malformed.connection_id, None);
+    }
+
+    /// senpi#8645: `reclaim_reason: "owner_gone"` is read only on a ready lifecycle; anything else is dropped.
+    #[test]
+    fn keeps_reclaim_reason_only_on_a_ready_lifecycle() {
+        let ready = parse_host_protocol_info(
+            &json!({"serverVersion":"v","capabilities":[],"lifecycle":"ready","reclaim_reason":"owner_gone"}),
+        )
+        .unwrap();
+        assert_eq!(ready.reclaim_reason.as_deref(), Some("owner_gone"));
+        for lifecycle in ["stopping", "unknown", "unresponsive"] {
+            let other = parse_host_protocol_info(&json!({
+                "serverVersion": "v",
+                "capabilities": [],
+                "lifecycle": lifecycle,
+                "reclaim_reason": "owner_gone"
+            }))
+            .unwrap();
+            assert_eq!(other.reclaim_reason, None, "{lifecycle}");
+        }
+        let other_reason = parse_host_protocol_info(&json!({
+            "serverVersion": "v",
+            "capabilities": [],
+            "lifecycle": "ready",
+            "reclaim_reason": "somebody_else"
+        }))
+        .unwrap();
+        assert_eq!(other_reason.reclaim_reason, None);
     }
 }

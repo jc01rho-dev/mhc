@@ -510,11 +510,19 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     let bound = std::sync::Arc::new(std::sync::Mutex::new(None));
     // senpi `createPublicProxy` admission authority: created before the teardown so every shutdown path stops it
     // first and flushes its pending refusals before the internal directory is removed.
-    let admission = std::sync::Arc::new(crate::host_admission::HostAdmission::new(
+    // senpi `owner.reclaimable(activity)` read by the protocol report (#8645): the owner ticker keeps this flag
+    // current, so a routable host that lost its owner and sees no remaining lease or work names reclaim_reason.
+    let reclaimable_now = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let admission_reclaimable: std::sync::Arc<dyn Fn() -> bool + Send + Sync> = {
+        let reclaimable_now = reclaimable_now.clone();
+        std::sync::Arc::new(move || reclaimable_now.load(std::sync::atomic::Ordering::SeqCst))
+    };
+    let admission = std::sync::Arc::new(crate::host_admission::HostAdmission::with_reclaimable(
         serde_json::json!({"protocolVersion":1,"serverVersion":maho_core::engine_build_identity::engine_build_identity().text,"capabilities":[],"instanceId":instance_id})
             .as_object()
             .cloned()
             .unwrap_or_default(),
+        Some(admission_reclaimable),
     ));
     let mut teardown = GenerationTeardown {
         child,
@@ -1016,8 +1024,12 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
             },
             _changed=shutdown_rx.changed()=>{if let Some(code)=*shutdown_rx.borrow(){signal_code=Some(code);break;}},
             _=owner_ticker.tick(),if owner.is_some()&&!draining=>{
-                if let Some(owner)=owner.as_mut()
-                    && owner.tick(owner_clock_ms()).await{owner_gone=true;break;}
+                if let Some(owner)=owner.as_mut(){
+                    let exit=owner.tick(owner_clock_ms()).await;
+                    // senpi `reclaimable(activity)`: the report names `owner_gone` while the exit grace runs.
+                    reclaimable_now.store(owner.reclaimable(),std::sync::atomic::Ordering::SeqCst);
+                    if exit{owner_gone=true;break;}
+                }
             },
             changed=drain_rx.changed()=>{
                 if changed.is_ok()&&*drain_rx.borrow()&&!draining{
