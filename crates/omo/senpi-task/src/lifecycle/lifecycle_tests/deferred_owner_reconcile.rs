@@ -394,6 +394,11 @@ fn a_deferred_retry_cannot_reclaim_after_dispose() {
 }
 
 #[test]
+fn a_deferred_retry_cannot_reclaim_after_recovery_stops() {
+    deferred_retry_cannot_reclaim_after(&TaskLifecycle::stop_recovery);
+}
+
+#[test]
 fn a_deferred_retry_cannot_reclaim_after_shutdown() {
     deferred_retry_cannot_reclaim_after(&|lifecycle| {
         lifecycle

@@ -58,10 +58,14 @@ fn persistence_failures_return_absent_session_task_and_lifecycle_state() {
     )
     .expect("seed timer");
     let path = directory.path().join(BOULDER_STATE_PATH);
+    let boulder_directory = path.parent().expect("parent").to_path_buf();
     let before = std::fs::read(&path).expect("read");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).expect("readonly");
+    // The write lands in a temp file beside `boulder.json` and is renamed over it, so the
+    // failure has to come from the directory that holds it.
+    std::fs::set_permissions(&boulder_directory, std::fs::Permissions::from_mode(0o555))
+        .expect("readonly directory");
     assert!(
-        std::fs::write(&path, &before).is_err(),
+        std::fs::write(boulder_directory.join("probe"), b"x").is_err(),
         "fixture requires an unprivileged CI user"
     );
     assert_eq!(
@@ -132,10 +136,12 @@ fn persistence_failures_return_absent_session_task_and_lifecycle_state() {
         &read(directory.path())
     ));
     assert_eq!(std::fs::read(&path).expect("read"), before);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("restore");
+    std::fs::set_permissions(&boulder_directory, std::fs::Permissions::from_mode(0o755))
+        .expect("restore");
 
     std::fs::write(&path, r#"{"session_ids":["old","second"]}"#).expect("legacy");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).expect("readonly");
+    std::fs::set_permissions(&boulder_directory, std::fs::Permissions::from_mode(0o555))
+        .expect("readonly directory");
     assert_eq!(
         append_session_id(directory.path(), "new", BoulderSessionOrigin::Direct).expect("fallback"),
         None
@@ -144,7 +150,8 @@ fn persistence_failures_return_absent_session_task_and_lifecycle_state() {
         upsert_task_session_state(directory.path(), &task("todo:1")).expect("fallback"),
         None
     );
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("restore");
+    std::fs::set_permissions(&boulder_directory, std::fs::Permissions::from_mode(0o755))
+        .expect("restore");
 }
 
 #[test]

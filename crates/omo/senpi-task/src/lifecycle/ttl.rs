@@ -46,6 +46,7 @@ pub fn cleanup_expired_records(
             destroy_resident_task(context, &record.task_id, DestroyCause::Ttl, Some(pid))?;
         }
         context.store.complete_expunge(&record.task_id)?;
+        crate::manager::names::release_deleted_task_name(context.store.state_dir(), &record);
         result.deleted.push(record.task_id);
     }
     Ok(result)

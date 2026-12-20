@@ -39,7 +39,7 @@ use crate::manager::isolation_wiring::{
     IsolationWiring, IsolationWiringPorts, create_isolation_wiring,
 };
 use crate::manager::launch_fence::{launch_run_of, owns_run};
-use crate::manager::names::NameRegistry;
+use crate::manager::names::{NameRegistry, names_for_state_dir};
 use crate::manager::outcome::{ErrorOutcomeInput, OutcomeTrackerPorts, track_outcome};
 use crate::manager::residency_signal::{ResidencyChange, ResidencySignal};
 use crate::manager::respawn::{RespawnInput, respawn_managed_task};
@@ -287,7 +287,7 @@ struct Inner {
     trusted_respawn_launch: Option<crate::manager::types::TrustedRespawnLaunchResolver>,
     host_pid: i64,
     rpc_respawn_runner: Arc<dyn RpcRespawnRunner>,
-    names: Mutex<NameRegistry>,
+    names: Arc<Mutex<NameRegistry>>,
     concurrency: Mutex<TaskConcurrency>,
     state: Mutex<State>,
     steering: SteeringEngine,
@@ -665,7 +665,7 @@ impl TaskManager {
                     .host_pid
                     .unwrap_or_else(|| i64::from(std::process::id())),
                 rpc_respawn_runner,
-                names: Mutex::new(NameRegistry::default()),
+                names: names_for_state_dir(store.state_dir()),
                 state: Mutex::new(State::default()),
                 steering: SteeringEngine::new(port),
                 isolation,
@@ -3749,6 +3749,11 @@ impl Inner {
         let registration = requested_registration.unwrap_or_else(|| {
             lock(&self.names).register(&spec.parent_session_id, None, Some(&claimed.task_id))
         });
+        lock(&self.names).bind(
+            &spec.parent_session_id,
+            &registration.name,
+            &claimed.task_id,
+        );
         let claimed_name = claimed.name.clone().unwrap_or_default();
         let renamed = if registration.name == claimed_name {
             claimed.clone()
@@ -5689,6 +5694,7 @@ impl Inner {
             return;
         };
         if is_terminal_record(&record) {
+            lock(&self.names).release_task(&record);
             if let Some(handle) = self.live_handle(task_id) {
                 let status = record.status;
                 let task_id = task_id.to_string();

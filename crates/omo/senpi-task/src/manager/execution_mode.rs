@@ -48,17 +48,26 @@ pub struct AutoExecutionModeSources {
     pub platform_is_windows: bool,
     pub process_runner_is_host: bool,
     pub has_session_context: bool,
+    /// A current host grants handoffs explicitly (omo 0e710ce93b).
+    pub has_handoff_admission: bool,
+    /// An older host advertises the generation handoff instead of admitting it.
     pub has_generation_handoff: bool,
 }
 
-pub const AUTO_HOST_CAPABILITIES: [&str; 2] = ["session_context", "generation_handoff"];
+/// What the ensured daemon must advertise before `auto` routes children to it as sessions:
+/// `session_context` (the plugin gates itself per session by the role omo attaches) and a handoff
+/// capability. Current hosts admit handoffs explicitly; older ones advertise `generation_handoff`
+/// instead, and either one is enough (omo 0e710ce93b).
+pub const AUTO_HOST_CAPABILITIES: [&str; 2] = ["session_context", "handoff_admission"];
 
 pub fn resolve_auto_execution_mode(sources: AutoExecutionModeSources) -> ExecutionMode {
-    if !sources.platform_is_windows
-        && sources.process_runner_is_host
-        && sources.has_session_context
-        && sources.has_generation_handoff
-    {
+    if sources.platform_is_windows || !sources.process_runner_is_host {
+        return ExecutionMode::InProcess;
+    }
+    if !sources.has_session_context {
+        return ExecutionMode::InProcess;
+    }
+    if sources.has_handoff_admission || sources.has_generation_handoff {
         ExecutionMode::Process
     } else {
         ExecutionMode::InProcess
@@ -100,12 +109,13 @@ mod tests {
             platform_is_windows: false,
             process_runner_is_host: true,
             has_session_context: true,
-            has_generation_handoff: true,
+            has_handoff_admission: true,
+            has_generation_handoff: false,
         };
         assert_eq!(resolve_auto_execution_mode(ready), ExecutionMode::Process);
         assert_eq!(
             resolve_auto_execution_mode(AutoExecutionModeSources {
-                has_generation_handoff: false,
+                has_handoff_admission: false,
                 ..ready
             }),
             ExecutionMode::InProcess
@@ -117,6 +127,38 @@ mod tests {
             }),
             ExecutionMode::InProcess
         );
+    }
+
+    // omo 0e710ce93b: a host that admits handoffs explicitly and one that advertises the older
+    // generation handoff both qualify, but only with session context.
+    #[test]
+    fn either_handoff_capability_hosts_children_only_with_session_context() {
+        let base = AutoExecutionModeSources {
+            platform_is_windows: false,
+            process_runner_is_host: true,
+            has_session_context: true,
+            has_handoff_admission: false,
+            has_generation_handoff: false,
+        };
+        for sources in [
+            AutoExecutionModeSources {
+                has_handoff_admission: true,
+                ..base
+            },
+            AutoExecutionModeSources {
+                has_generation_handoff: true,
+                ..base
+            },
+        ] {
+            assert_eq!(resolve_auto_execution_mode(sources), ExecutionMode::Process);
+            assert_eq!(
+                resolve_auto_execution_mode(AutoExecutionModeSources {
+                    has_session_context: false,
+                    ..sources
+                }),
+                ExecutionMode::InProcess
+            );
+        }
     }
 
     #[test]
