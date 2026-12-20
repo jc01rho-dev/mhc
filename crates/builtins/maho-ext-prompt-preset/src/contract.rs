@@ -139,7 +139,10 @@ pub fn resolve_preset_name(model: ContractModel<'_>) -> Option<PromptPresetName>
     use PromptPresetName as P;
     let id = model.model_id;
     let signal = |pattern: &'static str| id_or_name(model, |value| matches(value, pattern));
-    // The point release must resolve before the GPT-6 family signal, which accepts any point release.
+    // The point releases must resolve before the GPT-6 family signal, which accepts any point release.
+    if id_or_name(model, crate::matchers::has_gpt63_signal) {
+        return Some(P::Gpt63);
+    }
     if signal(GPT62) {
         return Some(P::Gpt62);
     }
@@ -287,7 +290,7 @@ pub const GPT_BLOCK_HANDOFF_PRESETS: &[PromptPresetName] = {
 
 pub const NO_HANDOFF_BLOCK_PRESETS: &[PromptPresetName] = {
     use PromptPresetName as P;
-    &[P::Gpt62, P::DeepseekV41Flash]
+    &[P::Gpt63, P::Gpt62, P::DeepseekV41Flash]
 };
 
 pub fn preset_handoff_cue_kind(name: Option<PromptPresetName>) -> HandoffCueKind {
@@ -307,6 +310,7 @@ pub fn preset_handoff_cue_kind(name: Option<PromptPresetName>) -> HandoffCueKind
 pub const PLAN_AFTER_READING_PRESETS: &[PromptPresetName] = {
     use PromptPresetName as P;
     &[
+        P::Gpt63,
         P::Gpt62,
         P::Gpt6Astra,
         P::Gpt56,
@@ -331,7 +335,7 @@ pub fn preset_first_turn_plan_default(name: Option<PromptPresetName>) -> &'stati
 /// shared `Task_Management` block after them (senpi#7101).
 pub const TODO_RULE_OWNER_PRESETS: &[PromptPresetName] = {
     use PromptPresetName as P;
-    &[P::Gpt62, P::DeepseekV41Flash]
+    &[P::Gpt63, P::Gpt62, P::DeepseekV41Flash]
 };
 
 pub fn preset_owns_todo_rules(name: Option<PromptPresetName>) -> bool {
@@ -361,6 +365,7 @@ const fn case(
 pub const PROMPT_PRESET_MODEL_CASES: &[PromptPresetModelCase] = {
     use PromptPresetName as P;
     &[
+        case("openai", "gpt-6.3-astra", P::Gpt63),
         case("openai", "gpt-6.2-sol", P::Gpt62),
         case("openai", "gpt-6-astra", P::Gpt6Astra),
         case("openai", "gpt-5.6", P::Gpt56),
@@ -406,6 +411,7 @@ pub const PROMPT_PRESET_MODEL_CASES: &[PromptPresetModelCase] = {
 pub const AUTO_RESOLVED_PRESET_NAMES: &[PromptPresetName] = {
     use PromptPresetName as P;
     &[
+        P::Gpt63,
         P::Gpt62,
         P::Gpt6Astra,
         P::Gpt56,
@@ -707,6 +713,39 @@ mod tests {
         assert_eq!(
             contract("openai", "gpt-6.1-sol"),
             Some(PromptPresetName::Gpt6Astra)
+        );
+    }
+
+    #[test]
+    fn gpt63_astra_resolves_ahead_of_gpt62_and_the_gpt6_family() {
+        for id in [
+            "gpt-6.3-astra",
+            "gpt-6.3-astra-fast",
+            "openai/gpt-6.3-astra",
+            "openai-gpt-63-astra",
+        ] {
+            assert_eq!(
+                contract("openai", id),
+                Some(PromptPresetName::Gpt63),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            resolve_preset_name(ContractModel {
+                provider_id: "custom",
+                model_id: "custom-id",
+                name: Some("GPT-6.3 Astra"),
+            }),
+            Some(PromptPresetName::Gpt63)
+        );
+        // Other 6.3 tiers keep the family preset until they earn their own decision.
+        assert_eq!(
+            contract("openai", "gpt-6.3-sol"),
+            Some(PromptPresetName::Gpt6Astra)
+        );
+        assert_eq!(
+            preset_handoff_cue_kind(Some(PromptPresetName::Gpt63)),
+            HandoffCueKind::None
         );
     }
 
