@@ -8470,6 +8470,81 @@ mod handoff_tests {
         assert_eq!(named(&core, "c1").as_deref(), Some("app"));
         assert_eq!(others(&core, "c1", "s1"), (1, 1));
     }
+
+    // senpi#8900 (f53c692dc0) second holders case through the real host wiring. conn-a opens and holds the hosted
+    // session; conn-b is a different connection that never attached and asks to export it. The refusal counts
+    // conn-b's own attachments as `self: 0` and conn-a's hold as `other: 1`, and names the hosted session id
+    // (95b9b33831). The hold is seeded with the real registry admission (one non-speculative attachment, path
+    // reserved) and the real fanout attach; the move_session message then runs list_rows -> other_attachments ->
+    // HostedOpenSession -> move_session and is answered on conn-b's own lines.
+    #[tokio::test]
+    async fn another_connections_hold_counts_as_other_in_the_move_session_open_here_refusal() {
+        let temp = tempfile::tempdir().unwrap();
+        // Admission and the export arm both canonicalize the session path, so the held file must really exist.
+        let session_file = temp.path().join("held-session.jsonl");
+        std::fs::write(
+            &session_file,
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "session", "id": "held-sid", "cwd": temp.path().to_string_lossy()})
+            ),
+        )
+        .unwrap();
+        let session_path = std::fs::canonicalize(&session_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let core = idle_core_in(temp.path().to_owned());
+        // conn-a opens/holds the session; conn-b is the asking connection and never attaches.
+        let _lines_a = connect(&core, "conn-a");
+        let mut lines_b = connect(&core, "conn-b");
+
+        let handle = {
+            let mut registry = core.registry.lock().await;
+            let mut profile = crate::session_registry::RpcSessionLaunchProfile::default();
+            profile.runtime.cwd = temp.path().to_string_lossy().into_owned();
+            profile.session_path = Some(session_path.clone());
+            let admission = registry
+                .admit_open(profile, true, 0.)
+                .expect("admit_open creates a hosted row");
+            let crate::session_registry::OpenAdmission::Create(handle) = admission else {
+                panic!(
+                    "admit_open attached to an in-flight or existing row instead of creating one"
+                );
+            };
+            handle
+        };
+        // conn-a's fanout attachment is what `other_attachments` counts. Admission already recorded the row's single
+        // registry attachment, so the low-level fanout attach keeps fanout and the attachment total consistent rather
+        // than incrementing the registry count a second time.
+        attach(&core, "conn-a", handle.as_str());
+
+        let command = serde_json::json!({
+            "type": "move_session",
+            "id": "mv-other-hold",
+            "op": "export",
+            "sessionPath": session_path,
+            "moveId": "m-1",
+            "target": "device-b",
+        });
+        core.handle(Some("conn-b"), &command.to_string())
+            .await
+            .expect("move_session is handled");
+
+        let line = line_containing(&mut lines_b, "session_open_here").await;
+        let response: serde_json::Value =
+            serde_json::from_str(&line).expect("the move_session answer is JSON");
+
+        assert_eq!(response["id"], "mv-other-hold");
+        assert_eq!(response["command"], "move_session");
+        assert_eq!(response["success"], false);
+        assert_eq!(response["error"], "session_open_here");
+        assert_eq!(response["errorData"]["holders"]["self"], 0);
+        assert_eq!(response["errorData"]["holders"]["other"], 1);
+        assert_eq!(response["errorData"]["sessionId"], handle.as_str());
+    }
+
     #[tokio::test]
     async fn a_declaration_the_host_refused_names_no_client() {
         let core = idle_core();
