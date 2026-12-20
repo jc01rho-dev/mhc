@@ -1279,6 +1279,7 @@ pub fn opened_summary(
         status: Some(HostSessionStatus::Open),
         kind: None,
         archived: false,
+        dormant: false,
         activity: None,
         error_code: None,
         turn_id: None,
