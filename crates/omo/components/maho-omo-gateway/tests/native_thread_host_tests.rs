@@ -113,6 +113,7 @@ struct SessionControl {
     passes: tokio::sync::Notify,
     calls: Arc<Mutex<Vec<String>>>,
     header_file: Mutex<Option<PathBuf>>,
+    socket: Option<String>,
 }
 
 impl SessionControl {
@@ -180,9 +181,13 @@ impl SessionControlActionsPort for SessionControl {
             .to_owned(),
         );
         let calls = Arc::clone(&self.calls);
+        let socket = self
+            .socket
+            .clone()
+            .unwrap_or_else(|| CONTROL_SOCKET.to_owned());
         Box::pin(async move {
             SessionControlRegistration::Registered {
-                socket: CONTROL_SOCKET.to_owned(),
+                socket,
                 dispose: Arc::new(move || -> BoxFuture<Result<(), String>> {
                     let calls = Arc::clone(&calls);
                     Box::pin(async move {
@@ -193,6 +198,73 @@ impl SessionControlActionsPort for SessionControl {
             }
         })
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn preview_skips_the_turn_heartbeat_and_a_real_turn_publishes_and_removes_it() {
+    use maho_ext_api::{PromptCachePrefixRequestOptions, PromptCachePrefixResult};
+    use maho_omo_gateway::thread::tui_turn::read_tui_turn;
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir().expect("socket directory");
+    let socket = dir.path().join("t-0123456789abcdef.sock");
+    let _listener = UnixListener::bind(&socket).expect("bind control socket");
+    let socket = socket.to_str().expect("socket path").to_owned();
+    std::fs::write(format!("{socket}.secret"), [7u8; 32]).expect("write socket secret");
+    let turn = PathBuf::from(format!("{socket}.turn"));
+    let host = Arc::new(DeviceHost::default());
+    let control = Arc::new(SessionControl {
+        socket: Some(socket.clone()),
+        ..Default::default()
+    });
+    let live = boot(&host, &control).await;
+    tokio::time::timeout(BOUND, control.passes.notified())
+        .await
+        .expect("registration and first drain complete");
+
+    let preview = tokio::time::timeout(
+        BOUND,
+        live.agent_session()
+            .prompt_cache_prefix_request(PromptCachePrefixRequestOptions {
+                sizes_only: true,
+                signal: None,
+            }),
+    )
+    .await
+    .expect("preview completes");
+    assert!(matches!(preview, PromptCachePrefixResult::Ready(_)));
+    assert!(!turn.exists());
+
+    tokio::time::timeout(BOUND, live.emit_before_agent_start("hello", "system"))
+        .await
+        .expect("before-agent-start completes")
+        .expect("before-agent-start succeeds");
+    assert!(turn.exists());
+    let raw = std::fs::read_to_string(&turn).expect("turn heartbeat");
+    let (_, payload) = raw.split_once('\n').expect("heartbeat framing");
+    let payload: Value = serde_json::from_str(payload).expect("heartbeat payload");
+    let at = payload["at"].as_i64().expect("heartbeat timestamp");
+    let proof = read_tui_turn(&socket, at, |path| {
+        std::fs::read(format!("{path}.secret")).ok()
+    })
+    .expect("valid turn heartbeat");
+    assert_eq!(proof.session_id, live.agent_session().session_id());
+
+    let gate = live.hold_next_response();
+    let prompt = live.prompt("hello".to_owned());
+    tokio::time::timeout(BOUND, gate.entered())
+        .await
+        .expect("provider enters the running turn");
+    assert!(turn.exists());
+    gate.release();
+    tokio::time::timeout(BOUND, prompt)
+        .await
+        .expect("prompt settles in time")
+        .expect("prompt task joins")
+        .expect("prompt succeeds");
+    assert!(!turn.exists());
+    live.close().await;
 }
 
 async fn boot(host: &Arc<DeviceHost>, control: &Arc<SessionControl>) -> NativeSession {
