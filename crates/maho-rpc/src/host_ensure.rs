@@ -1369,6 +1369,7 @@ mod tests {
                 required_capabilities: vec![],
                 identity: maho_core::engine_build_identity::engine_build_identity().clone(),
                 launch_profile: None,
+                requires_no_extensions: false,
                 started_by_us: false,
                 platform: "linux".into(),
             },
