@@ -465,6 +465,8 @@ impl maho_ext_api::Extension for CompactionExtension {
                             let (last_yield,tripped)={let state=state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);(state.last_yield,circuit_breaker::is_tripped(&state,chrono::Utc::now().timestamp_millis() as f64))};
                             let Ok(Some(usage))=context.get_context_usage() else {return;};
                             if tripped || !policy::should_trigger_compaction(usage.tokens.map(|tokens|tokens as f64),usage.context_window as f64,&watching.snapshot.preparation.settings,last_yield) {return;}
+                            // senpi#5510: two watchers of one job (a second agent_end) offer it once.
+                            let Some(_claim)=watching.try_claim_idle_apply() else {return;};
                             if matches!(speculative::apply_generated_compaction(&context,Some(&watching.snapshot),generation.load(std::sync::atomic::Ordering::SeqCst),Some(compaction),None).await,Ok(speculative::SpeculativeCompactionResult::Applied)) {
                                 let mut job=warm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                                 if job.as_ref().is_some_and(|job|job.generation==watching.generation) {*job=None;}

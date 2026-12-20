@@ -44,6 +44,35 @@ async fn failed_generation_preserves_error_without_result() {
     assert_eq!(outcome.result, None);
 }
 
+// Upstream's `agent_settled` idle-apply harness has no Rust counterpart: this fork wires no compaction
+// `agent_settled` handler, so the claim's exclusivity and release are asserted directly.
+#[tokio::test]
+async fn idle_apply_claim_is_exclusive_shared_by_clones_and_released_on_drop() {
+    let job = track_speculative_job(
+        1,
+        (),
+        AbortController::new(),
+        async {
+            JobSettlement::<u64, String> {
+                result: Some(1),
+                error: None,
+            }
+        },
+        0,
+    );
+    let other_watcher = job.clone();
+    let claim = job.try_claim_idle_apply().expect("first offer claims");
+    assert!(
+        other_watcher.try_claim_idle_apply().is_none(),
+        "second offer skipped while in flight"
+    );
+    drop(claim);
+    assert!(
+        other_watcher.try_claim_idle_apply().is_some(),
+        "released after a failed apply"
+    );
+}
+
 #[test]
 fn idle_failure_retains_watchdog_classification_without_retry_looking_text() {
     use maho_ext_compaction::{

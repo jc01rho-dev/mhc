@@ -3504,6 +3504,25 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
             if session.is_streaming() {
                 return reject_before_execution("Compaction did not apply: session busy");
             }
+            // senpi#5510: the revision was checked before the admission lock, so another caller on
+            // another thread may have appended a compaction before this apply took the lock. Re-check it.
+            if options
+                .expected_revision
+                .is_some_and(|revision| revision != session.message_revision())
+            {
+                return Ok(maho_ext_api::ApplyCompactionResult::Stale);
+            }
+            // senpi#5510: a feedback controller may enter execution once; a second caller sharing an
+            // executing operation must not append too.
+            let executing = matches!(
+                session.compaction_state(),
+                crate::compaction::lifecycle::CompactionLifecycleState::Running(operation)
+                    if operation.stage
+                        == crate::compaction::lifecycle::CompactionStage::Execution
+            );
+            if executing {
+                return Ok(maho_ext_api::ApplyCompactionResult::Rejected);
+            }
             let _work = session.work_barrier.begin();
             let model = session.model();
             let (request_id, owns_controller) = {

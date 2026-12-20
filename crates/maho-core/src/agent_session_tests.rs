@@ -15085,6 +15085,114 @@ async fn precomputed_extension_compaction_preserves_provenance_and_rejects_stale
 }
 
 #[tokio::test]
+async fn concurrent_extension_applies_of_one_revision_write_one_summary() {
+    use maho_ext_api::ExtensionContextActions;
+    let session = test_session();
+    session.agent.set_model(test_model());
+    let retained = session.with_session_manager_mut(|manager| {
+        manager.append_message(serde_json::json!({"role":"user","content":"recent","timestamp":0}))
+    });
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let captured = ends.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::CompactionEnd { accepted, .. } = event {
+            lock(&captured).push(*accepted);
+        }
+    }));
+    let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+    let result = maho_ext_api::CompactionResult {
+        summary: "warm summary".to_owned(),
+        first_kept_entry_id: retained["id"].as_str().expect("retained").to_owned(),
+        tokens_before: 42,
+        details: None,
+    };
+    let options = || maho_ext_api::ApplyCompactionOptions {
+        reason: maho_ext_api::CompactionReason::Extension,
+        expected_revision: Some(session.message_revision()),
+        expected_warm_anchor: None,
+        signal: None,
+    };
+    let (first, second) = tokio::join!(
+        actions.apply_compaction(result.clone(), options()),
+        actions.apply_compaction(result, options()),
+    );
+    assert_eq!(
+        first.expect("first"),
+        maho_ext_api::ApplyCompactionResult::Applied
+    );
+    assert_ne!(
+        second.expect("second"),
+        maho_ext_api::ApplyCompactionResult::Applied
+    );
+    assert_eq!(
+        session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .filter(|entry| entry["type"] == "compaction")
+            .count(),
+        1
+    );
+    assert_eq!(*lock(&ends), [Some(true)]);
+}
+
+#[tokio::test]
+async fn executing_compaction_refuses_a_second_apply_sharing_its_controller() {
+    use maho_ext_api::ExtensionContextActions;
+    let session = test_session();
+    session.agent.set_model(test_model());
+    let retained = session.with_session_manager_mut(|manager| {
+        manager.append_message(serde_json::json!({"role":"user","content":"recent","timestamp":0}))
+    });
+    let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+    let _signal = actions
+        .begin_compaction(maho_ext_api::BeginCompactionOptions {
+            reason: maho_ext_api::CompactionReason::Extension,
+        })
+        .expect("feedback");
+    // Another caller already promoted the shared feedback controller into execution.
+    let controller = session
+        .state()
+        .compaction_abort_controller
+        .clone()
+        .expect("controller");
+    session.state().compaction_lifecycle.begin(
+        crate::compaction::lifecycle::BeginCompactionOperation {
+            operation_id: "executing".into(),
+            stage: crate::compaction::lifecycle::CompactionStage::Execution,
+            reason: "Extension".into(),
+            model: None,
+            started_revision: 0,
+        },
+        controller,
+    );
+    assert_eq!(session.compaction_state().status(), "running");
+    let result = actions
+        .apply_compaction(
+            maho_ext_api::CompactionResult {
+                summary: "second summary".into(),
+                first_kept_entry_id: retained["id"].as_str().expect("retained").to_owned(),
+                tokens_before: 42,
+                details: None,
+            },
+            maho_ext_api::ApplyCompactionOptions {
+                reason: maho_ext_api::CompactionReason::Extension,
+                expected_revision: Some(session.message_revision()),
+                expected_warm_anchor: None,
+                signal: None,
+            },
+        )
+        .await
+        .expect("refusal");
+    assert_eq!(result, maho_ext_api::ApplyCompactionResult::Rejected);
+    assert!(
+        session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .all(|entry| entry["type"] != "compaction")
+    );
+}
+
+#[tokio::test]
 async fn extension_applied_compaction_dispatches_session_compact() {
     let session = test_session();
     session.agent.set_model(test_model());
