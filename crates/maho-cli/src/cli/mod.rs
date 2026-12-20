@@ -40,6 +40,7 @@ pub mod first_run;
 #[cfg(not(feature = "omo"))]
 pub mod git_tools;
 pub mod global_default_shims;
+pub mod google_per_user_quota;
 pub mod gpt_account_host;
 pub mod grok_neo_gate;
 pub mod held_session_attach;
@@ -58,6 +59,7 @@ pub mod initial_message;
 pub mod interactive_entry;
 #[cfg(feature = "omo")]
 pub mod kernel_tools_host;
+pub mod keyring_secret_store;
 #[cfg(feature = "omo")]
 pub mod kibitzer_budget;
 #[cfg(feature = "omo")]
