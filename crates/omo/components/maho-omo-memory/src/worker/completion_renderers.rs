@@ -92,6 +92,56 @@ pub fn format_duration(ms: f64) -> String {
         (seconds - minutes * 60.0).round() as u64
     )
 }
+fn drop_why(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("frontmatter") => "The completion gate found invalid frontmatter.",
+        Some("secret_like_content") => {
+            "The completion gate flagged secret-like material or an unsupported file type."
+        }
+        Some("mixed") => {
+            "The completion gate flagged invalid frontmatter and possible secrets or unsupported file types."
+        }
+        _ => "The entries did not pass completion validation.",
+    }
+}
+
+pub fn render_reflection_completion_spec(
+    record: &ReflectionCompletionRecord,
+) -> Option<NoticeSpec> {
+    let dropped_count = record.dropped_count.unwrap_or(0);
+    let drop = (dropped_count > 0).then(|| {
+        (
+            format!(
+                "Reflection dropped {dropped_count} memory {}",
+                if dropped_count == 1 {
+                    "entry"
+                } else {
+                    "entries"
+                }
+            ),
+            drop_why(record.drop_reason.as_deref()),
+        )
+    });
+    if record.outcome != "merged" {
+        return drop.map(|(title, why)| NoticeSpec {
+            glyph: "⚠".into(),
+            title,
+            tone: "warning".into(),
+            why: why.into(),
+            extra: vec![],
+            detail: None,
+        });
+    }
+    let mut spec = completion_spec(record);
+    if let Some((title, why)) = drop {
+        spec.extra.push(NoticeExtraLine {
+            text: format!("{title}: {why}"),
+            tone: Some("warning".into()),
+        });
+    }
+    Some(spec)
+}
+
 pub fn completion_spec(record: &ReflectionCompletionRecord) -> NoticeSpec {
     let payoff = fields(vec![
         record
@@ -207,7 +257,7 @@ pub fn register_reflection_completion_renderer(
                 let data = entry.data.get("data")?.clone();
                 let spec = match kind {
                     REFLECTION_COMPLETION_ENTRY_TYPE => {
-                        completion_spec(&serde_json::from_value(data).ok()?)
+                        render_reflection_completion_spec(&serde_json::from_value(data).ok()?)?
                     }
                     REFLECTION_LAUNCHED_ENTRY_TYPE => {
                         launched_spec(&serde_json::from_value(data).ok()?)

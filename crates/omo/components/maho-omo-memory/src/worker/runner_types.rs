@@ -26,6 +26,15 @@ pub trait ReflectionReservationPort {
         let _ = options;
         self.complete(run_id, outcome)
     }
+    /// Completes an active run whose every entry was dropped by completion validation (omo 469fed88d5):
+    /// settles the reservation without clearing prior park state. Ports without a store delegate to `complete`.
+    fn complete_all_dropped(
+        &self,
+        run_id: &str,
+        outcome: memory_core::reflection::ReflectionOutcome,
+    ) -> Result<CompletionResult, String> {
+        self.complete(run_id, outcome)
+    }
     /// Promotes a lone `pending.json` that a CLI release left behind (omo #12517, DESIGN.r2 4.1b)
     /// under this process. Ports without a store have nothing to promote.
     fn promote_pending(&self, wait_timeout_ms: Option<u64>) -> Result<Option<ReservedRun>, String> {

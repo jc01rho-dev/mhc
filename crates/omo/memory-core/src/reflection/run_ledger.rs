@@ -196,6 +196,7 @@ pub fn parse_reservation_run_ledger(
         ("integrationSha", "Invalid integrationSha"),
         ("finalizeReason", "Invalid finalizeReason"),
         ("finalizeDetail", "Invalid finalizeDetail"),
+        ("dropReason", "Invalid dropReason"),
         ("finalizedAt", "Invalid finalizedAt"),
     ] {
         if record.get(key).is_some_and(|value| !value.is_string()) {
@@ -225,6 +226,13 @@ pub fn parse_reservation_run_ledger(
         )
     {
         return Err(invalid("Invalid finalization outcome"));
+    }
+    if record.get("droppedCount").is_some_and(|value| {
+        !value
+            .as_f64()
+            .is_some_and(|value| value.is_finite() && value.fract() == 0.0 && value >= 0.0)
+    }) {
+        return Err(invalid("Invalid dropped entry count"));
     }
     Ok(ReservationRunLedger(value))
 }

@@ -33,6 +33,8 @@ pub struct DurableFinalizationDecision {
     pub reason: Option<String>,
     pub detail: Option<String>,
     pub integration_sha: Option<String>,
+    pub dropped_count: Option<usize>,
+    pub drop_reason: Option<String>,
     /// Published from a validated worktree tip after the supervisor died, not from a recorded child exit.
     pub recovered_from_worktree: bool,
 }

@@ -139,6 +139,8 @@ fn given_a_merged_settlement_when_final_json_lands_then_one_merged_receipt_with_
             reason: None,
             detail: None,
             integration_sha: Some("abc123".into()),
+            dropped_count: None,
+            drop_reason: None,
             recovered_from_worktree: false,
         },
     )
@@ -181,6 +183,8 @@ fn given_no_change_and_failed_settlements_when_settled_then_no_changes_and_faile
             reason: None,
             detail: None,
             integration_sha: None,
+            dropped_count: None,
+            drop_reason: None,
             recovered_from_worktree: false,
         },
     )
@@ -195,6 +199,8 @@ fn given_no_change_and_failed_settlements_when_settled_then_no_changes_and_faile
             reason: Some("validation_failed".into()),
             detail: Some("secret token=abc123456 leaked".into()),
             integration_sha: None,
+            dropped_count: None,
+            drop_reason: None,
             recovered_from_worktree: false,
         },
     )
@@ -297,6 +303,8 @@ fn given_a_merged_run_whose_receipt_write_failed_when_reconciled_twice_then_exac
             reason: None,
             detail: None,
             integration_sha: Some("abc123".into()),
+            dropped_count: None,
+            drop_reason: None,
             recovered_from_worktree: false,
         },
     )
@@ -355,6 +363,8 @@ fn given_a_normally_receipted_run_when_reconciled_after_a_restart_then_no_second
             reason: None,
             detail: None,
             integration_sha: Some("abc123".into()),
+            dropped_count: None,
+            drop_reason: None,
             recovered_from_worktree: false,
         },
     )

@@ -355,6 +355,17 @@ impl ReflectionReservationStore {
         options: CompleteOptions,
         failure: Option<&ReflectionFailureSignal>,
     ) -> Result<CompletionWithPark, ReservationError> {
+        self.complete_with_park_options(run_id, outcome, options, failure, false)
+    }
+
+    pub fn complete_with_park_options(
+        &self,
+        run_id: &str,
+        outcome: ReflectionOutcome,
+        options: CompleteOptions,
+        failure: Option<&ReflectionFailureSignal>,
+        all_entries_dropped: bool,
+    ) -> Result<CompletionWithPark, ReservationError> {
         self.locked(Some(run_id), None, || {
             let current = self.read_state_unlocked()?;
             let park_file = ReflectionParkFile::new(&self.identity.paths.reflection);
@@ -437,11 +448,12 @@ impl ReflectionReservationStore {
                 write_dream_state(&self.identity.paths.runtime, &(self.now_iso)(), run_id)?;
             }
 
-            let park = park_file.transition(
+            let park = park_file.transition_with_drop(
                 active_run.as_ref(),
                 run_id,
                 outcome,
                 failure,
+                all_entries_dropped,
                 &(self.now_iso)(),
             )?;
             let mut next_state = transition.state;

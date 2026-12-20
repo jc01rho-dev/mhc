@@ -37,6 +37,12 @@ fn checkpoint(path: &Path, decision: &DurableFinalizationDecision) -> Result<(),
     if let Some(detail) = &decision.detail {
         fields.insert("finalizeDetail".into(), detail.clone().into());
     }
+    if let Some(dropped_count) = decision.dropped_count {
+        fields.insert("droppedCount".into(), dropped_count.into());
+    }
+    if let Some(drop_reason) = &decision.drop_reason {
+        fields.insert("dropReason".into(), drop_reason.clone().into());
+    }
     update_run_ledger(path, &fields).map_err(|error| error.to_string())
 }
 
@@ -81,6 +87,64 @@ fn validate_integrated_dream_budget(
     Ok(())
 }
 
+fn drop_metadata(
+    entries: &[memory_core::reflection::DroppedEntry],
+) -> (Option<usize>, Option<String>) {
+    if entries.is_empty() {
+        return (None, None);
+    }
+    let causes: Vec<Option<String>> = entries
+        .iter()
+        .map(|entry| super::failure_detail::child_failure_cause(Some(&entry.reason)))
+        .collect();
+    let frontmatter = causes.iter().any(|cause| {
+        cause
+            .as_deref()
+            .is_some_and(|text| text.starts_with("invalid frontmatter:"))
+    });
+    let secret = causes.iter().any(|cause| {
+        cause
+            .as_deref()
+            .is_some_and(|text| text.starts_with("secret_like_content:"))
+    });
+    let reason = if frontmatter && secret {
+        "mixed"
+    } else if frontmatter {
+        "frontmatter"
+    } else if secret {
+        "secret_like_content"
+    } else {
+        "validation"
+    };
+    (Some(entries.len()), Some(reason.to_owned()))
+}
+
+fn ledger_drop(ledger: &ReservationRunLedger) -> (Option<usize>, Option<String>) {
+    let value = ledger.value();
+    let dropped_count = value
+        .get("droppedCount")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|count| usize::try_from(count).ok());
+    let drop_reason = value
+        .get("dropReason")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    (dropped_count, drop_reason)
+}
+
+fn insert_drop_fields(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    dropped_count: Option<usize>,
+    drop_reason: Option<&str>,
+) {
+    if let Some(count) = dropped_count {
+        fields.insert("droppedCount".into(), count.into());
+    }
+    if let Some(reason) = drop_reason {
+        fields.insert("dropReason".into(), reason.into());
+    }
+}
+
 fn decision(
     outcome: &str,
     reason: Option<&str>,
@@ -92,6 +156,8 @@ fn decision(
         reason: reason.map(str::to_owned),
         detail,
         integration_sha,
+        dropped_count: None,
+        drop_reason: None,
         recovered_from_worktree: false,
     }
 }
@@ -556,12 +622,15 @@ fn finalize(
         return Ok(result);
     }
     if let Some(outcome) = ledger.value()["finalizeOutcome"].as_str() {
-        let result = decision(
+        let (dropped_count, drop_reason) = ledger_drop(&ledger);
+        let mut result = decision(
             outcome,
             ledger.value()["finalizeReason"].as_str(),
             ledger.value()["finalizeDetail"].as_str().map(str::to_owned),
             ledger.value()["integrationSha"].as_str().map(str::to_owned),
         );
+        result.dropped_count = dropped_count;
+        result.drop_reason = drop_reason;
         cleanup()?;
         return Ok(result);
     }
@@ -588,8 +657,8 @@ fn finalize(
             CompletionValidation::Valid {
                 tip_sha,
                 changed_paths,
+                dropped,
                 link_repairs,
-                ..
             } => {
                 if ledger.value()["targetDoc"].as_str().is_some_and(|target| {
                     !paths_outside_target(&changed_paths, &link_repairs, &[target.to_owned()])
@@ -605,7 +674,16 @@ fn finalize(
                     cleanup()?;
                     return Ok(result);
                 }
-                update_run_ledger(&path, serde_json::json!({"finalizePhase":"validated","validatedTipSha":tip_sha,"validatedChangedPaths":changed_paths}).as_object().ok_or("Invalid validation checkpoint")?).map_err(|error| error.to_string())?;
+                let (dropped_count, drop_reason) = drop_metadata(&dropped);
+                let mut fields = serde_json::json!({"finalizePhase":"validated","validatedTipSha":tip_sha,"validatedChangedPaths":changed_paths});
+                if let Some(map) = fields.as_object_mut() {
+                    insert_drop_fields(map, dropped_count, drop_reason.as_deref());
+                }
+                update_run_ledger(
+                    &path,
+                    fields.as_object().ok_or("Invalid validation checkpoint")?,
+                )
+                .map_err(|error| error.to_string())?;
                 validated = Some(ValidatedReflectionTip {
                     tip_sha,
                     changed_paths,
@@ -615,12 +693,14 @@ fn finalize(
                 tip_sha, dropped, ..
             } => {
                 // Every entry the run wrote was refused: say so instead of reading as "nothing to do".
+                let (dropped_count, drop_reason) = drop_metadata(&dropped);
                 let note = (!dropped.is_empty()).then(|| describe_dropped_entries(&dropped));
                 let mut checkpoint_fields = serde_json::json!({"finalizePhase":"validated","validatedTipSha":tip_sha,"validatedChangedPaths":[],"finalizeOutcome":"no_changes"});
-                if let Some(note) = &note
-                    && let Some(fields) = checkpoint_fields.as_object_mut()
-                {
-                    fields.insert("finalizeDetail".into(), note.clone().into());
+                if let Some(fields) = checkpoint_fields.as_object_mut() {
+                    insert_drop_fields(fields, dropped_count, drop_reason.as_deref());
+                    if let Some(note) = &note {
+                        fields.insert("finalizeDetail".into(), note.clone().into());
+                    }
                 }
                 update_run_ledger(
                     &path,
@@ -630,7 +710,10 @@ fn finalize(
                 )
                 .map_err(|error| error.to_string())?;
                 cleanup()?;
-                return Ok(decision("no_changes", None, note, None));
+                let mut result = decision("no_changes", None, note, None);
+                result.dropped_count = dropped_count;
+                result.drop_reason = drop_reason;
+                return Ok(result);
             }
             CompletionValidation::DirtyUncommitted { detail } => {
                 let result = decision(
@@ -729,31 +812,36 @@ fn finalize(
                 Ok(
                     match probe_reflection_integration(&worktree, mode, &run_id, &validated.tip_sha)
                     {
-                        ReflectionIntegrationProbe::AlreadyMerged { integration_sha } => (
-                            decision(
+                        ReflectionIntegrationProbe::AlreadyMerged { integration_sha } => {
+                            let (dropped_count, drop_reason) = ledger_drop(&ledger);
+                            let mut merged = decision(
                                 "merged",
                                 None,
                                 with_reverted(None, &reverted),
                                 Some(integration_sha),
-                            ),
-                            false,
-                        ),
+                            );
+                            merged.dropped_count = dropped_count;
+                            merged.drop_reason = drop_reason;
+                            (merged, false)
+                        }
                         ReflectionIntegrationProbe::NotIntegrated if !worktree.dir.exists() => (
                             decision("failed", Some("missing_worktree"), None, None),
                             true,
                         ),
                         ReflectionIntegrationProbe::NotIntegrated => {
-                            // Read from the validated commit's trailers, so a run resumed after the validated
-                            // checkpoint still reports what the gate dropped before it merged the rest.
-                            let dropped_note = read_dropped_trailers(
+                            // Keep the existing diagnostic detail for a partial drop, including for older validated checkpoints.
+                            let dropped = read_dropped_trailers(
                                 worktree.exec.as_ref(),
                                 &worktree.dir,
                                 &base_sha,
                                 &validated.tip_sha,
                             )
                             .ok()
-                            .filter(|entries| !entries.is_empty())
-                            .map(|entries| describe_dropped_entries(&entries));
+                            .unwrap_or_default();
+                            let dropped_note =
+                                (!dropped.is_empty()).then(|| describe_dropped_entries(&dropped));
+                            let (trailer_count, trailer_reason) = drop_metadata(&dropped);
+                            let (ledger_count, ledger_reason) = ledger_drop(&ledger);
                             let summary = format!(
                                 "{} {run_id}",
                                 trigger.as_deref().ok_or("Missing trigger")?
@@ -781,6 +869,8 @@ fn finalize(
                                 with_reverted(detail, &reverted),
                                 integrated.integration_sha,
                             );
+                            merged.dropped_count = ledger_count.or(trailer_count);
+                            merged.drop_reason = ledger_reason.or(trailer_reason);
                             if merged.outcome == "merged" {
                                 validate_integrated_dream_budget(identity, &ledger, &mut merged)?;
                             }

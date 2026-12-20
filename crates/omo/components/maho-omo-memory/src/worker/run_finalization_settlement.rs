@@ -45,6 +45,8 @@ pub fn settle_reservation_run(
                 .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
                 .unwrap_or_default()
         });
+    let all_entries_dropped =
+        decision.outcome == "no_changes" && decision.dropped_count.unwrap_or(0) > 0;
     let mut checkpoint = serde_json::Map::new();
     checkpoint.insert("finalizeOutcome".into(), decision.outcome.clone().into());
     checkpoint.insert("finalizedAt".into(), finalized.clone().into());
@@ -52,10 +54,14 @@ pub fn settle_reservation_run(
         ("finalizeReason", &decision.reason),
         ("finalizeDetail", &decision.detail),
         ("integrationSha", &decision.integration_sha),
+        ("dropReason", &decision.drop_reason),
     ] {
         if let Some(field) = field {
             checkpoint.insert(key.into(), field.clone().into());
         }
+    }
+    if let Some(dropped_count) = decision.dropped_count {
+        checkpoint.insert("droppedCount".into(), dropped_count.into());
     }
     update_run_ledger(&path, &checkpoint).map_err(|error| error.to_string())?;
     let active = reservation.read_state()?.active;
@@ -113,7 +119,11 @@ pub fn settle_reservation_run(
     {
         let outcome = serde_json::from_value(decision.outcome.clone().into())
             .map_err(|error| error.to_string())?;
-        let transition = reservation.complete(current.run_id(), outcome)?;
+        let transition = if all_entries_dropped {
+            reservation.complete_all_dropped(current.run_id(), outcome)?
+        } else {
+            reservation.complete(current.run_id(), outcome)?
+        };
         if let (Some(run), Some(notice)) = (&transition.launch, launch_notice) {
             notice(run);
         }
@@ -160,7 +170,11 @@ pub fn settle_reservation_run(
                 None
             },
             files_changed: value["validatedChangedPaths"].as_array().map(Vec::len),
-            consecutive_failures: Some(if decision.outcome == "failed" {
+            dropped_count: decision.dropped_count,
+            drop_reason: decision.drop_reason.clone(),
+            consecutive_failures: Some(if all_entries_dropped {
+                health.streak
+            } else if decision.outcome == "failed" {
                 health.streak + 1
             } else {
                 0
@@ -264,6 +278,8 @@ mod tests {
             reason: None,
             detail: None,
             integration_sha: None,
+            dropped_count: None,
+            drop_reason: None,
             recovered_from_worktree: false,
         };
         let context = RunFinalizationContext {
@@ -327,11 +343,143 @@ mod tests {
                     reason: None,
                     detail: None,
                     integration_sha: None,
-                    recovered_from_worktree: false
+                    dropped_count: None,
+                    drop_reason: None,
+                    recovered_from_worktree: false,
                 }
             )
             .is_err()
         );
         assert!(!root.path().join("final.json").exists());
+    }
+    #[test]
+    fn all_entries_dropped_preserves_failure_streak_and_calls_complete_all_dropped() {
+        struct RecordingReservation {
+            all_dropped: std::sync::Mutex<Vec<(String, bool)>>,
+        }
+        impl ReflectionReservationPort for RecordingReservation {
+            fn read_state(&self) -> Result<memory_core::reflection::ReservationState, String> {
+                Ok(memory_core::reflection::ReservationState {
+                    active: Some(memory_core::reflection::ReservedRun {
+                        run_id: "run".into(),
+                        request: memory_core::reflection::ReflectionRequest {
+                            trigger: memory_core::reflection::ReflectionTrigger::StepCount,
+                            origin: None,
+                            conversation_ids: vec!["conversation".into()],
+                            snapshots: vec![],
+                            focus: None,
+                            recent_n: None,
+                            target_doc: None,
+                        },
+                        reserved_at: None,
+                        launcher_pid: None,
+                        launcher_machine_id: None,
+                        launcher_hostname: None,
+                        launcher_process_start: None,
+                    }),
+                    ..Default::default()
+                })
+            }
+            fn complete(
+                &self,
+                run_id: &str,
+                outcome: memory_core::reflection::ReflectionOutcome,
+            ) -> Result<memory_core::reflection::CompletionResult, String> {
+                self.all_dropped
+                    .lock()
+                    .unwrap()
+                    .push((run_id.to_owned(), false));
+                Ok(memory_core::reflection::CompletionResult {
+                    outcome,
+                    launch: None,
+                })
+            }
+            fn complete_all_dropped(
+                &self,
+                run_id: &str,
+                outcome: memory_core::reflection::ReflectionOutcome,
+                all_entries_dropped: bool,
+            ) -> Result<memory_core::reflection::CompletionResult, String> {
+                self.all_dropped
+                    .lock()
+                    .unwrap()
+                    .push((run_id.to_owned(), all_entries_dropped));
+                Ok(memory_core::reflection::CompletionResult {
+                    outcome,
+                    launch: None,
+                })
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let identity = MemoryIdentity {
+            id: "agent".into(),
+            safe_slug: "agent".into(),
+            paths: memory_core::identity::layout::build_identity_paths(root.path(), "agent"),
+        };
+        // Seed prior failure streak of 2.
+        let _ = record_reflection_health_outcome(
+            &identity.paths.reflection,
+            &crate::worker::health::ReflectionHealthOutcomeInput {
+                run_id: "prior-1".into(),
+                outcome: "failed".into(),
+                reason: Some("spawn_failed".into()),
+                detail: None,
+                dropped_count: None,
+                finished_at: "2026-01-15T09:00:00.000Z".into(),
+            },
+        );
+        let _ = record_reflection_health_outcome(
+            &identity.paths.reflection,
+            &crate::worker::health::ReflectionHealthOutcomeInput {
+                run_id: "prior-2".into(),
+                outcome: "failed".into(),
+                reason: Some("spawn_failed".into()),
+                detail: None,
+                dropped_count: None,
+                finished_at: "2026-01-15T09:30:00.000Z".into(),
+            },
+        );
+        let value = serde_json::json!({"version":1,"runId":"run","kind":"reflection","trigger":"step-count","startedAt":"2026-01-15T10:00:00.000Z","hardDeadlineAt":100,"terminationGraceMs":5,"deadlineAt":105,"mergePolicy":"auto","worktreeDir":"/unused","worktreeBranch":"memory/run","baseSha":"sha","gitFilePath":"/unused/.git","gitFileSnapshot":"gitdir: unused","commonConfigPath":"/unused/config","commonConfigSnapshot":null,"category":"quick","conversationIds":["conversation"],"validatedChangedPaths":[]});
+        write_run_json_atomic(&root.path().join("ledger.json"), &value, 0o600).unwrap();
+        let ledger = parse_reservation_run_ledger(value).unwrap();
+        let reservation = RecordingReservation {
+            all_dropped: std::sync::Mutex::new(Vec::new()),
+        };
+        let context = RunFinalizationContext {
+            identity: &identity,
+            reservation: &reservation,
+            launch: None,
+            now_ms: &|| 1768471201000,
+            receipts: None,
+            warn: None,
+        };
+        let result = settle_reservation_run(
+            &context,
+            root.path(),
+            &ledger,
+            DurableFinalizationDecision {
+                outcome: "no_changes".into(),
+                reason: None,
+                detail: Some("dropped 2 entries".into()),
+                integration_sha: None,
+                dropped_count: Some(2),
+                drop_reason: Some("secret_detected".into()),
+                recovered_from_worktree: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reservation.all_dropped.lock().unwrap().as_slice(),
+            &[("run".to_owned(), true)]
+        );
+        let completion = result.completion.unwrap();
+        assert_eq!(completion.dropped_count, Some(2));
+        assert_eq!(completion.drop_reason.as_deref(), Some("secret_detected"));
+        assert_eq!(completion.consecutive_failures, Some(2.0));
+        let health =
+            crate::worker::health::read_reflection_health_state(&identity.paths.reflection)
+                .unwrap();
+        assert_eq!(health.streak, 2.0);
+        assert_eq!(health.all_dropped_streak, 1.0);
     }
 }

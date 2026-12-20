@@ -569,6 +569,25 @@ impl crate::worker::runner_types::ReflectionReservationPort for ReflectionReserv
         ReflectionReservationStore::complete_with_options(self, run, outcome, options)
             .map_err(|error| error.to_string())
     }
+    fn complete_all_dropped(
+        &self,
+        run: &str,
+        outcome: memory_core::reflection::ReflectionOutcome,
+    ) -> Result<memory_core::reflection::CompletionResult, String> {
+        ReflectionReservationStore::complete_with_park_options(
+            self,
+            run,
+            outcome,
+            memory_core::reflection::CompleteOptions::default(),
+            None,
+            true,
+        )
+        .map(|result| memory_core::reflection::CompletionResult {
+            outcome: result.outcome,
+            launch: result.launch,
+        })
+        .map_err(|error| error.to_string())
+    }
     fn promote_pending(
         &self,
         wait_timeout_ms: Option<u64>,

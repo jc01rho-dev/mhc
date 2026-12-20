@@ -155,6 +155,8 @@ pub fn fail_reservation_run(
             ),
             detail,
             integration_sha: None,
+            dropped_count: None,
+            drop_reason: None,
             recovered_from_worktree: false,
         },
         false,
@@ -180,6 +182,8 @@ pub fn override_failed_reservation_run(
             reason: Some("spawn_failed".into()),
             detail: Some(detail),
             integration_sha: None,
+            dropped_count: None,
+            drop_reason: None,
             recovered_from_worktree: false,
         },
         true,
@@ -411,6 +415,8 @@ fn checkpoint_reservation_failure(
                     reason: decision.reason.clone(),
                     detail: decision.detail.clone(),
                     integration_sha: None,
+                    dropped_count: decision.dropped_count,
+                    drop_reason: decision.drop_reason.clone(),
                     recovered_from_worktree: false,
                 };
                 settle_reservation_run(context, run_dir, &ledger, result).map(Some)
