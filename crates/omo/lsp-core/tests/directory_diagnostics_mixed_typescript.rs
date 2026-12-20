@@ -75,6 +75,7 @@ impl ManagedLspClient for RecordingClient {
             let first = self.command.first().cloned().unwrap_or_default();
             Ok(LspDiagnosticsResult {
                 items: vec![diagnostic(&format!("checked by {first}"))],
+                unconfirmed: None,
                 transient_error: None,
             })
         })

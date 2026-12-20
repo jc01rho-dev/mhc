@@ -109,14 +109,22 @@ pub async fn execute_lsp_diagnostics(
                 .iter()
                 .map(|failure| json!({ "file": failure.file, "error": failure.error }))
                 .collect();
-            return Ok(ToolExecutionResult::text(
-                output.output,
-                details(json!({
-                    "filePath": file_path, "severity": severity_text, "mode": "directory",
-                    "diagnostics": [], "totalDiagnostics": output.total_diagnostics,
-                    "truncated": false, "fileFailures": failures,
-                })),
-            ));
+            let unconfirmed: Vec<Value> = output
+                .unconfirmed_files
+                .iter()
+                .map(|entry| {
+                    json!({ "file": entry.file, "kind": entry.kind, "message": entry.message })
+                })
+                .collect();
+            let mut detail_map = details(json!({
+                "filePath": file_path, "severity": severity_text, "mode": "directory",
+                "diagnostics": [], "totalDiagnostics": output.total_diagnostics,
+                "truncated": false, "fileFailures": failures,
+            }));
+            if !unconfirmed.is_empty() {
+                detail_map.insert("unconfirmedFiles".to_string(), Value::Array(unconfirmed));
+            }
+            return Ok(ToolExecutionResult::text(output.output, detail_map));
         }
 
         let result = with_lsp_client(
