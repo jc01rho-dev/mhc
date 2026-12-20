@@ -8500,6 +8500,46 @@ impl AgentSession {
         })
     }
 
+    /// senpi `engineTurnCap` getter (senpi#7138): the cap that pauses automatic turns now, if any.
+    pub fn engine_turn_cap(&self) -> Option<serde_json::Value> {
+        if self
+            .agent_run_active
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || self.state().prompt_start_pending
+        {
+            return None;
+        }
+        let history = self.with_session_manager(|manager| {
+            manager.reduce_history(&crate::engine_turn_limit::ENGINE_TURN_HISTORY)
+        });
+        let settings = self.with_settings_manager(|manager| manager.get_engine_turn_settings());
+        let bound = |value: i64| usize::try_from(value).unwrap_or(0);
+        let resume_window = self
+            .engine_resume_window
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let limits = crate::engine_turn_limit::EngineTurnLimits {
+            max_per_user_input: bound(settings.max_per_user_input),
+            max_tool_free_per_minute: bound(settings.max_tool_free_per_minute),
+            max_per_resume_window: resume_window.then(|| bound(settings.max_per_resume_window)),
+        };
+        let now = maho_ai::utils::diagnostics::now_ms();
+        let starts = lock(&self.engine_turn_starts).clone();
+        crate::engine_turn_limit::engine_turn_stop(&history, now, &limits, &starts).map(|stop| {
+            let (reason, count) = match stop.reason {
+                crate::engine_turn_limit::EngineTurnStopReason::ResumeWindow => {
+                    ("cap-per-resume-window", stop.since_user_input)
+                }
+                crate::engine_turn_limit::EngineTurnStopReason::PerUserInput => {
+                    ("cap-per-message", stop.since_user_input)
+                }
+                crate::engine_turn_limit::EngineTurnStopReason::ToolFreeRate => {
+                    ("cap-per-minute", stop.tool_free_in_window)
+                }
+            };
+            serde_json::json!({"reason": reason, "count": count})
+        })
+    }
+
     fn stop_engine_turn_with_release(&self, custom_type: &str, released: bool) -> bool {
         use crate::engine_turn_limit::{
             ENGINE_TURN_LIMIT_ENTRY_TYPE, ENGINE_TURN_LIMIT_EVENT, EngineTurnStopReason,

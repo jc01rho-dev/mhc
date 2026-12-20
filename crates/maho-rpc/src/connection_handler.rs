@@ -789,6 +789,49 @@ pub fn build_rpc_session_state_with_dialogs(
             state["entries"] = serde_json::Value::Array(entries);
         }
     }
+
+    // senpi#8849: report session quiescence with each state snapshot.
+    let lifecycle_value = state
+        .get("lifecycle")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let Ok(lifecycle) = serde_json::from_value::<
+        maho_core::session_lifecycle_types::SessionLifecycle,
+    >(lifecycle_value) else {
+        return state;
+    };
+    let holds: Vec<String> = session
+        .holds()
+        .iter()
+        .map(|hold| hold.kind.as_str().to_owned())
+        .collect();
+    let (activity_busy, _) = session.owned_activity();
+    let facts = maho_core::session_quiescence::SessionQuiescenceFacts {
+        lifecycle,
+        holds,
+        activity_busy,
+        is_streaming: session.is_streaming(),
+        is_compacting: session.is_compacting(),
+        is_bash_running: session.is_bash_running(),
+        run_paused: session.run_paused(),
+        pending_message_count: session.pending_message_count(),
+        paused_held_input_count: session.paused_held_input_count(),
+        pending_questions: 0,
+        pending_dialogs: pending_dialogs.len(),
+        retry_wait_until: session.retry_wait().map(|wait| wait.until.clone()),
+        engine_turn_cap: session.engine_turn_cap().is_some(),
+        blocked_by_history: session.blocked_by_history().is_some(),
+    };
+    let live = maho_core::session_quiescence::SessionQuiescenceLive {
+        input_admission_pending: session.external_admission().has_input_work(),
+        pending_delivery: session.external_admission().has_pending_deliveries()
+            || session.has_pending_bash_messages(),
+        retrying: session.is_retrying(),
+    };
+    let quiescence = maho_core::session_quiescence::session_quiescence(&facts, &live);
+    if let Ok(value) = serde_json::to_value(quiescence) {
+        state["quiescence"] = value;
+    }
     state
 }
 /// The classic `get_protocol_info` capabilities that precede the tool-runtime and negotiated ones (senpi

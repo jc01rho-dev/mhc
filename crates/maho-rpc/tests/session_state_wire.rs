@@ -396,3 +396,24 @@ async fn installing_a_runtime_puts_it_under_the_open_personas_grants() {
     );
     session.dispose().await;
 }
+
+#[tokio::test]
+async fn state_carries_session_quiescence_for_an_idle_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session_in(&temp).await;
+    let state = build_rpc_session_state(&session, None);
+    let lifecycle = session.lifecycle_snapshot();
+    assert_eq!(
+        state["quiescence"],
+        json!({
+            "version": 1,
+            "seq": lifecycle["seq"],
+            "epoch": lifecycle["epoch"],
+            "humanInputRevision": lifecycle["humanInputRevision"],
+            "quiet": true,
+            "reason": "idle",
+            "blockers": []
+        })
+    );
+    session.dispose().await;
+}
