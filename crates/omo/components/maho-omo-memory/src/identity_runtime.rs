@@ -939,6 +939,58 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn given_a_held_reflection_scheduler_lock_when_a_pass_beside_the_turn_reconciles_then_it_waits_for_the_lock_while_the_default_pass_defers()
+     {
+        // given
+        let root = tempfile::tempdir().unwrap();
+        let runtime = latch_runtime(root.path());
+        let now = || 4_000_000_000_000_i64;
+        let launch = |_run: &memory_core::reflection::ReservedRun| {};
+        let locks = &runtime.identity.identity_paths.locks;
+        std::fs::create_dir_all(locks).unwrap();
+        let lock_path = memory_core::locks::reflection_scheduler_lock_path(locks);
+        let reader =
+            memory_core::locks::create_lock_record("reflection-scheduler", Default::default())
+                .unwrap();
+        memory_core::locks::acquire_lock(
+            &lock_path,
+            &reader,
+            &memory_core::locks::AcquireLockOptions::default(),
+        )
+        .unwrap();
+        let probe = plant_pass_probe(&runtime, "held");
+        let waiting = IdentityReconcileOptions {
+            skip_unchanged: false,
+            on_scheduler_contention: SchedulerContention::Wait,
+        };
+
+        // when
+        let deferred = runtime
+            .reconcile_with_options(&now, &SweepRecovery, &launch, None, Default::default())
+            .await;
+        let deferred_probe = probe.exists();
+        // The holder never releases, so the waiting pass spends the lock's bounded wait and meets it.
+        let waited = runtime
+            .reconcile_with_options(&now, &SweepRecovery, &launch, None, waiting)
+            .await;
+        memory_core::locks::release_lock(&lock_path, &reader).unwrap();
+        let after_release = runtime
+            .reconcile_with_options(&now, &SweepRecovery, &launch, None, waiting)
+            .await;
+
+        // then
+        assert_eq!(deferred, Ok(Vec::new()), "the default pass defers");
+        assert!(deferred_probe, "a deferred pass reconciles nothing");
+        let error = waited.expect_err("the waiting pass does not defer");
+        assert!(error.starts_with("Lock is held"), "{error}");
+        assert_eq!(after_release, Ok(Vec::new()));
+        assert!(
+            !probe.exists(),
+            "the waiting pass runs once the lock is free"
+        );
+    }
+
     #[test]
     fn native_store_reserves_manual_run_and_adapts_state() {
         let root = tempfile::tempdir().unwrap();
