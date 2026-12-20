@@ -89,6 +89,15 @@ async fn dispatch_in_session(
     dispatch_with(api, EventKind::ToolResult, event, &ctx).await
 }
 
+async fn dispatch_with_skills(
+    api: &ExtensionApi,
+    event: &mut ExtensionEvent,
+    skills: Vec<maho_ext_api::Skill>,
+) -> EventResult {
+    let ctx = support::context_with_skills("/tmp", "session", skills);
+    dispatch_with(api, EventKind::ToolResult, event, &ctx).await
+}
+
 fn appended_text(result: &EventResult) -> Option<String> {
     let EventResult::ToolResult(result) = result else {
         return None;
@@ -185,6 +194,54 @@ async fn a_disabled_reminder_appends_nothing() {
         dispatch(&api, &mut event).await,
         EventResult::None
     ));
+}
+
+// Upstream `#given a session whose skill listing lacks github (disabled_skills, enabled_skills or
+// an empty bundled root) #when gh runs #then nothing is appended`: the session listing is the one
+// the prompt index, `/skill` and the `skill` tool read, so a skill config, an allow-list or a
+// missing bundled root leaves `github` out of it the same way.
+#[tokio::test]
+async fn a_session_whose_skill_listing_lacks_github_gets_no_reminder() {
+    let api = with_enabled(true);
+    let mut event = bash_result("gh pr view 12");
+    let skills = vec![
+        support::listed_skill("git"),
+        support::listed_skill("programming"),
+    ];
+    assert!(matches!(
+        dispatch_with_skills(&api, &mut event, skills).await,
+        EventResult::None
+    ));
+}
+
+// Upstream `#given a host that cannot list the session's skills #when gh runs #then nothing is
+// appended`: a host without `getCommands` answers no listing, which reads as not listing github.
+#[tokio::test]
+async fn a_host_that_cannot_list_the_sessions_skills_gets_no_reminder() {
+    let api = with_enabled(true);
+    let mut event = bash_result("gh pr view 12");
+    assert!(matches!(
+        dispatch_with_skills(&api, &mut event, Vec::new()).await,
+        EventResult::None
+    ));
+}
+
+// Upstream `#given github listed by a non-skill source only #when gh runs #then nothing is
+// appended`: the native listing carries skills alone (a prompt or extension command named
+// `skill:github` never enters it), so no other source can produce the entry that gates this.
+// The mirror case — the listing holds github — still reminds:
+#[tokio::test]
+async fn a_skill_listing_holding_github_gets_the_reminder() {
+    let api = with_enabled(true);
+    let mut event = bash_result("gh pr view 12");
+    let skills = vec![
+        support::listed_skill("git"),
+        support::listed_skill("github"),
+    ];
+    assert_eq!(
+        appended_text(&dispatch_with_skills(&api, &mut event, skills).await).as_deref(),
+        Some(GITHUB_CLI_REMINDER)
+    );
 }
 
 #[tokio::test]
