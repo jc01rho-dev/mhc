@@ -1,6 +1,6 @@
 use account_core::machine_device::{
-    MachineAlreadySignedIn, MachineCredentialUnreadable, MachineRefusal,
-    refuse_second_machine_device,
+    MachineAlreadySignedIn, MachineCredentialUnreadable, MachineDeviceOptions,
+    MachineHeldByDeviceService, MachineRefusal, refuse_second_machine_device,
 };
 use account_core::protocol::{Credentials, DeviceRef, Grant, SignInError, Token};
 use account_core::session::{
@@ -9,6 +9,8 @@ use account_core::session::{
 use futures::FutureExt;
 use futures::executor::block_on;
 use futures::future::BoxFuture;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const STEPS: &str = "To start over, remove this computer's device on the Devices page if it is still listed, then run omo account forget, then sign in again. omo account forget ends this computer's local sign-in and has its device service forget the device, without signing the device out on the OmO service.";
 
@@ -40,18 +42,33 @@ fn stored() -> Credentials {
 
 type Read = Box<dyn Fn() -> Result<Option<Credentials>, SessionError> + Send + Sync>;
 
-struct Session(Read);
+struct Session {
+    read: Read,
+    forgotten: Arc<AtomicBool>,
+}
 
 impl AccessSnapshot for Session {
     fn access_snapshot(&self) -> BoxFuture<'_, Result<Option<Credentials>, SessionError>> {
-        async move { (self.0)() }.boxed()
+        if self.forgotten.load(Ordering::SeqCst) {
+            return async { Ok(None) }.boxed();
+        }
+        let read = self.read.as_ref();
+        async move { read() }.boxed()
+    }
+
+    fn forget(&self) -> BoxFuture<'_, ()> {
+        self.forgotten.store(true, Ordering::SeqCst);
+        async {}.boxed()
     }
 }
 
 fn session(
     read: impl Fn() -> Result<Option<Credentials>, SessionError> + Send + Sync + 'static,
 ) -> Session {
-    Session(Box::new(read))
+    Session {
+        read: Box::new(read),
+        forgotten: Arc::new(AtomicBool::new(false)),
+    }
 }
 
 fn nothing_stored() -> Session {
@@ -117,6 +134,19 @@ fn refuse(session: &Session, service: Option<&Service>) -> Result<(), MachineRef
     block_on(refuse_second_machine_device(
         session,
         service.map(|service| service as &dyn DeviceServiceHandoff),
+        MachineDeviceOptions::default(),
+    ))
+}
+
+fn refuse_with(
+    session: &Session,
+    service: Option<&Service>,
+    options: MachineDeviceOptions,
+) -> Result<(), MachineRefusal> {
+    block_on(refuse_second_machine_device(
+        session,
+        service.map(|service| service as &dyn DeviceServiceHandoff),
+        options,
     ))
 }
 
@@ -131,6 +161,13 @@ fn unreadable_refusal(result: Result<(), MachineRefusal>) -> MachineCredentialUn
     match result {
         Err(MachineRefusal::CredentialUnreadable(refusal)) => refusal,
         other => panic!("expected MachineCredentialUnreadable, got {other:?}"),
+    }
+}
+
+fn held_by_device_service(result: Result<(), MachineRefusal>) -> MachineHeldByDeviceService {
+    match result {
+        Err(MachineRefusal::HeldByDeviceService(refusal)) => refusal,
+        other => panic!("expected MachineHeldByDeviceService, got {other:?}"),
     }
 }
 
@@ -320,6 +357,7 @@ fn a_device_service_that_does_not_report_a_device_holds_none() {
     let result = block_on(refuse_second_machine_device(
         &nothing_stored(),
         Some(&Bare as &dyn DeviceServiceHandoff),
+        MachineDeviceOptions::default(),
     ));
     assert!(result.is_ok());
 }
@@ -352,4 +390,66 @@ fn any_other_read_error_is_passed_through_unchanged() {
         }
         other => panic!("expected the read error, got {other:?}"),
     }
+}
+
+// #13858: a held uncertain refresh had no way forward but a terminal `omo account forget`, which
+// an app acting for the owner must never run unasked. `startOver` is that owner-confirmed step,
+// and it never signs another app out.
+#[test]
+fn start_over_with_no_device_service_holding_forgets_the_uncertain_item_and_proceeds() {
+    let session = ended("refresh_recovery_expired");
+    let result = refuse_with(
+        &session,
+        Some(&service(MachineDeviceState::Absent)),
+        MachineDeviceOptions { start_over: true },
+    );
+    assert!(result.is_ok());
+    assert_eq!(block_on(session.access_snapshot()), Ok(None));
+}
+
+#[test]
+fn start_over_with_the_device_service_holding_refuses_and_forgets_nothing() {
+    let session = ended("refresh_recovery_expired");
+    let refusal = held_by_device_service(refuse_with(
+        &session,
+        Some(&service(desktop())),
+        MachineDeviceOptions { start_over: true },
+    ));
+    assert!(refusal.message.contains("OmO Desktop on Studio"));
+    assert!(refusal.message.contains("so omo did not start over"));
+    assert!(matches!(
+        block_on(session.access_snapshot()),
+        Err(SessionError::Ended(ended)) if ended.code == "refresh_recovery_expired"
+    ));
+}
+
+#[test]
+fn a_usable_sign_in_is_never_started_over_it_refuses_as_already_signed_in() {
+    let session = session(|| Ok(Some(stored())));
+    let result = refuse_with(
+        &session,
+        Some(&service(MachineDeviceState::Absent)),
+        MachineDeviceOptions { start_over: true },
+    );
+    assert!(matches!(result, Err(MachineRefusal::AlreadySignedIn(_))));
+    let stored = block_on(session.access_snapshot())
+        .expect("read")
+        .expect("stored");
+    assert_eq!(stored.grant.device.id, "dev-machine");
+}
+
+#[test]
+fn without_start_over_an_uncertain_item_still_refuses_with_the_terminal_steps() {
+    let session = ended("refresh_recovery_expired");
+    let refused = already(refuse(&session, Some(&service(MachineDeviceState::Absent))));
+    assert_eq!(
+        refused.message,
+        format!(
+            "This computer's OmO sign-in has a refresh whose outcome is unknown. omo kept its credential and keys and did not register another device. {STEPS}"
+        )
+    );
+    assert!(matches!(
+        block_on(session.access_snapshot()),
+        Err(SessionError::Ended(ended)) if ended.code == "refresh_recovery_expired"
+    ));
 }

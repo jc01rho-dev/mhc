@@ -182,4 +182,10 @@ pub trait DeviceServiceHandoff: Send + Sync {
 /// refreshed when it is due. `None` when nothing is stored.
 pub trait AccessSnapshot {
     fn access_snapshot(&self) -> BoxFuture<'_, Result<Option<Credentials>, SessionError>>;
+
+    /// `session.forget()`: forgets omo's own stored sign-in item under the credential lock
+    /// (#13858). A caller that does not say forgets nothing.
+    fn forget(&self) -> BoxFuture<'_, ()> {
+        async {}.boxed()
+    }
 }
