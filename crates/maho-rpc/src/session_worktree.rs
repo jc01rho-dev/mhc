@@ -282,7 +282,13 @@ mod tests {
         std::fs::create_dir_all(dir.join("first")).unwrap();
         let head = dir.join(".git").join("HEAD");
         let first = dir.join("first").to_string_lossy().to_string();
-        for invalid in ["ref: refs/heads/../a", "ref: refs/heads/one\nmore"] {
+        let oversized = "x".repeat(8192);
+        let invalid_values = [
+            "ref: refs/heads/../a",
+            "ref: refs/heads/one\nmore",
+            oversized.as_str(),
+        ];
+        for invalid in invalid_values {
             std::fs::write(&head, invalid).unwrap();
             let loc = session_worktrees_sync([first.clone()]);
             assert_eq!(loc.get(&first), Some(&SessionWorktree::default()));

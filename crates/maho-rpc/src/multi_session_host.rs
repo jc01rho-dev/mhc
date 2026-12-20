@@ -9501,6 +9501,208 @@ mod handoff_tests {
         assert_eq!(data["durableSessionId"], data["state"]["sessionId"]);
         assert_ne!(data["durableSessionId"], data["sessionId"]);
     }
+
+    // senpi#8879 (port of test/suite/regressions/8879-worktree-rows.test.ts scenario 1): list_sessions rows,
+    // subscribe snapshots and the first open status event carry the linked worktree root and branch; a branch
+    // change is re-read on the next snapshot/listing, a detached HEAD reports the root with no branch, and
+    // removing the checkout marker drops both fields. The fork's faux runtime pins the session cwd to the host
+    // temp dir, so the upstream nested `root/src` open is represented by a root checkout here; nested checkout
+    // traversal is covered by the `resolves_shared_checkout_and_nested` unit test.
+    #[tokio::test]
+    async fn list_and_status_rows_carry_the_linked_worktree_root_and_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let root_str = root.to_string_lossy().to_string();
+
+        // A linked-worktree checkout: `.git` is a file pointing at the admin dir that holds HEAD.
+        let admin = root.join("worktrees").join("linked");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(root.join(".git"), "gitdir: worktrees/linked\n").unwrap();
+        let head = admin.join("HEAD");
+        std::fs::write(&head, "ref: refs/heads/feat/x\n").unwrap();
+        let canonical_root = std::fs::canonicalize(&root)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut observer = peer(&core, "observer");
+        let mut owner = peer(&core, "owner");
+
+        // The observer subscribes before the owner opens, so the first pushed status is the open delta.
+        core.handle(
+            Some("observer"),
+            &serde_json::json!({"id": "sub1", "type": "subscribe_sessions"}).to_string(),
+        )
+        .await
+        .unwrap();
+        let first_sub = reply_to(&mut observer, "sub1").await;
+        assert_eq!(first_sub["success"], true, "initial subscribe: {first_sub}");
+        let subscription_id = first_sub["data"]["subscriptionId"]
+            .as_str()
+            .expect("a subscriptionId")
+            .to_owned();
+
+        // The owner opens a session at the checkout root.
+        core.handle(
+            Some("owner"),
+            &serde_json::json!({"id": "o", "type": "open_session", "cwd": root_str}).to_string(),
+        )
+        .await
+        .unwrap();
+        let opened = reply_to(&mut owner, "o").await;
+        assert_eq!(opened["success"], true, "open reply: {opened}");
+        let session_id = opened["data"]["sessionId"]
+            .as_str()
+            .expect("an opened sessionId")
+            .to_owned();
+
+        // The first open status event carrying the observed worktree and branch.
+        let event = wait_for_open_worktree(
+            &mut observer,
+            &subscription_id,
+            &session_id,
+            &canonical_root,
+            "feat/x",
+        )
+        .await;
+        assert_eq!(event["worktree"], canonical_root);
+        assert_eq!(event["branch"], "feat/x");
+
+        // list_sessions rows carry the same location.
+        core.handle(
+            Some("observer"),
+            &serde_json::json!({"id": "list1", "type": "list_sessions"}).to_string(),
+        )
+        .await
+        .unwrap();
+        let list1 = reply_to(&mut observer, "list1").await;
+        let row1 = find_session_row(&list1, &session_id);
+        assert_eq!(row1["worktree"], canonical_root);
+        assert_eq!(row1["branch"], "feat/x");
+
+        // A fresh subscribe snapshot carries it too.
+        let snap2 = request_snapshot(&core, "observer", &mut observer, "sub2").await;
+        let snap_row2 = snap2
+            .as_array()
+            .expect("snapshot is an array")
+            .iter()
+            .find(|r| r["sessionId"] == session_id)
+            .expect("a snapshot row for the opened session");
+        assert_eq!(snap_row2["worktree"], canonical_root);
+        assert_eq!(snap_row2["branch"], "feat/x");
+
+        // A branch change is re-read on the next snapshot and listing.
+        std::fs::write(&head, "ref: refs/heads/next\n").unwrap();
+        let snap3 = request_snapshot(&core, "observer", &mut observer, "sub3").await;
+        let snap_row3 = snap3
+            .as_array()
+            .expect("snapshot is an array")
+            .iter()
+            .find(|r| r["sessionId"] == session_id)
+            .expect("a snapshot row");
+        assert_eq!(snap_row3["branch"], "next");
+        core.handle(
+            Some("observer"),
+            &serde_json::json!({"id": "list2", "type": "list_sessions"}).to_string(),
+        )
+        .await
+        .unwrap();
+        let list2 = reply_to(&mut observer, "list2").await;
+        let row2 = find_session_row(&list2, &session_id);
+        assert_eq!(row2["branch"], "next");
+
+        // A detached HEAD reports the worktree root but no branch.
+        std::fs::write(&head, format!("{}\n", "a".repeat(40))).unwrap();
+        core.handle(
+            Some("observer"),
+            &serde_json::json!({"id": "list3", "type": "list_sessions"}).to_string(),
+        )
+        .await
+        .unwrap();
+        let list3 = reply_to(&mut observer, "list3").await;
+        let row3 = find_session_row(&list3, &session_id);
+        assert_eq!(row3["worktree"], canonical_root);
+        assert!(row3.get("branch").is_none(), "detached list row: {row3}");
+        let snap4 = request_snapshot(&core, "observer", &mut observer, "sub4").await;
+        let snap_row4 = snap4
+            .as_array()
+            .expect("snapshot is an array")
+            .iter()
+            .find(|r| r["sessionId"] == session_id)
+            .expect("a snapshot row");
+        assert_eq!(snap_row4["worktree"], canonical_root);
+        assert!(
+            snap_row4.get("branch").is_none(),
+            "detached snapshot row: {snap_row4}"
+        );
+
+        // Removing the checkout marker drops the worktree fields from the next listing.
+        std::fs::remove_file(root.join(".git")).unwrap();
+        core.handle(
+            Some("observer"),
+            &serde_json::json!({"id": "list4", "type": "list_sessions"}).to_string(),
+        )
+        .await
+        .unwrap();
+        let list4 = reply_to(&mut observer, "list4").await;
+        let row4 = find_session_row(&list4, &session_id);
+        assert!(
+            row4.get("worktree").is_none(),
+            "removed checkout row: {row4}"
+        );
+        assert!(row4.get("branch").is_none());
+    }
+
+    async fn wait_for_open_worktree(
+        reader: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+        subscription_id: &str,
+        session_id: &str,
+        worktree: &str,
+        branch: &str,
+    ) -> serde_json::Value {
+        loop {
+            let record = next(reader).await;
+            if record["type"] == "session_status"
+                && record["subscriptionId"] == subscription_id
+                && record["sessionId"] == session_id
+                && record["worktree"] == worktree
+                && record["branch"] == branch
+            {
+                return record;
+            }
+        }
+    }
+
+    fn find_session_row<'a>(
+        listed: &'a serde_json::Value,
+        session_id: &str,
+    ) -> &'a serde_json::Value {
+        listed["data"]["sessions"]
+            .as_array()
+            .expect("list_sessions data.sessions is an array")
+            .iter()
+            .find(|row| row["sessionId"] == session_id)
+            .expect("a listed row for the opened session")
+    }
+
+    async fn request_snapshot(
+        core: &std::sync::Arc<HostCore>,
+        connection: &str,
+        reader: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+        id: &str,
+    ) -> serde_json::Value {
+        core.handle(
+            Some(connection),
+            &serde_json::json!({"id": id, "type": "subscribe_sessions"}).to_string(),
+        )
+        .await
+        .unwrap();
+        let answer = reply_to(reader, id).await;
+        assert_eq!(answer["success"], true, "subscribe {id} failed: {answer}");
+        answer["data"]["snapshot"].clone()
+    }
+
     // Review LOW 6: a claim naming a persona never takes a speculative park; a claim without one does.
     #[tokio::test]
     async fn a_claim_naming_a_persona_misses_a_parked_session() {

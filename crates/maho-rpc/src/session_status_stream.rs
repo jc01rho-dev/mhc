@@ -892,4 +892,90 @@ mod tests {
         stream.drop_connection("observer");
         assert!(stream.dialog_targets(&source, "s1").is_empty());
     }
+
+    struct FixedSource {
+        id: String,
+        cwd: String,
+    }
+    impl SessionStatusSource for FixedSource {
+        fn session_ids(&self) -> Vec<String> {
+            vec![self.id.clone()]
+        }
+        fn view(&self, session_id: &str) -> Option<SessionView> {
+            (session_id == self.id.as_str()).then(|| SessionView {
+                entry: SessionStatusEntryView {
+                    state: RpcSessionState::Open,
+                    kind: "interactive",
+                    cwd: self.cwd.clone(),
+                    attachments: 1,
+                    last_activity_at: None,
+                    durable_session_id: None,
+                    session_path: None,
+                    name: None,
+                    context: serde_json::Map::new(),
+                    open_context: None,
+                },
+                runtime: Some(Default::default()),
+            })
+        }
+    }
+
+    // senpi#8879 scenario 4: a listing row that still carries stale worktree/branch for a checkout which has
+    // since disappeared is replaced by the live read (empty); the stale fields are stripped, not echoed.
+    #[test]
+    fn observe_worktrees_clears_stale_fields_when_the_checkout_disappeared() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().to_string_lossy().to_string();
+        drop(directory); // mkdtemp then rm: the checkout directory no longer exists.
+        let mut stream = SessionStatusStream::default();
+        let rows = stream.observe_worktrees(
+            &[json!({"sessionId": "s", "cwd": cwd.clone(), "worktree": cwd.clone(), "branch": "gone"})],
+            false,
+        );
+        assert_eq!(rows, vec![json!({"sessionId": "s", "cwd": cwd})]);
+    }
+
+    // senpi#8879 scenario 3 (forget half): a retained observation feeds snapshots, but forgetting the session
+    // detaches its slot so a later record carries no cached worktree/branch. The upstream concurrent
+    // out-of-order read race uses deferred mocked reader promises; the synchronous port has no injectable
+    // async reader seam, so that interleaving is not reproduced here (revision ordering is enforced by the
+    // monotonic revision guard in observe_worktrees).
+    #[test]
+    fn forget_drops_the_cached_worktree_observation() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git").join("HEAD"), "ref: refs/heads/feat/x\n").unwrap();
+        let cwd = root.to_string_lossy().to_string();
+
+        let mut stream = SessionStatusStream::default();
+        let observed =
+            stream.observe_worktrees(&[json!({"sessionId": "s", "cwd": cwd.clone()})], true);
+        assert_eq!(observed[0]["branch"], "feat/x");
+        assert!(observed[0]["worktree"].is_string());
+
+        let source = FixedSource {
+            id: "s".to_owned(),
+            cwd,
+        };
+        let delivery = Sent::default();
+        let subscribed = stream.subscribe(
+            &source,
+            &delivery,
+            "c",
+            parse_subscription(&json!({})).unwrap(),
+        );
+        assert_eq!(subscribed.snapshot[0]["branch"], "feat/x");
+
+        stream.forget("s");
+
+        let after = stream.subscribe(
+            &source,
+            &delivery,
+            "c2",
+            parse_subscription(&json!({})).unwrap(),
+        );
+        assert!(after.snapshot[0].get("worktree").is_none());
+        assert!(after.snapshot[0].get("branch").is_none());
+    }
 }
