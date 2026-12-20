@@ -176,11 +176,11 @@ mod tests {
     #[tokio::test]
     async fn an_exhausted_ladder_never_wraps_to_a_head_that_blipped_this_turn() {
         let mut controller = controller();
-        // The ladder retries the head at another level first and names the head again at its tail: the
-        // walk from `p/b` can reach `p/a` (the fork's wrap back to the head).
+        // The ladder starts at the running head (`p/a:off`), steps to `p/b`, and names the head again at
+        // its tail: the walk from `p/b` can reach `p/a` (the fork's wrap back to the head).
         controller.deps.chains = FallbackChains::from([(
             "p/a".to_owned(),
-            vec!["p/a:high".to_owned(), "p/b".to_owned(), "p/a".to_owned()],
+            vec!["p/a:off".to_owned(), "p/b".to_owned(), "p/a".to_owned()],
         )]);
         assert!(
             controller
