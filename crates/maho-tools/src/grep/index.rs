@@ -480,9 +480,7 @@ pub fn create_grep_tool_definition(cwd: PathBuf, options: GrepToolOptions) -> To
             } else {
                 None
             };
-            let engine = if scan.regex_engine == "pcre2"
-                || std::env::var("SENPI_GREP_ENGINE").as_deref() == Ok("rg")
-            {
+            let engine = if scan.regex_engine == "pcre2" || super::select_engine::rg_forced() {
                 "rg"
             } else {
                 "native"
