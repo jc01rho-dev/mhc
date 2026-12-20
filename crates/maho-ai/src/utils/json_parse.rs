@@ -88,12 +88,50 @@ pub fn should_reparse_streaming_json(total_len: usize, last_parsed_len: usize) -
         || total_len.saturating_sub(last_parsed_len) >= total_len / 8
 }
 
-/// Parses possibly incomplete streamed tool-call JSON; anything unparseable yields `{}`.
-pub fn parse_streaming_json(partial_json: Option<&str>) -> Value {
-    let Some(partial_json) = partial_json.filter(|json| !crate::utils::js::trim(json).is_empty())
-    else {
-        return Value::Object(Map::new());
-    };
+/// True when `json` ends inside a string or leaves more `{`/`[` open than it closes outside
+/// strings. No complete JSON text does either, and `repair_json` rewrites only string contents
+/// while keeping the same string boundaries, so `serde_json` fails for the text and for its repair
+/// alike.
+fn ends_incomplete(json: &str) -> bool {
+    let bytes = json.as_bytes();
+    let mut depth = 0_i64;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => match closing_quote(bytes, index) {
+                Some(end) => index = end,
+                None => return true,
+            },
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            _ => {}
+        }
+        index += 1;
+    }
+    depth > 0
+}
+
+/// The quote that closes the string opened at `open`, if any. A quote after an odd run of
+/// backslashes is escaped.
+fn closing_quote(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut from = open + 1;
+    while let Some(offset) = bytes[from..].iter().position(|&byte| byte == b'"') {
+        let quote = from + offset;
+        let backslashes = bytes[..quote]
+            .iter()
+            .rev()
+            .take_while(|&&byte| byte == b'\\')
+            .count();
+        if backslashes.is_multiple_of(2) {
+            return Some(quote);
+        }
+        from = quote + 1;
+    }
+    None
+}
+
+/// The `partial-json` attempts: the text as is, then its repair; anything unparseable yields `{}`.
+fn parse_partial_json(partial_json: &str) -> Value {
     let or_empty = |value: Value| {
         if value.is_null() {
             Value::Object(Map::new())
@@ -101,11 +139,26 @@ pub fn parse_streaming_json(partial_json: Option<&str>) -> Value {
             value
         }
     };
-    parse_json_with_repair::<Value>(partial_json)
+    partial_parse(partial_json)
         .ok()
-        .or_else(|| partial_parse(partial_json).ok().map(or_empty))
+        .map(or_empty)
         .or_else(|| partial_parse(&repair_json(partial_json)).ok().map(or_empty))
         .unwrap_or_else(|| Value::Object(Map::new()))
+}
+
+/// Parses possibly incomplete streamed tool-call JSON; anything unparseable yields `{}`.
+pub fn parse_streaming_json(partial_json: Option<&str>) -> Value {
+    let Some(partial_json) = partial_json.filter(|json| !crate::utils::js::trim(json).is_empty())
+    else {
+        return Value::Object(Map::new());
+    };
+    // Almost every streamed prefix is incomplete: skip the parse and repair attempts that could
+    // only fail.
+    if ends_incomplete(partial_json) {
+        return parse_partial_json(partial_json);
+    }
+    parse_json_with_repair::<Value>(partial_json)
+        .unwrap_or_else(|_| parse_partial_json(partial_json))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -407,5 +460,208 @@ mod tests {
         ));
         assert!(matches!(partial_parse("\"abc"), Ok(Value::String(s)) if s == "abc"));
         assert_eq!(partial_parse("[1, -"), Ok(json!([1])));
+    }
+
+    /// The parse chain before the completeness scan: `parse_streaming_json` may skip only attempts
+    /// that could only fail, so on every prefix it must answer exactly like this chain.
+    fn parse_through_every_attempt(json: &str) -> Value {
+        if crate::utils::js::trim(json).is_empty() {
+            return Value::Object(Map::new());
+        }
+        let or_empty = |value: Value| {
+            if value.is_null() {
+                Value::Object(Map::new())
+            } else {
+                value
+            }
+        };
+        parse_json_with_repair::<Value>(json)
+            .ok()
+            .or_else(|| partial_parse(json).ok().map(or_empty))
+            .or_else(|| partial_parse(&repair_json(json)).ok().map(or_empty))
+            .unwrap_or_else(|| Value::Object(Map::new()))
+    }
+
+    /// Exact shape of a parsed value: `preserve_order` keeps key order and `-0.0` versus `0.0`.
+    fn outcome(parse: impl Fn(&str) -> Value, json: &str) -> String {
+        parse(json).to_string()
+    }
+
+    fn prefixes(json: &str) -> impl Iterator<Item = &str> {
+        json.char_indices()
+            .map(|(index, _)| index)
+            .chain(std::iter::once(json.len()))
+            .map(move |end| &json[..end])
+    }
+
+    #[test]
+    fn parse_streaming_json_answers_like_the_full_parse_chain_on_every_prefix() {
+        for (label, json) in streams() {
+            let mut mismatches: Vec<(String, String, String)> = Vec::new();
+            for prefix in prefixes(&json) {
+                let expected = outcome(parse_through_every_attempt, prefix);
+                let actual = outcome(|text| parse_streaming_json(Some(text)), prefix);
+                if expected != actual {
+                    mismatches.push((prefix.to_owned(), expected, actual));
+                }
+            }
+            assert!(mismatches.is_empty(), "{label}: {mismatches:#?}");
+        }
+    }
+
+    #[test]
+    fn returns_an_empty_object_for_missing_and_blank_input() {
+        assert_eq!(parse_streaming_json(None), json!({}));
+        assert_eq!(parse_streaming_json(Some("")), json!({}));
+        assert_eq!(parse_streaming_json(Some(" \n\t")), json!({}));
+    }
+
+    fn streams() -> Vec<(&'static str, String)> {
+        let mut all = streams_a();
+        all.extend(streams_b());
+        all.extend(streams_c());
+        all
+    }
+
+    fn streams_a() -> Vec<(&'static str, String)> {
+        let long_edit = json!({
+            "path": "/repo/packages/tui/src/components/markdown.ts",
+            "edits": (0..8)
+                .map(|index: i32| {
+                    json!({
+                        "oldText": format!(
+                            "export function render{index}(lines: string[]): string {{\n\treturn lines.join(\"\\n\"); // 한글 ✓ 😀\n}}"
+                        ),
+                        "newText": format!(
+                            "export const render{index} = (rows: string[]) => rows.map((row) => `${{row}}\\t`).join(\"\\r\\n\");"
+                        ),
+                        "replaceAll": index % 2 == 0,
+                        "line": -12.5e3 + f64::from(index),
+                        "note": null,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        });
+        vec![
+            (
+                "edit tool arguments with code, escapes and unicode",
+                long_edit.to_string(),
+            ),
+            (
+                "shell command with nested quotes",
+                json!({
+                    "command": "printf \"%s\\n\" \"$HOME\" | grep -E '^/Users/[a-z]+$' && echo \"ok\"",
+                    "timeout": 120000,
+                })
+                .to_string(),
+            ),
+            (
+                "escaped control characters, separators and numbers",
+                json!({
+                    "content": "a\nb\u{0000}c\u{001f}d\u{2028}e",
+                    "numbers": [0.0, 1e-7, -12.5e10, 3.14159, 9007199254740991_i64],
+                })
+                .to_string(),
+            ),
+            (
+                "nested containers and literals",
+                json!({
+                    "deep": [[1, [2, [3, { "k": "v" }]]], [], {}],
+                    "flags": [true, false, null],
+                })
+                .to_string(),
+            ),
+            (
+                "negative zero and exponent tokens",
+                r#"{"neg":-0,"exp":1E+2,"frac":-0.5e-1,"list":[-0,0]}"#.to_string(),
+            ),
+            (
+                "backslash runs before quotes",
+                r#"{"a":"x\\","b":"y\\\"z","c":"\\\\","d":"\"","e":"\/"}"#.to_string(),
+            ),
+            (
+                "even backslash run closing a string before a repairable one",
+                "{\"a\":\"x\\\\\",\"b\":\"raw\nline\"}".to_string(),
+            ),
+            (
+                "even backslash run closing a string before a prototype-named key",
+                r#"{"p":"\\","__proto__":{"x":1}}"#.to_string(),
+            ),
+            (
+                "unicode escapes and surrogate pairs",
+                r#"{"u":"\u00e9\ud83d\ude00","raw":"😀한"}"#.to_string(),
+            ),
+            (
+                "prototype-named keys",
+                r#"{"__proto__":{"polluted":true},"constructor":"x","a":1}"#.to_string(),
+            ),
+        ]
+    }
+
+    fn streams_b() -> Vec<(&'static str, String)> {
+        vec![
+            (
+                "padding around the value",
+                r#"  {"padded": [ 1 , 2 ] }  "#.to_string(),
+            ),
+            (
+                "top-level array",
+                r#"[1, -2.5e-3, true, false, null, "s"]"#.to_string(),
+            ),
+            ("top-level string", r#""say \"hi\"""#.to_string()),
+            ("top-level number", "-12.75e+3".to_string()),
+            ("top-level null", "null".to_string()),
+            ("top-level boolean", "false".to_string()),
+            (
+                "deep nesting",
+                format!("{}{}", "[".repeat(48), "]".repeat(48)),
+            ),
+            (
+                "raw control characters inside strings",
+                "{\"cmd\":\"echo a\nb\tc\",\"d\":1}".to_string(),
+            ),
+            (
+                "invalid escapes in a Windows path",
+                r#"{"path":"C:\Users\me\file.txt","q":"bad \q"}"#.to_string(),
+            ),
+            (
+                "truncated unicode escapes",
+                r#"{"a":"\u12","b":"\u12zz"}"#.to_string(),
+            ),
+        ]
+    }
+
+    fn streams_c() -> Vec<(&'static str, String)> {
+        vec![
+            (
+                "single quotes and unquoted keys",
+                "{'single': 1, unquoted: 2}".to_string(),
+            ),
+            ("trailing commas", r#"{"a": [1, 2,], "b": 1,}"#.to_string()),
+            ("extra and mismatched closers", r#"{"a": [1}}]"#.to_string()),
+            ("closers before openers", r#"]}{"a": 1"#.to_string()),
+            (
+                "trailing garbage and a second value",
+                r#"{"a": 1} x {"b": 2}"#.to_string(),
+            ),
+            (
+                "NaN and Infinity tokens",
+                r#"{"a": NaN, "b": Infinity, "c": -Infinity}"#.to_string(),
+            ),
+            (
+                "non-JSON whitespace around the value",
+                "\u{00a0}{\"nbsp\": 1}\u{2028}".to_string(),
+            ),
+            // A Rust `str` cannot hold a lone UTF-16 surrogate, so this row carries the escape text.
+            (
+                "lone surrogates inside a string",
+                r#"{"lone":"\ud800 x \udc00"}"#.to_string(),
+            ),
+            (
+                "string ending in an escaped quote",
+                r#"{"a":"x\""#.to_string(),
+            ),
+            ("bare minus and partial literals", "-tru".to_string()),
+        ]
     }
 }
