@@ -5227,8 +5227,8 @@
     "github": [
       {
         "path": "SKILL.md",
-        "bytes": 16175,
-        "sha256": "aef2a4624bb9677df76713b1aa34d96509847542a06b23c8c74f9d68ee801798",
+        "bytes": 16421,
+        "sha256": "610f1cd96c556e69c1d7fc525fdcddc711f80af60b24d5ed30d4ca800703feb4",
         "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/SKILL.md (SUL-1.0; local edit: line 3 names the git-master skill)"
       },
       {
@@ -5239,8 +5239,8 @@
       },
       {
         "path": "references/evidence-attachments.md",
-        "bytes": 1632,
-        "sha256": "cea20b8aea8b761392a5e6c2a1d30efe3fd6e79bda56b4c659491e5eae788cd2",
+        "bytes": 1461,
+        "sha256": "c59d711c5a6ab8eb3e474c5b54382717473235b43c8c7bea4f0b757380640c6c",
         "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/references/evidence-attachments.md (SUL-1.0)"
       },
       {
@@ -5512,6 +5512,12 @@
         "bytes": 898,
         "sha256": "19e365a61c6fdfa342018c01dbfbd96feb81cb1eb5e3d94e2a7ae21ce0ad30bc",
         "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/poly1305.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/pr-attach.ts",
+        "bytes": 6878,
+        "sha256": "3d4db2b7bed55a9a8353da9183208f85e6eceeafb6d5a574d53587b1c369624f",
+        "source": "omo@90fd6fb64aa808660074bcb3fc525cd741629753 (v5.1.149):packages/shared-skills/skills/github/scripts/src/pr-attach.ts (SUL-1.0)"
       },
       {
         "path": "scripts/src/pr-checkout.ts",
@@ -5869,8 +5875,8 @@
       },
       {
         "path": "scripts/surface.ts",
-        "bytes": 6347,
-        "sha256": "07193425b3571feb74230030c0baca035408b1c7f5f8c47a74ae91eeebf933b9",
+        "bytes": 6425,
+        "sha256": "d3d14f566e69f0b6ed5ac8fe447a66fdb62f3e9c339da2fcf1d29760aaad01ad",
         "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/surface.ts (SUL-1.0)"
       },
       {
@@ -8995,8 +9001,8 @@
     "invocation": "bun tools/package-native.mjs --binary <mhc> --output <install> --skill-source latest --git-bash-binary <omo-git-bash> --omowright-runtime <materialized runtime dir>; the installed tree is then exercised through the native app-server: `mhc app-server --listen stdio://` with MAHO_CODING_AGENT_DIR=<install> and JSON-RPC `skills/list` (crates/maho-server/src/app_server/skills.rs). The OMO packaged root itself (OMO_SENPI_SKILLS_ROOT -> builtin_skills_root()) is consumed by the onboarding, init-deep-advisor and skill-pointers components and by the telemetry skill_loaded event (crates/omo/components/maho-omo-telemetry/src/omo_native_tools.rs::builtin_skill_name); it has no CLI/RPC list surface of its own."
   },
   "contentBinding": {
-    "files": 968,
-    "declaredSha256": 968,
+    "files": 969,
+    "declaredSha256": 969,
     "unbound": 0,
     "mechanism": "The skills map declares each selected skill's complete file set; staging refuses a set that differs (a missing or extra file is `latest overlay is incomplete`). Every staged file is hashed into the package manifest at stage time, and every declared sha256 is checked against the overlay bytes before staging."
   }
