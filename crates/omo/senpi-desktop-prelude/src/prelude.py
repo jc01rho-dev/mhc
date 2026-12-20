@@ -11,15 +11,18 @@ def _make_computer():
             values.append(options)
         return values
 
-    def _invoke(arguments):
+    def _invoke_tool(name, arguments):
         # The tool result is {text, details?, images?, hasError?}: images display, details.value is the return value.
-        result = tool.computer(**arguments)
+        result = getattr(tool, name)(**arguments)
         if result.get("hasError"):
             raise RuntimeError(result["text"])
         for image in result.get("images") or []:
             display(image)
         details = result.get("details")
         return details.get("value") if isinstance(details, dict) else None
+
+    def _invoke(arguments):
+        return _invoke_tool("computer", arguments)
 
     def _call(chain):
         return _invoke({"action": "call", "chain": chain})
@@ -109,6 +112,55 @@ def _make_computer():
         def write(self, text):
             return _call([_step("clipboard.write", (text,), {})])
 
+    class _Target:
+        __slots__ = ("_window_id",)
+
+        def __init__(self, window_id=None):
+            self._window_id = window_id
+
+        def _call(self, method, *args):
+            chain = []
+            if self._window_id is None:
+                chain.append({"method": method, "args": ["desktop", *args]})
+            else:
+                chain.append({"method": "window", "args": [self._window_id]})
+                chain.append({"method": method, "args": list(args)})
+            return _call(chain)
+
+        def screenshot(self):
+            return self._call("screenshot")
+
+        def observe(self):
+            return self._call("observe")
+
+        def click(self, x, y, button="left"):
+            return self._call("click", x, y, button)
+
+        def double_click(self, x, y, button="left"):
+            return self._call("doubleClick", x, y, button)
+
+        def type(self, text):
+            return self._call("type", text)
+
+        def batch(self, actions):
+            target = "desktop" if self._window_id is None else self._window_id
+            return _invoke_tool("computer_actions", {"action": "batch", "target": target, "actions": actions})
+
+    class _Accessibility:
+        __slots__ = ()
+
+        def _read(self, method, ref):
+            return _call([{"method": method, "args": [ref]}])
+
+        def node(self, ref):
+            return self._read("ax.node", ref)
+
+        def children(self, ref):
+            return self._read("ax.children", ref)
+
+        def drill(self, ref):
+            return self._read("ax.drill", ref)
+
     class _Computer:
         __slots__ = ("clipboard",)
 
@@ -123,7 +175,21 @@ def _make_computer():
 
         def window(self, *args, **kwargs):
             """Resolve one window by opaque id or by `app`/`title` filter keywords."""
+            if len(args) == 1 and not kwargs and isinstance(args[0], str):
+                if not args[0].strip():
+                    raise TypeError("Expected window ID")
+                return _Target(args[0])
             return _window(self._method("window", args, kwargs))
+
+        def observe(self):
+            return _Target().observe()
+
+        def batch(self, actions):
+            return _Target().batch(actions)
+
+        @property
+        def ax(self):
+            return _Accessibility()
 
         def focusedWindow(self):
             return _window(self._method("focusedWindow", (), {}))

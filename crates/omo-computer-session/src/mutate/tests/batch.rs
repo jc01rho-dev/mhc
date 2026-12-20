@@ -1,13 +1,16 @@
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use omo_computer_core::backend::Backend;
+use omo_computer_core::report::Effect;
+use omo_computer_core::results::ExecReply;
 use serde_json::json;
 
-use super::{click, params, Probe, Run};
+use super::{Probe, Run, click, params};
+use crate::POINT_REQUIRED;
 use crate::audit::gc::SweepTrigger;
 use crate::batch::{self, BatchStep, StepOutcome};
-use crate::POINT_REQUIRED;
+use crate::sdk::CellStop;
 
 const SKIP: &str = "Skipped: an earlier action in this batch failed.";
 
@@ -62,6 +65,67 @@ fn batch_halts_with_skip_text_and_one_frame() {
         "only step 1 sent input: {:?}",
         run.sink.lines()
     );
+    assert_eq!(outcome.stop, None);
+}
+
+fn report(effect: &str, extra: serde_json::Value) -> ExecReply {
+    let mut report = json!({
+        "disposition": { "delivery": "delivered_unverified", "retry": "unsafe" },
+        "effect": effect,
+        "route": "background_window",
+        "evidence": [],
+        "observation": { "untrustedText": true },
+    });
+    if let (Some(base), Some(extra)) = (report.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            base.insert(key.clone(), value.clone());
+        }
+    }
+    ExecReply(Some(
+        serde_json::from_value(report).expect("a valid action report"),
+    ))
+}
+
+#[test]
+fn a_reply_whose_effect_did_not_hold_stops_the_cell() {
+    let held = [
+        report("unverifiable", json!({})),
+        report("no_change", json!({})),
+    ];
+    for reply in &held {
+        assert_eq!(batch::stops_cell(reply), None);
+    }
+    assert_eq!(batch::stops_cell(&ExecReply(None)), None);
+    let partial = report("partial", json!({ "delivered": { "count": 1, "of": 2 } }));
+    assert_eq!(batch::stops_cell(&partial), Some(Effect::Partial));
+    assert_eq!(
+        batch::stop_at(1, &partial),
+        Some(CellStop {
+            step: 2,
+            effect: Effect::Partial,
+        })
+    );
+    assert_eq!(batch::stop_at(0, &held[0]), None);
+    let noop = report("suspected_noop", json!({}));
+    assert_eq!(batch::stops_cell(&noop), Some(Effect::SuspectedNoop));
+    assert_eq!(
+        batch::stop_at(0, &noop),
+        Some(CellStop {
+            step: 1,
+            effect: Effect::SuspectedNoop,
+        })
+    );
+    let refused = ExecReply(Some(
+        serde_json::from_value(json!({
+            "disposition": { "delivery": "not_delivered", "retry": "safe" },
+            "effect": "refused",
+            "route": "background_window",
+            "evidence": [],
+            "observation": { "untrustedText": true },
+        }))
+        .expect("a valid refused report"),
+    ));
+    assert_eq!(batch::stops_cell(&refused), Some(Effect::Refused));
 }
 
 #[test]

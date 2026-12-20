@@ -23,6 +23,7 @@ pub mod presence;
 pub mod preview;
 pub mod refs;
 pub mod reservation;
+pub mod sdk;
 mod session;
 pub mod session_state;
 pub mod settle;

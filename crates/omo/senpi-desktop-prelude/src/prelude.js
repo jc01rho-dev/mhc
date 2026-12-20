@@ -93,9 +93,40 @@
 		return snapshot ? makeWindow(snapshot) : null;
 	};
 
+	const invokeActions = async args => {
+		const result = await globalThis.tool.computer_actions(args);
+		if (result.hasError) throw new Error(result.text);
+		for (const image of result.images ?? []) globalThis.display(image);
+		return result.details?.value;
+	};
+	// v3 helpers: one targeted helper call per bridge request, with a window id prefix on window helpers.
+	const v3Call = (method, args, id) => {
+		const prefix = id === undefined ? [] : [{ method: "window", args: [id] }];
+		return invoke({ action: "call", chain: [...prefix, { method, args }] });
+	};
+	const v3Helpers = id => {
+		const targeted = (method, ...args) => v3Call(method, id === undefined ? ["desktop", ...args] : args, id);
+		return {
+			screenshot: () => targeted("screenshot"),
+			observe: () => targeted("observe"),
+			click: (x, y, button = "left") => targeted("click", x, y, button),
+			doubleClick: (x, y, button = "left") => targeted("doubleClick", x, y, button),
+			type: text => targeted("type", text),
+			batch: actions => invokeActions({ action: "batch", target: id ?? "desktop", actions }),
+		};
+	};
+	const rootV3 = v3Helpers();
+	const windowId = id => {
+		if (typeof id !== "string" || !id.trim()) throw new TypeError("Expected window ID");
+		return id;
+	};
+
 	const computer = {};
 	defineValueMethods(computer, desktopValueMethods, next => [next]);
-	computer.window = selector => resolveWindow([step("window", [selector])]);
+	computer.window = selector => {
+		if (typeof selector === "string") return v3Helpers(windowId(selector));
+		return resolveWindow([step("window", [selector])]);
+	};
 	computer.focusedWindow = () => resolveWindow([step("focusedWindow", [])]);
 	computer.elementAt = (x, y) => resolveElement([step("elementAt", [x, y])]);
 	computer.focusedElement = () => resolveElement([step("focusedElement", [])]);
@@ -120,6 +151,13 @@
 		return invoke(parameters);
 	};
 	computer.capabilities = () => invoke({ action: "capabilities" });
+	computer.observe = () => rootV3.observe();
+	computer.batch = actions => rootV3.batch(actions);
+	computer.ax = Object.freeze({
+		node: ref => v3Call("ax.node", [ref]),
+		children: ref => v3Call("ax.children", [ref]),
+		drill: ref => v3Call("ax.drill", [ref]),
+	});
 	computer.close = async () => {
 		await invoke({ action: "close" });
 	};
