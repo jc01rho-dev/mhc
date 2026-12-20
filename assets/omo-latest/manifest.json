@@ -5227,8 +5227,8 @@
     "github": [
       {
         "path": "SKILL.md",
-        "bytes": 16125,
-        "sha256": "17bba3ff772c2c1c32789fd2249a9d5f107eef41c0c36b752716b2649109761b",
+        "bytes": 16175,
+        "sha256": "aef2a4624bb9677df76713b1aa34d96509847542a06b23c8c74f9d68ee801798",
         "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/SKILL.md (SUL-1.0; local edit: line 3 names the git-master skill)"
       },
       {
@@ -5749,8 +5749,8 @@
       },
       {
         "path": "scripts/src/run-logs.ts",
-        "bytes": 9830,
-        "sha256": "658a95c87442d00a088dad6f008132f0ed4918ccfba7e84305ad77a50d16817e",
+        "bytes": 10202,
+        "sha256": "78e61508b9b32cac80a824b4958292b0025d77945f4540f1b948b60a8b8ab2ff",
         "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/run-logs.ts (SUL-1.0)"
       },
       {
