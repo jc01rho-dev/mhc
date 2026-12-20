@@ -635,7 +635,7 @@ fn a_v20_store_migrates_to_the_current_schema_keeps_reader_floor_at_14_and_plans
     drop(db);
 
     let store = open(&dir).expect("the current build opens the v20 store");
-    let listed = store.list(Some("B"), None).expect("list");
+    let listed = store.list(Some("B"), None, None).expect("list");
     assert!(listed.is_empty(), "the v20 store holds no deliveries");
 
     let check = connect(&dir);

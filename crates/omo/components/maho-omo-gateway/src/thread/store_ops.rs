@@ -1683,7 +1683,7 @@ pub fn reconcile(
                     .as_ref()
                     .is_some_and(|ledger_id| emitted.contains(&ledger_id));
                 if written {
-                    transition(ctx, &row, DeliveryState::Applied, request.now, None)?;
+                    transition(ctx, row, DeliveryState::Applied, request.now, None)?;
                     transitions.push(DeliveryTransition {
                         delivery_id: row.delivery_id.clone(),
                         from: row.state,
@@ -1692,7 +1692,7 @@ pub fn reconcile(
                 } else if row.expires_at <= request.now {
                     transition(
                         ctx,
-                        &row,
+                        row,
                         DeliveryState::Refused,
                         request.now,
                         Some(RefusalReason::Expired),
@@ -1707,7 +1707,7 @@ pub fn reconcile(
             }
             match &row.admitted_by {
                 Some(claimant) if same_process(claimant, &request.self_identity) => {
-                    let key = engine_key(&row);
+                    let key = engine_key(row);
                     to = if emitted.iter().any(|id| id.as_str() == key) {
                         DeliveryState::Applied
                     } else if pending.iter().any(|id| id.as_str() == key) {
@@ -1719,7 +1719,7 @@ pub fn reconcile(
                 None => to = DeliveryState::Queued,
                 Some(_) => match verdicts.get(&row.delivery_id) {
                     Some((fingerprint, verdict))
-                        if *fingerprint == claim_fingerprint(&row)
+                        if *fingerprint == claim_fingerprint(row)
                             && *verdict != DeliveryState::Uncertain =>
                     {
                         to = *verdict
@@ -1733,7 +1733,7 @@ pub fn reconcile(
             if to == row.state {
                 continue;
             }
-            transition(ctx, &row, to, request.now, None)?;
+            transition(ctx, row, to, request.now, None)?;
             transitions.push(DeliveryTransition {
                 delivery_id: row.delivery_id.clone(),
                 from: row.state,
