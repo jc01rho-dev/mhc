@@ -9,6 +9,7 @@ use regex::Regex;
 
 use crate::brand::env_value;
 use crate::config::{app_name, current_env};
+use crate::sensitive_output::redact_log_text;
 
 const DEFAULT_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_STRING_LENGTH: usize = 200;
@@ -29,14 +30,6 @@ fn allowed_data_key() -> &'static Regex {
     })
 }
 
-fn sensitive_text() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?i)((?:authorization\s*[:=]\s*(?:bearer|basic)\s+)|(?:bearer\s+)|(?:[?&](?:api[_-]?key|token|secret|password|auth(?:orization)?)=))[^\s&,"'}\]]+"#)
-            .expect("sensitive text regex")
-    })
-}
-
 fn serialize_value(value: &serde_json::Value) -> Option<serde_json::Value> {
     match value {
         serde_json::Value::String(text) => Some(serde_json::Value::String(safe_text(text))),
@@ -48,9 +41,7 @@ fn serialize_value(value: &serde_json::Value) -> Option<serde_json::Value> {
 }
 
 fn safe_text(value: &str) -> String {
-    let redacted = sensitive_text()
-        .replace_all(value, "$1[redacted]")
-        .into_owned();
+    let redacted = redact_log_text(value);
     if redacted.chars().count() <= MAX_STRING_LENGTH {
         redacted
     } else {
@@ -223,6 +214,49 @@ mod tests {
         value.as_object().cloned().unwrap_or_default()
     }
 
+    /// Serializes the tests that swap the process-wide stderr writer.
+    /// Captures what `maho_write_stderr` receives while the handle lives; the takeover is restored on drop, so a
+    /// failing assertion cannot leave the process-wide writer pointing at a dead capture.
+    struct StderrCapture {
+        _serial: std::sync::MutexGuard<'static, ()>,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl StderrCapture {
+        fn start() -> Self {
+            let serial = crate::output_guard::STDERR_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&seen);
+            crate::output_guard::take_over_stderr(
+                Some(Arc::new(move |text: &str| {
+                    sink.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(text.to_owned());
+                })),
+                None,
+            );
+            Self {
+                _serial: serial,
+                seen,
+            }
+        }
+
+        fn text(&self) -> String {
+            self.seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .join("")
+        }
+    }
+
+    impl Drop for StderrCapture {
+        fn drop(&mut self) {
+            crate::output_guard::restore_stderr();
+        }
+    }
+
     #[test]
     fn a_missing_agent_dir_yields_a_noop_logger() {
         SessionLogger::create(None, SessionLoggerOptions::default()).info("noop", None);
@@ -255,6 +289,139 @@ mod tests {
         let redacted = safe_text(&long);
         assert_eq!(redacted.chars().count(), MAX_STRING_LENGTH);
         assert!(redacted.ends_with("..."));
+    }
+
+    /// senpi test/suite/regressions/6337-log-writers-registered-secrets.test.ts (session.log case): a value a config
+    /// reference resolved to reaches every free-text field, and the file, the sink and the stderr mirror all carry
+    /// the redacted line. The value is assembled at runtime and has no credential shape, so only the registry can
+    /// catch it.
+    #[test]
+    fn registered_resolved_values_are_redacted_in_the_file_the_sink_and_the_mirror() {
+        // The value leads each field so a prefix check can only fail if a value prefix survived.
+        let resolved = format!("zq7~{}-value", "7".repeat(6));
+        crate::config_reference_redaction::remember_resolved_reference_value(&resolved);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let sink_seen = Arc::clone(&sink);
+        let capture = StderrCapture::start();
+        let logger = SessionLogger::create(
+            Some(&dir.path().to_string_lossy()),
+            SessionLoggerOptions {
+                sink: Some(Arc::new(move |line: &str| {
+                    sink_seen
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(line.to_owned())
+                })),
+                mirror_to_stderr: Some(true),
+                ..Default::default()
+            },
+        );
+
+        let error = format!("request failed: upstream echoed {resolved}");
+        let reason = format!("rejected {resolved}");
+        let cause = json!({ "detail": resolved.clone() }).to_string();
+        let rejection_cause = format!("{}{resolved}", "x".repeat(190));
+        logger.warn(
+            "provider_failed",
+            Some(&data(json!({
+                "error": error,
+                "reason": reason,
+                "cause": cause,
+                "rejectionCause": rejection_cause,
+            }))),
+        );
+
+        let file = std::fs::read_to_string(dir.path().join("logs/session.log")).expect("log");
+        let sink_text = sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .join("\n");
+        let mirror = capture.text();
+        for text in [&file, &sink_text, &mirror] {
+            assert!(!text.is_empty());
+            assert!(!text.contains(&resolved), "{text}");
+            // Redaction runs before truncation: a cut must not leave a prefix the registry no longer matches.
+            assert!(!text.contains("zq7"), "{text}");
+            assert!(text.contains("[redacted]"), "{text}");
+        }
+        let entry: serde_json::Value = serde_json::from_str(file.trim()).expect("json");
+        assert_eq!(entry["error"], "request failed: upstream echoed [redacted]");
+        // 190 characters plus the marker is exactly the 200-character cap, so the field is kept whole: redaction ran
+        // before the length check.
+        assert_eq!(
+            entry["rejectionCause"],
+            format!("{}[redacted]", "x".repeat(190))
+        );
+    }
+
+    /// Redaction runs before truncation (senpi#6337): a cut must not leave a prefix of a value the registry no longer
+    /// matches. The value leads the field, so truncating first would have kept its head.
+    #[test]
+    fn a_truncated_field_never_keeps_a_prefix_of_a_resolved_value() {
+        let resolved = format!("zq7~{}-value", "6".repeat(6));
+        crate::config_reference_redaction::remember_resolved_reference_value(&resolved);
+        let text = safe_text(&format!("{resolved}{}", "x".repeat(200)));
+        assert_eq!(
+            text,
+            format!("[redacted]{}...", "x".repeat(MAX_STRING_LENGTH - 13))
+        );
+        assert!(!text.contains("zq7"), "{text}");
+    }
+
+    /// The same regression's last case: ordinary text survives every writer unchanged.
+    #[test]
+    fn ordinary_text_is_written_unchanged() {
+        let ordinary = "settings changed: theme dark, model sonnet";
+        let dir = tempfile::tempdir().expect("tempdir");
+        SessionLogger::create(
+            Some(&dir.path().to_string_lossy()),
+            SessionLoggerOptions::default(),
+        )
+        .info("reload", Some(&data(json!({ "reason": ordinary }))));
+        let entry: serde_json::Value = serde_json::from_str(
+            std::fs::read_to_string(dir.path().join("logs/session.log"))
+                .expect("log")
+                .trim(),
+        )
+        .expect("json");
+        assert_eq!(entry["reason"], ordinary);
+    }
+
+    #[test]
+    fn a_value_resolved_through_the_resolver_is_redacted() {
+        use crate::config_reference_resolver::{
+            ConfigReferenceContext, ConfigValue, remember_config_reference_origin,
+            resolve_config_reference,
+        };
+        let value = format!("resolved~{}-value", "5".repeat(6));
+        let env =
+            std::collections::HashMap::from([("SENPI_LOG_RESOLVER".to_owned(), value.clone())]);
+        let mut reference: ConfigValue =
+            serde_json::from_value(json!({ "$env": "SENPI_LOG_RESOLVER" })).expect("reference");
+        remember_config_reference_origin(
+            &mut reference,
+            ConfigReferenceContext::trusted("/cfg/models.json", "providers.synthetic.apiKey"),
+        );
+        let resolved = resolve_config_reference(&reference, None, Some(&env)).expect("resolve");
+        assert_eq!(resolved, value);
+        let dir = tempfile::tempdir().expect("tempdir");
+        SessionLogger::create(
+            Some(&dir.path().to_string_lossy()),
+            SessionLoggerOptions::default(),
+        )
+        .warn(
+            "provider_failed",
+            Some(&data(
+                json!({ "error": format!("provider rejected key {resolved}") }),
+            )),
+        );
+        let text = std::fs::read_to_string(dir.path().join("logs/session.log")).expect("log");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(text.trim()).expect("json")["error"],
+            "provider rejected key [redacted]"
+        );
+        assert!(!text.contains(&value), "{text}");
     }
 
     #[test]

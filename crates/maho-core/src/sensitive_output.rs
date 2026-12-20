@@ -33,6 +33,16 @@ fn bearer_sk() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r#"\b(Bearer\s+)(sk-[A-Za-z0-9._-]+)"#).expect("bearer sk regex"))
 }
 
+/// An authorization header or a credential query parameter keeps its name and loses its value. The log writers used
+/// to carry their own copy of this pattern; it lives here now (senpi#6337).
+fn log_credential_text() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)((?:authorization\s*[:=]\s*(?:bearer|basic)\s+)|(?:bearer\s+)|(?:[?&](?:api[_-]?key|token|secret|password|auth(?:orization)?)=))[^\s&,"'}\]]+"#)
+            .expect("log credential text regex")
+    })
+}
+
 const REDACTED: &str = "[REDACTED]";
 
 pub fn redact_sensitive_output(text: &str) -> String {
@@ -55,6 +65,20 @@ pub fn redact_sensitive_token_values(text: &str, replacement: &str) -> String {
         &crate::config_reference_redaction::redact_resolved_reference_values(text, replacement),
         replacement,
     )
+}
+
+/// Every diagnostic log writer (session, config-reload, compaction) runs each string it writes through this before
+/// truncating it (senpi#6337): a resolved reference value or a credential shape is replaced, then an authorization
+/// header or credential query parameter keeps its name with the value replaced. Truncating first could leave a prefix
+/// of a value that no longer matches. Upstream's fourth caller, `moved-path-guard/guard-log.ts`, has no Rust
+/// counterpart: `maho-ext-moved-path-guard` carries only `tool_classes.rs`.
+pub fn redact_log_text(text: &str) -> String {
+    log_credential_text()
+        .replace_all(
+            &redact_sensitive_token_values(text, "[redacted]"),
+            "${1}[redacted]",
+        )
+        .into_owned()
 }
 
 /// pi-ai's credential-shape scanner, re-exported so maho-core and omo callers share one implementation.
@@ -194,6 +218,32 @@ mod tests {
     fn long_env_name_stays_linear() {
         let text = format!("{}=value", "A".repeat(200_000));
         assert_eq!(redact_sensitive_output(&text), text);
+    }
+
+    /// senpi test/suite/regressions/6337-log-writers-registered-secrets.test.ts: the log writers' own pass. The
+    /// registry is process-global and other tests in this binary remember values, so each case asserts on text that
+    /// holds only the value under test.
+    #[test]
+    fn log_text_redacts_registered_values_and_credential_shapes() {
+        let resolved = format!("logtext{}-value", "9".repeat(6));
+        crate::config_reference_redaction::remember_resolved_reference_value(&resolved);
+        assert_eq!(redact_log_text(&resolved), "[redacted]");
+        assert_eq!(
+            redact_log_text(&format!("echoed {resolved}")),
+            "echoed [redacted]"
+        );
+        assert_eq!(
+            redact_log_text("Authorization: Bearer abc.def"),
+            "Authorization: Bearer [redacted]"
+        );
+        assert_eq!(
+            redact_log_text("GET /v1?api_key=abc123&x=1"),
+            "GET /v1?api_key=[redacted]&x=1"
+        );
+        assert_eq!(
+            redact_log_text("settings changed: theme dark, model sonnet"),
+            "settings changed: theme dark, model sonnet"
+        );
     }
 
     #[test]

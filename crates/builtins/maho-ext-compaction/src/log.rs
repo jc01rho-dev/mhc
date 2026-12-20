@@ -129,7 +129,10 @@ fn safe_value(value: &Value) -> Value {
                 .collect(),
         ),
         Value::Array(values) => Value::Array(values.iter().map(safe_value).collect()),
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => value.clone(),
+        // Every string leaf runs through the shared log redaction (senpi#6337): a resolved reference value or a
+        // credential shape is replaced before the line reaches the file, the sink or stderr.
+        Value::String(text) => Value::String(maho_core::sensitive_output::redact_log_text(text)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
     }
 }
 
