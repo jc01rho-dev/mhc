@@ -4,11 +4,12 @@
 //! Upstream counterpart: `thread/gateway/registration.ts`. As upstream does, the surface is typed structurally here, so
 //! the component depends on no engine crate: the host binds it (`native::NativeThreadHost::session_control`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use maho_ext_api::ExtensionMode;
 use serde_json::{Value, json};
 
 use super::adapter::{
@@ -70,6 +71,27 @@ pub fn waits_for_answer(tool_name: &str, args: &Value) -> bool {
         _ => return false,
     };
     args.get(flag).and_then(Value::as_bool) == Some(true)
+}
+
+/// The host socket the extension profile's session context names (upstream `hostSocketOf(pi)`). An absent or empty
+/// socket is none: senpi's RPC registrar cannot reach a host it cannot name.
+pub fn host_socket_of(session_context: &BTreeMap<String, String>) -> Option<&str> {
+    session_context
+        .get("host_socket")
+        .map(String::as_str)
+        .filter(|socket| !socket.is_empty())
+}
+
+/// Upstream `controlSessionOf`'s mode gate: whether this session can serve a control endpoint at all. Print and JSON
+/// sessions install no endpoint, and an RPC session reaches its registrar only through the host's public socket.
+/// Deciding before [`register_control_endpoint`] keeps their unused sessions in memory, instead of persisting a header
+/// for a registration that can never happen.
+pub fn control_endpoint_reachable(mode: ExtensionMode, host_socket: Option<&str>) -> bool {
+    match mode {
+        ExtensionMode::Print | ExtensionMode::Json => false,
+        ExtensionMode::Rpc => host_socket.is_some_and(|socket| !socket.is_empty()),
+        ExtensionMode::Tui => true,
+    }
 }
 
 /// What the session is doing, as the drain's runtime port reads it.
@@ -413,5 +435,32 @@ mod tests {
         ));
         assert!(!waits_for_answer("ask_user_question", &json!({})));
         assert!(!waits_for_answer("bash", &json!({ "waitForAnswer": true })));
+    }
+
+    #[test]
+    fn only_a_session_context_that_names_a_socket_carries_one() {
+        assert_eq!(host_socket_of(&BTreeMap::new()), None);
+        assert_eq!(
+            host_socket_of(&BTreeMap::from([("host_socket".to_owned(), String::new())])),
+            None
+        );
+        assert_eq!(
+            host_socket_of(&BTreeMap::from([(
+                "host_socket".to_owned(),
+                "/rpc/shards/h-0123456789abcdef.sock".to_owned()
+            )])),
+            Some("/rpc/shards/h-0123456789abcdef.sock")
+        );
+    }
+
+    #[test]
+    fn only_a_tui_or_hosted_rpc_session_can_serve_a_control_endpoint() {
+        let socket = Some("/rpc/shards/h-0123456789abcdef.sock");
+        assert!(!control_endpoint_reachable(ExtensionMode::Print, None));
+        assert!(!control_endpoint_reachable(ExtensionMode::Json, None));
+        assert!(!control_endpoint_reachable(ExtensionMode::Rpc, None));
+        assert!(!control_endpoint_reachable(ExtensionMode::Rpc, Some("")));
+        assert!(control_endpoint_reachable(ExtensionMode::Rpc, socket));
+        assert!(control_endpoint_reachable(ExtensionMode::Tui, None));
     }
 }
