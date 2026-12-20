@@ -198,6 +198,8 @@ pub fn prepare_branch_entries(entries: &[Value], token_budget: i64) -> BranchPre
         }
     }
 
+    // Walk newest to oldest and append, then reverse once: inserting at the front was quadratic in the
+    // branch length (senpi#8917).
     for entry in entries.iter().rev() {
         let Some(message) = get_message_from_entry(entry) else {
             continue;
@@ -211,15 +213,16 @@ pub fn prepare_branch_entries(entries: &[Value], token_budget: i64) -> BranchPre
             if matches!(entry_type, Some("compaction") | Some("branch_summary"))
                 && (total_tokens as f64) < token_budget as f64 * 0.9
             {
-                messages.insert(0, message);
+                messages.push(message);
                 total_tokens += tokens;
             }
             break;
         }
 
-        messages.insert(0, message);
+        messages.push(message);
         total_tokens += tokens;
     }
+    messages.reverse();
 
     BranchPreparation {
         messages,
