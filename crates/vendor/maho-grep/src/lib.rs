@@ -6,7 +6,7 @@ mod search;
 mod walk;
 
 pub use cancel::CancelToken;
-pub use identity::{Identities, same_object};
+pub use identity::{same_object, Identities};
 pub use options::{
     GrepCounts, GrepError, GrepFileCount, GrepMatch, GrepMode, GrepOptions, GrepResult, GrepWarning,
 };
