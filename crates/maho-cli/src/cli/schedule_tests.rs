@@ -2,7 +2,14 @@ use super::{
     parse, parse_run_options, schedule_delivery::*, schedule_runner::*, schedule_watch::*,
 };
 use maho_core::schedule::{Result, occurrences::*, runner_lease::*, store::*, types::*};
-use std::{path::Path, sync::Mutex, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 struct Probes;
 #[async_trait::async_trait]
@@ -39,6 +46,7 @@ fn create(dir: &Path, session: &str, every: Option<u64>) -> Result<ScheduledJob>
             prompt: "stretch".into(),
             due_at: 1_000_000,
             every_ms: every,
+            permissions: JobPermissions::default(),
         },
         10,
     )
@@ -47,6 +55,7 @@ struct Recording {
     events: Mutex<Vec<ScheduledPromptEvent>>,
     failure: bool,
     defer: bool,
+    usage_limit_resets_at: Option<u64>,
 }
 #[async_trait::async_trait]
 impl Delivery for Recording {
@@ -63,10 +72,13 @@ impl Delivery for Recording {
         _: &mut DeliveryLock,
         _: &dyn ProcessProbes,
         _: u64,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<(), DeliveryFailure> {
         self.events.lock().expect("events").push(event.clone());
         if self.failure {
-            Err("hook failed".into())
+            Err(DeliveryFailure {
+                error: "hook failed".into(),
+                usage_limit_resets_at: self.usage_limit_resets_at,
+            })
         } else {
             Ok(())
         }
@@ -105,7 +117,7 @@ impl Delivery for PathRecording<'_> {
         _: &mut DeliveryLock,
         _: &dyn ProcessProbes,
         _: u64,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<(), DeliveryFailure> {
         self.events.lock().expect("events").push(event.clone());
         Ok(())
     }
@@ -144,6 +156,7 @@ async fn moved_paths_reach_guard_and_delivery_without_rewriting_recurring_job() 
             prompt: "stretch".into(),
             due_at: 1_000_000,
             every_ms: Some(60_000),
+            permissions: JobPermissions::default(),
         },
         10,
     )?;
@@ -197,6 +210,7 @@ async fn native_session_holder_defers_default_delivery_until_manager_disposes() 
             prompt: "stretch".into(),
             due_at: 1_000_000,
             every_ms: None,
+            permissions: JobPermissions::default(),
         },
         10,
     )?;
@@ -258,6 +272,7 @@ async fn successful_one_shot_is_delivered_once_and_removed() -> Result<()> {
         events: Mutex::new(Vec::new()),
         failure: false,
         defer: false,
+        usage_limit_resets_at: None,
     };
     let result = run_due_jobs(&options(dir.path(), &delivery)).await?;
     assert_eq!(result.events[0]["outcome"], "delivered");
@@ -285,6 +300,7 @@ async fn session_scoped_pass_delivers_only_that_sessions_jobs() -> Result<()> {
         events: Mutex::new(Vec::new()),
         failure: false,
         defer: false,
+        usage_limit_resets_at: None,
     };
     let scoped = RunDueOptions {
         session_id: Some("a"),
@@ -309,6 +325,7 @@ async fn failed_recurring_delivery_preserves_next_schedule_and_failed_occurrence
         events: Mutex::new(Vec::new()),
         failure: true,
         defer: false,
+        usage_limit_resets_at: None,
     };
     let result = run_due_jobs(&options(dir.path(), &delivery)).await?;
     assert_eq!(result.events[0]["outcome"], "failed");
@@ -333,6 +350,7 @@ async fn deferral_leaves_job_pending_and_uses_retry_time() -> Result<()> {
         events: Mutex::new(Vec::new()),
         failure: false,
         defer: true,
+        usage_limit_resets_at: None,
     };
     let result = run_due_jobs(&options(dir.path(), &delivery)).await?;
     assert_eq!(result.next_due_at, Some(2_000_000 + DEFERRED_RETRY_MS));
@@ -361,7 +379,7 @@ impl Delivery for CancelOnDelivery<'_> {
         _: &mut DeliveryLock,
         _: &dyn ProcessProbes,
         _: u64,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<(), DeliveryFailure> {
         cancel_scheduled_job(self.dir, &event.id, None).map_err(|error| error.to_string())?;
         Err("failed after cancellation".into())
     }
@@ -395,7 +413,7 @@ impl Delivery for Parked {
         _: &mut DeliveryLock,
         _: &dyn ProcessProbes,
         _: u64,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<(), DeliveryFailure> {
         self.started
             .send(event.session_id.clone())
             .map_err(|error| error.to_string())?;
@@ -458,6 +476,7 @@ async fn dead_runner_occurrence_is_not_redelivered() -> Result<()> {
         events: Mutex::new(Vec::new()),
         failure: false,
         defer: false,
+        usage_limit_resets_at: None,
     };
     let result = run_due_jobs(&options(dir.path(), &delivery)).await?;
     assert_eq!(result.events[0]["event"], "abandoned");
@@ -508,4 +527,310 @@ async fn real_exec_hook_receives_json_after_lock_registration() -> Result<()> {
     assert_eq!(event["prompt"], job.prompt);
     assert!(list_scheduled_jobs(dir.path())?.jobs.is_empty());
     Ok(())
+}
+
+/// senpi test/suite/regressions/8793-schedule-usage-limit-pause.test.ts: a recurring job whose
+/// delivery fails on a usage limit waits for the reset instead of firing into the same limit.
+struct LimitedProvider {
+    reset: u64,
+    requests: Mutex<Vec<u64>>,
+    now: AtomicU64,
+}
+#[async_trait::async_trait]
+impl Delivery for LimitedProvider {
+    async fn should_defer(
+        &self,
+        _: &ScheduledJob,
+        _: &dyn ProcessProbes,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+    async fn deliver(
+        &self,
+        _: &ScheduledPromptEvent,
+        _: &mut DeliveryLock,
+        _: &dyn ProcessProbes,
+        _: u64,
+    ) -> std::result::Result<(), DeliveryFailure> {
+        let now = self.now.load(Ordering::SeqCst);
+        self.requests.lock().expect("requests").push(now);
+        if now < self.reset {
+            Err(DeliveryFailure {
+                error: "exit code 1: usage limit".into(),
+                usage_limit_resets_at: Some(self.reset),
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn recurring_schedule_pauses_until_a_usage_limit_resets() -> Result<()> {
+    const T0: u64 = 1_790_000_000_000;
+    const EVERY: u64 = 60_000;
+    const RESET: u64 = T0 + 3_600_000;
+    let dir = tempfile::tempdir()?;
+    let job = create_scheduled_job(
+        dir.path(),
+        NewScheduledJob {
+            session_id: "s".into(),
+            session_file: Some("/s.jsonl".into()),
+            cwd: "/w".into(),
+            prompt: "ping".into(),
+            due_at: T0,
+            every_ms: Some(EVERY),
+            permissions: JobPermissions::default(),
+        },
+        T0,
+    )?;
+    let provider = LimitedProvider {
+        reset: RESET,
+        requests: Mutex::new(Vec::new()),
+        now: AtomicU64::new(T0 + 1_000),
+    };
+    async fn run_pass(
+        dir: &std::path::Path,
+        provider: &LimitedProvider,
+        now: u64,
+    ) -> Result<RunDueResult> {
+        provider.now.store(now, Ordering::SeqCst);
+        let probes = FixedNow(now);
+        run_due_jobs(&RunDueOptions {
+            dir,
+            probes: &probes,
+            delivery: provider,
+            concurrency: 1,
+            delivery_timeout_ms: 1_000,
+            session_id: None,
+        })
+        .await
+    }
+    let first = run_pass(dir.path(), &provider, T0 + 1_000).await?;
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(first.events[0]["id"], job.id);
+    assert_eq!(first.events[0]["outcome"], "failed");
+    assert_eq!(first.events[0]["usageLimitResetsAt"], RESET);
+    assert_eq!(first.events[0]["nextDueAt"], RESET);
+    let mut now = T0 + EVERY;
+    while now < RESET {
+        assert!(
+            run_pass(dir.path(), &provider, now)
+                .await?
+                .events
+                .is_empty(),
+            "no request before reset"
+        );
+        now += EVERY;
+    }
+    assert_eq!(
+        *provider.requests.lock().expect("requests"),
+        vec![T0 + 1_000]
+    );
+    let resumed = run_pass(dir.path(), &provider, RESET + 1_000).await?;
+    assert_eq!(resumed.events[0]["outcome"], "delivered");
+    assert_eq!(
+        *provider.requests.lock().expect("requests"),
+        vec![T0 + 1_000, RESET + 1_000]
+    );
+    let listing = list_scheduled_jobs(dir.path())?;
+    let pending = listing
+        .jobs
+        .iter()
+        .find(|record| record.state == ScheduledJobState::Pending)
+        .expect("pending");
+    assert_eq!(pending.job.due_at, RESET + EVERY);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failure_without_a_reset_keeps_the_recurrence_interval() -> Result<()> {
+    const T0: u64 = 1_790_000_000_000;
+    const EVERY: u64 = 60_000;
+    let dir = tempfile::tempdir()?;
+    create_scheduled_job(
+        dir.path(),
+        NewScheduledJob {
+            session_id: "s".into(),
+            session_file: Some("/s.jsonl".into()),
+            cwd: "/w".into(),
+            prompt: "ping".into(),
+            due_at: T0,
+            every_ms: Some(EVERY),
+            permissions: JobPermissions::default(),
+        },
+        T0,
+    )?;
+    let delivery = Recording {
+        events: Mutex::new(Vec::new()),
+        failure: true,
+        defer: false,
+        usage_limit_resets_at: None,
+    };
+    let probes = FixedNow(T0 + 1_000);
+    let options = RunDueOptions {
+        dir: dir.path(),
+        probes: &probes,
+        delivery: &delivery,
+        concurrency: 1,
+        delivery_timeout_ms: 1_000,
+        session_id: None,
+    };
+    let result = run_due_jobs(&options).await?;
+    assert_eq!(result.events.len(), 1);
+    assert_eq!(result.events[0]["outcome"], "failed");
+    assert_eq!(result.events[0]["nextDueAt"], T0 + EVERY);
+    assert!(result.events[0].get("usageLimitResetsAt").is_none());
+    Ok(())
+}
+
+struct CancelOnQuotaDelivery<'a> {
+    dir: &'a Path,
+    resets_at: u64,
+}
+#[async_trait::async_trait]
+impl Delivery for CancelOnQuotaDelivery<'_> {
+    async fn should_defer(
+        &self,
+        _: &ScheduledJob,
+        _: &dyn ProcessProbes,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+    async fn deliver(
+        &self,
+        event: &ScheduledPromptEvent,
+        _: &mut DeliveryLock,
+        _: &dyn ProcessProbes,
+        _: u64,
+    ) -> std::result::Result<(), DeliveryFailure> {
+        cancel_scheduled_job(self.dir, &event.id, None)
+            .map_err(|error| DeliveryFailure::new(error.to_string()))?;
+        Err(DeliveryFailure {
+            error: "usage limit".into(),
+            usage_limit_resets_at: Some(self.resets_at),
+        })
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_delivery_with_usage_limit_reset_prevents_rearm() -> Result<()> {
+    const T0: u64 = 1_790_000_000_000;
+    const EVERY: u64 = 60_000;
+    const RESET: u64 = T0 + 3_600_000;
+    let dir = tempfile::tempdir()?;
+    create_scheduled_job(
+        dir.path(),
+        NewScheduledJob {
+            session_id: "s".into(),
+            session_file: Some("/s.jsonl".into()),
+            cwd: "/w".into(),
+            prompt: "ping".into(),
+            due_at: T0,
+            every_ms: Some(EVERY),
+            permissions: JobPermissions::default(),
+        },
+        T0,
+    )?;
+    let delivery = CancelOnQuotaDelivery {
+        dir: dir.path(),
+        resets_at: RESET,
+    };
+    let probes = FixedNow(T0 + 1_000);
+    let options = RunDueOptions {
+        dir: dir.path(),
+        probes: &probes,
+        delivery: &delivery,
+        concurrency: 1,
+        delivery_timeout_ms: 1_000,
+        session_id: None,
+    };
+    let result = run_due_jobs(&options).await?;
+    assert_eq!(result.events.len(), 1);
+    assert_eq!(result.events[0]["outcome"], "failed");
+    assert!(result.events[0].get("nextDueAt").is_none());
+    assert!(list_scheduled_jobs(dir.path())?.jobs.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn out_of_range_usage_limit_reset_settles_and_keeps_regular_interval() -> Result<()> {
+    const T0: u64 = 1_790_000_000_000;
+    const EVERY: u64 = 60_000;
+    let dir = tempfile::tempdir()?;
+    create_scheduled_job(
+        dir.path(),
+        NewScheduledJob {
+            session_id: "s".into(),
+            session_file: Some("/s.jsonl".into()),
+            cwd: "/w".into(),
+            prompt: "ping".into(),
+            due_at: T0,
+            every_ms: Some(EVERY),
+            permissions: JobPermissions::default(),
+        },
+        T0,
+    )?;
+    let delivery = Recording {
+        events: Mutex::new(Vec::new()),
+        failure: true,
+        defer: false,
+        usage_limit_resets_at: Some(T0 + MAX_SCHEDULE_AHEAD_MS + 60_000),
+    };
+    let probes = FixedNow(T0 + 1_000);
+    let options = RunDueOptions {
+        dir: dir.path(),
+        probes: &probes,
+        delivery: &delivery,
+        concurrency: 1,
+        delivery_timeout_ms: 1_000,
+        session_id: None,
+    };
+    let result = run_due_jobs(&options).await?;
+    assert_eq!(result.events.len(), 1);
+    assert_eq!(result.events[0]["event"], "fired");
+    assert_eq!(result.events[0]["outcome"], "failed");
+    assert_eq!(result.events[0]["nextDueAt"], T0 + EVERY);
+    assert!(result.events[0].get("usageLimitResetsAt").is_none());
+    let listing = list_scheduled_jobs(dir.path())?;
+    assert!(
+        !listing
+            .jobs
+            .iter()
+            .any(|record| record.state == ScheduledJobState::Firing)
+    );
+    let pending = listing
+        .jobs
+        .iter()
+        .find(|record| record.state == ScheduledJobState::Pending)
+        .expect("pending");
+    assert_eq!(pending.job.due_at, T0 + EVERY);
+    Ok(())
+}
+
+/// Process probes whose clock is fixed, so a pass sees exactly the occurrence schedule under test.
+struct FixedNow(u64);
+#[async_trait::async_trait]
+impl ProcessProbes for FixedNow {
+    fn own_identity(&self) -> RunnerIdentity {
+        RunnerIdentity {
+            pid: 101,
+            process_started_at_ms: 1_000_000,
+        }
+    }
+    fn boot_at_ms(&self) -> u64 {
+        100_000
+    }
+    fn now(&self) -> u64 {
+        self.0
+    }
+    fn pid_alive(&self, pid: u32) -> Result<bool> {
+        Ok(pid == 101)
+    }
+    fn delivery_group_alive(&self, _: u32) -> Result<bool> {
+        Ok(false)
+    }
+    async fn process_start_ms(&self, pid: u32) -> Result<Option<u64>> {
+        Ok((pid == 101).then_some(1_000_000))
+    }
 }

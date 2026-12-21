@@ -14,6 +14,7 @@ pub mod auth_lane;
 pub mod availability;
 pub mod bounded_queue;
 pub mod claude_cli_account_dir;
+pub mod claude_cli_account_retire;
 pub mod claude_cli_account_test;
 pub mod claude_cli_auth;
 pub mod claude_cli_auth_status;
