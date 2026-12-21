@@ -12,8 +12,7 @@ const V3_JS_DRIVER: &str = r#"
 const fs = require('fs');
 const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
 const calls = [];
-const createComputerPrelude = new Function(payload.prelude + '
-return createComputerPrelude;')();
+const createComputerPrelude = new Function(payload.prelude + '\nreturn createComputerPrelude;')();
 const tool = {
   computer: async (data) => {
     const wire = JSON.parse(JSON.stringify(data));
