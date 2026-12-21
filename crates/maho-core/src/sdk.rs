@@ -280,11 +280,9 @@ pub async fn create_agent_session(
         options.append_system_prompt.clear();
         options.context_files.clear();
     }
-    if !options.child_extension_factories.is_empty() {
-        options
-            .extension_factories
-            .extend(options.child_extension_factories.drain(..));
-    }
+    options
+        .extension_factories
+        .append(&mut options.child_extension_factories);
     let cwd = options.cwd.take().unwrap_or_else(|| {
         std::env::current_dir()
             .map(|path| path.to_string_lossy().into_owned())
