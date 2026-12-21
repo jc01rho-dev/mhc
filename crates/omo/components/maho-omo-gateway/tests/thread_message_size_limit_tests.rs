@@ -5,12 +5,12 @@ use futures::executor::block_on;
 use serde_json::{Value, json};
 
 use maho_omo_gateway::thread::adapter::{BoxFuture, EndpointLiveness, GatewayEndpointPort};
+use maho_omo_gateway::thread::constants::TARGET_MAX_BYTES;
 use maho_omo_gateway::thread::contracts_create_params::{
     THREAD_MESSAGE_MAX_BYTES, check_thread_message_size,
 };
 use maho_omo_gateway::thread::engine::{
     GatewayDeliverRequest, GatewayEngine, GatewayEngineOptions, GatewayResolution, GatewayTarget,
-    TARGET_MAX_BYTES,
 };
 use maho_omo_gateway::thread::errors::thread_tool_failure;
 use maho_omo_gateway::thread::remote::{

@@ -245,34 +245,6 @@ pub fn command_not_ready(outcome: &CommandOutcome) -> Option<&str> {
     )
 }
 
-/// Whether a device's engine named a refusal reason it does not know at all (an older build, #14181).
-const ENGINE_LACKS_RECORD: [&str; 6] = [
-    "method_unclassified",
-    "delegation_unclassified",
-    "unknown_command",
-    "engine_capability_missing",
-    "unsupported_command",
-    "method_unknown",
-];
-
-/// Whether a refusal reason names an engine that lacks the record it was asked for (#14181).
-pub fn engine_lacks_record(reason: &str) -> bool {
-    ENGINE_LACKS_RECORD.contains(&reason) || reason.starts_with("Unknown command")
-}
-
-/// The refusals an omo update can change; every other reason the device sent is answered as its own refusal.
-const SERVICE_LACKS_LOCATE: [&str; 4] = [
-    "unsupported",
-    "unknown_type",
-    "unknown_method",
-    "not_supported",
-];
-
-/// Whether a locate refusal names a device service that lacks `session.locate` (an older build, #14181).
-pub fn service_lacks_locate(reason: &str) -> bool {
-    SERVICE_LACKS_LOCATE.contains(&reason) || engine_lacks_record(reason)
-}
-
 fn not_ready_failure(device: &str, cause: &str) -> ThreadToolFailure {
     thread_tool_failure(
         "device_unavailable",
@@ -370,6 +342,19 @@ const ENGINE_LACKS_RECORD: [&str; 6] = [
 /// Whether `reason` says the other device's engine has no such record, as an older build answers (`engineLacksRecord`).
 pub fn engine_lacks_record(reason: &str) -> bool {
     ENGINE_LACKS_RECORD.contains(&reason) || reason.starts_with("Unknown command")
+}
+
+/// The refusals an omo update can change; every other reason the device sent is answered as its own refusal.
+const SERVICE_LACKS_LOCATE: [&str; 4] = [
+    "unsupported",
+    "unknown_type",
+    "unknown_method",
+    "not_supported",
+];
+
+/// Whether a locate refusal names a device service that lacks `session.locate` (an older build, #14181).
+pub fn service_lacks_locate(reason: &str) -> bool {
+    SERVICE_LACKS_LOCATE.contains(&reason) || engine_lacks_record(reason)
 }
 
 // #15887: the device service's own answers for a record or a type it does not take. With the reasons above, the only

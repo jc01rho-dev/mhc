@@ -1362,10 +1362,10 @@ fn a_draft_hold_between_claim_and_admission_keeps_the_delivery_queued_until_the_
         kinds(&held),
         vec![("d-1".to_owned(), ExternalAdmissionKind::HeldDraft)]
     );
-    let row = row(&fixture.store, "d-1");
-    assert_eq!(row.state, DeliveryState::Queued, "{row:?}");
+    let held_row = row(&fixture.store, "d-1");
+    assert_eq!(held_row.state, DeliveryState::Queued, "{held_row:?}");
     assert_eq!(
-        row.attempt, 1,
+        held_row.attempt, 1,
         "the claim bumped once; the requeue does not"
     );
 
@@ -1382,7 +1382,11 @@ fn a_draft_hold_between_claim_and_admission_keeps_the_delivery_queued_until_the_
         kinds(&result),
         vec![("d-1".to_owned(), ExternalAdmissionKind::Started)]
     );
-    let row = row(&fixture.store, "d-1");
-    assert_eq!(row.state, DeliveryState::Admitted, "{row:?}");
-    assert_eq!(row.attempt, 2);
+    let admitted_row = row(&fixture.store, "d-1");
+    assert_eq!(
+        admitted_row.state,
+        DeliveryState::Admitted,
+        "{admitted_row:?}"
+    );
+    assert_eq!(admitted_row.attempt, 2);
 }

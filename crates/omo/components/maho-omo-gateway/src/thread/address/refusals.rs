@@ -72,7 +72,7 @@ pub fn listing_failure(
         details.insert("device".to_owned(), Value::String(device.to_owned()));
     }
     details.insert("reason".to_owned(), Value::String(reason.into()));
-    thread_tool_failure(
+    thread_operation_failure(
         "device_unavailable",
         message,
         "Retry when the device service is reachable.",
