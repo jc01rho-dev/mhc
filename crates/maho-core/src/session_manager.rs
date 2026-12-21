@@ -531,6 +531,46 @@ fn is_classifier_refusal_json(message: &Value) -> bool {
             })
 }
 
+/// Keep incomplete assistant blocks out of the provider-facing context projection.
+///
+/// Raw session history stays untouched: a null entry or a text block without a string body is
+/// dropped from the projected copy only when the message is an assistant turn. Valid blocks and
+/// metadata survive, and the assistant is dropped only when no block survives.
+fn project_assistant_replay_message(message: Value) -> Vec<Value> {
+    let is_assistant = message.get("role").and_then(Value::as_str) == Some("assistant");
+    let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+        return vec![message];
+    };
+    if !is_assistant {
+        return vec![message];
+    }
+    let keep_block = |block: &Value| {
+        if block.is_null() {
+            return false;
+        }
+        if block.get("type").and_then(Value::as_str) == Some("text")
+            && !block.get("text").is_some_and(Value::is_string)
+        {
+            return false;
+        }
+        true
+    };
+    if blocks.iter().all(keep_block) {
+        return vec![message];
+    }
+    let content: Vec<Value> = blocks
+        .iter()
+        .filter(|block| keep_block(block))
+        .cloned()
+        .collect();
+    if content.is_empty() {
+        return Vec::new();
+    }
+    let mut projected = message;
+    projected["content"] = Value::Array(content);
+    vec![projected]
+}
+
 pub fn session_entry_to_context_messages(entry: &Value) -> Vec<Value> {
     match entry_type(entry) {
         "message" => {
@@ -546,9 +586,9 @@ pub fn session_entry_to_context_messages(entry: &Value) -> Vec<Value> {
             {
                 let mut patched = message.clone();
                 patched["content"] = Value::Array(Vec::new());
-                return vec![patched];
+                return project_assistant_replay_message(patched);
             }
-            vec![message.clone()]
+            project_assistant_replay_message(message.clone())
         }
         "configuration_update" => vec![json!({
             "role": "configurationUpdate",
@@ -5759,6 +5799,46 @@ mod tests {
         assert_eq!(messages[0]["content"], Value::Array(Vec::new()));
         let custom = json!({ "type": "custom", "id": "b", "parentId": null, "timestamp": "t", "customType": "x" });
         assert!(session_entry_to_context_messages(&custom).is_empty());
+    }
+
+    #[test]
+    fn incomplete_assistant_blocks_leave_the_provider_projection_only() {
+        let legacy = json!({ "type": "text", "text": "[Tool Call: read (id: old)]\nArguments: {}", "textSignature": "old" });
+        let thinking = json!({ "type": "thinking", "thinking": "keep thought", "thinkingSignature": "thinking-signature" });
+        let signed = json!({ "type": "text", "text": "keep", "textSignature": "text-signature" });
+        let empty = json!({ "type": "text", "text": "" });
+        let call = json!({ "type": "toolCall", "name": "read", "id": "native", "arguments": { "path": "test" } });
+        let message = json!({
+            "role": "assistant",
+            "content": [legacy, { "type": "text", "text": 12 }, null, thinking, signed, Value::Null, empty, call],
+            "api": "openai-completions",
+            "provider": "replay-fixture",
+            "model": "replay-fixture",
+            "stopReason": "stop",
+            "usage": { "input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 3, "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 } },
+            "timestamp": 1
+        });
+        let entry = json!({ "type": "message", "id": "a", "parentId": null, "timestamp": "t", "message": message.clone() });
+        let original = entry.clone();
+        let messages = session_entry_to_context_messages(&entry);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "assistant");
+        assert_eq!(messages[0]["provider"], "replay-fixture");
+        assert_eq!(
+            messages[0]["content"],
+            json!([legacy, thinking, signed, empty, call])
+        );
+        assert_eq!(entry, original);
+
+        let only_incomplete = json!({
+            "type": "message", "id": "b", "parentId": "a", "timestamp": "t2",
+            "message": { "role": "assistant", "content": [{ "type": "text" }, null], "stopReason": "stop", "timestamp": 2 }
+        });
+        assert!(session_entry_to_context_messages(&only_incomplete).is_empty());
+
+        let user = json!({ "role": "user", "content": [null, { "type": "text", "text": 12 }], "timestamp": 3 });
+        let user_entry = json!({ "type": "message", "id": "c", "parentId": "b", "timestamp": "t3", "message": user });
+        assert_eq!(session_entry_to_context_messages(&user_entry), vec![user]);
     }
 
     #[test]
