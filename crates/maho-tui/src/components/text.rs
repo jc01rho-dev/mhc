@@ -156,17 +156,15 @@ impl Component for Text {
         let last_line_start = self.text.rfind('\n').map_or(0, |index| index + 1);
         self.wrap_state = (last_line_start > 0 && !self.text[..last_line_start].contains('\x1b'))
             .then(|| {
-                let prefix = self.text[..last_line_start - 1]
-                    .strip_suffix('\r')
-                    .unwrap_or(&self.text[..last_line_start - 1]);
+                let tail = self.text[last_line_start..].replace('\t', "   ");
+                let tail_rows = wrap_text_with_ansi(&tail, content_width).len();
                 WrapState {
                     text: self.text.clone(),
                     width,
                     wrapped: wrapped_lines.clone(),
                     padded: content_lines,
                     last_line_start,
-                    rows_before: wrap_text_with_ansi(&prefix.replace('\t', "   "), content_width)
-                        .len(),
+                    rows_before: wrapped_lines.len().saturating_sub(tail_rows),
                 }
             });
 
@@ -205,6 +203,22 @@ mod tests {
         fresh.set_custom_bg_fn(Some(background));
         assert_eq!(reused, fresh.render(40));
         assert!(reused_calls < calls.get());
+    }
+
+    #[test]
+    fn growing_text_across_line_breaks_matches_a_fresh_render() {
+        let mut text = Text::with_padding("first\nsecond", 0, 0);
+        text.render(5);
+        for source in [
+            "first\nsecond more",
+            "first\nsecond more\r\nthird",
+            "first\nsecond more\r\nthird\n",
+        ] {
+            text.set_text(source);
+            let actual = text.render(5);
+            let expected = Text::with_padding(source, 0, 0).render(5);
+            assert_eq!(actual, expected, "{source:?}");
+        }
     }
 
     #[test]
