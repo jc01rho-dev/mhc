@@ -3678,14 +3678,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(applied["state"], "done");
-        let commands = seen.lock().unwrap();
-        let last = commands.last().expect("set_model recorded");
-        assert_eq!(last["type"], "set_model");
-        assert_eq!(last["scope"], "session");
-        assert_eq!(last["effectId"], "e-1");
-        assert_eq!(last["settingsRevision"], "r-1");
-        assert_eq!(last["expectedDurableSessionId"], "d-1");
-        drop(commands);
+        {
+            let commands = seen.lock().unwrap();
+            let last = commands.last().expect("set_model recorded");
+            assert_eq!(last["type"], "set_model");
+            assert_eq!(last["scope"], "session");
+            assert_eq!(last["effectId"], "e-1");
+            assert_eq!(last["settingsRevision"], "r-1");
+            assert_eq!(last["expectedDurableSessionId"], "d-1");
+        }
         // Disconnected/stopped client -> propagates transport error, never update_required.
         client.stop().await;
         let gone = client

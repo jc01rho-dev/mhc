@@ -1022,7 +1022,8 @@ pub async fn handle_session_command(
     }
     dispatch_session_command(session, command, None, None, None, None).await
 }
-/// Prompts run in their own boxed future so the large generic command future is not polled beneath the agent run.
+/// Prompts and steer/follow_up commands run in their own heap-allocated futures so the large
+/// generic command future is not materialized or polled beneath an agent run.
 async fn dispatch_session_command(
     session: &AgentSession,
     command: &RpcCommand,
@@ -1032,16 +1033,26 @@ async fn dispatch_session_command(
     last_abort_source: Option<&LastAbortSource>,
 ) -> Option<RpcResponse> {
     if matches!(command.body, RpcCommandBody::Prompt { .. }) {
-        return Box::pin(run_prompt_command(session, command, sink)).await;
+        return maho_agent::heap_future::heap_future(|| run_prompt_command(session, command, sink))
+            .await;
     }
-    Box::pin(handle_session_command_with_sink(
-        session,
-        command,
-        sink,
-        active_logins,
-        ui,
-        last_abort_source,
-    ))
+    if matches!(
+        command.body,
+        RpcCommandBody::Steer { .. } | RpcCommandBody::FollowUp { .. }
+    ) {
+        return maho_agent::heap_future::heap_future(|| run_queued_input_command(session, command))
+            .await;
+    }
+    maho_agent::heap_future::heap_future(|| {
+        handle_session_command_with_sink(
+            session,
+            command,
+            sink,
+            active_logins,
+            ui,
+            last_abort_source,
+        )
+    })
     .await
 }
 /// senpi connection-handler.ts: a `MissingSessionCwdError` is answered with
@@ -1495,6 +1506,127 @@ async fn run_prompt_command(
         Some(command_response(session, command, "prompt", result))
     }
 }
+/// `steer`/`follow_up` with `whenIdle: "start"` can run a full agent turn through `session.prompt`,
+/// so it runs outside `handle_session_command_with_sink` in its own heap-allocated future
+/// (mirroring `run_prompt_command`).
+async fn run_queued_input_command(
+    session: &AgentSession,
+    command: &RpcCommand,
+) -> Option<RpcResponse> {
+    let (kind, message, images, enqueue_order, client_message_id, when_idle) = match &command.body {
+        RpcCommandBody::Steer {
+            message,
+            images,
+            enqueue_order,
+            client_message_id,
+            when_idle,
+        } => (
+            "steer",
+            message,
+            images,
+            *enqueue_order,
+            client_message_id,
+            when_idle,
+        ),
+        RpcCommandBody::FollowUp {
+            message,
+            images,
+            enqueue_order,
+            client_message_id,
+            when_idle,
+        } => (
+            "follow_up",
+            message,
+            images,
+            *enqueue_order,
+            client_message_id,
+            when_idle,
+        ),
+        _ => unreachable!("only steer and follow_up commands are routed here"),
+    };
+    let start_turn = when_idle.as_deref() == Some("start");
+    let images = images
+        .as_ref()
+        .map(|images| {
+            images
+                .iter()
+                .cloned()
+                .map(serde_json::from_value)
+                .collect::<Result<Vec<maho_ai::types::ImageContent>, _>>()
+        })
+        .transpose();
+    let result = match images {
+        Err(error) => Err(error.to_string()),
+        Ok(images) => {
+            if when_idle
+                .as_deref()
+                .is_some_and(|value| value != "queue" && value != "start")
+            {
+                return Some(coded_error(
+                    command,
+                    kind,
+                    format!(
+                        "whenIdle must be \"queue\" or \"start\", not {}",
+                        when_idle.as_deref().unwrap_or("")
+                    ),
+                    crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT,
+                ));
+            }
+            // senpi#7985: input from an `interactive_user` connection, or marked `origin: "person"` by a
+            // `person_inputs` one, is a person's - a Stop with `keepQueued` keeps it.
+            let person_started = crate::multi_session_host::CURRENT_PERSON_INPUT
+                .try_with(|person| *person)
+                .unwrap_or(false);
+            if start_turn {
+                // `PromptOptions` starts a turn directly or falls back to `streaming_behavior` without an explicit
+                // `enqueue_order` field; ordering is only honored on the pure queue (`whenIdle: "queue"`) path.
+                let streaming_behavior = if kind == "steer" {
+                    maho_ext_api::StreamingBehavior::Steer
+                } else {
+                    maho_ext_api::StreamingBehavior::FollowUp
+                };
+                let options = maho_core::agent_session::PromptOptions {
+                    images,
+                    streaming_behavior: Some(streaming_behavior),
+                    source: Some(maho_ext_api::InputSource::Rpc),
+                    client_message_id: client_message_id.clone(),
+                    person_started,
+                    ..Default::default()
+                };
+                // Heap-allocated: the prompt future is large and would otherwise be materialized in this frame.
+                maho_agent::heap_future::heap_future(|| session.prompt(message, options))
+                    .await
+                    .map(|disposition| {
+                        Some(serde_json::json!({
+                            "disposition": match disposition {
+                                maho_core::agent_session::PromptDisposition::Started => "started",
+                                maho_core::agent_session::PromptDisposition::Queued => "queued",
+                                maho_core::agent_session::PromptDisposition::Handled => "handled",
+                            }
+                        }))
+                    })
+            } else {
+                let options = QueuedInputOptions {
+                    enqueue_order: enqueue_order.map(|order| order as u64),
+                    source: Some(maho_ext_api::InputSource::Rpc),
+                    from_prompt: false,
+                    client_message_id: client_message_id.clone(),
+                    person_started,
+                    ..Default::default()
+                };
+                if kind == "steer" {
+                    session.steer(message, images, options).await.map(|()| None)
+                } else {
+                    session
+                        .follow_up(message, images, options)
+                        .await
+                        .map(|()| None)
+                }
+            }
+        }
+    };
+    Some(command_response(session, command, kind, result))
+}
 /// senpi#7843/#7870: a refusal no account can serve answers its `errorCode`, and the reset the provider stated
 /// as `errorData.resetsAt` when there is one, so a client can tell a definite refusal from a lost frame and say
 /// when the limit lifts.
@@ -1717,37 +1849,7 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::ExportHtml{output_path,theme_name}=> {
             ("export_html", session.export_to_html(output_path.as_deref(), theme_name.as_deref()).map(|path|Some(serde_json::json!({"path":path}))))
         },
-        RpcCommandBody::Steer{message,images,enqueue_order,client_message_id,when_idle}|RpcCommandBody::FollowUp{message,images,enqueue_order,client_message_id,when_idle}=>{
-            let kind=if matches!(&command.body,RpcCommandBody::Steer{..}){"steer"}else{"follow_up"};
-            let start_turn = when_idle.as_deref() == Some("start");
-            let images=images.as_ref().map(|images|images.iter().cloned().map(serde_json::from_value).collect::<Result<Vec<maho_ai::types::ImageContent>,_>>()).transpose();
-            let result=match images{Err(error)=>Err(error.to_string()),Ok(images)=>{
-                if when_idle.as_deref().is_some_and(|value| value != "queue" && value != "start") {
-                    return Some(coded_error(command,kind,format!("whenIdle must be \"queue\" or \"start\", not {}",when_idle.as_deref().unwrap_or("")),crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT));
-                }
-                // senpi#7985: input from an `interactive_user` connection, or marked `origin: "person"` by a
-                // `person_inputs` one, is a person's - a Stop with `keepQueued` keeps it.
-                let person_started=crate::multi_session_host::CURRENT_PERSON_INPUT.try_with(|person|*person).unwrap_or(false);
-                if start_turn {
-                    // `PromptOptions` starts a turn directly or falls back to `streaming_behavior` without an explicit
-                    // `enqueue_order` field; ordering is only honored on the pure queue (`whenIdle: "queue"`) path.
-                    let streaming_behavior = if kind == "steer" { maho_ext_api::StreamingBehavior::Steer } else { maho_ext_api::StreamingBehavior::FollowUp };
-                    let options=maho_core::agent_session::PromptOptions {
-                        images,
-                        streaming_behavior: Some(streaming_behavior),
-                        source: Some(maho_ext_api::InputSource::Rpc),
-                        client_message_id: client_message_id.clone(),
-                        person_started,
-                        ..Default::default()
-                    };
-                    session.prompt(message, options).await.map(|disposition| Some(serde_json::json!({"disposition": match disposition { maho_core::agent_session::PromptDisposition::Started => "started", maho_core::agent_session::PromptDisposition::Queued => "queued", maho_core::agent_session::PromptDisposition::Handled => "handled" } })))
-                } else {
-                    let options=QueuedInputOptions{enqueue_order:enqueue_order.map(|order|order as u64),source:Some(maho_ext_api::InputSource::Rpc),from_prompt:false,client_message_id:client_message_id.clone(),person_started,..Default::default()};
-                    if kind=="steer"{session.steer(message,images,options).await.map(|()|None)}else{session.follow_up(message,images,options).await.map(|()|None)}
-                }
-            }};
-            (kind,result)
-        },
+        RpcCommandBody::Steer{..}|RpcCommandBody::FollowUp{..}=>unreachable!("steer and follow_up commands are routed to run_queued_input_command"),
         RpcCommandBody::GetSteeringMessages=>("get_steering_messages",Ok(Some(serde_json::json!({"messages":session.get_steering_messages()})))),
         RpcCommandBody::GetFollowUpMessages=>("get_follow_up_messages",Ok(Some(serde_json::json!({"messages":session.get_follow_up_messages()})))),
         RpcCommandBody::ClearQueue{abort_will_follow}=>{let cleared=session.clear_queue(abort_will_follow.unwrap_or(false));let ordered=cleared.ordered.iter().map(rpc_queued_input).collect::<Vec<_>>();("clear_queue",Ok(Some(serde_json::json!({"steering":cleared.steering,"followUp":cleared.follow_up,"ordered":ordered}))))},
@@ -3713,15 +3815,17 @@ impl RpcConnectionHandler {
         let result = crate::multi_session_host::CURRENT_PERSON_INPUT
             .scope(
                 person_input,
-                handle_input_line_with_login_state(
-                    &self.session,
-                    line,
-                    Some(self.ui.out.clone()),
-                    Some(self.active_logins.clone()),
-                    Some(self.ui.clone()),
-                    Some(&self.last_abort_source),
-                    true,
-                ),
+                maho_agent::heap_future::heap_future(|| {
+                    handle_input_line_with_login_state(
+                        &self.session,
+                        line,
+                        Some(self.ui.out.clone()),
+                        Some(self.active_logins.clone()),
+                        Some(self.ui.clone()),
+                        Some(&self.last_abort_source),
+                        true,
+                    )
+                }),
             )
             .await;
         if replaces {
@@ -6977,51 +7081,72 @@ mod connection_events_tests {
     }
     /// senpi#8771 (`17a976c645`): `steer`/`follow_up` validates `whenIdle`, queues when "queue" and
     /// routes to `session.prompt` when "start".
-    #[tokio::test]
-    async fn steer_and_follow_up_validate_when_idle_and_route_start_to_prompt() {
-        let native = maho_test_support::faux_session::FauxSession::new(
-            maho_test_support::faux::FauxScript {
-                name: "steer-when-idle".into(),
-                prompt: String::new(),
-                responses: vec![maho_test_support::faux::FauxResponse {
-                    content: "ok".into(),
-                    stop_reason: "stop".into(),
-                }],
-            },
-        )
-        .run_native_handle()
-        .await
-        .expect("native session");
-        let session = native.agent_session();
-        let (rpc, _) = handler(session, &[]).await;
-        let invalid = answer(
-            &rpc,
-            serde_json::json!({"id":"w1","type":"steer","message":"hi","whenIdle":"bogus"}),
-        )
-        .await;
-        assert_eq!(invalid["success"], false);
-        assert_eq!(
-            invalid["errorCode"],
-            crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT
-        );
+    // Drives full native turns through `RpcConnectionHandler::handle_input_line`; in unoptimized
+    // debug builds that can exceed the default 2 MiB test thread stack (shipped binary uses 16 MiB).
+    #[test]
+    fn steer_and_follow_up_validate_when_idle_and_route_start_to_prompt() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime")
+                    .block_on(async {
+                        let native = maho_test_support::faux_session::FauxSession::new(
+                            maho_test_support::faux::FauxScript {
+                                name: "steer-when-idle".into(),
+                                prompt: String::new(),
+                                responses: vec![
+                                    maho_test_support::faux::FauxResponse {
+                                        content: "ok".into(),
+                                        stop_reason: "stop".into(),
+                                    },
+                                    maho_test_support::faux::FauxResponse {
+                                        content: "follow-up ok".into(),
+                                        stop_reason: "stop".into(),
+                                    },
+                                ],
+                            },
+                        )
+                        .run_native_handle()
+                        .await
+                        .expect("native session");
+                        let session = native.agent_session();
+                        let (rpc, _) = handler(session, &[]).await;
+                        let invalid = answer(
+                            &rpc,
+                            serde_json::json!({"id":"w1","type":"steer","message":"hi","whenIdle":"bogus"}),
+                        )
+                        .await;
+                        assert_eq!(invalid["success"], false);
+                        assert_eq!(
+                            invalid["errorCode"],
+                            crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT
+                        );
 
-        let queued = answer(
-            &rpc,
-            serde_json::json!({"id":"w2","type":"follow_up","message":"later","whenIdle":"queue"}),
-        )
-        .await;
-        assert_eq!(queued["success"], true);
-        assert_eq!(session.get_follow_up_messages(), vec!["later".to_owned()]);
+                        let queued = answer(
+                            &rpc,
+                            serde_json::json!({"id":"w2","type":"follow_up","message":"later","whenIdle":"queue"}),
+                        )
+                        .await;
+                        assert_eq!(queued["success"], true);
+                        assert_eq!(session.get_follow_up_messages(), vec!["later".to_owned()]);
 
-        // `whenIdle: "start"` dispatches through `session.prompt` (not pure queueing) and returns a disposition.
-        let started = answer(
-            &rpc,
-            serde_json::json!({"id":"w3","type":"steer","message":"go","whenIdle":"start"}),
-        )
-        .await;
-        assert_eq!(started["success"], true, "{started}");
-        assert_eq!(started["data"]["disposition"], "started");
-        rpc.release().await;
+                        // `whenIdle: "start"` dispatches through `session.prompt` (not pure queueing) and returns a disposition.
+                        let started = answer(
+                            &rpc,
+                            serde_json::json!({"id":"w3","type":"steer","message":"go","whenIdle":"start"}),
+                        )
+                        .await;
+                        assert_eq!(started["success"], true, "{started}");
+                        assert_eq!(started["data"]["disposition"], "started");
+                        rpc.release().await;
+                    });
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
     }
     /// senpi#8714/#8718: tracked `set_model` routes through `effect_commands::run_set_model`, refuses
     /// malformed non-string `settingsRevision` with `invalid_argument`, and settles a valid switch.
