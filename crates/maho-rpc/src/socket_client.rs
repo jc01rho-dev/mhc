@@ -343,13 +343,23 @@ fn attach_stall_probe(scheduler: &Arc<dyn StallProbe>, tick: ProbeTick) -> Probe
             shared.probes.len() - 1
         }
     };
-    let probe = &mut shared.probes[index];
-    probe.ticks.push((tick_id, tick));
-    let probe_id = probe.id;
-    if probe.running.is_none() {
+    let probe_id = shared.probes[index].id;
+    if shared.probes[index].running.is_none() {
         let look: ProbeTick = Arc::new(move || run_shared_probe(probe_id));
-        probe.running = Some(scheduler.start(STALL_PROBE_MS, look));
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scheduler.start(STALL_PROBE_MS, look)
+        })) {
+            Ok(guard) => shared.probes[index].running = Some(guard),
+            Err(payload) => {
+                if shared.probes[index].ticks.is_empty() {
+                    shared.probes.remove(index);
+                }
+                drop(shared);
+                std::panic::resume_unwind(payload);
+            }
+        }
     }
+    shared.probes[index].ticks.push((tick_id, tick));
     ProbeGuard::new(move || detach_stall_probe(probe_id, tick_id))
 }
 

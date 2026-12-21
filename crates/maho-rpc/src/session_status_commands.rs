@@ -57,6 +57,29 @@ pub fn answer_subscribe_sessions(
     source: &dyn SessionStatusSource,
     delivery: &dyn SessionStatusDelivery,
 ) -> SubscribeAnswer {
+    answer_subscribe_sessions_inner(command, connection_id, stream, source, delivery, true)
+}
+
+/// Same as [`answer_subscribe_sessions`], for async callers that already ran `plan_prepare_snapshot` +
+/// `session_worktrees().await` + `finish_observe_worktrees` outside any mutex lock.
+pub fn answer_subscribe_sessions_prepared(
+    command: &Value,
+    connection_id: Option<&str>,
+    stream: &mut SessionStatusStream,
+    source: &dyn SessionStatusSource,
+    delivery: &dyn SessionStatusDelivery,
+) -> SubscribeAnswer {
+    answer_subscribe_sessions_inner(command, connection_id, stream, source, delivery, false)
+}
+
+fn answer_subscribe_sessions_inner(
+    command: &Value,
+    connection_id: Option<&str>,
+    stream: &mut SessionStatusStream,
+    source: &dyn SessionStatusSource,
+    delivery: &dyn SessionStatusDelivery,
+    prepare_worktrees: bool,
+) -> SubscribeAnswer {
     let id = command["id"].as_str();
     let refused = |code: &str, detail: RefusalDetail<'_>| SubscribeAnswer {
         answer: refusal(id, "subscribe_sessions", code, detail),
@@ -100,7 +123,9 @@ pub fn answer_subscribe_sessions(
             );
         }
     };
-    stream.prepare_snapshot(source, &options);
+    if prepare_worktrees {
+        stream.prepare_snapshot(source, &options);
+    }
     if full(stream) {
         return limit();
     }

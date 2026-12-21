@@ -70,10 +70,14 @@ pub enum EffectSessionEvent {
         assistant_error: Option<Option<String>>,
     },
     AgentIdle,
+    /// `session_abort`: aborts the active turn and cancels any queued tracked model selection.
+    SessionAbort,
     /// `queue_update`, reduced to the `clientMessageId` of every still-queued input.
     QueueUpdate {
         queued_ids: Vec<Option<String>>,
     },
+    /// `model_change_pending`: a held switch superseded any queued idle model selection.
+    ModelChangePending,
     ModelChanged {
         effect_id: Option<String>,
     },

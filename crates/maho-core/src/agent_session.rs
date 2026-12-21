@@ -10025,9 +10025,16 @@ impl AgentSession {
                 },
             )?;
             // A held switch the target still cannot fit is refused once, not retried on every prompt.
-            self.state().pending_model_switch = None;
-            self.assert_model_usable_for_switch(&pending.model, admitted)?;
             let landing_effect_id = pending.effect_id.clone();
+            self.state().pending_model_switch = None;
+            if let Err(error) = self.assert_model_usable_for_switch(&pending.model, admitted) {
+                self.emit(AgentSessionEvent::ModelChangeCancelled {
+                    effect_id: landing_effect_id,
+                    reason: "context-budget".to_owned(),
+                    detail: Some(error.clone()),
+                });
+                return Err(error);
+            }
             let Some(switch_res) = race_prep_abort(
                 &prep_signal,
                 heap_future(|| {
@@ -10042,9 +10049,21 @@ impl AgentSession {
             )
             .await
             else {
+                self.emit(AgentSessionEvent::ModelChangeCancelled {
+                    effect_id: landing_effect_id,
+                    reason: "error".to_owned(),
+                    detail: Some("Aborted before held model switch landed".to_owned()),
+                });
                 return prep_cancelled_result(&options.signal);
             };
-            switch_res?;
+            if let Err(error) = switch_res {
+                self.emit(AgentSessionEvent::ModelChangeCancelled {
+                    effect_id: landing_effect_id,
+                    reason: "error".to_owned(),
+                    detail: Some(error.clone()),
+                });
+                return Err(error);
+            }
         }
         if let Some(level) = options.thinking_level {
             self.set_session_thinking_level(match level {
@@ -15154,6 +15173,24 @@ impl AgentSession {
         });
     }
 
+    fn replace_pending_model_switch(
+        &self,
+        next: Option<PendingModelSwitch>,
+        replacing_effect_id: Option<&str>,
+    ) {
+        let previous = std::mem::replace(&mut self.state().pending_model_switch, next);
+        if let Some(previous) = previous
+            && previous.effect_id.is_some()
+            && previous.effect_id.as_deref() != replacing_effect_id
+        {
+            self.emit(AgentSessionEvent::ModelChangeCancelled {
+                effect_id: previous.effect_id,
+                reason: "superseded".to_owned(),
+                detail: None,
+            });
+        }
+    }
+
     async fn set_model_internal(
         &self,
         model: Model,
@@ -15227,14 +15264,17 @@ impl AgentSession {
                 "{} needs {} fewer tokens than this conversation holds. It is compacted on your next message, and the switch applies after that.",
                 model.id, budget.shortfall_tokens
             );
-            self.state().pending_model_switch = Some(PendingModelSwitch {
-                model: model.clone(),
-                budget: budget.clone(),
-                persist_default,
-                notice: notice.clone(),
-                switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
-                effect_id: effect_id.map(str::to_owned),
-            });
+            self.replace_pending_model_switch(
+                Some(PendingModelSwitch {
+                    model: model.clone(),
+                    budget: budget.clone(),
+                    persist_default,
+                    notice: notice.clone(),
+                    switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                    effect_id: effect_id.map(str::to_owned),
+                }),
+                effect_id,
+            );
             self.emit(AgentSessionEvent::ModelChangePending {
                 model,
                 budget,
@@ -15359,14 +15399,17 @@ impl AgentSession {
                         "{} needs {} fewer tokens than this conversation holds. It is compacted on your next message, and the switch applies after that.",
                         model.id, post_hook_budget.shortfall_tokens
                     );
-                    self.state().pending_model_switch = Some(PendingModelSwitch {
-                        model: model.clone(),
-                        budget: post_hook_budget.clone(),
-                        persist_default,
-                        notice: notice.clone(),
-                        switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
-                        effect_id: effect_id.map(str::to_owned),
-                    });
+                    self.replace_pending_model_switch(
+                        Some(PendingModelSwitch {
+                            model: model.clone(),
+                            budget: post_hook_budget.clone(),
+                            persist_default,
+                            notice: notice.clone(),
+                            switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                            effect_id: effect_id.map(str::to_owned),
+                        }),
+                        effect_id,
+                    );
                     self.emit(AgentSessionEvent::ModelChangePending {
                         model,
                         budget: post_hook_budget,
@@ -15434,7 +15477,7 @@ impl AgentSession {
                 )
             })?;
         }
-        self.state().pending_model_switch = None;
+        self.replace_pending_model_switch(None, effect_id);
         // A model the retry engine did not pick (the person's, an extension's or a restored one) now
         // answers, so a pending switch note would name the wrong model.
         if !models_are_equal(Some(&previous), Some(&model))

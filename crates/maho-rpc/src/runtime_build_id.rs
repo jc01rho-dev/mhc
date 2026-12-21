@@ -399,6 +399,19 @@ mod tests {
             first
         );
     }
+
+    #[test]
+    fn no_extensions_changes_the_runtime_build_id() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(root.path().join("a.js"), "a").expect("write");
+        let discovering = input(root.path(), vec![]);
+        let mut isolated = input(root.path(), vec![]);
+        isolated.no_extensions = true;
+        assert_ne!(
+            compute_runtime_build_id(&discovering).expect("discovering"),
+            compute_runtime_build_id(&isolated).expect("isolated")
+        );
+    }
 }
 
 #[cfg(test)]

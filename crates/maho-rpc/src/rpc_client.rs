@@ -1778,20 +1778,26 @@ impl RpcClient {
         .await
     }
 
-    pub async fn supports_session_model_apply(&self) -> bool {
-        let info = match self
+    pub async fn supports_session_model_apply(&self) -> RpcClientResult<bool> {
+        match self
             .request_value(serde_json::json!({"type": "get_protocol_info"}), false)
             .await
         {
-            Ok(info) => info,
-            Err(_) => return false,
-        };
-        info.get("capabilities")
-            .and_then(Value::as_array)
-            .is_some_and(|caps| {
-                caps.iter()
-                    .any(|v| v == crate::rpc_types::SESSION_MODEL_APPLY_CAPABILITY)
-            })
+            Ok(info) => Ok(info
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .is_some_and(|caps| {
+                    caps.iter()
+                        .any(|v| v == crate::rpc_types::SESSION_MODEL_APPLY_CAPABILITY)
+                })),
+            Err(RpcClientError::Command(err))
+                if err.error_code.as_deref() == Some("unknown_command")
+                    || err.message.contains("Unknown command") =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn apply_session_model(
@@ -1802,7 +1808,7 @@ impl RpcClient {
         settings_revision: &str,
         expected_durable_session_id: &str,
     ) -> RpcClientResult<Value> {
-        if !self.supports_session_model_apply().await {
+        if !self.supports_session_model_apply().await? {
             return Err(crate::rpc_client::RpcClientError::Command(
                 RpcCommandError {
                     message: "Tracked model selection requires an engine update".into(),
@@ -3631,5 +3637,56 @@ mod tests {
                 serde_json::json!("detach_connection")
             ]
         );
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_session_model_checks_capability_and_propagates_transport_errors() {
+        let mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let flag = mode.clone();
+        let (client, seen) = scripted_host(move |command| match command["type"].as_str() {
+            Some("get_protocol_info") => match flag.load(std::sync::atomic::Ordering::SeqCst) {
+                0 => serde_json::json!({"success":true,"data":{"capabilities":[]}}),
+                1 => serde_json::json!({"success":false,"error":"Unknown command: get_protocol_info","errorCode":"unknown_command"}),
+                _ => serde_json::json!({"success":true,"data":{"capabilities":[crate::rpc_types::SESSION_MODEL_APPLY_CAPABILITY]}}),
+            },
+            Some("set_model") => serde_json::json!({"success":true,"data":{"effectId":"e-1","state":"done"}}),
+            _ => serde_json::json!({"success":true}),
+        });
+        // Missing capability -> update_required.
+        let missing = client
+            .apply_session_model("anthropic", "claude", "e-1", "r-1", "d-1")
+            .await
+            .unwrap_err();
+        assert_eq!(missing.error_code(), Some("update_required"));
+        // Old host unknown_command -> update_required.
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        let unknown_cmd = client
+            .apply_session_model("anthropic", "claude", "e-1", "r-1", "d-1")
+            .await
+            .unwrap_err();
+        assert_eq!(unknown_cmd.error_code(), Some("update_required"));
+        // Capable host -> forwards tracked set_model.
+        mode.store(2, std::sync::atomic::Ordering::SeqCst);
+        let applied = client
+            .apply_session_model("anthropic", "claude", "e-1", "r-1", "d-1")
+            .await
+            .unwrap();
+        assert_eq!(applied["state"], "done");
+        let commands = seen.lock().unwrap();
+        let last = commands.last().expect("set_model recorded");
+        assert_eq!(last["type"], "set_model");
+        assert_eq!(last["scope"], "session");
+        assert_eq!(last["effectId"], "e-1");
+        assert_eq!(last["settingsRevision"], "r-1");
+        assert_eq!(last["expectedDurableSessionId"], "d-1");
+        drop(commands);
+        // Disconnected/stopped client -> propagates transport error, never update_required.
+        client.stop().await;
+        let gone = client
+            .apply_session_model("anthropic", "claude", "e-1", "r-1", "d-1")
+            .await
+            .unwrap_err();
+        assert!(gone.is_transport_gone(), "expected transport error, got {gone:?}");
+        assert_ne!(gone.error_code(), Some("update_required"));
     }
 }

@@ -756,6 +756,7 @@ pub async fn move_session(agent_dir: &str, hosted: &[HostedOpenSession], command
             }
             "finish" => {
                 let path = &ordered_real_path(text(command, "sessionPath")?).await;
+                closed_with_data(hosted, &path.to_string_lossy())?;
                 let guard = || closed(hosted, &path.to_string_lossy());
                 let answer =
                     maho_core::session_move::move_ledger::parse_move_status(&command["answer"])
@@ -846,6 +847,7 @@ pub async fn move_session(agent_dir: &str, hosted: &[HostedOpenSession], command
             }
             "revoke" => {
                 let path = &ordered_real_path(text(command, "sessionPath")?).await;
+                closed_with_data(hosted, &path.to_string_lossy())?;
                 let guard = || closed(hosted, &path.to_string_lossy());
                 maho_core::session_move::revoke::revoke_imported_move(
                     maho_core::session_move::revoke::RevokeMoveOptions {
@@ -927,7 +929,12 @@ pub async fn move_session(agent_dir: &str, hosted: &[HostedOpenSession], command
             let extra = if code == "move_fenced" {
                 landed_when_fenced(&ledger, &error.message).await
             } else if code == "session_open_here" {
-                error.data
+                error.data.or_else(|| {
+                    command
+                        .get("sessionPath")
+                        .and_then(Value::as_str)
+                        .and_then(|path| open_here_data(hosted, path))
+                })
             } else {
                 None
             };
@@ -1036,7 +1043,7 @@ fn closed(hosted: &[HostedOpenSession], session_path: &str) -> Result<(), String
     Ok(())
 }
 
-fn closed_with_data(hosted: &[HostedOpenSession], session_path: &str) -> Result<(), MoveError> {
+fn open_here_data(hosted: &[HostedOpenSession], session_path: &str) -> Option<Value> {
     let target = std::fs::canonicalize(session_path).ok();
     for entry in hosted {
         if entry.path == session_path
@@ -1051,11 +1058,18 @@ fn closed_with_data(hosted: &[HostedOpenSession], session_path: &str) -> Result<
                 },
                 session_id: entry.session_id.clone(),
             };
-            return Err(MoveError {
-                message: "session_open_here: session is open on this host".into(),
-                data: Some(serde_json::to_value(data).unwrap_or(serde_json::Value::Null)),
-            });
+            return Some(serde_json::to_value(data).unwrap_or(serde_json::Value::Null));
         }
+    }
+    None
+}
+
+fn closed_with_data(hosted: &[HostedOpenSession], session_path: &str) -> Result<(), MoveError> {
+    if let Some(data) = open_here_data(hosted, session_path) {
+        return Err(MoveError {
+            message: "session_open_here: session is open on this host".into(),
+            data: Some(data),
+        });
     }
     Ok(())
 }
@@ -1094,6 +1108,41 @@ mod tests {
         assert_eq!(resp["errorData"]["holders"]["self"], 1);
         assert_eq!(resp["errorData"]["holders"]["other"], 0);
         assert_eq!(resp["errorData"]["sessionId"], "sid-1");
+
+        let finish = move_session(
+            "/tmp/agent",
+            &hosted,
+            &serde_json::json!({
+                "id": "2",
+                "op": "finish",
+                "sessionPath": "/tmp/s.jsonl",
+                "moveId": "m-1",
+                "answer": {"state": "accepted"},
+            }),
+        )
+        .await;
+        assert_eq!(finish["success"], false);
+        assert_eq!(finish["error"], "session_open_here");
+        assert_eq!(finish["errorData"]["holders"]["self"], 1);
+        assert_eq!(finish["errorData"]["holders"]["other"], 0);
+        assert_eq!(finish["errorData"]["sessionId"], "sid-1");
+
+        let revoke = move_session(
+            "/tmp/agent",
+            &hosted,
+            &serde_json::json!({
+                "id": "3",
+                "op": "revoke",
+                "sessionPath": "/tmp/s.jsonl",
+                "moveId": "m-1",
+            }),
+        )
+        .await;
+        assert_eq!(revoke["success"], false);
+        assert_eq!(revoke["error"], "session_open_here");
+        assert_eq!(revoke["errorData"]["holders"]["self"], 1);
+        assert_eq!(revoke["errorData"]["holders"]["other"], 0);
+        assert_eq!(revoke["errorData"]["sessionId"], "sid-1");
     }
 
     #[test]

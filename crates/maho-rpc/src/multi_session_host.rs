@@ -1437,9 +1437,99 @@ impl HostCore {
         hub.stream
             .publish(&hub.source, &*fanout, session_id, cause, by, context_only);
     }
+    /// Resolves worktree metadata for an opened session off-thread (without holding fanout/status locks)
+    /// before `publish_status(..., "open", ...)` runs (senpi#8879).
+    async fn prepare_open_worktree(&self, session_id: &str) {
+        let planned = {
+            let fanout = self
+                .fanout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut hub = fanout
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let hub = &mut *hub;
+            hub.stream.plan_prepare_open(&hub.source, session_id)
+        };
+        if let Some((rows, plan)) = planned {
+            let locations = crate::session_worktree::session_worktrees(&plan.cwds).await;
+            let fanout = self
+                .fanout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut hub = fanout
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = hub
+                .stream
+                .finish_observe_worktrees(&rows, plan, &locations);
+        }
+    }
+    /// Attachments held by the asking connection (or another connection of its declared client).
+    fn own_attachments(&self, connection: Option<&str>, session_id: &str) -> u64 {
+        let Some(connection) = connection else {
+            return 0;
+        };
+        let client_ids = self
+            .client_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let fanout = self
+            .fanout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        u64::try_from(
+            fanout
+                .targets
+                .attached_connections(session_id)
+                .iter()
+                .filter(|id| is_own_client_connection(&client_ids, Some(connection), id))
+                .count(),
+        )
+        .unwrap_or(u64::MAX)
+    }
     /// `subscribe_sessions` (senpi `answerSubscribeSessions` + the router's two-hop activation): the answer carrying
     /// the `seq 0` snapshot is on the connection's FIFO before the subscription goes live.
-    fn subscribe_sessions(&self, connection: Option<&str>, request: &serde_json::Value) {
+    async fn subscribe_sessions(&self, connection: Option<&str>, request: &serde_json::Value) {
+        if let Some(conn) = connection
+            && let Ok(options) = crate::session_status_subscriptions::parse_subscription(request)
+        {
+            let planned = {
+                let fanout = self
+                    .fanout
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let status = std::sync::Arc::clone(&fanout.status);
+                let mut guard = status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let hub = &mut *guard;
+                if hub.stream.connection_size(conn)
+                    >= crate::session_status_stream::MAX_SUBSCRIPTIONS_PER_CONNECTION
+                {
+                    None
+                } else {
+                    hub.stream.plan_prepare_snapshot(&hub.source, &options)
+                }
+            };
+            if let Some((rows, plan)) = planned {
+                let locations = crate::session_worktree::session_worktrees(&plan.cwds).await;
+                let fanout = self
+                    .fanout
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let status = std::sync::Arc::clone(&fanout.status);
+                let mut guard = status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = guard
+                    .stream
+                    .finish_observe_worktrees(&rows, plan, &locations);
+            }
+        }
         let fanout = self
             .fanout
             .lock()
@@ -1449,7 +1539,7 @@ impl HostCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let hub = &mut *guard;
-        let answered = crate::session_status_commands::answer_subscribe_sessions(
+        let answered = crate::session_status_commands::answer_subscribe_sessions_prepared(
             request,
             connection,
             &mut hub.stream,
@@ -2335,17 +2425,21 @@ impl HostCore {
                     let path = row["sessionPath"].as_str()?.to_owned();
                     let session_id = row["sessionId"].as_str()?.to_owned();
                     let attachments = row["attachments"].as_i64().unwrap_or(0).max(0) as u64;
+                    // Count the caller's own fanout attachments directly so unattributed/Opening holds
+                    // always land in `other_count` and never look safe for self-release.
+                    let self_count = self.own_attachments(connection, &session_id);
                     // `SessionReleasePort::other_attachments` is a trait method; the trait is not imported at this
                     // scope, so name it fully qualified (same form as the `HostUnloadPort` forwarding impl).
                     let other = crate::session_release::SessionReleasePort::other_attachments(
                         &release,
                         &session_id,
                     );
+                    let other_count = other.max(attachments.saturating_sub(self_count));
                     Some(crate::session_move_commands::HostedOpenSession {
                         path,
                         session_id,
-                        self_count: attachments.saturating_sub(other),
-                        other_count: other,
+                        self_count,
+                        other_count,
                     })
                 })
                 .collect::<Vec<_>>();
@@ -2918,7 +3012,20 @@ impl HostCore {
                     })
                 };
                 sessions.extend(dormant);
-                // senpi#8879: include checkout roots and branches in the listed rows.
+                // senpi#8879: include checkout roots and branches in the listed rows (off-thread, never under lock).
+                let worktree_plan = {
+                    let fanout = self
+                        .fanout
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut hub = fanout
+                        .status
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    hub.stream.begin_observe_worktrees(&sessions, false)
+                };
+                let worktree_locations =
+                    crate::session_worktree::session_worktrees(&worktree_plan.cwds).await;
                 sessions = {
                     let fanout = self
                         .fanout
@@ -2928,7 +3035,11 @@ impl HostCore {
                         .status
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    hub.stream.observe_worktrees(&sessions, false)
+                    hub.stream.finish_observe_worktrees(
+                        &sessions,
+                        worktree_plan,
+                        &worktree_locations,
+                    )
                 };
                 // senpi#8657: one snapshot for the whole listing; a heap walk per row would block every session on
                 // the host loop and could report two sizes for the same heap in one reply.
@@ -3272,7 +3383,7 @@ impl HostCore {
                 self.respond_value(connection, &session_id, response);
             }
             crate::rpc_types::RpcCommandBody::SubscribeSessions => {
-                self.subscribe_sessions(connection, &value);
+                self.subscribe_sessions(connection, &value).await;
             }
             crate::rpc_types::RpcCommandBody::UnsubscribeSessions => {
                 self.unsubscribe_sessions(connection, &value);
@@ -4741,6 +4852,10 @@ impl HostCore {
                     body: crate::rpc_types::RpcCommandBody::SetModel {
                         provider: prov.to_owned(),
                         model_id: mid.to_owned(),
+                        scope: None,
+                        effect_id: None,
+                        settings_revision: None,
+                        expected_durable_session_id: None,
                     },
                 };
                 if let Some(resp) =
@@ -4807,18 +4922,7 @@ impl HostCore {
                 .await
                 .map_err(|error| OpenRefusal::plain(error.to_string()))?;
             self.sync_status(&handle).await;
-            {
-                let fanout = self
-                    .fanout
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut hub = fanout
-                    .status
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let hub = &mut *hub;
-                hub.stream.prepare_open(&hub.source, &handle);
-            }
+            self.prepare_open_worktree(&handle).await;
             self.publish_status(&handle, "open", "client", false).await;
             success = true;
             Ok(serde_json::json!({
@@ -4912,6 +5016,7 @@ impl HostCore {
                     crate::connection_handler::now_ms(),
                     attach_only,
                     reserved_handle.take(),
+                    admitted_session_id.clone(),
                 )
             };
             match admitted {
@@ -5073,18 +5178,7 @@ impl HostCore {
                     return Err(OpenRefusal::plain(error.to_string()));
                 }
                 self.sync_status(&handle).await;
-                {
-                    let fanout = self
-                        .fanout
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let mut hub = fanout
-                        .status
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let hub = &mut *hub;
-                    hub.stream.prepare_open(&hub.source, &handle);
-                }
+                self.prepare_open_worktree(&handle).await;
                 self.publish_status(&handle, "open", "client", false).await;
                 let mut reply = serde_json::json!({"sessionId":handle,"state":state});
                 self.extend_answerer_reply(&mut reply, &handle, connection, None);
@@ -5524,6 +5618,10 @@ impl HostCore {
             data["attached"] = true.into();
         }
         self.extend_answerer_reply(&mut data, &handle, connection, None);
+        if !attached {
+            self.sync_status(&handle).await;
+            self.prepare_open_worktree(&handle).await;
+        }
         self.publish_status(
             &handle,
             if attached { "attach" } else { "open" },
@@ -8558,6 +8656,64 @@ mod handoff_tests {
 
         assert_eq!(response["id"], "mv-other-hold");
         assert_eq!(response["command"], "move_session");
+        assert_eq!(response["success"], false);
+        assert_eq!(response["error"], "session_open_here");
+        assert_eq!(response["errorData"]["holders"]["self"], 0);
+        assert_eq!(response["errorData"]["holders"]["other"], 1);
+        assert_eq!(response["errorData"]["sessionId"], handle.as_str());
+    }
+
+    // An in-flight Opening session has attachments=1 in the registry before any fanout attach lands;
+    // another connection asking to export it must see self=0, other=1 rather than claiming ownership.
+    #[tokio::test]
+    async fn an_opening_session_without_fanout_attach_counts_as_other_in_move_session_export() {
+        let temp = tempfile::tempdir().unwrap();
+        let session_file = temp.path().join("opening-session.jsonl");
+        std::fs::write(
+            &session_file,
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "session", "id": "opening-sid", "cwd": temp.path().to_string_lossy()})
+            ),
+        )
+        .unwrap();
+        let session_path = std::fs::canonicalize(&session_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let core = idle_core_in(temp.path().to_owned());
+        let mut lines_b = connect(&core, "conn-b");
+
+        let handle = {
+            let mut registry = core.registry.lock().await;
+            let mut profile = crate::session_registry::RpcSessionLaunchProfile::default();
+            profile.runtime.cwd = temp.path().to_string_lossy().into_owned();
+            profile.session_path = Some(session_path.clone());
+            let crate::session_registry::OpenAdmission::Create(handle) = registry
+                .admit_open(profile, true, 0.)
+                .expect("admit_open creates an Opening row")
+            else {
+                panic!("expected Opening row");
+            };
+            handle
+        };
+
+        let command = serde_json::json!({
+            "type": "move_session",
+            "id": "mv-opening-hold",
+            "op": "export",
+            "sessionPath": session_path,
+            "moveId": "m-open",
+            "target": "device-b",
+        });
+        core.handle(Some("conn-b"), &command.to_string())
+            .await
+            .expect("move_session is handled");
+
+        let line = line_containing(&mut lines_b, "session_open_here").await;
+        let response: serde_json::Value =
+            serde_json::from_str(&line).expect("the move_session answer is JSON");
         assert_eq!(response["success"], false);
         assert_eq!(response["error"], "session_open_here");
         assert_eq!(response["errorData"]["holders"]["self"], 0);

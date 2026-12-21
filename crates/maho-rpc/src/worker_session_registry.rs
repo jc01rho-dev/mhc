@@ -77,6 +77,29 @@ fn valid_session_id(id: &str) -> bool {
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
+fn assert_durable_id_available_in(
+    entries: &std::collections::BTreeMap<String, WorkerSessionEntry>,
+    id: &str,
+    opening_handle: Option<&str>,
+) -> Result<(), crate::session_registry::RpcSessionRegistryError> {
+    for (handle, entry) in entries {
+        if opening_handle == Some(handle.as_str()) {
+            continue;
+        }
+        if entry.close.state == crate::session_registry::RpcSessionState::Closed {
+            continue;
+        }
+        if entry.durable_session_id.as_deref() == Some(id) {
+            return Err(crate::session_registry::RpcSessionRegistryError::new(
+                "session_id_in_use",
+                None,
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn set_state(
     state: &mut RegistryState,
     handle: &str,
@@ -393,22 +416,7 @@ impl WorkerSessionRegistry {
         opening_handle: Option<&str>,
     ) -> Result<(), crate::session_registry::RpcSessionRegistryError> {
         let state = lock(&self.state);
-        for (handle, entry) in &state.entries {
-            if opening_handle == Some(handle.as_str()) {
-                continue;
-            }
-            if entry.close.state == crate::session_registry::RpcSessionState::Closed {
-                continue;
-            }
-            if entry.durable_session_id.as_deref() == Some(id) {
-                return Err(crate::session_registry::RpcSessionRegistryError::new(
-                    "session_id_in_use",
-                    None,
-                    None,
-                ));
-            }
-        }
-        Ok(())
+        assert_durable_id_available_in(&state.entries, id, opening_handle)
     }
 
     pub async fn open_session(
@@ -603,29 +611,6 @@ impl WorkerSessionRegistry {
         now: f64,
         admitted_session_id: Option<String>,
     ) -> Result<WorkerOpen, RpcSessionRegistryError> {
-        if let Some(admitted) = &admitted_session_id
-            && profile.durable_session_id.as_deref() != Some(admitted.as_str())
-        {
-            {
-                let state = lock(&self.state);
-                let conflict = state.entries.iter().any(|(other_handle, other)| {
-                    other_handle != handle
-                        && other.close.state != crate::session_registry::RpcSessionState::Closed
-                        && other.durable_session_id.as_deref() == Some(admitted.as_str())
-                });
-                if conflict {
-                    return Err(crate::session_registry::RpcSessionRegistryError::new(
-                        "session_id_in_use",
-                        None,
-                        None,
-                    ));
-                }
-            }
-            let mut state = lock(&self.state);
-            if let Some(entry) = state.entries.get_mut(handle) {
-                entry.durable_session_id = Some(admitted.clone());
-            }
-        }
         let path = worker
             .prepare(&self.configuration, profile)
             .await
@@ -639,11 +624,19 @@ impl WorkerSessionRegistry {
                 worker.quarantine();
                 return attached;
             }
+            // The worker resolved any alias and did not attach. Check and publish the admitted
+            // durable id atomically under the same lock before reserving or committing (senpi#3107).
+            if let Some(admitted) = &admitted_session_id {
+                assert_durable_id_available_in(&state.entries, admitted, Some(handle))?;
+            }
             let grant = state.reserve(handle, &path);
             if let Some(code) = grant.denial_code() {
                 return Err(RpcSessionRegistryError::new(code, None, None));
             }
             if let Some(entry) = state.entries.get_mut(handle) {
+                if let Some(admitted) = &admitted_session_id {
+                    entry.durable_session_id = Some(admitted.clone());
+                }
                 entry.close.reservation_key = Some(path.clone());
                 entry.requested_path_key = profile.session_path.as_ref().map(|_| path.clone());
                 entry.session_path = Some(path.clone());
@@ -655,26 +648,13 @@ impl WorkerSessionRegistry {
             .map_err(|error| self.open_error(handle, &error))?;
         let mut state = lock(&self.state);
         let snapshot_id = snapshot.state["sessionId"].as_str().map(str::to_owned);
-        let conflict = match state.entries.get(handle) {
-            Some(entry) if entry.close.state == RpcSessionState::Opening => {
-                snapshot_id.as_deref().is_some_and(|id| {
-                    entry.durable_session_id.as_deref() != Some(id)
-                        && state.entries.iter().any(|(other_handle, other)| {
-                            other_handle != handle
-                                && other.close.state
-                                    != crate::session_registry::RpcSessionState::Closed
-                                && other.durable_session_id.as_deref() == Some(id)
-                        })
-                })
-            }
-            _ => false,
-        };
-        if conflict {
-            return Err(crate::session_registry::RpcSessionRegistryError::new(
-                "session_id_in_use",
-                None,
-                None,
-            ));
+        if state
+            .entries
+            .get(handle)
+            .is_some_and(|entry| entry.close.state == RpcSessionState::Opening)
+            && let Some(id) = snapshot_id.as_deref()
+        {
+            assert_durable_id_available_in(&state.entries, id, Some(handle))?;
         }
         let entry = state
             .entries
@@ -1149,5 +1129,32 @@ mod tests {
         registry.states.insert("one".into(), RpcSessionState::Open);
         registry.reconcile("one", &live);
         assert_eq!(registry.reservations.count("one"), 0);
+    }
+    #[test]
+    fn assert_durable_id_available_rejects_live_collision_and_ignores_self_or_closed() {
+        let registry = registry_with_entry(RpcSessionState::Open, 1);
+        lock(&registry.state)
+            .entries
+            .get_mut("rpc-1")
+            .expect("rpc-1")
+            .durable_session_id = Some("dup-id".into());
+        assert_eq!(
+            registry
+                .assert_durable_id_available("dup-id", Some("rpc-2"))
+                .expect_err("live collision refused")
+                .code,
+            "session_id_in_use"
+        );
+        assert!(
+            registry
+                .assert_durable_id_available("dup-id", Some("rpc-1"))
+                .is_ok()
+        );
+        set_state(&mut lock(&registry.state), "rpc-1", RpcSessionState::Closed);
+        assert!(
+            registry
+                .assert_durable_id_available("dup-id", Some("rpc-2"))
+                .is_ok()
+        );
     }
 }

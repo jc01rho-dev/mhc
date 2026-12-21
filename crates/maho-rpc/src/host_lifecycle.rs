@@ -1405,8 +1405,22 @@ fn write_child_pid_record(
 fn internal_key_pipe(
     key: &[u8; 32],
 ) -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
-    let (read_end, write_end) = rustix::pipe::pipe()?;
-    rustix::io::fcntl_setfd(&write_end, rustix::io::FdFlags::CLOEXEC)?;
+    use std::os::fd::AsRawFd;
+    #[cfg(not(target_vendor = "apple"))]
+    let (read_end, write_end) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+    #[cfg(target_vendor = "apple")]
+    let (read_end, write_end) = {
+        let (read_end, write_end) = rustix::pipe::pipe()?;
+        rustix::io::fcntl_setfd(&read_end, rustix::io::FdFlags::CLOEXEC)?;
+        rustix::io::fcntl_setfd(&write_end, rustix::io::FdFlags::CLOEXEC)?;
+        (read_end, write_end)
+    };
+    // Never hand out a stdio descriptor (0..=2) when a caller closed stdio before spawning.
+    let read_end = if read_end.as_raw_fd() < 3 {
+        rustix::io::fcntl_dupfd_cloexec(&read_end, 3)?
+    } else {
+        read_end
+    };
     // A write failure is the child's to report (internal_key_unavailable); it must not crash the supervisor.
     if let Ok(writer) = write_end.try_clone() {
         let _ = std::io::Write::write_all(&mut std::fs::File::from(writer), key);

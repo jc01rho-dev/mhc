@@ -257,6 +257,20 @@ pub fn session_event_record(
             record["notice"] = json!(notice);
             record
         }
+        E::ModelChangeCancelled {
+            effect_id,
+            reason,
+            detail,
+        } => {
+            let mut record = json!({"type":"model_change_cancelled","reason":reason});
+            if let Some(effect_id) = effect_id {
+                record["effectId"] = json!(effect_id);
+            }
+            if let Some(detail) = detail {
+                record["detail"] = json!(detail);
+            }
+            record
+        }
         E::ModelChangeRejected {
             model,
             reason,

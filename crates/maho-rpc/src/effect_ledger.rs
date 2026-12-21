@@ -93,6 +93,12 @@ pub struct EffectPatch {
     pub detached: Option<Vec<String>>,
 }
 
+struct WaitingModelEntry {
+    id: u64,
+    on_cancel: Arc<dyn Fn(EffectOutcome) + Send + Sync>,
+    on_idle: Arc<dyn Fn(u64) + Send + Sync>,
+}
+
 pub struct EffectLedger {
     session: Arc<dyn EffectSession>,
     admissions: Arc<ClientAdmissions>,
@@ -100,8 +106,9 @@ pub struct EffectLedger {
     records: Mutex<HashMap<String, RpcEffectRecord>>,
     /// Serializes asynchronous model admission and idle delivery (senpi#8718).
     model_tail: tokio::sync::Mutex<()>,
-    /// Cancels only a queued selection, never the turn it waits for.
-    waiting_model: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Cancels or resumes only a queued selection, never the turn it waits for (senpi#8718).
+    waiting_model: Mutex<Option<WaitingModelEntry>>,
+    next_waiting_id: std::sync::atomic::AtomicU64,
 }
 
 fn registry() -> MutexGuard<'static, HashMap<String, Arc<EffectLedger>>> {
@@ -163,6 +170,7 @@ impl EffectLedger {
             records: Mutex::new(records),
             model_tail: tokio::sync::Mutex::new(()),
             waiting_model: Mutex::default(),
+            next_waiting_id: std::sync::atomic::AtomicU64::new(1),
         };
         ledger.seal_on_reopen(&switched_by, &thinking_by);
         ledger
@@ -204,27 +212,66 @@ impl EffectLedger {
         work.await
     }
 
-    /// Cancel the queued model selection, if any.
-    pub fn waiting_model_call(&self) {
-        let cb = self
+    /// Registers a queued idle model selection, superseding any earlier queued selection (senpi#8718).
+    pub fn install_waiting_model(
+        &self,
+        on_cancel: Arc<dyn Fn(EffectOutcome) + Send + Sync>,
+        on_idle: Arc<dyn Fn(u64) + Send + Sync>,
+    ) -> u64 {
+        let id = self
+            .next_waiting_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let previous = self
             .waiting_model
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(cb) = cb {
-            cb();
+            .replace(WaitingModelEntry {
+                id,
+                on_cancel,
+                on_idle,
+            });
+        if let Some(previous) = previous {
+            (previous.on_cancel)(effect_outcomes::SET_MODEL_SUPERSEDED.outcome());
+        }
+        id
+    }
+
+    /// Supersedes the queued model selection, if any.
+    pub fn supersede_waiting_model(&self) {
+        self.cancel_waiting_model(effect_outcomes::SET_MODEL_SUPERSEDED.outcome());
+    }
+
+    /// Cancels the queued model selection with `outcome`, if any.
+    pub fn cancel_waiting_model(&self, outcome: EffectOutcome) {
+        let previous = self
+            .waiting_model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(previous) = previous {
+            (previous.on_cancel)(outcome);
         }
     }
 
-    pub fn set_waiting_model(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
-        *self
+    /// Claims the queued model selection inside `order_model` only if it is still the active entry.
+    pub fn take_waiting_model_if(&self, id: u64) -> bool {
+        let mut guard = self
             .waiting_model
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = cb;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_ref().is_some_and(|entry| entry.id == id) {
+            *guard = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn clear_waiting_model(&self) {
-        self.set_waiting_model(None);
+        *self
+            .waiting_model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// The ledger already built for `route`, if any.
@@ -234,7 +281,9 @@ impl EffectLedger {
 
     /// The host unloaded the session behind `route`.
     pub fn forget(route: &str) {
-        registry().remove(route);
+        if let Some(ledger) = registry().remove(route) {
+            ledger.clear_waiting_model();
+        }
     }
 
     /// senpi `sealOnReplace`: settle existing held effects while the outgoing transcript can still be
@@ -246,6 +295,7 @@ impl EffectLedger {
         if !ledger.current() {
             return;
         }
+        ledger.clear_waiting_model();
         for record in ledger.snapshot() {
             if record.kind == EffectKind::SetModel && !is_terminal_effect_state(record.state) {
                 ledger.transition_quiet(
@@ -269,8 +319,37 @@ impl EffectLedger {
         match event {
             EffectSessionEvent::ModelChanged {
                 effect_id: Some(effect_id),
-            } if self.pending_kind(effect_id) == Some(EffectKind::SetModel) => {
-                self.transition_quiet(effect_id, EffectState::Done, applied());
+            } => {
+                if self.pending_kind(effect_id) == Some(EffectKind::SetModel) {
+                    self.transition_quiet(effect_id, EffectState::Done, applied());
+                }
+                self.supersede_waiting_model();
+            }
+            EffectSessionEvent::ModelChanged { effect_id: None }
+            | EffectSessionEvent::ModelChangePending => {
+                self.supersede_waiting_model();
+            }
+            EffectSessionEvent::SessionAbort => {
+                self.cancel_waiting_model(EffectOutcome {
+                    kind: EffectOutcomeKind::Refused,
+                    reason: Some("interrupted".into()),
+                    detail: None,
+                    action: None,
+                    abort_source: None,
+                    aborted_by: None,
+                });
+            }
+            EffectSessionEvent::AgentEnd {
+                will_retry: false, ..
+            } if self.session.current_abort_source().is_some() => {
+                self.cancel_waiting_model(EffectOutcome {
+                    kind: EffectOutcomeKind::Refused,
+                    reason: Some("interrupted".into()),
+                    detail: None,
+                    action: None,
+                    abort_source: None,
+                    aborted_by: None,
+                });
             }
             EffectSessionEvent::ModelChangeCancelled {
                 effect_id: Some(effect_id),
@@ -322,6 +401,15 @@ impl EffectLedger {
                             EffectPatch::default(),
                         );
                     }
+                }
+                let waiting = self
+                    .waiting_model
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .map(|entry| (entry.id, Arc::clone(&entry.on_idle)));
+                if let Some((id, on_idle)) = waiting {
+                    on_idle(id);
                 }
             }
             _ => {}

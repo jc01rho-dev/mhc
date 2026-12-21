@@ -901,13 +901,21 @@ fn effect_context(
             session.session_id()
         )
     });
+    let effects: std::sync::Arc<dyn crate::effect_session::EffectSession> = std::sync::Arc::new(
+        crate::agent_effect_session::AgentEffectSession::new(session.clone(), route.clone()),
+    );
     if EFFECT_ROUTES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(route.clone())
     {
+        let subscription = crate::agent_effect_session::AgentEffectSession::observe(
+            session,
+            std::sync::Arc::clone(&effects),
+        );
         let released = route.clone();
         session.add_tool_context_disposer(move || {
+            drop(subscription);
             crate::client_admissions::ClientAdmissions::forget(&released);
             crate::effect_ledger::EffectLedger::forget(&released);
             EFFECT_ROUTES
@@ -917,10 +925,7 @@ fn effect_context(
         });
     }
     crate::effect_commands::EffectCommandContext {
-        session: std::sync::Arc::new(crate::agent_effect_session::AgentEffectSession::new(
-            session.clone(),
-            route,
-        )),
+        session: effects,
         // senpi `options.clientInfo?.connectionId() ?? "local"`: this handler serves one local connection.
         by: crate::effect_record::EffectActor {
             connection_id: "local".into(),
@@ -1724,6 +1729,8 @@ async fn handle_session_command_with_sink(
                 // `person_inputs` one, is a person's - a Stop with `keepQueued` keeps it.
                 let person_started=crate::multi_session_host::CURRENT_PERSON_INPUT.try_with(|person|*person).unwrap_or(false);
                 if start_turn {
+                    // `PromptOptions` starts a turn directly or falls back to `streaming_behavior` without an explicit
+                    // `enqueue_order` field; ordering is only honored on the pure queue (`whenIdle: "queue"`) path.
                     let streaming_behavior = if kind == "steer" { maho_ext_api::StreamingBehavior::Steer } else { maho_ext_api::StreamingBehavior::FollowUp };
                     let options=maho_core::agent_session::PromptOptions {
                         images,
@@ -1780,7 +1787,13 @@ async fn handle_session_command_with_sink(
             })
         }),
         RpcCommandBody::GetAvailableModels=>{let models=session.model_registry().get_available().into_iter().map(|model|{let mut value=serde_json::json!(model);value["supportedThinkingLevels"]=serde_json::json!(maho_core::thinking_levels::get_supported_thinking_levels(&model));value}).collect::<Vec<_>>();("get_available_models",Ok(Some(serde_json::json!({"models":models}))))},
-        RpcCommandBody::SetModel{provider,model_id}=>{
+        RpcCommandBody::SetModel{provider,model_id,effect_id,settings_revision,expected_durable_session_id,..}=>{
+            if effect_id.is_some()||settings_revision.is_some()||expected_durable_session_id.is_some(){
+                let value=serde_json::to_value(command).unwrap_or(serde_json::Value::Null);
+                let ctx=effect_context(session,command.session_id.clone());
+                let answer=crate::effect_commands::run_set_model(&ctx,&value).await;
+                return Some(effect_response(command,answer));
+            }
             let model=session.model_registry().get_available().into_iter().find(|model|&model.provider==provider&&&model.id==model_id);
             let result=if let Some(model)=model{session.set_session_model(model.clone()).await.map(|change|{let mut value=serde_json::json!(model);if let Some(name)=change.and_then(|change|change.system_prompt_name){value["systemPromptName"]=name.into();}Some(value)})}else{Err(format!("Model not found: {provider}/{model_id}"))};("set_model",result)
         },
@@ -6961,6 +6974,123 @@ mod connection_events_tests {
         .await;
         assert_eq!(closed["success"], true);
         stdio.release().await;
+    }
+    /// senpi#8771 (`17a976c645`): `steer`/`follow_up` validates `whenIdle`, queues when "queue" and
+    /// routes to `session.prompt` when "start".
+    #[tokio::test]
+    async fn steer_and_follow_up_validate_when_idle_and_route_start_to_prompt() {
+        let native = maho_test_support::faux_session::FauxSession::new(
+            maho_test_support::faux::FauxScript {
+                name: "steer-when-idle".into(),
+                prompt: String::new(),
+                responses: vec![maho_test_support::faux::FauxResponse {
+                    content: "ok".into(),
+                    stop_reason: "stop".into(),
+                }],
+            },
+        )
+        .run_native_handle()
+        .await
+        .expect("native session");
+        let session = native.agent_session();
+        let (rpc, _) = handler(session, &[]).await;
+        let invalid = answer(
+            &rpc,
+            serde_json::json!({"id":"w1","type":"steer","message":"hi","whenIdle":"bogus"}),
+        )
+        .await;
+        assert_eq!(invalid["success"], false);
+        assert_eq!(
+            invalid["errorCode"],
+            crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT
+        );
+
+        let queued = answer(
+            &rpc,
+            serde_json::json!({"id":"w2","type":"follow_up","message":"later","whenIdle":"queue"}),
+        )
+        .await;
+        assert_eq!(queued["success"], true);
+        assert_eq!(session.get_follow_up_messages(), vec!["later".to_owned()]);
+
+        // `whenIdle: "start"` dispatches through `session.prompt` (not pure queueing) and returns a disposition.
+        let started = answer(
+            &rpc,
+            serde_json::json!({"id":"w3","type":"steer","message":"go","whenIdle":"start"}),
+        )
+        .await;
+        assert_eq!(started["success"], true, "{started}");
+        assert_eq!(started["data"]["disposition"], "started");
+        rpc.release().await;
+    }
+    /// senpi#8714/#8718: tracked `set_model` routes through `effect_commands::run_set_model`, refuses
+    /// malformed non-string `settingsRevision` with `invalid_argument`, and settles a valid switch.
+    #[tokio::test]
+    async fn tracked_set_model_routes_through_effect_commands() {
+        let native = maho_test_support::faux_session::FauxSession::new(
+            maho_test_support::faux::FauxScript {
+                name: "tracked-set-model".into(),
+                prompt: String::new(),
+                responses: Vec::new(),
+            },
+        )
+        .with_faux_models(vec![
+            maho_ai::providers::faux::FauxModelDefinition {
+                id: "faux-1".into(),
+                name: Some("Faux 1".into()),
+                ..Default::default()
+            },
+            maho_ai::providers::faux::FauxModelDefinition {
+                id: "faux-2".into(),
+                name: Some("Faux 2".into()),
+                ..Default::default()
+            },
+        ])
+        .run_native_handle()
+        .await
+        .expect("native session");
+        let session = native.agent_session();
+        let (rpc, _) = handler(session, &[]).await;
+        let durable = session.session_id();
+        let bad = answer(
+            &rpc,
+            serde_json::json!({
+                "id":"m1",
+                "type":"set_model",
+                "scope":"session",
+                "provider":"faux",
+                "modelId":"faux-2",
+                "effectId":"eff-1",
+                "settingsRevision":123,
+                "expectedDurableSessionId":durable,
+            }),
+        )
+        .await;
+        assert_eq!(bad["success"], false);
+        assert_eq!(
+            bad["errorCode"],
+            crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT
+        );
+
+        let ok = answer(
+            &rpc,
+            serde_json::json!({
+                "id":"m2",
+                "type":"set_model",
+                "scope":"session",
+                "provider":"faux",
+                "modelId":"faux-2",
+                "effectId":"eff-2",
+                "settingsRevision":"rev-1",
+                "expectedDurableSessionId":durable,
+            }),
+        )
+        .await;
+        assert_eq!(ok["success"], true, "{ok}");
+        assert_eq!(ok["data"]["state"], "done");
+        assert_eq!(ok["data"]["effect"]["modelRequest"]["settingsRevision"], "rev-1");
+        assert_eq!(session.model().id, "faux-2");
+        rpc.release().await;
     }
 }
 #[cfg(test)]

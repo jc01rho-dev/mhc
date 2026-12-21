@@ -329,6 +329,14 @@ pub enum RpcCommandBody {
     SetModel {
         provider: String,
         model_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effect_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings_revision: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_durable_session_id: Option<Value>,
     },
     SetFavoriteModels {
         models: Vec<Value>,

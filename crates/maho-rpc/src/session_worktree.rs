@@ -223,8 +223,8 @@ mod tests {
 
     #[test]
     fn resolves_shared_checkout_and_nested() {
-        let dir = std::env::temp_dir().join("mhc-wt-test");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = std::fs::canonicalize(temp.path()).expect("canonicalize temp");
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         std::fs::create_dir_all(dir.join("first")).unwrap();
         std::fs::create_dir_all(dir.join("second").join("nested").join(".git")).unwrap();
@@ -271,13 +271,12 @@ mod tests {
         );
         assert_eq!(locations.get(&missing), Some(&SessionWorktree::default()));
         assert_eq!(locations.get(&broken), Some(&SessionWorktree::default()));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn invalid_branches_report_nothing() {
-        let dir = std::env::temp_dir().join("mhc-wt-invalid");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = std::fs::canonicalize(temp.path()).expect("canonicalize temp");
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         std::fs::create_dir_all(dir.join("first")).unwrap();
         let head = dir.join(".git").join("HEAD");
@@ -302,6 +301,22 @@ mod tests {
                 branch: None,
             })
         );
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn async_session_worktrees_resolves_off_thread() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = std::fs::canonicalize(temp.path()).expect("canonicalize temp");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+        let locations = session_worktrees([cwd.as_str()]).await;
+        assert_eq!(
+            locations.get(&cwd),
+            Some(&SessionWorktree {
+                worktree: Some(cwd.clone()),
+                branch: Some("main".to_owned()),
+            })
+        );
     }
 }

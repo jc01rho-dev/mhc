@@ -196,7 +196,7 @@ pub async fn run_control_command(
                 .iter()
                 .filter_map(|r| r.get("cwd").and_then(|v| v.as_str()).map(str::to_owned))
                 .collect();
-            let locations = maho_rpc::session_worktree::session_worktrees_sync(&cwds);
+            let locations = maho_rpc::session_worktree::session_worktrees(&cwds).await;
             let observed: Vec<Value> = rows
                 .into_iter()
                 .map(|mut r| {

@@ -35,6 +35,26 @@ pub fn host_scratch_names(root: &Path) -> io::Result<Vec<String>> {
     host_scratch_names_with(root, read_internal_names)
 }
 
+struct LeaderGuard<'a> {
+    root: &'a Path,
+    scan: &'a Scan,
+    settled: bool,
+}
+
+impl Drop for LeaderGuard<'_> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let (outcome, settled) = self.scan;
+        *lock(outcome) = Some(Err("host scratch scan panicked".to_owned()));
+        if let Some(scanning) = lock(&SCANNING).as_mut() {
+            scanning.remove(self.root);
+        }
+        settled.notify_all();
+    }
+}
+
 /// [`host_scratch_names`] with the directory read injected, so a test can hold a read in flight.
 fn host_scratch_names_with(
     root: &Path,
@@ -54,11 +74,17 @@ fn host_scratch_names_with(
     };
     let (outcome, settled) = &*scan;
     if leads {
+        let mut guard = LeaderGuard {
+            root,
+            scan: &scan,
+            settled: false,
+        };
         let read = read(root).map_err(|error| error.to_string());
         *lock(outcome) = Some(read.clone());
         if let Some(scanning) = lock(&SCANNING).as_mut() {
             scanning.remove(root);
         }
+        guard.settled = true;
         settled.notify_all();
         return read.map_err(io::Error::other);
     }
@@ -131,6 +157,32 @@ mod tests {
             host_scratch_names_with(&root, |_| panic!("a joined cleanup never reads the root"));
         assert_eq!(joined.unwrap(), ["joined"]);
         assert_eq!(leader.join().unwrap().unwrap(), ["joined"]);
+        assert_eq!(holders(&root), 0);
+    }
+
+    #[test]
+    fn a_panicking_leader_releases_waiting_readers_instead_of_deadlocking() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let (started, reading) = std::sync::mpsc::channel();
+        let leader = {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = host_scratch_names_with(&root, |root| {
+                        started.send(()).unwrap();
+                        while holders(root) < 3 {
+                            std::thread::yield_now();
+                        }
+                        panic!("simulated scan panic");
+                    });
+                }));
+            })
+        };
+        reading.recv().unwrap();
+        let joined = host_scratch_names_with(&root, |_| Ok(vec!["never".to_owned()]));
+        assert!(joined.is_err());
+        leader.join().unwrap();
         assert_eq!(holders(&root), 0);
     }
 }

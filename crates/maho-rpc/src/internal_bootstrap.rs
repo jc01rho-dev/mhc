@@ -9,7 +9,7 @@
 //! `init_internal_host_bootstrap` and removes `SENPI_RPC_INTERNAL_KEY_FD` from the process environment (descendants
 //! must never bootstrap again); this crate cannot write the process environment.
 #[cfg(unix)]
-use crate::host_supervisor_log::install_supervised_host_log_prefix;
+use crate::host_supervisor_log::install_supervised_host_log_prefix_with;
 #[cfg(unix)]
 use crate::host_supervisor_log::write_stderr_line;
 use std::collections::HashMap;
@@ -32,7 +32,7 @@ pub struct InternalBootstrapError(pub String);
 /// Arms the deadline on its own thread; the returned closure reports the read finished.
 #[cfg(unix)]
 fn arm_key_deadline() -> impl FnOnce() {
-    arm_key_deadline_after(
+    let (done, watcher) = arm_key_deadline_after(
         std::time::Duration::from_millis(INTERNAL_KEY_DEADLINE_MS),
         || {
             write_stderr_line(&format!(
@@ -43,8 +43,11 @@ fn arm_key_deadline() -> impl FnOnce() {
                 rustix::process::Signal::KILL,
             );
         },
-    )
-    .0
+    );
+    move || {
+        done();
+        let _ = watcher.join();
+    }
 }
 
 /// The deadline watcher with its bound and expiry action injected; also returns the watcher thread.
@@ -102,11 +105,11 @@ fn bootstrap(
         return Ok(None);
     };
     // senpi#8515: this process's first stderr lines are written here, into its generation's shared log.
-    install_supervised_host_log_prefix();
+    install_supervised_host_log_prefix_with(env);
     // The descriptor the supervisor named: an inherited non-stdio fd, never 0, 1 or 2.
-    let fd = named
-        .parse::<i32>()
-        .ok()
+    let fd = (!named.is_empty() && named.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| named.parse::<i32>().ok())
+        .flatten()
         .filter(|fd| *fd >= 3)
         .ok_or_else(|| {
             InternalBootstrapError("internal_key_unavailable: invalid key descriptor".into())
@@ -191,7 +194,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_invalid_key_descriptor_is_rejected() {
-        for named in ["0", "2", "-1", "five"] {
+        for named in ["", "0", "2", "-1", "+5", "five"] {
             let env = HashMap::from([(INTERNAL_KEY_FD_ENV.to_owned(), named.to_owned())]);
             assert_eq!(
                 bootstrap(&env),
@@ -213,13 +216,18 @@ mod tests {
         let key = [7u8; 32];
         std::io::Write::write_all(&mut std::fs::File::from(write_end), &key).unwrap();
         let stdin = std::fs::read_link("/proc/self/fd/0").ok();
-        let env = HashMap::from([(
-            INTERNAL_KEY_FD_ENV.to_owned(),
-            read_end.into_raw_fd().to_string(),
-        )]);
+        let raw_fd = read_end.into_raw_fd();
+        let env = HashMap::from([(INTERNAL_KEY_FD_ENV.to_owned(), raw_fd.to_string())]);
         let bootstrapped = bootstrap(&env).unwrap().expect("a keyed host bootstraps");
         assert_eq!(bootstrapped.key, key);
         assert_eq!(std::fs::read_link("/proc/self/fd/0").ok(), stdin);
+        assert!(
+            std::fs::metadata(format!("/proc/self/fd/{raw_fd}")).is_err(),
+            "key descriptor {raw_fd} must be closed after bootstrap"
+        );
+        if let Some(lifetime_fd) = bootstrapped.lifetime_fd {
+            drop(adopt_key_descriptor(lifetime_fd));
+        }
     }
 
     /// A scripted stdin on a fake clock: each step advances the clock, then reads that many 7 bytes (or fails).

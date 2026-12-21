@@ -183,11 +183,16 @@ fn requires_no_extensions(client: &HostDecisionClient) -> bool {
 
 fn covers(candidate: Option<&RpcLaunchProfile>, running: Option<&RpcLaunchProfile>) -> bool {
     match (candidate, running) {
-        (Some(candidate), Some(running)) => running
-            .core
-            .extensions
-            .iter()
-            .all(|extension| candidate.core.extensions.contains(extension)),
+        (Some(candidate), Some(running)) => {
+            // Isolation stays symmetric across handoff: an isolated host (core.no_extensions) is never
+            // replaced by a discovering successor, nor vice versa.
+            candidate.core.no_extensions == running.core.no_extensions
+                && running
+                    .core
+                    .extensions
+                    .iter()
+                    .all(|extension| candidate.core.extensions.contains(extension))
+        }
         _ => false,
     }
 }
@@ -768,6 +773,112 @@ mod tests {
                 "session_context",
                 "session_kind"
             ]
+        );
+    }
+    fn isolated(extensions: &[&str]) -> RpcLaunchProfile {
+        let mut p = profile(extensions);
+        p.profile_id = format!("{}:no_extensions", p.profile_id);
+        p.core.no_extensions = true;
+        p
+    }
+    #[test]
+    fn no_extensions_client_refuses_discovering_host_under_every_policy_and_platform() {
+        let mut upgrade_client = client();
+        upgrade_client.launch_profile = Some(isolated(&["/plugin"]));
+        for policy in [
+            HostDecisionPolicy::Upgrade,
+            HostDecisionPolicy::Never,
+            HostDecisionPolicy::Fallback,
+        ] {
+            assert_eq!(
+                decide_host_action(&upgrade_client, Some(&host()), policy),
+                HostDecision::Refuse {
+                    reason: RefuseReason::ProfileIsolationUnmet,
+                    upgradeable: false,
+                }
+            );
+        }
+        let mut attach_only = client();
+        attach_only.launch_profile = None;
+        attach_only.requires_no_extensions = true;
+        assert_eq!(
+            decide_host_action(&attach_only, Some(&host()), HostDecisionPolicy::Never),
+            HostDecision::Refuse {
+                reason: RefuseReason::ProfileIsolationUnmet,
+                upgradeable: false,
+            }
+        );
+        let mut no_profile_host = host();
+        no_profile_host.launch_profile = None;
+        assert_eq!(
+            decide_host_action(&attach_only, Some(&no_profile_host), HostDecisionPolicy::Never),
+            HostDecision::Refuse {
+                reason: RefuseReason::ProfileIsolationUnmet,
+                upgradeable: false,
+            }
+        );
+        let mut win_client = upgrade_client.clone();
+        win_client.platform = "win32".into();
+        assert_eq!(
+            decide_host_action(&win_client, Some(&host()), HostDecisionPolicy::Upgrade),
+            HostDecision::Refuse {
+                reason: RefuseReason::ProfileIsolationUnmet,
+                upgradeable: false,
+            }
+        );
+        let err = HostEnsureRefusedError::new("/s", HostRefusalReason::ProfileIsolationUnmet, None);
+        assert_eq!(err.reason.as_str(), "profile_isolation_unmet");
+        assert!(err.detail().contains("core.no_extensions"));
+    }
+    #[test]
+    fn no_extensions_isolation_is_preserved_across_handoff_and_reuse() {
+        let mut isolated_host = host();
+        isolated_host.launch_profile = Some(isolated(&["/plugin"]));
+
+        // Discovering newer client never hands off an isolated host to a discovering successor.
+        let discovering_newer = client();
+        assert_eq!(
+            decide_host_action(&discovering_newer, Some(&isolated_host), HostDecisionPolicy::Upgrade),
+            HostDecision::Reuse {
+                reason: ReuseReason::Compatible,
+                upgradeable: true,
+                warning: Some(HostDecisionWarning::ProfileNarrowerAttached),
+            }
+        );
+
+        // Attach-only discovering client still attaches to an isolated host.
+        let mut attach_only = client();
+        attach_only.launch_profile = None;
+        assert_eq!(
+            decide_host_action(&attach_only, Some(&isolated_host), HostDecisionPolicy::Never),
+            HostDecision::Reuse {
+                reason: ReuseReason::Compatible,
+                upgradeable: true,
+                warning: Some(HostDecisionWarning::ProfileMismatchAttached),
+            }
+        );
+
+        // Matching isolated newer client covers the isolated host and hands off cleanly.
+        let mut isolated_newer = client();
+        isolated_newer.launch_profile = Some(isolated(&["/plugin"]));
+        assert_eq!(
+            decide_host_action(&isolated_newer, Some(&isolated_host), HostDecisionPolicy::Upgrade),
+            HostDecision::Handoff {
+                reason: HandoffReason::NewerEngine,
+                upgradeable: true,
+            }
+        );
+
+        // Same-engine isolated client reuses isolated host without warning.
+        let mut isolated_same = same_engine("2026.9.16-3");
+        isolated_same.launch_profile = Some(isolated(&["/plugin"]));
+        assert_eq!(
+            decide_host_action(&isolated_same, Some(&isolated_host), HostDecisionPolicy::Upgrade),
+            HostDecision::Reuse {
+                reason: ReuseReason::Compatible,
+                upgradeable: true,
+                warning: None,
+            }
         );
     }
 }

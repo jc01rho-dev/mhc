@@ -305,4 +305,13 @@ mod tests {
             .expect("same")
         );
     }
+    #[test]
+    fn no_extensions_flag_is_parsed_and_changes_profile_id() {
+        let discovering = socket_host_launch_profile(&[], "/root").expect("discovering");
+        let isolated = socket_host_launch_profile(&["--no-extensions".to_owned()], "/root")
+            .expect("isolated");
+        assert!(!discovering.core.no_extensions);
+        assert!(isolated.core.no_extensions);
+        assert_ne!(discovering.profile_id, isolated.profile_id);
+    }
 }

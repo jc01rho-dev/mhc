@@ -517,11 +517,12 @@ impl RpcSessionRegistry {
         now: f64,
         attach_only: bool,
     ) -> Result<OpenAdmission, RpcSessionRegistryError> {
-        self.admit_open_under_handle(profile, retain, now, attach_only, None)
+        self.admit_open_under_handle(profile, retain, now, attach_only, None, None)
     }
     /// [`Self::admit_open_with_policy`] with the handle the new entry takes chosen by the caller: a wake of a dormant
     /// row opens under the handle that row was listed with, so the session a client listed keeps its handle
-    /// (senpi `openUnderDormantHandle`). `None` allocates one, as every other open does.
+    /// (senpi `openUnderDormantHandle`). `None` allocates one, as every other open does. `admitted_session_id`
+    /// carries the transcript header id locked by retirement admission on a path-only resume (senpi#3107).
     pub fn admit_open_under_handle(
         &mut self,
         mut profile: RpcSessionLaunchProfile,
@@ -529,6 +530,7 @@ impl RpcSessionRegistry {
         now: f64,
         attach_only: bool,
         reserved_handle: Option<String>,
+        admitted_session_id: Option<String>,
     ) -> Result<OpenAdmission, RpcSessionRegistryError> {
         validate_profile_paths(&profile)?;
         if let Some(path) = &profile.session_path {
@@ -615,6 +617,12 @@ impl RpcSessionRegistry {
                 Some(serde_json::json!({"rssMb":rss,"retry_after_ms":retry})),
             ));
         }
+        // All same-path attaches have already returned. Reject a conflicting durable id (explicit or
+        // header-admitted) before reserving the path or inserting the opening entry (senpi#3107).
+        let opening_durable_id = profile.durable_session_id.clone().or(admitted_session_id);
+        if let Some(id) = opening_durable_id.as_deref() {
+            self.assert_durable_id_available(id, None)?;
+        }
         // Taken before the entry exists, with no await between: a concurrent open for the same path finds the
         // reservation held. A live claim another generation holds gives the reservation back and refuses.
         let mut settle_claim = None;
@@ -635,7 +643,7 @@ impl RpcSessionRegistry {
             crate::session_registry_opening::OpeningInput {
                 profile: &profile,
                 session_path: profile.session_path.clone(),
-                requested_durable_id: profile.durable_session_id.clone(),
+                requested_durable_id: opening_durable_id,
                 retain_on_disconnect: retain,
                 now,
             },
@@ -684,28 +692,14 @@ impl RpcSessionRegistry {
         runtime: Arc<maho_core::agent_session_runtime::AgentSessionRuntime>,
     ) -> Result<(), RpcSessionRegistryError> {
         let transcript_id = runtime.session().session_id();
-        {
-            let (speculative, requested) = self
-                .entries
-                .get(handle)
-                .filter(|entry| entry.close.state == RpcSessionState::Opening)
-                .map(|entry| (entry.speculative, entry.durable_session_id.clone()))
-                .ok_or_else(|| RpcSessionRegistryError::new("unknown_session", None, None))?;
-            if !speculative && requested.as_deref() != Some(transcript_id.as_str()) {
-                let conflict = self.entries.iter().any(|(other_handle, other)| {
-                    other_handle != handle
-                        && !other.speculative
-                        && other.close.state != RpcSessionState::Closed
-                        && other.durable_session_id.as_deref() == Some(transcript_id.as_str())
-                });
-                if conflict {
-                    return Err(RpcSessionRegistryError::new(
-                        "session_id_in_use",
-                        None,
-                        None,
-                    ));
-                }
-            }
+        let speculative = self
+            .entries
+            .get(handle)
+            .filter(|entry| entry.close.state == RpcSessionState::Opening)
+            .map(|entry| entry.speculative)
+            .ok_or_else(|| RpcSessionRegistryError::new("unknown_session", None, None))?;
+        if !speculative {
+            self.assert_durable_id_available(&transcript_id, Some(handle))?;
         }
         let entry = self
             .entries
@@ -793,7 +787,13 @@ impl RpcSessionRegistry {
         let created =
             maho_ai::node::provider_scope::run_with_provider_scope_async(&scope, create).await;
         match created {
-            Ok(Ok(runtime)) => self.install_runtime(handle, Arc::new(runtime)),
+            Ok(Ok(runtime)) => match self.install_runtime(handle, Arc::new(runtime)) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    self.rollback_open(handle).await;
+                    Err(error)
+                }
+            },
             result => {
                 self.rollback_open(handle).await;
                 let reason = match result {
@@ -1495,5 +1495,71 @@ mod tests {
             RpcSessionRegistryError::new("session_closing", Some("bad"), None).to_string(),
             "session_closing"
         );
+    }
+
+    /// senpi#3107 (`8b3fe7f506`): a second live open sharing a durable id across a different file —
+    /// whether named explicitly or discovered via `admitted_session_id` on a path-only resume — is
+    /// refused with `session_id_in_use`, while re-opening the same path still attaches.
+    #[test]
+    fn a_second_live_open_with_the_same_durable_id_or_admitted_id_is_refused() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut registry = RpcSessionRegistry::default();
+        let mut first = opening_profile(temp.path(), "first.jsonl");
+        first.durable_session_id = Some("shared-durable-1".into());
+        let handle = created(registry.admit_open_under_handle(
+            first.clone(),
+            false,
+            0.,
+            false,
+            None,
+            None,
+        ));
+        assert_eq!(
+            registry
+                .get(&handle)
+                .and_then(|entry| entry.durable_session_id.as_deref()),
+            Some("shared-durable-1")
+        );
+
+        // Explicit duplicate durable id on a different file is refused before reserving.
+        let mut second_explicit = opening_profile(temp.path(), "second.jsonl");
+        second_explicit.durable_session_id = Some("shared-durable-1".into());
+        let err = registry
+            .admit_open_under_handle(second_explicit, false, 0., false, None, None)
+            .err()
+            .expect("duplicate explicit durable id refused");
+        assert_eq!(err.code, "session_id_in_use");
+        assert_eq!(registry.size(), 1);
+
+        // Path-only resume of a copied file whose header id collides is refused via admitted_session_id.
+        let second_path_only = opening_profile(temp.path(), "copy.jsonl");
+        let err = registry
+            .admit_open_under_handle(
+                second_path_only,
+                false,
+                0.,
+                false,
+                None,
+                Some("shared-durable-1".into()),
+            )
+            .err()
+            .expect("duplicate admitted durable id refused");
+        assert_eq!(err.code, "session_id_in_use");
+        assert_eq!(registry.size(), 1);
+
+        // Same-path open with the same admitted_session_id still takes the attach/wait path.
+        let mut same_path = opening_profile(temp.path(), "first.jsonl");
+        same_path.durable_session_id = None;
+        let admission = registry
+            .admit_open_under_handle(
+                same_path,
+                false,
+                0.,
+                false,
+                None,
+                Some("shared-durable-1".into()),
+            )
+            .expect("same path waits/attaches");
+        assert!(matches!(admission, OpenAdmission::Wait { .. }));
     }
 }

@@ -209,6 +209,31 @@ impl Shared {
         }
     }
 
+    /// Ends setup on timeout only when `receive` has not already transitioned to `ready`.
+    /// Returns `true` when setup timed out before becoming ready (never emitting `Closed`),
+    /// or `false` when `ready` was already set so the caller can await `ready_rx` and return `Ok`.
+    fn try_timeout(&self) -> bool {
+        let mut state = self.state();
+        if state.ready {
+            return false;
+        }
+        if !state.closed {
+            state.closed = true;
+            let _ = state.ready_tx.take();
+        }
+        drop(state);
+        let listener = self
+            .abort_listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((signal, listener)) = listener {
+            signal.remove_abort_listener(listener);
+        }
+        self.shutdown.cancel();
+        true
+    }
+
     fn receive(&self, parsed: serde_json::Result<Value>) {
         if self.state().closed {
             return;
@@ -239,10 +264,12 @@ impl Shared {
                 None
             }
         };
+        // Deliver `Updated` before resolving `open_realtime_session`, so an immediate `session.close()`
+        // by the caller always observes `Updated` before `Closed`.
+        (self.on_event)(event);
         if let Some(ready_tx) = ready_tx {
             let _ = ready_tx.send(Ok(()));
         }
-        (self.on_event)(event);
     }
 }
 
@@ -317,13 +344,18 @@ pub async fn open_realtime_session(options: RealtimeOptions) -> Result<RealtimeS
         Ok(Ok(Ok(()))) => Ok(session),
         Ok(Ok(Err(reason))) => Err(reason),
         Ok(Err(_)) => Err(String::from("Realtime closed during setup")),
-        Err(_) => {
-            if let Ok(Ok(())) = ready_rx.try_recv() {
-                return Ok(session);
+        Err(_) => match ready_rx.try_recv() {
+            Ok(Ok(())) => Ok(session),
+            Ok(Err(reason)) => Err(reason),
+            Err(_) => {
+                if shared.try_timeout() {
+                    Err(SETUP_TIMEOUT_MESSAGE.into())
+                } else {
+                    let _ = ready_rx.await;
+                    Ok(session)
+                }
             }
-            shared.finish(1006, Some(SETUP_TIMEOUT_MESSAGE.into()));
-            Err(SETUP_TIMEOUT_MESSAGE.into())
-        }
+        },
     }
 }
 

@@ -10,7 +10,8 @@ use crate::client_admission_record::{PreparedAdmissionInput, PreparedInputMode};
 use crate::client_admissions::{ClientAdmissions, DeliveryAdmission};
 use crate::effect_ledger::EffectLedger;
 use crate::effect_session::{
-    EffectSession, EffectSessionEvent, QueuedChangeStatus, QueuedInputView, SetModelError,
+    EffectSession, EffectSessionEvent, ModelChangeCancelReason, QueuedChangeStatus,
+    QueuedInputView, SetModelError,
 };
 use futures::future::BoxFuture;
 use maho_core::agent_session::{
@@ -74,14 +75,29 @@ pub fn narrow(event: &AgentSessionEvent) -> Option<EffectSessionEvent> {
                 .map(|assistant| assistant.error_message.clone()),
         },
         AgentSessionEvent::AgentIdle => EffectSessionEvent::AgentIdle,
+        AgentSessionEvent::SessionAbort => EffectSessionEvent::SessionAbort,
         AgentSessionEvent::QueueUpdate { ordered, .. } => EffectSessionEvent::QueueUpdate {
             queued_ids: ordered
                 .iter()
                 .map(|input| input.client_message_id.clone())
                 .collect(),
         },
+        AgentSessionEvent::ModelChangePending { .. } => EffectSessionEvent::ModelChangePending,
         AgentSessionEvent::ModelChanged { effect_id, .. } => EffectSessionEvent::ModelChanged {
             effect_id: effect_id.clone(),
+        },
+        AgentSessionEvent::ModelChangeCancelled {
+            effect_id,
+            reason,
+            detail,
+        } => EffectSessionEvent::ModelChangeCancelled {
+            effect_id: effect_id.clone(),
+            reason: match reason.as_str() {
+                "context-budget" => ModelChangeCancelReason::ContextBudget,
+                "superseded" => ModelChangeCancelReason::Superseded,
+                _ => ModelChangeCancelReason::Error,
+            },
+            detail: detail.clone(),
         },
         _ => return None,
     })
@@ -431,5 +447,49 @@ mod tests {
         assert_eq!(abort_source_name(AbortSource::User), "user");
         assert_eq!(abort_source_name(AbortSource::System), "system");
         assert_eq!(abort_source_name(AbortSource::Provider), "provider");
+    }
+
+    #[test]
+    fn model_events_and_session_abort_are_narrowed_for_effect_ledger() {
+        let model: maho_ai::model::Model = serde_json::from_value(json!({
+            "id": "m1",
+            "name": "m1",
+            "api": "faux",
+            "provider": "faux",
+            "baseUrl": "",
+            "reasoning": false,
+            "input": [],
+            "cost": {"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0},
+            "contextWindow": 0,
+            "maxTokens": 0
+        }))
+        .expect("model");
+        assert_eq!(
+            narrow(&AgentSessionEvent::ModelChanged {
+                model,
+                thinking_level: maho_ai::types::ThinkingLevel::Low,
+                source: maho_ext_api::ModelSelectSource::Set,
+                effect_id: Some("eff-1".into()),
+            }),
+            Some(EffectSessionEvent::ModelChanged {
+                effect_id: Some("eff-1".into()),
+            })
+        );
+        assert_eq!(
+            narrow(&AgentSessionEvent::ModelChangeCancelled {
+                effect_id: Some("eff-2".into()),
+                reason: "context-budget".into(),
+                detail: Some("too small".into()),
+            }),
+            Some(EffectSessionEvent::ModelChangeCancelled {
+                effect_id: Some("eff-2".into()),
+                reason: ModelChangeCancelReason::ContextBudget,
+                detail: Some("too small".into()),
+            })
+        );
+        assert_eq!(
+            narrow(&AgentSessionEvent::SessionAbort),
+            Some(EffectSessionEvent::SessionAbort)
+        );
     }
 }

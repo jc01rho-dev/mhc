@@ -474,30 +474,390 @@ pub async fn run_queued_input_change(ctx: &EffectCommandContext, command: &Value
     respond(id, name, Some(Value::Object(data)))
 }
 
+struct TrackedModelRequest {
+    id: Value,
+    effect_id: String,
+    provider: String,
+    model_id: String,
+    expected_durable: String,
+    session_id: Option<String>,
+}
+
+fn is_tracked_current(
+    ledger: &EffectLedger,
+    session: &dyn EffectSession,
+    effect_id: &str,
+    expected_durable: &str,
+) -> bool {
+    session.durable_session_id() == expected_durable
+        && ledger
+            .status(effect_id, None)
+            .is_some_and(|status| status.state == EffectState::Accepted)
+}
+
+fn defer_tracked_model(
+    ledger: &Arc<EffectLedger>,
+    session: &Arc<dyn EffectSession>,
+    req: TrackedModelRequest,
+) -> Value {
+    let status = ledger
+        .transition(
+            &req.effect_id,
+            EffectState::Accepted,
+            EffectPatch {
+                disposition: Some("turn_active".into()),
+                ..Default::default()
+            },
+        )
+        .ok();
+    let answer = match status {
+        Some(status) if session.durable_session_id() == req.expected_durable => respond(
+            &req.id,
+            "set_model",
+            Some(effect_answer(&status, req.session_id.as_deref(), false)),
+        ),
+        _ => refuse(
+            &req.id,
+            "set_model",
+            "Session identity changed",
+            Some(RPC_ERROR_SESSION_IDENTITY_MISMATCH),
+            None,
+        ),
+    };
+    let cancel_ledger = Arc::clone(ledger);
+    let cancel_session = Arc::clone(session);
+    let cancel_effect_id = req.effect_id.clone();
+    let cancel_expected = req.expected_durable.clone();
+    let on_cancel: Arc<dyn Fn(EffectOutcome) + Send + Sync> = Arc::new(move |outcome| {
+        if is_tracked_current(
+            &cancel_ledger,
+            cancel_session.as_ref(),
+            &cancel_effect_id,
+            &cancel_expected,
+        ) {
+            let _ = cancel_ledger.transition(
+                &cancel_effect_id,
+                EffectState::Failed,
+                EffectPatch {
+                    outcome: Some(outcome),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    let resume_ledger = Arc::clone(ledger);
+    let resume_session = Arc::clone(session);
+    let on_idle: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |waiting_id| {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let ledger = Arc::clone(&resume_ledger);
+        let session = Arc::clone(&resume_session);
+        let resume_req = TrackedModelRequest {
+            id: req.id.clone(),
+            effect_id: req.effect_id.clone(),
+            provider: req.provider.clone(),
+            model_id: req.model_id.clone(),
+            expected_durable: req.expected_durable.clone(),
+            session_id: req.session_id.clone(),
+        };
+        handle.spawn(async move {
+            let ledger_for_delivery = Arc::clone(&ledger);
+            ledger
+                .order_model(async move {
+                    if !ledger_for_delivery.take_waiting_model_if(waiting_id) {
+                        return;
+                    }
+                    if is_tracked_current(
+                        &ledger_for_delivery,
+                        session.as_ref(),
+                        &resume_req.effect_id,
+                        &resume_req.expected_durable,
+                    ) {
+                        let _ = deliver_tracked_model_locked(
+                            ledger_for_delivery,
+                            session,
+                            resume_req,
+                        )
+                        .await;
+                    }
+                })
+                .await;
+        });
+    });
+    ledger.install_waiting_model(on_cancel, on_idle);
+    answer
+}
+
+/// Runs tracked model admission, availability refresh, switch and receipt settlement under `model_tail`.
+fn deliver_tracked_model_locked(
+    ledger: Arc<EffectLedger>,
+    session: Arc<dyn EffectSession>,
+    req: TrackedModelRequest,
+) -> BoxFuture<'static, Value> {
+    Box::pin(async move {
+        if session.durable_session_id() != req.expected_durable {
+            return refuse(
+                &req.id,
+                "set_model",
+                "Session identity changed",
+                Some(RPC_ERROR_SESSION_IDENTITY_MISMATCH),
+                None,
+            );
+        }
+        if !is_tracked_current(&ledger, session.as_ref(), &req.effect_id, &req.expected_durable) {
+            return match ledger.status(&req.effect_id, None) {
+                Some(status) => respond(
+                    &req.id,
+                    "set_model",
+                    Some(effect_answer(&status, req.session_id.as_deref(), false)),
+                ),
+                None => refuse(
+                    &req.id,
+                    "set_model",
+                    "Session identity changed",
+                    Some(RPC_ERROR_SESSION_IDENTITY_MISMATCH),
+                    None,
+                ),
+            };
+        }
+        if session.is_streaming() {
+            return defer_tracked_model(&ledger, &session, req);
+        }
+        if !session.has_availability_snapshot() {
+            session.refresh_availability().await;
+            if session.durable_session_id() != req.expected_durable {
+                return refuse(
+                    &req.id,
+                    "set_model",
+                    "Session identity changed",
+                    Some(RPC_ERROR_SESSION_IDENTITY_MISMATCH),
+                    None,
+                );
+            }
+            if !is_tracked_current(
+                &ledger,
+                session.as_ref(),
+                &req.effect_id,
+                &req.expected_durable,
+            ) {
+                return match ledger.status(&req.effect_id, None) {
+                    Some(status) => respond(
+                        &req.id,
+                        "set_model",
+                        Some(effect_answer(&status, req.session_id.as_deref(), false)),
+                    ),
+                    None => refuse(&req.id, "set_model", "Model not found or unavailable", None, None),
+                };
+            }
+            if !session.has_availability_snapshot() {
+                // cold tracked request: do not fall back to a blocking registry read.
+                let failed = ledger
+                    .transition(
+                        &req.effect_id,
+                        EffectState::Failed,
+                        EffectPatch {
+                            outcome: Some(EffectOutcome {
+                                kind: EffectOutcomeKind::Error,
+                                reason: None,
+                                detail: None,
+                                action: None,
+                                abort_source: None,
+                                aborted_by: None,
+                            }),
+                            ..Default::default()
+                        },
+                    )
+                    .ok();
+                return refuse(
+                    &req.id,
+                    "set_model",
+                    "Model not found or unavailable",
+                    None,
+                    failed.map(|failed| effect_answer(&failed, req.session_id.as_deref(), false)),
+                );
+            }
+            if session.is_streaming() {
+                return defer_tracked_model(&ledger, &session, req);
+            }
+        }
+        let model = match session
+            .find_available_model(&req.provider, &req.model_id)
+            .await
+        {
+            Ok(model) => model,
+            Err(error) => {
+                let failed = ledger
+                    .transition(
+                        &req.effect_id,
+                        EffectState::Failed,
+                        EffectPatch {
+                            outcome: Some(model_switch_error_outcome(&error)),
+                            ..Default::default()
+                        },
+                    )
+                    .ok();
+                return refuse(
+                    &req.id,
+                    "set_model",
+                    &error,
+                    None,
+                    failed.map(|failed| effect_answer(&failed, req.session_id.as_deref(), false)),
+                );
+            }
+        };
+        if !is_tracked_current(&ledger, session.as_ref(), &req.effect_id, &req.expected_durable) {
+            return match ledger.status(&req.effect_id, None) {
+                Some(status) if session.durable_session_id() == req.expected_durable => respond(
+                    &req.id,
+                    "set_model",
+                    Some(effect_answer(&status, req.session_id.as_deref(), false)),
+                ),
+                _ => refuse(
+                    &req.id,
+                    "set_model",
+                    "Session identity changed",
+                    Some(RPC_ERROR_SESSION_IDENTITY_MISMATCH),
+                    None,
+                ),
+            };
+        }
+        if session.is_streaming() {
+            return defer_tracked_model(&ledger, &session, req);
+        }
+        let Some(model) = model else {
+            let failed = ledger
+                .transition(
+                    &req.effect_id,
+                    EffectState::Failed,
+                    EffectPatch {
+                        outcome: Some(unknown_model_outcome(&req.provider, &req.model_id)),
+                        ..Default::default()
+                    },
+                )
+                .ok();
+            return refuse(
+                &req.id,
+                "set_model",
+                &format!("Model not found: {}/{}", req.provider, req.model_id),
+                Some(RPC_ERROR_MODEL_NOT_FOUND),
+                failed.map(|failed| effect_answer(&failed, req.session_id.as_deref(), false)),
+            );
+        };
+        let system_prompt_name = match session
+            .set_model(&req.provider, &req.model_id, Some(req.effect_id.clone()))
+            .await
+        {
+            Ok(name) => name,
+            Err(SetModelError::Other(message)) => {
+                let failed = ledger
+                    .transition(
+                        &req.effect_id,
+                        EffectState::Failed,
+                        EffectPatch {
+                            outcome: Some(model_switch_error_outcome(&message)),
+                            ..Default::default()
+                        },
+                    )
+                    .ok();
+                return refuse(
+                    &req.id,
+                    "set_model",
+                    &message,
+                    None,
+                    failed.map(|failed| effect_answer(&failed, req.session_id.as_deref(), false)),
+                );
+            }
+            Err(error) => {
+                let (outcome, code, message) = match error {
+                    SetModelError::ContextBudget(message) => (
+                        context_budget_outcome(&message),
+                        RPC_ERROR_CONTEXT_BUDGET,
+                        message,
+                    ),
+                    SetModelError::ProviderUnavailable(message) => (
+                        provider_unavailable_outcome(&message),
+                        RPC_ERROR_PROVIDER_UNAVAILABLE,
+                        message,
+                    ),
+                    SetModelError::Other(_) => unreachable!("handled above"),
+                };
+                let failed = ledger
+                    .transition(
+                        &req.effect_id,
+                        EffectState::Failed,
+                        EffectPatch {
+                            outcome: Some(outcome),
+                            ..Default::default()
+                        },
+                    )
+                    .ok();
+                return refuse(
+                    &req.id,
+                    "set_model",
+                    &message,
+                    Some(code),
+                    failed.map(|failed| effect_answer(&failed, req.session_id.as_deref(), false)),
+                );
+            }
+        };
+        // Still holding `model_tail`: check pending compaction hold and settle the receipt atomically
+        // so no concurrent selection can interleave between `set_model` and `transition`.
+        if session.has_pending_model_switch() {
+            let _ = ledger.transition(
+                &req.effect_id,
+                EffectState::Accepted,
+                EffectPatch {
+                    disposition: Some("compaction".into()),
+                    ..Default::default()
+                },
+            );
+        } else if ledger
+            .status(&req.effect_id, None)
+            .is_none_or(|status| status.state != EffectState::Done)
+        {
+            let _ = ledger.transition(
+                &req.effect_id,
+                EffectState::Done,
+                EffectPatch {
+                    disposition: Some("applied".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut data = object(model);
+        data.insert("systemPromptName".into(), json!(system_prompt_name));
+        if let Some(status) = ledger.status(&req.effect_id, None) {
+            data.extend(object(effect_answer(
+                &status,
+                req.session_id.as_deref(),
+                false,
+            )));
+        }
+        respond(&req.id, "set_model", Some(Value::Object(data)))
+    })
+}
+
 pub async fn run_set_model(ctx: &EffectCommandContext, command: &Value) -> Value {
     let id = &command["id"];
     let effect_id = command["effectId"].as_str();
     let provider = command["provider"].as_str().unwrap_or_default();
     let model_id = command["modelId"].as_str().unwrap_or_default();
     let scope = command["scope"].as_str();
+    let has_settings_revision = command
+        .get("settingsRevision")
+        .is_some_and(|v| !v.is_null());
+    let has_expected_durable = command
+        .get("expectedDurableSessionId")
+        .is_some_and(|v| !v.is_null());
     let settings_revision = command["settingsRevision"].as_str();
     let expected_durable = command["expectedDurableSessionId"].as_str();
-    let tracked = settings_revision.is_some() || expected_durable.is_some();
-    let model_request = if tracked {
-        settings_revision.map(|rev| crate::effect_record::ModelRequest {
-            provider: provider.to_owned(),
-            model_id: model_id.to_owned(),
-            settings_revision: rev.to_owned(),
-        })
-    } else {
-        None
-    };
-    // tracked validation
+    let tracked = has_settings_revision || has_expected_durable;
     if tracked {
         if scope != Some("session")
             || !crate::model_apply_identity::valid_model_apply_id(effect_id)
             || !crate::model_apply_identity::valid_model_apply_id(settings_revision)
-            || expected_durable.is_none()
+            || expected_durable.is_none_or(str::is_empty)
         {
             return refuse(
                 id,
@@ -507,9 +867,8 @@ pub async fn run_set_model(ctx: &EffectCommandContext, command: &Value) -> Value
                 None,
             );
         }
-        if let Some(expected) = expected_durable
-            && ctx.session.durable_session_id() != expected
-        {
+        let expected = expected_durable.unwrap_or_default();
+        if ctx.session.durable_session_id() != expected {
             return refuse(
                 id,
                 "set_model",
@@ -518,8 +877,67 @@ pub async fn run_set_model(ctx: &EffectCommandContext, command: &Value) -> Value
                 None,
             );
         }
+        let effect_id_str = effect_id.unwrap_or_default();
+        let revision_str = settings_revision.unwrap_or_default();
+        let model_request = Some(crate::effect_record::ModelRequest {
+            provider: provider.to_owned(),
+            model_id: model_id.to_owned(),
+            settings_revision: revision_str.to_owned(),
+        });
+        let ledger = EffectLedger::for_session(&ctx.session).await;
+        let ledger_for_work = Arc::clone(&ledger);
+        let session = Arc::clone(&ctx.session);
+        return ledger
+            .order_model(async move {
+                if session.durable_session_id() != expected {
+                    return refuse(
+                        id,
+                        "set_model",
+                        "Session identity changed",
+                        Some(RPC_ERROR_SESSION_IDENTITY_MISMATCH),
+                        None,
+                    );
+                }
+                match begin_if_effect(ctx, EffectCommandKind::SetModel, command, model_request)
+                    .await
+                {
+                    Err(response) => return response,
+                    Ok(Some(EffectBegin::Replay(status))) => {
+                        return respond(
+                            id,
+                            "set_model",
+                            Some(effect_answer(&status, ctx.session_id.as_deref(), true)),
+                        );
+                    }
+                    Ok(_) => {}
+                }
+                if session.durable_session_id() != expected {
+                    return refuse(
+                        id,
+                        "set_model",
+                        "Session identity changed",
+                        Some(RPC_ERROR_SESSION_IDENTITY_MISMATCH),
+                        None,
+                    );
+                }
+                ledger_for_work.supersede_waiting_model();
+                deliver_tracked_model_locked(
+                    ledger_for_work,
+                    session,
+                    TrackedModelRequest {
+                        id: id.clone(),
+                        effect_id: effect_id_str.to_owned(),
+                        provider: provider.to_owned(),
+                        model_id: model_id.to_owned(),
+                        expected_durable: expected.to_owned(),
+                        session_id: ctx.session_id.clone(),
+                    },
+                )
+                .await
+            })
+            .await;
     }
-    match begin_if_effect(ctx, EffectCommandKind::SetModel, command, model_request).await {
+    match begin_if_effect(ctx, EffectCommandKind::SetModel, command, None).await {
         Err(response) => return response,
         Ok(Some(EffectBegin::Replay(status))) => {
             return respond(
@@ -534,35 +952,6 @@ pub async fn run_set_model(ctx: &EffectCommandContext, command: &Value) -> Value
         Some(_) => Some(EffectLedger::for_session(&ctx.session).await),
         None => None,
     };
-    if tracked && !ctx.session.has_availability_snapshot() {
-        ctx.session.refresh_availability().await;
-        if !ctx.session.has_availability_snapshot() {
-            // cold tracked request: do not fall back to a blocking registry read.
-            let failed = transitioned(
-                ledger.as_ref(),
-                effect_id,
-                EffectState::Failed,
-                EffectPatch {
-                    outcome: Some(EffectOutcome {
-                        kind: EffectOutcomeKind::Error,
-                        reason: None,
-                        detail: None,
-                        action: None,
-                        abort_source: None,
-                        aborted_by: None,
-                    }),
-                    ..Default::default()
-                },
-            );
-            return refuse(
-                id,
-                "set_model",
-                "Model not found or unavailable",
-                None,
-                failed.map(|failed| effect_answer(&failed, ctx.session_id.as_deref(), false)),
-            );
-        }
-    }
     let model = match ctx.session.find_available_model(provider, model_id).await {
         Ok(model) => model,
         Err(error) => return refuse(id, "set_model", &error, None, None),
@@ -599,100 +988,90 @@ pub async fn run_set_model(ctx: &EffectCommandContext, command: &Value) -> Value
             ) => refuse(id, "set_model", &message, None, None),
         };
     };
-    // senpi#8718: a tracked selection shares one serialized admission + delivery per session
-    // ledger, so two concurrent picks cannot race the actual apply; a legacy/untracked effect
-    // switch applies directly. The begin/replay reservation above is already atomic under the
-    // ledger lock; this serializes the model switch itself.
-    let apply = ctx
-        .session
-        .set_model(provider, model_id, Some(effect_id.to_owned()));
-    let applied = if tracked {
-        ledger.order_model(apply).await
-    } else {
-        apply.await
-    };
-    let system_prompt_name = match applied {
-        Ok(name) => name,
-        Err(SetModelError::Other(message)) => {
-            let _recorded = ledger.transition(
-                effect_id,
-                EffectState::Failed,
-                EffectPatch {
-                    outcome: Some(model_switch_error_outcome(&message)),
-                    ..Default::default()
-                },
-            );
-            return refuse(id, "set_model", &message, None, None);
-        }
-        Err(error) => {
-            let (outcome, code, message) = match error {
-                SetModelError::ContextBudget(message) => (
-                    context_budget_outcome(&message),
-                    RPC_ERROR_CONTEXT_BUDGET,
-                    message,
-                ),
-                SetModelError::ProviderUnavailable(message) => (
-                    provider_unavailable_outcome(&message),
-                    RPC_ERROR_PROVIDER_UNAVAILABLE,
-                    message,
-                ),
-                SetModelError::Other(_) => unreachable!("handled above"),
+    let ledger_for_work = Arc::clone(&ledger);
+    let session = Arc::clone(&ctx.session);
+    let session_id = ctx.session_id.clone();
+    ledger
+        .order_model(async move {
+            let system_prompt_name = match session
+                .set_model(provider, model_id, Some(effect_id.to_owned()))
+                .await
+            {
+                Ok(name) => name,
+                Err(SetModelError::Other(message)) => {
+                    let _recorded = ledger_for_work.transition(
+                        effect_id,
+                        EffectState::Failed,
+                        EffectPatch {
+                            outcome: Some(model_switch_error_outcome(&message)),
+                            ..Default::default()
+                        },
+                    );
+                    return refuse(id, "set_model", &message, None, None);
+                }
+                Err(error) => {
+                    let (outcome, code, message) = match error {
+                        SetModelError::ContextBudget(message) => (
+                            context_budget_outcome(&message),
+                            RPC_ERROR_CONTEXT_BUDGET,
+                            message,
+                        ),
+                        SetModelError::ProviderUnavailable(message) => (
+                            provider_unavailable_outcome(&message),
+                            RPC_ERROR_PROVIDER_UNAVAILABLE,
+                            message,
+                        ),
+                        SetModelError::Other(_) => unreachable!("handled above"),
+                    };
+                    let failed = ledger_for_work
+                        .transition(
+                            effect_id,
+                            EffectState::Failed,
+                            EffectPatch {
+                                outcome: Some(outcome),
+                                ..Default::default()
+                            },
+                        )
+                        .ok();
+                    return refuse(
+                        id,
+                        "set_model",
+                        &message,
+                        Some(code),
+                        failed.map(|failed| effect_answer(&failed, session_id.as_deref(), false)),
+                    );
+                }
             };
-            let failed = ledger
-                .transition(
+            if session.has_pending_model_switch() {
+                let _ = ledger_for_work.transition(
                     effect_id,
-                    EffectState::Failed,
+                    EffectState::Accepted,
                     EffectPatch {
-                        outcome: Some(outcome),
+                        disposition: Some("compaction".into()),
                         ..Default::default()
                     },
-                )
-                .ok();
-            return refuse(
-                id,
-                "set_model",
-                &message,
-                Some(code),
-                failed.map(|failed| effect_answer(&failed, ctx.session_id.as_deref(), false)),
-            );
-        }
-    };
-    // A switch held for compaction stays `accepted` until it lands. Otherwise the `model_changed`
-    // event carrying this effect id (senpi#8714) settles it done/applied through `ledger.observe`;
-    // only settle here when that did not happen, and never append a second terminal record.
-    if ctx.session.has_pending_model_switch() {
-        let _ = ledger.transition(
-            effect_id,
-            EffectState::Accepted,
-            EffectPatch {
-                disposition: Some("compaction".into()),
-                ..Default::default()
-            },
-        );
-    } else if ledger
-        .status(effect_id, None)
-        .map(|status| status.state != EffectState::Done)
-        .unwrap_or(true)
-    {
-        let _ = ledger.transition(
-            effect_id,
-            EffectState::Done,
-            EffectPatch {
-                disposition: Some("applied".into()),
-                ..Default::default()
-            },
-        );
-    }
-    let mut data = object(model);
-    data.insert("systemPromptName".into(), json!(system_prompt_name));
-    if let Some(status) = ledger.status(effect_id, None) {
-        data.extend(object(effect_answer(
-            &status,
-            ctx.session_id.as_deref(),
-            false,
-        )));
-    }
-    respond(id, "set_model", Some(Value::Object(data)))
+                );
+            } else if ledger_for_work
+                .status(effect_id, None)
+                .is_none_or(|status| status.state != EffectState::Done)
+            {
+                let _ = ledger_for_work.transition(
+                    effect_id,
+                    EffectState::Done,
+                    EffectPatch {
+                        disposition: Some("applied".into()),
+                        ..Default::default()
+                    },
+                );
+            }
+            let mut data = object(model);
+            data.insert("systemPromptName".into(), json!(system_prompt_name));
+            if let Some(status) = ledger_for_work.status(effect_id, None) {
+                data.extend(object(effect_answer(&status, session_id.as_deref(), false)));
+            }
+            respond(id, "set_model", Some(Value::Object(data)))
+        })
+        .await
 }
 
 pub async fn run_set_thinking_level(ctx: &EffectCommandContext, command: &Value) -> Value {
@@ -1009,5 +1388,130 @@ mod tests {
         .await;
         assert_eq!(unreadable["errorCode"], "transcript_unreadable");
         forget("ec-status");
+    }
+
+    #[tokio::test]
+    async fn tracked_set_model_validates_non_string_fields_replays_and_checks_cold_catalog() {
+        let (fake, ctx) = context("ec-tracked-validate");
+        let durable = fake.durable_session_id();
+        // Non-string settingsRevision or expectedDurableSessionId must never fall back to untracked.
+        for bad in [
+            json!({"type":"set_model","scope":"session","provider":"anthropic","modelId":"claude","effectId":"e-1","settingsRevision":123,"expectedDurableSessionId":durable}),
+            json!({"type":"set_model","scope":"session","provider":"anthropic","modelId":"claude","effectId":"e-1","settingsRevision":"rev-1","expectedDurableSessionId":456}),
+            json!({"type":"set_model","provider":"anthropic","modelId":"claude","effectId":"e-1","settingsRevision":"rev-1","expectedDurableSessionId":durable}),
+            json!({"type":"set_model","scope":"session","provider":"anthropic","modelId":"claude","effectId":"bad id!","settingsRevision":"rev-1","expectedDurableSessionId":durable}),
+        ] {
+            let refused = run_set_model(&ctx, &bad).await;
+            assert_eq!(refused["success"], false, "{bad}");
+            assert_eq!(refused["errorCode"], RPC_ERROR_INVALID_ARGUMENT, "{bad}");
+        }
+        assert_eq!(fake.set_model_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Wrong durable session id -> session_identity_mismatch.
+        let mismatch = run_set_model(
+            &ctx,
+            &json!({"type":"set_model","scope":"session","provider":"anthropic","modelId":"claude","effectId":"e-mis","settingsRevision":"rev-1","expectedDurableSessionId":"other-durable"}),
+        )
+        .await;
+        assert_eq!(mismatch["errorCode"], RPC_ERROR_SESSION_IDENTITY_MISMATCH);
+
+        // Cold availability snapshot that stays cold after refresh fails without calling set_model.
+        fake.availability_snapshot
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let cold = run_set_model(
+            &ctx,
+            &json!({"type":"set_model","scope":"session","provider":"anthropic","modelId":"claude","effectId":"e-cold","settingsRevision":"rev-cold","expectedDurableSessionId":durable}),
+        )
+        .await;
+        assert_eq!(cold["success"], false);
+        assert_eq!(cold["errorData"]["state"], "failed");
+        assert_eq!(fake.refresh_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(fake.set_model_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Warm catalog succeeds once, persists modelRequest, and replays idempotently.
+        fake.availability_snapshot
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let valid = json!({"type":"set_model","scope":"session","provider":"anthropic","modelId":"claude","effectId":"e-ok","settingsRevision":"rev-2","expectedDurableSessionId":durable});
+        let applied = run_set_model(&ctx, &valid).await;
+        assert_eq!(applied["success"], true);
+        assert_eq!(applied["data"]["state"], "done");
+        assert_eq!(applied["data"]["effect"]["modelRequest"]["settingsRevision"], "rev-2");
+        assert_eq!(fake.set_model_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let replay = run_set_model(&ctx, &valid).await;
+        assert_eq!(replay["data"]["replayed"], true);
+        assert_eq!(fake.set_model_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        forget("ec-tracked-validate");
+    }
+
+    #[tokio::test]
+    async fn tracked_set_model_defers_while_streaming_supersedes_and_resumes_on_idle() {
+        let (fake, ctx) = context("ec-tracked-idle");
+        let durable = fake.durable_session_id();
+        fake.streaming
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let first = run_set_model(
+            &ctx,
+            &json!({"type":"set_model","scope":"session","provider":"anthropic","modelId":"claude","effectId":"e-wait-1","settingsRevision":"rev-1","expectedDurableSessionId":durable}),
+        )
+        .await;
+        assert_eq!(first["success"], true);
+        assert_eq!(first["data"]["state"], "accepted");
+        assert_eq!(first["data"]["effect"]["disposition"], "turn_active");
+        assert_eq!(fake.set_model_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // A second tracked selection while streaming supersedes the first waiting pick.
+        let second = run_set_model(
+            &ctx,
+            &json!({"type":"set_model","scope":"session","provider":"anthropic","modelId":"claude","effectId":"e-wait-2","settingsRevision":"rev-2","expectedDurableSessionId":durable}),
+        )
+        .await;
+        assert_eq!(second["data"]["state"], "accepted");
+        assert_eq!(second["data"]["effect"]["disposition"], "turn_active");
+        let ledger = EffectLedger::for_session(&ctx.session).await;
+        let first_status = ledger.status("e-wait-1", None).expect("first status");
+        assert_eq!(first_status.state, EffectState::Failed);
+        assert_eq!(
+            first_status.outcome.as_ref().and_then(|o| o.reason.as_deref()),
+            Some(effect_outcomes::SET_MODEL_SUPERSEDED.reason)
+        );
+
+        // When the turn finishes and emits AgentIdle, the second waiting pick applies and settles done.
+        fake.streaming
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        ledger.observe(&crate::effect_session::EffectSessionEvent::AgentIdle);
+        // Yield to the spawned idle resume task until it settles under order_model.
+        let settled = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(status) = ledger.status("e-wait-2", None)
+                    && status.state == EffectState::Done
+                {
+                    return status;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiting model settled on idle");
+        assert_eq!(settled.disposition.as_deref(), Some("applied"));
+        assert_eq!(fake.set_model_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A waiting pick interrupted by SessionAbort fails with reason interrupted and never applies.
+        fake.streaming
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let third = run_set_model(
+            &ctx,
+            &json!({"type":"set_model","scope":"session","provider":"anthropic","modelId":"claude","effectId":"e-wait-3","settingsRevision":"rev-3","expectedDurableSessionId":durable}),
+        )
+        .await;
+        assert_eq!(third["data"]["effect"]["disposition"], "turn_active");
+        ledger.observe(&crate::effect_session::EffectSessionEvent::SessionAbort);
+        let aborted = ledger.status("e-wait-3", None).expect("third status");
+        assert_eq!(aborted.state, EffectState::Failed);
+        assert_eq!(
+            aborted.outcome.as_ref().and_then(|o| o.reason.as_deref()),
+            Some("interrupted")
+        );
+        forget("ec-tracked-idle");
     }
 }

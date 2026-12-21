@@ -283,3 +283,40 @@ async fn streams_pcm_both_transcript_directions_and_handoffs_until_abort() {
         ]
     );
 }
+
+#[tokio::test]
+async fn updated_is_delivered_before_open_resolves_so_immediate_close_orders_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut socket = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("websocket");
+        let _ = next_json(&mut socket).await;
+        send_json(&mut socket, json!({ "type": "session.updated" })).await;
+        expect_close(&mut socket).await;
+    });
+    let events = Arc::new(Mutex::new(Vec::<RealtimeEvent>::new()));
+    let sink = Arc::clone(&events);
+    let session = tokio::time::timeout(
+        BOUND,
+        open_realtime_session(options(
+            address,
+            None,
+            Arc::new(move |event| sink.lock().expect("events").push(event)),
+        )),
+    )
+    .await
+    .expect("open within bound")
+    .expect("session opens");
+    // Closing immediately after open resolves must never overtake the `Updated` event.
+    session.close();
+    tokio::time::timeout(BOUND, server)
+        .await
+        .expect("server within bound")
+        .expect("server ok");
+    let recorded = events.lock().expect("events").clone();
+    assert!(matches!(recorded.first(), Some(RealtimeEvent::Updated { .. })), "{recorded:?}");
+    assert!(matches!(recorded.last(), Some(RealtimeEvent::Closed { code: 1000 })), "{recorded:?}");
+}

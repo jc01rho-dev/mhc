@@ -217,6 +217,8 @@ pub fn follow_running_session(
             path: path.clone(),
             key: key.clone(),
         });
+    } else {
+        *entry.session_file_key = None;
     }
     *entry.durable_session_id = Some(current_id);
 }

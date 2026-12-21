@@ -8101,6 +8101,12 @@ pub enum AgentSessionEvent {
         budget: ModelBudget,
         notice: String,
     },
+    /// A held model switch could not land or was superseded (senpi#8714).
+    ModelChangeCancelled {
+        effect_id: Option<String>,
+        reason: String,
+        detail: Option<String>,
+    },
     ServiceTierChanged {
         tier: Option<ServiceTier>,
         fast_mode: bool,
