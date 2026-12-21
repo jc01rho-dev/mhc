@@ -20,6 +20,7 @@ use super::errors::thread_tool_failure;
 use super::host_view::ThreadHost;
 use super::reply_permission::{ReplySender, consumed_senders_of};
 use super::reply_target::reply_target_mismatch;
+use super::send_book::{SendClass, deliver_through_book};
 use super::store_api::GatewayStoreApi;
 use super::store_extensions::{DeclaredSessionOp, SessionCaller, StoreExtensionResult};
 use super::types::{GatewayDeliveryMode, GatewayDeliveryResult, GatewaySender};
@@ -67,6 +68,9 @@ pub struct ThreadToolsOptions {
     /// The newest engine version installed on this device (#15901); absent, or answering `None`, no version is
     /// known and no `engine_outdated` is claimed.
     pub installed_engine_version: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// Where an unexpected failure goes (security ruling B8, #14951): the engine's local log; never into a tool answer.
+    /// Absent, nowhere.
+    pub on_unexpected: Option<super::errors::UnexpectedPort>,
 }
 
 impl ThreadToolsOptions {
@@ -205,7 +209,8 @@ pub(crate) async fn deliver_thread_send(
         endpoints: options.engine.options().endpoints.clone(),
         resolve: options.engine.options().resolve.clone(),
         now: options.engine.options().now.clone(),
-    });
+    })
+    .with_unexpected_port(options.engine.unexpected_port());
     let mut request = GatewayDeliverRequest::new(sender, target.as_str(), message);
     request.mode = mode;
     request.expected_turn_id = args.get("expected_turn_id").and_then(Value::as_i64);
@@ -241,7 +246,17 @@ pub(crate) async fn deliver_thread_send(
     } else {
         None
     };
-    let result = engine.deliver(request).await;
+    // A key the caller named admits through the one send book before any transport (#15021); a call's own id is no
+    // key a repeat could name, so a send without one goes straight to the engine.
+    let named = args
+        .get("idempotency_key")
+        .and_then(Value::as_str)
+        .is_some_and(|key| !key.trim().is_empty());
+    let result = if named {
+        deliver_through_book(&engine, request, SendClass::Local).await
+    } else {
+        engine.deliver(request).await
+    };
     let answered = delivery_result(result, thread_link(&target, thread));
     let answer_is_ok = answered.get("kind").and_then(Value::as_str) == Some("ok");
     crate::thread::engine_outdated::with_target_engine_outdated(
@@ -300,7 +315,12 @@ async fn reply_delivery_target(
     let here = here.as_deref();
     let call = match super::control_tools::thread_call(options).await {
         Ok(call) => call,
-        Err(result) => return Err(result),
+        Err(mut result) => {
+            if let Some(object) = result.as_object_mut() {
+                object.remove(super::tool_receipts::THROWN_KEY);
+            }
+            return Err(result);
+        }
     };
     let resolve_in = |scope: bool| {
         let entries = to_thread_address_entries(&send_address_book(&call, thread, scope));

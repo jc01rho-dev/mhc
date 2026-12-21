@@ -1,7 +1,6 @@
-use crate::support;
+use crate::support::{self, find_bun, overlay_root, repo_root, skills_root};
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use maho_ext_api::SessionReason;
@@ -43,18 +42,6 @@ const EXPECTED_SKILLS: [&str; 29] = [
     "visual-qa",
     "visualize",
 ];
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../..")
-}
-
-fn overlay_root() -> PathBuf {
-    repo_root().join("assets/omo-latest")
-}
-
-fn skills_root() -> PathBuf {
-    overlay_root().join("skills")
-}
 
 fn extract_frontmatter_field(content: &str, key: &str) -> Option<String> {
     let normalized = content.replace("\r\n", "\n");
@@ -313,26 +300,6 @@ fn resolve_bundled_skill_provenance_distinguishes_shadowed_and_unshadowed_entrie
         resolve_bundled_skill_provenance(Some(&user_cmd), "onboarding", &builtin),
         BundledSkillProvenance { shadowed: true }
     );
-}
-
-fn find_bun() -> Option<PathBuf> {
-    // An absolute path is required: the scaffolder test replaces PATH with an empty
-    // directory, so a bare "bun" would no longer resolve at spawn time.
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join("bun");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let candidate = Path::new(&home).join(".bun/bin/bun");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 #[test]

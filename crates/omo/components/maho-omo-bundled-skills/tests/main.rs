@@ -5,12 +5,32 @@
 pub mod all_skills_check;
 #[path = "contributed_skill.rs"]
 pub mod contributed_skill;
+#[path = "frontend_detect_hover_layout_shift.rs"]
+pub mod frontend_detect_hover_layout_shift;
+#[path = "frontend_taste_skill_workflow.rs"]
+pub mod frontend_taste_skill_workflow;
+#[path = "github_skill_pr_attach.rs"]
+pub mod github_skill_pr_attach;
+#[path = "github_skill_repo_collaborators.rs"]
+pub mod github_skill_repo_collaborators;
+#[path = "github_skill_repo_view.rs"]
+pub mod github_skill_repo_view;
+#[path = "github_skill_run_logs.rs"]
+pub mod github_skill_run_logs;
+#[path = "junk_detector_delay_rules.rs"]
+pub mod junk_detector_delay_rules;
+#[path = "omo_relay_sdk_bind_eval.rs"]
+pub mod omo_relay_sdk_bind_eval;
+#[path = "omo_relay_sdk_threads.rs"]
+pub mod omo_relay_sdk_threads;
 #[path = "override_dir.rs"]
 pub mod override_dir;
 #[path = "resources_discover.rs"]
 pub mod resources_discover;
 #[path = "skill_reference.rs"]
 pub mod skill_reference;
+#[path = "ultimate_browsing_engine.rs"]
+pub mod ultimate_browsing_engine;
 
 // Helpers several test modules share, declared once so each file compiles once.
 #[path = "support/mod.rs"]
