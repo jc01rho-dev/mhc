@@ -160,32 +160,55 @@ fn sdk_window(kind: &str) -> Option<(&'static str, &'static str, u64)> {
     }
 }
 
+fn sdk_reading_window(kind: &str, reading: Option<&Value>) -> Option<LimitWindow> {
+    let (id, label, minutes) = sdk_window(kind)?;
+    let reading = reading?;
+    let utilization = reading.get("utilization").and_then(Value::as_f64)?;
+    let resets_at = iso(reading.get("resetsAt").and_then(Value::as_f64));
+    Some(LimitWindow {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        window_minutes: Some(minutes),
+        // Above 100 when usage runs past the window's cap: kept, so the window reads as exhausted.
+        used_percent: (utilization * 10_000.0).round() / 100.0,
+        resets_at,
+    })
+}
+
 /// The Claude SDK's `rate_limit_event` (`rate_limit_info`: type, 0-1 utilization, reset epoch seconds).
+/// The bundled CLI sets the top-level `utilization` only when a window nears its limit; every event carries
+/// each window's reading under `unifiedWindows`, which the SDK typings omit (senpi#6361). The top-level
+/// reading wins for its own window.
 pub fn claude_windows_from_sdk_event(data: &Value) -> Vec<LimitWindow> {
     if data.get("type").and_then(Value::as_str) != Some("rate_limit_event") {
         return Vec::new();
     }
     let info = data.get("rate_limit_info");
-    let window = info
+    let mut windows: Vec<LimitWindow> = Vec::new();
+    if let Some(unified) = info
+        .and_then(|info| info.get("unifiedWindows"))
+        .and_then(Value::as_object)
+    {
+        for (kind, reading) in unified {
+            if let Some(window) = sdk_reading_window(kind, Some(reading)) {
+                match windows.iter_mut().find(|existing| existing.id == window.id) {
+                    Some(existing) => *existing = window,
+                    None => windows.push(window),
+                }
+            }
+        }
+    }
+    let top = info
         .and_then(|info| info.get("rateLimitType"))
         .and_then(Value::as_str)
-        .and_then(sdk_window);
-    let utilization = info
-        .and_then(|info| info.get("utilization"))
-        .and_then(Value::as_f64);
-    let (Some((id, label, minutes)), Some(utilization)) = (window, utilization) else {
-        return Vec::new();
-    };
-    let resets_at = iso(info
-        .and_then(|info| info.get("resetsAt"))
-        .and_then(Value::as_f64));
-    vec![LimitWindow {
-        id: id.to_owned(),
-        label: label.to_owned(),
-        window_minutes: Some(minutes),
-        used_percent: (utilization * 10_000.0).round() / 100.0,
-        resets_at,
-    }]
+        .and_then(|kind| sdk_reading_window(kind, info));
+    if let Some(top) = top {
+        match windows.iter_mut().find(|existing| existing.id == top.id) {
+            Some(existing) => *existing = top,
+            None => windows.push(top),
+        }
+    }
+    windows
 }
 
 #[cfg(test)]
@@ -241,5 +264,114 @@ mod tests {
         assert_eq!(claude_windows_from_sdk_event(&event)[0].label, "7d opus");
         let unknown = serde_json::json!({"type": "rate_limit_event", "rate_limit_info": {"rateLimitType": "other", "utilization": 0.5}});
         assert!(claude_windows_from_sdk_event(&unknown).is_empty());
+    }
+
+    // Shaped like the bundled CLI's plain "allowed" event on an ordinary turn (senpi#6361).
+    fn ordinary_turn_event() -> Value {
+        serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "resetsAt": 1_784_000_000_u64,
+                "rateLimitType": "five_hour",
+                "isUsingOverage": false,
+                "unifiedWindows": {
+                    "five_hour": {"utilization": 0.25, "resetsAt": 1_784_000_000_u64},
+                    "seven_day": {"utilization": 1.04, "resetsAt": 1_784_400_000_u64},
+                    "seven_day_overage_included": {"utilization": 0.4, "resetsAt": 1_784_400_000_u64}
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn unified_windows_fill_session_and_weekly_and_keep_a_reading_past_the_cap() {
+        assert_eq!(
+            claude_windows_from_sdk_event(&ordinary_turn_event()),
+            vec![
+                LimitWindow {
+                    id: "claude:5h".into(),
+                    label: "5h".into(),
+                    window_minutes: Some(300),
+                    used_percent: 25.0,
+                    resets_at: Some("2026-07-14T03:33:20.000Z".into()),
+                },
+                LimitWindow {
+                    id: "claude:7d".into(),
+                    label: "7d".into(),
+                    window_minutes: Some(10080),
+                    used_percent: 104.0,
+                    resets_at: Some("2026-07-18T18:40:00.000Z".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn top_level_reading_wins_for_its_own_window() {
+        let event = serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "rateLimitType": "five_hour",
+                "utilization": 0.91,
+                "resetsAt": 1_784_000_000_u64,
+                "unifiedWindows": {"five_hour": {"utilization": 0.5, "resetsAt": 1_783_000_000_u64}}
+            }
+        });
+        assert_eq!(
+            claude_windows_from_sdk_event(&event),
+            vec![LimitWindow {
+                id: "claude:5h".into(),
+                label: "5h".into(),
+                window_minutes: Some(300),
+                used_percent: 91.0,
+                resets_at: Some("2026-07-14T03:33:20.000Z".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn an_ordinary_turn_fills_the_accounts_session_and_weekly_rows_in_the_limit_store() {
+        let store = crate::subscription_limits::limit_store::SubscriptionLimitStore::new();
+        let now = chrono::DateTime::from_timestamp(1_784_000_000, 0).expect("valid instant");
+        store.record(
+            "anthropic-subscription",
+            "team",
+            &claude_windows_from_sdk_event(&ordinary_turn_event()),
+            now,
+        );
+        let rows: Vec<(String, Vec<String>)> = store
+            .snapshot()
+            .into_iter()
+            .map(|limits| {
+                (
+                    limits.account,
+                    limits.windows.into_iter().map(|window| window.id).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![(
+                "team".to_owned(),
+                vec!["claude:5h".to_owned(), "claude:7d".to_owned()]
+            )]
+        );
+    }
+
+    #[test]
+    fn malformed_unified_entries_are_ignored() {
+        let event = serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "unifiedWindows": {
+                    "five_hour": {"utilization": "0.2"},
+                    "seven_day": null,
+                    "unknown_window": {"utilization": 0.3}
+                }
+            }
+        });
+        assert!(claude_windows_from_sdk_event(&event).is_empty());
     }
 }

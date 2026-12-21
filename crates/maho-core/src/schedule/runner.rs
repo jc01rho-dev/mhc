@@ -33,7 +33,7 @@ pub trait Delivery: Sync {
         lock: &mut DeliveryLock,
         probes: &dyn ProcessProbes,
         timeout_ms: u64,
-    ) -> std::result::Result<(), String>;
+    ) -> std::result::Result<(), DeliveryFailure>;
 }
 pub fn moved_job_paths(job: &ScheduledJob) -> ScheduledJob {
     ScheduledJob {
@@ -103,7 +103,7 @@ async fn fire_one<D: Delivery + ?Sized>(
         let Some(record) = claim_occurrence(options.dir, &job, &options.probes.own_identity())? else { return Ok(None); };
         let occurrence = job.fire_count + 1;
         let fired_at = options.probes.now();
-        let next_due_at = job.every_ms.map(|every| next_recurring_due_at(job.due_at, every, fired_at));
+        let mut next_due_at = job.every_ms.map(|every| next_recurring_due_at(job.due_at, every, fired_at));
         if let Some(due_at) = next_due_at {
             let next = ScheduledJob { fire_count: occurrence, last_fired_at: Some(fired_at), due_at, ..job.clone() };
             if let Err(error) = rearm_recurring_job(options.dir, &next) {
@@ -118,11 +118,30 @@ async fn fire_one<D: Delivery + ?Sized>(
             due_at: job.due_at, fired_at, every_ms: job.every_ms, fire_count: occurrence,
         };
         let outcome = options.delivery.deliver(&event, &mut lock, options.probes, options.delivery_timeout_ms).await;
-        settle_occurrence(options.dir, &record, &ScheduledJob { fire_count: occurrence, last_fired_at: Some(fired_at), ..job.clone() }, occurrence, outcome.clone())?;
+        settle_occurrence(options.dir, &record, &ScheduledJob { fire_count: occurrence, last_fired_at: Some(fired_at), ..job.clone() }, occurrence, outcome.clone().map_err(|failure| failure.error))?;
+        let resets_at = outcome
+            .as_ref()
+            .err()
+            .and_then(|failure| failure.usage_limit_resets_at)
+            .filter(|resets_at| *resets_at <= fired_at.saturating_add(MAX_SCHEDULE_AHEAD_MS));
+        let cancelled = is_cancelled(options.dir, &job.id)?;
+        if !cancelled
+            && let Some(resets_at) = resets_at
+            && let Some(next) = next_due_at
+            && resets_at > next
+        {
+            // senpi#8793: every occurrence before the usage-limit reset would fail into the same limit, so the recurring job
+            // resumes at the reset. This occurrence already settled once and is never retried.
+            let next = ScheduledJob { fire_count: occurrence, last_fired_at: Some(fired_at), due_at: resets_at, ..job.clone() };
+            rearm_recurring_job(options.dir, &next)?;
+            next_due_at = Some(resets_at);
+        }
         let mut event = serde_json::json!({"event":"fired","id":job.id,"sessionId":job.session_id,"occurrence":occurrence,
             "outcome":if outcome.is_ok() {"delivered"} else {"failed"},"firedAt":fired_at,"dueAt":job.due_at});
-        if let Err(error) = outcome { event["error"] = error.into(); }
+        if let Err(failure) = outcome { event["error"] = failure.error.into(); }
+        if let Some(resets_at) = resets_at { event["usageLimitResetsAt"] = resets_at.into(); }
         if let Some(next) = next_due_at
+            && !cancelled
             && !is_cancelled(options.dir, &job.id)?
         {
             event["nextDueAt"] = next.into();

@@ -1055,6 +1055,9 @@ struct AgentSessionState {
     /// senpi#8758: a usage limit no fallback chain governs is reported once per turn, not once per request
     /// attempt, so a retried turn does not repeat the notice.
     fallback_unavailable_emitted: bool,
+    /// senpi `_runFallbackExhausted`: this run already emitted `retry_fallback_exhausted` (or reported a
+    /// model no chain governs), so the turn-end report does not repeat it as unavailable (senpi#8758).
+    run_fallback_exhausted: bool,
     /// The retry controller's spent accounts, copied wherever it notes or clears one, so the synchronous
     /// compaction-model resolver reads them without contending for the controller's async lock.
     spent_accounts: crate::retry_fallback::unusable::SpentAccounts,
@@ -1346,6 +1349,7 @@ struct ContextUsageCacheKey {
 /// counted assistant usage, and the counted messages after it, which are the only ones estimated.
 struct ContextTokenTail {
     usage_tokens: u64,
+    last_usage_index: Option<usize>,
     trailing: Vec<AgentMessage>,
 }
 
@@ -1370,6 +1374,7 @@ fn context_token_tail(messages: &[AgentMessage]) -> ContextTokenTail {
         .collect();
     ContextTokenTail {
         usage_tokens: last_usage.map_or(0, |(_, tokens)| tokens),
+        last_usage_index: last_usage.map(|(index, _)| index),
         trailing,
     }
 }
@@ -1428,6 +1433,148 @@ fn assistant_context_tokens(message: &AgentMessage) -> Option<u64> {
         "usage": usage,
     }))?;
     Some(crate::compaction::calculate_context_tokens(&usage))
+}
+
+/// `estimate_context_tokens` of a transcript reduced to what the admission gates read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContextEstimate {
+    tokens: u64,
+    media_bytes: usize,
+    /// Whether a counted provider usage measured the transcript; without one the request prefix
+    /// still counts toward the gate (senpi#3159).
+    counted_usage: bool,
+}
+
+/// The blocks of the `content` array `message` serializes to, the array
+/// `estimate_messages_media_bytes` walks; a string `content` or none at all holds no block.
+fn agent_message_content_blocks(message: &AgentMessage) -> &[maho_ai::types::ContentBlock] {
+    use maho_agent::harness::messages::CustomMessageContent;
+    use maho_agent::types::CustomAgentMessage;
+    use maho_ai::types::{Message, UserContent};
+    match message {
+        AgentMessage::Llm(Message::System(message)) => match &message.content {
+            UserContent::Blocks(blocks) => blocks,
+            UserContent::Text(_) => &[],
+        },
+        AgentMessage::Llm(Message::User(message)) => match &message.content {
+            UserContent::Blocks(blocks) => blocks,
+            UserContent::Text(_) => &[],
+        },
+        AgentMessage::Llm(Message::Assistant(message)) => &message.content,
+        AgentMessage::Llm(Message::ToolResult(message)) => &message.content,
+        AgentMessage::Llm(Message::ConfigurationUpdate(message)) => &message.content,
+        AgentMessage::Custom(CustomAgentMessage::Custom(message)) => {
+            if crate::messages::is_context_excluded_custom_message(&message.custom_type) {
+                &[]
+            } else {
+                match &message.content {
+                    CustomMessageContent::Blocks(blocks) => blocks,
+                    CustomMessageContent::Text(_) => &[],
+                }
+            }
+        }
+        AgentMessage::Custom(
+            CustomAgentMessage::BashExecution(_)
+            | CustomAgentMessage::BranchSummary(_)
+            | CustomAgentMessage::CompactionSummary(_),
+        ) => &[],
+    }
+}
+
+fn agent_message_carries_image(message: &AgentMessage) -> bool {
+    agent_message_content_blocks(message)
+        .iter()
+        .any(|block| matches!(block, maho_ai::types::ContentBlock::Image(_)))
+}
+
+/// `estimate_messages_media_bytes` of the serialized message, read from the typed blocks: an image
+/// block serializes its payload as `data`, and no other block counts.
+fn agent_message_media_bytes(message: &AgentMessage) -> usize {
+    agent_message_content_blocks(message)
+        .iter()
+        .map(|block| match block {
+            maho_ai::types::ContentBlock::Image(image) => image.data.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Whether a field `estimate_context_tokens` reads to choose the counted messages and the usage
+/// holds a resident token: the role, stop reason, block types, tool-call ids, the tool result's
+/// call id, or the usage. Hydrating any other field never changes that choice.
+fn estimate_shape_holds_resident_token(message: &Value) -> bool {
+    let token = |value: Option<&Value>| {
+        value.and_then(Value::as_str).is_some_and(|text| {
+            text.starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+        })
+    };
+    token(message.get("role"))
+        || token(message.get("stopReason"))
+        || token(message.get("toolCallId"))
+        || message
+            .get("usage")
+            .is_some_and(crate::session_resident_store::contains_resident_token)
+        || message
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| token(block.get("type")) || token(block.get("id")))
+            })
+}
+
+/// Whether `estimate_messages_media_bytes` counts anything of `message`: an `image` block.
+fn carries_image_block(message: &Value) -> bool {
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| block.get("type").and_then(Value::as_str) == Some("image"))
+        })
+}
+
+/// `estimate_context_tokens` of `messages` with every resident token hydrated from `store`, while
+/// hydrating only the messages it reads text from: those after the newest counted usage (the
+/// estimated ones) and those with an image block (the measured ones). The counted mask and the
+/// usage come from fields that hold no token (checked first), so they are the same before and
+/// after hydration. `None` when such a field holds a token, or when the store no longer has a
+/// string, which the full build repairs from the session file.
+fn estimate_context_tokens_hydrating(
+    mut messages: Vec<Value>,
+    store: &crate::session_resident_store::ResidentStringStore,
+) -> Option<crate::compaction::ContextUsageEstimate> {
+    if messages.iter().any(estimate_shape_holds_resident_token) {
+        return None;
+    }
+    let shape = crate::compaction::estimate_context_tokens(&messages);
+    let mut hydrated = false;
+    for (index, message) in messages.iter_mut().enumerate() {
+        let read =
+            shape.last_usage_index.is_none_or(|last| index > last) || carries_image_block(message);
+        if !read || !crate::session_resident_store::contains_resident_token(message) {
+            continue;
+        }
+        let missing = std::cell::Cell::new(false);
+        *message = store.materialize_with(
+            message,
+            Some(&|_| {
+                missing.set(true);
+                None
+            }),
+        );
+        if missing.get() {
+            return None;
+        }
+        hydrated = true;
+    }
+    Some(if hydrated {
+        crate::compaction::estimate_context_tokens(&messages)
+    } else {
+        shape
+    })
 }
 
 /// What an idle release read when it began: the park generation and the open session. The park
@@ -2344,6 +2491,12 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
                 manager.for_each_entry(keep, &mut |entry| visit(session_entry_from_value(entry)));
             });
         }
+    }
+    fn has_entry(&self, id: &str) -> bool {
+        self.session.upgrade().is_some_and(|inner| {
+            AgentSession { inner }
+                .with_session_manager(|manager| manager.current_branch_has_entry(id))
+        })
     }
     fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
         self.session.upgrade().map_or_else(Vec::new, |inner| {
@@ -4183,6 +4336,9 @@ impl maho_ext_api::ExtensionActions for SessionExtensionActions {
     fn has_tool(&self, name: &str) -> Result<bool, maho_ext_api::ExtensionFailure> {
         Ok(self.session()?.has_tool(name))
     }
+    fn excluded_tool_names(&self) -> Result<Vec<String>, maho_ext_api::ExtensionFailure> {
+        Ok(self.session()?.excluded_tool_names().unwrap_or_default())
+    }
 }
 
 impl maho_ext_api::ExtensionSessionActions for SessionExtensionActions {
@@ -4892,6 +5048,13 @@ impl crate::turn_deadline::DeadlineSessionOwner for WeakDeadlineOwner {
         }
     }
 
+    fn abandon_turn_for_deadline(&self) -> crate::turn_deadline::DeadlineAbandon {
+        match self.session() {
+            Some(session) => session.abandon_turn_for_deadline(),
+            None => Box::pin(async {}),
+        }
+    }
+
     fn release_held_extension_handlers(&self) -> usize {
         self.session()
             .map_or(0, |session| session.release_held_extension_handlers_now())
@@ -4919,6 +5082,14 @@ impl AgentSession {
         self.deadline_tracker
             .get()
             .and_then(crate::turn_deadline::AgentDeadlineTracker::current)
+    }
+
+    /// senpi `AgentDeadlineTracker::unsettled` (senpi#8804): whether the deadline-stopped run had to
+    /// be force-settled after both abort graces elapsed.
+    pub fn current_deadline_unsettled(&self) -> bool {
+        self.deadline_tracker
+            .get()
+            .is_some_and(crate::turn_deadline::AgentDeadlineTracker::unsettled)
     }
 
     /// senpi `SessionLifecycleController.deadlineStopped`: captured for the active run only.
@@ -4985,6 +5156,19 @@ impl crate::turn_deadline::DeadlineSessionOwner for AgentSession {
         Box::pin(async move {
             session.abort_for_deadline().await;
             Ok(())
+        })
+    }
+
+    /// senpi `abandonTurnForDeadline`: force-settle a stopped run no abort could end (senpi#8804).
+    fn abandon_turn_for_deadline(&self) -> crate::turn_deadline::DeadlineAbandon {
+        let agent = self.agent.clone();
+        Box::pin(async move {
+            agent
+                .abandon_run(maho_ai::utils::abort::AbortReason::new(
+                    "Error",
+                    crate::turn_deadline::DEADLINE_ABANDONED_RUN_MESSAGE,
+                ))
+                .await;
         })
     }
 
@@ -5569,6 +5753,7 @@ impl AgentSession {
             pending_model_switch: None,
             compaction_model_fallback_notice: None,
             fallback_unavailable_emitted: false,
+            run_fallback_exhausted: false,
             spent_accounts: Default::default(),
             compaction_abort_controller: None,
             auto_compaction_owned: false,
@@ -5836,15 +6021,20 @@ impl AgentSession {
         lock(&session.state).current_service_tier = tier;
 
         let weak = Arc::downgrade(&session.inner);
-        let subscription = session.agent.subscribe(Arc::new(move |event, signal| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                if let Some(inner) = weak.upgrade() {
-                    let session = AgentSession { inner };
-                    session.process_agent_event(event, signal).await;
-                }
-            })
-        }));
+        // senpi's session listener only queues its processing, so the agent's listener budget never
+        // ends a run on a slow extension handler; this listener awaits that processing, so it is
+        // subscribed without the budget (senpi#4054).
+        let subscription = session
+            .agent
+            .subscribe_unbounded(Arc::new(move |event, signal| {
+                let weak = weak.clone();
+                Box::pin(async move {
+                    if let Some(inner) = weak.upgrade() {
+                        let session = AgentSession { inner };
+                        session.process_agent_event(event, signal).await;
+                    }
+                })
+            }));
         *lock(&session.agent_subscription) = Some(subscription);
 
         {
@@ -9713,7 +9903,11 @@ impl AgentSession {
             }))
         });
         let _work = self.work_barrier.begin();
-        self.state().user_aborted = false;
+        {
+            let mut state = self.state();
+            state.user_aborted = false;
+            state.run_fallback_exhausted = false;
+        }
         // senpi#8061 (`5b0570bf50`): a preflight abandoned at the handoff grace stops counting as session work at the
         // abort, even while an await it cannot leave (a hung extension handler) still holds it, so a draining host can
         // park the session instead of keeping this generation alive. Releasing is once-only either way: the abort
@@ -10333,19 +10527,8 @@ impl AgentSession {
         &self,
         additions: &[AgentMessage],
     ) -> Result<(), String> {
-        let pending_queued_messages = || {
-            let state = self.state();
-            state
-                .steering_messages
-                .iter()
-                .chain(&state.follow_up_messages)
-                .map(|text| {
-                    make_user_message(text, None, queued_input_client_message_id(&state, text))
-                })
-                .collect::<Vec<_>>()
-        };
         if !additions.iter().any(|message| message.role() == "custom")
-            && pending_queued_messages().is_empty()
+            && self.pending_queued_user_messages().is_empty()
         {
             return Ok(());
         }
@@ -10377,32 +10560,13 @@ impl AgentSession {
         } else {
             resolved.reserve_tokens as u64
         };
-        let oversized = || -> Result<bool, String> {
-            let messages = self
-                .messages()
-                .into_iter()
-                .chain(additions.iter().cloned())
-                .chain(pending_queued_messages())
-                .map(|message| session_message_to_value(&message))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string())?;
-            let messages = crate::messages::filter_context_excluded_messages(messages);
-            let (tokens, media_bytes) = self.final_admission_measure(&messages);
-            // The token comparison saturates where `should_compact` subtracts in f64, which matters on a
-            // window smaller than the reserve. The second term is the media safety bound from the
-            // compaction policy, consulted only when there is media at all, so it can only turn false into
-            // true.
-            Ok(tokens > model.context_window.saturating_sub(reserve)
-                || media_bytes > crate::compaction::MEDIA_COMPACTION_BUDGET_BYTES)
-        };
-        if !oversized()? {
+        let limit = model.context_window.saturating_sub(reserve);
+        if !self.final_admission_oversized(additions, limit).await? {
             return Ok(());
         }
-        if !self
-            .messages()
-            .iter()
-            .any(|message| message.role() == "assistant")
-        {
+        // `messages()` has an assistant exactly when its newest assistant exists, and that one
+        // message is all `last_runtime_assistant` copies.
+        if self.last_runtime_assistant().is_none() {
             return Err("Compaction required before provider request".to_owned());
         }
         let result = self
@@ -10412,10 +10576,131 @@ impl AgentSession {
             return Ok(());
         }
         result?;
-        if oversized()? {
+        if self.final_admission_oversized(additions, limit).await? {
             return Err("Compaction required before provider request".to_owned());
         }
         Ok(())
+    }
+
+    /// The queued steering and follow-up texts as the user messages they are delivered as.
+    fn pending_queued_user_messages(&self) -> Vec<AgentMessage> {
+        let state = self.state();
+        state
+            .steering_messages
+            .iter()
+            .chain(&state.follow_up_messages)
+            .map(|text| make_user_message(text, None, queued_input_client_message_id(&state, text)))
+            .collect()
+    }
+
+    /// Whether `messages()`, then `additions`, then the queued messages exceed `limit` tokens or
+    /// the media budget.
+    async fn final_admission_oversized(
+        &self,
+        additions: &[AgentMessage],
+        limit: u64,
+    ) -> Result<bool, String> {
+        let extra: Vec<AgentMessage> = additions
+            .iter()
+            .cloned()
+            .chain(self.pending_queued_user_messages())
+            .collect();
+        let compacted = self
+            .latest_current_branch_entry_id("compaction", None)
+            .is_some();
+        let measure = match self.final_admission_measure_in_place(&extra, compacted)? {
+            Some(measure) => measure,
+            None => {
+                // The full measure copies, hydrates and serializes the whole transcript: keep it
+                // off the interactive thread.
+                let session = self.clone();
+                let snapshot = extra.clone();
+                match tokio::task::spawn_blocking(move || {
+                    session.final_admission_estimate(&snapshot, compacted)
+                })
+                .await
+                {
+                    Ok(measure) => measure?,
+                    Err(_) => self.final_admission_estimate(&extra, compacted)?,
+                }
+            }
+        };
+        // The token comparison below is byte-for-byte the old verdict (it saturates where
+        // `should_compact` subtracts in f64, which matters on a window smaller than the
+        // reserve). The second term is the media safety bound from the compaction policy,
+        // consulted only when there is media at all, so it can only turn false into true.
+        Ok(measure.tokens > limit
+            || measure.media_bytes > crate::compaction::MEDIA_COMPACTION_BUDGET_BYTES)
+    }
+
+    /// The final admission measure over `messages()` followed by `extra`.
+    fn final_admission_estimate(
+        &self,
+        extra: &[AgentMessage],
+        compacted: bool,
+    ) -> Result<ContextEstimate, String> {
+        let messages = self
+            .messages()
+            .iter()
+            .chain(extra)
+            .map(session_message_to_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        let messages = crate::messages::filter_context_excluded_messages(messages);
+        Ok(self.final_admission_estimate_values(&messages, compacted))
+    }
+
+    /// `final_admission_estimate` from the runtime context estimate read in place plus the estimates
+    /// of `extra` alone, or `None` where that sum is not the full measure.
+    ///
+    /// Appending messages that are neither assistants nor tool results declares no tool call and
+    /// offers no usage, so the counted mask and the newest usage of the transcript stay as they
+    /// were, and every appended message is counted after that usage: the estimate grows by exactly
+    /// their estimates, and the media bytes by theirs. A compacted branch sums every message
+    /// instead, and an appended assistant or tool result can move the mask or the usage; both take
+    /// the full measure.
+    // PERF-DIVERGENCE(senpi agent-session.ts): the final admission gate used to copy, hydrate and
+    // serialize the whole transcript once or twice per prompt with a custom message or queued input.
+    fn final_admission_measure_in_place(
+        &self,
+        extra: &[AgentMessage],
+        compacted: bool,
+    ) -> Result<Option<ContextEstimate>, String> {
+        if compacted {
+            return Ok(None);
+        }
+        let extra = extra
+            .iter()
+            .map(session_message_to_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        let extra = crate::messages::filter_context_excluded_messages(extra);
+        if extra.iter().any(|message| {
+            matches!(
+                message.get("role").and_then(Value::as_str),
+                Some("assistant" | "toolResult")
+            )
+        }) {
+            return Ok(None);
+        }
+        Ok(self.runtime_context_estimate_in_place(true).map(|base| {
+            let tokens = base.tokens
+                + extra
+                    .iter()
+                    .map(crate::compaction::estimate_tokens)
+                    .sum::<u64>();
+            let tokens = if base.counted_usage {
+                tokens
+            } else {
+                tokens.saturating_add(self.request_prefix_tokens())
+            };
+            ContextEstimate {
+                tokens,
+                media_bytes: base.media_bytes
+                    + crate::compaction::estimate_messages_media_bytes(&extra),
+                counted_usage: base.counted_usage,
+            }
+        }))
     }
 
     async fn run_input_handlers(
@@ -10824,7 +11109,11 @@ impl AgentSession {
             return parked;
         }
         self.human_input_admitted(HumanInputKind::FollowUp);
-        self.state().user_aborted = false;
+        {
+            let mut state = self.state();
+            state.user_aborted = false;
+            state.run_fallback_exhausted = false;
+        }
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
         if let Err(error) = self
@@ -12530,10 +12819,26 @@ impl AgentSession {
         let model = self.model();
         let selector = format!("{}/{}", model.provider, model.id);
         let now = self.fallback_now() as i64;
-        // `limitResetAt`: the epoch ms the provider named for the reset, when it named one.
-        let reset_at = crate::credential_pool::reset_time::usage_limit_reset_ms(&error, now)
-            .filter(|ms| *ms > 0)
-            .map(|ms| ms.saturating_add(u64::try_from(now.max(0)).unwrap_or(u64::MAX)));
+        // `limitResetAt(message, wallNow)`: the adapter's structured quota/rate-limit reset first, then
+        // the reset prose or fields the failure text carries.
+        let diagnostic_reset = message
+            .provider_diagnostic
+            .as_ref()
+            .filter(|diagnostic| {
+                matches!(
+                    diagnostic.category,
+                    maho_ai::types::ProviderDiagnosticCategory::Quota
+                        | maho_ai::types::ProviderDiagnosticCategory::RateLimit
+                )
+            })
+            .and_then(|diagnostic| diagnostic.resets_at)
+            .filter(|resets_at| *resets_at > now)
+            .and_then(|resets_at| u64::try_from(resets_at).ok());
+        let reset_at = diagnostic_reset.or_else(|| {
+            crate::credential_pool::reset_time::usage_limit_reset_ms(&error, now)
+                .filter(|ms| *ms > 0)
+                .map(|ms| ms.saturating_add(u64::try_from(now.max(0)).unwrap_or(u64::MAX)))
+        });
         self.state().fallback_unavailable_emitted = true;
         {
             let mut controller = self.retry_fallback.lock().await;
@@ -12613,12 +12918,11 @@ impl AgentSession {
         {
             return false;
         }
-        if Self::is_local_failure(message)
-            || self.is_required_compaction_error(message)
-            || crate::retry_fallback::model_config_error::is_model_config_failure(message)
-        {
+        if Self::is_local_failure(message) || self.is_required_compaction_error(message) {
             return false;
         }
+        let refused_provider =
+            crate::provider_failure::refuses_provider(message).then_some(message.provider.as_str());
         message.stop_reason == StopReason::Error
             && self.request_shape_decision(message)
                 == crate::retry_fallback::request_shape::RequestShapeDecision::NotRequestShape
@@ -12634,12 +12938,20 @@ impl AgentSession {
                 .content
                 .iter()
                 .any(|content| matches!(content, maho_ai::types::ContentBlock::ToolCall(_)))
-            && self
-                .can_try_fallback_refused(
-                    crate::provider_failure::refuses_provider(message)
-                        .then_some(message.provider.as_str()),
-                )
-                .await
+            && self.can_try_fallback_refused(refused_provider).await
+            // A model configuration error hops only when `retry.modelConfigFallback` allows it (omo#10832).
+            && (!crate::retry_fallback::model_config_error::is_model_config_failure(message)
+                || self.can_hop_model_config_failure(refused_provider).await)
+    }
+
+    /// senpi `canHopModelConfigFailure(refusedProvider)`: a model configuration error hops only when
+    /// `retry.modelConfigFallback` allows it (omo#10832).
+    async fn can_hop_model_config_failure(&self, refused_provider: Option<&str>) -> bool {
+        self.retry_fallback
+            .lock()
+            .await
+            .as_mut()
+            .is_some_and(|controller| controller.can_hop_model_config_failure(refused_provider))
     }
 
     /// senpi `canTryFallback(refusedProvider)` (senpi#2491).
@@ -13051,13 +13363,26 @@ impl AgentSession {
     /// trusting no provider usage past one (the fork's rule, kept from before senpi#3159); otherwise the
     /// trailing estimate over the newest usage. A figure no usage measured gains the request prefix once
     /// (senpi#3159). Returns `(tokens, media_bytes)`.
+    #[cfg(test)]
     fn final_admission_measure(&self, messages: &[Value]) -> (u64, usize) {
-        let estimate = crate::compaction::estimate_context_tokens(messages);
         let compacted = self.with_session_manager(|manager| {
             manager
                 .latest_current_branch_entry_id("compaction", None)
                 .is_some()
         });
+        let estimate = self.final_admission_estimate_values(messages, compacted);
+        (estimate.tokens, estimate.media_bytes)
+    }
+
+    /// The final admission measure over already-projected messages: the context estimate's tokens
+    /// (on a compacted branch, the sum of every message's estimate), its media bytes, and whether
+    /// a counted provider usage measured the transcript.
+    fn final_admission_estimate_values(
+        &self,
+        messages: &[Value],
+        compacted: bool,
+    ) -> ContextEstimate {
+        let estimate = crate::compaction::estimate_context_tokens(messages);
         let tokens = if compacted {
             messages
                 .iter()
@@ -13066,13 +13391,18 @@ impl AgentSession {
         } else {
             estimate.tokens
         };
-        if compacted || estimate.last_usage_index.is_none() {
-            (
-                tokens.saturating_add(self.request_prefix_tokens()),
-                estimate.media_bytes,
-            )
+        let counted_usage = !compacted && estimate.last_usage_index.is_some();
+        // senpi#3159: a figure no provider usage measured lacks the request prefix, which the
+        // request still carries; usage already includes it.
+        let tokens = if counted_usage {
+            tokens
         } else {
-            (tokens, estimate.media_bytes)
+            tokens.saturating_add(self.request_prefix_tokens())
+        };
+        ContextEstimate {
+            tokens,
+            media_bytes: estimate.media_bytes,
+            counted_usage,
         }
     }
 
@@ -13357,11 +13687,15 @@ impl AgentSession {
             outcome?;
             // senpi#8758: the turn ended in a provider error neither retry nor fallback handled. On a model no
             // chain governs, a usage limit there ends every later turn the same way, so it is reported before
-            // the run settles instead of staying a debug line.
-            if !self.state().user_aborted && !self.has_configured_fallback_chain() {
-                let tail = self
-                    .agent
-                    .with_last_message(|last| last.and_then(AgentMessage::as_assistant).cloned());
+            // the run settles instead of staying a debug line. A run whose fallback walk already reported an
+            // exhausted chain reports that, not this notice.
+            let report_unavailable = {
+                let mut state = self.state();
+                let exhausted = std::mem::replace(&mut state.run_fallback_exhausted, false);
+                !state.user_aborted && !exhausted
+            };
+            if report_unavailable && !self.has_configured_fallback_chain() {
+                let tail = self.last_runtime_assistant();
                 if let Some(message) = tail {
                     self.emit_fallback_unavailable(&message).await;
                 }
@@ -13828,12 +14162,14 @@ impl AgentSession {
                     request_shape_recover = true;
                 }
             }
+            // Reported whether or not a fallback hop then handled the turn: the route still does not serve the
+            // model (senpi#8557).
+            if crate::retry_fallback::model_config_error::is_model_config_failure(&message) {
+                self.report_model_config_error(&message);
+            }
             if !request_shape_recover
                 && !heap_future(|| self.retry_can_admit_provider(&message)).await
             {
-                if crate::retry_fallback::model_config_error::is_model_config_failure(&message) {
-                    self.report_model_config_error(&message);
-                }
                 if let Some(error) = message.error_message.clone()
                     && maho_ai::utils::overflow::is_cursor_quota_resource_exhausted(
                         &maho_ai::utils::overflow::CursorExhaustionProbe::from_message(&message),
@@ -14119,15 +14455,20 @@ impl AgentSession {
                     if crate::provider_failure::refuses_provider(&message) {
                         controller.note_refused_provider(&message.provider);
                     }
-                    switched = controller
-                        .try_fallback(
-                            reason,
-                            crate::retry_fallback::cooldown::SelectorFailure {
-                                error_message: Some(&error),
-                                retry_after_ms: hint.map(|hint| hint as f64),
-                            },
-                        )
-                        .await?;
+                    let failure = crate::retry_fallback::cooldown::SelectorFailure {
+                        error_message: Some(&error),
+                        retry_after_ms: hint.map(|hint| hint as f64),
+                    };
+                    // A model configuration failure's walk excludes every rung of the failing model (senpi#8557).
+                    switched = if crate::retry_fallback::model_config_error::is_model_config_failure(
+                        &message,
+                    ) {
+                        controller
+                            .try_fallback_model_config(reason, failure)
+                            .await?
+                    } else {
+                        controller.try_fallback(reason, failure).await?
+                    };
                     if switched
                         && tier_routed
                         && tier
@@ -15121,7 +15462,7 @@ impl AgentSession {
         let (budget, repairable) = self.model_budget_charged(
             &model,
             charge.live_context_tokens,
-            self.messages().is_empty(),
+            self.runtime_messages_are_empty(),
             kept,
         )?;
         let admission = if model.context_window > 0 && budget.shortfall_tokens > 0 && !repairable {
@@ -15269,7 +15610,7 @@ impl AgentSession {
                 let (post_hook_budget, post_hook_repairable) = self.model_budget_charged(
                     &model,
                     charge.live_context_tokens,
-                    self.messages().is_empty(),
+                    self.runtime_messages_are_empty(),
                     post_kept,
                 )?;
                 if allow_deferral && post_hook_budget.shortfall_tokens > 0 && post_hook_repairable {
@@ -16932,8 +17273,9 @@ impl AgentSession {
             ),
             None => branch_summarization::BRANCH_SUMMARY_PROMPT.to_owned(),
         };
-        let transcript =
-            utils::serialize_conversation(&crate::messages::convert_to_llm(&preparation.messages));
+        let transcript = utils::serialize_conversation(&crate::messages::convert_to_llm(
+            preparation.messages.to_vec(),
+        ));
         let prompt = format!("<conversation>\n{transcript}\n</conversation>\n\n{instructions}");
         let auth = self.get_summarization_request_auth(&model).await?;
         let AgentMessage::Llm(message) = make_user_message(&prompt, None, None) else {
@@ -19040,6 +19382,19 @@ impl AgentSession {
         self.agent.message_count()
     }
 
+    /// `messages().is_empty()` without copying the transcript. Hydration maps messages one to one,
+    /// so a non-empty agent transcript reads non-empty. An empty one reads empty unless it is
+    /// tokenized: a parked child's transcript is empty and `messages()` rebuilds it from the
+    /// session context, so that case still asks `messages()` itself.
+    // PERF-DIVERGENCE(senpi agent-session.ts _switchModel): upstream tests the live array's length;
+    // the port copied the transcript, hydrating every spilled string after the idle release.
+    fn runtime_messages_are_empty(&self) -> bool {
+        if self.agent.has_messages() {
+            return false;
+        }
+        !self.runtime_messages_tokenized.load(Ordering::SeqCst) || self.messages().is_empty()
+    }
+
     pub fn state_snapshot(&self) -> AgentState {
         // PERF-DIVERGENCE(senpi agent-session.ts): upstream reads the live array; the port used to deep-clone the whole transcript via runtime_messages() and discard it, so we only re-hydrate resident tokens when pending. The returned state is identical.
         if self.agent_run_active.load(Ordering::SeqCst) {
@@ -19316,29 +19671,40 @@ impl AgentSession {
     /// session rebuild) pass `after_run = false`: a rebuild may run inside a run.
     ///
     /// The copy is tokenized into a private staging store, and its strings reach the session's
-    /// store and blob directory under the session manager lock, only while the session that was
-    /// read is still the open one. Run on the blocking pool, the walk can overlap a dispose or a
-    /// session switch, which clear that store and remove its directory; writing into either
-    /// afterwards would leave another session's strings behind. Inline, the checks always pass.
+    /// store under the session manager lock, only while the session that was read is still the
+    /// open one. Run on the blocking pool, the walk can overlap a dispose or a session switch,
+    /// which clear that store and remove its directory; writing into either afterwards would leave
+    /// another session's strings behind. Inline, the checks always pass.
+    ///
+    /// Both spills write their blob files after the manager lock is released, under a
+    /// `SpillTicket` taken while it was held: a clear or a blob directory release since then (a
+    /// dispose, `/new`, `/resume`, a fork) makes the ticket stale and the spill writes nothing,
+    /// and one that comes in during the writes waits for them. Until its blob is written a string
+    /// stays resident, so a reader taking the manager lock meanwhile still resolves its token.
+    // PERF-DIVERGENCE(senpi agent-session.ts _emitAgentIdleAfterDeferredTurns): upstream parks,
+    // tokenizes and writes the blobs in one synchronous step; the port writes the blobs outside
+    // the session manager lock the UI reads every frame.
     fn prepare_idle_release(
         &self,
         start: &IdleReleaseStart,
         after_run: bool,
     ) -> Option<IdleRelease> {
-        let spilled = {
+        let (store, ticket) = {
             // The lock order of `park_idle_child_memory`: the park generation, then the manager.
             let generation = lock(&self.idle_park_generation);
             self.with_session_manager_mut(|manager| {
                 if !self.idle_release_open(manager, *generation, start, after_run) {
-                    return false;
+                    return None;
                 }
-                let _ = manager.park_idle_memory();
-                let store = manager.resident_store();
-                store.spill_resident();
-                store.stats().evicted_count > 0
+                let _ = manager.park_idle_memory_unspilled();
+                let store = manager.resident_store().clone();
+                let ticket = store.spill_ticket();
+                Some((store, ticket))
             })
-        };
-        if !spilled {
+        }?;
+        // A stale ticket means the session was disposed or switched: the inline release would have
+        // found that at its install check and released nothing.
+        if !store.spill_resident_with_ticket(&ticket) || store.stats().evicted_count == 0 {
             return None;
         }
         let (revision, snapshot) = self
@@ -19360,20 +19726,22 @@ impl AgentSession {
             hook();
         }
         // The same checks as the park: a run or park since then discards this copy at the commit,
-        // so its strings must not be spilled under the lock the UI reads.
-        let installed = {
+        // so its strings must not reach the session's store; the spill runs after the lock.
+        let ticket = {
             let generation = lock(&self.idle_park_generation);
             self.with_session_manager(|manager| {
-                let open = self.idle_release_open(manager, *generation, start, after_run);
-                if open {
-                    manager.resident_store().absorb(&staging);
-                    manager.resident_store().spill_resident();
+                if !self.idle_release_open(manager, *generation, start, after_run) {
+                    return None;
                 }
-                open
+                manager.resident_store().absorb(&staging);
+                Some(manager.resident_store().spill_ticket())
             })
-        };
+        }?;
+        // Stale only if a dispose or switch came in since the absorb; the tokenized copy is still
+        // returned then, as the inline release returned it after spilling under the lock.
+        let _ = store.spill_resident_with_ticket(&ticket);
         let fingerprint_after = message_fingerprint(messages.last());
-        installed.then_some(IdleRelease {
+        Some(IdleRelease {
             revision,
             messages,
             fingerprint_before,
@@ -22584,7 +22952,11 @@ impl AgentSession {
         }) {
             return Ok(());
         }
-        self.state().user_aborted = false;
+        {
+            let mut state = self.state();
+            state.user_aborted = false;
+            state.run_fallback_exhausted = false;
+        }
         self.restore_fallback_primary().await;
         let prior_compaction_generation = self.compaction_state().generation();
         self.revalidate_scheduled_continuation_admission()
@@ -22646,6 +23018,59 @@ impl AgentSession {
         self.with_session_manager(|manager| manager.latest_current_branch_entry_id(kind, role))
     }
 
+    /// `estimate_context_tokens(filter_context_excluded_messages(current_context().messages))`.
+    ///
+    /// The context is projected under the session manager lock without hydrating anything, and
+    /// after the lock is released only the messages the estimate reads text from are hydrated (see
+    /// `estimate_context_tokens_hydrating`). A path with a retained-message checkpoint, a token in a
+    /// field that picks the counted messages or the usage, or a string the store no longer holds
+    /// takes the full build.
+    // PERF-DIVERGENCE(senpi agent-session.ts): continuation admission used to materialize every
+    // context message (reading spilled blobs) under the session manager lock and serialize-estimate
+    // all of them, freezing the footer that takes the same lock every frame.
+    fn current_context_estimate(&self) -> crate::compaction::ContextUsageEstimate {
+        let (messages, store) = self.with_session_manager(|manager| {
+            (
+                manager.current_context_messages_unmaterialized(),
+                manager.resident_store().clone(),
+            )
+        });
+        let hydrated = messages.and_then(|messages| {
+            estimate_context_tokens_hydrating(
+                crate::messages::filter_context_excluded_messages(messages),
+                &store,
+            )
+        });
+        if let Some(estimate) = hydrated {
+            return estimate;
+        }
+        let messages = self.with_session_manager(|manager| manager.current_context().messages);
+        crate::compaction::estimate_context_tokens(
+            &crate::messages::filter_context_excluded_messages(messages),
+        )
+    }
+
+    /// The current branch has a compaction and no assistant usage after the newest one:
+    /// `get_last_assistant_usage(&branch[boundary + 1..]).is_none()` for the last compaction at
+    /// `boundary` of `current_branch()`, materializing the branch only from that compaction on.
+    fn no_assistant_usage_after_latest_compaction(&self) -> bool {
+        if self
+            .latest_current_branch_entry_id("compaction", None)
+            .is_none()
+        {
+            return false;
+        }
+        self.with_session_manager(|manager| {
+            let (_, tail) =
+                manager.current_branch_tail(0, &mut |entry: &Value| entry["type"] == "compaction");
+            let Some(boundary) = tail.iter().rposition(|entry| entry["type"] == "compaction")
+            else {
+                return false;
+            };
+            crate::compaction::get_last_assistant_usage(&tail[boundary + 1..]).is_none()
+        })
+    }
+
     async fn revalidate_continuation_admission(&self, proactive: bool) -> Result<(), String> {
         let model = self.model();
         let latest_assistant_entry =
@@ -22672,27 +23097,19 @@ impl AgentSession {
         if !resolved.enabled || self.is_compaction_delegated() {
             return Ok(());
         }
-        let messages = self.with_session_manager(|manager| manager.current_context().messages);
-        let messages = crate::messages::filter_context_excluded_messages(messages);
-        let estimate = crate::compaction::estimate_context_tokens(&messages);
-        let stale_usage = proactive
-            && self.with_session_manager(|manager| {
-                let branch = manager.current_branch();
-                let Some(boundary) = branch
-                    .iter()
-                    .rposition(|entry| entry["type"] == "compaction")
-                else {
-                    return false;
-                };
-                crate::compaction::get_last_assistant_usage(&branch[boundary + 1..]).is_none()
-            });
-        let mut tokens = if stale_usage {
-            messages
+        let stale_usage = proactive && self.no_assistant_usage_after_latest_compaction();
+        let (estimate, mut tokens) = if stale_usage {
+            let messages = self.with_session_manager(|manager| manager.current_context().messages);
+            let messages = crate::messages::filter_context_excluded_messages(messages);
+            let estimate = crate::compaction::estimate_context_tokens(&messages);
+            let tokens: u64 = messages
                 .iter()
                 .map(crate::compaction::estimate_tokens)
-                .sum()
+                .sum();
+            (estimate, tokens)
         } else {
-            estimate.tokens
+            let estimate = self.current_context_estimate();
+            (estimate, estimate.tokens)
         };
         // senpi#3159: a figure no provider usage measured lacks the request prefix, which the
         // continuation's request still carries; usage already includes it.
@@ -22774,6 +23191,8 @@ impl AgentSession {
             return;
         }
         self.agent_run_active.store(false, Ordering::SeqCst);
+        // senpi `_takeRunFallbackExhaustion`: the run's fallback-exhausted report belongs to that run only.
+        self.state().run_fallback_exhausted = false;
         let generation = self.user_abort_generation.load(Ordering::SeqCst);
         let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
         let epoch = self.settlement_epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -24729,7 +25148,11 @@ impl AgentSession {
             }
             return Ok(false);
         }
-        self.state().user_aborted = false;
+        {
+            let mut state = self.state();
+            state.user_aborted = false;
+            state.run_fallback_exhausted = false;
+        }
         let mut messages = held_messages;
         if released_by_peer {
             messages.extend(self.engine_turn_input_messages());
@@ -25013,6 +25436,15 @@ impl AgentSession {
             self.refresh_lifecycle();
         }
         self.log_session_event(&event);
+        // senpi `_emit` (senpi#8758): a spent fallback walk marks the run exhausted, so the turn-end report
+        // does not also name the model unavailable.
+        if matches!(
+            event,
+            AgentSessionEvent::RetryFallbackExhausted { .. }
+                | AgentSessionEvent::RetryFallbackUnavailable { .. }
+        ) {
+            self.state().run_fallback_exhausted = true;
+        }
         // PERF-DIVERGENCE(senpi agent-session.ts): upstream iterates its listener array; the port cloned the whole listener Vec per event, so we snapshot one copy-on-write Arc instead. Snapshot-at-emit semantics are unchanged.
         let listeners = Arc::clone(&lock(&self.event_listeners));
         for (_, listener) in listeners.iter() {
@@ -26785,55 +27217,7 @@ impl AgentSession {
     /// The branch has a compaction and no usable assistant usage after it, so every runtime
     /// message is estimated rather than trusting a usage from before the compaction.
     fn compacted_without_post_compaction_usage(&self) -> bool {
-        // Id-only walk first: only a compacted branch needs entries, and only from its latest
-        // compaction to the leaf; materializing the whole branch rehydrated every spilled tool result.
-        let compacted = self
-            .latest_current_branch_entry_id("compaction", None)
-            .is_some();
-        let branch = if compacted {
-            self.with_session_manager(|manager| {
-                manager
-                    .current_branch_tail(0, &mut |entry: &Value| {
-                        entry.get("type").and_then(Value::as_str) == Some("compaction")
-                    })
-                    .1
-            })
-        } else {
-            Vec::new()
-        };
-        if let Some(latest) = crate::session_manager::get_latest_compaction_entry(&branch) {
-            let compaction_index = branch
-                .iter()
-                .rposition(|entry| entry == &latest)
-                .unwrap_or(0);
-            let has_post_compaction_usage =
-                branch[compaction_index + 1..].iter().rev().any(|entry| {
-                    entry.get("type").and_then(Value::as_str) == Some("message")
-                        && entry
-                            .get("message")
-                            .and_then(|message| message.get("role"))
-                            .and_then(Value::as_str)
-                            == Some("assistant")
-                        && entry
-                            .get("message")
-                            .and_then(|message| {
-                                serde_json::from_value::<maho_ai::types::AssistantMessage>(
-                                    message.clone(),
-                                )
-                                .ok()
-                            })
-                            .is_some_and(|assistant| {
-                                !matches!(
-                                    assistant.stop_reason,
-                                    maho_ai::types::StopReason::Aborted
-                                        | maho_ai::types::StopReason::Error
-                                ) && crate::compaction::calculate_context_tokens(&assistant.usage)
-                                    > 0
-                            })
-                });
-            return !has_post_compaction_usage;
-        }
-        false
+        self.with_session_manager(branch_compacted_without_post_compaction_usage)
     }
 
     /// `runtime_messages()` as the JSON messages the compaction estimators read.
@@ -26846,48 +27230,79 @@ impl AgentSession {
         crate::messages::filter_context_excluded_messages(messages)
     }
 
-    /// `estimate_context_tokens(runtime_context_values()).tokens`, read in place.
+    /// `estimate_context_tokens(runtime_context_values()).tokens`, read in place where it can be.
+    fn estimate_runtime_context_tokens(&self) -> u64 {
+        self.runtime_context_estimate_in_place(false).map_or_else(
+            || crate::compaction::estimate_context_tokens(&self.runtime_context_values()).tokens,
+            |estimate| estimate.tokens,
+        )
+    }
+
+    /// `estimate_context_tokens(runtime_context_values())` read in place: its tokens, and its media
+    /// bytes when `with_media` (zero otherwise).
     ///
     /// The estimate only needs roles, stop reasons, tool-call ids and the newest counted assistant
     /// usage, all read from the typed transcript under the agent lock; only the counted messages
     /// after that usage are copied and serialized, hydrating their resident tokens first exactly as
     /// `runtime_messages()` does. Resident tokens are content hashes, so equal tool-call ids stay
-    /// equal whether or not they are tokenized. The two shapes of `runtime_messages()` that rebuild
-    /// or re-inline the transcript (a tokenized run, a parked child) keep the full path.
+    /// equal whether or not they are tokenized. Media bytes are the image payloads of the typed
+    /// blocks; on a tokenized transcript only the messages with an image are copied and hydrated.
+    /// `None` for the two shapes of `runtime_messages()` that rebuild or re-inline the transcript
+    /// (a tokenized run, a parked child).
     // PERF-DIVERGENCE(senpi agent-session.ts getContextUsage): upstream walks the live message array;
     // the port used to copy, hydrate and serialize the whole transcript on every cache miss, i.e.
     // after every message on the footer path. It now serializes only the trailing messages.
-    fn estimate_runtime_context_tokens(&self) -> u64 {
+    fn runtime_context_estimate_in_place(&self, with_media: bool) -> Option<ContextEstimate> {
         // The flag is read under the lock it changes under, so it describes the messages read.
         let tail = self.agent.with_messages(|messages| {
             let tokenized = self.runtime_messages_tokenized.load(Ordering::SeqCst);
             let rebuilt =
                 tokenized && (messages.is_empty() || self.agent_run_active.load(Ordering::SeqCst));
-            (!rebuilt).then(|| (tokenized, context_token_tail(messages)))
-        });
-        let Some((tokenized, tail)) = tail else {
-            return crate::compaction::estimate_context_tokens(&self.runtime_context_values())
-                .tokens;
-        };
+            if rebuilt {
+                return None;
+            }
+            let tail = context_token_tail(messages);
+            Some(if !with_media {
+                (tokenized, tail, 0, Vec::new())
+            } else if tokenized {
+                let imaged = messages
+                    .iter()
+                    .filter(|message| agent_message_carries_image(message))
+                    .cloned()
+                    .collect();
+                (tokenized, tail, 0, imaged)
+            } else {
+                let media_bytes: usize = messages.iter().map(agent_message_media_bytes).sum();
+                (tokenized, tail, media_bytes, Vec::new())
+            })
+        })?;
+        let (tokenized, tail, resident_media_bytes, imaged) = tail;
         let store = tokenized
             .then(|| self.with_session_manager(|manager| manager.resident_store().clone()));
+        let hydrate = |message: AgentMessage| match &store {
+            Some(store) => materialize_resident_message(store, message),
+            None => message,
+        };
+        let counted_usage = tail.last_usage_index.is_some();
         let values: Vec<Value> = tail
             .trailing
             .into_iter()
-            .filter_map(|message| {
-                let message = match &store {
-                    Some(store) => materialize_resident_message(store, message),
-                    None => message,
-                };
-                serde_json::to_value(&message).ok()
-            })
+            .filter_map(|message| serde_json::to_value(hydrate(message)).ok())
             .collect();
         // The same whole-context filter as `runtime_context_values()`.
         let trailing_tokens: u64 = crate::messages::filter_context_excluded_messages(values)
             .iter()
             .map(crate::compaction::estimate_tokens)
             .sum();
-        tail.usage_tokens + trailing_tokens
+        let hydrated_media_bytes: usize = imaged
+            .into_iter()
+            .map(|message| agent_message_media_bytes(&hydrate(message)))
+            .sum();
+        Some(ContextEstimate {
+            tokens: tail.usage_tokens + trailing_tokens,
+            media_bytes: resident_media_bytes + hydrated_media_bytes,
+            counted_usage,
+        })
     }
 
     /// Export the current branch to a linear JSONL session file; returns the path written.
@@ -28706,6 +29121,105 @@ impl Drop for CompactionHandoffWindow {
     fn drop(&mut self) {
         self.0.state().compaction_handoff_pending = false;
     }
+}
+
+/// Whether a branch entry is an assistant message carrying usable usage: it deserializes as an
+/// `AssistantMessage` whose stop reason is neither aborted nor error and whose context tokens are
+/// above zero.
+fn is_usable_usage_assistant_entry(entry: &Value) -> bool {
+    entry.get("type").and_then(Value::as_str) == Some("message")
+        && entry
+            .get("message")
+            .and_then(|message| message.get("role"))
+            .and_then(Value::as_str)
+            == Some("assistant")
+        && entry
+            .get("message")
+            .and_then(|message| serde_json::from_value::<AssistantMessage>(message.clone()).ok())
+            .is_some_and(|assistant| {
+                !matches!(
+                    assistant.stop_reason,
+                    StopReason::Aborted | StopReason::Error
+                ) && crate::compaction::calculate_context_tokens(&assistant.usage) > 0
+            })
+}
+
+/// A necessary condition for `is_usable_usage_assistant_entry`, read from the resident entry
+/// without copying it: the same type, role, stop reason and usage tests on the `stopReason` and
+/// `usage` fields alone. A full `AssistantMessage` parse succeeds only when both required fields
+/// parse on their own, and neither holds a string the resident store externalizes (usage is all
+/// numbers and booleans; a stop reason long enough to be a token is no `StopReason` either way).
+fn may_be_usable_usage_assistant_entry(entry: &Value) -> bool {
+    let Some(message) = entry.get("message") else {
+        return false;
+    };
+    entry.get("type").and_then(Value::as_str) == Some("message")
+        && message.get("role").and_then(Value::as_str) == Some("assistant")
+        && message
+            .get("stopReason")
+            .and_then(|reason| <StopReason as serde::Deserialize>::deserialize(reason).ok())
+            .is_some_and(|reason| !matches!(reason, StopReason::Aborted | StopReason::Error))
+        && message
+            .get("usage")
+            .and_then(|usage| {
+                <maho_ai::types::Usage as serde::Deserialize>::deserialize(usage).ok()
+            })
+            .is_some_and(|usage| crate::compaction::calculate_context_tokens(&usage) > 0)
+}
+
+/// The current branch has a compaction and no usable assistant usage after its latest one, so
+/// every runtime message is estimated rather than trusting a usage from before the compaction.
+///
+/// Walks from the leaf by reference and stops at the first entry that decides: the latest
+/// compaction (true) or an assistant passing `is_usable_usage_assistant_entry` (false); only an
+/// assistant whose resident `stopReason` and `usage` already pass is materialized, to run the full
+/// check. A leaf the mirror does not index takes the materialized branch tail.
+// PERF-DIVERGENCE(senpi agent-session.ts getContextUsage): upstream filters its in-memory branch;
+// the port used to materialize and rehydrate every entry since the latest compaction under the
+// session manager lock on each footer cache miss, then clone each assistant message to parse it.
+fn branch_compacted_without_post_compaction_usage(manager: &SessionManager) -> bool {
+    let mut compacted_without_usage = false;
+    let walked = manager.walk_current_branch_from_leaf(&mut |entry| {
+        if entry.get("type").and_then(Value::as_str) == Some("compaction") {
+            compacted_without_usage = true;
+            return true;
+        }
+        may_be_usable_usage_assistant_entry(entry)
+            && is_usable_usage_assistant_entry(&manager.materialize_branch_entry(entry))
+    });
+    if walked {
+        return compacted_without_usage;
+    }
+    branch_compacted_without_post_compaction_usage_materialized(manager)
+}
+
+/// `branch_compacted_without_post_compaction_usage` over the materialized tail of `current_branch()`
+/// from its latest compaction to the leaf.
+fn branch_compacted_without_post_compaction_usage_materialized(manager: &SessionManager) -> bool {
+    // Id-only walk first: only a compacted branch needs entries, and only from its latest
+    // compaction to the leaf.
+    if manager
+        .latest_current_branch_entry_id("compaction", None)
+        .is_none()
+    {
+        return false;
+    }
+    let branch = manager
+        .current_branch_tail(0, &mut |entry: &Value| {
+            entry.get("type").and_then(Value::as_str) == Some("compaction")
+        })
+        .1;
+    if let Some(latest) = crate::session_manager::get_latest_compaction_entry(&branch) {
+        let compaction_index = branch
+            .iter()
+            .rposition(|entry| entry == &latest)
+            .unwrap_or(0);
+        return !branch[compaction_index + 1..]
+            .iter()
+            .rev()
+            .any(is_usable_usage_assistant_entry);
+    }
+    false
 }
 
 #[cfg(test)]

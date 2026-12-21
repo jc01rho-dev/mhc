@@ -1043,6 +1043,12 @@ mod tests {
         let ok = json!({"modelFallback":true,"fallbackChains":{"a":["b"]}});
         assert_eq!(retry_fallback_error(Some(&ok)), None);
         assert_eq!(retry_fallback_error(None), None);
+        for good in [
+            json!({"modelFallback":true,"fallbackChains":{"a":["b"]},"modelConfigFallback":true}),
+            json!({"modelFallback":true,"fallbackChains":{},"modelConfigFallback":false}),
+        ] {
+            assert_eq!(retry_fallback_error(Some(&good)), None, "{good}");
+        }
         for bad in [
             json!(null),
             json!([]),
@@ -1050,6 +1056,7 @@ mod tests {
             json!({"modelFallback":true,"fallbackChains":[]}),
             json!({"modelFallback":true,"fallbackChains":{"a":[" "]}}),
             json!({"modelFallback":true,"fallbackChains":{" ":["a"]}}),
+            json!({"modelFallback":true,"fallbackChains":{},"modelConfigFallback":"yes"}),
         ] {
             assert!(retry_fallback_error(Some(&bad)).is_some(), "{bad}");
         }
