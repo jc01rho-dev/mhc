@@ -3913,25 +3913,29 @@ impl SessionExtensionActions {
         person: bool,
     ) -> Result<(), maho_ext_api::ExtensionFailure> {
         let session = self.session()?;
-        let deferred_session = session.clone();
-        let deferred_content = content.clone();
-        let deferred_options = options.clone();
         let deferred_generation = session.monitor_generation.load(Ordering::SeqCst);
         let deferred_abort_generation = session.user_abort_generation.load(Ordering::SeqCst);
-        let spawner = session.clone();
-        if lock(&session.settled_delivery).defer_trigger_turn(move |claim| {
-            let guard = deferred_session.work_barrier.begin();
-            spawner.spawn_session_task(async move {
-                if deferred_session.state().disposed || deferred_session.monitor_generation.load(Ordering::SeqCst) != deferred_generation
-                    || deferred_session.user_abort_generation.load(Ordering::SeqCst) != deferred_abort_generation {
-                    claim.resolve(crate::agent_settled_delivery::DeferredTurnDisposition::FinishedWithoutStart);
-                    return;
-                }
-                claim.resolve(crate::agent_settled_delivery::DeferredTurnDisposition::Delegated);
-                if let Err(error) = SessionExtensionActions(Arc::downgrade(&deferred_session.inner)).send_user_message_with(deferred_content, deferred_options, person) { deferred_session.emit(AgentSessionEvent::ContinuationError { error_message: error.message }); }
-                drop(guard);
-            });
-        }) { return Ok(()); }
+        if person {
+            lock(&session.settled_delivery).yield_observers();
+        } else {
+            let deferred_session = session.clone();
+            let deferred_content = content.clone();
+            let deferred_options = options.clone();
+            let spawner = session.clone();
+            if lock(&session.settled_delivery).defer_trigger_turn(move |claim| {
+                let guard = deferred_session.work_barrier.begin();
+                spawner.spawn_session_task(async move {
+                    if deferred_session.state().disposed || deferred_session.monitor_generation.load(Ordering::SeqCst) != deferred_generation
+                        || deferred_session.user_abort_generation.load(Ordering::SeqCst) != deferred_abort_generation {
+                        claim.resolve(crate::agent_settled_delivery::DeferredTurnDisposition::FinishedWithoutStart);
+                        return;
+                    }
+                    claim.resolve(crate::agent_settled_delivery::DeferredTurnDisposition::Delegated);
+                    if let Err(error) = SessionExtensionActions(Arc::downgrade(&deferred_session.inner)).send_user_message_with(deferred_content, deferred_options, person) { deferred_session.emit(AgentSessionEvent::ContinuationError { error_message: error.message }); }
+                    drop(guard);
+                });
+            }) { return Ok(()); }
+        }
         let readiness = lock(&session.binding_readiness).as_ref().map(|pending| {
             let (ready, receiver) = tokio::sync::oneshot::channel();
             lock(pending).push(receiver);
@@ -22850,7 +22854,12 @@ impl AgentSession {
         let generation = self.user_abort_generation.load(Ordering::SeqCst);
         let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
         let epoch = self.settlement_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        let window = lock(&self.settled_delivery).begin_window(generation);
+        let (window, mut yield_receiver) = {
+            let mut delivery = lock(&self.settled_delivery);
+            let window = delivery.begin_window(generation);
+            let receiver = delivery.yield_receiver(window).expect("settled window");
+            (window, receiver)
+        };
         let (completion, receiver) = tokio::sync::watch::channel(false);
         let active = Arc::clone(&self.settled_observer_windows);
         active.fetch_add(1, Ordering::SeqCst);
@@ -22866,24 +22875,63 @@ impl AgentSession {
         self.settling_with_background_work
             .store(self.state().wake_sources.has_active(), Ordering::SeqCst);
         let settling = SettlingBackgroundWorkGuard(&self.settling_with_background_work);
-        let batch = SETTLED_OBSERVER_COMPLETION
-            .scope(receiver, async {
-                self.emit(AgentSessionEvent::AgentSettled);
-                self.dispatch_extension_event(maho_ext_api::ExtensionEvent::AgentSettled)
-                    .await;
-                // senpi emits agent_settled first, then delivers a late User join as session_abort. The take
-                // and the boundary close happen atomically so a join arriving after this point is not
-                // swallowed (source cleared -> normal abort path) and the captured join is delivered once.
-                let late_user_abort = self.state().abort_provenance.take_late_join_and_close();
-                if late_user_abort {
-                    self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort)
-                        .await;
-                    self.emit(AgentSessionEvent::SessionAbort);
+        self.emit(AgentSessionEvent::AgentSettled);
+        let runner = self
+            .extension_runner_for(maho_ext_api::EventKind::AgentSettled)
+            .await
+            .map(|mut runner| {
+                runner.set_settled_window(window);
+                runner
+            });
+        let release_runner = runner.clone();
+        let handler_session = self.clone();
+        let mut handlers = Box::pin(SETTLED_OBSERVER_COMPLETION.scope(receiver, async move {
+            if let Some(mut runner) = runner {
+                if let Err(error) =
+                    Box::pin(runner.emit(maho_ext_api::ExtensionEvent::AgentSettled)).await
+                {
+                    handler_session.emit(AgentSessionEvent::ContinuationError {
+                        error_message: error.to_string(),
+                    });
                 }
-                lock(&self.settled_delivery)
-                    .finish_window(window, self.user_abort_generation.load(Ordering::SeqCst))
-            })
-            .await;
+            }
+        }));
+        let yielded = async move {
+            if yield_receiver.wait_for(|yielded| *yielded).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(yielded);
+        let did_yield = tokio::select! {
+            biased;
+            () = &mut handlers => false,
+            () = &mut yielded => true,
+        };
+        if did_yield {
+            if let Some(runner) = release_runner {
+                runner.yield_settled_handlers(window);
+            }
+            let task = tokio::spawn(handlers);
+            let reporter = self.clone();
+            self.spawn_session_task(async move {
+                if let Err(error) = task.await {
+                    reporter.emit(AgentSessionEvent::ContinuationError {
+                        error_message: format!("agent_settled handlers failed: {error}"),
+                    });
+                }
+            });
+        }
+        // senpi emits agent_settled first, then delivers a late User join as session_abort. The take
+        // and the boundary close happen atomically so a join arriving after this point is not
+        // swallowed (source cleared -> normal abort path) and the captured join is delivered once.
+        let late_user_abort = self.state().abort_provenance.take_late_join_and_close();
+        if late_user_abort {
+            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort)
+                .await;
+            self.emit(AgentSessionEvent::SessionAbort);
+        }
+        let batch = lock(&self.settled_delivery)
+            .finish_window(window, self.user_abort_generation.load(Ordering::SeqCst));
         drop(settling);
         drop(observer_window);
         for action in batch.actions {

@@ -72,6 +72,7 @@ pub struct ExtensionHandlerStall {
 pub enum HandlerStopVerdict {
     TimedOut,
     Released,
+    Yielded,
 }
 
 pub enum BudgetedHandlerOutcome<T> {
@@ -88,7 +89,9 @@ pub type HandlerTurnScope = Arc<dyn Fn() -> u64 + Send + Sync>;
 struct HeldWait {
     id: u64,
     scope: u64,
-    release: tokio::sync::oneshot::Sender<()>,
+    event: String,
+    window: Option<u64>,
+    release: tokio::sync::oneshot::Sender<HandlerStopVerdict>,
 }
 
 /// Waits on running handlers, tagged with the turn that owns them so a deadline releases only its own turn's waits.
@@ -115,7 +118,15 @@ impl Drop for HeldWaitGuard<'_> {
 }
 
 impl HeldHandlerWaits {
-    pub fn hold(&self, scope: u64) -> (HeldWaitGuard<'_>, tokio::sync::oneshot::Receiver<()>) {
+    pub fn hold(
+        &self,
+        scope: u64,
+        event: &str,
+        window: Option<u64>,
+    ) -> (
+        HeldWaitGuard<'_>,
+        tokio::sync::oneshot::Receiver<HandlerStopVerdict>,
+    ) {
         let (release, released) = tokio::sync::oneshot::channel();
         let id = {
             let mut next = self
@@ -128,25 +139,48 @@ impl HeldHandlerWaits {
         self.waits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(HeldWait { id, scope, release });
+            .push(HeldWait {
+                id,
+                scope,
+                event: event.to_owned(),
+                window,
+                release,
+            });
         (HeldWaitGuard { waits: self, id }, released)
     }
 
     /// Releases every wait held by `scope`, in hold order; returns how many were released.
     pub fn release(&self, scope: u64) -> usize {
+        self.release_with(Some(scope), None, HandlerStopVerdict::Released)
+    }
+
+    pub fn yield_settled(&self, window: u64) -> usize {
+        self.release_with(None, Some(window), HandlerStopVerdict::Yielded)
+    }
+
+    fn release_with(
+        &self,
+        scope: Option<u64>,
+        settled_window: Option<u64>,
+        reason: HandlerStopVerdict,
+    ) -> usize {
         let owned = {
             let mut waits = self
                 .waits
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (owned, kept): (Vec<_>, Vec<_>) =
-                waits.drain(..).partition(|wait| wait.scope == scope);
+            let (owned, kept): (Vec<_>, Vec<_>) = waits.drain(..).partition(|wait| {
+                scope.is_none_or(|scope| wait.scope == scope)
+                    && settled_window.is_none_or(|window| {
+                        wait.event == "agent_settled" && wait.window == Some(window)
+                    })
+            });
             *waits = kept;
             owned
         };
         let count = owned.len();
         for wait in owned {
-            let _receiver_gone = wait.release.send(());
+            let _receiver_gone = wait.release.send(reason);
         }
         count
     }
@@ -158,7 +192,7 @@ pub async fn run_budgeted_handler<T>(
     extension_path: &str,
     event: &str,
     budget: ExtensionHandlerBudget,
-    held: Option<(&HeldHandlerWaits, u64)>,
+    held: Option<(&HeldHandlerWaits, u64, Option<u64>)>,
     on_stall: Option<&HandlerStallListener>,
     handler: impl Future<Output = T>,
 ) -> BudgetedHandlerOutcome<T> {
@@ -179,8 +213,8 @@ pub async fn run_budgeted_handler<T>(
         }
     };
     let (_guard, released) = match held {
-        Some((waits, scope)) => {
-            let (guard, released) = waits.hold(scope);
+        Some((waits, scope, window)) => {
+            let (guard, released) = waits.hold(scope, event, window);
             (Some(guard), Some(released))
         }
         None => (None, None),
@@ -188,12 +222,11 @@ pub async fn run_budgeted_handler<T>(
     let released = async move {
         match released {
             // A dropped sender (the waits were cleared) is not a release.
-            Some(released) => {
-                if released.await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            }
-            None => std::future::pending::<()>().await,
+            Some(released) => match released.await {
+                Ok(reason) => reason,
+                Err(_) => std::future::pending::<HandlerStopVerdict>().await,
+            },
+            None => std::future::pending::<HandlerStopVerdict>().await,
         }
     };
     tokio::pin!(handler);
@@ -207,9 +240,9 @@ pub async fn run_budgeted_handler<T>(
         tokio::select! {
             biased;
             value = &mut handler => return BudgetedHandlerOutcome::Settled(value),
-            () = &mut released => {
+            reason = &mut released => {
                 stall(ExtensionHandlerStallStage::Released);
-                return BudgetedHandlerOutcome::Stopped(HandlerStopVerdict::Released);
+                return BudgetedHandlerOutcome::Stopped(reason);
             }
             () = &mut cap, if budget.timeout_ms > 0 => {
                 stall(ExtensionHandlerStallStage::Timeout);
@@ -231,6 +264,7 @@ pub fn stopped_handler_error(
     match verdict {
         HandlerStopVerdict::TimedOut => format!("handler timed out after {}ms", budget.timeout_ms),
         HandlerStopVerdict::Released => "handler released by the turn deadline".into(),
+        HandlerStopVerdict::Yielded => "handler yielded to a person's input".into(),
     }
 }
 
@@ -241,9 +275,9 @@ mod tests {
     #[test]
     fn releases_only_the_waits_of_the_given_turn() {
         let waits = HeldHandlerWaits::default();
-        let (_a, mut turn_1_a) = waits.hold(1);
-        let (_b, mut turn_2) = waits.hold(2);
-        let (_c, mut turn_1_b) = waits.hold(1);
+        let (_a, mut turn_1_a) = waits.hold(1, "turn_end", None);
+        let (_b, mut turn_2) = waits.hold(2, "turn_end", None);
+        let (_c, mut turn_1_b) = waits.hold(1, "turn_end", None);
 
         assert_eq!(waits.release(1), 2);
         assert!(turn_1_a.try_recv().is_ok());
@@ -256,9 +290,21 @@ mod tests {
     #[test]
     fn a_settled_wait_is_no_longer_held() {
         let waits = HeldHandlerWaits::default();
-        let (guard, _released) = waits.hold(1);
+        let (guard, _released) = waits.hold(1, "turn_end", None);
         drop(guard);
         assert_eq!(waits.release(1), 0);
+    }
+
+    #[test]
+    fn yielding_releases_only_settled_observers_in_the_matching_scope() {
+        let waits = HeldHandlerWaits::default();
+        let (_settled, mut settled) = waits.hold(7, "agent_settled", Some(1));
+        let (_turn, mut turn) = waits.hold(7, "turn_end", None);
+        let (_other, mut other) = waits.hold(7, "agent_settled", Some(2));
+        assert_eq!(waits.yield_settled(1), 1);
+        assert_eq!(settled.try_recv(), Ok(HandlerStopVerdict::Yielded));
+        assert!(turn.try_recv().is_err());
+        assert!(other.try_recv().is_err());
     }
 
     #[tokio::test(start_paused = true)]
@@ -301,7 +347,7 @@ mod tests {
             "ext",
             "turn_end",
             ExtensionHandlerBudget::UNBOUNDED,
-            Some((&waits, 7)),
+            Some((&waits, 7, None)),
             None,
             std::future::pending::<()>(),
         );

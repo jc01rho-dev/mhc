@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeferredTurnDisposition {
@@ -72,6 +72,7 @@ pub struct AgentSettledDelivery {
     turn_claims: Vec<Arc<DeferredTurnClaim>>,
     next_window: u64,
     current_window: Option<u64>,
+    yield_signal: Option<watch::Sender<bool>>,
 }
 
 impl AgentSettledDelivery {
@@ -93,10 +94,24 @@ impl AgentSettledDelivery {
         self.next_window = self.next_window.wrapping_add(1);
         let window = self.next_window;
         self.current_window = Some(window);
+        self.yield_signal = Some(watch::channel(false).0);
         self.generation = Some(user_abort_generation);
         self.actions.clear();
         self.turn_claims.clear();
         window
+    }
+
+    pub fn yield_receiver(&self, window: u64) -> Option<watch::Receiver<bool>> {
+        if self.current_window != Some(window) {
+            return None;
+        }
+        self.yield_signal.as_ref().map(watch::Sender::subscribe)
+    }
+
+    pub fn yield_observers(&self) {
+        if let Some(signal) = &self.yield_signal {
+            signal.send_replace(true);
+        }
     }
 
     pub fn defer(&mut self, action: DeferredAgentSettledAction) -> bool {
@@ -148,6 +163,7 @@ impl AgentSettledDelivery {
         };
         self.generation = None;
         self.current_window = None;
+        self.yield_signal = None;
         self.actions.clear();
         self.turn_claims.clear();
         batch
@@ -159,6 +175,7 @@ impl AgentSettledDelivery {
         }
         self.generation = None;
         self.current_window = None;
+        self.yield_signal = None;
         self.actions.clear();
         self.turn_claims.clear();
     }
@@ -189,7 +206,12 @@ mod tests {
     fn an_older_window_cannot_finish_or_cancel_a_newer_window() {
         let mut delivery = AgentSettledDelivery::new();
         let first = delivery.begin_window(1);
+        let first_yield = delivery.yield_receiver(first).expect("first yield");
         let second = delivery.begin_window(1);
+        let second_yield = delivery.yield_receiver(second).expect("second yield");
+        delivery.yield_observers();
+        assert!(!*first_yield.borrow());
+        assert!(*second_yield.borrow());
         assert!(delivery.defer(Box::new(|| {})));
         assert!(delivery.finish_window(first, 1).actions.is_empty());
         delivery.cancel_window(first);

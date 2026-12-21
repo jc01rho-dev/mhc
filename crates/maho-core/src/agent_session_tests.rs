@@ -9787,6 +9787,99 @@ async fn settled_notification_reaches_subscribers_before_a_held_extension_return
 }
 
 #[tokio::test]
+async fn person_answer_yields_a_held_settled_handler_and_keeps_later_observers() {
+    let session = retry_session(
+        vec![maho_ai::providers::faux::faux_assistant_message(
+            "answer handled",
+            Default::default(),
+        )],
+        0,
+    );
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (later_tx, later_rx) = tokio::sync::oneshot::channel();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let later_tx = Arc::new(Mutex::new(Some(later_tx)));
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:yielded-settled-observer>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::AgentSettled,
+        vec![
+            Arc::new(move |_, ctx| {
+                let entered = lock(&entered_tx).take();
+                Box::pin(async move {
+                    let completion = ctx.actions()?.agent_settled_delivery_done();
+                    if let Some(entered) = entered {
+                        entered.send(completion).map_err(|_| {
+                            maho_ext_api::ExtensionFailure::new("observer receiver closed")
+                        })?;
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(maho_ext_api::EventResult::None)
+                })
+            }),
+            Arc::new(move |_, _| {
+                if let Some(later) = lock(&later_tx).take() {
+                    later.send(()).expect("later observer receiver");
+                }
+                Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+            }),
+        ],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::Agent(AgentEvent::AgentStart))
+            && let Some(started) = lock(&started_tx).take()
+        {
+            started.send(()).expect("start receiver");
+        }
+    }));
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    let worker = session.clone();
+    let settlement = tokio::spawn(async move { worker.emit_agent_settled().await });
+    let completion = tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("bounded observer entry")
+        .expect("observer entry");
+
+    SessionExtensionActions(Arc::downgrade(&session.inner))
+        .send_user_message_with(
+            maho_ext_api::UserMessageContent::Text("answer".into()),
+            maho_ext_api::SendUserMessageOptions::default(),
+            true,
+        )
+        .expect("send person answer");
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), settlement)
+        .await
+        .expect("bounded settlement")
+        .expect("settlement task");
+    tokio::time::timeout(std::time::Duration::from_secs(5), completion)
+        .await
+        .expect("bounded completion")
+        .expect("completion signal");
+    tokio::time::timeout(std::time::Duration::from_secs(5), later_rx)
+        .await
+        .expect("bounded later observer")
+        .expect("later observer");
+    tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+        .await
+        .expect("bounded new turn")
+        .expect("new turn");
+}
+
+#[tokio::test]
 async fn user_abort_does_not_finish_an_active_settled_observer_window() {
     let session = test_session_with_stream_function(false);
     let (runner, mut gates) = held_settled_observers(&session, 1);
