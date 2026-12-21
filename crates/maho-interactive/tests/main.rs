@@ -3,6 +3,8 @@
 
 #[path = "binding_status.rs"]
 mod binding_status;
+#[path = "components32_assistant_incremental.rs"]
+mod components32_assistant_incremental;
 #[path = "components32_boundary.rs"]
 mod components32_boundary;
 #[path = "components32_callonly.rs"]

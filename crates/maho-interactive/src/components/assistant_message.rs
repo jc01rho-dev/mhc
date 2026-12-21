@@ -116,6 +116,48 @@ struct RenderCache {
     width: usize,
 }
 
+fn primitive_fields_match(
+    previous: &serde_json::Map<String, Value>,
+    next: &serde_json::Map<String, Value>,
+    skipped: &[&str],
+) -> bool {
+    let included = |key: &str| !skipped.contains(&key);
+    if previous.keys().filter(|key| included(key)).count()
+        != next.keys().filter(|key| included(key)).count()
+    {
+        return false;
+    }
+    previous.iter().all(|(key, value)| {
+        !included(key)
+            || (!matches!(value, Value::Array(_) | Value::Object(_))
+                && next.get(key) == Some(value))
+    })
+}
+
+fn render_inputs_match(previous: &Value, next: &Value) -> bool {
+    let (Some(previous), Some(next)) = (previous.as_object(), next.as_object()) else {
+        return false;
+    };
+    if !primitive_fields_match(previous, next, &["content", "usage"]) {
+        return false;
+    }
+    let (Some(previous_content), Some(next_content)) = (
+        previous.get("content").and_then(Value::as_array),
+        next.get("content").and_then(Value::as_array),
+    ) else {
+        return false;
+    };
+    previous_content.len() == next_content.len()
+        && previous_content
+            .iter()
+            .zip(next_content)
+            .all(|(left, right)| {
+                left.as_object()
+                    .zip(right.as_object())
+                    .is_some_and(|(left, right)| primitive_fields_match(left, right, &[]))
+            })
+}
+
 pub struct AssistantMessageComponent {
     render_cache: Option<RenderCache>,
     content: Container,
@@ -243,12 +285,16 @@ impl AssistantMessageComponent {
         let is_streaming = is_streaming.unwrap_or(self.is_streaming);
         let streaming_changed = self.is_streaming != is_streaming;
         self.is_streaming = is_streaming;
+        let unchanged = !streaming_changed
+            && self.last_message_signature.is_some()
+            && self.last_message.as_ref().is_some_and(|previous| {
+                render_inputs_match(previous, message) || previous == message
+            });
         self.last_message = Some(message.clone());
-        let message_signature = self.create_message_signature(message);
-        if !streaming_changed && self.last_message_signature.as_ref() == Some(&message_signature) {
+        if unchanged {
             return;
         }
-        self.last_message_signature = Some(message_signature);
+        self.last_message_signature = Some(self.create_message_signature(message));
         self.render_cache = None;
         if streaming_changed {
             self.render_descriptors.clear();
