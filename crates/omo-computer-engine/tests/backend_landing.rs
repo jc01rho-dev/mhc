@@ -3,6 +3,8 @@
 //! The fake scenario's own windows mark `placement: "unknown"`, so a background click only waits
 //! for cursor landing when the real platform enumerator reports `Placement::Current`.
 
+use std::sync::{Arc, Mutex};
+
 use omo_computer_backend_fake::{
     FakeBackend, FakeClock, FakeScenario, Persona, RecordingSink, StopPathScript,
 };
@@ -50,6 +52,7 @@ type WindowListFn = Box<dyn FnMut(&WindowFilter) -> BackendResult<WindowList> + 
 struct ListedBackend {
     fake: FakeBackend,
     list: WindowListFn,
+    sent_at: Arc<Mutex<Vec<u64>>>,
 }
 
 impl Backend for ListedBackend {
@@ -70,6 +73,10 @@ impl Backend for ListedBackend {
     }
 
     fn post_input(&mut self, input: &TaggedInput, route: Route) -> BackendResult<Delivered> {
+        self.sent_at
+            .lock()
+            .expect("sent_at lock")
+            .push(self.fake.clock().now_ms());
         self.fake.post_input(input, route)
     }
 
@@ -130,10 +137,17 @@ impl Backend for ListedBackend {
     }
 }
 
+struct SessionHarness {
+    _dir: tempfile::TempDir,
+    clock: FakeClock,
+    sent_at: Arc<Mutex<Vec<u64>>>,
+    session: Session,
+}
+
 fn open_session(
     persona: Persona,
     list: impl FnMut(&WindowFilter) -> BackendResult<WindowList> + Send + 'static,
-) -> (tempfile::TempDir, FakeClock, Session) {
+) -> SessionHarness {
     let dir = tempfile::tempdir().expect("tempdir");
     let roots = Roots {
         state: dir.path().to_owned(),
@@ -147,16 +161,23 @@ fn open_session(
     .with_persona(persona)
     .with_stop_path(StopPathScript::Live);
     let clock = fake.clock();
+    let sent_at = Arc::new(Mutex::new(Vec::new()));
     let backend = ListedBackend {
         fake,
         list: Box::new(list),
+        sent_at: Arc::clone(&sent_at),
     };
     let mut session = Session::for_roots(Box::new(backend), &roots);
     session
         .open(params(json!({ "reportMode": "object" })))
         .expect("open");
     session.stop_path_start(params(json!({})));
-    (dir, clock, session)
+    SessionHarness {
+        _dir: dir,
+        clock,
+        sent_at,
+        session,
+    }
 }
 
 struct StubMacOs {
@@ -253,17 +274,24 @@ fn macos_window_listing_drives_landing_wait_for_visible_and_skips_off_screen() {
     assert_eq!(listed.windows[0].placement, Placement::Current);
     assert_eq!(listed.windows[1].placement, Placement::Unknown);
 
-    let (_dir, clock, mut session) = open_session(Persona::Macos, move |filter| {
+    let mut visible = open_session(Persona::Macos, move |filter| {
         let mut os = make_os();
         macos_enumerate::list(&mut os, 9999, filter)
     });
-    session.capture_frame("101", true, None).expect("frame 101");
-    session
+    visible
+        .session
+        .capture_frame("101", true, None)
+        .expect("frame 101");
+    let before_first = visible.clock.now_ms();
+    visible
+        .session
         .click(click("101", 10, "first"))
         .expect("first click");
-    assert_eq!(clock.now_ms(), 167);
+    let first_sent = visible.sent_at.lock().expect("sent_at")[0];
+    assert_eq!(first_sent, before_first + 150);
     assert_eq!(
-        session
+        visible
+            .session
             .cursor_reports()
             .expect("feed")
             .latest()
@@ -271,24 +299,43 @@ fn macos_window_listing_drives_landing_wait_for_visible_and_skips_off_screen() {
             .placement,
         CursorPlacement::Aim(Point { x: 110.0, y: 130.0 })
     );
-    session
+    let before_second = visible.clock.now_ms();
+    let prev_events = visible.sent_at.lock().expect("sent_at").len();
+    visible
+        .session
         .click(click("101", 58, "glide"))
         .expect("second click");
-    assert_eq!(clock.now_ms(), 467);
+    let second_sent = visible.sent_at.lock().expect("sent_at")[prev_events];
+    assert_eq!(second_sent, before_second + 300);
+    assert_eq!(
+        visible
+            .session
+            .cursor_reports()
+            .expect("feed")
+            .latest()
+            .expect("report")
+            .placement,
+        CursorPlacement::Aim(Point { x: 158.0, y: 130.0 })
+    );
 
-    let (_dir2, clock2, mut session2) = open_session(Persona::Macos, move |filter| {
+    let mut hidden = open_session(Persona::Macos, move |filter| {
         let mut os = make_os();
         macos_enumerate::list(&mut os, 9999, filter)
     });
-    session2
+    hidden
+        .session
         .capture_frame("102", true, None)
         .expect("frame 102");
-    session2
+    let before_hidden = hidden.clock.now_ms();
+    hidden
+        .session
         .click(click("102", 58, "offscreen"))
         .expect("off-screen click");
-    assert_eq!(clock2.now_ms(), 17);
+    let hidden_sent = hidden.sent_at.lock().expect("sent_at")[0];
+    assert_eq!(hidden_sent, before_hidden);
     assert_eq!(
-        session2
+        hidden
+            .session
             .cursor_reports()
             .expect("feed")
             .latest()
@@ -378,16 +425,23 @@ fn x11_window_listing_drives_landing_wait_for_current_desktop_and_skips_other_de
 
     let clients_cur = clients.clone();
     let readings_cur = readings.clone();
-    let (_dir, clock, mut session) = open_session(Persona::X11, move |filter| {
+    let mut visible = open_session(Persona::X11, move |filter| {
         Ok(list_windows(&clients_cur, &readings_cur, filter, &facts))
     });
-    session.capture_frame("101", true, None).expect("frame 101");
-    session
+    visible
+        .session
+        .capture_frame("101", true, None)
+        .expect("frame 101");
+    let before_first = visible.clock.now_ms();
+    visible
+        .session
         .click(click("101", 10, "first"))
         .expect("first click");
-    assert_eq!(clock.now_ms(), 167);
+    let first_sent = visible.sent_at.lock().expect("sent_at")[0];
+    assert_eq!(first_sent, before_first + 150);
     assert_eq!(
-        session
+        visible
+            .session
             .cursor_reports()
             .expect("feed")
             .latest()
@@ -395,23 +449,42 @@ fn x11_window_listing_drives_landing_wait_for_current_desktop_and_skips_other_de
             .placement,
         CursorPlacement::Aim(Point { x: 110.0, y: 130.0 })
     );
-    session
+    let before_second = visible.clock.now_ms();
+    let prev_events = visible.sent_at.lock().expect("sent_at").len();
+    visible
+        .session
         .click(click("101", 58, "glide"))
         .expect("second click");
-    assert_eq!(clock.now_ms(), 467);
+    let second_sent = visible.sent_at.lock().expect("sent_at")[prev_events];
+    assert_eq!(second_sent, before_second + 300);
+    assert_eq!(
+        visible
+            .session
+            .cursor_reports()
+            .expect("feed")
+            .latest()
+            .expect("report")
+            .placement,
+        CursorPlacement::Aim(Point { x: 158.0, y: 130.0 })
+    );
 
-    let (_dir2, clock2, mut session2) = open_session(Persona::X11, move |filter| {
+    let mut hidden = open_session(Persona::X11, move |filter| {
         Ok(list_windows(&clients, &readings, filter, &facts))
     });
-    session2
+    hidden
+        .session
         .capture_frame("102", true, None)
         .expect("frame 102");
-    session2
+    let before_hidden = hidden.clock.now_ms();
+    hidden
+        .session
         .click(click("102", 58, "other-desktop"))
         .expect("other-desktop click");
-    assert_eq!(clock2.now_ms(), 17);
+    let hidden_sent = hidden.sent_at.lock().expect("sent_at")[0];
+    assert_eq!(hidden_sent, before_hidden);
     assert_eq!(
-        session2
+        hidden
+            .session
             .cursor_reports()
             .expect("feed")
             .latest()
