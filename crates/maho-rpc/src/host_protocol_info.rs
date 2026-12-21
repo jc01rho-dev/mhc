@@ -13,12 +13,14 @@ pub enum SessionRuntimeKind {
 pub struct RpcLaunchProfileCore {
     pub extensions: Vec<String>,
     pub multi_session: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// senpi#8586: the host runs `--no-extensions`, so its sessions load `extensions` and nothing discovered.
+    /// Serialized only when set, so a discovering host's canonical core and profile digest stay unchanged.
+    #[serde(default, skip_serializing_if = "no_extensions_unset")]
     pub no_extensions: bool,
     pub session_runtime: SessionRuntimeKind,
 }
 
-fn is_false(value: &bool) -> bool {
+fn no_extensions_unset(value: &bool) -> bool {
     !*value
 }
 
@@ -87,15 +89,15 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
             .map(|value| value.as_str().map(str::to_owned))
             .collect::<Option<Vec<_>>>()?;
         let multi_session = core.get("multi_session")?.as_bool()?;
+        let no_extensions = core
+            .get("no_extensions")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let session_runtime = match core.get("session_runtime")?.as_str()? {
             "in-process" => SessionRuntimeKind::InProcess,
             "worker" => SessionRuntimeKind::Worker,
             _ => return None,
         };
-        let no_extensions = core
-            .get("no_extensions")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         Some(RpcLaunchProfile {
             profile_id,
             core: RpcLaunchProfileCore {
@@ -259,6 +261,36 @@ mod tests {
         assert_eq!(host.lifecycle, None);
         assert_eq!(host.memory_pressure, None);
         assert_eq!(host.handover, None);
+    }
+
+    /// senpi#8586: a host that reported `core.no_extensions: true` runs without extension discovery; the field is
+    /// carried only when set, so a discovering host's core keeps its canonical JSON and profile digest.
+    #[test]
+    fn launch_profile_no_extensions_is_kept_only_when_true() {
+        let isolated = parse_host_protocol_info(&json!({"serverVersion":"v","capabilities":[],"launch_profile":{"profile_id":"p","core":{"extensions":[],"multi_session":true,"session_runtime":"in-process","no_extensions":true}}})).unwrap();
+        let core = isolated.launch_profile.expect("profile").core;
+        assert!(core.no_extensions);
+        assert_eq!(
+            serde_json::to_value(&core).unwrap(),
+            json!({"extensions":[],"multi_session":true,"no_extensions":true,"session_runtime":"in-process"})
+        );
+        let discovering = parse_host_protocol_info(&json!({"serverVersion":"v","capabilities":[],"launch_profile":{"profile_id":"p","core":{"extensions":[],"multi_session":true,"session_runtime":"in-process"}}})).unwrap();
+        let core = discovering.launch_profile.expect("profile").core;
+        assert!(!core.no_extensions);
+        assert!(
+            serde_json::to_value(&core)
+                .unwrap()
+                .get("no_extensions")
+                .is_none()
+        );
+        let malformed = parse_host_protocol_info(&json!({"serverVersion":"v","capabilities":[],"launch_profile":{"profile_id":"p","core":{"extensions":[],"multi_session":true,"session_runtime":"in-process","no_extensions":"true"}}})).unwrap();
+        assert!(
+            !malformed
+                .launch_profile
+                .expect("profile")
+                .core
+                .no_extensions
+        );
     }
 
     /// senpi#7307 `parseHostProtocolInfo`: a string `connectionId` is kept, anything else dropped.

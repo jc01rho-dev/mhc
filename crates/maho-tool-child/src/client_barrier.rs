@@ -11,7 +11,9 @@ use crate::descendants::{DescendantsLedger, LaunchLog, generation_ledger_path};
 use crate::group_ownership::{
     LedgeredGroup, SweepOptions, SweepOutcome, default_group_probes, sweep_groups,
 };
-use crate::launch_enforcer::{BarrierViolation, LaunchEnforcer, LaunchEnforcerOptions};
+use crate::launch_enforcer::{
+    AdoptMemberFn, BarrierViolation, LaunchEnforcer, LaunchEnforcerOptions,
+};
 use crate::protocol::{ChildToServer, ServerToChild, ToolChildMessage};
 use crate::test_controls::{
     PrefixWatch, TEST_CONTROL_DIR_ENV, TestSwitch, process_env, read_test_controls,
@@ -35,7 +37,7 @@ pub struct GenerationBarrierOptions {
     pub channel: Arc<ToolChildChannel>,
     pub on_violation: Arc<dyn Fn(BarrierViolation) + Send + Sync>,
     pub hold_ack: Option<Arc<crate::launch_enforcer::HoldAckFn>>,
-    pub confirm_member: Option<Arc<dyn Fn(i64) -> bool + Send + Sync>>,
+    pub adopt_member: Option<Arc<AdoptMemberFn>>,
 }
 
 /// Must be called inside a tokio runtime (the launch log runs a writer task).
@@ -77,7 +79,7 @@ pub fn create_generation_barrier(options: GenerationBarrierOptions) -> Generatio
         hold_ack,
         set_timer: None,
         proof_ms: None,
-        confirm_member: options.confirm_member,
+        adopt_member: options.adopt_member,
     });
     // Test-only: with SENPI_TOOL_CHILD_TRACE=1 a control file `query-slot-<launchId>.<n>` asks the child for that launch's
     // slot counts; the reply (`slot_state`) lands in launches.jsonl beside the launch it describes.

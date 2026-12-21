@@ -69,7 +69,8 @@ fn edition_file(path: PathBuf, home: &Path, notices: &mut Vec<String>) -> PathBu
     let Ok(in_home) = path.strip_prefix(home) else {
         return path;
     };
-    let root = home.join(".omo");
+    let root =
+        crate::setup::agent_dir::omo_home_from_env(home, std::env::var("OMO_HOME").ok().as_deref());
     let Ok(entries) = std::fs::read_dir(&root) else {
         return path;
     };

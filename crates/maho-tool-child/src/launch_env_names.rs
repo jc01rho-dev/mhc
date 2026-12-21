@@ -12,13 +12,18 @@ pub const TOOL_CHILD_REFS_ROOT_ENV: &str = "SENPI_TOOL_CHILD_REFS_ROOT";
 pub const TOOL_CHILD_LEDGER_ENV: &str = "SENPI_TOOL_CHILD_LEDGER";
 /// How to re-enter this engine (set by the server when it starts the tool child); the launch shim is started the same way.
 pub const TOOL_CHILD_REENTRY_ENV: &str = "SENPI_TOOL_CHILD_REENTRY";
-/// The Windows command line a `launch-shim` starts outside the tool child's Job Object.
+/// The Windows command line a `launch-shim` starts (outside the tool child's Job Object, or inside it in job mode).
 pub const LAUNCH_SHIM_COMMAND_LINE_ENV: &str = "SENPI_LAUNCH_SHIM_COMMAND_LINE";
+/// Windows: the name of this generation's Job Object (set by the server). A `launch-shim` given it runs in job mode: it
+/// opens the job and starts its command inside it, for a synchronous launch whose pid arrives only after it ended.
+pub const TOOL_CHILD_JOB_ENV: &str = "SENPI_TOOL_CHILD_JOB";
+/// Where a job-mode `launch-shim` writes what it started (`{"pid":N}`) or why it started nothing.
+pub const LAUNCH_SHIM_REPORT_ENV: &str = "SENPI_LAUNCH_SHIM_REPORT";
 
 /// Every variable the server sets only for the tool child itself. The child scrubs them from its own environment once it
 /// has read them, so no command it starts inherits them (a nested senpi would otherwise enter the tool-child role).
 /// `internal_env_tests` pins this list against the constants it names.
-pub const TOOL_CHILD_INTERNAL_ENV: [&str; 8] = [
+pub const TOOL_CHILD_INTERNAL_ENV: [&str; 9] = [
     "SENPI_INTERNAL_ROLE",
     "SENPI_TOOL_CHILD_CHANNEL",
     "SENPI_TOOL_CHILD_CHANNEL_SECRET",
@@ -27,10 +32,11 @@ pub const TOOL_CHILD_INTERNAL_ENV: [&str; 8] = [
     "SENPI_TOOL_CHILD_MODULE_ROOTS",
     TOOL_CHILD_REFS_ROOT_ENV,
     TOOL_CHILD_REENTRY_ENV,
+    TOOL_CHILD_JOB_ENV,
 ];
 
 /// Every internal variable: the server's, and the ones the tool child sets for its own launch shim.
-pub const INTERNAL_ENV: [&str; 9] = [
+pub const INTERNAL_ENV: [&str; 11] = [
     TOOL_CHILD_INTERNAL_ENV[0],
     TOOL_CHILD_INTERNAL_ENV[1],
     TOOL_CHILD_INTERNAL_ENV[2],
@@ -39,7 +45,9 @@ pub const INTERNAL_ENV: [&str; 9] = [
     TOOL_CHILD_INTERNAL_ENV[5],
     TOOL_CHILD_INTERNAL_ENV[6],
     TOOL_CHILD_INTERNAL_ENV[7],
+    TOOL_CHILD_INTERNAL_ENV[8],
     LAUNCH_SHIM_COMMAND_LINE_ENV,
+    LAUNCH_SHIM_REPORT_ENV,
 ];
 
 /// The current process environment as a map (`process.env`); names or values that are not UTF-8 are skipped.
@@ -104,6 +112,20 @@ pub fn tool_child_reentry() -> Option<String> {
         .clone()
 }
 
+static JOB: Mutex<Option<String>> = Mutex::new(None);
+
+/// Read once with the re-entry command, before the scrub; job workers get it through their worker data.
+pub fn remember_tool_child_job(raw: Option<String>) {
+    *JOB.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = raw;
+}
+
+pub fn tool_child_job() -> Option<String> {
+    JOB.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,16 +142,20 @@ mod tests {
             TOOL_CHILD_LEDGER_ENV,
             crate::module_job::TOOL_CHILD_MODULE_ROOTS_ENV,
             TOOL_CHILD_REFS_ROOT_ENV,
+            // senpi#3590 review MEDIUM 2: launch.rs sets it, so the child scrubs it too.
             TOOL_CHILD_REENTRY_ENV,
+            // senpi#4230: Windows names the generation's job for the launch shim.
+            TOOL_CHILD_JOB_ENV,
         ];
         expected.sort_unstable();
         assert_eq!(listed, expected);
     }
 
     #[test]
-    fn internal_env_adds_the_shim_command_line() {
+    fn internal_env_adds_the_shim_command_line_and_report() {
         assert!(INTERNAL_ENV.contains(&LAUNCH_SHIM_COMMAND_LINE_ENV));
-        assert_eq!(INTERNAL_ENV.len(), TOOL_CHILD_INTERNAL_ENV.len() + 1);
+        assert!(INTERNAL_ENV.contains(&LAUNCH_SHIM_REPORT_ENV));
+        assert_eq!(INTERNAL_ENV.len(), TOOL_CHILD_INTERNAL_ENV.len() + 2);
     }
 
     fn env(pairs: &[(&str, &str)]) -> ProcessEnv {
@@ -181,5 +207,16 @@ mod tests {
         );
         remember_tool_child_reentry(None);
         assert_eq!(tool_child_reentry(), None);
+    }
+
+    #[test]
+    fn job_is_remembered_once_read() {
+        remember_tool_child_job(Some("Local\\senpi-tool-child-x".to_string()));
+        assert_eq!(
+            tool_child_job().as_deref(),
+            Some("Local\\senpi-tool-child-x")
+        );
+        remember_tool_child_job(None);
+        assert_eq!(tool_child_job(), None);
     }
 }

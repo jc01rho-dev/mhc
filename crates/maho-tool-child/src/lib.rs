@@ -44,6 +44,7 @@ pub mod protocol;
 pub mod protocol_guard;
 pub mod rpc_socket;
 pub mod session_child;
+pub mod shim_launch;
 pub mod socket_root;
 pub mod test_controls;
 pub mod user_bash_job;

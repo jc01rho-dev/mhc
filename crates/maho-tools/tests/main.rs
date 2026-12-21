@@ -7,6 +7,8 @@ mod contracts;
 mod edit_parity;
 #[path = "grep_parity.rs"]
 mod grep_parity;
+#[path = "identity_files.rs"]
+mod identity_files;
 #[path = "policy.rs"]
 mod policy;
 #[path = "read_blocking.rs"]

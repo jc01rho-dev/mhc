@@ -39,23 +39,153 @@ pub fn format_size(bytes: usize) -> String {
         format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
     }
 }
-/// Borrow the joined split lines beginning at a validated zero-based offset.
-pub(crate) fn select_lines(text: &str, start: usize, count: Option<usize>) -> &str {
-    let begin = start
-        .checked_sub(1)
-        .and_then(|n| text.match_indices('\n').nth(n))
-        .map_or(0, |(i, _)| i + 1);
-    let suffix = &text[begin..];
-    match count {
-        None => suffix,
-        Some(0) => "",
-        Some(n) => suffix
-            .match_indices('\n')
-            .nth(n - 1)
-            .map_or(suffix, |(i, _)| &suffix[..i]),
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadResult {
+    pub truncation: TruncationResult,
+    pub oversized_line_bytes: Option<usize>,
+}
+pub fn truncate_head(content: &str, options: TruncationOptions) -> TruncationResult {
+    head(content, content.len(), options, None).truncation
+}
+/// Decode the source bytes once and truncate the bounded head selection.
+pub fn truncate_utf8_head(bytes: &[u8]) -> HeadResult {
+    let text = String::from_utf8_lossy(bytes);
+    let total_bytes = text.len();
+    head(
+        &text,
+        total_bytes,
+        TruncationOptions::default(),
+        Some(bytes),
+    )
+}
+fn head(
+    content: &str,
+    total_bytes: usize,
+    options: TruncationOptions,
+    source: Option<&[u8]>,
+) -> HeadResult {
+    let max_lines = options.max_lines;
+    let max_bytes = options.max_bytes;
+    let mut total_lines = 0usize;
+    let mut start = 0usize;
+    while start < content.len() {
+        total_lines += 1;
+        let Some(lf) = content[start..].find('\n') else {
+            break;
+        };
+        start += lf + 1;
+    }
+    if total_lines <= max_lines && total_bytes <= max_bytes {
+        return HeadResult {
+            truncation: TruncationResult {
+                content: content.into(),
+                truncated: false,
+                truncated_by: None,
+                total_lines,
+                total_bytes,
+                output_lines: total_lines,
+                output_bytes: total_bytes,
+                last_line_partial: false,
+                first_line_exceeds_limit: false,
+                max_lines,
+                max_bytes,
+            },
+            oversized_line_bytes: None,
+        };
+    }
+    // A byte budget admits at most maxBytes + 1 blank lines. Inspect one more to
+    // detect byte overflow. Even a zero-line limit must report an oversized first line.
+    let line_bound = max_lines.max(1);
+    let byte_bound = max_bytes.saturating_add(2);
+    let candidates = total_lines.min(line_bound).min(byte_bound);
+    let lines: Vec<_> = content.split('\n').take(candidates).collect();
+    let first_line_bytes = if total_lines == 1 {
+        total_bytes - usize::from(content.ends_with('\n'))
+    } else if let Some(source) = source
+        && source.len() == total_bytes
+    {
+        source
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .unwrap_or_default()
+    } else {
+        lines.first().copied().map_or(0, str::len)
+    };
+    if first_line_bytes > max_bytes {
+        return HeadResult {
+            truncation: TruncationResult {
+                content: String::new(),
+                truncated: true,
+                truncated_by: Some("bytes".into()),
+                total_lines,
+                total_bytes,
+                output_lines: 0,
+                output_bytes: 0,
+                last_line_partial: false,
+                first_line_exceeds_limit: true,
+                max_lines,
+                max_bytes,
+            },
+            oversized_line_bytes: Some(first_line_bytes),
+        };
+    }
+    let mut output_lines = 0usize;
+    let mut output_bytes = 0usize;
+    let mut truncated_by = "lines";
+    for (index, line) in lines.iter().enumerate().take(max_lines) {
+        let line_bytes = if index == 0 {
+            first_line_bytes
+        } else {
+            line.len() + 1
+        };
+        if line_bytes > max_bytes - output_bytes {
+            truncated_by = "bytes";
+            break;
+        }
+        output_lines += 1;
+        output_bytes += line_bytes;
+    }
+    // A substring (including a one-element join) can pin the whole decoded file.
+    // Decode the bounded prefix separately. If malformed UTF-8 changed the byte count,
+    // locate its end using the original line breaks.
+    let content_end = if let Some(source) = source
+        && source.len() != total_bytes
+    {
+        let mut end: Option<usize> = None;
+        for _ in 0..output_lines {
+            let from = end.map_or(0, |end| end + 1);
+            end = source
+                .get(from..)
+                .and_then(|rest| rest.iter().position(|&byte| byte == b'\n'))
+                .map(|offset| from + offset);
+        }
+        end.unwrap_or_default()
+    } else {
+        output_bytes
+    };
+    let content = if let Some(source) = source {
+        String::from_utf8_lossy(&source[..content_end]).into_owned()
+    } else {
+        lines[..output_lines].join("\n")
+    };
+    HeadResult {
+        truncation: TruncationResult {
+            content,
+            truncated: true,
+            truncated_by: Some(truncated_by.into()),
+            total_lines,
+            total_bytes,
+            output_lines,
+            output_bytes,
+            last_line_partial: false,
+            first_line_exceeds_limit: false,
+            max_lines,
+            max_bytes,
+        },
+        oversized_line_bytes: None,
     }
 }
-fn truncate(content: &str, options: TruncationOptions, tail: bool) -> TruncationResult {
+fn tail(content: &str, options: TruncationOptions) -> TruncationResult {
     let mut lines = content.split_terminator('\n');
     let total_lines = lines.clone().count();
     let mut result = TruncationResult {
@@ -79,27 +209,13 @@ fn truncate(content: &str, options: TruncationOptions, tail: bool) -> Truncation
     }
     result.truncated = true;
     result.truncated_by = Some("lines".into());
-    if !tail
-        && lines
-            .clone()
-            .next()
-            .is_some_and(|line| line.len() > options.max_bytes)
-    {
-        result.first_line_exceeds_limit = true;
-        result.truncated_by = Some("bytes".into());
-        return result;
-    }
     while result.output_lines < options.max_lines {
-        let line = if tail {
-            lines.next_back()
-        } else {
-            lines.next()
-        };
+        let line = lines.next_back();
         let Some(line) = line else { break };
         let size = line.len() + usize::from(result.output_lines != 0);
         if size > options.max_bytes - result.output_bytes {
             result.truncated_by = Some("bytes".into());
-            if tail && result.output_lines == 0 {
+            if result.output_lines == 0 {
                 let start = line.ceil_char_boundary(line.len() - options.max_bytes);
                 result.output_bytes = line.len() - start;
                 result.output_lines = 1;
@@ -115,19 +231,11 @@ fn truncate(content: &str, options: TruncationOptions, tail: bool) -> Truncation
     }
     // Joining split_terminator lines preserves interior separators, never the final LF.
     let body = content.strip_suffix('\n').unwrap_or(content);
-    result.content = if tail {
-        &body[body.len() - result.output_bytes..]
-    } else {
-        &body[..result.output_bytes]
-    }
-    .into();
+    result.content = body[body.len() - result.output_bytes..].to_owned();
     result
 }
-pub fn truncate_head(content: &str, options: TruncationOptions) -> TruncationResult {
-    truncate(content, options, false)
-}
 pub fn truncate_tail(content: &str, options: TruncationOptions) -> TruncationResult {
-    truncate(content, options, true)
+    tail(content, options)
 }
 pub fn truncate_line(line: &str, max_chars: usize) -> (String, bool) {
     // PERF-DIVERGENCE(senpi truncate.ts): upstream reads JS string length (already UTF-16); this port skips the UTF-16 Vec when the byte length already fits, since UTF-16 units never exceed UTF-8 bytes. Output is identical.
@@ -242,6 +350,40 @@ mod tests {
         assert_eq!(
             truncate_head("a\n\n", TruncationOptions::default()).total_lines,
             2
+        );
+        let zero = truncate_head(
+            "",
+            TruncationOptions {
+                max_lines: 0,
+                max_bytes: 0,
+            },
+        );
+        assert!(!zero.truncated);
+        assert_eq!(zero.total_lines, 0);
+    }
+    #[test]
+    fn counts_blank_lines_and_excludes_trailing_lf_when_both_head_limits_bind() {
+        assert_eq!(
+            truncate_head(
+                "λ\r\n\nx\n",
+                TruncationOptions {
+                    max_lines: 2,
+                    max_bytes: 4,
+                },
+            ),
+            TruncationResult {
+                content: "λ\r\n".into(),
+                truncated: true,
+                truncated_by: Some("lines".into()),
+                total_lines: 3,
+                total_bytes: 7,
+                output_lines: 2,
+                output_bytes: 4,
+                last_line_partial: false,
+                first_line_exceeds_limit: false,
+                max_lines: 2,
+                max_bytes: 4,
+            }
         );
     }
     #[test]
