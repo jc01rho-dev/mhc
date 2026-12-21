@@ -442,7 +442,8 @@ fn each_matrix_line_governs_rows_or_says_why_none_and_splits_person_from_script_
     for line in principal_matrix() {
         assert_eq!(line.rows.is_empty(), line.no_row.is_some(), "{}", line.slug);
         assert!(
-            ["4.1", "4.2", "4.3", "4.4"].contains(&line.section),
+            ["4.1", "4.2", "4.3", "4.4"].contains(&line.section)
+                || (line.section == "4.6" && line.slug == "messages"),
             "{}",
             line.slug
         );

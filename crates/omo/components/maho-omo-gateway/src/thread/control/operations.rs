@@ -39,9 +39,10 @@ pub fn ok_json<T: Serialize>(value: &T) -> Value {
     }
 }
 
-/// A result's error branch: the failure as data.
+/// A result's error branch: the failure as data, carrying any template provenance attached by
+/// `control::refusal_texts::refusal` for `ToolReceipts` to record and strip before returning (#14951).
 pub fn error_json(failure: ThreadToolFailure) -> Value {
-    json!({ "kind": "error", "error": failure })
+    super::refusal_texts::error_value(failure)
 }
 
 /// A control's answer for a thread no engine holds live, on this device or another.

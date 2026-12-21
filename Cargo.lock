@@ -3885,6 +3885,8 @@ dependencies = [
  "ignore",
  "indexmap",
  "jiff",
+ "libc",
+ "libproc",
  "maho-agent",
  "maho-ai",
  "maho-ext-api",

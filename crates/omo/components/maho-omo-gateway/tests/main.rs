@@ -154,6 +154,8 @@ mod subsession_notice_tests;
 mod thread_control_tests;
 #[path = "thread_create_tests.rs"]
 mod thread_create_tests;
+#[path = "thread_send_book_tests.rs"]
+mod thread_send_book_tests;
 #[path = "tool_receipts_tests.rs"]
 mod tool_receipts_tests;
 #[path = "wake_carrier_tests.rs"]
