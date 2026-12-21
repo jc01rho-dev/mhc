@@ -3830,6 +3830,7 @@ mod audit_compat_tests {
                     content: UserContent::Text("go".into()),
                     timestamp: 0,
                     client_message_id: None,
+                    client_turn_id: None,
                 }),
                 Message::System(system),
             ],
@@ -3948,6 +3949,7 @@ mod audit_compat_tests {
                     content: UserContent::Text("go".into()),
                     timestamp: 0,
                     client_message_id: None,
+                    client_turn_id: None,
                 }),
                 Message::ToolResult(crate::types::ToolResultMessage {
                     tool_call_id: "call_1".into(),

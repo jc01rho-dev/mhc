@@ -693,6 +693,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conditional_clear_removes_an_unchanged_claim_but_keeps_a_newer_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let parked = entry("/claimed.jsonl");
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        assert!(claim_handover_parked_session(dir.path(), &parked).await);
+        assert!(clear_parked_session_if_unchanged(dir.path(), &parked).await);
+        assert!(read_handover_parked_sessions(dir.path()).await.is_empty());
+
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        assert!(claim_handover_parked_session(dir.path(), &parked).await);
+        let mut newer = parked.clone();
+        newer.cwd = Some("/newer".into());
+        record_handover_parked_session(dir.path(), &newer)
+            .await
+            .unwrap();
+        assert!(!clear_parked_session_if_unchanged(dir.path(), &parked).await);
+        assert_eq!(read_handover_parked_sessions(dir.path()).await, vec![newer]);
+    }
+
+    #[tokio::test]
     async fn clearing_one_entry_leaves_the_others_and_a_missing_one_is_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
         record_handover_parked_session(dir.path(), &entry("/a.jsonl"))

@@ -510,18 +510,17 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     let bound = std::sync::Arc::new(std::sync::Mutex::new(None));
     // senpi `createPublicProxy` admission authority: created before the teardown so every shutdown path stops it
     // first and flushes its pending refusals before the internal directory is removed.
-    // senpi `owner.reclaimable(activity)` read by the protocol report (#8645): the owner ticker keeps this flag
-    // current, so a routable host that lost its owner and sees no remaining lease or work names reclaim_reason.
-    let reclaimable_now = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Owner death is observed by the ticker, but activity and drain state must be read when protocol is requested.
+    let owner_gone_now = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let draining_now = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let admission_reclaimable: std::sync::Arc<dyn Fn() -> bool + Send + Sync> = {
-        let reclaimable_now = reclaimable_now.clone();
-        let draining_now = draining_now.clone();
-        std::sync::Arc::new(move || {
-            reclaimable_now.load(std::sync::atomic::Ordering::SeqCst)
-                && !draining_now.load(std::sync::atomic::Ordering::SeqCst)
-        })
-    };
+    let activity = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::host_lifecycle_activity::SupervisorActivity::new(policy.effective_idle_exit_ms()),
+    ));
+    let admission_reclaimable = admission_reclaimable(
+        owner_gone_now.clone(),
+        draining_now.clone(),
+        activity.clone(),
+    );
     let admission = std::sync::Arc::new(crate::host_admission::HostAdmission::with_reclaimable(
         serde_json::json!({"protocolVersion":1,"serverVersion":maho_core::engine_build_identity::engine_build_identity().text,"capabilities":[],"instanceId":instance_id})
             .as_object()
@@ -791,9 +790,6 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     // senpi `SupervisorActivity`: the owner check reads quiescence from the same observer connection and clients the
     // idle decision does. The public proxy does not classify clients, so every live client is attached here: owner
     // quiescence still needs zero clients.
-    let activity = std::sync::Arc::new(std::sync::Mutex::new(
-        crate::host_lifecycle_activity::SupervisorActivity::new(policy.effective_idle_exit_ms()),
-    ));
     // senpi `SupervisorOwner`: an ensured generation (or a launch carrying `--owner-fd`) binds its lifetime owner;
     // a direct launch without an owner record has none. The owner leaving a quiescent host ends this generation.
     let mut owner =
@@ -1030,9 +1026,11 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
             _changed=shutdown_rx.changed()=>{if let Some(code)=*shutdown_rx.borrow(){signal_code=Some(code);break;}},
             _=owner_ticker.tick(),if owner.is_some()&&!draining=>{
                 if let Some(owner)=owner.as_mut(){
+                    // A reload or probe may discover a replacement owner; do not advertise the old result while it runs.
+                    owner_gone_now.store(false,std::sync::atomic::Ordering::SeqCst);
                     let exit=owner.tick(owner_clock_ms()).await;
-                    // senpi `reclaimable(activity)`: the report names `owner_gone` while the exit grace runs.
-                    reclaimable_now.store(owner.reclaimable(),std::sync::atomic::Ordering::SeqCst);
+                    // Publish only owner state; the protocol callback checks current activity itself.
+                    owner_gone_now.store(owner.owner.owner_gone(),std::sync::atomic::Ordering::SeqCst);
                     if exit{owner_gone=true;break;}
                 }
             },
@@ -1083,6 +1081,20 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         std::process::exit(exit_code);
     }
     Ok(())
+}
+/// The protocol report is informational: it combines the last confirmed owner death with the current activity.
+#[cfg(any(unix, windows))]
+fn admission_reclaimable(
+    owner_gone: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    activity: std::sync::Arc<std::sync::Mutex<crate::host_lifecycle_activity::SupervisorActivity>>,
+) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
+    std::sync::Arc::new(move || {
+        owner_gone.load(std::sync::atomic::Ordering::SeqCst)
+            && !draining.load(std::sync::atomic::Ordering::SeqCst)
+            && crate::host_lifecycle_activity::lock_activity(&activity).quiescent()
+            && !draining.load(std::sync::atomic::Ordering::SeqCst)
+    })
 }
 /// The reason/code the supervisor reports once its child is gone (senpi `host-lifecycle.ts`
 /// `child.once("exit")`). A stop the supervisor is performing itself keeps its own reason and code;
@@ -1989,6 +2001,51 @@ pub mod win32_pipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn protocol_reclaimability_reads_current_activity_and_drain() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let owner_gone = Arc::new(AtomicBool::new(false));
+        let draining = Arc::new(AtomicBool::new(false));
+        let activity = Arc::new(Mutex::new(
+            crate::host_lifecycle_activity::SupervisorActivity::new(1_000.),
+        ));
+        crate::host_lifecycle_activity::lock_activity(&activity).observer_opened(1);
+        let admission = crate::host_admission::HostAdmission::with_reclaimable(
+            Default::default(),
+            Some(admission_reclaimable(
+                owner_gone.clone(),
+                draining.clone(),
+                activity.clone(),
+            )),
+        );
+        let reclaimable = || admission.protocol().contains_key("reclaim_reason");
+        assert!(!reclaimable());
+        owner_gone.store(true, Ordering::SeqCst);
+        assert!(reclaimable());
+
+        // No owner tick occurs between these protocol reads.
+        crate::host_lifecycle_activity::lock_activity(&activity)
+            .observe_host_event(r#"{"type":"agent_start","sessionId":"s"}"#);
+        assert!(!reclaimable());
+        crate::host_lifecycle_activity::lock_activity(&activity)
+            .observe_host_event(r#"{"type":"agent_settled","sessionId":"s"}"#);
+        assert!(reclaimable());
+        crate::host_lifecycle_activity::lock_activity(&activity).set_clients(1, 0);
+        assert!(!reclaimable());
+        crate::host_lifecycle_activity::lock_activity(&activity).set_clients(0, 0);
+        assert!(reclaimable());
+        crate::host_lifecycle_activity::lock_activity(&activity).observer_lost(1, false, 0.);
+        assert!(!reclaimable());
+        crate::host_lifecycle_activity::lock_activity(&activity).observer_opened(2);
+        assert!(reclaimable());
+        draining.store(true, Ordering::SeqCst);
+        assert!(!reclaimable());
+        admission.stop();
+        assert!(!reclaimable());
+    }
     #[tokio::test(start_paused = true)]
     async fn the_hard_exit_bound_fires_only_on_win32_and_is_disarmed_by_dropping_it() {
         let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

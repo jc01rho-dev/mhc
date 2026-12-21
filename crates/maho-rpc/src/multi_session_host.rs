@@ -265,6 +265,7 @@ pub struct HostCore {
     warm: Option<crate::host_warm::HostWarm>,
     /// Occupancy watch state for `watch_host_occupancy` (senpi `host-occupancy-watch.ts`, oh-my-openagent#14272).
     pub occupancy: std::sync::Mutex<crate::host_occupancy_watch::HostOccupancyWatch>,
+    occupancy_clients: std::sync::Mutex<crate::host_client_occupancy::ClientOccupancy<String>>,
     session_owner: Option<String>,
     session_takeover: Option<std::sync::Arc<dyn crate::attach_ledger::AttachLedger>>,
     /// Who each connection speaks for (senpi `SessionCommandRouter.connectionRoles`, senpi#3811).
@@ -512,6 +513,12 @@ impl HostCore {
             workers: None,
             warm: None,
             occupancy: std::sync::Mutex::new(crate::host_occupancy_watch::HostOccupancyWatch::new()),
+            occupancy_clients: std::sync::Mutex::new(
+                crate::host_client_occupancy::ClientOccupancy::new(
+                    || {},
+                    Some(crate::protocol_identity::host_instance_id().to_owned()),
+                ),
+            ),
             session_owner: None,
             session_takeover: None,
             connection_roles: Default::default(),
@@ -1415,6 +1422,10 @@ impl HostCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .register(connection, actor);
+        self.occupancy_clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .admit(connection.to_owned());
         // A private frame is written raw on the connection's control lane, never through a session queue.
         let fanout = std::sync::Arc::downgrade(&self.fanout);
         let id = connection.to_owned();
@@ -1430,84 +1441,101 @@ impl HostCore {
             }),
         );
     }
-    /// Begins an occupancy hold for `connection` processing `line`, returning whether the caller must end it.
-    /// Wires `HostOccupancyWatch::begin` into the socket host's request path (oh-my-openagent#14272).
-    pub fn occupancy_begin(&self, connection: &str, line: &str) -> bool {
-        let connections: Vec<String> = self
+    /// Process one occupancy change against a single snapshot, and write records on the JSONL control lane.
+    fn occupancy_change(&self, change: OccupancyChange<'_>) -> bool {
+        let mut watch = self
+            .occupancy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut clients = self
+            .occupancy_clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match change {
+            OccupancyChange::Begin(connection, line) | OccupancyChange::Watch(connection, line) => {
+                clients.data(&connection.to_owned(), format!("{line}\n").as_bytes());
+            }
+            OccupancyChange::Forget(connection) => {
+                clients.release(&connection.to_owned());
+            }
+            _ => {}
+        }
+        let connections = self
             .fanout
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .connection_ids();
-        let attached = |c: &str| {
-            self.fanout
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .has_connection(c)
-        };
-        let holds_sessions = |c: &str| {
-            !self
+        if let OccupancyChange::End(connection) = change
+            && !connections.iter().any(|id| id == connection)
+        {
+            return false;
+        }
+        let attached: std::collections::BTreeSet<_> = connections
+            .iter()
+            .filter(|id| clients.is_attached(id))
+            .cloned()
+            .collect();
+        drop(clients);
+        let holds: std::collections::BTreeSet<_> = {
+            let attachments = self
                 .attachments
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .owned_by(c)
-                .is_empty()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            connections
+                .iter()
+                .filter(|id| !attachments.owned_by(id).is_empty())
+                .cloned()
+                .collect()
         };
-        let mut occ = self
-            .occupancy
+        let opens: std::collections::BTreeSet<_> = self
+            .opens_by_connection
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        occ.begin(
-            connection,
-            line,
-            connections.iter().map(|s| s.as_str()),
-            attached,
-            holds_sessions,
-            |watcher, value| {
-                self.fanout
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .enqueue_raw_line(watcher, &value.to_string());
-            },
-        )
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        let is_attached = |c: &str| attached.contains(c);
+        let holds_sessions = |c: &str| holds.contains(c) || opens.contains(c);
+        let send = |id: &str, value| {
+            if let Err(error) = self
+                .fanout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .enqueue_control(id, &value)
+            {
+                eprintln!("senpi rpc connection {id} occupancy write failed: {error}");
+            }
+        };
+        let ids = || connections.iter().map(String::as_str);
+        match change {
+            OccupancyChange::Watch(connection, _) => {
+                watch.watch(connection, ids(), is_attached, holds_sessions, send);
+                false
+            }
+            OccupancyChange::Begin(connection, line) => {
+                watch.begin(connection, line, ids(), is_attached, holds_sessions, send)
+            }
+            OccupancyChange::End(connection) => {
+                watch.end(connection, ids(), is_attached, holds_sessions, send);
+                false
+            }
+            OccupancyChange::Forget(connection) => {
+                watch.forget(connection, ids(), is_attached, holds_sessions, send);
+                false
+            }
+            OccupancyChange::Refresh => {
+                watch.refresh(ids(), is_attached, holds_sessions, send);
+                false
+            }
+        }
     }
 
-    /// Ends an occupancy hold started by [`Self::occupancy_begin`].
+    pub fn occupancy_begin(&self, connection: &str, line: &str) -> bool {
+        self.occupancy_change(OccupancyChange::Begin(connection, line))
+    }
+
     pub fn occupancy_end(&self, connection: &str) {
-        let connections: Vec<String> = self
-            .fanout
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .connection_ids();
-        let attached = |c: &str| {
-            self.fanout
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .has_connection(c)
-        };
-        let holds_sessions = |c: &str| {
-            !self
-                .attachments
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .owned_by(c)
-                .is_empty()
-        };
-        let mut occ = self
-            .occupancy
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        occ.end(
-            connection,
-            connections.iter().map(|s| s.as_str()),
-            attached,
-            holds_sessions,
-            |watcher, value| {
-                self.fanout
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .enqueue_raw_line(watcher, &value.to_string());
-            },
-        );
+        self.occupancy_change(OccupancyChange::End(connection));
     }
 
     /// Unregisters a connection's sink, its capabilities and its render widths.
@@ -1519,6 +1547,7 @@ impl HostCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .unregister(connection);
+        self.occupancy_change(OccupancyChange::Forget(connection));
         self.pending_capabilities
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1915,6 +1944,7 @@ impl HostCore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(session_id);
         self.default_writer.forget_session(session_id);
+        self.occupancy_change(OccupancyChange::Refresh);
     }
     /// Starts the drain this host parks itself with (senpi `SessionCommandRouter.beginDrain`).
     pub async fn begin_drain(self: &std::sync::Arc<Self>) {
@@ -7853,6 +7883,15 @@ impl HostCore {
         self.sync_answerer_presence(session_id);
     }
 }
+#[derive(Clone, Copy)]
+enum OccupancyChange<'a> {
+    Watch(&'a str, &'a str),
+    Begin(&'a str, &'a str),
+    End(&'a str),
+    Forget(&'a str),
+    Refresh,
+}
+
 type OpensByConnection =
     std::collections::BTreeMap<String, Vec<tokio::sync::watch::Receiver<bool>>>;
 /// One open's barrier (senpi `openWithBarrier`'s `finally`): dropping it settles the open and forgets it.
@@ -12573,6 +12612,10 @@ async fn serve_socket_connection(
             .trim_end_matches('\n')
             .trim_end_matches('\r')
             .to_owned();
+        if crate::host_observe_request::is_host_occupancy_watch(&line) {
+            core.occupancy_change(OccupancyChange::Watch(&connection, &line));
+            continue;
+        }
         let begin = core.occupancy_begin(&connection, &line);
         let core = core.clone();
         let tag = connection.clone();
@@ -12673,6 +12716,125 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
             .await
             .expect("join did not observe the settled park");
+    }
+
+    #[tokio::test]
+    async fn socket_occupancy_watch_reports_classification_activity_and_disconnect() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (core, _, _directory) = test_core();
+        let (observer, server) = tokio::io::duplex(8192);
+        let observer_task = tokio::spawn(serve_socket_connection(
+            core.clone(),
+            "observer".into(),
+            Box::new(server),
+        ));
+        let (read, mut write) = tokio::io::split(observer);
+        let mut lines = tokio::io::BufReader::new(read);
+        async fn record(
+            lines: &mut tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        ) -> serde_json::Value {
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                lines.read_line(&mut line),
+            )
+            .await
+            .expect("occupancy record timeout")
+            .expect("read");
+            serde_json::from_str(&line).expect("complete JSONL record")
+        }
+        write
+            .write_all(b"{\"type\":\"watch_host_occupancy\",\"observe\":true}\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":0})
+        );
+        assert!(core.occupancy.lock().unwrap().watching());
+
+        // Exercise classification, begin/end, and departure through a second real socket.
+        let (mut client, server) = tokio::io::duplex(8192);
+        let client_task = tokio::spawn(serve_socket_connection(
+            core.clone(),
+            "client".into(),
+            Box::new(server),
+        ));
+        client
+            .write_all(b"{\"id\":\"p\",\"type\":\"get_protocol_info\"}\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":1})
+        );
+        let mut client_lines = tokio::io::BufReader::new(client);
+        let mut response = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client_lines.read_line(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&response).unwrap()["id"],
+            "p"
+        );
+        client_lines.get_mut().shutdown().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), client_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":0})
+        );
+
+        let _worker = peer(&core, "worker");
+        // Merely connecting or sending an observing read does not create an attached holder.
+        assert!(!core.occupancy_begin("worker", r#"{"type":"get_protocol_info","observe":true}"#));
+        assert!(core.occupancy_begin("worker", r#"{"type":"open_session"}"#));
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":1})
+        );
+        core.attachments.lock().unwrap().attach("worker", "s");
+        core.occupancy_end("worker");
+        core.attachments.lock().unwrap().release("worker", "s");
+        core.occupancy_change(OccupancyChange::Refresh);
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":0})
+        );
+        assert!(core.occupancy_begin("worker", r#"{"type":"prompt"}"#));
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":1})
+        );
+        core.occupancy_end("worker");
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":0})
+        );
+        assert!(core.occupancy_begin("worker", r#"{"type":"prompt"}"#));
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":1})
+        );
+        core.unregister_connection("worker");
+        assert_eq!(
+            record(&mut lines).await,
+            serde_json::json!({"type":"host_occupancy","holders":0})
+        );
+        // A command settling after its socket left must not resurrect occupancy.
+        core.occupancy_end("worker");
+        write.shutdown().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), observer_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!core.occupancy.lock().unwrap().watching());
     }
 
     // Review MEDIUM 3 (senpi#7380): an idle park whose record cannot be completed keeps the session resident (not

@@ -118,6 +118,7 @@ fn case_context(spec: &Value) -> Context {
                 content: UserContent::Text(content.to_owned()),
                 timestamp: 0,
                 client_message_id: None,
+                client_turn_id: None,
             })
         })
         .collect();
@@ -252,6 +253,7 @@ async fn a_529_overloaded_response_is_retried_as_a_transient_http_failure() {
             content: UserContent::Text("Hello".into()),
             timestamp: 0,
             client_message_id: None,
+            client_turn_id: None,
         })],
         tools: None,
     };

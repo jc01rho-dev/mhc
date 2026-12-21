@@ -14,6 +14,7 @@ fn compaction_preparation_round_trips_the_pinned_first_user_message() {
         content: UserContent::Blocks(vec![ContentBlock::text("brief")]),
         timestamp: 1,
         client_message_id: None,
+        client_turn_id: None,
     }));
     let preparation = CompactionPreparation {
         messages_to_summarize: vec![],

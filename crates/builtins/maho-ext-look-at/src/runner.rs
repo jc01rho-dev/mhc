@@ -300,6 +300,7 @@ pub fn build_user_message(
         content: maho_ai::types::UserContent::Blocks(content),
         timestamp,
         client_message_id: None,
+        client_turn_id: None,
     }
 }
 pub fn response_text(response: &AssistantMessage, aborted: bool) -> Result<String, String> {

@@ -163,6 +163,7 @@ fn user(content: &str, timestamp: i64) -> maho_agent::types::AgentMessage {
         content: UserContent::Text(content.into()),
         timestamp,
         client_message_id: None,
+        client_turn_id: None,
     }))
 }
 

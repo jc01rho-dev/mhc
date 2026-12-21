@@ -74,6 +74,7 @@ pub fn user_text(text: &str) -> Message {
         content: UserContent::Text(text.to_owned()),
         timestamp: 0,
         client_message_id: None,
+        client_turn_id: None,
     })
 }
 

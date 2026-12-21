@@ -111,6 +111,7 @@ mod tests {
             content: UserContent::Text(text.into()),
             timestamp,
             client_message_id: None,
+            client_turn_id: None,
         })
     }
 

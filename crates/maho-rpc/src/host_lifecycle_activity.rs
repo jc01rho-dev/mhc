@@ -522,7 +522,12 @@ impl SupervisorOwner {
     /// `reclaim_reason: "owner_gone"` while it waits out the exit grace. Observation only, never permission for
     /// another process to stop this host (#8645).
     pub fn reclaimable(&self, activity: &SupervisorActivity) -> bool {
-        self.gone && matches!(self.owner, OwnerRecord::Owned(_)) && activity.quiescent()
+        self.owner_gone() && activity.quiescent()
+    }
+
+    /// The last confirmed owner observation, independent of the current activity snapshot.
+    pub fn owner_gone(&self) -> bool {
+        self.gone && matches!(self.owner, OwnerRecord::Owned(_))
     }
 
     /// senpi `shouldExit`: the owner is gone (pipe EOF or a probed identity), the host is quiescent, and both stayed

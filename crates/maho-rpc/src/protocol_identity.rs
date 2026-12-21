@@ -279,6 +279,16 @@ mod tests {
         .expect("profile");
         assert!(!discovering.core.no_extensions);
         assert!(isolated.core.no_extensions);
+        let short_alias = socket_host_launch_profile(
+            &[
+                "--extension".to_owned(),
+                "/x.js".to_owned(),
+                "-ne".to_owned(),
+            ],
+            "/root",
+        )
+        .expect("profile");
+        assert_eq!(short_alias, isolated);
         // Two specs that differ only by `no_extensions` never share a profile id.
         assert_ne!(discovering.profile_id, isolated.profile_id);
         let canonical = launch_profile_from_core(RpcLaunchProfileCore {

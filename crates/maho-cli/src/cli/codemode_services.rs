@@ -157,6 +157,7 @@ pub async fn complete(
                     ]),
                     timestamp: maho_ai::utils::diagnostics::now_ms(),
                     client_message_id: None,
+                    client_turn_id: None,
                 })],
                 tools: None,
             },

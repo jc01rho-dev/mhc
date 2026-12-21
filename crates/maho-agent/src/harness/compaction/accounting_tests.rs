@@ -15,6 +15,7 @@ fn user(text: &str) -> AgentMessage {
         content: UserContent::Text(text.to_owned()),
         timestamp: 0,
         client_message_id: None,
+        client_turn_id: None,
     }))
 }
 
@@ -81,6 +82,7 @@ fn media_bytes_sum_only_image_payloads() {
         content: UserContent::Blocks(vec![image("abcd")]),
         timestamp: 0,
         client_message_id: None,
+        client_turn_id: None,
     }));
     let tool_result = AgentMessage::Llm(Message::ToolResult(
         serde_json::from_value(json!({

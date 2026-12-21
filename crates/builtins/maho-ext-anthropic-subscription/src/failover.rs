@@ -1856,6 +1856,7 @@ mod tests {
                 content: maho_ai::types::UserContent::Text("check".into()),
                 timestamp,
                 client_message_id: None,
+                client_turn_id: None,
             })],
             ..Default::default()
         };

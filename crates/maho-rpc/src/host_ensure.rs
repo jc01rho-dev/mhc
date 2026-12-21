@@ -842,7 +842,9 @@ pub fn ensure_host_args(options: &EnsureHostOptions) -> Vec<String> {
 }
 /// Whether a host argument vector runs `--no-extensions` (senpi#8586): a task host never discovers extensions.
 pub fn host_runs_without_extensions(host_args: &[String]) -> bool {
-    host_args.iter().any(|arg| arg == "--no-extensions")
+    host_args
+        .iter()
+        .any(|arg| arg == "--no-extensions" || arg == "-ne")
 }
 /// Whether `start_host` failed because the spawned host never came up (senpi `ensureHost` refuses
 /// rather than reporting an opaque IO error for a host it could not bring online).
@@ -1432,6 +1434,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ensure_host_args(&stated), vec!["--no-extensions"]);
+        assert!(host_runs_without_extensions(&["-ne".into()]));
     }
     #[test]
     fn logical_socket_scheme_and_child_profile_args_match() {

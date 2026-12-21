@@ -110,7 +110,7 @@ fn recording_launch(dir: &std::path::Path) -> maho_rpc::host_launch::HostLaunch 
 // nothing": not ported here, the supervisor side. It needs a real supervised host whose
 // SIGSTOPped child the supervisor reports `lifecycle: "unresponsive"`, and TS recorder extensions discovered
 // from the agent dir. The fork does not port senpi's `host-child-health.ts`, so a mhc supervisor never reports
-// its own child unresponsive, and no `_test` engine override exists to drive it. What the case asserts about the
+// its own child unresponsive. What the case asserts about the
 // replacement is covered by the two tests below: the successor's argv is built from the recorded
 // isolation, never the replacing client's extension, and no successor is launched for a
 // generation that recorded no profile.

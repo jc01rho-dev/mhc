@@ -2459,6 +2459,8 @@ async fn session_context_entry_ids_stamp_projected_messages_only() {
     messages.push(AgentMessage::Llm(maho_ai::types::Message::User(
         maho_ai::types::UserMessage {
             client_message_id: None,
+
+            client_turn_id: None,
             content: maho_ai::types::UserContent::Text("live".into()),
             timestamp: 1,
         },
@@ -8003,6 +8005,42 @@ async fn an_edit_keeps_the_input_in_its_original_place() {
     );
 }
 
+#[tokio::test]
+async fn prepared_queue_callback_precedes_insertion_and_restore_keeps_identity() {
+    let session = test_session();
+    let observed = Arc::new(std::sync::Mutex::new(None));
+    let seen = observed.clone();
+    let check = session.clone();
+    session
+        .queue_rpc_input(
+            "hello",
+            None,
+            StreamingBehavior::FollowUp,
+            QueuedInputOptions {
+                client_message_id: Some("client-1".into()),
+                client_turn_id: Some("turn-1".into()),
+                on_queued_input: Some(Arc::new(move |prepared| {
+                    assert!(check.get_queued_inputs().is_empty());
+                    *seen.lock().unwrap() = Some(prepared);
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("queue");
+    let prepared = observed.lock().unwrap().take().expect("prepared");
+    assert_eq!(
+        prepared.identity.client_message_id.as_deref(),
+        Some("client-1")
+    );
+    assert_eq!(prepared.identity.client_turn_id.as_deref(), Some("turn-1"));
+    let restored = test_session();
+    restored.restore_prepared_input(prepared);
+    let queued = restored.get_queued_inputs();
+    assert_eq!(queued[0].client_message_id.as_deref(), Some("client-1"));
+    assert_eq!(queued[0].text, "hello");
+}
+
 /// senpi 1971: "tells two queued inputs with the same text apart".
 #[tokio::test]
 async fn two_queued_inputs_with_the_same_text_are_told_apart() {
@@ -9249,6 +9287,8 @@ fn session_stats_aggregate_over_entries() {
 fn message_fingerprint_formats_correctly() {
     let msg = AgentMessage::Llm(maho_ai::types::Message::User(maho_ai::types::UserMessage {
         client_message_id: None,
+
+        client_turn_id: None,
         content: maho_ai::types::UserContent::Text("hello".to_owned()),
         timestamp: 0,
     }));
@@ -19191,6 +19231,8 @@ fn a_session_without_compact_updates_mints_no_recovery_carrier() {
     *lock(&session.recovery_identity) = None;
     let message = AgentMessage::Llm(maho_ai::types::Message::User(maho_ai::types::UserMessage {
         client_message_id: None,
+
+        client_turn_id: None,
         content: maho_ai::types::UserContent::Text("hi".into()),
         timestamp: 1,
     }));
@@ -29242,6 +29284,7 @@ async fn a_filled_secret_in_the_transcript_is_masked_in_the_next_request_context
         content: maho_ai::types::UserContent::Text(format!("code {value}")),
         timestamp: 0,
         client_message_id: None,
+        client_turn_id: None,
     }));
     session.agent.set_messages(vec![message]);
     // The gate the request path runs: installed with the runner, masked for the provider copy.
@@ -29271,6 +29314,7 @@ fn the_request_scrub_leaves_an_unfilled_session_untouched() {
         content: maho_ai::types::UserContent::Text("plain text".into()),
         timestamp: 0,
         client_message_id: None,
+        client_turn_id: None,
     }));
     let scrubbed = session.secret_scrub_messages(vec![message]);
     let AgentMessage::Llm(maho_ai::types::Message::User(user)) = &scrubbed[0] else {

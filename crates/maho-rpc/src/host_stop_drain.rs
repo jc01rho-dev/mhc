@@ -683,6 +683,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn drain_refuses_a_pointer_whose_socket_answers_as_another_generation() {
+        assert_mismatched_generation_is_not_signalled(None).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drain_refuses_a_named_generation_when_another_generation_answers() {
+        assert_mismatched_generation_is_not_signalled(Some("current".into())).await;
+    }
+
+    #[cfg(unix)]
+    async fn assert_mismatched_generation_is_not_signalled(instance_id: Option<String>) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let temp = tempfile::tempdir().unwrap();
         let socket_path = temp.path().join("host.sock");
@@ -738,7 +749,7 @@ mod tests {
             &paths,
             DrainHostOptions {
                 socket: socket.into(),
-                instance_id: None,
+                instance_id,
                 wait_ms: None,
                 if_idle: false,
                 timeout_ms: Some(5_000),

@@ -74,3 +74,44 @@ fn isolated_like(mut handoff: HandoffOptions, recorded: &RpcLaunchProfile) -> Ha
     handoff.launch_profile_id = String::new();
     handoff
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_successor_replaces_every_isolation_spelling_and_keeps_the_recorded_extensions() {
+        let recorded = RpcLaunchProfile {
+            profile_id: String::new(),
+            core: crate::host_protocol_info::RpcLaunchProfileCore {
+                extensions: vec!["/recorded.js".into()],
+                multi_session: true,
+                no_extensions: true,
+                session_runtime: crate::host_protocol_info::SessionRuntimeKind::InProcess,
+            },
+        };
+        let handoff = HandoffOptions {
+            host_args: vec![
+                "--extension".into(),
+                "/replacement.js".into(),
+                "-ne".into(),
+                "--no-extensions".into(),
+                "-e".into(),
+                "/short.js".into(),
+            ],
+            policy: None,
+            env: Default::default(),
+            expected_runtime_build_id: None,
+            launch_profile_id: "before".into(),
+            readiness_ms: 0,
+            launch: None,
+            allow_downgrade: false,
+        };
+        let result = isolated_like(handoff, &recorded);
+        assert_eq!(
+            result.host_args,
+            vec!["--extension", "/recorded.js", "--no-extensions"]
+        );
+        assert!(result.launch_profile_id.is_empty());
+    }
+}

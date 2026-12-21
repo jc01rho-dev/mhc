@@ -317,6 +317,7 @@ fn summary_to_llm(summary: &str, prefix: &str, suffix: &str, timestamp: i64) -> 
         ))]),
         timestamp,
         client_message_id: None,
+        client_turn_id: None,
     })
 }
 
@@ -332,6 +333,7 @@ fn custom_message_to_llm(message: &CustomMessage) -> Message {
         content: UserContent::Blocks(content),
         timestamp: message.timestamp,
         client_message_id: None,
+        client_turn_id: None,
     })
 }
 
@@ -342,6 +344,7 @@ pub fn custom_agent_message_to_llm(message: &CustomAgentMessage) -> Message {
             content: UserContent::Blocks(vec![ContentBlock::text(bash_execution_to_text(bash))]),
             timestamp: bash.timestamp,
             client_message_id: None,
+            client_turn_id: None,
         }),
         CustomAgentMessage::Custom(custom) => custom_message_to_llm(custom),
         CustomAgentMessage::BranchSummary(branch) => branch.to_llm(),

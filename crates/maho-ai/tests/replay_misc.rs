@@ -358,6 +358,7 @@ fn hello_context() -> Context {
             content: UserContent::Text("Hello".into()),
             timestamp: 0,
             client_message_id: None,
+            client_turn_id: None,
         })],
         tools: None,
     }

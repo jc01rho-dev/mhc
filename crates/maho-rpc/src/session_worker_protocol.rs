@@ -932,7 +932,7 @@ mod tests {
             memory_only: true,
             speculative: false,
             telemetry_consent: None,
-            continued: false,
+            continued: true,
         };
         assert_eq!(
             profile_from_wire(&profile_to_wire(&profile)).unwrap(),

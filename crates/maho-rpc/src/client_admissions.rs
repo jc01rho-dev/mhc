@@ -102,6 +102,7 @@ pub struct ClientAbort {
 }
 
 /// The identity to stamp on the input, and the two moments the caller reports.
+#[derive(Clone)]
 pub struct AdmissionHooks {
     pub client_message_id: Option<String>,
     pub client_turn_id: Option<String>,
@@ -113,6 +114,9 @@ impl AdmissionHooks {
     /// The input went to a queue: persist it as `queued` with the prepared content.
     pub fn queued(&self, prepared: PreparedAdmissionInput) {
         if let (Some(admissions), Some(base)) = (&self.admissions, &self.base) {
+            if admissions.record(&base.client_message_id).is_some() {
+                return;
+            }
             admissions.save(ClientAdmissionRecord {
                 disposition: AdmissionDisposition::Queued,
                 state: AdmissionState::Queued { prepared },
@@ -195,7 +199,7 @@ pub struct ClientAdmissions {
     durable_session_id: String,
     state: Mutex<LedgerState>,
     /// The restore of persisted queued input; a failure is answered by every later `admit`.
-    ready: tokio::sync::OnceCell<Result<(), String>>,
+    ready: OnceLock<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
     has_identities: std::sync::atomic::AtomicBool,
 }
 
@@ -236,7 +240,7 @@ impl ClientAdmissions {
                 restoring: true,
                 ..Default::default()
             }),
-            ready: tokio::sync::OnceCell::new(),
+            ready: OnceLock::new(),
             has_identities: has_identities.into(),
         };
         // A ledger is built once per loaded session, so no turn can be live for a `running` record it reads:
@@ -278,7 +282,7 @@ impl ClientAdmissions {
         ledger
     }
 
-    fn existing_or_new(session: &Arc<dyn EffectSession>) -> Arc<Self> {
+    pub fn existing_or_new(session: &Arc<dyn EffectSession>) -> Arc<Self> {
         let route = session.effect_route();
         let durable = session.durable_session_id();
         let mut ledgers = registry();
@@ -304,8 +308,26 @@ impl ClientAdmissions {
     }
 
     /// Restored input keeps its place ahead of anything delivered after the ledger opened.
-    pub async fn ensure_ready(&self) -> Result<(), String> {
-        self.ready.get_or_init(|| self.restore()).await.clone()
+    pub async fn ensure_ready(self: &Arc<Self>) -> Result<(), String> {
+        let mut ready = self
+            .ready
+            .get_or_init(|| {
+                let (send, receive) = tokio::sync::watch::channel(None);
+                let ledger = self.clone();
+                tokio::spawn(async move {
+                    let result = ledger.restore().await;
+                    send.send_replace(Some(result));
+                });
+                receive
+            })
+            .clone();
+        let result = ready
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| "RPC admission restoration was dropped".to_owned())?
+            .clone()
+            .expect("restoration result");
+        result
     }
 
     pub fn has_identities(&self) -> bool {
@@ -573,7 +595,7 @@ impl ClientAdmissions {
         if client_message_id.is_none() && !host_minted {
             invoke(AdmissionHooks {
                 client_message_id: None,
-                client_turn_id: None,
+                client_turn_id,
                 admissions: None,
                 base: None,
             })
@@ -768,6 +790,7 @@ impl ClientAdmissions {
             .persist_header_now()
             .await
             .map_err(AdmitError::Failed)?;
+        throw_if_aborted(signal)?;
         let base = ClientAdmissionRecord {
             client_message_id: client_message_id.to_owned(),
             client_turn_id: client_turn_id.clone(),
@@ -849,6 +872,7 @@ pub(crate) mod test_session {
         pub header_writes: std::sync::atomic::AtomicUsize,
         /// When set, the next `restore_queued_input` parks until the channel fires (`reduceHistory` stall).
         pub restore_gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        pub restore_entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     }
 
     pub type AppendGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
@@ -874,6 +898,7 @@ pub(crate) mod test_session {
                 admitted: Mutex::default(),
                 header_writes: 0.into(),
                 restore_gate: Mutex::default(),
+                restore_entered: Mutex::default(),
             }
         }
         pub fn custom(&self, custom_type: &str) -> Vec<Value> {
@@ -933,6 +958,9 @@ pub(crate) mod test_session {
             prepared: PreparedAdmissionInput,
         ) -> BoxFuture<'_, Result<(), String>> {
             self.restored.lock().unwrap().push(prepared);
+            if let Some(entered) = self.restore_entered.lock().unwrap().take() {
+                let _ = entered.send(());
+            }
             let gate = self.restore_gate.lock().unwrap().take();
             async move {
                 if let Some(gate) = gate {
@@ -1485,6 +1513,8 @@ mod tests {
         );
         let (release, restore_gate) = tokio::sync::oneshot::channel();
         *fake.restore_gate.lock().unwrap() = Some(restore_gate);
+        let (entered, restoring) = tokio::sync::oneshot::channel();
+        *fake.restore_entered.lock().unwrap() = Some(entered);
         let ledger = Arc::new(ClientAdmissions::new(session));
         let controller = maho_ai::utils::abort::AbortController::new();
         let signal = controller.signal();
@@ -1492,6 +1522,7 @@ mod tests {
         let mut owner = Box::pin(ledger.admit(&command, start, Some(signal)));
         // The admission is parked in history restoration when the handoff abandons it.
         assert!(futures::poll!(&mut owner).is_pending());
+        restoring.await.unwrap();
         controller.abort(None);
         release.send(()).unwrap();
         assert!(matches!(owner.await, Err(AdmitError::Failed(_))));
@@ -1501,6 +1532,43 @@ mod tests {
             "an abandoned admission never starts a header write"
         );
         assert!(ledger.record("stalled-8061").is_none());
+    }
+
+    #[tokio::test]
+    async fn abandoned_preflight_during_restoration_never_invokes_input() {
+        let (fake, session) = session("ca-preflight-integration");
+        session.append_custom_entry(
+            CLIENT_ADMISSION_ENTRY,
+            json!({
+                "clientMessageId":"old", "durableSessionId":session.durable_session_id(),
+                "fingerprint":"old", "disposition":"queued", "state":"queued",
+                "prepared":{"clientMessageId":"old","text":"old","mode":"followUp","enqueueOrder":1}
+            }),
+        );
+        let (release, gate) = tokio::sync::oneshot::channel();
+        *fake.restore_gate.lock().unwrap() = Some(gate);
+        let (entered, restoring) = tokio::sync::oneshot::channel();
+        *fake.restore_entered.lock().unwrap() = Some(entered);
+        let preflights = Arc::new(crate::prompt_preflights::PromptPreflights::default());
+        let cancel = Arc::new(crate::prompt_preflights::PreflightCancel::default());
+        let cancelled = cancel.clone();
+        let ticket = preflights.track(move || cancelled.abort());
+        let ledger = ClientAdmissions::existing_or_new(&session);
+        let command = json!({"type":"prompt","message":"new","clientMessageId":"new"});
+        let mut admission = Box::pin(ledger.admit(&command, never_delivers, Some(cancel.signal())));
+        assert!(futures::poll!(&mut admission).is_pending());
+        restoring.await.unwrap();
+        assert_eq!(preflights.open_count(), 1);
+        preflights.abandon_all();
+        assert!(ticket.abandoned());
+        release.send(()).unwrap();
+        assert!(matches!(admission.await, Err(AdmitError::Failed(_))));
+        assert_eq!(
+            fake.header_writes.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(ledger.record("new").is_none());
+        ClientAdmissions::forget("ca-preflight-integration");
     }
 
     /// Hooks that count deliveries and hold the owner inside `invoke` until `release` fires.

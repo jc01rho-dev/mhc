@@ -991,6 +991,12 @@ pub struct UserMessage {
         skip_serializing_if = "Option::is_none"
     )]
     pub client_message_id: Option<String>,
+    #[serde(
+        rename = "clientTurnId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub client_turn_id: Option<String>,
 }
 
 /// Instructions and ordered declaration deltas at one point in the transcript.

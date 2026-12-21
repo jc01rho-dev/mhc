@@ -1626,6 +1626,7 @@ mod tests {
                     content: UserContent::Text("go".into()),
                     timestamp: 0,
                     client_message_id: None,
+                    client_turn_id: None,
                 }),
                 Message::Assistant(std::sync::Arc::new(assistant.clone())),
                 result.clone(),
