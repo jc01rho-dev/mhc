@@ -26,7 +26,7 @@ async fn a_bound_listener_or_a_missing_entry_is_not_taken_as_absent() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("busy.sock");
     let socket = path.to_str().unwrap();
-    assert!(!maho_rpc::host_ensure_liveness::registered_entry_may_be_absent(socket).await);
+    assert!(maho_rpc::host_ensure_liveness::registered_entry_may_be_absent(socket).await);
     let _listener = tokio::net::UnixListener::bind(&path).unwrap();
     assert!(!maho_rpc::host_ensure_liveness::registered_entry_may_be_absent(socket).await);
 }

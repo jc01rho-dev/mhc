@@ -161,6 +161,9 @@ async fn the_successor_argv_carries_only_the_recorded_extensions_and_no_extensio
         launch: Some(launch),
         allow_downgrade: false,
     };
+    // The handoff re-probes the endpoint before it launches anything: serve the dead generation's own protocol
+    // answer so the preflight sees the unresponsive isolated host the caller named.
+    let serve = serve_protocol(std::path::Path::new(&socket), &dead);
     let registered = read_host_registration(&paths).expect("read").expect("one");
     let replaced = tokio::time::timeout(
         BOUND,
@@ -206,7 +209,60 @@ async fn the_successor_argv_carries_only_the_recorded_extensions_and_no_extensio
         .collect();
     expected.extend(["--extension".to_owned(), recorded_extension.clone()]);
     expected.push("--no-extensions".to_owned());
-    assert_eq!(args, expected);
+    // prepare_successor prefixes the bind/replacing argv; the client's and inherited flags follow it.
+    assert_eq!(args[0], "--socket");
+    assert_eq!(args[1], socket);
+    assert_eq!(args[2], "--bind");
+    assert_eq!(args[3], format!("{socket}.next-1"));
+    assert_eq!(args[4], "--replace");
+    assert_eq!(&args[6..], expected.as_slice());
+    serve.abort();
+}
+
+/// Answers every probe on `socket` with the protocol `info` describes, so a handoff's preflight sees that host.
+#[cfg(unix)]
+fn serve_protocol(
+    socket: &std::path::Path,
+    info: &HostProtocolInfo,
+) -> tokio::task::JoinHandle<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let listener = tokio::net::UnixListener::bind(socket).expect("bind");
+    let data = serde_json::json!({
+        "protocolVersion": 1,
+        "serverVersion": "test",
+        "capabilities": ["generation_handoff"],
+        "instanceId": info.instance_id.clone(),
+        "lifecycle": "unresponsive",
+        "launch_profile": info.launch_profile.clone(),
+    });
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let data = data.clone();
+            tokio::spawn(async move {
+                let mut socket = tokio::io::BufReader::new(socket);
+                let mut line = String::new();
+                while socket.read_line(&mut line).await.unwrap_or(0) != 0 {
+                    let request: serde_json::Value =
+                        serde_json::from_str(&line).unwrap_or_default();
+                    let answer = serde_json::json!({
+                        "id": request["id"],
+                        "type": "response",
+                        "success": true,
+                        "data": data,
+                    });
+                    if socket
+                        .get_mut()
+                        .write_all(format!("{answer}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    line.clear();
+                }
+            });
+        }
+    })
 }
 
 /// A generation that recorded no launch profile is refused, and no successor is launched: the supervisor's loop

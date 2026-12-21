@@ -83,15 +83,15 @@ pub async fn registered_entry_may_be_absent(socket: &str) -> bool {
     if cfg!(windows) || socket.starts_with('\0') {
         return false;
     }
-    match stat_socket_identity(Path::new(socket)) {
-        Ok(Some(_)) => {
-            socket_entry_listener_state(socket, node_platform(), lsof_socket_holders)
-                .await
-                .verdict
-                != ListenerVerdict::Live
-        }
-        _ => false,
+    // A missing entry (`Ok(None)`) counts too: its listener state is `gone`, so a probe that accepted nothing
+    // really means nobody serves this path. A stat this process cannot complete stays refused.
+    if stat_socket_identity(Path::new(socket)).is_err() {
+        return false;
     }
+    socket_entry_listener_state(socket, node_platform(), lsof_socket_holders)
+        .await
+        .verdict
+        != ListenerVerdict::Live
 }
 
 const HOLDER_COMMAND_TIMEOUT_MS: u64 = 2_000;

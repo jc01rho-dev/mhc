@@ -254,21 +254,40 @@ mod tests {
     fn a_marked_observing_read_after_the_last_close_holds_nothing() {
         let mut watch = HostOccupancyWatch::new();
         let conns = ["obs", "worker"];
+        let holds = std::cell::Cell::new(false);
         let mut sent = Vec::<(String, usize)>::new();
         watch.watch(
             "obs",
             conns,
             |c| c != "obs",
-            |_| false,
+            |_| holds.get(),
             |to, rec| sent.push((to.to_owned(), rec["holders"].as_u64().unwrap() as usize)),
         );
         // Never held a session: still counts until its first open.
-        assert_eq!(sent, [("obs".into(), 1)]);
+        assert_eq!(sent.last(), Some(&("obs".to_owned(), 1)));
+        assert!(watch.begin(
+            "worker",
+            r#"{"type":"open_session","cwd":"/w"}"#,
+            conns,
+            |c| c != "obs",
+            |_| holds.get(),
+            |to, rec| sent.push((to.to_owned(), rec["holders"].as_u64().unwrap() as usize)),
+        ));
+        holds.set(true);
         watch.end(
             "worker",
             conns,
             |c| c != "obs",
-            |_| true,
+            |_| holds.get(),
+            |to, rec| sent.push((to.to_owned(), rec["holders"].as_u64().unwrap() as usize)),
+        );
+        assert_eq!(sent.last(), Some(&("obs".to_owned(), 1)));
+        // The session closed: with nothing held, this connection stops counting.
+        holds.set(false);
+        watch.refresh(
+            conns,
+            |c| c != "obs",
+            |_| holds.get(),
             |to, rec| sent.push((to.to_owned(), rec["holders"].as_u64().unwrap() as usize)),
         );
         assert_eq!(sent.last(), Some(&("obs".to_owned(), 0)));
@@ -278,13 +297,13 @@ mod tests {
             poll,
             conns,
             |c| c != "obs",
-            |_| false,
+            |_| holds.get(),
             |to, rec| sent.push((to.to_owned(), rec["holders"].as_u64().unwrap() as usize)),
         ));
         watch.refresh(
             conns,
             |c| c != "obs",
-            |_| false,
+            |_| holds.get(),
             |to, rec| sent.push((to.to_owned(), rec["holders"].as_u64().unwrap() as usize)),
         );
         assert_eq!(sent.last(), Some(&("obs".to_owned(), 0)));
@@ -296,12 +315,13 @@ mod tests {
     fn a_viewer_hold_host_lease_survives_its_worker_closing_and_ends_on_release() {
         let mut watch = HostOccupancyWatch::new();
         let conns = ["obs", "viewer"];
+        let holds = std::cell::Cell::new(false);
         let mut sent = Vec::<(String, usize)>::new();
         watch.watch(
             "obs",
             conns,
             |c| c != "obs",
-            |_| false,
+            |_| holds.get(),
             |to, rec| sent.push((to.to_owned(), rec["holders"].as_u64().unwrap() as usize)),
         );
         let lease = r#"{"type":"get_protocol_info","observe":true,"hold_host":true}"#;
@@ -310,22 +330,24 @@ mod tests {
             lease,
             conns,
             |c| c != "obs",
-            |_| false,
+            |_| holds.get(),
             |to, rec| sent.push((to.to_owned(), rec["holders"].as_u64().unwrap() as usize)),
         ));
         assert_eq!(sent.last(), Some(&("obs".to_owned(), 1)));
-        // The worker closes and the same socket only observes: the lease still holds it.
+        holds.set(true);
         watch.end(
             "viewer",
             conns,
             |c| c != "obs",
-            |_| true,
+            |_| holds.get(),
             |to, rec| sent.push((to.to_owned(), rec["holders"].as_u64().unwrap() as usize)),
         );
+        // The worker closed and the same socket only observes: the lease still holds it.
+        holds.set(false);
         watch.refresh(
             conns,
             |c| c != "obs",
-            |_| false,
+            |_| holds.get(),
             |to, rec| sent.push((to.to_owned(), rec["holders"].as_u64().unwrap() as usize)),
         );
         assert_eq!(sent.last(), Some(&("obs".to_owned(), 1)));
@@ -335,24 +357,24 @@ mod tests {
             release,
             conns,
             |c| c != "obs",
-            |_| false,
+            |_| holds.get(),
             |to, rec| sent.push((to.to_owned(), rec["holders"].as_u64().unwrap() as usize)),
         ));
         assert_eq!(sent.last(), Some(&("obs".to_owned(), 0)));
-        // A lease dies with the connection that took it.
+        // A lease dies with the connection that took it: once it is gone it no longer counts.
         assert!(!watch.begin(
             "viewer",
             lease,
             conns,
             |c| c != "obs",
-            |_| false,
+            |_| holds.get(),
             |to, rec| sent.push((to.to_owned(), rec["holders"].as_u64().unwrap() as usize)),
         ));
         watch.forget(
             "viewer",
-            conns,
+            ["obs"],
             |c| c != "obs",
-            |_| false,
+            |_| holds.get(),
             |to, rec| sent.push((to.to_owned(), rec["holders"].as_u64().unwrap() as usize)),
         );
         assert_eq!(sent.last(), Some(&("obs".to_owned(), 0)));

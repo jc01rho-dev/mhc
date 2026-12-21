@@ -735,7 +735,9 @@ mod tests {
             &paths,
             DrainHostOptions {
                 socket: socket.into(),
-                instance_id: None,
+                // The generation the pointer names is asked by name: a socket that answers as another generation
+                // is never signalled (senpi 9dc2de2df8, `answersAsTarget = named === undefined || answering === named`).
+                instance_id: Some("current".into()),
                 wait_ms: None,
                 if_idle: false,
                 timeout_ms: Some(5_000),
