@@ -94,6 +94,7 @@ static NON_RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| 
     patterns.push(regex::escape(GOOGLE_PLAN_ALLOWANCE_MARKER));
     patterns.extend(owned(&[
         r"(?:is not|are not) (?:supported|available) on the Google AI Ultra plan",
+        r"\b401\b[^\n]*run /login to sign in again",
         r"invalid request: tools\.",
         r"invalid request: functions\.",
         r"tools\.[^ ]*function\.parameters",

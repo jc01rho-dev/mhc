@@ -147,9 +147,9 @@ async fn linux(operation: Operation<'_>, name: &str) -> anyhow::Result<Option<St
         Operation::Delete(_) => {
             command.args(["clear", "service", SERVICE, "name", name]);
             let output = wait(command).await?;
-            if output.status.success() {
-                Ok(None)
-            } else if output.status.code() == Some(1) && output.stderr.is_empty() {
+            if output.status.success()
+                || (output.status.code() == Some(1) && output.stderr.is_empty())
+            {
                 Ok(None)
             } else {
                 Err(failure())

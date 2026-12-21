@@ -260,10 +260,10 @@ impl AuthInteraction for TestInteraction {
 
     fn notify(&self, event: AuthEvent) {
         if let AuthEvent::AuthUrl { url, .. } = &event {
-            if let Ok(parsed) = Url::parse(url) {
-                if let Some((_, nonce)) = parsed.query_pairs().find(|(key, _)| key == "nonce") {
-                    *self.mock.nonce.lock().unwrap() = nonce.into_owned();
-                }
+            if let Ok(parsed) = Url::parse(url)
+                && let Some((_, nonce)) = parsed.query_pairs().find(|(key, _)| key == "nonce")
+            {
+                *self.mock.nonce.lock().unwrap() = nonce.into_owned();
             }
             *self.auth_url.lock().unwrap() = Some(url.clone());
             let _ = self.authorize_tx.send(url.clone());

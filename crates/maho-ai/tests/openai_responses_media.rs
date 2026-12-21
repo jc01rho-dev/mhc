@@ -29,9 +29,11 @@ fn builtin(provider: &str, id: &str) -> Model {
         .clone()
 }
 
+type UploadedFile = (String, Vec<u8>);
+
 #[derive(Clone, Default)]
 struct MediaState {
-    uploads: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    uploads: Arc<Mutex<Vec<UploadedFile>>>,
     payload: Arc<Mutex<Option<Value>>>,
 }
 
