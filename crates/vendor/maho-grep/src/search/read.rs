@@ -131,11 +131,16 @@ fn same_identity(_: &std::fs::File, info: &std::fs::Metadata, path: &Path) -> io
     Ok((protected.dev(), protected.ino()) == (info.dev(), info.ino()))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn same_identity(file: &std::fs::File, _: &std::fs::Metadata, path: &Path) -> io::Result<bool> {
     use std::os::windows::fs::OpenOptionsExt;
     let protected = std::fs::File::options().access_mode(0).open(path)?;
     Ok(same_file::Handle::from_file(protected)? == same_file::Handle::from_file(file.try_clone()?)?)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_identity(_: &std::fs::File, _: &std::fs::Metadata, _: &Path) -> io::Result<bool> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 pub(super) fn search_one(

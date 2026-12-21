@@ -13,7 +13,7 @@ pub async fn search(
         ));
     }
     let guard = super::roots::IdentityGuard::load().await?;
-    let (identities, mut excluded_directories) = (guard.file_strings(), guard.dir_strings());
+    let (identities, mut excluded_directories) = (guard.file_paths(), guard.dirs);
     let cancel = maho_grep::CancelToken::new(request.timeout_ms);
     let aborted = std::sync::Arc::clone(&cancel.aborted);
     for path in &request.paths {
@@ -21,7 +21,6 @@ pub async fn search(
             .await
             .map_err(|error| GrepEngineError::EngineUnavailable(error.message))?;
         for dir in policy.dirs {
-            let dir = dir.to_string_lossy().into_owned();
             if !excluded_directories.contains(&dir) {
                 excluded_directories.push(dir);
             }

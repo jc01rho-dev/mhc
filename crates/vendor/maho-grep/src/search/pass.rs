@@ -6,6 +6,7 @@ use crate::matcher;
 use crate::walk::{self, Candidate};
 use crate::{GrepError, GrepFileCount, GrepMode, GrepOptions, GrepResult, GrepWarning};
 use rayon::prelude::*;
+use std::path::PathBuf;
 use std::time::Instant;
 
 const SEARCH_CHUNK: usize = 256;
@@ -91,15 +92,17 @@ pub fn search_guarded(
     identities: &[String],
     excluded_directories: &[String],
 ) -> Result<GrepResult, GrepError> {
-    search_with_identity_policy(options, cancel, identities, excluded_directories, false)
+    let identities: Vec<PathBuf> = identities.iter().map(PathBuf::from).collect();
+    let directories: Vec<PathBuf> = excluded_directories.iter().map(PathBuf::from).collect();
+    search_with_identity_policy(options, cancel, &identities, &directories, false)
 }
 
 /// Search a parent tree while omitting identity files discovered beneath it.
 pub fn search_filtered(
     options: &GrepOptions,
     cancel: &CancelToken,
-    identities: &[String],
-    excluded_directories: &[String],
+    identities: &[PathBuf],
+    excluded_directories: &[PathBuf],
 ) -> Result<GrepResult, GrepError> {
     search_with_identity_policy(options, cancel, identities, excluded_directories, true)
 }
@@ -107,8 +110,8 @@ pub fn search_filtered(
 fn search_with_identity_policy(
     options: &GrepOptions,
     cancel: &CancelToken,
-    identities: &[String],
-    excluded_directories: &[String],
+    identities: &[PathBuf],
+    excluded_directories: &[PathBuf],
     skip_identities: bool,
 ) -> Result<GrepResult, GrepError> {
     let start = Instant::now();

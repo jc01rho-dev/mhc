@@ -197,7 +197,10 @@ pub async fn enumerate_candidates(
             };
             // Drop protected identity files and their hard-link aliases before rg ever reads them (senpi#7528).
             if hides(&canonical, &metadata).map_err(io_error)? {
-                continue;
+                return Err(GrepEngineError::EngineUnavailable(format!(
+                    "IDENTITY_FILE_REFUSED {}",
+                    canonical.display()
+                )));
             }
             let inner = relative_path(&absolute, &root.path);
             let alias = if inner.is_empty() {
@@ -236,7 +239,7 @@ pub async fn enumerate_candidates(
     // Every candidate is classified over its whole content through an identity-authorized descriptor.
     for candidate in candidates.values() {
         check(deadline, signal)?;
-        match super::pinned_files::contains_nul(&candidate.absolute).await {
+        match super::pinned_files::contains_nul(&candidate.absolute, deadline, signal).await {
             Ok(true) => {
                 binary_paths.insert(candidate.canonical.clone());
             }
@@ -244,6 +247,7 @@ pub async fn enumerate_candidates(
             Err(super::pinned_files::PinnedFileError::Refused(message)) => {
                 return Err(GrepEngineError::EngineUnavailable(message));
             }
+            Err(super::pinned_files::PinnedFileError::Interrupted(error)) => return Err(error),
             Err(super::pinned_files::PinnedFileError::Io(message)) => {
                 result.warnings.push(maho_grep::GrepWarning {
                     path: Some(candidate.display.clone()),

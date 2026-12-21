@@ -112,7 +112,7 @@ pub(crate) fn order_candidates(files: &mut Vec<Candidate>) {
 pub(crate) fn collect(
     options: &GrepOptions,
     cancel: &CancelToken,
-    excluded_directories: &[String],
+    excluded_directories: &[PathBuf],
 ) -> Result<Candidates, GrepError> {
     if options.paths.is_empty() || options.paths.iter().any(|path| !Path::new(path).is_absolute()) {
         return Err(GrepError::PathNotFound(
@@ -132,7 +132,7 @@ pub(crate) fn collect(
     let cwd = Path::new(&options.cwd);
     let mut excluded_dirs: Vec<PathBuf> = Vec::new();
     for dir in excluded_directories {
-        let raw = PathBuf::from(dir);
+        let raw = dir.clone();
         if !excluded_dirs.contains(&raw) {
             excluded_dirs.push(raw);
         }

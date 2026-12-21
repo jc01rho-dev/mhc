@@ -15,6 +15,7 @@ pub(crate) const FD_BATCH: usize = 200;
 pub(crate) enum PinnedFileError {
     Refused(String),
     Io(String),
+    Interrupted(GrepEngineError),
 }
 
 fn classify_open_error(error: maho_machine_ops::MachineOpError) -> PinnedFileError {
@@ -26,22 +27,36 @@ fn classify_open_error(error: maho_machine_ops::MachineOpError) -> PinnedFileErr
 }
 
 /// Whether the file holds a NUL anywhere, read in bounded chunks through an authorized descriptor.
-pub(crate) async fn contains_nul(path: &Path) -> Result<bool, PinnedFileError> {
-    let mut file = open_tool_file(path, ToolFileOpen::read())
-        .await
-        .map_err(classify_open_error)?;
-    let mut buffer = vec![0_u8; CHUNK_BYTES];
-    loop {
-        let read = file
-            .read(&mut buffer)
+pub(crate) async fn contains_nul(
+    path: &Path,
+    deadline: Instant,
+    signal: &AbortSignal,
+) -> Result<bool, PinnedFileError> {
+    super::process::check(deadline, signal).map_err(PinnedFileError::Interrupted)?;
+    let operation = async {
+        let mut file = open_tool_file(path, ToolFileOpen::read())
             .await
-            .map_err(|error| PinnedFileError::Io(error.to_string()))?;
-        if read == 0 {
-            return Ok(false);
+            .map_err(classify_open_error)?;
+        let mut buffer = vec![0_u8; CHUNK_BYTES];
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .await
+                .map_err(|error| PinnedFileError::Io(error.to_string()))?;
+            if read == 0 {
+                return Ok(false);
+            }
+            if buffer[..read].contains(&0) {
+                return Ok(true);
+            }
         }
-        if buffer[..read].contains(&0) {
-            return Ok(true);
-        }
+    };
+    tokio::select! {
+        result = operation => result,
+        () = signal.cancelled() => Err(PinnedFileError::Interrupted(GrepEngineError::Aborted)),
+        () = tokio::time::sleep_until(deadline.into()) => Err(PinnedFileError::Interrupted(
+            GrepEngineError::EngineUnavailable("TIMED_OUT".into()),
+        )),
     }
 }
 
@@ -77,7 +92,15 @@ pub(crate) async fn search_pinned(
         let mut opened_candidates = Vec::with_capacity(batch.len());
         let mut files = Vec::with_capacity(batch.len());
         for &candidate in batch {
-            match open_tool_file(&candidate.absolute, ToolFileOpen::read()).await {
+            super::process::check(deadline, signal)?;
+            let opened = tokio::select! {
+                result = open_tool_file(&candidate.absolute, ToolFileOpen::read()) => result,
+                () = signal.cancelled() => return Err(GrepEngineError::Aborted),
+                () = tokio::time::sleep_until(deadline.into()) => {
+                    return Err(GrepEngineError::EngineUnavailable("TIMED_OUT".into()));
+                }
+            };
+            match opened {
                 Ok(file) => {
                     opened_candidates.push(candidate);
                     files.push(file);
@@ -120,7 +143,14 @@ pub(crate) async fn search_pinned(
         {
             for (index, mut file) in files.into_iter().enumerate() {
                 let mut content = Vec::new();
-                if let Err(error) = file.read_to_end(&mut content).await {
+                let read = tokio::select! {
+                    result = file.read_to_end(&mut content) => result,
+                    () = signal.cancelled() => return Err(GrepEngineError::Aborted),
+                    () = tokio::time::sleep_until(deadline.into()) => {
+                        return Err(GrepEngineError::EngineUnavailable("TIMED_OUT".into()));
+                    }
+                };
+                if let Err(error) = read {
                     warnings.push(maho_grep::GrepWarning {
                         path: Some(opened_candidates[index].display.clone()),
                         code: "IO_ERROR".into(),
@@ -192,6 +222,23 @@ mod tests {
     use crate::grep::rg::enumerate::Root;
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn binary_scan_honors_cancellation_and_expired_deadline() {
+        let signal = AbortSignal::default();
+        signal.abort();
+        let path = Path::new("not-opened");
+        assert!(matches!(
+            contains_nul(path, Instant::now(), &signal).await,
+            Err(PinnedFileError::Interrupted(GrepEngineError::Aborted))
+        ));
+        assert!(matches!(
+            contains_nul(path, Instant::now(), &AbortSignal::default()).await,
+            Err(PinnedFileError::Interrupted(
+                GrepEngineError::EngineUnavailable(message)
+            )) if message == "TIMED_OUT"
+        ));
+    }
 
     #[cfg(unix)]
     #[test]
