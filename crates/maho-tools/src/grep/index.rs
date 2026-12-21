@@ -232,6 +232,16 @@ pub fn create_grep_tool_definition(cwd: PathBuf, options: GrepToolOptions) -> To
                     info = Ok(meta);
                     path = selected;
                 }
+                // senpi#7528 (identity-read.ts): a grep root that is, aliases or lies inside a protected identity is
+                // refused before the engine opens anything.
+                maho_machine_ops::check_identity_access(&path)
+                    .await
+                    .map_err(|error| ToolError::Message(error.message))?;
+                if info.as_ref().is_ok_and(std::fs::Metadata::is_dir) {
+                    maho_machine_ops::identity_walk(&path)
+                        .await
+                        .map_err(|error| ToolError::Message(error.message))?;
+                }
                 check_filesystem_policy(
                     policy.as_ref(),
                     &path,

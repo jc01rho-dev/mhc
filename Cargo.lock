@@ -6923,6 +6923,7 @@ dependencies = [
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "tokio",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 

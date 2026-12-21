@@ -58,26 +58,44 @@ pub fn observe_process(pid: u32) -> ProcessObservation {
 }
 
 /// One bounded, non-blocking observation of `pid`; it spawns nothing.
+/// Uses `proc_pidinfo` for self and the shared `sysctl(KERN_PROC_PID)` reader for other PIDs so
+/// Seatbelt profiles that deny `process-info* (target others)` still observe children (senpi#8593).
 #[cfg(target_os = "macos")]
 pub fn observe_process(pid: u32) -> ProcessObservation {
-    /// `SZOMB` in `<sys/proc.h>`: exited and not yet reaped.
-    const SZOMB: u32 = 5;
-    let Ok(raw) = i32::try_from(pid) else {
-        return ProcessObservation::Unknown;
-    };
-    let Ok(info) = libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(raw, 1) else {
-        return if crate::host_reservations::process_is_live(pid) {
-            ProcessObservation::Unknown
-        } else {
-            ProcessObservation::Gone
+    if pid == std::process::id() {
+        /// `SZOMB` in `<sys/proc.h>`: exited and not yet reaped.
+        const SZOMB: u32 = 5;
+        let Ok(raw) = i32::try_from(pid) else {
+            return ProcessObservation::Unknown;
         };
-    };
-    if info.pbi_status == SZOMB {
-        return ProcessObservation::Gone;
+        let Ok(info) = libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(raw, 1) else {
+            return if crate::host_reservations::process_is_live(pid) {
+                ProcessObservation::Unknown
+            } else {
+                ProcessObservation::Gone
+            };
+        };
+        if info.pbi_status == SZOMB {
+            return ProcessObservation::Gone;
+        }
+        return ProcessObservation::Present {
+            ppid: info.pbi_ppid,
+            os_start: format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec),
+        };
     }
-    ProcessObservation::Present {
-        ppid: info.pbi_ppid,
-        os_start: format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec),
+    match maho_tools::kernel_process_identity::read_darwin_kinfo_proc(pid) {
+        Some(record) if record.zombie => ProcessObservation::Gone,
+        Some(record) => ProcessObservation::Present {
+            ppid: record.ppid,
+            os_start: record.libproc_start_string(),
+        },
+        None => {
+            if crate::host_reservations::process_is_live(pid) {
+                ProcessObservation::Unknown
+            } else {
+                ProcessObservation::Gone
+            }
+        }
     }
 }
 

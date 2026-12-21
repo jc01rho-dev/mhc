@@ -3485,7 +3485,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
             }
             Ok(maho_ext_api::ProviderRequestPreparation {
                 messages,
-                transform_payload: Arc::new(|payload| Box::pin(async move { Ok(payload) })),
+                transform_payload: Arc::new(|payload, _model| Box::pin(async move { Ok(payload) })),
                 transform_headers: Arc::new(|headers| Box::pin(async move { Ok(headers) })),
             })
         })
@@ -14831,22 +14831,26 @@ impl AgentSession {
                     })],
                     tools: None,
                 };
-                let request = session.model_runtime().stream_simple(
-                    &model,
-                    &context,
-                    Some(maho_ai::types::SimpleStreamOptions {
-                        stream: maho_ai::types::StreamOptions {
-                            max_tokens: Some(1),
-                            request: maho_ai::types::ProviderRequestOptions {
-                                signal: Some(ticket.signal.clone()),
-                                cwd: Some(session.cwd()),
-                                ..Default::default()
-                            },
+                // A policy that refuses the provider refuses its probe too (senpi#8465).
+                let mut options = maho_ai::types::SimpleStreamOptions {
+                    stream: maho_ai::types::StreamOptions {
+                        max_tokens: Some(1),
+                        request: maho_ai::types::ProviderRequestOptions {
+                            signal: Some(ticket.signal.clone()),
+                            cwd: Some(session.cwd()),
                             ..Default::default()
                         },
                         ..Default::default()
-                    }),
+                    },
+                    ..Default::default()
+                };
+                options.stream.request.async_on_payload = Some(
+                    Self::provider_request_payload_hook(Arc::downgrade(&session.inner)),
                 );
+                let request =
+                    session
+                        .model_runtime()
+                        .stream_simple(&model, &context, Some(options));
                 let remaining = (schedule.deadline_ms - session.fallback_now()).max(0.0);
                 // Pop events so their partial-message clones are freed instead of queued until drop.
                 let settled = async {
@@ -21608,6 +21612,39 @@ impl AgentSession {
         Arc::new(move || inner.upgrade().map(|inner| Self { inner }))
     }
 
+    /// The session's `before_provider_request` hook as the provider's async payload hook (senpi#8465): the event
+    /// carries the resolved request model. The direct API lanes pass it as `model` and leave `metadata` unset, so
+    /// fall back to it rather than dropping the model when only the metadata is absent. A refusal propagates as the
+    /// request's error, so the request is not sent.
+    fn provider_request_payload_hook(
+        inner: std::sync::Weak<AgentSessionInner>,
+    ) -> maho_ai::types::AsyncOnPayload {
+        Arc::new(move |payload, model, metadata| {
+            let weak = inner.clone();
+            Box::pin(async move {
+                let event_model = metadata
+                    .as_ref()
+                    .map(|request| request.model.clone())
+                    .unwrap_or_else(|| model.clone());
+                let inner = weak.upgrade().ok_or("Session disposed")?;
+                let runner = AgentSession { inner }.extension_runner.lock().await.clone();
+                match runner {
+                    Some(mut runner) => runner
+                        .emit_before_provider_request_with_metadata(
+                            payload,
+                            Some(event_model),
+                            metadata.map(|request| request.headers),
+                            None,
+                        )
+                        .await
+                        .map(Some)
+                        .map_err(|error| error.message),
+                    None => Ok(Some(payload)),
+                }
+            })
+        })
+    }
+
     /// senpi `sdk.ts` `streamFn`: per request, read the live provider retry/timeout settings,
     /// resolve the request service tier from the session, merge provider attribution headers and run
     /// the extension `before_provider_headers` hook as the `transformHeaders` stage, then forward
@@ -21693,43 +21730,22 @@ impl AgentSession {
                         slot_name: None,
                     };
                     let previous_payload = options.simple.stream.request.async_on_payload.take();
-                    let payload_session = Arc::downgrade(&session.inner);
+                    let session_payload =
+                        Self::provider_request_payload_hook(Arc::downgrade(&session.inner));
                     options.simple.stream.request.async_on_payload =
                         Some(Arc::new(move |payload, model, metadata| {
                             let previous = previous_payload.clone();
-                            let weak = payload_session.clone();
+                            let session_payload = session_payload.clone();
                             Box::pin(async move {
-                                // The event carries the resolved request model. The direct API lanes pass it
-                                // as `model` and leave `metadata` unset, so fall back to it rather than
-                                // dropping the model when only the metadata is absent.
-                                let event_model = metadata
-                                    .as_ref()
-                                    .map(|request| request.model.clone())
-                                    .unwrap_or_else(|| model.clone());
                                 let payload = match previous {
                                     Some(previous) => {
-                                        previous(payload.clone(), model, metadata.clone())
+                                        previous(payload.clone(), model.clone(), metadata.clone())
                                             .await?
                                             .unwrap_or(payload)
                                     }
                                     None => payload,
                                 };
-                                let inner = weak.upgrade().ok_or("Session disposed")?;
-                                let runner =
-                                    AgentSession { inner }.extension_runner.lock().await.clone();
-                                match runner {
-                                    Some(mut runner) => runner
-                                        .emit_before_provider_request_with_metadata(
-                                            payload,
-                                            Some(event_model),
-                                            metadata.map(|request| request.headers),
-                                            None,
-                                        )
-                                        .await
-                                        .map(Some)
-                                        .map_err(|error| error.message),
-                                    None => Ok(Some(payload)),
-                                }
+                                session_payload(payload, model, metadata).await
                             })
                         }));
                     let previous_response = options.simple.stream.request.async_on_response.take();

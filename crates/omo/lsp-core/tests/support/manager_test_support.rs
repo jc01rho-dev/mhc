@@ -125,6 +125,7 @@ impl ManagedLspClient for GatedClient {
                 items: Vec::new(),
                 unconfirmed: None,
                 transient_error: None,
+                unconfirmed: None,
             })
         })
     }

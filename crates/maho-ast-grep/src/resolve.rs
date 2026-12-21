@@ -102,8 +102,8 @@ impl Toolchain {
             out.push(PathBuf::from(path));
         }
         if let Some(home) = &self.home {
-            let managed = home
-                .join(".omo")
+            let omo_home = omo_home_from_env(home, std::env::var("OMO_HOME").ok().as_deref());
+            let managed = omo_home
                 .join("runtime")
                 .join("ast-grep")
                 .join(format!("{}-{}", self.platform, self.arch));
@@ -251,4 +251,23 @@ pub async fn resolve(toolchain: &Toolchain) -> Result<PathBuf, ToolError> {
         }
     }
     Err(toolchain.not_found_error(&candidates))
+}
+
+fn omo_home_from_env(home: &std::path::Path, configured: Option<&str>) -> std::path::PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return home.join(".omo");
+    };
+    let absolute = std::path::absolute(std::path::Path::new(raw))
+        .unwrap_or_else(|_| std::path::PathBuf::from(raw));
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }

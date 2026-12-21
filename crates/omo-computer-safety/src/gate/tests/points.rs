@@ -8,9 +8,9 @@ use omo_computer_core::listing::{Rect, WindowIdentity, WindowInfo};
 use omo_computer_core::params::Point;
 use omo_computer_core::untrusted::UntrustedText;
 
-use super::super::{gate, Gate, PointTarget, Resolution, VerbKind};
-use super::{at, exec, self_set, tables, window, TERMINAL};
-use crate::resolve::{resolve, TargetRef};
+use super::super::{Gate, PointTarget, Resolution, VerbKind, gate};
+use super::{TERMINAL, at, exec, self_set, tables, window};
+use crate::resolve::{TargetRef, resolve};
 
 fn wire(refusal: &Refusal) -> (&'static str, Option<&'static str>) {
     (refusal.code.wire(), refusal.reason.map(Reason::wire))

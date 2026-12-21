@@ -31,6 +31,7 @@ fn given_schema_when_inspected_then_it_is_an_object_with_task_tool_fields() {
         "category",
         "subagent_type",
         "run_in_background",
+        "promote",
         "name",
         "model",
         "load_skills",

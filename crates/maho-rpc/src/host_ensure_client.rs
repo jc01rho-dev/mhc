@@ -7,7 +7,7 @@ use crate::host_decision::{
     REQUIRED_HOST_CAPABILITIES, decide_host_action,
 };
 use crate::host_ensure::{EnsureHostOptions, HostUpgradePolicy};
-use crate::protocol_identity::host_launch_profile;
+use crate::protocol_identity::socket_host_launch_profile;
 
 /// The argv the supervisor gives its host child; the launch profile has to describe THAT host (senpi `hostChildArgv`,
 /// defined once in `host_ensure.rs`).
@@ -29,6 +29,7 @@ pub fn ensure_client(options: &EnsureHostOptions, started_by_us: bool) -> HostDe
         .map(|capability| (*capability).to_owned())
         .collect();
     required_capabilities.extend(requested_tool_runtime(&options.host_args));
+    let host_args = crate::host_ensure::ensure_host_args(options);
     HostDecisionClient {
         protocol_version: HOST_PROTOCOL_VERSION,
         required_capabilities,
@@ -40,10 +41,11 @@ pub fn ensure_client(options: &EnsureHostOptions, started_by_us: bool) -> HostDe
             let cwd = std::env::current_dir()
                 .map(|cwd| cwd.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            host_launch_profile(&host_child_argv(&options.host_args), &cwd).ok()
+            socket_host_launch_profile(&host_args, &cwd).ok()
         } else {
             None
         },
+        requires_no_extensions: crate::host_ensure::host_runs_without_extensions(&host_args),
         started_by_us,
         platform: platform().to_owned(),
     }
@@ -157,6 +159,18 @@ mod tests {
             ensure_client(&options(&["--tool-runtime", "child"]), false).required_capabilities,
             expected
         );
+    }
+
+    #[test]
+    fn a_no_extensions_ensure_declares_the_isolation_requirement() {
+        assert!(!ensure_client(&options(&[]), false).requires_no_extensions);
+        let isolated = EnsureHostOptions {
+            socket: "s".to_owned(),
+            no_extensions: true,
+            ..Default::default()
+        };
+        assert!(ensure_client(&isolated, false).requires_no_extensions);
+        assert!(ensure_client(&options(&["--no-extensions"]), false).requires_no_extensions);
     }
 
     #[test]

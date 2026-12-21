@@ -164,7 +164,13 @@ fn record(
         focused: ax.focused_in_app && scene.frontmost == Some(window.pid),
         is_on_screen: window.on_screen,
         space,
-        placement: Placement::Unknown,
+        // `kCGWindowIsOnscreen` is set iff the window is ordered on screen on the active Space;
+        // off-screen windows may live on another Space or be minimized/hidden until row 45 reads Spaces.
+        placement: if window.on_screen {
+            Placement::Current
+        } else {
+            Placement::Unknown
+        },
         in_use: false,
         minimized: ax.minimized,
         elevated: false,

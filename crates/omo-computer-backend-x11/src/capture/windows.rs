@@ -67,6 +67,18 @@ fn monitor_of<'a>(
         .or_else(|| readings.first())
 }
 
+/// EWMH `_NET_WM_DESKTOP` value indicating the window is sticky across every desktop.
+const ALL_DESKTOPS: u32 = 0xFFFF_FFFF;
+
+fn placement_of(client: &ClientWindow) -> Placement {
+    match (client.desktop, client.current_desktop) {
+        (Some(ALL_DESKTOPS), _) => Placement::Current,
+        (Some(desktop), Some(current)) if desktop == current => Placement::Current,
+        (Some(_), Some(_)) => Placement::Other,
+        _ => Placement::Unknown,
+    }
+}
+
 fn info(
     client: &ClientWindow,
     z: usize,
@@ -104,7 +116,7 @@ fn info(
         focused: client.focused,
         is_on_screen: client.placement.viewable && !client.placement.minimized && on_screen,
         space: client.desktop.map(|desktop| desktop.to_string()),
-        placement: Placement::Unknown,
+        placement: placement_of(client),
         in_use: false,
         minimized: client.placement.minimized,
         elevated: process.elevated,
@@ -157,6 +169,7 @@ mod tests {
             pid: Some(4242),
             focused: xid == 2,
             desktop: Some(0),
+            current_desktop: Some(0),
             placement: WindowPlacement {
                 rect: PixelRect {
                     x: 1400,
@@ -198,6 +211,7 @@ mod tests {
         assert_eq!((top.identity.pid, top.identity.process_start), (4242, 777));
         assert_eq!(top.display, "HDMI-1");
         assert!(top.is_on_screen);
+        assert_eq!(top.placement, Placement::Current);
         let hidden = &list.windows[1];
         assert!(hidden.minimized && !hidden.is_on_screen);
         let only = WindowFilter {
@@ -207,6 +221,51 @@ mod tests {
         let filtered = list_windows(&clients, &readings, &only, &facts);
         assert_eq!(filtered.windows.len(), 1);
         assert_eq!(filtered.windows[0].z, 1);
+    }
+
+    #[test]
+    fn placement_maps_ewmh_desktop_against_current_desktop() {
+        let server = FakeX::two_screens();
+        let readings = monitors::read(&server, None).expect("monitors");
+        let mut on_current = client(10, "current", false);
+        on_current.desktop = Some(1);
+        on_current.current_desktop = Some(1);
+        let mut sticky = client(11, "sticky", false);
+        sticky.desktop = Some(ALL_DESKTOPS);
+        sticky.current_desktop = None;
+        let mut on_other = client(12, "other", false);
+        on_other.desktop = Some(2);
+        on_other.current_desktop = Some(1);
+        let mut missing_window_desktop = client(13, "no-win-desktop", false);
+        missing_window_desktop.desktop = None;
+        missing_window_desktop.current_desktop = Some(1);
+        let mut missing_current_desktop = client(14, "no-current", false);
+        missing_current_desktop.desktop = Some(1);
+        missing_current_desktop.current_desktop = None;
+
+        let list = list_windows(
+            &[
+                on_current,
+                sticky,
+                on_other,
+                missing_window_desktop,
+                missing_current_desktop,
+            ],
+            &readings,
+            &WindowFilter::default(),
+            &|_| ProcessFacts::default(),
+        );
+        let placements: Vec<_> = list.windows.iter().map(|w| w.placement).collect();
+        assert_eq!(
+            placements,
+            vec![
+                Placement::Current,
+                Placement::Current,
+                Placement::Other,
+                Placement::Unknown,
+                Placement::Unknown,
+            ]
+        );
     }
 
     #[test]

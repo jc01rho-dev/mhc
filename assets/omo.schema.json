@@ -2669,6 +2669,16 @@
         "type": "string"
       }
     },
+    "evidence": {
+      "type": "object",
+      "properties": {
+        "retention_days": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "model_policy": {
       "type": "object",
       "properties": {
@@ -5081,6 +5091,16 @@
             "type": "string"
           }
         },
+        "evidence": {
+          "type": "object",
+          "properties": {
+            "retention_days": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
         "model_policy": {
           "type": "object",
           "properties": {
@@ -7492,6 +7512,16 @@
             "type": "string"
           }
         },
+        "evidence": {
+          "type": "object",
+          "properties": {
+            "retention_days": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
         "model_policy": {
           "type": "object",
           "properties": {
@@ -9902,6 +9932,16 @@
           "items": {
             "type": "string"
           }
+        },
+        "evidence": {
+          "type": "object",
+          "properties": {
+            "retention_days": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
         },
         "model_policy": {
           "type": "object",
@@ -12316,6 +12356,16 @@
               "type": "string"
             }
           },
+          "evidence": {
+            "type": "object",
+            "properties": {
+              "retention_days": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false
+          },
           "model_policy": {
             "type": "object",
             "properties": {
@@ -14728,6 +14778,16 @@
                   "type": "string"
                 }
               },
+              "evidence": {
+                "type": "object",
+                "properties": {
+                  "retention_days": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "additionalProperties": false
+              },
               "model_policy": {
                 "type": "object",
                 "properties": {
@@ -17139,6 +17199,16 @@
                   "type": "string"
                 }
               },
+              "evidence": {
+                "type": "object",
+                "properties": {
+                  "retention_days": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "additionalProperties": false
+              },
               "model_policy": {
                 "type": "object",
                 "properties": {
@@ -19549,6 +19619,16 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "evidence": {
+                "type": "object",
+                "properties": {
+                  "retention_days": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "additionalProperties": false
               },
               "model_policy": {
                 "type": "object",

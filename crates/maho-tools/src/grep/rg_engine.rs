@@ -95,7 +95,8 @@ pub async fn search_with_options(
             options.batch_budget,
             deadline,
             signal,
-            |canonical, info| guard.hides(canonical, info),
+            &guard.dirs,
+            |canonical, metadata| guard.hides(canonical, metadata),
         )
         .await?;
         // Identities are dropped while the candidates are collected (senpi#7528): before the ordinals, the binary scan

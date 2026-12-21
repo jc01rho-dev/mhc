@@ -154,6 +154,7 @@ impl ManagedLspClient for FakeGroupClient {
                 items,
                 unconfirmed: None,
                 transient_error: None,
+                unconfirmed: None,
             })
         })
     }

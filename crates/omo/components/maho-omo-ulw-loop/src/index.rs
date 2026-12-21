@@ -186,9 +186,10 @@ impl Extension for UlwLoopComponent {
                 let mtime_cache = Arc::clone(&start_mtime_cache);
                 let evidence_env = start_evidence_env.clone();
                 Box::pin(async move {
+                    let resolved_logger = ctx.logger.clone().or(logger);
                     if !sizes_only {
                         let retention_cwd = ctx.cwd.clone();
-                        let retention_logger = ctx.logger.clone().or_else(|| logger.clone());
+                        let retention_logger = resolved_logger.clone();
                         let retention_env = evidence_env;
                         // Upstream `deferUntilAfterFirstPaint`: the sweep runs once the host's deferred
                         // tick fires, inline on a host without one (isolated component tests).
@@ -210,7 +211,7 @@ impl Extension for UlwLoopComponent {
                         &ctx.cwd,
                         ctx.session_manager.session_id(),
                         reader.as_ref(),
-                        &ctx.logger.clone().or(logger),
+                        &resolved_logger,
                         &completion,
                         lifecycle.as_ref(),
                     )

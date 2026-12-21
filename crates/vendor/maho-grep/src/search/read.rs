@@ -1,6 +1,7 @@
 use super::sink::search_reader;
 use crate::cancel::{CancelToken, Checkpoint};
-use crate::walk::{Candidate, Identities};
+use crate::identity::Identities;
+use crate::walk::Candidate;
 use crate::{GrepMatch, GrepOptions, GrepWarning};
 use grep_regex::RegexMatcher;
 use std::fs::File;
@@ -137,11 +138,13 @@ mod tests {
             display: "candidate".into(),
         };
         std::fs::remove_file(&path).expect("replace candidate");
-        assert!(std::process::Command::new("mkfifo")
-            .arg(&path)
-            .status()
-            .expect("mkfifo")
-            .success());
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let options = GrepOptions {
@@ -154,7 +157,7 @@ mod tests {
                 &options,
                 &regex,
                 &CancelToken::new(None),
-                &Identities::new(&[]),
+                &Identities::new::<&Path>(&[]),
             );
             tx.send(result.err().map(|error| error.kind())).expect("result");
         });

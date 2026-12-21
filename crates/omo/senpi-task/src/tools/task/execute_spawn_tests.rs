@@ -8,7 +8,7 @@
 use pretty_assertions::assert_eq;
 
 use crate::manager::TaskManager;
-use crate::manager::manager_tests::fakes::default_manager;
+use crate::manager::manager_tests::fakes::{default_manager, wait_until};
 use crate::tools::task::execute::build_task_execute;
 use crate::tools::task::execute_batch::TaskToolResult;
 use crate::tools::task::execute_single::TaskExecuteDeps;
@@ -267,6 +267,106 @@ fn given_a_resolved_foreground_record_when_execution_completes_then_resolved_met
     assert_eq!(result.details.resolved_model, record.resolved_model);
     assert_eq!(result.details.model.as_deref(), Some(record.model.as_str()));
     assert_eq!(result.details.run_in_background, Some(false));
+}
+
+#[test]
+fn given_promote_false_when_the_budget_expires_then_the_foreground_run_returns_its_answer_inline() {
+    // given a foreground run with a budgeted context and an already-fired deadline.
+    let harness = default_manager();
+    let mut input = params("Kept", "quick", None);
+    input.promote = Some(false);
+    let context = TaskToolContext {
+        get_prompt_cache_safe_wait_seconds: Some(std::sync::Arc::new(|| Some(1))),
+        ..ctx()
+    };
+    let tool = TaskToolDeps::default();
+
+    // when the wait is held past the budget until the child completes.
+    let result = std::thread::scope(|scope| {
+        let completer = scope.spawn(|| {
+            wait_until("the unpromoted foreground wait to register", || {
+                harness
+                    .manager
+                    .resident_task_ids()
+                    .iter()
+                    .any(|id| harness.manager.waiter_count(id) > 0)
+            });
+            let task_id = harness
+                .manager
+                .resident_task_ids()
+                .into_iter()
+                .find(|id| harness.manager.waiter_count(id) > 0)
+                .expect("one foreground waiter");
+            harness
+                .in_process
+                .wait_handle(&task_id)
+                .complete("THE FINAL ANSWER");
+        });
+        let deps = TaskExecuteDeps {
+            manager: &harness.manager,
+            tool: &tool,
+            policy: &tool,
+        };
+        let execute = build_task_execute(
+            deps,
+            ForegroundWaitOptions {
+                env: Some(std::collections::HashMap::new()),
+                deadline: Some(std::time::Duration::ZERO),
+            },
+        );
+        let result = execute
+            .execute("call-promote-false", &input, None, None, &context)
+            .expect("execute should succeed");
+        completer.join().expect("completer joined");
+        result
+    });
+
+    // then the run was not promoted and its answer is returned inline.
+    assert_eq!(result.details.status, "completed");
+    assert_eq!(result.details.run_in_background, Some(false));
+    assert!(result.details.promoted.is_empty());
+    let text = first_text(&result);
+    assert!(text.contains("THE FINAL ANSWER"), "{text}");
+    assert!(!harness.manager.was_background(&result.details.task_id));
+}
+
+#[test]
+fn given_a_default_promote_foreground_run_when_the_budget_expires_then_the_promoted_task_id_is_recorded()
+ {
+    // given a foreground run with a budgeted context and an already-fired deadline.
+    let harness = default_manager();
+    let input = params("Kept", "quick", None);
+    let context = TaskToolContext {
+        get_prompt_cache_safe_wait_seconds: Some(std::sync::Arc::new(|| Some(1))),
+        ..ctx()
+    };
+    let tool = TaskToolDeps::default();
+    let deps = TaskExecuteDeps {
+        manager: &harness.manager,
+        tool: &tool,
+        policy: &tool,
+    };
+    let execute = build_task_execute(
+        deps,
+        ForegroundWaitOptions {
+            env: Some(std::collections::HashMap::new()),
+            deadline: Some(std::time::Duration::ZERO),
+        },
+    );
+
+    // when
+    let result = execute
+        .execute("call-promoted", &input, None, None, &context)
+        .expect("execute should succeed");
+
+    // then the run was promoted and its task id is recorded for the bridge.
+    assert_eq!(result.details.status, "running");
+    assert_eq!(result.details.run_in_background, Some(true));
+    assert_eq!(
+        result.details.promoted,
+        vec![result.details.task_id.clone()]
+    );
+    assert!(harness.manager.was_background(&result.details.task_id));
 }
 
 #[test]

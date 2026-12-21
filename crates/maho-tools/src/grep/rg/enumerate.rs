@@ -1,6 +1,5 @@
 use super::{
-    args::argument_cost,
-    argv::{argv_budget, pack_argv, platform, room_after},
+    argv::{argv_budget, argv_cost, pack_argv, platform, room_after},
     paths::{path_order, relative_path},
     process::{check, run},
 };
@@ -113,9 +112,22 @@ fn split_nul(output: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// Lists, filters and numbers the files a search covers. A file `hides` accepts is dropped as soon as it is resolved,
-/// before the binary scan, the numbering and the search see it: rg is never handed it, and `ordinal` stays the
-/// one-based index into the kept order that the walk position, `files_searched` and the resume cursor are read from.
+fn escape_rg_glob(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '[' | ']' | '*' | '?' | '{' | '}' | '!' => {
+                escaped.push('[');
+                escaped.push(ch);
+                escaped.push(']');
+            }
+            '\\' => escaped.push('/'),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn enumerate_candidates(
     roots: &[Arc<Root>],
@@ -125,7 +137,8 @@ pub async fn enumerate_candidates(
     budget: Option<usize>,
     deadline: Instant,
     signal: &AbortSignal,
-    hides: impl Fn(&Path, &std::fs::Metadata) -> bool,
+    excluded_directories: &[PathBuf],
+    hides: impl Fn(&Path, &std::fs::Metadata) -> std::io::Result<bool>,
 ) -> Result<Vec<Candidate>, GrepEngineError> {
     let platform = platform();
     let budget = budget.unwrap_or_else(|| argv_budget(platform));
@@ -138,6 +151,16 @@ pub async fn enumerate_candidates(
                 .map(str::to_owned)
                 .to_vec();
             args.extend(walk.iter().cloned());
+            // Keep rg from walking into any protected identity directory beneath this root (senpi#7528).
+            for dir in excluded_directories {
+                if let Ok(rel) = dir.strip_prefix(&root.path)
+                    && !rel.as_os_str().is_empty()
+                {
+                    let escaped = escape_rg_glob(&rel.to_string_lossy());
+                    args.extend(["-g".into(), format!("!{escaped}")]);
+                    args.extend(["-g".into(), format!("!{escaped}/**")]);
+                }
+            }
             args.extend(["--".into(), root.path.to_string_lossy().into_owned()]);
             split_nul(&run(&args, &root.cwd, None, deadline, signal).await?)
         };
@@ -160,7 +183,8 @@ pub async fn enumerate_candidates(
                     return Err(io_error(error));
                 }
             };
-            if hides(&canonical, &metadata) {
+            // Drop protected identity files and their hard-link aliases before rg ever reads them (senpi#7528).
+            if hides(&canonical, &metadata).map_err(io_error)? {
                 continue;
             }
             let inner = relative_path(&absolute, &root.path);
@@ -196,7 +220,8 @@ pub async fn enumerate_candidates(
         }
     }
     let mut binary_paths = BTreeSet::new();
-    let mut nul_scan: Vec<String> = [
+    // Scan only the already-filtered candidates so rg never opens a hidden identity file or alias (senpi#7528).
+    let nul_scan: Vec<String> = [
         "-a",
         "-l",
         "--null",
@@ -205,19 +230,21 @@ pub async fn enumerate_candidates(
         "--encoding",
         "none",
         "--no-mmap",
+        "-e",
+        "\\x00",
+        "--",
     ]
     .map(str::to_owned)
     .to_vec();
-    nul_scan.extend(walk.iter().cloned());
-    nul_scan.extend(["-e".into(), "\\x00".into(), "--".into()]);
     let room = room_after(&nul_scan, budget, platform);
-    // The scan names only the candidates kept above, so rg never opens a file the guard dropped; it re-walks no root.
-    // rg reads each named file in full: a NUL past its first search buffer still marks the file binary.
+    let enumerated: Vec<&Candidate> = candidates.values().collect();
+    // Scan the entire file, including NULs after rg's first search buffer.
     for batch in pack_argv(
-        candidates.values(),
-        |candidate| argument_cost(candidate, platform),
+        enumerated,
+        |candidate| argv_cost(&candidate.absolute.to_string_lossy(), platform),
         room,
     ) {
+        check(deadline, signal)?;
         let scan_cwd = &batch[0].root.cwd;
         let mut args = nul_scan.clone();
         args.extend(

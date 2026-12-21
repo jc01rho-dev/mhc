@@ -1,7 +1,7 @@
 //! Acceptance 88: the listing records, and every reply that can carry screen-derived
 //! text, require `observation.untrustedText:true`; wire validation rejects them without it.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::listing::{AppInfo, ElementInfo, Surface, WindowInfo};
 use crate::schema::engine_schema;
