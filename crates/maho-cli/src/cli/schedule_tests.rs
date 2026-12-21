@@ -684,6 +684,130 @@ async fn a_failure_without_a_reset_keeps_the_recurrence_interval() -> Result<()>
     Ok(())
 }
 
+struct CancelOnQuotaDelivery<'a> {
+    dir: &'a Path,
+    resets_at: u64,
+}
+#[async_trait::async_trait]
+impl Delivery for CancelOnQuotaDelivery<'_> {
+    async fn should_defer(
+        &self,
+        _: &ScheduledJob,
+        _: &dyn ProcessProbes,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+    async fn deliver(
+        &self,
+        event: &ScheduledPromptEvent,
+        _: &mut DeliveryLock,
+        _: &dyn ProcessProbes,
+        _: u64,
+    ) -> std::result::Result<(), DeliveryFailure> {
+        cancel_scheduled_job(self.dir, &event.id, None)
+            .map_err(|error| DeliveryFailure::new(error.to_string()))?;
+        Err(DeliveryFailure {
+            error: "usage limit".into(),
+            usage_limit_resets_at: Some(self.resets_at),
+        })
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_delivery_with_usage_limit_reset_prevents_rearm() -> Result<()> {
+    const T0: u64 = 1_790_000_000_000;
+    const EVERY: u64 = 60_000;
+    const RESET: u64 = T0 + 3_600_000;
+    let dir = tempfile::tempdir()?;
+    create_scheduled_job(
+        dir.path(),
+        NewScheduledJob {
+            session_id: "s".into(),
+            session_file: Some("/s.jsonl".into()),
+            cwd: "/w".into(),
+            prompt: "ping".into(),
+            due_at: T0,
+            every_ms: Some(EVERY),
+            permissions: JobPermissions::default(),
+        },
+        T0,
+    )?;
+    let delivery = CancelOnQuotaDelivery {
+        dir: dir.path(),
+        resets_at: RESET,
+    };
+    let probes = FixedNow(T0 + 1_000);
+    let options = RunDueOptions {
+        dir: dir.path(),
+        probes: &probes,
+        delivery: &delivery,
+        concurrency: 1,
+        delivery_timeout_ms: 1_000,
+        session_id: None,
+    };
+    let result = run_due_jobs(&options).await?;
+    assert_eq!(result.events.len(), 1);
+    assert_eq!(result.events[0]["outcome"], "failed");
+    assert!(result.events[0].get("nextDueAt").is_none());
+    assert!(list_scheduled_jobs(dir.path())?.jobs.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn out_of_range_usage_limit_reset_settles_and_keeps_regular_interval() -> Result<()> {
+    const T0: u64 = 1_790_000_000_000;
+    const EVERY: u64 = 60_000;
+    let dir = tempfile::tempdir()?;
+    create_scheduled_job(
+        dir.path(),
+        NewScheduledJob {
+            session_id: "s".into(),
+            session_file: Some("/s.jsonl".into()),
+            cwd: "/w".into(),
+            prompt: "ping".into(),
+            due_at: T0,
+            every_ms: Some(EVERY),
+            permissions: JobPermissions::default(),
+        },
+        T0,
+    )?;
+    let delivery = Recording {
+        events: Mutex::new(Vec::new()),
+        failure: true,
+        defer: false,
+        usage_limit_resets_at: Some(T0 + MAX_SCHEDULE_AHEAD_MS + 60_000),
+    };
+    let probes = FixedNow(T0 + 1_000);
+    let options = RunDueOptions {
+        dir: dir.path(),
+        probes: &probes,
+        delivery: &delivery,
+        concurrency: 1,
+        delivery_timeout_ms: 1_000,
+        session_id: None,
+    };
+    let result = run_due_jobs(&options).await?;
+    assert_eq!(result.events.len(), 1);
+    assert_eq!(result.events[0]["event"], "fired");
+    assert_eq!(result.events[0]["outcome"], "failed");
+    assert_eq!(result.events[0]["nextDueAt"], T0 + EVERY);
+    assert!(result.events[0].get("usageLimitResetsAt").is_none());
+    let listing = list_scheduled_jobs(dir.path())?;
+    assert!(
+        !listing
+            .jobs
+            .iter()
+            .any(|record| record.state == ScheduledJobState::Firing)
+    );
+    let pending = listing
+        .jobs
+        .iter()
+        .find(|record| record.state == ScheduledJobState::Pending)
+        .expect("pending");
+    assert_eq!(pending.job.due_at, T0 + EVERY);
+    Ok(())
+}
+
 /// Process probes whose clock is fixed, so a pass sees exactly the occurrence schedule under test.
 struct FixedNow(u64);
 #[async_trait::async_trait]

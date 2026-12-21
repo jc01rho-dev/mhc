@@ -198,23 +198,36 @@ pub fn stream_anthropic_subscription(
             Err(error) => (None, Some(error)),
         };
         let mut pool_error = pool_error;
-        // senpi#5600: duplicate Claude CLI account dirs left by a re-link are signed out and removed after the
-        // pool load's re-link and backfill, outside its store lock.
-        let retire_executable = deps.executable.clone();
-        let retire_source = deps.source;
-        let retire_resolve: crate::executable::ExecutableResolver = Arc::new(
-            move || -> anyhow::Result<(PathBuf, Option<crate::executable::ExecutableSource>)> {
-                Ok((retire_executable.clone(), retire_source))
-            },
-        );
-        crate::claude_cli_account_retire::retire_duplicates_in_store(
-            deps.store.as_ref(),
-            &deps.agent_dir,
-            &deps.environment,
-            &retire_resolve,
-            &|message| maho_ext_api::diagnostic(&message),
-        )
-        .await;
+        // senpi#5600: duplicate Claude CLI account dirs left by a re-link are signed out and removed after a
+        // successful pool load, outside its store lock, serialized per `agent_dir` and non-blocking so stream
+        // startup never stalls on `claude auth logout`.
+        if pool_error.is_none() {
+            let retire_store = Arc::clone(&deps.store);
+            let retire_agent_dir = deps.agent_dir.clone();
+            let retire_environment = deps.environment.clone();
+            let retire_executable = deps.executable.clone();
+            let retire_source = deps.source;
+            let retire_signal = signal.clone();
+            tokio::spawn(async move {
+                let retire_resolve: crate::executable::ExecutableResolver = Arc::new(
+                    move || -> anyhow::Result<(
+                        PathBuf,
+                        Option<crate::executable::ExecutableSource>,
+                    )> {
+                        Ok((retire_executable.clone(), retire_source))
+                    },
+                );
+                crate::claude_cli_account_retire::retire_duplicates_in_store(
+                    retire_store.as_ref(),
+                    &retire_agent_dir,
+                    &retire_environment,
+                    &retire_resolve,
+                    retire_signal.as_ref(),
+                    &|message| maho_ext_api::diagnostic(&message),
+                )
+                .await;
+            });
+        }
         let session = options.as_ref().and_then(|options| {
             options
                 .stream

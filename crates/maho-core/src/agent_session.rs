@@ -1463,10 +1463,16 @@ fn agent_message_content_blocks(message: &AgentMessage) -> &[maho_ai::types::Con
         AgentMessage::Llm(Message::Assistant(message)) => &message.content,
         AgentMessage::Llm(Message::ToolResult(message)) => &message.content,
         AgentMessage::Llm(Message::ConfigurationUpdate(message)) => &message.content,
-        AgentMessage::Custom(CustomAgentMessage::Custom(message)) => match &message.content {
-            CustomMessageContent::Blocks(blocks) => blocks,
-            CustomMessageContent::Text(_) => &[],
-        },
+        AgentMessage::Custom(CustomAgentMessage::Custom(message)) => {
+            if crate::messages::is_context_excluded_custom_message(&message.custom_type) {
+                &[]
+            } else {
+                match &message.content {
+                    CustomMessageContent::Blocks(blocks) => blocks,
+                    CustomMessageContent::Text(_) => &[],
+                }
+            }
+        }
         AgentMessage::Custom(
             CustomAgentMessage::BashExecution(_)
             | CustomAgentMessage::BranchSummary(_)
@@ -5076,6 +5082,14 @@ impl AgentSession {
         self.deadline_tracker
             .get()
             .and_then(crate::turn_deadline::AgentDeadlineTracker::current)
+    }
+
+    /// senpi `AgentDeadlineTracker::unsettled` (senpi#8804): whether the deadline-stopped run had to
+    /// be force-settled after both abort graces elapsed.
+    pub fn current_deadline_unsettled(&self) -> bool {
+        self.deadline_tracker
+            .get()
+            .is_some_and(crate::turn_deadline::AgentDeadlineTracker::unsettled)
     }
 
     /// senpi `SessionLifecycleController.deadlineStopped`: captured for the active run only.
@@ -9889,7 +9903,11 @@ impl AgentSession {
             }))
         });
         let _work = self.work_barrier.begin();
-        self.state().user_aborted = false;
+        {
+            let mut state = self.state();
+            state.user_aborted = false;
+            state.run_fallback_exhausted = false;
+        }
         // senpi#8061 (`5b0570bf50`): a preflight abandoned at the handoff grace stops counting as session work at the
         // abort, even while an await it cannot leave (a hung extension handler) still holds it, so a draining host can
         // park the session instead of keeping this generation alive. Releasing is once-only either way: the abort
@@ -11091,7 +11109,11 @@ impl AgentSession {
             return parked;
         }
         self.human_input_admitted(HumanInputKind::FollowUp);
-        self.state().user_aborted = false;
+        {
+            let mut state = self.state();
+            state.user_aborted = false;
+            state.run_fallback_exhausted = false;
+        }
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
         if let Err(error) = self
@@ -13668,8 +13690,9 @@ impl AgentSession {
             // the run settles instead of staying a debug line. A run whose fallback walk already reported an
             // exhausted chain reports that, not this notice.
             let report_unavailable = {
-                let state = self.state();
-                !state.user_aborted && !state.run_fallback_exhausted
+                let mut state = self.state();
+                let exhausted = std::mem::replace(&mut state.run_fallback_exhausted, false);
+                !state.user_aborted && !exhausted
             };
             if report_unavailable && !self.has_configured_fallback_chain() {
                 let tail = self.last_runtime_assistant();
@@ -22881,7 +22904,11 @@ impl AgentSession {
         }) {
             return Ok(());
         }
-        self.state().user_aborted = false;
+        {
+            let mut state = self.state();
+            state.user_aborted = false;
+            state.run_fallback_exhausted = false;
+        }
         self.restore_fallback_primary().await;
         let prior_compaction_generation = self.compaction_state().generation();
         self.revalidate_scheduled_continuation_admission()
@@ -25073,7 +25100,11 @@ impl AgentSession {
             }
             return Ok(false);
         }
-        self.state().user_aborted = false;
+        {
+            let mut state = self.state();
+            state.user_aborted = false;
+            state.run_fallback_exhausted = false;
+        }
         let mut messages = held_messages;
         if released_by_peer {
             messages.extend(self.engine_turn_input_messages());

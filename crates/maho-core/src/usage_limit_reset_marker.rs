@@ -37,7 +37,7 @@ pub fn take_usage_limit_reset_marker(text: &str) -> TakenResetMarker {
         regex::Regex::new(MARKER_LINE)
             .unwrap_or_else(|error| panic!("invalid static marker regex: {error}"))
     });
-    let Some(captures) = pattern.captures(text) else {
+    let Some(captures) = pattern.captures_iter(text).last() else {
         return TakenResetMarker {
             resets_at: None,
             rest: text.to_owned(),
@@ -110,5 +110,24 @@ mod tests {
         let taken = take_usage_limit_reset_marker("Usage limit reached");
         assert_eq!(taken.resets_at, None);
         assert_eq!(taken.rest, "Usage limit reached");
+    }
+
+    #[test]
+    fn the_last_marker_line_wins_when_earlier_stderr_contains_marker_shaped_text() {
+        let earlier = RESET - 60_000;
+        let text = format!(
+            "{}\nUsage limit reached\n{}",
+            format_usage_limit_reset_marker(earlier),
+            format_usage_limit_reset_marker(RESET)
+        );
+        let taken = take_usage_limit_reset_marker(&text);
+        assert_eq!(taken.resets_at, Some(RESET));
+        assert_eq!(
+            taken.rest,
+            format!(
+                "{}\nUsage limit reached",
+                format_usage_limit_reset_marker(earlier)
+            )
+        );
     }
 }

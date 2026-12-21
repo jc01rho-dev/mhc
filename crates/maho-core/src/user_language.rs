@@ -476,6 +476,11 @@ fn agent_message_to_llm(message: Cow<'_, AgentMessage>) -> Option<Message> {
 fn custom_to_llm(custom: &CustomAgentMessage) -> Option<Message> {
     match custom {
         CustomAgentMessage::BashExecution(bash) if bash.exclude_from_context == Some(true) => None,
+        CustomAgentMessage::Custom(custom)
+            if crate::messages::is_context_excluded_custom_message(&custom.custom_type) =>
+        {
+            None
+        }
         custom => Some(custom_agent_message_to_llm(custom)),
     }
 }

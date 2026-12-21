@@ -77,23 +77,30 @@ async fn fire_one<D: Delivery + ?Sized>(
             permissions: job.permissions.clone(),
         };
         let outcome = options.delivery.deliver(&event, &mut lock, options.probes, options.delivery_timeout_ms).await;
-        let resets_at = outcome.as_ref().err().and_then(|failure| failure.usage_limit_resets_at);
-        if let Some(resets_at) = resets_at
+        settle_occurrence(options.dir, &record, &ScheduledJob { fire_count: occurrence, last_fired_at: Some(fired_at), ..job.clone() }, occurrence, outcome.clone().map_err(|failure| failure.error))?;
+        let resets_at = outcome
+            .as_ref()
+            .err()
+            .and_then(|failure| failure.usage_limit_resets_at)
+            .filter(|resets_at| *resets_at <= fired_at.saturating_add(MAX_SCHEDULE_AHEAD_MS));
+        let cancelled = is_cancelled(options.dir, &job.id)?;
+        if !cancelled
+            && let Some(resets_at) = resets_at
             && let Some(next) = next_due_at
             && resets_at > next
         {
             // senpi#8793: every occurrence before the usage-limit reset would fail into the same limit, so the recurring job
-            // resumes at the reset. This occurrence still settles once and is never retried.
+            // resumes at the reset. This occurrence already settled once and is never retried.
             let next = ScheduledJob { fire_count: occurrence, last_fired_at: Some(fired_at), due_at: resets_at, ..job.clone() };
             rearm_recurring_job(options.dir, &next)?;
             next_due_at = Some(resets_at);
         }
-        settle_occurrence(options.dir, &record, &ScheduledJob { fire_count: occurrence, last_fired_at: Some(fired_at), ..job.clone() }, occurrence, outcome.clone().map_err(|failure| failure.error))?;
         let mut event = serde_json::json!({"event":"fired","id":job.id,"sessionId":job.session_id,"occurrence":occurrence,
             "outcome":if outcome.is_ok() {"delivered"} else {"failed"},"firedAt":fired_at,"dueAt":job.due_at});
         if let Err(failure) = outcome { event["error"] = failure.error.into(); }
         if let Some(resets_at) = resets_at { event["usageLimitResetsAt"] = resets_at.into(); }
         if let Some(next) = next_due_at
+            && !cancelled
             && !is_cancelled(options.dir, &job.id)?
         {
             event["nextDueAt"] = next.into();

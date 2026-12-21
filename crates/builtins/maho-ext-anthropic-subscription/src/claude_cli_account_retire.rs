@@ -9,11 +9,13 @@ use crate::{
     provider_id::ANTHROPIC_SUBSCRIPTION_PROVIDER_ID,
 };
 use maho_ai::auth::types::{Credential, CredentialStore};
+use maho_ai::utils::abort::AbortSignal;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
+    sync::{Arc, OnceLock},
 };
 
 /// Account dirs that are left over (senpi#5600): no slot references the dir, and its record names an account that is
@@ -50,6 +52,24 @@ pub async fn duplicate_account_dirs(agent_dir: &Path, accounts: &[AccountSlot]) 
 pub type AccountsReadFuture<'a> = Pin<Box<dyn Future<Output = Vec<AccountSlot>> + Send + 'a>>;
 pub type AccountsReader<'a> = Box<dyn Fn() -> AccountsReadFuture<'a> + Send + Sync + 'a>;
 
+type AgentDirRetirementLocks = std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>;
+
+/// Serializes duplicate-dir retirement per `agent_dir` so concurrent streams never race on
+/// `claude auth logout` or removing the same duplicate directory.
+fn retirement_lock_for(agent_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<AgentDirRetirementLocks> = OnceLock::new();
+    let key = std::fs::canonicalize(agent_dir).unwrap_or_else(|_| agent_dir.to_path_buf());
+    let mut locks = LOCKS
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(
+        locks
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
 pub struct RetireDuplicateAccountDirsOptions<'a> {
     pub agent_dir: &'a Path,
     /// The stored accounts, read again under the auth.json lock before each removal.
@@ -58,6 +78,8 @@ pub struct RetireDuplicateAccountDirsOptions<'a> {
     pub resolve_executable: &'a ExecutableResolver,
     /// The parent environment of the `claude auth logout` subprocess.
     pub parent_env: &'a BTreeMap<String, String>,
+    /// Optional cancellation signal forwarded to `claude auth logout` and directory removal.
+    pub signal: Option<&'a AbortSignal>,
     /// Told about every dir that could not be signed out or removed, so the user hears of it.
     pub report: &'a (dyn Fn(String) + Send + Sync),
 }
@@ -67,6 +89,14 @@ pub struct RetireDuplicateAccountDirsOptions<'a> {
 /// right before its removal, so a dir a slot references by then is kept. `removeAccountDir` signs out first and only
 /// then removes; a sign-out that cannot run still removes the dir and is reported, as an account removal is.
 pub async fn retire_duplicate_account_dirs(options: RetireDuplicateAccountDirsOptions<'_>) {
+    if options.signal.is_some_and(AbortSignal::aborted) {
+        return;
+    }
+    let dir_lock = retirement_lock_for(options.agent_dir);
+    let _guard = dir_lock.lock().await;
+    if options.signal.is_some_and(AbortSignal::aborted) {
+        return;
+    }
     let candidates =
         duplicate_account_dirs(options.agent_dir, &(options.read_accounts)().await).await;
     if candidates.is_empty() {
@@ -76,6 +106,9 @@ pub async fn retire_duplicate_account_dirs(options: RetireDuplicateAccountDirsOp
         .ok()
         .map(|(executable, _)| executable);
     for dir_id in candidates {
+        if options.signal.is_some_and(AbortSignal::aborted) {
+            return;
+        }
         let still_duplicate =
             duplicate_account_dirs(options.agent_dir, &(options.read_accounts)().await)
                 .await
@@ -91,7 +124,7 @@ pub async fn retire_duplicate_account_dirs(options: RetireDuplicateAccountDirsOp
             dir_id: &dir_id,
             executable: executable.as_deref(),
             parent_env: options.parent_env,
-            signal: None,
+            signal: options.signal,
         })
         .await
         {
@@ -100,6 +133,7 @@ pub async fn retire_duplicate_account_dirs(options: RetireDuplicateAccountDirsOp
                 account_dir.display()
             )),
             Ok(RemoveAccountDirOutcome::Removed | RemoveAccountDirOutcome::NotAnAccountDir) => {}
+            Err(_) if options.signal.is_some_and(AbortSignal::aborted) => return,
             Err(error) => (options.report)(format!(
                 "A duplicate Claude account dir ({}) could not be removed: {error}",
                 account_dir.display()
@@ -115,6 +149,7 @@ pub async fn retire_duplicates_in_store<'a>(
     agent_dir: &'a Path,
     environment: &'a BTreeMap<String, String>,
     resolve: &'a ExecutableResolver,
+    signal: Option<&'a AbortSignal>,
     report: &'a (dyn Fn(String) + Send + Sync),
 ) {
     let read_accounts: AccountsReader<'a> = Box::new(move || {
@@ -143,6 +178,7 @@ pub async fn retire_duplicates_in_store<'a>(
         read_accounts,
         resolve_executable: resolve,
         parent_env: environment,
+        signal,
         report,
     })
     .await;
@@ -305,6 +341,7 @@ mod tests {
             &fixture.agent_dir,
             &fixture.environment,
             &resolve,
+            None,
             &|message| report.lock().expect("reports").push(message),
         )
         .await;
@@ -373,6 +410,7 @@ mod tests {
             }),
             resolve_executable: &resolve,
             parent_env: &fixture.environment,
+            signal: None,
             report: &|message| report.lock().expect("reports").push(message),
         })
         .await;
@@ -412,6 +450,7 @@ mod tests {
             &fixture.agent_dir,
             &fixture.environment,
             &resolve,
+            None,
             &|message| report.lock().expect("reports").push(message),
         )
         .await;
@@ -420,6 +459,82 @@ mod tests {
         assert!(fixture.signed_out_dirs().is_empty());
         assert!(fixture.account_dir(OLDER).exists());
         assert!(fixture.account_dir(OLDEST).exists());
+        assert!(reports.lock().expect("reports").is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_retire_calls_for_the_same_agent_dir_sign_out_each_duplicate_once() {
+        let fixture = Fixture::new(None);
+        write_duplicate(
+            &fixture.agent_dir,
+            OLDER,
+            Some(r#"{"name":"default","signedInAt":0}"#),
+        );
+        std::fs::create_dir_all(fixture.account_dir(SIGNED_IN)).expect("signed-in dir");
+        let store = InMemoryCredentialStore::new();
+        seed_accounts(&store, vec![healthy_slot(SIGNED_IN)]).await;
+        let reports = collect_reports();
+        let report_a = reports.clone();
+        let report_b = reports.clone();
+        let resolve = fixture.resolver();
+
+        tokio::join!(
+            retire_duplicates_in_store(
+                &store,
+                &fixture.agent_dir,
+                &fixture.environment,
+                &resolve,
+                None,
+                &|message| report_a.lock().expect("reports").push(message),
+            ),
+            retire_duplicates_in_store(
+                &store,
+                &fixture.agent_dir,
+                &fixture.environment,
+                &resolve,
+                None,
+                &|message| report_b.lock().expect("reports").push(message),
+            ),
+        );
+
+        assert_eq!(
+            fixture.signed_out_dirs(),
+            [fixture.account_dir(OLDER).to_string_lossy().into_owned()]
+        );
+        assert!(!fixture.account_dir(OLDER).exists());
+        assert!(reports.lock().expect("reports").is_empty());
+    }
+
+    #[tokio::test]
+    async fn aborted_signal_skips_duplicate_retirement_without_diagnostics() {
+        let fixture = Fixture::new(None);
+        write_duplicate(
+            &fixture.agent_dir,
+            OLDER,
+            Some(r#"{"name":"default","signedInAt":0}"#),
+        );
+        std::fs::create_dir_all(fixture.account_dir(SIGNED_IN)).expect("signed-in dir");
+        let store = InMemoryCredentialStore::new();
+        seed_accounts(&store, vec![healthy_slot(SIGNED_IN)]).await;
+        let reports = collect_reports();
+        let report = reports.clone();
+        let resolve = fixture.resolver();
+        let controller = maho_ai::utils::abort::AbortController::new();
+        controller.abort(None);
+        let signal = controller.signal();
+
+        retire_duplicates_in_store(
+            &store,
+            &fixture.agent_dir,
+            &fixture.environment,
+            &resolve,
+            Some(&signal),
+            &|message| report.lock().expect("reports").push(message),
+        )
+        .await;
+
+        assert!(fixture.signed_out_dirs().is_empty());
+        assert!(fixture.account_dir(OLDER).exists());
         assert!(reports.lock().expect("reports").is_empty());
     }
 }

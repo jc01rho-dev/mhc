@@ -27,6 +27,14 @@ pub fn is_context_excluded_custom_message(_custom_type: &str) -> bool {
     false
 }
 
+pub(crate) fn is_context_excluded_agent_message(message: &AgentMessage) -> bool {
+    matches!(
+        message,
+        AgentMessage::Custom(CustomAgentMessage::Custom(custom))
+            if is_context_excluded_custom_message(&custom.custom_type)
+    )
+}
+
 pub fn filter_context_excluded_messages(messages: Vec<Value>) -> Vec<Value> {
     messages
 }
@@ -585,15 +593,25 @@ pub fn convert_agent_messages_for_transport(
             return plain;
         }
     }
-    // Same projection and failed-turn filter as the JSON `convert_to_llm` (the bash text, the
-    // summary wrappers and the custom content are built from the same fields), with the same
-    // reply-language notes; the messages are moved, not copied, either way.
+    // Same projection, context-exclusion filter and failed-turn filter as the JSON `convert_to_llm`
+    // (`CompactionSummaryMessage::to_llm` already appends `reply_language_note` when `userLanguage`
+    // is set), with the same reply-language notes; the messages are moved, not copied, either way.
     let mut converted = match crate::user_language::reply_language_edits(&messages) {
         Some(edits) => crate::user_language::convert_to_llm_with_reply_language(
             messages.into_iter().map(std::borrow::Cow::Owned),
             edits,
         ),
-        None => maho_agent::harness::messages::convert_to_llm(messages),
+        None => {
+            let filtered = if messages.iter().any(is_context_excluded_agent_message) {
+                messages
+                    .into_iter()
+                    .filter(|message| !is_context_excluded_agent_message(message))
+                    .collect()
+            } else {
+                messages
+            };
+            maho_agent::harness::messages::convert_to_llm(filtered)
+        }
     };
     converted.iter_mut().for_each(normalize_as_json_round_trip);
     if options.block_images {
@@ -1308,6 +1326,9 @@ mod tests {
                 json!({ "role": "compactionSummary", "summary": "compact", "tokensBefore": 9, "details": { "files": [] }, "timestamp": 12 }),
             ),
             agent_message(
+                json!({ "role": "compactionSummary", "summary": "compact-ko", "tokensBefore": 10, "userLanguage": "Korean", "userLanguageRequested": true, "timestamp": 12 }),
+            ),
+            agent_message(
                 json!({ "role": "configurationUpdate", "content": [{ "type": "text", "text": "effort" }], "effort": "high", "timestamp": 13 }),
             ),
             agent_message(assistant_value(
@@ -1367,6 +1388,10 @@ mod tests {
             let typed = convert_agent_messages_for_transport(transcript.clone(), &options);
             let via_json = convert_agent_messages_via_json(transcript.clone(), &options);
             assert_eq!(typed, via_json, "options: {options:?}");
+            assert!(has_text_starting_with(&typed, COMPACTION_SUMMARY_PREFIX));
+            assert!(typed.iter().filter_map(typed_image_content).flatten().any(
+                |block| matches!(block, ContentBlock::Text(text) if text.text.contains(&crate::user_language::reply_language_note("Korean", true)))
+            ));
             // The failed turn and its tool result are dropped, the excluded bash run skipped.
             assert_eq!(typed.len(), transcript.len() - 3);
             if options.block_images {

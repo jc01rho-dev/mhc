@@ -131,16 +131,11 @@ pub async fn read_process_start_ms(pid: u32) -> Result<Option<u64>> {
     }
     #[cfg(target_os = "macos")]
     {
-        // In process via libproc (arg 1 = zombies too, like `ps`): a `ps` spawn fails with EPERM
-        // inside the macOS sandbox. Second precision, matching the holder identity maho-core writes.
-        let Ok(pid) = i32::try_from(pid) else {
-            return Ok(None);
-        };
-        Ok(
-            libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 1)
-                .ok()
-                .and_then(|info| info.pbi_start_tvsec.checked_mul(1000)),
-        )
+        // In process via maho-core's libproc helper (arg 1 = zombies too, like `ps`): a `ps` spawn
+        // fails with EPERM inside the macOS sandbox. Second precision, matching holder records.
+        Ok(maho_core::schedule::runner_lease::darwin_process_start_ms(
+            pid,
+        ))
     }
     #[cfg(windows)]
     {

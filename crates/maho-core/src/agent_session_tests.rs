@@ -4743,7 +4743,8 @@ fn image_custom_message(data: &str) -> AgentMessage {
 #[test]
 fn the_in_place_final_admission_measure_matches_the_full_measure() {
     let session = test_session();
-    let messages = context_estimate_transcript(&"q".repeat(4 * 1024));
+    let mut messages = context_estimate_transcript(&"q".repeat(4 * 1024));
+    messages.push(image_custom_message(&"aGVsbG8=".repeat(250)));
     let extra = vec![
         image_custom_message(&"aGVsbG8=".repeat(300)),
         make_user_message("queued steering", None, None),
@@ -10642,6 +10643,105 @@ async fn the_turn_deadline_stops_a_held_run_and_releases_its_handlers() {
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].event, "turn_start");
     assert_eq!(errors[0].error, "handler released by the turn deadline");
+    session.dispose().await;
+}
+
+/// senpi#8804 / `b77f3c15ce`: a run held by an unbounded subscriber ignores both abort graces and
+/// `release_held_extension_handlers`, so the deadline tracker force-settles it via
+/// `abandon_turn_for_deadline` and leaves `current_deadline_unsettled()` true until new user input.
+#[tokio::test(start_paused = true)]
+async fn the_turn_deadline_force_settles_an_unabortable_run_and_marks_it_unsettled() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let session = test_session_in_agent_dir(agent_dir.path());
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("unreached", Default::default()).into(),
+        maho_ai::providers::faux::faux_assistant_message("recovered", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    handler_budget_settings(&session, 0, 0);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([
+            ("turn_inactivity_ms".to_owned(), json!(0)),
+            ("turn_max_runtime_ms".to_owned(), json!(1_000)),
+        ]))
+    });
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let _unbounded = session
+        .agent
+        .subscribe_unbounded(Arc::new(move |event, _signal| {
+            let holds = matches!(
+                &event,
+                maho_agent::types::AgentEvent::MessageStart { message, .. }
+                    if message.as_assistant().is_some()
+            );
+            let sender = holds.then(|| lock(&started_tx).take()).flatten();
+            Box::pin(async move {
+                if let Some(sender) = sender {
+                    let _ = sender.send(());
+                    std::future::pending::<()>().await;
+                }
+            })
+        }));
+    assert!(!session.current_deadline_unsettled());
+
+    let held = async {
+        started_rx.await.expect("unbounded subscriber entered");
+        assert!(session.agent_run_active.load(Ordering::SeqCst));
+    };
+    let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(session.prompt("start", Default::default()), held)
+    })
+    .await
+    .expect("deadline force-settles the unabortable run");
+
+    assert!(!session.is_streaming());
+    assert_eq!(
+        session.current_deadline().map(|deadline| deadline.kind),
+        Some(crate::turn_deadline::TurnDeadlineKind::MaxRuntime)
+    );
+    assert!(
+        session.current_deadline_unsettled(),
+        "force-settled deadline run must stay marked unsettled after settlement"
+    );
+    let terminal = session
+        .messages()
+        .into_iter()
+        .rev()
+        .find_map(|message| message.as_assistant().cloned())
+        .expect("terminal assistant message");
+    assert_eq!(terminal.stop_reason, maho_ai::types::StopReason::Aborted);
+    assert_eq!(
+        terminal.error_message.as_deref(),
+        Some(crate::turn_deadline::DEADLINE_ABANDONED_RUN_MESSAGE)
+    );
+
+    // Admitted user input clears the deadline hold and unsettled flag.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        session.prompt("continue", Default::default()),
+    )
+    .await
+    .expect("bounded follow-up prompt")
+    .expect("follow-up prompt succeeds");
+    assert!(!session.current_deadline_unsettled());
+    assert_eq!(session.current_deadline(), None);
     session.dispose().await;
 }
 
@@ -26613,13 +26713,25 @@ mod model_switch_marker {
 
     /// senpi 9e0581f7c0 (senpi#8758): a fallback walk that ran out of rungs reports only
     /// `retry_fallback_exhausted`; the turn-end unavailable notice belongs to a model no chain governs, not to
-    /// the walk's last (fallback) rung.
+    /// the walk's last (fallback) rung, and the exhausted flag is consumed so a subsequent turn on an
+    /// unchained model reports unavailable.
     #[tokio::test]
     async fn an_exhausted_chain_reports_no_unavailable_event_at_turn_end() {
         let limit = r#"429 {"error":{"type":"rate_limit_error","message":"You have hit your session limit; resets in 5 hours"}}"#.to_owned();
-        let (session, _calls, core) =
-            fallback_session(retry_settings(json!({})), None, BTreeMap::new());
+        let (session, _calls, core) = fallback_session(
+            retry_settings(json!({"fallbackRevertPolicy": "never"})),
+            None,
+            BTreeMap::new(),
+        );
         core.set_responses(vec![
+            FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some(limit.clone()),
+                    ..Default::default()
+                },
+            )),
             FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
                 "",
                 maho_ai::providers::faux::FauxAssistantMessageOptions {
@@ -26652,13 +26764,35 @@ mod model_switch_marker {
         }));
         prompt(&session, "exhaust the chain on a usage limit").await;
 
-        let events = lock(&observed);
-        assert_eq!(events.0, vec![PRIMARY.to_owned()]);
+        assert_eq!(session.model().id, "faux-2");
         assert!(
-            events.1.is_empty(),
-            "an exhausted chain must not also report unavailable: {:?}",
-            events.1
+            !session.has_configured_fallback_chain(),
+            "fallbackRevertPolicy: never must keep the session on the unchained fallback rung"
         );
+        {
+            let events = lock(&observed);
+            assert_eq!(events.0, vec![PRIMARY.to_owned()]);
+            assert!(
+                events.1.is_empty(),
+                "an exhausted chain must not also report unavailable: {:?}",
+                events.1
+            );
+        }
+
+        // Once the fallback state is cleared (as a manual model selection does), the next turn
+        // starting on `FALLBACK` must report unavailable rather than inheriting a stale flag.
+        let current_model = session.model();
+        if let Some(controller) = session.retry_fallback.lock().await.as_mut() {
+            controller.clear_for_manual_model_change(&current_model);
+            session.state().spent_accounts = controller.spent_accounts();
+        }
+        prompt(
+            &session,
+            "hit a usage limit directly on the unchained model",
+        )
+        .await;
+        let events = lock(&observed);
+        assert_eq!(events.1, vec![FALLBACK.to_owned()]);
     }
 
     #[tokio::test]

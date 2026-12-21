@@ -202,12 +202,7 @@ pub async fn run_print_session(
         // assistant is copied (and hydrated) here. It is the same message.
         Ok(()) if !json_mode => {
             let assistant = session.last_runtime_assistant();
-            write_usage_limit_reset_marker(&mut diagnostics, assistant.as_ref()).await?;
-            let rendered =
-                format_print_result(assistant.as_ref()).map_err(std::io::Error::other)?;
-            output.write_all(rendered.stdout.as_bytes()).await?;
-            diagnostics.write_all(rendered.stderr.as_bytes()).await?;
-            rendered.exit_code
+            write_text_print_output(&mut output, &mut diagnostics, assistant.as_ref()).await?
         }
         // senpi v2026.10.27-2: JSON mode shares text mode's exit status, so a parent that only checks
         // the code never takes an errored or aborted run for success.
@@ -337,6 +332,27 @@ pub fn json_run_failed(message: Option<&AssistantMessage>) -> bool {
     message.is_some_and(|message| {
         matches!(message.stop_reason, StopReason::Error | StopReason::Aborted)
     })
+}
+/// Writes text print-mode stdout/stderr and appends the usage-limit reset marker at the end of
+/// stderr so `stderr_tail` readers keep the marker even when the error body is long (senpi#8793).
+async fn write_text_print_output<O, D>(
+    output: &mut O,
+    diagnostics: &mut D,
+    assistant: Option<&AssistantMessage>,
+) -> std::io::Result<i32>
+where
+    O: tokio::io::AsyncWrite + Unpin,
+    D: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let rendered = format_print_result(assistant).map_err(std::io::Error::other)?;
+    output.write_all(rendered.stdout.as_bytes()).await?;
+    diagnostics.write_all(rendered.stderr.as_bytes()).await?;
+    if !rendered.stderr.is_empty() && !rendered.stderr.ends_with('\n') {
+        diagnostics.write_all(b"\n").await?;
+    }
+    write_usage_limit_reset_marker(diagnostics, assistant).await?;
+    Ok(rendered.exit_code)
 }
 /// senpi#8793: a parent schedule runner pauses a recurring job until a usage limit this turn hit
 /// resets, so a failed print-mode run names that reset on stderr in a machine-written line.
@@ -748,14 +764,17 @@ mod tests {
             "providerDiagnostic":{"category":"quota","evidence":"structured_code","resetsAt":resets_at}
         }))
         .unwrap();
+        let mut stdout = Vec::new();
         let mut diagnostics = Vec::new();
-        write_usage_limit_reset_marker(&mut diagnostics, Some(&quota))
+        let exit_code = write_text_print_output(&mut stdout, &mut diagnostics, Some(&quota))
             .await
             .unwrap();
+        assert_eq!(exit_code, 1);
+        assert!(stdout.is_empty());
         assert_eq!(
             String::from_utf8(diagnostics).unwrap(),
             format!(
-                "{}\n",
+                "usage limit\n{}\n",
                 maho_core::usage_limit_reset_marker::format_usage_limit_reset_marker(
                     u64::try_from(resets_at).unwrap()
                 )

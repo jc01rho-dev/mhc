@@ -1772,6 +1772,13 @@ impl Agent {
                 abandoned.listener_abandon,
             )
         };
+        // Guard the terminal run context so cancellation or a panicking subscriber during
+        // `emit_abandoned_run` still calls `finish_run_if_active` and never leaves the agent stuck.
+        let mut guard = RunGuard {
+            agent: self,
+            controller: &terminal_controller,
+            finished: false,
+        };
         if !abandoned_controller.signal().aborted() {
             abandoned_controller.abort(Some(reason.clone()));
         }
@@ -1783,10 +1790,11 @@ impl Agent {
         crate::agent_loop::emit_abandoned_run(
             &config,
             reason.message,
-            &run_event_sink(self.clone(), Some(terminal_signal.clone())),
+            &run_event_sink(self.clone(), Some(terminal_signal)),
         )
         .await;
-        self.finish_run_if_active(&terminal_signal);
+        guard.finished = true;
+        drop(guard);
         true
     }
 

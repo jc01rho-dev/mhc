@@ -199,6 +199,16 @@ pub(crate) fn native_identity() -> std::result::Result<(u64, u64), String> {
     Ok((boot, start))
 }
 
+/// darwin process start instant (ms, second precision) via `libproc` (arg 1 includes zombies,
+/// matching `ps`), read in process without spawning `/bin/ps` (EPERM inside the macOS sandbox).
+#[cfg(target_os = "macos")]
+pub fn darwin_process_start_ms(pid: u32) -> Option<u64> {
+    let pid = i32::try_from(pid).ok()?;
+    libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 1)
+        .ok()
+        .and_then(|info| info.pbi_start_tvsec.checked_mul(1000))
+}
+
 /// darwin boot instant (ms, second precision) from `kern.boottime`, read in process without a
 /// `sysctl` spawn so it also works inside the macOS sandbox.
 #[cfg(target_os = "macos")]
