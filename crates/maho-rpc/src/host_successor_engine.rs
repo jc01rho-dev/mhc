@@ -101,3 +101,22 @@ fn report_environment(env: &HashMap<String, Option<String>>) -> HashMap<String, 
     }
     merged
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_successor_report_parses_only_a_complete_wire_engine() {
+        assert!(parse_report("").is_none());
+        assert!(parse_report("not json").is_none());
+        let engine = parse_report("{\"text\":\"1.2.0\",\"ordinal\":[2026,12,1,0,0]}")
+            .expect("a complete report is an engine");
+        assert_eq!(engine.text, "1.2.0");
+        assert_eq!(engine.ordinal, [2026, 12, 1, 0, 0]);
+        assert!(
+            parse_report("{\"text\":\"1.2.0\",\"ordinal\":[2026,12,1]}").is_none(),
+            "a short ordinal is not an engine"
+        );
+    }
+}

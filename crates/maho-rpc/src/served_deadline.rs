@@ -50,3 +50,20 @@ pub async fn run_with_served_deadline<T>(
         return None;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exchange_that_finishes_inside_its_slice_returns_its_output() {
+        let result = run_with_served_deadline(1_000, || 0, async { 7 }).await;
+        assert_eq!(result, Some(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_peer_is_refused_once_its_extensions_are_spent() {
+        let result = run_with_served_deadline(100, || 0, std::future::pending::<()>()).await;
+        assert!(result.is_none());
+    }
+}

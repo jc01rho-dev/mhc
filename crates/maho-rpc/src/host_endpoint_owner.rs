@@ -180,3 +180,48 @@ pub fn retirement_refusal(
         )))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths() -> (tempfile::TempDir, crate::host_daemon_paths::HostDaemonPaths) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let paths = crate::host_daemon_paths::create_host_daemon_paths(
+            socket.to_str().unwrap(),
+            dir.path(),
+        );
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        (dir, paths)
+    }
+
+    #[test]
+    fn a_drain_without_an_admission_licenses_no_successor() {
+        let (_dir, paths) = paths();
+        let engine = engine_identity_of("1.2.0", [2026.0, 12.0, 1.0, 0.0, 0.0]);
+        claim_endpoint(&paths, "g1").unwrap();
+        assert!(retirement_refusal(&paths, &engine, 0).unwrap().is_none());
+        assert!(retire_endpoint(&paths, "g1", EndpointRetirement { admission: None }).unwrap());
+        assert!(retirement_refusal(&paths, &engine, 0).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_admitted_retirement_licenses_only_the_admitted_engine_and_expires() {
+        let (_dir, paths) = paths();
+        let engine = engine_identity_of("1.2.0", [2026.0, 12.0, 1.0, 0.0, 0.0]);
+        let other = engine_identity_of("1.3.0", [2026.0, 12.0, 20.0, 0.0, 0.0]);
+        claim_endpoint(&paths, "g1").unwrap();
+        let retirement = EndpointRetirement {
+            admission: Some(EndpointAdmission {
+                id: "a".into(),
+                until: 100,
+                engine: Some(EndpointEngine::of(&engine)),
+            }),
+        };
+        assert!(retire_endpoint(&paths, "g1", retirement).unwrap());
+        assert!(retirement_refusal(&paths, &engine, 50).unwrap().is_none());
+        assert!(retirement_refusal(&paths, &other, 50).unwrap().is_some());
+        assert!(retirement_refusal(&paths, &engine, 101).unwrap().is_some());
+    }
+}

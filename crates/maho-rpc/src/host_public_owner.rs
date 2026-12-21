@@ -70,3 +70,29 @@ pub fn replacer_downgrade_detail(
 pub fn replacer_downgrade_detail_for_self(replacer: Option<&PublicSocketOwner>) -> Option<String> {
     replacer_downgrade_detail(replacer, engine_build_identity())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replacer_without_a_newer_engine_must_not_replace_this_host() {
+        let own = engine_identity_of("1.2.0", [2026.0, 12.0, 1.0, 0.0, 0.0]);
+        assert!(replacer_downgrade_detail(None, &own).is_none());
+        let unknown = PublicSocketOwner {
+            instance_id: None,
+            engine: None,
+        };
+        assert!(replacer_downgrade_detail(Some(&unknown), &own).is_some());
+        let older = PublicSocketOwner {
+            instance_id: None,
+            engine: Some(engine_identity_of("1.1.0", [2026.0, 1.0, 1.0, 0.0, 0.0])),
+        };
+        assert!(replacer_downgrade_detail(Some(&older), &own).is_some());
+        let newer = PublicSocketOwner {
+            instance_id: None,
+            engine: Some(engine_identity_of("1.3.0", [2026.0, 12.0, 20.0, 0.0, 0.0])),
+        };
+        assert!(replacer_downgrade_detail(Some(&newer), &own).is_none());
+    }
+}

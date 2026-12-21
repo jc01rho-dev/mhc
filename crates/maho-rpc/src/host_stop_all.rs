@@ -41,6 +41,47 @@ pub struct StopAllResult {
 /// publication fails, and an unreadable `reservations/` reads as no claims), and a superseded generation cannot be
 /// asked at all. So a superseded generation, or a current one that does not answer, is `sessions_unknown` - never
 /// empty. Only `force` stops what cannot be proven empty.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(current: bool, sessions: usize) -> crate::host_generations::HostGenerationRow {
+        crate::host_generations::HostGenerationRow {
+            instance_id: "g".into(),
+            generation: 0.0,
+            pid: 1,
+            engine_version: None,
+            rss_mb: None,
+            host_rss_mb: None,
+            sessions,
+            current,
+            alive: true,
+            host: None,
+        }
+    }
+
+    #[test]
+    fn unforced_stop_all_refuses_unprovable_or_occupied_generations() {
+        assert_eq!(all_generations_occupancy(&[], true, Some(0)), None);
+        assert_eq!(
+            all_generations_occupancy(&[row(true, 1)], true, Some(1)),
+            Some("sessions_live")
+        );
+        assert_eq!(
+            all_generations_occupancy(&[row(true, 0)], true, Some(0)),
+            None
+        );
+        assert_eq!(
+            all_generations_occupancy(&[row(true, 0), row(false, 0)], true, Some(0)),
+            Some("sessions_unknown")
+        );
+        assert_eq!(
+            all_generations_occupancy(&[row(true, 0)], false, None),
+            Some("sessions_unknown")
+        );
+    }
+}
+
 pub fn all_generations_occupancy(
     rows: &[crate::host_generations::HostGenerationRow],
     current_answered: bool,
