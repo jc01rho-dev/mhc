@@ -218,61 +218,6 @@ fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(test)]
-mod atomic_write_tests {
-    use std::io;
-
-    use crate::error::BoulderStateError;
-
-    use super::{remove_temp_file, write_state_atomically_with};
-
-    #[test]
-    fn partial_temp_write_keeps_previous_state_and_removes_temporary_file() {
-        // given
-        let directory = tempfile::tempdir().expect("tempdir");
-        let path = directory.path().join("boulder.json");
-        let previous = b"previous state, unchanged";
-        std::fs::write(&path, previous).expect("seed previous state");
-
-        // when
-        let error = write_state_atomically_with(
-            &path,
-            b"replacement state",
-            &|file, bytes| {
-                std::io::Write::write_all(file, &bytes[..bytes.len() / 2])?;
-                Err(io::Error::new(io::ErrorKind::StorageFull, "no space left"))
-            },
-            &remove_temp_file,
-        )
-        .expect_err("injected partial write must fail");
-
-        // then
-        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
-        assert_eq!(std::fs::read(&path).expect("read previous state"), previous);
-        let leftovers: Vec<String> = std::fs::read_dir(directory.path())
-            .expect("read directory")
-            .map(|entry| {
-                entry
-                    .expect("directory entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-        assert_eq!(leftovers, ["boulder.json"]);
-        let reported = BoulderStateError::Write {
-            path: path.clone(),
-            source: error,
-        };
-        assert!(
-            reported
-                .to_string()
-                .contains("Free disk space, then retry."),
-            "{reported}"
-        );
-    }
-}
-
 fn sync_work_from_mirror(state: &JsObj, mut work: JsObj) -> Option<JsObj> {
     for key in [
         "active_plan",
@@ -553,4 +498,59 @@ pub fn complete_boulder(
     }
     let state = BoulderState::from_doc(doc);
     Ok(try_write_boulder_state(directory, &state).then_some(state))
+}
+
+#[cfg(test)]
+mod atomic_write_tests {
+    use std::io;
+
+    use crate::error::BoulderStateError;
+
+    use super::{remove_temp_file, write_state_atomically_with};
+
+    #[test]
+    fn partial_temp_write_keeps_previous_state_and_removes_temporary_file() {
+        // given
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("boulder.json");
+        let previous = b"previous state, unchanged";
+        std::fs::write(&path, previous).expect("seed previous state");
+
+        // when
+        let error = write_state_atomically_with(
+            &path,
+            b"replacement state",
+            &|file, bytes| {
+                std::io::Write::write_all(file, &bytes[..bytes.len() / 2])?;
+                Err(io::Error::new(io::ErrorKind::StorageFull, "no space left"))
+            },
+            &remove_temp_file,
+        )
+        .expect_err("injected partial write must fail");
+
+        // then
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read(&path).expect("read previous state"), previous);
+        let leftovers: Vec<String> = std::fs::read_dir(directory.path())
+            .expect("read directory")
+            .map(|entry| {
+                entry
+                    .expect("directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(leftovers, ["boulder.json"]);
+        let reported = BoulderStateError::Write {
+            path: path.clone(),
+            source: error,
+        };
+        assert!(
+            reported
+                .to_string()
+                .contains("Free disk space, then retry."),
+            "{reported}"
+        );
+    }
 }

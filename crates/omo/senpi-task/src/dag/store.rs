@@ -41,6 +41,8 @@ pub const DEFAULT_STATE_DIR: &str = ".senpi/tasks";
 pub type DagNowFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 pub type IsProcessAliveFn = Arc<dyn Fn(i64) -> bool + Send + Sync>;
 pub type DagHasLiveChildrenFn = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
+/// Reports one run whose prune failed (`prune_expired_reporting`'s `on_failure`).
+pub type DagPruneFailureFn<'a> = &'a dyn Fn(&str, &DagStoreError);
 
 /// `Partial<DagSettings>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -731,7 +733,7 @@ impl DagFileStore {
     pub fn prune_expired_reporting(
         &self,
         prune_now: Option<i64>,
-        on_failure: Option<&dyn Fn(&str, &DagStoreError)>,
+        on_failure: Option<DagPruneFailureFn<'_>>,
     ) -> Result<Vec<DagRunId>, DagStoreError> {
         let prune_now = prune_now.unwrap_or_else(|| (self.now)());
         let retention_ms = i64::try_from(self.retention_days)
