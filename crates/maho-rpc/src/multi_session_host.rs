@@ -1462,9 +1462,7 @@ impl HostCore {
                 .status
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = hub
-                .stream
-                .finish_observe_worktrees(&rows, plan, &locations);
+            let _ = hub.stream.finish_observe_worktrees(&rows, plan, &locations);
         }
     }
     /// Attachments held by the asking connection (or another connection of its declared client).

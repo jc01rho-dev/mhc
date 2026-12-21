@@ -3,9 +3,9 @@
 //! (senpi reads `AgentSession` directly). [`AgentEffectSession::observe`] forwards the session events the
 //! ledgers react to, narrowed to [`EffectSessionEvent`].
 //!
-//! Gaps against upstream, named where they sit: model and thinking changes carry no `effectId`, so a `set_model`
-//! effect settles from the call's own result (the ledger's `ModelChanged` correlation never fires);
-//! `restore_queued_input` re-queues text and images only, under a fresh `queuedId`.
+//! Gaps against upstream, named where they sit: `restore_queued_input` re-queues text and images only, under a
+//! fresh `queuedId`. Tracked model selections carry their `effectId` through `ModelChanged` and
+//! `ModelChangeCancelled`, which `narrow` forwards so the ledger settles the matching `set_model` receipt.
 use crate::client_admission_record::{PreparedAdmissionInput, PreparedInputMode};
 use crate::client_admissions::{ClientAdmissions, DeliveryAdmission};
 use crate::effect_ledger::EffectLedger;

@@ -1506,14 +1506,8 @@ mod tests {
         let mut registry = RpcSessionRegistry::default();
         let mut first = opening_profile(temp.path(), "first.jsonl");
         first.durable_session_id = Some("shared-durable-1".into());
-        let handle = created(registry.admit_open_under_handle(
-            first.clone(),
-            false,
-            0.,
-            false,
-            None,
-            None,
-        ));
+        let handle =
+            created(registry.admit_open_under_handle(first.clone(), false, 0., false, None, None));
         assert_eq!(
             registry
                 .get(&handle)

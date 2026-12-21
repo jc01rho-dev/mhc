@@ -7088,9 +7088,304 @@ mod connection_events_tests {
         .await;
         assert_eq!(ok["success"], true, "{ok}");
         assert_eq!(ok["data"]["state"], "done");
-        assert_eq!(ok["data"]["effect"]["modelRequest"]["settingsRevision"], "rev-1");
+        assert_eq!(
+            ok["data"]["effect"]["modelRequest"]["settingsRevision"],
+            "rev-1"
+        );
         assert_eq!(session.model().id, "faux-2");
         rpc.release().await;
+    }
+
+    const REALTIME_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// A session whose only model is an OpenAI Responses model pointed at a local fixture server, with a
+    /// runtime API key, so `realtime` opens a live WebSocket to it.
+    fn openai_realtime_session(base_url: String) -> AgentSession {
+        let model: maho_ai::types::Model = serde_json::from_value(serde_json::json!({
+            "id": "gpt-realtime-fixture",
+            "name": "Realtime Fixture",
+            "api": "openai-responses",
+            "provider": "openai",
+            "baseUrl": base_url,
+            "reasoning": false,
+            "input": [],
+            "contextWindow": 128000,
+            "maxTokens": 4096,
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        }))
+        .expect("realtime model");
+        let credentials = Arc::new(maho_core::auth_storage::AuthStorage::in_memory(
+            Default::default(),
+        ));
+        credentials.set_runtime_api_key("openai", "fixture");
+        let openai = maho_ai::providers::all::builtin_providers()
+            .expect("builtin providers")
+            .into_iter()
+            .find(|provider| provider.id() == "openai")
+            .expect("openai provider");
+        let runtime = maho_core::model_runtime::ModelRuntime::create_sync(
+            maho_core::model_runtime::CreateModelRuntimeOptions {
+                credentials: Some(credentials),
+                providers: Some(vec![openai]),
+                allow_model_network: Some(false),
+                refresh_on_create: Some(false),
+                ..Default::default()
+            },
+        )
+        .expect("model runtime");
+        AgentSession::new(maho_core::agent_session::AgentSessionConfig {
+            agent: maho_agent::Agent::new(maho_agent::AgentOptions {
+                initial_state: Some(maho_agent::PartialAgentState {
+                    model: Some(model),
+                    ..Default::default()
+                }),
+                stream_fn: Some(Arc::new(|_, _, _| {
+                    maho_ai::types::AssistantMessageEventStream::assistant()
+                })),
+                ..Default::default()
+            }),
+            session_manager: maho_core::session_manager::SessionManager::in_memory(
+                "/tmp", None, None,
+            ),
+            settings_manager: maho_core::settings_manager::SettingsManager::from_storage(
+                Box::new(maho_core::settings_manager::InMemorySettingsStorage::default()),
+                false,
+            ),
+            cwd: "/tmp".into(),
+            agent_dir: Some("/tmp/maho-agent".into()),
+            fallback_now: None,
+            retry_random: None,
+            scoped_models: vec![],
+            favorite_models: vec![],
+            flag_values: Default::default(),
+            custom_tools: vec![],
+            model_runtime: Some(runtime),
+            model_registry: None,
+            uses_default_stream_function: Some(false),
+            initial_active_tool_names: None,
+            default_tool_names: None,
+            eval_only_tool_names: None,
+            allowed_tool_names: None,
+            excluded_tool_names: None,
+            base_tools_override: None,
+            session_start_event: None,
+            auto_title_sessions: Some(false),
+        })
+        .expect("session")
+    }
+
+    async fn next_ws_json(
+        socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    ) -> serde_json::Value {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        loop {
+            match socket
+                .next()
+                .await
+                .expect("client frame")
+                .expect("valid client frame")
+            {
+                Message::Text(text) => {
+                    return serde_json::from_str(text.as_str()).expect("client JSON");
+                }
+                Message::Ping(_) | Message::Pong(_) => {}
+                other => panic!("unexpected client frame {other:?}"),
+            }
+        }
+    }
+
+    async fn send_ws_json(
+        socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        value: serde_json::Value,
+    ) {
+        use futures::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        socket
+            .send(Message::Text(value.to_string().into()))
+            .await
+            .expect("server frame");
+    }
+
+    async fn expect_ws_close(
+        socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    ) {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Close(_))) => return,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                other => panic!("expected the client to close the socket, got {other:?}"),
+            }
+        }
+    }
+
+    async fn wait_realtime_event(
+        records: &Arc<Mutex<Vec<serde_json::Value>>>,
+        kind: &str,
+    ) -> serde_json::Value {
+        let records = Arc::clone(records);
+        let kind = kind.to_owned();
+        tokio::time::timeout(REALTIME_BOUND, async move {
+            loop {
+                let found = records
+                    .lock()
+                    .expect("records")
+                    .iter()
+                    .find(|record| {
+                        record["type"] == "realtime_event"
+                            && record["event"]["type"] == kind.as_str()
+                    })
+                    .cloned();
+                if let Some(event) = found {
+                    return event;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("realtime event within bound")
+    }
+
+    /// senpi 1e72dc85b0: a live `realtime` start opens the private OpenAI Realtime stream, forwards its
+    /// events as `realtime_event` records, refuses a second start, and `close` ends the stream.
+    #[tokio::test]
+    async fn live_realtime_start_forwards_events_refuses_duplicate_start_and_close_ends_stream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut socket = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+            let update = next_ws_json(&mut socket).await;
+            send_ws_json(&mut socket, serde_json::json!({"type":"session.created"})).await;
+            send_ws_json(
+                &mut socket,
+                serde_json::json!({"type":"session.updated","session":{"id":"rt-live"}}),
+            )
+            .await;
+            let audio = next_ws_json(&mut socket).await;
+            send_ws_json(
+                &mut socket,
+                serde_json::json!({"type":"response.output_audio.delta","delta":"AQI=","item_id":"i"}),
+            )
+            .await;
+            expect_ws_close(&mut socket).await;
+            (update, audio)
+        });
+        let session = openai_realtime_session(format!("http://{address}/v1"));
+        let (stdio, records) = handler(&session, &[]).await;
+        let stdio = stdio.with_realtime_audio(true);
+        let started = answer(
+            &stdio,
+            serde_json::json!({"id":"rt1","type":"realtime","input":{"type":"start"}}),
+        )
+        .await;
+        assert_eq!(started["success"], true, "{started}");
+        let updated = wait_realtime_event(&records, "updated").await;
+        assert_eq!(updated["event"]["sessionId"], "rt-live");
+
+        let duplicate = answer(
+            &stdio,
+            serde_json::json!({"id":"rt2","type":"realtime","input":{"type":"start"}}),
+        )
+        .await;
+        assert_eq!(duplicate["success"], false);
+        assert_eq!(duplicate["error"], "Realtime session already active.");
+
+        let forwarded = answer(
+            &stdio,
+            serde_json::json!({"id":"a1","type":"realtime","input":{"type":"audio","data":"AAA="}}),
+        )
+        .await;
+        assert_eq!(forwarded["success"], true, "{forwarded}");
+        let audio_event = wait_realtime_event(&records, "audio").await;
+        assert_eq!(audio_event["event"]["data"], "AQI=");
+        assert_eq!(audio_event["event"]["sampleRate"], 24000);
+
+        let closed = answer(
+            &stdio,
+            serde_json::json!({"id":"c1","type":"realtime","input":{"type":"close"}}),
+        )
+        .await;
+        assert_eq!(closed["success"], true, "{closed}");
+        let (update, audio_frame) = tokio::time::timeout(REALTIME_BOUND, server)
+            .await
+            .expect("server within bound")
+            .expect("server task");
+        assert_eq!(update["type"], "session.update");
+        assert_eq!(
+            audio_frame,
+            serde_json::json!({"type":"input_audio_buffer.append","audio":"AAA="})
+        );
+        stdio.release().await;
+    }
+
+    /// senpi 1e72dc85b0: replacing the session (`new_session`) or releasing the handler closes the private
+    /// Realtime stream that belonged to the old one.
+    #[tokio::test]
+    async fn realtime_stream_closes_on_session_replace_and_handler_release() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let mut streams = 0;
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let mut socket = tokio_tungstenite::accept_async(stream)
+                    .await
+                    .expect("handshake");
+                let _update = next_ws_json(&mut socket).await;
+                send_ws_json(
+                    &mut socket,
+                    serde_json::json!({"type":"session.updated","session":{"id":"rt-replace"}}),
+                )
+                .await;
+                expect_ws_close(&mut socket).await;
+                streams += 1;
+            }
+            streams
+        });
+        let session = openai_realtime_session(format!("http://{address}/v1"));
+        let (stdio, _records) = handler(&session, &[]).await;
+        let stdio = stdio.with_realtime_audio(true);
+        let started = answer(
+            &stdio,
+            serde_json::json!({"id":"rt1","type":"realtime","input":{"type":"start"}}),
+        )
+        .await;
+        assert_eq!(started["success"], true, "{started}");
+        let replaced = answer(&stdio, serde_json::json!({"id":"n","type":"new_session"})).await;
+        assert_eq!(replaced["success"], true, "{replaced}");
+        let not_ready = answer(
+            &stdio,
+            serde_json::json!({"id":"a1","type":"realtime","input":{"type":"audio","data":"AAA="}}),
+        )
+        .await;
+        assert_eq!(not_ready["success"], false);
+        assert_eq!(not_ready["error"], "Realtime session is not ready.");
+        stdio.release().await;
+
+        let session = openai_realtime_session(format!("http://{address}/v1"));
+        let (stdio, _records) = handler(&session, &[]).await;
+        let stdio = stdio.with_realtime_audio(true);
+        let started = answer(
+            &stdio,
+            serde_json::json!({"id":"rt2","type":"realtime","input":{"type":"start"}}),
+        )
+        .await;
+        assert_eq!(started["success"], true, "{started}");
+        stdio.release().await;
+        let streams = tokio::time::timeout(REALTIME_BOUND, server)
+            .await
+            .expect("server within bound")
+            .expect("server task");
+        assert_eq!(streams, 2);
     }
 }
 #[cfg(test)]

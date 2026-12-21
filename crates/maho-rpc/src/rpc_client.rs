@@ -3646,10 +3646,16 @@ mod tests {
         let (client, seen) = scripted_host(move |command| match command["type"].as_str() {
             Some("get_protocol_info") => match flag.load(std::sync::atomic::Ordering::SeqCst) {
                 0 => serde_json::json!({"success":true,"data":{"capabilities":[]}}),
-                1 => serde_json::json!({"success":false,"error":"Unknown command: get_protocol_info","errorCode":"unknown_command"}),
-                _ => serde_json::json!({"success":true,"data":{"capabilities":[crate::rpc_types::SESSION_MODEL_APPLY_CAPABILITY]}}),
+                1 => {
+                    serde_json::json!({"success":false,"error":"Unknown command: get_protocol_info","errorCode":"unknown_command"})
+                }
+                _ => {
+                    serde_json::json!({"success":true,"data":{"capabilities":[crate::rpc_types::SESSION_MODEL_APPLY_CAPABILITY]}})
+                }
             },
-            Some("set_model") => serde_json::json!({"success":true,"data":{"effectId":"e-1","state":"done"}}),
+            Some("set_model") => {
+                serde_json::json!({"success":true,"data":{"effectId":"e-1","state":"done"}})
+            }
             _ => serde_json::json!({"success":true}),
         });
         // Missing capability -> update_required.
@@ -3686,7 +3692,10 @@ mod tests {
             .apply_session_model("anthropic", "claude", "e-1", "r-1", "d-1")
             .await
             .unwrap_err();
-        assert!(gone.is_transport_gone(), "expected transport error, got {gone:?}");
+        assert!(
+            gone.is_transport_gone(),
+            "expected transport error, got {gone:?}"
+        );
         assert_ne!(gone.error_code(), Some("update_required"));
     }
 }

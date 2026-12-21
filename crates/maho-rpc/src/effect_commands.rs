@@ -500,30 +500,38 @@ fn defer_tracked_model(
     session: &Arc<dyn EffectSession>,
     req: TrackedModelRequest,
 ) -> Value {
-    let status = ledger
-        .transition(
-            &req.effect_id,
-            EffectState::Accepted,
-            EffectPatch {
-                disposition: Some("turn_active".into()),
-                ..Default::default()
-            },
-        )
-        .ok();
-    let answer = match status {
-        Some(status) if session.durable_session_id() == req.expected_durable => respond(
-            &req.id,
-            "set_model",
-            Some(effect_answer(&status, req.session_id.as_deref(), false)),
-        ),
-        _ => refuse(
+    if session.durable_session_id() != req.expected_durable {
+        return refuse(
             &req.id,
             "set_model",
             "Session identity changed",
             Some(RPC_ERROR_SESSION_IDENTITY_MISMATCH),
             None,
-        ),
+        );
+    }
+    // A deferred selection is installed only once its receipt is accepted; a refused request must
+    // never supersede the waiting entry left by an earlier selection.
+    let Ok(status) = ledger.transition(
+        &req.effect_id,
+        EffectState::Accepted,
+        EffectPatch {
+            disposition: Some("turn_active".into()),
+            ..Default::default()
+        },
+    ) else {
+        return refuse(
+            &req.id,
+            "set_model",
+            "Model change receipt is no longer pending",
+            None,
+            None,
+        );
     };
+    let answer = respond(
+        &req.id,
+        "set_model",
+        Some(effect_answer(&status, req.session_id.as_deref(), false)),
+    );
     let cancel_ledger = Arc::clone(ledger);
     let cancel_session = Arc::clone(session);
     let cancel_effect_id = req.effect_id.clone();
@@ -574,12 +582,9 @@ fn defer_tracked_model(
                         &resume_req.effect_id,
                         &resume_req.expected_durable,
                     ) {
-                        let _ = deliver_tracked_model_locked(
-                            ledger_for_delivery,
-                            session,
-                            resume_req,
-                        )
-                        .await;
+                        let _ =
+                            deliver_tracked_model_locked(ledger_for_delivery, session, resume_req)
+                                .await;
                     }
                 })
                 .await;
@@ -605,7 +610,12 @@ fn deliver_tracked_model_locked(
                 None,
             );
         }
-        if !is_tracked_current(&ledger, session.as_ref(), &req.effect_id, &req.expected_durable) {
+        if !is_tracked_current(
+            &ledger,
+            session.as_ref(),
+            &req.effect_id,
+            &req.expected_durable,
+        ) {
             return match ledger.status(&req.effect_id, None) {
                 Some(status) => respond(
                     &req.id,
@@ -647,7 +657,13 @@ fn deliver_tracked_model_locked(
                         "set_model",
                         Some(effect_answer(&status, req.session_id.as_deref(), false)),
                     ),
-                    None => refuse(&req.id, "set_model", "Model not found or unavailable", None, None),
+                    None => refuse(
+                        &req.id,
+                        "set_model",
+                        "Model not found or unavailable",
+                        None,
+                        None,
+                    ),
                 };
             }
             if !session.has_availability_snapshot() {
@@ -706,7 +722,12 @@ fn deliver_tracked_model_locked(
                 );
             }
         };
-        if !is_tracked_current(&ledger, session.as_ref(), &req.effect_id, &req.expected_durable) {
+        if !is_tracked_current(
+            &ledger,
+            session.as_ref(),
+            &req.effect_id,
+            &req.expected_durable,
+        ) {
             return match ledger.status(&req.effect_id, None) {
                 Some(status) if session.durable_session_id() == req.expected_durable => respond(
                     &req.id,
@@ -1405,7 +1426,11 @@ mod tests {
             assert_eq!(refused["success"], false, "{bad}");
             assert_eq!(refused["errorCode"], RPC_ERROR_INVALID_ARGUMENT, "{bad}");
         }
-        assert_eq!(fake.set_model_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            fake.set_model_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
 
         // Wrong durable session id -> session_identity_mismatch.
         let mismatch = run_set_model(
@@ -1425,8 +1450,15 @@ mod tests {
         .await;
         assert_eq!(cold["success"], false);
         assert_eq!(cold["errorData"]["state"], "failed");
-        assert_eq!(fake.refresh_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(fake.set_model_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            fake.refresh_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            fake.set_model_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
 
         // Warm catalog succeeds once, persists modelRequest, and replays idempotently.
         fake.availability_snapshot
@@ -1435,12 +1467,23 @@ mod tests {
         let applied = run_set_model(&ctx, &valid).await;
         assert_eq!(applied["success"], true);
         assert_eq!(applied["data"]["state"], "done");
-        assert_eq!(applied["data"]["effect"]["modelRequest"]["settingsRevision"], "rev-2");
-        assert_eq!(fake.set_model_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            applied["data"]["effect"]["modelRequest"]["settingsRevision"],
+            "rev-2"
+        );
+        assert_eq!(
+            fake.set_model_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
 
         let replay = run_set_model(&ctx, &valid).await;
         assert_eq!(replay["data"]["replayed"], true);
-        assert_eq!(fake.set_model_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            fake.set_model_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
         forget("ec-tracked-validate");
     }
 
@@ -1458,7 +1501,11 @@ mod tests {
         assert_eq!(first["success"], true);
         assert_eq!(first["data"]["state"], "accepted");
         assert_eq!(first["data"]["effect"]["disposition"], "turn_active");
-        assert_eq!(fake.set_model_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            fake.set_model_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
 
         // A second tracked selection while streaming supersedes the first waiting pick.
         let second = run_set_model(
@@ -1472,7 +1519,10 @@ mod tests {
         let first_status = ledger.status("e-wait-1", None).expect("first status");
         assert_eq!(first_status.state, EffectState::Failed);
         assert_eq!(
-            first_status.outcome.as_ref().and_then(|o| o.reason.as_deref()),
+            first_status
+                .outcome
+                .as_ref()
+                .and_then(|o| o.reason.as_deref()),
             Some(effect_outcomes::SET_MODEL_SUPERSEDED.reason)
         );
 
@@ -1494,7 +1544,11 @@ mod tests {
         .await
         .expect("waiting model settled on idle");
         assert_eq!(settled.disposition.as_deref(), Some("applied"));
-        assert_eq!(fake.set_model_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            fake.set_model_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
 
         // A waiting pick interrupted by SessionAbort fails with reason interrupted and never applies.
         fake.streaming

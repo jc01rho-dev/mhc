@@ -294,7 +294,11 @@ async fn updated_is_delivered_before_open_resolves_so_immediate_close_orders_eve
             .await
             .expect("websocket");
         let _ = next_json(&mut socket).await;
-        send_json(&mut socket, json!({ "type": "session.updated" })).await;
+        send_json(
+            &mut socket,
+            json!({ "type": "session.updated", "session": { "id": "rt-order" } }),
+        )
+        .await;
         expect_close(&mut socket).await;
     });
     let events = Arc::new(Mutex::new(Vec::<RealtimeEvent>::new()));
@@ -317,6 +321,12 @@ async fn updated_is_delivered_before_open_resolves_so_immediate_close_orders_eve
         .expect("server within bound")
         .expect("server ok");
     let recorded = events.lock().expect("events").clone();
-    assert!(matches!(recorded.first(), Some(RealtimeEvent::Updated { .. })), "{recorded:?}");
-    assert!(matches!(recorded.last(), Some(RealtimeEvent::Closed { code: 1000 })), "{recorded:?}");
+    assert!(
+        matches!(recorded.first(), Some(RealtimeEvent::Updated { .. })),
+        "{recorded:?}"
+    );
+    assert!(
+        matches!(recorded.last(), Some(RealtimeEvent::Closed { code: 1000 })),
+        "{recorded:?}"
+    );
 }

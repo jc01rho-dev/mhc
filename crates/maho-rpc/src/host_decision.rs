@@ -811,7 +811,11 @@ mod tests {
         let mut no_profile_host = host();
         no_profile_host.launch_profile = None;
         assert_eq!(
-            decide_host_action(&attach_only, Some(&no_profile_host), HostDecisionPolicy::Never),
+            decide_host_action(
+                &attach_only,
+                Some(&no_profile_host),
+                HostDecisionPolicy::Never
+            ),
             HostDecision::Refuse {
                 reason: RefuseReason::ProfileIsolationUnmet,
                 upgradeable: false,
@@ -838,7 +842,11 @@ mod tests {
         // Discovering newer client never hands off an isolated host to a discovering successor.
         let discovering_newer = client();
         assert_eq!(
-            decide_host_action(&discovering_newer, Some(&isolated_host), HostDecisionPolicy::Upgrade),
+            decide_host_action(
+                &discovering_newer,
+                Some(&isolated_host),
+                HostDecisionPolicy::Upgrade
+            ),
             HostDecision::Reuse {
                 reason: ReuseReason::Compatible,
                 upgradeable: true,
@@ -850,7 +858,11 @@ mod tests {
         let mut attach_only = client();
         attach_only.launch_profile = None;
         assert_eq!(
-            decide_host_action(&attach_only, Some(&isolated_host), HostDecisionPolicy::Never),
+            decide_host_action(
+                &attach_only,
+                Some(&isolated_host),
+                HostDecisionPolicy::Never
+            ),
             HostDecision::Reuse {
                 reason: ReuseReason::Compatible,
                 upgradeable: true,
@@ -862,7 +874,11 @@ mod tests {
         let mut isolated_newer = client();
         isolated_newer.launch_profile = Some(isolated(&["/plugin"]));
         assert_eq!(
-            decide_host_action(&isolated_newer, Some(&isolated_host), HostDecisionPolicy::Upgrade),
+            decide_host_action(
+                &isolated_newer,
+                Some(&isolated_host),
+                HostDecisionPolicy::Upgrade
+            ),
             HostDecision::Handoff {
                 reason: HandoffReason::NewerEngine,
                 upgradeable: true,
@@ -873,7 +889,11 @@ mod tests {
         let mut isolated_same = same_engine("2026.9.16-3");
         isolated_same.launch_profile = Some(isolated(&["/plugin"]));
         assert_eq!(
-            decide_host_action(&isolated_same, Some(&isolated_host), HostDecisionPolicy::Upgrade),
+            decide_host_action(
+                &isolated_same,
+                Some(&isolated_host),
+                HostDecisionPolicy::Upgrade
+            ),
             HostDecision::Reuse {
                 reason: ReuseReason::Compatible,
                 upgradeable: true,
