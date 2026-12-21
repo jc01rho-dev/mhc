@@ -221,7 +221,8 @@ fn keeps_signed_calls_native_at_home_and_replays_the_same_pair_on_both_foreign_p
         &ctx,
         &BTreeSet::new(),
         &ConvertResponsesMessagesOptions::default(),
-    );
+    )
+    .expect("responses conversion");
     assert_eq!(responses[1]["type"], json!("function_call"));
     assert_eq!(responses[1]["call_id"], json!("toolu_live"));
     assert_eq!(responses[2]["type"], json!("function_call_output"));

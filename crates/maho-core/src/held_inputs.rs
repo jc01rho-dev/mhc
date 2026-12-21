@@ -181,8 +181,7 @@ mod tests {
             "media":[
                 {"type":"audio","data":"AQID","mimeType":"audio/wav"},
                 {"type":"video","data":"BAUG","mimeType":"video/mp4"}
-            ],
-            "entryId":"e1"
+            ]
         });
         let mut entries = Vec::new();
         let mut held = HeldInputs::new(&[]);
@@ -191,7 +190,9 @@ mod tests {
             Ok("e1".into())
         })
         .expect("hold");
-        assert_eq!(HeldInputs::new(&entries).pending(), vec![input]);
+        let mut expected = input;
+        expected["entryId"] = json!("e1");
+        assert_eq!(HeldInputs::new(&entries).pending(), vec![expected]);
         assert!(!is_held_input_data(&json!({
             "inputId":"bad", "revision":1, "text":"inspect",
             "media":[{"type":"video","data":42,"mimeType":"video/mp4"}]

@@ -470,7 +470,6 @@ fn build_request(
     Ok(Value::Object(request))
 }
 
-type Part = Value;
 type Step = Value;
 const SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
 fn convert_messages(

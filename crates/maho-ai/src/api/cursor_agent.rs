@@ -2741,10 +2741,8 @@ fn build_cursor_assistant_content(message: &AssistantMessage) -> Vec<Value> {
     let mut content = Vec::new();
     for item in &message.content {
         match item {
-            ContentBlock::Text(text) => {
-                if !text.text.is_empty() {
-                    content.push(json!({ "type": "text", "text": text.text }));
-                }
+            ContentBlock::Text(text) if !text.text.is_empty() => {
+                content.push(json!({ "type": "text", "text": text.text }));
             }
             ContentBlock::ToolCall(call) => content.push(json!({
                 "type": "tool-call",

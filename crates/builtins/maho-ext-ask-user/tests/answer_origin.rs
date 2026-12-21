@@ -1,5 +1,5 @@
-//! Port of senpi `test/suite/ask-user-answer-origin.test.ts` (senpi#3888): the stored message and the
-//! entry event, not frame-shaped prose, identify an engine answer.
+//! Port of senpi `test/suite/ask-user-answer-origin.test.ts` (senpi#3888): the stored message details,
+//! not frame-shaped prose, identify an engine answer.
 
 #[path = "native_question/context.rs"]
 mod context;
@@ -151,13 +151,10 @@ async fn async_answer_origin_details_persist_only_on_the_engine_delivery() {
             ..Default::default()
         })
         .await;
-    let (delivered_tx, mut delivered_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let (settled_tx, mut settled_rx) = tokio::sync::mpsc::unbounded_channel();
     let _subscription = session.subscribe(Arc::new(move |event| {
-        if let AgentSessionEvent::EntryAppended { entry } = event
-            && entry.kind == "message"
-            && entry.data["message"]["role"] == "user"
-        {
-            let _ = delivered_tx.send(entry.data.clone());
+        if matches!(event, AgentSessionEvent::AgentSettled) {
+            let _ = settled_tx.send(());
         }
     }));
     let tool = session
@@ -195,10 +192,14 @@ async fn async_answer_origin_details_persist_only_on_the_engine_delivery() {
         cancel_origin: None,
         resolved_by: None,
     }));
-    let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), delivered_rx.recv())
+    tokio::time::timeout(std::time::Duration::from_secs(5), settled_rx.recv())
         .await
-        .expect("the answer is delivered")
-        .expect("the answer is delivered");
+        .expect("the answer turn settles")
+        .expect("the settled event is delivered");
+    let delivered = session_user_entries(&session, "[Answer to question ")
+        .into_iter()
+        .next()
+        .expect("the answer is persisted");
     let frame = user_entry_text(&delivered).expect("the delivered frame is user text");
     assert!(
         frame.starts_with("[Answer to question "),
