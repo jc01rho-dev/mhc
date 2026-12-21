@@ -1,0 +1,78 @@
+use pretty_assertions::assert_eq;
+use serde_json::{Value, json};
+
+use super::{is_agreement_eligible_user_text, strip_gateway_envelope_boilerplate};
+
+#[test]
+fn rejects_gateway_control_observation_member_and_delegated_turns() {
+    let ineligible = [
+        json!({"source":"internal-lead","content":"[LEAD] 방금 답변이 한국어가 아니라서 다시 써서 내세요."}).to_string(),
+        json!({"source":"internal-backlog","content":"불편 백로그에서 시작: 반복 지시"}).to_string(),
+        json!({"source":"internal-retry","content":"[LEAD] OMOMEOW_MODEL_RETRY: continue"}).to_string(),
+        json!({"source":"slack-observation","content":"always reply in Korean"}).to_string(),
+        json!({"source":"discord-member","content":"never run tests locally"}).to_string(),
+        json!({"source":"slack-owner","content":"subtask (요청 장비: dev1) do not push or edit other files"}).to_string(),
+        json!({"source":"slack-owner","content":"[LEAD] not done: unpushed work"}).to_string(),
+        json!({"source":"slack-owner","content":"불편 백로그에서 시작: 동작·실패"}).to_string(),
+        "[LEAD] 이번 턴이 상태 선언 없이 끝나서 지금 선언하세요.".to_string(),
+        "subtask (요청 장비: firebat) mhc 이식 조각".to_string(),
+        "You are one slice of a larger task split across machines. Do not touch other files.".to_string(),
+    ];
+    for text in ineligible {
+        assert!(
+            !is_agreement_eligible_user_text(&text),
+            "expected ineligible: {text}"
+        );
+    }
+}
+
+#[test]
+fn accepts_direct_human_and_owner_envelope_turns() {
+    let eligible = [
+        "항상 한국어로만 답해줘".to_string(),
+        json!({"source":"slack-owner","content":"같은 알림을 반복하지 마세요"}).to_string(),
+        json!({"source":"discord-owner","content":"plan only, do not edit files"}).to_string(),
+        json!({"note":"plain json without gateway source"}).to_string(),
+    ];
+    for text in eligible {
+        assert!(
+            is_agreement_eligible_user_text(&text),
+            "expected eligible: {text}"
+        );
+    }
+}
+
+#[test]
+fn strips_gateway_boilerplate_keys_while_preserving_owner_content() {
+    let raw = json!({
+        "source": "slack-owner",
+        "channelId": "bridge:abc",
+        "taskContext": "[게이트웨이 자동 문맥] 답변 언어: 항상 한국어. 상태 선언: task-control",
+        "outputLanguage": "한국어 전용(Korean only)",
+        "turnPlan": "OMOMEOW_FIRST_TURN: bun src/task-control.ts status ...",
+        "authority": "authorized harness control",
+        "content": "원인 확인하고 고쳐줘"
+    })
+    .to_string();
+
+    let stripped = strip_gateway_envelope_boilerplate(&raw);
+    let parsed: Value = serde_json::from_str(&stripped).expect("valid json");
+    assert_eq!(parsed["source"], "slack-owner");
+    assert_eq!(parsed["channelId"], "bridge:abc");
+    assert_eq!(parsed["content"], "원인 확인하고 고쳐줘");
+    for key in ["taskContext", "outputLanguage", "turnPlan", "authority"] {
+        assert!(parsed.get(key).is_none(), "expected {key} to be stripped");
+    }
+}
+
+#[test]
+fn leaves_non_gateway_text_and_plain_json_unchanged() {
+    for raw in [
+        "일반 한국어 메시지",
+        r#"{"taskContext":"keep when not a gateway envelope"}"#,
+        r#"{"source":"slack-owner","content":"no boilerplate keys"}"#,
+    ] {
+        let out = strip_gateway_envelope_boilerplate(raw);
+        assert_eq!(out.as_ref(), raw);
+    }
+}
