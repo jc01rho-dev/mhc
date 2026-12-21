@@ -41,6 +41,23 @@ pub struct StopAllResult {
 /// publication fails, and an unreadable `reservations/` reads as no claims), and a superseded generation cannot be
 /// asked at all. So a superseded generation, or a current one that does not answer, is `sessions_unknown` - never
 /// empty. Only `force` stops what cannot be proven empty.
+pub fn all_generations_occupancy(
+    rows: &[crate::host_generations::HostGenerationRow],
+    current_answered: bool,
+    current_sessions: Option<usize>,
+) -> Option<&'static str> {
+    if rows.iter().any(|row| row.sessions > 0) || current_sessions.unwrap_or(0) > 0 {
+        return Some("sessions_live");
+    }
+    if rows.iter().any(|row| !row.current) {
+        return Some("sessions_unknown");
+    }
+    if !current_answered || current_sessions.is_none() {
+        return (!rows.is_empty()).then_some("sessions_unknown");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,23 +97,6 @@ mod tests {
             Some("sessions_unknown")
         );
     }
-}
-
-pub fn all_generations_occupancy(
-    rows: &[crate::host_generations::HostGenerationRow],
-    current_answered: bool,
-    current_sessions: Option<usize>,
-) -> Option<&'static str> {
-    if rows.iter().any(|row| row.sessions > 0) || current_sessions.unwrap_or(0) > 0 {
-        return Some("sessions_live");
-    }
-    if rows.iter().any(|row| !row.current) {
-        return Some("sessions_unknown");
-    }
-    if !current_answered || current_sessions.is_none() {
-        return (!rows.is_empty()).then_some("sessions_unknown");
-    }
-    None
 }
 
 /// Signals every proven live generation of this endpoint. The caller holds the ensure lock and has already refused an
