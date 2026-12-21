@@ -525,6 +525,10 @@ mod tests {
             AgentSessionEvent::ContinuationError {
                 error_message: "boom".into(),
             },
+            AgentSessionEvent::ProviderWait {
+                silent_since: Some(1_767_225_600_000),
+            },
+            AgentSessionEvent::ProviderWait { silent_since: None },
             AgentSessionEvent::ResumeContextReduced {
                 tokens_before: 10,
                 tokens_after: 4,

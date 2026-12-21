@@ -1034,6 +1034,29 @@ mod tests {
             .insert("owner".into(), "b".into());
         assert_eq!(frozen.session_context.unwrap()["owner"], "a");
     }
+    /// senpi#8557: `frozenProfile` keeps `retryFallback.modelConfigFallback` as it was (omitted, `false` or `true`),
+    /// so an explicit `false` still overrides an enabled host setting after the open's copy.
+    #[test]
+    fn frozen_profile_keeps_the_retry_fallback_model_config_fallback() {
+        for model_config_fallback in [None, Some(false), Some(true)] {
+            let mut retry_fallback = serde_json::json!({
+                "modelFallback": true,
+                "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+            });
+            if let Some(value) = model_config_fallback {
+                retry_fallback["modelConfigFallback"] = serde_json::json!(value);
+            }
+            let profile = RpcSessionLaunchProfile {
+                retry_fallback: Some(retry_fallback.clone()),
+                ..Default::default()
+            };
+            assert_eq!(
+                frozen_profile(&profile).retry_fallback,
+                Some(retry_fallback),
+                "{model_config_fallback:?}"
+            );
+        }
+    }
     #[test]
     fn launch_paths_must_be_absolute_before_creation() {
         let mut profile = RpcSessionLaunchProfile {

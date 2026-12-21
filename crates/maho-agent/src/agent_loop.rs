@@ -822,9 +822,27 @@ pub(crate) async fn emit_run_failure(
     local: bool,
     emit: &AgentEventSink,
 ) {
+    emit_run_terminal(config, StopReason::Error, error, local, emit).await;
+}
+
+pub(crate) async fn emit_abandoned_run(
+    config: &AgentLoopConfig,
+    error: String,
+    emit: &AgentEventSink,
+) {
+    emit_run_terminal(config, StopReason::Aborted, error, false, emit).await;
+}
+
+async fn emit_run_terminal(
+    config: &AgentLoopConfig,
+    stop_reason: StopReason,
+    error: String,
+    local: bool,
+    emit: &AgentEventSink,
+) {
     let mut failure_message = create_terminal_failure_assistant_message(
         &config.model,
-        StopReason::Error,
+        stop_reason,
         &AgentStreamError::Other { message: error },
         None,
     );
