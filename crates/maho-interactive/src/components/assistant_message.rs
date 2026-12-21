@@ -341,7 +341,7 @@ impl AssistantMessageComponent {
                         DescriptorKind::TextMarkdown | DescriptorKind::ThinkingMarkdown,
                         Some(Some(slot)),
                     ) => {
-                        slot.borrow_mut().set_raw(&next.text);
+                        slot.borrow_mut().set_raw(&next.text, true);
                         true
                     }
                     _ => false,
