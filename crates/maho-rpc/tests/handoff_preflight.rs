@@ -633,10 +633,7 @@ async fn draining_host_past_grace_refuses_late_prompt_on_idle_session_and_parks_
     };
     let (settled_tx, mut settled_rx) = tokio::sync::mpsc::unbounded_channel();
     let _settled_sub = session.subscribe(Arc::new(move |event| {
-        if matches!(
-            event,
-            maho_core::agent_session::AgentSessionEvent::AgentSettled
-        ) {
+        if matches!(event, maho_ext_api::AgentSessionEvent::AgentSettled) {
             let _ = settled_tx.send(());
         }
     }));

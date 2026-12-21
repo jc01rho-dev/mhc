@@ -94,7 +94,7 @@ mod tests {
                 category: ProviderDiagnosticCategory::ProviderUnavailable,
                 http_status: Some(503),
                 code: None,
-                evidence: ProviderDiagnosticEvidence::HttpStatus,
+                evidence: ProviderDiagnosticEvidence::StructuredStatus,
                 resets_at: None,
                 account_pool: None,
             }),
