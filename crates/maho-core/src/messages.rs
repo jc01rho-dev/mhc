@@ -173,9 +173,19 @@ pub fn sanitize_legacy_wire_turn_id(record: &mut Value) {
 }
 
 pub fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
-    let noted = crate::user_language::insert_reply_language_notes(messages.to_vec());
+    let notes = crate::user_language::reply_language_notes(messages);
+    let mut noted = Vec::with_capacity(messages.len() + notes.len());
+    let mut note_iter = notes.iter().peekable();
+    for (index, message) in messages.iter().enumerate() {
+        noted.push(message);
+        if note_iter.peek().is_some_and(|(after, _)| *after == index)
+            && let Some((_, note)) = note_iter.next()
+        {
+            noted.push(note);
+        }
+    }
     let mut converted: Vec<Value> = Vec::with_capacity(noted.len());
-    for message in &noted {
+    for message in noted {
         let role = message
             .get("role")
             .and_then(Value::as_str)
@@ -595,6 +605,43 @@ mod tests {
             converted[4]["content"][0]["text"],
             format!("{COMPACTION_SUMMARY_PREFIX}c{COMPACTION_SUMMARY_SUFFIX}")
         );
+    }
+
+    #[test]
+    fn convert_to_llm_keeps_multiple_language_notes_in_turn_order() {
+        let output = "build output ".repeat(500);
+        let messages = vec![
+            json!({"role":"user", "content":"이 문제를 확인해줘", "timestamp":1}),
+            json!({"role":"assistant", "content":[{"type":"toolCall", "id":"a"}], "stopReason":"toolUse", "timestamp":2}),
+            json!({"role":"toolResult", "toolCallId":"a", "content":[{"type":"text", "text":output.clone()}], "timestamp":3}),
+            json!({"role":"assistant", "content":[], "stopReason":"stop", "timestamp":4}),
+            json!({"role":"user", "content":"다시 확인해줘", "timestamp":5}),
+            json!({"role":"assistant", "content":[{"type":"toolCall", "id":"b"}], "stopReason":"toolUse", "timestamp":6}),
+            json!({"role":"toolResult", "toolCallId":"b", "content":[{"type":"text", "text":output}], "timestamp":7}),
+            json!({"role":"assistant", "content":[], "stopReason":"stop", "timestamp":8}),
+        ];
+        let converted = convert_to_llm(&messages);
+        let roles: Vec<_> = converted
+            .iter()
+            .map(|message| message["role"].as_str())
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                Some("user"),
+                Some("assistant"),
+                Some("toolResult"),
+                Some("user"),
+                Some("assistant"),
+                Some("user"),
+                Some("assistant"),
+                Some("toolResult"),
+                Some("user"),
+                Some("assistant")
+            ]
+        );
+        assert_eq!(converted[2]["toolCallId"], "a");
+        assert_eq!(converted[7]["toolCallId"], "b");
     }
 
     #[test]

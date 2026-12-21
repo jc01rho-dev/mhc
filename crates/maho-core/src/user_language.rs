@@ -228,15 +228,31 @@ fn harness_text_length(message: &Value) -> usize {
 /// message right after them would break strict alternation (senpi#2118). A compaction summary names
 /// the language in its own text block instead (convertToLlm).
 pub fn insert_reply_language_notes(messages: Vec<Value>) -> Vec<Value> {
+    let notes = reply_language_notes(&messages);
+    if notes.is_empty() {
+        return messages;
+    }
+    let mut result = Vec::with_capacity(messages.len() + notes.len());
+    let mut notes = notes.into_iter().peekable();
+    for (index, message) in messages.into_iter().enumerate() {
+        result.push(message);
+        if notes.peek().is_some_and(|(after, _)| *after == index)
+            && let Some((_, note)) = notes.next()
+        {
+            result.push(note);
+        }
+    }
+    result
+}
+
+/// Compute only the inserted notes; callers can project the original messages by reference.
+pub(crate) fn reply_language_notes(messages: &[Value]) -> Vec<(usize, Value)> {
     let mut state = ReplyLanguageState::default();
     let mut pending = 0usize;
     let mut run_has_user_words = false;
-    let mut result: Option<Vec<Value>> = None;
+    let mut result = Vec::new();
     for index in 0..messages.len() {
         let message = &messages[index];
-        if let Some(out) = result.as_mut() {
-            out.push(message.clone());
-        }
         let role = message
             .get("role")
             .and_then(Value::as_str)
@@ -277,14 +293,16 @@ pub fn insert_reply_language_notes(messages: Vec<Value>) -> Vec<Value> {
             continue;
         }
         let note = reply_language_note(&language.language, language.requested);
-        let out = result.get_or_insert_with(|| messages[..=index].to_vec());
-        out.push(follower_message(
-            vec![serde_json::json!({"type": "text", "text": note})],
-            message,
+        result.push((
+            index,
+            follower_message(
+                vec![serde_json::json!({"type": "text", "text": note})],
+                message,
+            ),
         ));
         pending = 0;
     }
-    result.unwrap_or(messages)
+    result
 }
 
 #[cfg(test)]
