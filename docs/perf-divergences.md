@@ -20,6 +20,8 @@ Earlier intentional divergences recorded elsewhere: `/resume` newest-first progr
 (maho-core parity.d/16.md, 21.md; maho-interactive parity.d/33.md) and the session materialized
 entries cache (commit 810805bd).
 
+For full alternate-screen redraws, `tui_alt_screen.rs` retains row resets that upstream senpi `8f13d82d37` omits, to match byte-exact golden fixtures generated from the older `SENPI_PIN` `f01af13491`; differential frames may still omit redundant resets.
+
 ## Implemented divergences
 
 | ID | Files | Upstream | Change | Why output is identical |

@@ -700,9 +700,8 @@ impl TuiAltScreen {
         }
         buffer.push_str(&evicted_image_deletion);
 
-        // The first written row starts from whatever state the terminal is in and keeps its whole
-        // segment reset; a later row starts from the default state its predecessor left, so it
-        // drops the part of the reset that changes nothing.
+        // Full redraws retain the established byte stream. On differential frames, a later row
+        // can omit a redundant reset when its predecessor left the terminal in the default state.
         let mut default_state = false;
         for row in 0..height {
             let line = screen.get(row).map(String::as_str).unwrap_or("");
@@ -715,7 +714,7 @@ impl TuiAltScreen {
                 continue;
             }
             let painted = prepared_lines.get(row).map(String::as_str).unwrap_or("");
-            let row_text = if default_state {
+            let row_text = if default_state && !full_redraw {
                 crate::tui::row_from_default_state(painted)
             } else {
                 painted.to_string()
