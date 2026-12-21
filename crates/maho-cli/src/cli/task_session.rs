@@ -938,9 +938,9 @@ fn create_native_child_session(
                 workpool_events.clone(),
             ));
     }
-    let compaction_session: Arc<
-        std::sync::Mutex<Option<std::sync::Weak<maho_core::agent_session::AgentSession>>>,
-    > = Arc::new(std::sync::Mutex::new(None));
+    let compaction_session = Arc::new(std::sync::Mutex::new(
+        None::<std::sync::Weak<maho_core::agent_session::AgentSession>>,
+    ));
     if let Some(gate) = options
         .before_provider_request_gate()
         .filter(|gate| gate.has_before_provider_request_gate())
@@ -1772,10 +1772,7 @@ mod provider_gate_tests {
             tools: Some(Vec::new()),
             exclude_tools: None,
         };
-        let parent_accessor: Arc<
-            dyn Fn() -> Option<maho_core::agent_session::AgentSession> + Send + Sync,
-        > = Arc::new(|| None);
-        let child = factory(tokio::runtime::Handle::current(), parent_accessor)(options)
+        let child = factory(tokio::runtime::Handle::current(), Arc::new(|| None))(options)
             .expect("native child");
 
         // Also pin #11104: NativeChild exposes the model's protocol API for pin equivalence.

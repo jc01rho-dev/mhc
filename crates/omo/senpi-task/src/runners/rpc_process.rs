@@ -78,6 +78,8 @@ type StartRefusal = (
     String,
     Option<crate::manager::start_failure_cause::StartCause>,
 );
+type CheckedBuildSpawn =
+    Arc<dyn Fn(&RpcRunnerSpec) -> Result<RpcSpawnDescriptor, RunnerFailure> + Send + Sync>;
 
 pub struct RpcProcessRunner {
     fallback_chain_deadline_ms: u64,
@@ -86,8 +88,7 @@ pub struct RpcProcessRunner {
     exclude_models: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
     pending_teardowns: Mutex<Vec<JoinHandle<()>>>,
     spawn_child: SpawnChild,
-    build_spawn:
-        Arc<dyn Fn(&RpcRunnerSpec) -> Result<RpcSpawnDescriptor, RunnerFailure> + Send + Sync>,
+    build_spawn: CheckedBuildSpawn,
     heartbeat_interval_ms: u64,
     on_malformed_line: Option<MalformedLineHandler>,
     now: Clock,

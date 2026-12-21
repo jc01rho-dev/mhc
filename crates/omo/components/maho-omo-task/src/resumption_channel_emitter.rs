@@ -365,7 +365,7 @@ impl QueuedResumptionChannelEmitter {
         previous: Option<tokio::sync::oneshot::Receiver<()>>,
         sender: tokio::sync::oneshot::Sender<()>,
         mut refresh_guard: Option<RefreshQueuedGuard>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    ) -> EmissionFuture {
         let completion = Completion(Some(sender));
         let emitter = self.clone();
         Box::pin(async move {
