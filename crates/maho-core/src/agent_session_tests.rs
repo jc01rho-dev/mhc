@@ -20875,6 +20875,84 @@ async fn deferred_post_compaction_inputs_deliver_once_after_first_response() {
 }
 
 #[tokio::test]
+async fn prompt_that_fails_after_its_run_started_still_settles() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("prompt is too long".to_owned()),
+            ..Default::default()
+        },
+    );
+    let session = retry_session(vec![failed], 0);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"enabled":true,"keepRecentTokens":1}),
+        )]))
+    });
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(
+            serde_json::json!({"role":"user","content":"previous task","timestamp":0}),
+        )
+    });
+    session.rebuild_session_context().expect("context");
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:compaction-refused>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(|_, _| {
+            Box::pin(async {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        cancel: Some(true),
+                        rejection_cause: Some(
+                            maho_ext_api::CompactionRejectionCause::CircuitBreaker,
+                        ),
+                        reason: Some("refused".to_owned()),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let settled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = settled.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::AgentSettled) {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("current task", Default::default()),
+    )
+    .await
+    .expect("bounded prompt");
+    assert!(result.is_err(), "the refused compaction fails the prompt");
+    assert!(
+        !session.agent_run_active.load(Ordering::SeqCst),
+        "the failed run is not left active"
+    );
+    assert_eq!(
+        settled.load(Ordering::SeqCst),
+        1,
+        "the failed run settles once"
+    );
+}
+
+#[tokio::test]
 async fn provider_overflow_recovers_when_proactive_compaction_is_disabled() {
     let failed = maho_ai::providers::faux::faux_assistant_message(
         "",
