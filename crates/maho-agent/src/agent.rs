@@ -362,6 +362,30 @@ struct ActiveRun {
     listener_failure: Arc<Mutex<Option<String>>>,
     /// Bumped by `release_held_listeners` to wake the waits it released.
     listener_release: tokio::sync::watch::Sender<u64>,
+    /// Bumped by `abandon_run` to wake every held wait, unbounded subscribers included (senpi#8804).
+    listener_abandon: tokio::sync::watch::Sender<u64>,
+}
+
+struct RunEventHandles {
+    controller: AbortController,
+    listener_waits: Arc<Mutex<HashSet<u64>>>,
+    retired_listeners: RetiredListeners,
+    listener_failure: Arc<Mutex<Option<String>>>,
+    listener_release: tokio::sync::watch::Sender<u64>,
+    listener_abandon: tokio::sync::watch::Sender<u64>,
+}
+
+impl ActiveRun {
+    fn event_handles(&self) -> RunEventHandles {
+        RunEventHandles {
+            controller: self.abort_controller.clone(),
+            listener_waits: Arc::clone(&self.listener_waits),
+            retired_listeners: Arc::clone(&self.retired_listeners),
+            listener_failure: Arc::clone(&self.listener_failure),
+            listener_release: self.listener_release.clone(),
+            listener_abandon: self.listener_abandon.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -370,6 +394,7 @@ enum ListenerOutcome {
     TimedOut,
     Aborted,
     Released,
+    Abandoned,
 }
 
 struct RunGuard<'a> {
@@ -383,13 +408,14 @@ impl Drop for RunGuard<'_> {
         if !self.finished {
             self.controller.abort(None);
         }
-        self.agent.finish_run();
+        self.agent.finish_run_if_active(&self.controller.signal());
     }
 }
 
 struct Listeners {
     next_id: u64,
     entries: Vec<(u64, AgentListener)>,
+    unbounded: HashSet<u64>,
 }
 
 /// Handle returned by [`Agent::subscribe`]; pass it back to [`Agent::unsubscribe`].
@@ -545,6 +571,7 @@ impl Agent {
                 listeners: Mutex::new(Listeners {
                     next_id: 0,
                     entries: Vec::new(),
+                    unbounded: HashSet::new(),
                 }),
                 detached_listener_work: Arc::new(tokio::sync::watch::Sender::new(BTreeMap::new())),
                 next_transport_silence_id: AtomicU64::new(0),
@@ -581,10 +608,26 @@ impl Agent {
         AgentSubscription { id }
     }
 
-    pub fn unsubscribe(&self, subscription: &AgentSubscription) {
+    /// Subscribe the host's own session listener: awaited in order like any subscriber, but never
+    /// timed out and never released by `release_held_listeners` or normal aborts, only by
+    /// `abandon_run` (senpi#4054).
+    ///
+    /// ADAPTATION: senpi's AgentSession listener is synchronous (it queues its own processing), so
+    /// the listener budget never applies to it; the Rust session listener awaits that processing,
+    /// extension handlers included, and the extension runner's own handler budgets and release
+    /// bound it instead.
+    pub fn subscribe_unbounded(&self, listener: AgentListener) -> AgentSubscription {
+        let subscription = self.subscribe(listener);
         lock(&self.inner.listeners)
-            .entries
-            .retain(|(id, _)| *id != subscription.id);
+            .unbounded
+            .insert(subscription.id);
+        subscription
+    }
+
+    pub fn unsubscribe(&self, subscription: &AgentSubscription) {
+        let mut listeners = lock(&self.inner.listeners);
+        listeners.entries.retain(|(id, _)| *id != subscription.id);
+        listeners.unbounded.remove(&subscription.id);
     }
 
     /// Current agent state (a snapshot; the TS getter returns the live object).
@@ -1156,7 +1199,7 @@ impl Agent {
                 Vec::new(),
                 self.create_context_snapshot(),
                 self.create_loop_config(PromptRunOptions::default()),
-                agent_event_sink(self.clone()),
+                run_event_sink(self.clone(), signal.clone()),
                 signal,
                 Some(self.stream_function()),
             ))
@@ -1197,7 +1240,7 @@ impl Agent {
                         messages,
                         context,
                         config,
-                        agent_event_sink(self.clone()),
+                        run_event_sink(self.clone(), signal.clone()),
                         signal,
                         Some(self.stream_function()),
                     )
@@ -1236,7 +1279,7 @@ impl Agent {
                     &config,
                     error.0,
                     true,
-                    &agent_event_sink(self.clone()),
+                    &run_event_sink(self.clone(), signal.clone()),
                 )
                 .await;
                 return;
@@ -1249,7 +1292,7 @@ impl Agent {
             messages,
             self.create_context_snapshot(),
             config,
-            agent_event_sink(self.clone()),
+            run_event_sink(self.clone(), signal.clone()),
             signal,
             Some(self.stream_function()),
         ))
@@ -1271,7 +1314,7 @@ impl Agent {
                 run_agent_loop_continue(
                     context,
                     config,
-                    agent_event_sink(self.clone()),
+                    run_event_sink(self.clone(), signal.clone()),
                     signal,
                     Some(self.stream_function()),
                 )
@@ -1292,6 +1335,9 @@ impl Agent {
     }
 
     fn create_loop_config(&self, options: PromptRunOptions) -> AgentLoopConfig {
+        // Read before the settings and state locks: events of this run's loop are accepted only
+        // while it is active (senpi#8804).
+        let run_signal = self.signal();
         let settings = lock(&self.inner.settings);
         let state = lock(&self.inner.state);
 
@@ -1308,7 +1354,8 @@ impl Agent {
             let agent = self.clone();
             config.captured_event_sink = Some(Arc::new(move |event| {
                 let agent = agent.clone();
-                Box::pin(async move { agent.process_captured_events(event).await })
+                let run_signal = run_signal.clone();
+                Box::pin(async move { agent.emit_run_event(event, run_signal.as_ref()).await })
             }));
         }
         config.options = SimpleStreamOptions {
@@ -1606,6 +1653,7 @@ impl Agent {
                 retired_listeners: Arc::new(Mutex::new(HashMap::new())),
                 listener_failure: Arc::new(Mutex::new(None)),
                 listener_release: tokio::sync::watch::Sender::new(0),
+                listener_abandon: tokio::sync::watch::Sender::new(0),
             });
         }
         let mut guard = RunGuard {
@@ -1628,8 +1676,14 @@ impl Agent {
             .as_ref()
             .map(|run| Arc::clone(&run.listener_failure));
 
-        crate::heap_future::heap_future(|| executor(Some(abort_controller.signal()))).await;
-        self.emit_listener_failure(listener_failure_slot.as_ref())
+        let run_signal = abort_controller.signal();
+        crate::heap_future::heap_future(|| executor(Some(run_signal.clone()))).await;
+        // An abandoned run already emitted its terminal events and freed the agent (senpi#8804).
+        if !self.is_active_run(&run_signal) {
+            guard.finished = true;
+            return Ok(());
+        }
+        self.emit_listener_failure(listener_failure_slot.as_ref(), &run_signal)
             .await;
 
         // A provider-returned terminal error/abort has no safe implicit owner for
@@ -1640,7 +1694,9 @@ impl Agent {
                 let active_run = lock(&self.inner.active_run);
                 match active_run.as_ref() {
                     Some(run) => {
-                        !abort_controller.signal().aborted() && !run.suppress_queued_message_drain
+                        run.abort_controller.signal().same_signal(&run_signal)
+                            && !run_signal.aborted()
+                            && !run.suppress_queued_message_drain
                     }
                     None => false,
                 }
@@ -1651,17 +1707,26 @@ impl Agent {
             {
                 break;
             }
-            self.run_queued_messages_after_agent_end(Some(abort_controller.signal()))
+            self.run_queued_messages_after_agent_end(Some(run_signal.clone()))
                 .await;
-            self.emit_listener_failure(listener_failure_slot.as_ref())
+            if !self.is_active_run(&run_signal) {
+                guard.finished = true;
+                return Ok(());
+            }
+            self.emit_listener_failure(listener_failure_slot.as_ref(), &run_signal)
                 .await;
+        }
+
+        if !self.is_active_run(&run_signal) {
+            guard.finished = true;
+            return Ok(());
         }
 
         // Follow-ups an error-ended run parked join the next run's first turn boundary, so their
         // entries are written even when that run's provider request fails too (omo#14428). A
         // suppressed drain only hands this run's post-run decision to its owner (a retry, a
         // compaction, agent_before_settle); the mark affects only the next run, so it holds either way.
-        let follow_ups_parked = !abort_controller.signal().aborted()
+        let follow_ups_parked = !run_signal.aborted()
             && lock(&self.inner.follow_up_queue).has_items()
             && lock(&self.inner.state)
                 .messages()
@@ -1678,11 +1743,76 @@ impl Agent {
         Ok(())
     }
 
+    /// Terminalize a run its abort could not end (senpi#8804): something the loop awaits ignores
+    /// the abort signal, so the run would otherwise hold the agent forever. The aborted terminal
+    /// events go out under a fresh run context, then the agent is free; any later event the
+    /// abandoned loop emits is dropped, and queued input stays queued. Returns false when no run
+    /// is active.
+    pub async fn abandon_run(&self, reason: maho_ai::utils::abort::AbortReason) -> bool {
+        let terminal_controller = AbortController::new();
+        let (abandoned_controller, listener_waits, listener_release, listener_abandon) = {
+            let mut slot = lock(&self.inner.active_run);
+            let Some(abandoned) = slot.take() else {
+                return false;
+            };
+            *slot = Some(ActiveRun {
+                completion: abandoned.completion,
+                abort_controller: terminal_controller.clone(),
+                suppress_queued_message_drain: true,
+                listener_waits: Arc::new(Mutex::new(HashSet::new())),
+                retired_listeners: Arc::new(Mutex::new(HashMap::new())),
+                listener_failure: Arc::new(Mutex::new(None)),
+                listener_release: tokio::sync::watch::Sender::new(0),
+                listener_abandon: tokio::sync::watch::Sender::new(0),
+            });
+            (
+                abandoned.abort_controller,
+                abandoned.listener_waits,
+                abandoned.listener_release,
+                abandoned.listener_abandon,
+            )
+        };
+        // Guard the terminal run context so cancellation or a panicking subscriber during
+        // `emit_abandoned_run` still calls `finish_run_if_active` and never leaves the agent stuck.
+        let mut guard = RunGuard {
+            agent: self,
+            controller: &terminal_controller,
+            finished: false,
+        };
+        if !abandoned_controller.signal().aborted() {
+            abandoned_controller.abort(Some(reason.clone()));
+        }
+        lock(&listener_waits).clear();
+        listener_release.send_modify(|generation| *generation = generation.wrapping_add(1));
+        listener_abandon.send_modify(|generation| *generation = generation.wrapping_add(1));
+        let config = self.create_loop_config(PromptRunOptions::default());
+        let terminal_signal = terminal_controller.signal();
+        crate::agent_loop::emit_abandoned_run(
+            &config,
+            reason.message,
+            &run_event_sink(self.clone(), Some(terminal_signal)),
+        )
+        .await;
+        guard.finished = true;
+        drop(guard);
+        true
+    }
+
+    fn is_active_run(&self, run_signal: &AbortSignal) -> bool {
+        lock(&self.inner.active_run)
+            .as_ref()
+            .is_some_and(|run| run.abort_controller.signal().same_signal(run_signal))
+    }
+
     /// A subscriber that ran out of its budget ends the run as a local failure (senpi#4054). The
     /// Rust event sink cannot throw into the loop, so the loop's own terminal events come first and
     /// the failure follows as a second terminal sequence, as senpi's `handleRunFailure` emits after
     /// a throwing `agent_end` listener. The slot is drained, so a later timeout reports once more.
-    async fn emit_listener_failure(&self, slot: Option<&Arc<Mutex<Option<String>>>>) {
+    async fn emit_listener_failure(
+        &self,
+        slot: Option<&Arc<Mutex<Option<String>>>>,
+        run_signal: &AbortSignal,
+    ) {
         let failure = slot.and_then(|slot| lock(slot).take());
         let Some(failure) = failure else {
             return;
@@ -1692,7 +1822,7 @@ impl Agent {
             &config,
             failure,
             true,
-            &agent_event_sink(self.clone()),
+            &run_event_sink(self.clone(), Some(run_signal.clone())),
         )
         .await;
     }
@@ -1731,17 +1861,21 @@ impl Agent {
         }
     }
 
-    fn finish_run(&self) {
-        {
-            let mut state = lock(&self.inner.state);
-            state.is_streaming = false;
-            state.streaming_message = None;
-            state.pending_tool_calls.clear();
-        }
+    /// `finishRun`, only for the run that is still the active one: an abandoned run's late
+    /// settlement must not end the run that replaced it (senpi#8804).
+    fn finish_run_if_active(&self, run_signal: &AbortSignal) {
+        let mut state = lock(&self.inner.state);
         let mut active_run = lock(&self.inner.active_run);
-        if let Some(run) = active_run.as_ref() {
-            let _ = run.completion.send(true);
+        let Some(run) = active_run.as_ref() else {
+            return;
+        };
+        if !run.abort_controller.signal().same_signal(run_signal) {
+            return;
         }
+        state.is_streaming = false;
+        state.streaming_message = None;
+        state.pending_tool_calls.clear();
+        let _ = run.completion.send(true);
         *active_run = None;
     }
 
@@ -1761,75 +1895,56 @@ impl Agent {
         &self,
         captured: maho_ai::utils::assistant_capture::Captured<AgentEvent>,
     ) {
-        let event = captured.value.clone();
-        match &event {
-            AgentEvent::MessageStart { message, .. } => {
-                lock(&self.inner.state).streaming_message = Some(message.clone());
-            }
-            AgentEvent::MessageUpdate { message, .. } => {
-                lock(&self.inner.state).streaming_message = Some(message.clone());
-            }
-            AgentEvent::MessageEnd { message } => {
-                let mut state = lock(&self.inner.state);
-                state.streaming_message = None;
-                state.push_message(message.clone());
-            }
-            AgentEvent::ToolExecutionStart { tool_call_id, .. } => {
-                lock(&self.inner.state)
-                    .pending_tool_calls
-                    .insert(tool_call_id.clone());
-            }
-            AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
-                lock(&self.inner.state)
-                    .pending_tool_calls
-                    .remove(tool_call_id);
-            }
-            AgentEvent::TurnEnd { message, .. } => {
-                if let Some(assistant) = message.as_assistant()
-                    && let Some(error_message) = assistant.error_message.clone()
-                    && !error_message.is_empty()
-                {
-                    let mut state = lock(&self.inner.state);
-                    state.error_message = Some(error_message);
-                    state.provider_diagnostic = assistant
-                        .provider_diagnostic
-                        .as_ref()
-                        .and_then(maho_ai::types::sanitize_provider_diagnostic);
-                }
-            }
-            AgentEvent::AgentEnd { .. } => {
-                lock(&self.inner.state).streaming_message = None;
-            }
-            _ => {}
-        }
-
-        let Some(signal) = self.signal() else {
+        let run = {
+            let mut state = lock(&self.inner.state);
+            reduce_event(&mut state, &captured.value);
+            lock(&self.inner.active_run)
+                .as_ref()
+                .map(ActiveRun::event_handles)
+        };
+        let Some(run) = run else {
             // TS throws "Agent listener invoked outside active run"; the Rust event sink has no
             // error channel, and no loop event is ever emitted outside a run.
             return;
         };
+        self.dispatch_run_event(captured, &run).await;
+    }
+
+    /// The listener half of `processEvents`, for the run `run` belongs to.
+    async fn dispatch_run_event(
+        &self,
+        captured: maho_ai::utils::assistant_capture::Captured<AgentEvent>,
+        run: &RunEventHandles,
+    ) {
+        let event = captured.value.clone();
         if let Some(internal) = crate::internal_events::dispatch_internal_agent(
             self.inner.internal_channel.as_ref(),
             crate::internal_events::InternalEvent::Event(Box::new(captured)),
         ) {
             internal.await;
         }
-        let listeners: Vec<(u64, AgentListener)> = lock(&self.inner.listeners)
-            .entries
-            .iter()
-            .map(|(id, listener)| (*id, listener.clone()))
-            .collect();
+        let listeners: Vec<(u64, AgentListener, bool)> = {
+            let listeners = lock(&self.inner.listeners);
+            listeners
+                .entries
+                .iter()
+                .map(|(id, listener)| (*id, listener.clone(), !listeners.unbounded.contains(id)))
+                .collect()
+        };
         let last = listeners.len().saturating_sub(1);
-        let mut owned = Some(event.clone());
-        for (index, (listener_id, listener)) in listeners.iter().enumerate() {
+        let mut owned = Some(event);
+        for (index, (listener_id, listener, bounded)) in listeners.iter().enumerate() {
             let next = if index == last {
                 owned.take()
             } else {
                 owned.clone()
             };
-            if let Some(next) = next {
-                self.await_listener(*listener_id, listener, next, signal.clone())
-                    .await;
+            if let Some(next) = next
+                && !self
+                    .await_listener(*listener_id, listener, *bounded, next, run)
+                    .await
+            {
+                return;
             }
         }
     }
@@ -1837,39 +1952,55 @@ impl Agent {
     /// senpi `awaitListener` (senpi#4054): one subscriber's call, bounded by its budget, ended early
     /// by the run's abort or by `release_held_listeners`. An unfinished call is never dropped
     /// (dropping cancels what it owns, a held extension handler's registration included): it keeps
-    /// running detached, and the subscriber receives the rest of the run's events behind it.
+    /// running detached, and the subscriber receives the rest of the run's events behind it. An
+    /// unbounded subscriber (`subscribe_unbounded`) has no budget and is released only by
+    /// `abandon_run`. Returns `false` when the run was abandoned or failed by a subscriber timeout
+    /// so later subscribers stop seeing this event (senpi#8804).
     async fn await_listener(
         &self,
         listener_id: u64,
         listener: &AgentListener,
+        bounded: bool,
         event: AgentEvent,
-        signal: AbortSignal,
-    ) {
-        let handles = {
-            let active = lock(&self.inner.active_run);
-            active.as_ref().map(|run| {
-                let queued = lock(&run.retired_listeners).get(&listener_id).cloned();
-                if queued.is_none() {
-                    lock(&run.listener_waits).insert(listener_id);
+        run: &RunEventHandles,
+    ) -> bool {
+        let signal = run.controller.signal();
+        // An abandoned run's loop stops reaching subscribers mid-event (senpi#8804).
+        if !self.is_active_run(&signal) {
+            return false;
+        }
+        if !bounded {
+            let mut abandon = run.listener_abandon.subscribe();
+            if !self.is_active_run(&signal) {
+                return false;
+            }
+            let mut call = listener(event, signal.clone());
+            let abandoned = async {
+                if abandon.changed().await.is_err() {
+                    std::future::pending::<()>().await;
                 }
-                (
-                    queued,
-                    Arc::clone(&run.listener_waits),
-                    Arc::clone(&run.retired_listeners),
-                    Arc::clone(&run.listener_failure),
-                    run.abort_controller.clone(),
-                    run.listener_release.subscribe(),
-                )
-            })
-        };
-        let Some((queued, waits, retired, failure_slot, controller, mut release)) = handles else {
-            // No run owns this event: the subscriber hears it unbounded, as before senpi#4054.
-            listener(event, signal).await;
-            return;
-        };
-        if let Some(queue) = queued {
+            };
+            let was_abandoned = tokio::select! {
+                biased;
+                () = &mut call => false,
+                () = abandoned => true,
+            };
+            if was_abandoned {
+                tokio::spawn(call);
+                return false;
+            }
+            return self.is_active_run(&signal);
+        }
+        if let Some(queue) = lock(&run.retired_listeners).get(&listener_id).cloned() {
             let _closed = queue.send((event, signal));
-            return;
+            return true;
+        }
+        let mut release = run.listener_release.subscribe();
+        let mut abandon = run.listener_abandon.subscribe();
+        lock(&run.listener_waits).insert(listener_id);
+        if !self.is_active_run(&signal) {
+            lock(&run.listener_waits).remove(&listener_id);
+            return false;
         }
         let mut call = listener(event.clone(), signal.clone());
         let timeout_ms = self.listener_timeout_ms();
@@ -1878,22 +2009,32 @@ impl Agent {
                 std::future::pending::<()>().await;
             }
         };
+        let abandoned = async {
+            if abandon.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
         let outcome = tokio::select! {
             biased;
             () = &mut call => ListenerOutcome::Settled,
+            () = abandoned => ListenerOutcome::Abandoned,
             () = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)) => {
                 ListenerOutcome::TimedOut
             }
             () = signal.cancelled() => ListenerOutcome::Aborted,
             () = released => ListenerOutcome::Released,
         };
-        let was_held = lock(&waits).remove(&listener_id);
+        let was_held = lock(&run.listener_waits).remove(&listener_id);
         if outcome == ListenerOutcome::Settled {
-            return;
+            return self.is_active_run(&signal);
         }
-        self.retire_listener(listener_id, listener, call, &retired);
+        if outcome == ListenerOutcome::Abandoned || !self.is_active_run(&signal) {
+            tokio::spawn(call);
+            return false;
+        }
+        self.retire_listener(listener_id, listener, call, &run.retired_listeners);
         if outcome != ListenerOutcome::TimedOut || !was_held {
-            return;
+            return true;
         }
         let name = format!("subscriber #{}", listener_id + 1);
         let message = format!(
@@ -1905,15 +2046,17 @@ impl Agent {
             agent_event_type_name(&event)
         );
         {
-            let mut slot = lock(&failure_slot);
+            let mut slot = lock(&run.listener_failure);
             if slot.is_none() {
                 *slot = Some(message.clone());
             }
         }
-        controller.abort(Some(maho_ai::utils::abort::AbortReason::new(
-            "LocalFailure",
-            message,
-        )));
+        run.controller
+            .abort(Some(maho_ai::utils::abort::AbortReason::new(
+                "LocalFailure",
+                message,
+            )));
+        false
     }
 
     /// Detach `call` and route the subscriber's later events of this run through an ordered queue
@@ -1948,6 +2091,34 @@ impl Agent {
         });
     }
 
+    /// `emitRunEvent`: a loop event reaches listeners only while its own run is the active one and
+    /// no subscriber has failed it, so an abandoned loop's late events are dropped (senpi#8804).
+    /// The check, the state reduction and the capture of the run's listener context happen under
+    /// one lock pair, so an abandon cannot slip between.
+    async fn emit_run_event(
+        &self,
+        captured: maho_ai::utils::assistant_capture::Captured<AgentEvent>,
+        run_signal: Option<&AbortSignal>,
+    ) {
+        let Some(run_signal) = run_signal else {
+            self.process_captured_events(captured).await;
+            return;
+        };
+        let run = {
+            let mut state = lock(&self.inner.state);
+            let active_run = lock(&self.inner.active_run);
+            let Some(run) = active_run.as_ref().filter(|run| {
+                run.abort_controller.signal().same_signal(run_signal)
+                    && lock(&run.listener_failure).is_none()
+            }) else {
+                return;
+            };
+            reduce_event(&mut state, &captured.value);
+            run.event_handles()
+        };
+        self.dispatch_run_event(captured, &run).await;
+    }
+
     /// Emit a host-generated event through the normal listener pipeline.
     ///
     /// Used by the Cursor exec bridge: bridge-run tools execute inside the
@@ -1957,14 +2128,14 @@ impl Agent {
     /// A bridge execution may settle after an aborted run has already ended; its
     /// late lifecycle event belongs to that finished run and must be discarded.
     pub async fn emit_external_event(&self, event: AgentEvent, run_signal: Option<AbortSignal>) {
-        let active_signal = self.signal();
-        let Some(active_signal) = active_signal else {
+        let Some(run_signal) = run_signal.or_else(|| self.signal()) else {
             return;
         };
-        if run_signal.is_some_and(|signal| !signal.same_signal(&active_signal)) {
-            return;
-        }
-        self.process_events(event).await;
+        self.emit_run_event(
+            maho_ai::utils::assistant_capture::Captured::bare(event),
+            Some(&run_signal),
+        )
+        .await;
     }
 
     pub async fn build_provider_context(
@@ -2254,6 +2425,57 @@ pub fn agent_event_sink(agent: Agent) -> AgentEventSink {
     Arc::new(move |event| {
         let agent = agent.clone();
         Box::pin(async move { agent.process_events(event).await })
+    })
+}
+
+/// The state half of `processEvents`: what one loop event changes in the agent state.
+fn reduce_event(state: &mut AgentState, event: &AgentEvent) {
+    match event {
+        AgentEvent::MessageStart { message, .. } | AgentEvent::MessageUpdate { message, .. } => {
+            state.streaming_message = Some(message.clone());
+        }
+        AgentEvent::MessageEnd { message } => {
+            state.streaming_message = None;
+            state.push_message(message.clone());
+        }
+        AgentEvent::ToolExecutionStart { tool_call_id, .. } => {
+            state.pending_tool_calls.insert(tool_call_id.clone());
+        }
+        AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
+            state.pending_tool_calls.remove(tool_call_id);
+        }
+        AgentEvent::TurnEnd { message, .. } => {
+            if let Some(assistant) = message.as_assistant()
+                && let Some(error_message) = assistant.error_message.clone()
+                && !error_message.is_empty()
+            {
+                state.error_message = Some(error_message);
+                state.provider_diagnostic = assistant
+                    .provider_diagnostic
+                    .as_ref()
+                    .and_then(maho_ai::types::sanitize_provider_diagnostic);
+            }
+        }
+        AgentEvent::AgentEnd { .. } => {
+            state.streaming_message = None;
+        }
+        _ => {}
+    }
+}
+
+/// The sink a run's loop writes into: its events are dropped once the run is no longer the active one.
+fn run_event_sink(agent: Agent, run_signal: Option<AbortSignal>) -> AgentEventSink {
+    Arc::new(move |event| {
+        let agent = agent.clone();
+        let run_signal = run_signal.clone();
+        Box::pin(async move {
+            agent
+                .emit_run_event(
+                    maho_ai::utils::assistant_capture::Captured::bare(event),
+                    run_signal.as_ref(),
+                )
+                .await;
+        })
     })
 }
 
