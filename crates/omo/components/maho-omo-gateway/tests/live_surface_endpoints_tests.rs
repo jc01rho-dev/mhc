@@ -643,7 +643,10 @@ fn read_component(
         endpoints: GatewayEndpointPort::inert(),
         notify: None,
         log: Some(Arc::new(move |line| {
-            diagnostics.lock().expect("diagnostics").push(line.to_owned())
+            diagnostics
+                .lock()
+                .expect("diagnostics")
+                .push(line.to_owned())
         })),
         host: Some(Arc::new(surface)),
         caller_workspace_root: Arc::new(move || cwd.clone()),
