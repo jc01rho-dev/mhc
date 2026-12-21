@@ -47,6 +47,14 @@ fn default_state_dir(
     env: &dyn Fn(&str) -> Option<String>,
     home: &Path,
 ) -> PathBuf {
+    // An app that bundles omo moves the default with its omo home on every platform (omo#17049).
+    if let Some(configured) = env("OMO_HOME")
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return omo_home_from_env(home, Some(configured)).join("device-service");
+    }
     match platform {
         Platform::Posix => home.join(".omo").join("device-service"),
         Platform::Windows => env("LOCALAPPDATA")
@@ -56,6 +64,25 @@ fn default_state_dir(
             .join("OmO")
             .join("device-service"),
     }
+}
+
+fn omo_home_from_env(home: &std::path::Path, configured: Option<&str>) -> std::path::PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return home.join(".omo");
+    };
+    let absolute = std::path::absolute(std::path::Path::new(raw))
+        .unwrap_or_else(|_| std::path::PathBuf::from(raw));
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 // The contract is a silent fall-through: an unreadable, unparsable or dangling discovery file means
@@ -143,5 +170,30 @@ mod tests {
         assert!(dir.ends_with(Path::new("OmO").join("device-service")));
         assert!(is_absolute_on(Platform::Windows, "C:\\x"));
         assert!(!is_absolute_on(Platform::Windows, "C:x"));
+    }
+
+    #[test]
+    fn omo_home_relocates_device_service_default_on_every_platform() {
+        let omo_home = tempfile::tempdir().unwrap();
+        let omo_str = omo_home.path().to_string_lossy().into_owned();
+        let env = |key: &str| (key == "OMO_HOME").then(|| omo_str.clone());
+        assert_eq!(
+            device_service_state_dir_with(Platform::Posix, &env, Path::new("/unused-home")),
+            omo_home.path().join("device-service")
+        );
+        assert_eq!(
+            device_service_state_dir_with(Platform::Windows, &env, Path::new("/unused-home")),
+            omo_home.path().join("device-service")
+        );
+        // Explicit OMO_DEVICE_SERVICE_STATE_DIR still takes precedence.
+        let both = |key: &str| match key {
+            "OMO_HOME" => Some(omo_str.clone()),
+            DEVICE_SERVICE_STATE_DIR_ENV => Some("/explicit-ds".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            device_service_state_dir_with(Platform::Posix, &both, Path::new("/unused-home")),
+            PathBuf::from("/explicit-ds")
+        );
     }
 }

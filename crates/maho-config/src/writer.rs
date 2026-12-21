@@ -1,7 +1,7 @@
 //! Comment-preserving edits of one configuration file (spec §11).
 
 use crate::cst::{self, Member, Node, NodeKind};
-use crate::env::{Env, home_dir};
+use crate::env::Env;
 use chrono::{DateTime, SecondsFormat, Utc};
 use maho_support::{parse_jsonc_lenient, write_atomically, write_exclusive};
 use serde_json::Value;
@@ -139,7 +139,7 @@ fn err(path: &Path, op: WriteOp, detail: impl Into<String>) -> WriteError {
 pub fn update_config(edits: &[Edit], options: &WriteOptions) -> Result<WriteOutcome, WriteError> {
     let path = match &options.target {
         WriteTarget::Path(path) => path.clone(),
-        WriteTarget::User => pick_in_dir(&home_dir(&options.env).join(".omo")),
+        WriteTarget::User => pick_in_dir(&crate::env::user_config_dir(&options.env)),
         WriteTarget::Project(project) => {
             let dir = project.join(".omo");
             if maho_support::is_symlink(&dir) {

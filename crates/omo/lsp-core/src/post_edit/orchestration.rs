@@ -10,12 +10,21 @@ const DEFAULT_MAX_CONCURRENCY: usize = 4;
 const CLEAN_DIAGNOSTICS_TEXT: &str = "No diagnostics found";
 
 /// TS `PostEditDiagnosticsOutcome`: rendered diagnostics text, a `freshness_timeout` note,
-/// or a structured `not_configured` marker.
+/// an `unconfirmed` last-publish note carrying the post-filter diagnostic count, or a structured
+/// `not_configured` marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PostEditDiagnosticsOutcome {
     Text(String),
     FreshnessTimeout(String),
-    NotConfigured { extension: String },
+    /// A freshness warning for a push-only server that did not republish: `text` is the caveat plus
+    /// whatever diagnostics remain after severity filtering, `total_diagnostics` that post-filter count.
+    Unconfirmed {
+        text: String,
+        total_diagnostics: usize,
+    },
+    NotConfigured {
+        extension: String,
+    },
     NotInstalled(PostEditNotInstalledOutcome),
 }
 
@@ -158,6 +167,25 @@ where
                 });
                 PostEditObservationKind::Guidance
             }
+            // The daemon counts diagnostics after severity filtering. The freshness warning itself
+            // is never a diagnostic: an empty report is context, a report that still holds an error
+            // blocks and asks for the fix.
+            PostEditDiagnosticsOutcome::Unconfirmed {
+                text,
+                total_diagnostics,
+            } => {
+                let blocking = total_diagnostics != 0;
+                result.blocks.push(PostEditDiagnosticsBlock {
+                    file_path: file_path.clone(),
+                    diagnostics: text,
+                    blocking,
+                });
+                if blocking {
+                    PostEditObservationKind::Block
+                } else {
+                    PostEditObservationKind::Guidance
+                }
+            }
             PostEditDiagnosticsOutcome::NotConfigured { extension } => {
                 cache.add(extension);
                 PostEditObservationKind::NotConfigured
@@ -239,6 +267,13 @@ where
                 Ok(PostEditDiagnosticsOutcome::FreshnessTimeout(text)) => {
                     PostEditDiagnosticsOutcome::FreshnessTimeout(text.trim().to_string())
                 }
+                Ok(PostEditDiagnosticsOutcome::Unconfirmed {
+                    text,
+                    total_diagnostics,
+                }) => PostEditDiagnosticsOutcome::Unconfirmed {
+                    text: text.trim().to_string(),
+                    total_diagnostics,
+                },
                 Ok(not_configured) => not_configured,
                 Err(error) => {
                     let message = error.message.trim();

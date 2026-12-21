@@ -34,7 +34,7 @@ pub fn agent_directory_command_output(
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| ".".to_owned());
     let env_override = maho_core::brand::env_value("CODING_AGENT_DIR", env);
-    let dir = maho_core::config::resolve_agent_dir(&cwd, home_dir, env_override.as_deref());
+    let dir = maho_core::config::resolve_agent_dir_in(&cwd, home_dir, env_override.as_deref(), env);
     if let Err(error) = maho_core::config::assert_agent_dir_allowed_in_tests(
         &dir,
         &maho_core::config::config_dir_name(),
@@ -63,12 +63,18 @@ pub fn describe_selection(
         .find(|name| env.contains_key(name));
     let explicit = selector.filter(|name| env.get(name).is_some_and(|value| !value.is_empty()));
     let config_dir = maho_core::config::config_dir_name();
-    let home_default = if maho_core::config::config_flat_layout() {
-        std::path::Path::new(home_dir).join(&config_dir)
+    let default_root = if env
+        .get(maho_core::config::OMO_HOME_ENV)
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        std::path::PathBuf::from(maho_core::config::omo_home_dir_in(home_dir, env))
     } else {
-        std::path::Path::new(home_dir)
-            .join(&config_dir)
-            .join("agent")
+        std::path::Path::new(home_dir).join(&config_dir)
+    };
+    let home_default = if maho_core::config::config_flat_layout() {
+        default_root
+    } else {
+        default_root.join("agent")
     };
     let rule = if explicit.is_some() {
         "environment"
@@ -162,5 +168,21 @@ mod tests {
         let record = describe_selection("/home/u/p/.x/agent", &HashMap::new(), "/home/u");
         assert_eq!(record["rule"], "project-local");
         assert_eq!(record["source"], "project-local");
+    }
+
+    #[test]
+    fn omo_home_reports_home_default_rule() {
+        let env = HashMap::from([(
+            maho_core::config::OMO_HOME_ENV.to_owned(),
+            "/app/omo".to_owned(),
+        )]);
+        let expected = if maho_core::config::config_flat_layout() {
+            "/app/omo"
+        } else {
+            "/app/omo/agent"
+        };
+        let record = describe_selection(expected, &env, "/home/u");
+        assert_eq!(record["rule"], "home-default");
+        assert_eq!(record["source"], "default");
     }
 }

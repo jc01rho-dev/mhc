@@ -55,7 +55,12 @@ impl X11Connection {
             .unwrap_or_default())
     }
 
-    fn client(&self, xid: u32, active: Option<u32>) -> Result<Option<ClientWindow>, XError> {
+    fn client(
+        &self,
+        xid: u32,
+        active: Option<u32>,
+        current_desktop: Option<u32>,
+    ) -> Result<Option<ClientWindow>, XError> {
         let Some(placement) = self.window_placement(xid)? else {
             return Ok(None);
         };
@@ -72,6 +77,7 @@ impl X11Connection {
             pid: first(self.words(xid, self.atom("_NET_WM_PID")?, cardinal)?),
             focused: active == Some(xid),
             desktop: first(self.words(xid, self.atom("_NET_WM_DESKTOP")?, cardinal)?),
+            current_desktop,
             placement,
         }))
     }
@@ -79,6 +85,7 @@ impl X11Connection {
     pub(super) fn read_clients(&self) -> Result<Vec<ClientWindow>, XError> {
         let root = self.screen().root;
         let window = AtomEnum::WINDOW.into();
+        let cardinal = AtomEnum::CARDINAL.into();
         let mut ids = match self.words(root, self.atom("_NET_CLIENT_LIST_STACKING")?, window)? {
             Some(ids) => ids,
             None => self
@@ -90,9 +97,12 @@ impl X11Connection {
             .words(root, self.atom("_NET_ACTIVE_WINDOW")?, window)?
             .and_then(|words| words.first().copied())
             .filter(|&id| id != 0);
+        let current_desktop = self
+            .words(root, self.atom("_NET_CURRENT_DESKTOP")?, cardinal)?
+            .and_then(|words| words.first().copied());
         let mut clients = Vec::with_capacity(ids.len());
         for xid in ids {
-            if let Some(client) = self.client(xid, active)? {
+            if let Some(client) = self.client(xid, active, current_desktop)? {
                 clients.push(client);
             }
         }

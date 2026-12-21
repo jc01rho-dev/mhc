@@ -246,8 +246,12 @@ fn is_allowed(
 ) -> bool {
     let inside = |root: &Path| map_root(root).is_some_and(|mapped| target.starts_with(mapped));
     let in_project = inside(roots.project_dir);
+    let omo_home = omo_home_from_env(
+        roots.home_dir,
+        roots.env.get("OMO_HOME").map(String::as_str),
+    );
     let in_home = roots.scope == PromptAppendScope::User
-        && (inside(&roots.home_dir.join(".omo")) || inside(&roots.home_dir.join(".senpi")));
+        && (inside(&omo_home) || inside(&roots.home_dir.join(".senpi")));
     (in_project || in_home) && !is_engine_state(target, roots, map_root, &inside)
 }
 
@@ -267,14 +271,18 @@ fn is_engine_state(
         }
         std::path::absolute(value).ok().map(|path| normalize(&path))
     });
+    let omo_home = omo_home_from_env(
+        roots.home_dir,
+        roots.env.get("OMO_HOME").map(String::as_str),
+    );
     let defaults = [
-        roots.home_dir.join(".omo").join("agent"),
+        omo_home.join("agent"),
         roots.home_dir.join(".senpi").join("agent"),
     ];
     if configured.chain(defaults).any(|store| inside(&store)) {
         return true;
     }
-    let flat = roots.home_dir.join(".omo");
+    let flat = omo_home;
     if !flat.join(AGENT_HOME_SENTINEL).exists() {
         return false;
     }
@@ -326,4 +334,23 @@ fn percent_decode(input: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
+}
+
+fn omo_home_from_env(home: &std::path::Path, configured: Option<&str>) -> std::path::PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return home.join(".omo");
+    };
+    let absolute = std::path::absolute(std::path::Path::new(raw))
+        .unwrap_or_else(|_| std::path::PathBuf::from(raw));
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
