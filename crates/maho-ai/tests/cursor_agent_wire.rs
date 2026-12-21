@@ -1165,7 +1165,7 @@ async fn run_tool_map_turn(session_id: &str, model_id: &str, context: Context) -
             let todos = state
                 .todos
                 .iter()
-                .map(|bytes| TodoItem::decode(bytes.to_vec()).expect("todo item decodes"))
+                .map(|bytes| TodoItem::decode(bytes.clone()).expect("todo item decodes"))
                 .collect::<Vec<_>>();
             *observed_handler
                 .lock()
@@ -1268,6 +1268,7 @@ async fn refreshes_the_map_and_mcp_catalog_without_losing_a_native_todo_when_dis
         content: UserContent::Text("check the issue".to_owned()),
         timestamp: 2,
         client_message_id: None,
+        details: None,
     }));
     let next = run_tool_map_turn(
         session_id,

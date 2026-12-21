@@ -127,25 +127,25 @@ impl TokenClient {
                 .unwrap_or_else(|_| json!({"error": format!("HTTP {}", response.status)}));
             let response_nonce = response.header("dpop-nonce").map(str::to_owned);
             let error = body.get("error").and_then(Value::as_str);
-            if error == Some("use_dpop_nonce") && !nonce_retry {
-                if let Some(next) = response_nonce
+            if error == Some("use_dpop_nonce")
+                && !nonce_retry
+                && let Some(next) = response_nonce
                     .as_ref()
                     .filter(|n| Some(n.as_str()) != nonce.as_deref())
-                {
-                    nonce = Some(next.clone());
-                    nonce_retry = true;
-                    continue;
-                }
+            {
+                nonce = Some(next.clone());
+                nonce_retry = true;
+                continue;
             }
-            if error == Some("invalid_dpop_proof") && !clock_retry {
-                if let Some(date) = response
+            if error == Some("invalid_dpop_proof")
+                && !clock_retry
+                && let Some(date) = response
                     .header("date")
                     .and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
-                {
-                    iat = Some(date.timestamp().try_into()?);
-                    clock_retry = true;
-                    continue;
-                }
+            {
+                iat = Some(date.timestamp().try_into()?);
+                clock_retry = true;
+                continue;
             }
             return Ok(TokenResult {
                 status: response.status,

@@ -70,7 +70,7 @@ fn level_for(
     level: ModelThinkingLevel,
 ) -> Result<GoogleInteractionsThinkingLevel, String> {
     use GoogleInteractionsThinkingLevel as G;
-    let resolved = crate::api::google_shared::resolve_google_thinking_level(model, level.into())?;
+    let resolved = crate::api::google_shared::resolve_google_thinking_level(model, level)?;
     Ok(match resolved {
         crate::api::google_shared::ResolvedGoogleThinkingLevel::Minimal => G::Minimal,
         crate::api::google_shared::ResolvedGoogleThinkingLevel::Low => G::Low,
@@ -374,14 +374,15 @@ async fn drive(
         }
     }
     decoder.finish(&mut buffer);
-    if converter.status.is_none() && !buffer.trim().is_empty() {
-        if let Some(event) = parse_sse_event(&buffer)? {
-            options
-                .observe_provider_stream_event(&event, model)
-                .await
-                .map_err(InteractionError::Message)?;
-            converter.handle(&event)?;
-        }
+    if converter.status.is_none()
+        && !buffer.trim().is_empty()
+        && let Some(event) = parse_sse_event(&buffer)?
+    {
+        options
+            .observe_provider_stream_event(&event, model)
+            .await
+            .map_err(InteractionError::Message)?;
+        converter.handle(&event)?;
     }
     if options
         .request
