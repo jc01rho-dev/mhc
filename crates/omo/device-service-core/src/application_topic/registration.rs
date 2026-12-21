@@ -206,15 +206,13 @@ fn register_application_topic_with_stat_hook(
         };
         loop {
             if let Err(error) = read_once(&mut offset, &mut last_stat) {
-                if !worker_stop_flag.load(Ordering::SeqCst) {
-                    if let Err(publish_error) = publish(
+                if !worker_stop_flag.load(Ordering::SeqCst)
+                    && let Err(publish_error) = publish(
                         &worker_listeners,
                         ApplicationTopicEvent::ReadError(error.to_string()),
-                    ) {
-                        eprintln!(
-                            "application topic reader could not report error: {publish_error}"
-                        );
-                    }
+                    )
+                {
+                    eprintln!("application topic reader could not report error: {publish_error}");
                 }
                 break;
             }

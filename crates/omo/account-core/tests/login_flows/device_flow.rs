@@ -481,7 +481,8 @@ fn strips_terminal_sequences_from_the_device_name_in_a_failed_unlink_message() {
 
 #[test]
 fn rejects_an_invalid_caller_minted_code_before_showing_or_polling() {
-    let cases: [(&str, fn(&mut DeviceCode)); 5] = [
+    type InvalidCodeCase = (&'static str, fn(&mut DeviceCode));
+    let cases: [InvalidCodeCase; 5] = [
         ("userCode", |code| code.user_code = "bad".to_string()),
         ("matchingCode", |code| {
             code.matching_code = "123456".to_string()

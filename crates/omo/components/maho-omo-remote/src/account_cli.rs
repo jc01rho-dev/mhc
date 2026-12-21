@@ -333,7 +333,7 @@ fn token_reply(deps: &AccountCommandDependencies, current: &Credentials) -> i32 
 const TERMS_NOT_ACCEPTED_MESSAGE: &str = "Your OmO account has not accepted the current Terms. Accept them on your OmO account page, then try again.";
 
 pub(crate) fn terms_not_accepted_reply(deps: &AccountCommandDependencies) -> i32 {
-    (deps.error)(TERMS_NOT_ACCEPTED_MESSAGE.to_string());
+    (deps.error)(TERMS_NOT_ACCEPTED_MESSAGE);
     deps.reply(
         &json!({ "terms": "not_accepted" }),
         AccountExit::TermsNotAccepted,
