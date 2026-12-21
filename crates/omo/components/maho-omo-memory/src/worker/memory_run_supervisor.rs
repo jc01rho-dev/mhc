@@ -897,7 +897,10 @@ mod tests {
     #[tokio::test]
     async fn the_bootstrap_deadline_evidence_retains_timed_out_without_the_supervisor_clock() {
         let root = tempfile::tempdir().unwrap();
-        let manifest = fixture(root.path());
+        let mut manifest = fixture(root.path());
+        // Keep admission from rebasing the deadline used by the bootstrap's marker.
+        manifest.queued_at = Some(f64::MAX);
+        write_run_json_atomic(&root.path().join("launch.json"), &manifest, 0o600).unwrap();
         let marker = supervisor_deadline(root.path(), &manifest);
         // The marker stands in for the bootstrap's exclusive-create evidence, as the upstream
         // integration test's bootstrap clock crossing would produce it.

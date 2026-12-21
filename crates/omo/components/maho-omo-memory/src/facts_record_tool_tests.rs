@@ -414,6 +414,9 @@ fn given_a_rejected_call_when_the_model_resends_it_with_its_keys_reordered_then_
         }),
     );
 
+    assert!(first.is_error);
+    assert!(!tool.ended.load(Ordering::Acquire));
+
     // the same arguments, every object's keys in another order
     let resend = tool.execute(
         "resend",
@@ -425,8 +428,6 @@ fn given_a_rejected_call_when_the_model_resends_it_with_its_keys_reordered_then_
         }),
     );
 
-    assert!(first.is_error);
-    assert!(!tool.ended.load(Ordering::Acquire));
     assert!(resend.is_error);
     assert!(tool.ended.load(Ordering::Acquire));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "");

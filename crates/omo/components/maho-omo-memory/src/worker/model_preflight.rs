@@ -885,7 +885,7 @@ mod tests {
                 .await;
             let _ = done_tx.send(result);
         });
-        let session = tokio::spawn(async move { probe.await });
+        let session = tokio::spawn(probe);
         let pid = read_pid(fifo).await;
         session.abort();
         let (result, warning) = tokio::time::timeout(Duration::from_secs(10), done_rx)
