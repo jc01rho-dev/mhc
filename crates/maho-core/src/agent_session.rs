@@ -10445,20 +10445,32 @@ impl AgentSession {
                 .prompt(maho_agent::agent::AgentPromptInput::Messages(messages))
         })
         .await;
-        if let Err(error) = heap_future(|| self.finish_provider_turn()).await {
-            self.state().pending_session_title_prompt = None;
-            self.cancel_session_title_job();
-            // A turn the engine refused never ran, so it releases the barrier it armed (senpi#4106).
-            if let Some(spec) = &options.tool_barrier
-                && self.agent.signal().is_none()
-            {
-                self.release_tool_barrier(&spec.id);
+        let finish_error = match heap_future(|| self.finish_provider_turn()).await {
+            Ok(()) => None,
+            Err(error) => {
+                self.cancel_session_title_job();
+                // A turn the engine refused never ran, so it releases the barrier it armed (senpi#4106).
+                if let Some(spec) = &options.tool_barrier
+                    && self.agent.signal().is_none()
+                {
+                    self.release_tool_barrier(&spec.id);
+                }
+                Some(error)
             }
+        };
+        self.state().pending_session_title_prompt = None;
+        if self.agent.signal().is_some()
+            && let Some(error) = finish_error
+        {
+            session_work.release();
+            drop(_admission);
+            drop(_prompt_start);
             return Err(error);
         }
-        self.state().pending_session_title_prompt = None;
         let transcript_failure = lock(&self.transcript_write_failures).take_report();
-        self.flush_pending_bash_messages();
+        if finish_error.is_none() {
+            self.flush_pending_bash_messages();
+        }
         let required_compaction_error = self.state().required_compaction_admission_error.take();
         session_work.release();
         drop(_admission);
@@ -10468,6 +10480,9 @@ impl AgentSession {
         // with no run left to drain it, and the turn never starts.
         drop(_prompt_start);
         heap_future(|| self.emit_agent_settled()).await;
+        if let Some(error) = finish_error {
+            return Err(error);
+        }
         // senpi `_promptAgent`: the stored admission rejection surfaces as the prompt rejecting.
         if let Some(error) = required_compaction_error {
             return Err(error);
@@ -11125,8 +11140,14 @@ impl AgentSession {
             self.agent_run_active.store(false, Ordering::SeqCst);
             return parked;
         }
-        if self.finish_provider_turn().await.is_ok() {
+        let finish_ok = self.finish_provider_turn().await.is_ok();
+        if finish_ok {
             self.flush_pending_bash_messages();
+        }
+        drop(_work);
+        drop(_admission);
+        if finish_ok || self.agent.signal().is_none() {
+            self.emit_agent_settled().await;
         }
         parked
     }
@@ -22965,13 +22986,18 @@ impl AgentSession {
             self.agent_run_active.store(false, Ordering::SeqCst);
             return Err(ContinueSessionError::Refused(error));
         }
-        self.finish_provider_turn()
-            .await
-            .map_err(ContinueSessionError::Failed)?;
-        self.flush_pending_bash_messages();
+        let finish_error = self.finish_provider_turn().await.err();
+        if finish_error.is_none() {
+            self.flush_pending_bash_messages();
+        }
         drop(_work);
         drop(_admission);
-        self.emit_agent_settled().await;
+        if finish_error.is_none() || self.agent.signal().is_none() {
+            self.emit_agent_settled().await;
+        }
+        if let Some(error) = finish_error {
+            return Err(ContinueSessionError::Failed(error));
+        }
         Ok(())
     }
 
@@ -25259,11 +25285,18 @@ impl AgentSession {
                 .prompt(maho_agent::agent::AgentPromptInput::Messages(messages)),
         )
         .await;
-        Box::pin(self.finish_provider_turn()).await?;
-        self.flush_pending_bash_messages();
+        let finish_error = Box::pin(self.finish_provider_turn()).await.err();
+        if finish_error.is_none() {
+            self.flush_pending_bash_messages();
+        }
         drop(_work);
         drop(_admission);
-        self.emit_agent_settled().await;
+        if finish_error.is_none() || self.agent.signal().is_none() {
+            self.emit_agent_settled().await;
+        }
+        if let Some(error) = finish_error {
+            return Err(error);
+        }
         Ok(true)
     }
 
