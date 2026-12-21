@@ -90,7 +90,9 @@ where
 /// The tree captured before the EOF grace, so a parked child's descendants can be reaped even
 /// when the root exits before the forced kill runs.
 pub struct ParkTree {
+    #[cfg(target_os = "windows")]
     root: u32,
+    #[cfg(target_os = "windows")]
     born: u64,
     owned: Vec<(u32, u64)>,
     #[cfg(target_os = "windows")]
@@ -186,14 +188,19 @@ pub fn capture_park_tree(pid: u32) -> Option<ParkTree> {
         return None;
     }
     #[cfg(target_os = "windows")]
-    let observer = observe_windows_exit(pid, born);
-    Some(ParkTree {
-        root: pid,
-        born,
-        owned,
-        #[cfg(target_os = "windows")]
-        observer,
-    })
+    {
+        let observer = observe_windows_exit(pid, born);
+        Some(ParkTree {
+            root: pid,
+            born,
+            owned,
+            observer,
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Some(ParkTree { owned })
+    }
 }
 
 /// Ends every owned parked descendant and waits for their exit within `remaining`.
