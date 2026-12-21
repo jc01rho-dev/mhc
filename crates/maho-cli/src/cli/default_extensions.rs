@@ -1579,21 +1579,24 @@ mod mcp_registry_tests {
 
     /// Attaches one connection that no runtime owns, so only a registry dispose removes it.
     fn connect(binding: &super::McpRegistryBinding, dir: &std::path::Path) {
-        binding.registry.attach(
-            "key",
-            u64::MAX,
-            || {
-                ServerConnection::new(
-                    "server",
-                    McpServerConfig::default(),
-                    None,
-                    Arc::new(Mutex::new(
-                        McpLogger::new("server", dir, None).expect("logger"),
-                    )),
-                )
-            },
-            false,
-        );
+        binding
+            .registry
+            .attach(
+                "key",
+                u64::MAX,
+                || {
+                    ServerConnection::new(
+                        "server",
+                        McpServerConfig::default(),
+                        None,
+                        Arc::new(Mutex::new(
+                            McpLogger::new("server", dir, None).expect("logger"),
+                        )),
+                    )
+                },
+                false,
+            )
+            .unwrap();
     }
 
     /// The reloading factory over `binding`, with the widget channel's receiver the caller keeps open.

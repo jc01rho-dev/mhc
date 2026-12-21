@@ -152,10 +152,17 @@ pub fn get_valid_cached_server<'a>(
     hash: &str,
     now: f64,
 ) -> Option<&'a McpCachedServerCatalog> {
-    cache
-        .servers
-        .get(name)
-        .filter(|s| s.config_hash == hash && now - s.fetched_at <= 604800000.0)
+    cache.servers.get(name).filter(|s| {
+        s.config_hash == hash
+            && now - s.fetched_at <= 604800000.0
+            // A list the server served with a positive `ttlMs` is stale once that TTL has passed
+            // (senpi 3abc4713e6 list-cache-hints): the cached catalog no longer counts as valid.
+            && !crate::list_cache_hints::mcp_lists_past_ttl(
+                s,
+                &crate::list_cache_hints::MCP_LIST_KINDS,
+                now,
+            )
+    })
 }
 /// `get_valid_cached_server` bound to a credential identity: `None` matches an entry stored without one
 /// (upstream's `"none"` default).

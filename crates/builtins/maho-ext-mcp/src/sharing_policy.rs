@@ -86,11 +86,17 @@ pub fn mcp_sharing_scope(config: &McpServerConfig, cwd: Option<&str>) -> McpShar
     }
     McpSharingScope::Host
 }
+/// `Host < Directory < Session`: the narrower scope wins, so inheriting a provenance scope can only
+/// narrow the target (senpi e1f59f0cd0 "preserve the narrowest sharing scope").
 pub fn inherit_mcp_sharing_scope(source: &McpServerConfig, target: &mut McpServerConfig) {
     let scope = mcp_sharing_scope(source, None);
-    if scope != McpSharingScope::Host {
-        target.sharing_scope = scope;
-    }
+    target.sharing_scope = match (target.sharing_scope, scope) {
+        (McpSharingScope::Session, _) | (_, McpSharingScope::Session) => McpSharingScope::Session,
+        (McpSharingScope::Directory, _) | (_, McpSharingScope::Directory) => {
+            McpSharingScope::Directory
+        }
+        (McpSharingScope::Host, McpSharingScope::Host) => McpSharingScope::Host,
+    };
 }
 pub fn shareable(config: &McpServerConfig, cwd: Option<&str>) -> bool {
     mcp_sharing_scope(config, cwd) == McpSharingScope::Host

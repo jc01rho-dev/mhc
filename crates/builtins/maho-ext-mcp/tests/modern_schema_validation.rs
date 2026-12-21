@@ -932,5 +932,27 @@ async fn treats_a_modern_catalog_as_stale_once_its_tools_list_ttl_has_passed() {
         &maho_ext_mcp::list_cache_hints::MCP_LIST_KINDS,
         catalog.fetched_at + 1001.0
     ));
+    // The cache validity check enforces the same TTL: past the tools/list ttlMs the persisted catalog
+    // is no longer valid even inside its seven-day age bound.
+    let mut cache = maho_ext_mcp::catalog_cache::McpCatalogCacheFile::default();
+    cache.servers.insert("fixture".to_owned(), catalog.clone());
+    assert!(
+        maho_ext_mcp::catalog_cache::get_valid_cached_server(
+            &cache,
+            "fixture",
+            "ttl-config",
+            catalog.fetched_at + 999.0
+        )
+        .is_some()
+    );
+    assert!(
+        maho_ext_mcp::catalog_cache::get_valid_cached_server(
+            &cache,
+            "fixture",
+            "ttl-config",
+            catalog.fetched_at + 1001.0
+        )
+        .is_none()
+    );
     peer.close().await;
 }

@@ -507,5 +507,6 @@ async fn replaced_connection_registers_its_definitions_again() {
 }
 
 // 8611-idle-catalog.test.ts "stays idle for 30 seconds after a zero-TTL tools and prompts update" and
-// "refreshes expired prompts on command lookup, never during registration" are not ported: they exercise list
-// `ttlMs` expiry (senpi 3abc4713e6 list-cache-hints), which this crate does not implement.
+// "refreshes expired prompts on command lookup, never during registration" are not ported: the fork has no
+// prompt-access path that schedules a refresh (senpi 3abc4713e6 noteMcpListAccess). The list `ttlMs` expiry
+// itself is enforced where the cached catalog is read (get_valid_cached_server).

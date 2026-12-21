@@ -66,11 +66,13 @@ impl HostMcpRegistry {
         options: Option<crate::shared_connection::SharedLeaseOptions>,
         factory: impl FnOnce() -> Arc<crate::shared_connection::SharedMcpConnection>,
     ) -> Result<Arc<crate::shared_lease::SharedMcpLease>, McpError> {
-        self.ensure_open()?;
         let mut shared = self
             .shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Checked under the map lock shutdown() takes after closing: a lease cannot be inserted into a
+        // registry whose drain already emptied the map (a check before the lock left that window open).
+        self.ensure_open()?;
         if shared
             .get(key)
             .is_some_and(|connection| connection.is_disposed())
@@ -86,11 +88,14 @@ impl HostMcpRegistry {
         owner: u64,
         factory: impl FnOnce() -> Arc<ServerConnection>,
         can_share: bool,
-    ) -> Arc<ServerConnection> {
+    ) -> Result<Arc<ServerConnection>, McpError> {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Checked under the entries lock shutdown()'s dispose takes after closing, so no owned entry is
+        // inserted into an already-drained registry.
+        self.ensure_open()?;
         let entries = entries.entry(key.into()).or_default();
         if let Some(entry) = entries
             .iter_mut()
@@ -99,11 +104,11 @@ impl HostMcpRegistry {
             if let Some(count) = entry.owners.get_mut(&owner) {
                 *count += 1;
             }
-            return entry.connection.clone();
+            return Ok(entry.connection.clone());
         }
         if can_share && let Some(entry) = entries.iter_mut().find(|entry| entry.shareable) {
             entry.owners.insert(owner, 1);
-            return entry.connection.clone();
+            return Ok(entry.connection.clone());
         }
         let connection = factory();
         entries.push(RegistryEntry {
@@ -111,7 +116,7 @@ impl HostMcpRegistry {
             shareable: can_share,
             owners: BTreeMap::from([(owner, 1)]),
         });
-        connection
+        Ok(connection)
     }
     /// Upstream `invalidateIdentity`: closes every transport admitted by this project identity now, not
     /// when its final lease goes idle; shared pools also drop their catalog.

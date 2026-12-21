@@ -14,9 +14,6 @@ use std::{
 };
 use tokio::sync::{broadcast, watch};
 type ConnectResult = Option<Result<Arc<McpClient>, McpError>>;
-/// How many failed single-flight connects keep their owning generation. Upstream's `WeakMap` keeps every live
-/// error object; a value error has no identity, so the most recent failures are matched instead.
-const FAILED_CONNECT_HISTORY: usize = 16;
 struct ConnectionInner {
     authorization: maho_ext_api::AbortSignal,
     state: ServerConnectionState,
@@ -24,19 +21,6 @@ struct ConnectionInner {
     last_error: Option<McpError>,
     transport: Option<Arc<McpTransportConnection>>,
     pending: Option<watch::Receiver<ConnectResult>>,
-    /// Upstream `#failedConnectGenerations`: every failed single-flight connect, with the generation it opened
-    /// at, so a failure a later generation superseded is not attributed to the replacement.
-    failed_connects: Vec<(u64, McpError)>,
-}
-/// Upstream keys failed connects by error identity (`WeakMap<Error, number>`); a value error is matched by its
-/// whole value instead.
-fn same_failure(failed: &McpError, error: &McpError) -> bool {
-    failed.kind == error.kind
-        && failed.message == error.message
-        && failed.phase == error.phase
-        && failed.retriable == error.retriable
-        && failed.server_name == error.server_name
-        && failed.cause == error.cause
 }
 pub struct ServerConnection {
     pub server_name: String,
@@ -104,7 +88,6 @@ impl ServerConnection {
                 last_error: None,
                 transport: None,
                 pending: None,
-                failed_connects: Vec::new(),
             }),
             states,
             tools,
@@ -328,18 +311,16 @@ impl ServerConnection {
     }
     /// Upstream `isSupersededConnectFailure`: a failure whose connect ran under an older generation than the
     /// connection's current one was superseded before its caller saw it (a state listener renewed between the
-    /// transport failure and the caller's catch).
+    /// transport failure and the caller's catch). The connect task stamps the generation on the error it
+    /// returns, so equal-valued failures from two racing generations stay distinct.
     pub fn is_superseded_connect_failure(&self, error: &McpError) -> bool {
         let inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner
-            .failed_connects
-            .iter()
-            .rev()
-            .find(|(_, failed)| same_failure(failed, error))
-            .is_some_and(|(generation, _)| *generation != inner.generation)
+        error
+            .connect_generation
+            .is_some_and(|generation| generation != inner.generation)
     }
     pub fn on_state_change(&self) -> broadcast::Receiver<ServerConnectionStateChangedEvent> {
         self.states.subscribe()
@@ -445,18 +426,19 @@ impl ServerConnection {
                     let generation = inner.generation;
                     let connection = this.clone();
                     tokio::spawn(async move {
-                        let result = connection.open_connection(generation).await;
+                        let result =
+                            connection
+                                .open_connection(generation)
+                                .await
+                                .map_err(|mut error| {
+                                    error.connect_generation = Some(generation);
+                                    error
+                                });
                         {
                             let mut inner = connection
                                 .inner
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if let Err(error) = &result {
-                                inner.failed_connects.push((generation, error.clone()));
-                                if inner.failed_connects.len() > FAILED_CONNECT_HISTORY {
-                                    inner.failed_connects.remove(0);
-                                }
-                            }
                             if inner.generation == generation {
                                 inner.pending = None;
                             }

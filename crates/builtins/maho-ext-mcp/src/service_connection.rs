@@ -177,7 +177,7 @@ fn create_session_connection(
             owner,
             || ServerConnection::new(name, config.clone(), env, logger.clone()),
             false,
-        ),
+        )?,
     };
     // The pool key carries elicitationEnabled, so every lease of a pooled connection agrees on it.
     connection.set_elicitation_enabled(elicitation_enabled);

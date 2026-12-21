@@ -367,6 +367,24 @@ fn inherited_sharing_scope_narrows_to_the_source_scope() {
     assert_eq!(plain.sharing_scope, McpSharingScope::Host);
     assert!(shareable(&plain, None));
 }
+/// senpi e1f59f0cd0: inheritance only narrows — a session-private target keeps Session when a
+/// directory-bound source (or a plain host one) is inherited.
+#[test]
+fn inherited_sharing_scope_keeps_a_narrower_target() {
+    use maho_ext_mcp::config_schema::McpSharingScope;
+    let mut directory = declared_server(json!({"command":"server","args":["${cwd}"]}));
+    directory.sharing_scope = McpSharingScope::Directory;
+    let mut session = declared_server(json!({"command":"server"}));
+    session.sharing_scope = McpSharingScope::Session;
+    inherit_mcp_sharing_scope(&directory, &mut session);
+    assert_eq!(session.sharing_scope, McpSharingScope::Session);
+    assert!(!shareable(&session, None));
+    let host = declared_server(json!({"command":"server"}));
+    let mut directory_target = declared_server(json!({"command":"server"}));
+    directory_target.sharing_scope = McpSharingScope::Directory;
+    inherit_mcp_sharing_scope(&host, &mut directory_target);
+    assert_eq!(directory_target.sharing_scope, McpSharingScope::Directory);
+}
 /// senpi e1f59f0cd0: `protocol` is a transport input, so two protocol settings never pool.
 #[test]
 fn shared_identity_keys_the_protocol_setting() {

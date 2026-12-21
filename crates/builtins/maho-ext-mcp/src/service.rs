@@ -165,7 +165,7 @@ pub struct McpService {
     worker_session: bool,
     /// Each session's own instructions block, built from the servers it declares (senpi#8251): one service can
     /// serve several sessions, so a single merged block would leak a peer's server instructions into a prompt.
-    mcp_instructions: std::sync::Mutex<String>,
+    mcp_instructions: std::sync::Mutex<Option<String>>,
     mcp_instructions_by_session: std::sync::Mutex<BTreeMap<String, String>>,
     /// Upstream `#mcpInstructions`: the block the last rebuild built, readable by a turn the service lock does
     /// not admit.
@@ -484,7 +484,7 @@ impl McpService {
             server_state_listeners: Arc::default(),
             role_restricted: false,
             worker_session: false,
-            mcp_instructions: std::sync::Mutex::new(String::new()),
+            mcp_instructions: std::sync::Mutex::new(None),
             mcp_instructions_by_session: std::sync::Mutex::new(BTreeMap::new()),
             mcp_instructions_handle: Default::default(),
         }
@@ -1222,6 +1222,12 @@ impl McpService {
         Ok(warnings)
     }
     async fn register_bound_session_tools(&mut self) -> Result<(), McpServiceError> {
+        self.register_bound_session_tools_with_previous(None).await
+    }
+    async fn register_bound_session_tools_with_previous(
+        &mut self,
+        previous: Option<crate::expose::session::McpSessionReuse>,
+    ) -> Result<(), McpServiceError> {
         let Some(inputs) = self.registration_inputs.clone() else {
             return Ok(());
         };
@@ -1229,6 +1235,10 @@ impl McpService {
             Some(tool_search) => Some(tool_search.lock().await),
             None => None,
         };
+        // Set after the only await before the registration call: register_mcp_service_direct_tools
+        // takes the snapshot before its first await, so a cancelled refresh leaves it None rather
+        // than a stale reuse for the next registration.
+        self.tier_b_registry.previous = previous;
         self.register_session_tools(inputs.registrar.clone(), tool_search.as_deref_mut())
             .await
     }
@@ -1242,7 +1252,10 @@ impl McpService {
         let entry_handle = connection.entry.clone();
         let mut entry = entry_handle.lock().await;
         let weak = self.self_weak.clone();
-        let cancel = self.background_cancel.clone();
+        // The token is taken when the connection is wired, not per callback: a `tools_changed` that
+        // arrives after shutdown's `cancel_all()` is cancelled at once instead of locking the
+        // service ahead of the pending dispose.
+        let cancel = self.background_cancel.token();
         let name_owned = name.to_owned();
         // senpi#8310: forward every state transition to the service's #serverStateListeners; the listener is wired
         // here, when the connection is registered, before its first connect starts.
@@ -1356,12 +1369,16 @@ impl McpService {
                         Box::pin(async move {
                             // senpi 74de0e55ae `mcpRefreshTarget`: a server change reuses this session's
                             // registration, read at publish time, for the servers that did not change.
-                            self.tier_b_registry.previous = self
+                            // Handed to the registration directly instead of parking it in
+                            // `tier_b_registry.previous` across an await: a cancelled refresh must
+                            // not leave a stale reuse snapshot for the next registration.
+                            let previous = self
                                 .registration
                                 .as_ref()
                                 .map(crate::expose::session::McpSessionRegistration::reuse);
-                            let result = self.register_bound_session_tools().await;
-                            self.tier_b_registry.previous = None;
+                            let result = self
+                                .register_bound_session_tools_with_previous(previous)
+                                .await;
                             result.map_err(|error| {
                                 crate::errors::McpError::new(
                                     crate::errors::McpErrorKind::ToolExec,
@@ -1881,7 +1898,7 @@ impl McpService {
                 *self
                     .mcp_instructions
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = instructions;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(instructions);
             }
         }
     }
@@ -1899,7 +1916,8 @@ impl McpService {
                 .mcp_instructions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
+                .clone()
+                .unwrap_or_default(),
         }
     }
     /// Upstream `refreshMcpInstructionsForSession`: rebuild the session's instructions block and keep it for a
@@ -2184,7 +2202,7 @@ impl McpService {
         self.mcp_instructions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+            .take();
         self.mcp_instructions_by_session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

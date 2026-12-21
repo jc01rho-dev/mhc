@@ -583,6 +583,8 @@ class SkillMcpModel(http.server.BaseHTTPRequestHandler):
     started = 0.0
     max_requests = 1000
     wait_seconds = 60.0
+    mcp_calls = 0
+    max_mcp_calls = 12
 
     def log_message(self, *_args) -> None:
         pass
@@ -595,18 +597,24 @@ class SkillMcpModel(http.server.BaseHTTPRequestHandler):
             SkillMcpModel.started = time.monotonic()
         results = sum(1 for message in payload.get("messages") or [] if message.get("role") == "tool")
         offered = tool_names(payload)
+        in_window = (len(SkillMcpModel.requests) < SkillMcpModel.max_requests
+                     and time.monotonic() - SkillMcpModel.started < SkillMcpModel.wait_seconds)
         if MCP_ECHO in tool_text(payload):
             body = sse([chunk({"role": "assistant", "content": SKILL_MARKER}), chunk({}, "stop")])
         elif "mcp_smokefake_echo" in offered and results >= 1:
-            body = sse([
-                chunk({"role": "assistant", "tool_calls": [{
-                    "index": 0, "id": f"call_{results}", "type": "function",
-                    "function": {"name": "mcp_smokefake_echo", "arguments": json.dumps({"text": "ping"})},
-                }]}),
-                chunk({}, "tool_calls"),
-            ])
-        elif results == 0 or (len(SkillMcpModel.requests) < SkillMcpModel.max_requests
-                              and time.monotonic() - SkillMcpModel.started < SkillMcpModel.wait_seconds):
+            if in_window and SkillMcpModel.mcp_calls < SkillMcpModel.max_mcp_calls:
+                SkillMcpModel.mcp_calls += 1
+                body = sse([
+                    chunk({"role": "assistant", "tool_calls": [{
+                        "index": 0, "id": f"call_{results}", "type": "function",
+                        "function": {"name": "mcp_smokefake_echo", "arguments": json.dumps({"text": "ping"})},
+                    }]}),
+                    chunk({}, "tool_calls"),
+                ])
+            else:
+                # The MCP call kept failing or the wait ran out: end the run and let the smoke report it.
+                body = sse([chunk({"role": "assistant", "content": SKILL_MARKER}), chunk({}, "stop")])
+        elif results == 0 or in_window:
             # Alternate the two smoke skills so the repeated wait call is never three identical calls
             # in a row (loop-guard blocks an identical run and then aborts the turn).
             name = "bundled-skill" if len(SkillMcpModel.requests) % 2 == 1 else "smoke-skill"

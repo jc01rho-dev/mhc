@@ -8,8 +8,8 @@ pub struct McpInstructionsCache {
 /// The blocks one rebuild kept: one service serves several sessions (senpi#8251), so each keeps its own.
 #[derive(Clone, Default)]
 pub struct McpInstructionsSnapshot {
-    /// Upstream `setMcpInstructions(instructions)` without a session id.
-    pub merged: String,
+    /// Upstream `setMcpInstructions(instructions)` without a session id; `None` until built.
+    pub merged: Option<String>,
     /// Upstream `setMcpInstructions(instructions, sessionId)` per session.
     pub by_session: std::collections::BTreeMap<String, String>,
 }
@@ -25,20 +25,17 @@ impl McpInstructionsCache {
         }
     }
     /// Upstream `getMcpInstructions`: the known block for `session_id`, or `None` before the first
-    /// rebuild or when a connection's credentials went stale and the block must be rebuilt first.
+    /// rebuild, for a session that was never rebuilt, or when a connection's credentials went stale
+    /// and the block must be rebuilt first.
     pub fn current(&self, session_id: Option<&str>) -> Option<String> {
         let snapshot = self.snapshot.as_ref()?;
-        self.credentials
-            .iter()
-            .all(|current| current())
-            .then(|| match session_id {
-                Some(session_id) => snapshot
-                    .by_session
-                    .get(session_id)
-                    .cloned()
-                    .unwrap_or_default(),
-                None => snapshot.merged.clone(),
-            })
+        if !self.credentials.iter().all(|current| current()) {
+            return None;
+        }
+        match session_id {
+            Some(session_id) => snapshot.by_session.get(session_id).cloned(),
+            None => snapshot.merged.clone(),
+        }
     }
 }
 /// Appends the block to the prompt unless it is empty or already there.

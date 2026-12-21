@@ -3,7 +3,7 @@
 //! A modern list result may carry `ttlMs` and `cacheScope`. The hints record when the last page of a list
 //! arrived, the smallest positive `ttlMs` over its pages, and its `cacheScope`, which is recorded only: the
 //! catalog cache is already keyed by credential identity. A zero `ttlMs` sets no expiry, and `ttlMs` is never a
-//! polling interval: only an access checks it (senpi 3abc4713e6).
+//! polling interval: only a cached-catalog read checks it (`get_valid_cached_server`; senpi 3abc4713e6).
 use crate::catalog_cache::McpCachedServerCatalog;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -193,39 +193,6 @@ pub fn normalize_list_cache_hints(value: Option<&Value>) -> Option<McpListHintsB
     if hints.is_empty() { None } else { Some(hints) }
 }
 
-/// Why a refresh is requested outside a server notification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpListRefreshReason {
-    Ttl,
-}
-
-/// What one connection serves and how a stale list refresh is requested (upstream `McpListRefreshSource`).
-#[derive(Clone)]
-pub struct McpListRefreshSource {
-    /// The catalog the session currently serves for this connection.
-    pub catalog: Arc<dyn Fn() -> Option<McpCachedServerCatalog> + Send + Sync>,
-    /// Enter the list-changed refresh path; coalescing and the burst guard apply there.
-    pub refresh: Arc<dyn Fn(McpListRefreshReason) + Send + Sync>,
-}
-
-/// A consumer read `kinds` of this connection's catalog: past its `ttlMs`, schedule one refresh. The read
-/// itself is served from the current catalog and never waits (upstream `noteMcpListAccess`).
-pub fn note_mcp_list_access(
-    source: Option<&McpListRefreshSource>,
-    kinds: &[McpListKind],
-    now: f64,
-) {
-    let Some(source) = source else {
-        return;
-    };
-    let Some(catalog) = (source.catalog)() else {
-        return;
-    };
-    if mcp_lists_past_ttl(&catalog, kinds, now) {
-        (source.refresh)(McpListRefreshReason::Ttl);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,28 +271,5 @@ mod tests {
         assert_eq!(hints["prompts"].ttl_ms, Some(5.0));
         assert_eq!(hints["prompts"].cache_scope.as_deref(), Some("private"));
         assert!(normalize_list_cache_hints(Some(&json!({}))).is_none());
-    }
-
-    #[test]
-    fn an_access_past_the_ttl_requests_one_refresh() {
-        let requested = Arc::new(Mutex::new(Vec::new()));
-        let sink = requested.clone();
-        let source = McpListRefreshSource {
-            catalog: Arc::new(|| {
-                Some(catalog(McpListHintsByKind::from([(
-                    "tools".to_owned(),
-                    McpListCacheHints {
-                        received_at: 0.0,
-                        ttl_ms: Some(10.0),
-                        cache_scope: None,
-                    },
-                )])))
-            }),
-            refresh: Arc::new(move |reason| sink.lock().unwrap().push(reason)),
-        };
-        note_mcp_list_access(Some(&source), &[McpListKind::Tools], 5.0);
-        assert!(requested.lock().unwrap().is_empty());
-        note_mcp_list_access(Some(&source), &[McpListKind::Tools], 10.0);
-        assert_eq!(*requested.lock().unwrap(), vec![McpListRefreshReason::Ttl]);
     }
 }
