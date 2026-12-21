@@ -9,6 +9,7 @@ pub mod mcp_wire;
 pub mod offload;
 pub mod private_dir;
 pub mod process_env;
+pub mod provider_login_start;
 pub mod rpc_remote_source;
 pub mod run_background_jobs;
 pub use run_background_jobs::*;

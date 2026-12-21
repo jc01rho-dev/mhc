@@ -4023,6 +4023,8 @@ dependencies = [
 name = "maho-ext-api"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
  "maho-agent",
  "maho-ai",
  "maho-tools",
@@ -4371,6 +4373,7 @@ dependencies = [
  "maho-ai",
  "maho-core",
  "maho-ext-api",
+ "maho-omo-claude-code",
  "maho-test-support",
  "nix 0.28.0",
  "serde_json",
