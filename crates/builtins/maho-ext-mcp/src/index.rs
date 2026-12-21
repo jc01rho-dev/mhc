@@ -540,8 +540,8 @@ pub fn register_mcp_lifecycle_with_tool_search(
                     let session_id = ctx.session_manager.session_id().to_owned();
                     // The session_start attach runs in the background; wait for its outcome. The wait is
                     // bounded like the fork's deferred waits. A timeout or failure is propagated here; the
-                    // detached attach task keeps running (only session shutdown aborts it), so a later turn
-                    // awaits the same outcome instead of the turn re-attaching.
+                    // detached attach task keeps running, so a later turn awaits the same outcome instead of
+                    // re-attaching. Shutdown cancels a waiting attach without interrupting an in-flight attach.
                     let attach_rx = latest
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -669,8 +669,8 @@ pub fn register_mcp_lifecycle_with_tool_search(
     );
     service
 }
-/// The outcome of one background attach, once it settles. An attach task aborted by shutdown (its
-/// sender dropped) reports that it ended without a result.
+/// The outcome of one background attach, once it settles. A cancelled or superseded attach drops its
+/// sender and reports that it ended without a result.
 async fn wait_for_attach(mut attach: AttachRx) -> Result<(), String> {
     loop {
         if let Some(result) = attach.borrow().clone() {

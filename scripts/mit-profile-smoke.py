@@ -78,7 +78,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 
 MARKER = "mit-profile-smoke-ok"
 CONTEXT_MARKER = "context-smoke"
@@ -574,17 +573,8 @@ def team_smoke(mhc: str, home: pathlib.Path, work: pathlib.Path, agent: pathlib.
 
 
 class SkillMcpModel(http.server.BaseHTTPRequestHandler):
-    """Calls `skill` (bundled-skill), then `mcp_smokefake_echo`, then answers SKILL_MARKER.
-
-    A cold mcp.json server connects in the background after the turn starts (upstream 7fe91cf96e:
-    the turn no longer waits for backgrounded startup connects), so its tool is offered on a later
-    provider request; the model keeps the turn going with `skill` until that tool is offered."""
+    """Calls `skill` (bundled-skill), then `mcp_smokefake_echo`, then answers SKILL_MARKER."""
     requests: list[dict] = []
-    started = 0.0
-    max_requests = 1000
-    wait_seconds = 60.0
-    mcp_calls = 0
-    max_mcp_calls = 12
 
     def log_message(self, *_args) -> None:
         pass
@@ -593,40 +583,19 @@ class SkillMcpModel(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length", "0"))
         payload = json.loads(self.rfile.read(length) or b"{}")
         SkillMcpModel.requests.append(payload)
-        if not SkillMcpModel.started:
-            SkillMcpModel.started = time.monotonic()
         results = sum(1 for message in payload.get("messages") or [] if message.get("role") == "tool")
-        offered = tool_names(payload)
-        in_window = (len(SkillMcpModel.requests) < SkillMcpModel.max_requests
-                     and time.monotonic() - SkillMcpModel.started < SkillMcpModel.wait_seconds)
-        if MCP_ECHO in tool_text(payload):
+        if results >= 2:
             body = sse([chunk({"role": "assistant", "content": SKILL_MARKER}), chunk({}, "stop")])
-        elif "mcp_smokefake_echo" in offered and results >= 1:
-            if in_window and SkillMcpModel.mcp_calls < SkillMcpModel.max_mcp_calls:
-                SkillMcpModel.mcp_calls += 1
-                body = sse([
-                    chunk({"role": "assistant", "tool_calls": [{
-                        "index": 0, "id": f"call_{results}", "type": "function",
-                        "function": {"name": "mcp_smokefake_echo", "arguments": json.dumps({"text": "ping"})},
-                    }]}),
-                    chunk({}, "tool_calls"),
-                ])
-            else:
-                # The MCP call kept failing or the wait ran out: end the run and let the smoke report it.
-                body = sse([chunk({"role": "assistant", "content": SKILL_MARKER}), chunk({}, "stop")])
-        elif results == 0 or in_window:
-            # Alternate the two smoke skills so the repeated wait call is never three identical calls
-            # in a row (loop-guard blocks an identical run and then aborts the turn).
-            name = "bundled-skill" if len(SkillMcpModel.requests) % 2 == 1 else "smoke-skill"
+        else:
+            name, arguments = (("skill", {"name": "bundled-skill"}) if results == 0
+                               else ("mcp_smokefake_echo", {"text": "ping"}))
             body = sse([
                 chunk({"role": "assistant", "tool_calls": [{
                     "index": 0, "id": f"call_{results}", "type": "function",
-                    "function": {"name": "skill", "arguments": json.dumps({"name": name})},
+                    "function": {"name": name, "arguments": json.dumps(arguments)},
                 }]}),
                 chunk({}, "tool_calls"),
             ])
-        else:
-            body = sse([chunk({"role": "assistant", "content": SKILL_MARKER}), chunk({}, "stop")])
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(body)))
@@ -668,8 +637,11 @@ def skills_mcp_smoke(mhc: str, home: pathlib.Path, work: pathlib.Path, agent: pa
     threading.Thread(target=model.serve_forever, daemon=True).start()
     (agent / "models.json").write_text(models_json(model.server_port))
     try:
+        # The status command awaits the background attach and deferred registration before the next
+        # prompt. Exercise the registered tool without polling the model or relying on startup timing.
         run = subprocess.run(
-            [mhc, "-p", "--offline", "--no-session", "--model", "offline/offline", "use the smoke skill and the mcp tool"],
+            [mhc, "-p", "--offline", "--no-session", "--model", "offline/offline",
+             "/mcp status", "use the smoke skill and the mcp tool"],
             cwd=work, env={**env, "MAHO_SKILLS_ROOT": str(bundled)}, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=180,
         )
@@ -680,15 +652,13 @@ def skills_mcp_smoke(mhc: str, home: pathlib.Path, work: pathlib.Path, agent: pa
     if run.returncode != 0 or SKILL_MARKER not in run.stdout:
         return f"skills/MCP run failed (exit {run.returncode})\nstdout: {run.stdout}\nstderr: {run.stderr}"
     first = SkillMcpModel.requests[0]
-    first_offered = tool_names(first)
-    if "skill" not in first_offered:
-        return f"the skill tool is not offered (offered: {sorted(first_offered)})"
-    # The mcp.json server attaches lazily in the background after the first turn starts; its tool
-    # is published on a later provider request of the same turn.
-    offered = set().union(*(tool_names(request) for request in SkillMcpModel.requests))
+    offered = tool_names(first)
+    if "skill" not in offered:
+        return f"the skill tool is not offered (offered: {sorted(offered)})"
     if "mcp_smokefake_echo" not in offered:
         return f"the configured MCP server's tool is not offered (offered: {sorted(offered)})\nstderr: {run.stderr}"
-    builtin = sorted(name for name in offered if name.startswith(("mcp_context7", "mcp_grep_app")))
+    all_offered = set().union(*(tool_names(request) for request in SkillMcpModel.requests))
+    builtin = sorted(name for name in all_offered if name.startswith(("mcp_context7", "mcp_grep_app")))
     if builtin:
         return f"builtin remote MCP tools offered in offline mode: {builtin}"
     prompt = system_text(first)
