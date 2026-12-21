@@ -280,6 +280,10 @@ pub fn register_mcp_lifecycle_with_tool_search(
             let task_tasks = tasks.clone();
             tokio::spawn(async move {
                 let ctx = task_ctx.clone();
+                // A superseded or shut-down attach publishes no outcome: its waiters see the channel
+                // close ("ended without a result"), as they did when shutdown aborted the task.
+                let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let cancelled_flag = cancelled.clone();
                 let outcome: Result<(), ExtensionFailure> = async move {
                     let env = std::env::vars().collect();
                     let mut service = service_handle.lock().await;
@@ -288,6 +292,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                     // attach_session_with_options is never aborted mid-await; it finishes here and the
                     // shutdown dispose (or the next attach) then starts from a consistent service.
                     if !session_attach_is_current(&task_tasks, generation) {
+                        cancelled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                         return Ok(());
                     }
                     service.set_elicitation_ui(if ctx.has_ui {
@@ -334,6 +339,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                         .refresh_mcp_instructions(Some(ctx.session_manager.session_id()))
                         .await;
                     if !session_attach_is_current(&task_tasks, generation) {
+                        cancelled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                         return Ok(());
                     }
                     // Upstream `promptCommands.register()` after attach, then a re-register on every later catalog
@@ -349,6 +355,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                         // `register_command` panics on a stale runtime: a reload invalidated it while this
                         // attach was in flight, so this generation publishes no prompt commands.
                         if prompt_api.runtime.assert_active().is_err() {
+                            cancelled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                             return Ok(());
                         }
                         let mut registered = session_prompt_registered
@@ -421,6 +428,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                         drop(state);
                         publisher.abort();
                         prompt_watcher_task.abort();
+                        cancelled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                         return Ok(());
                     }
                     if let Some(previous) = state.publisher.replace(publisher.abort_handle()) {
@@ -435,6 +443,9 @@ pub fn register_mcp_lifecycle_with_tool_search(
                     Ok(())
                 }
                 .await;
+                if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 let result = match outcome {
                     Ok(()) => Ok(()),
                     Err(failure) => {
