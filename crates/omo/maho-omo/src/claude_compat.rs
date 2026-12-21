@@ -2,19 +2,26 @@
 
 use claude_code_compat_core as compat;
 use maho_ext_api::{
-    EventKind, EventResult, ExtensionApi, ExtensionFailure, McpServerDeclaration, McpTransport,
-    ResourcesDiscoverResult, SendUserMessageOptions, UserMessageContent,
+    EventKind, EventResult, ExtensionApi, ExtensionContext, ExtensionFailure, McpServerDeclaration,
+    McpTransport, NotificationType, ResourcesDiscoverResult, SendUserMessageOptions,
+    UserMessageContent,
 };
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 pub struct NativeClaudeResources {
     pub commands: compat::CommandRecord,
     pub mcp_servers: BTreeMap<String, compat::McpServerConfig>,
     pub skill_paths: Vec<PathBuf>,
+    /// Loading notes collected during discovery, logged at registration.
+    pub notes: Vec<String>,
+    /// Where loading notes go; `None` is the Claude-compat debug log file.
+    pub debug_log: Option<DebugLog>,
+    /// The one-turn model overrides this extension has applied and not yet reverted.
+    pub overrides: ModelOverrides,
 }
 
 pub fn plugin_options(cwd: &Path, claude_dir: &Path) -> compat::PluginLoaderOptions {
@@ -30,8 +37,9 @@ impl NativeClaudeResources {
     pub fn load(cwd: &Path, home: &Path, claude_dir: &Path) -> std::io::Result<Self> {
         let plugins =
             compat::load_all_plugin_components_sync(Some(&plugin_options(cwd, claude_dir)))?;
+        let mut notes = Vec::new();
         for error in &plugins.errors {
-            maho_ext_api::diagnostic(&format!(
+            notes.push(format!(
                 "Claude plugin {}: {}",
                 error.plugin_key, error.error
             ));
@@ -73,10 +81,18 @@ impl NativeClaudeResources {
             commands,
             mcp_servers,
             skill_paths,
+            notes,
+            debug_log: None,
+            overrides: ModelOverrides::default(),
         })
     }
 
     pub fn register(self, api: &mut ExtensionApi) {
+        let debug_log = self.debug_log.clone();
+        for line in &self.notes {
+            note(debug_log.as_ref(), line);
+        }
+        let overrides = Arc::new(self.overrides);
         let sender = Arc::new(ExtensionApi::new(
             api.registered.clone(),
             api.profile.clone(),
@@ -85,6 +101,7 @@ impl NativeClaudeResources {
         ));
         for (name, command) in self.commands {
             let sender = sender.clone();
+            let overrides = Arc::clone(&overrides);
             api.register_command(
                 &name,
                 command.description,
@@ -92,6 +109,7 @@ impl NativeClaudeResources {
                 Arc::new(move |arguments, context| {
                     let prompt = command.template.replace("$ARGUMENTS", arguments);
                     let sender = sender.clone();
+                    let overrides = Arc::clone(&overrides);
                     let agent = command.agent.clone();
                     let model = command.model.clone();
                     let subtask = command.subtask == Some(true);
@@ -121,11 +139,16 @@ impl NativeClaudeResources {
                                 },
                             );
                             tokio::pin!(execution);
+                            let mut aborted = context
+                                .signal
+                                .as_ref()
+                                .is_some_and(|signal| signal.is_aborted());
                             let result = if let Some(signal) = &context.signal {
                                 tokio::select! {
                                     biased;
                                     () = signal.cancelled() => {
                                         controller.abort(None);
+                                        aborted = true;
                                         execution.await
                                     }
                                     result = &mut execution => result,
@@ -133,6 +156,11 @@ impl NativeClaudeResources {
                             } else {
                                 execution.await
                             };
+                            // An aborted command posts no result: the task's own settlement is not the
+                            // command's answer.
+                            if aborted {
+                                return Ok(());
+                            }
                             result.map_err(|error| ExtensionFailure::new(error.to_string()))?;
                             return Ok(());
                         }
@@ -148,25 +176,59 @@ impl NativeClaudeResources {
                                         "Claude command model unavailable: {selector}"
                                     ))
                                 })?;
-                            if !sender.set_model(model).await? {
+                            // The override must cover exactly the turn this command starts, so wait
+                            // for the previous turn to end before switching.
+                            context.wait_for_idle().await;
+                            let previous = context.current_model().ok().flatten();
+                            // A session-only switch: the override and its revert never touch the
+                            // saved default model in settings.json.
+                            if !sender.set_session_model(model).await? {
                                 return Err(ExtensionFailure::new(format!(
                                     "Claude command model rejected: {selector}"
                                 )));
                             }
+                            let applied = format!("{provider}/{id}");
+                            overrides.set(
+                                previous
+                                    .as_ref()
+                                    .map(model_ref)
+                                    .filter(|previous| *previous != applied)
+                                    .map(|previous| PendingRevert { previous, applied }),
+                            );
                         }
-                        sender.send_user_message(
+                        if let Err(error) = sender.send_user_message(
                             UserMessageContent::Text(prompt),
                             SendUserMessageOptions::default(),
-                        )
+                        ) {
+                            // No turn starts, so nothing would settle to revert on: revert now.
+                            overrides.settle(&sender, context).await;
+                            return Err(error);
+                        }
+                        Ok(())
                     })
                 }),
             );
         }
         for (name, config) in self.mcp_servers {
             if let Err(error) = api.try_register_mcp_server(&name, mcp_declaration(config)) {
-                maho_ext_api::diagnostic(&format!("Claude MCP {name}: {error}"));
+                note(debug_log.as_ref(), &format!("Claude MCP {name}: {error}"));
             }
         }
+        // The turn a command started settled (done, aborted or failed): switch back to the model
+        // that was active before the command.
+        let settle_api = Arc::clone(&sender);
+        let settle_overrides = Arc::clone(&overrides);
+        api.on(
+            EventKind::AgentSettled,
+            Arc::new(move |_, context| {
+                let api = Arc::clone(&settle_api);
+                let overrides = Arc::clone(&settle_overrides);
+                Box::pin(async move {
+                    overrides.settle(&api, context).await;
+                    Ok(EventResult::None)
+                })
+            }),
+        );
         let skill_paths = self.skill_paths;
         api.on(
             EventKind::ResourcesDiscover,
@@ -208,6 +270,113 @@ pub fn register(
     Ok(())
 }
 
+/// Where Claude-compat loading notes are recorded. Production appends to the Claude-compat debug
+/// log; tests inject their own in-memory sink so they never read a process-wide log another test
+/// may be writing.
+#[derive(Clone, Debug)]
+pub struct DebugLog {
+    notes: Arc<Mutex<Vec<String>>>,
+}
+
+impl DebugLog {
+    /// An in-memory sink: one entry per note, never flushed anywhere.
+    pub fn in_memory(notes: Arc<Mutex<Vec<String>>>) -> Self {
+        Self { notes }
+    }
+}
+
+/// Records a Claude-compat loading note in the debug log. These never reach stderr, which print
+/// and RPC runs hand to the caller.
+fn note(debug_log: Option<&DebugLog>, line: &str) {
+    let text = format!("claude-compat: {line}");
+    match debug_log {
+        Some(sink) => sink
+            .notes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(text),
+        None => compat::shared::logger::log(&text, None),
+    }
+}
+
+/// `provider/id` of a model, the form a Claude command's `model` key resolves to.
+fn model_ref(model: &maho_ai::model::Model) -> String {
+    format!("{}/{}", model.provider, model.id)
+}
+
+/// A one-turn model override that has been applied and still owes a revert.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingRevert {
+    previous: String,
+    applied: String,
+}
+
+/// The model to restore when the turn a command started settles.
+///
+/// The override must cover exactly the turn its command starts, so the revert waits for that turn
+/// to settle (done, aborted or failed) instead of running when the handler returns.
+#[derive(Debug, Default)]
+pub struct ModelOverrides {
+    pending: Mutex<Option<PendingRevert>>,
+}
+
+impl ModelOverrides {
+    fn set(&self, pending: Option<PendingRevert>) {
+        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = pending;
+    }
+
+    fn take(&self) -> Option<PendingRevert> {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// The turn settled (done, aborted or failed): switch back unless the user picked another
+    /// model meanwhile, which the override must not undo.
+    async fn settle(&self, api: &ExtensionApi, context: &ExtensionContext) {
+        let Some(pending) = self.take() else {
+            return;
+        };
+        if context
+            .current_model()
+            .ok()
+            .flatten()
+            .as_ref()
+            .map(model_ref)
+            .as_deref()
+            != Some(pending.applied.as_str())
+        {
+            return;
+        }
+        let Some((provider, id)) = pending.previous.split_once('/') else {
+            return;
+        };
+        let Some(model) = context.model_registry.find(provider, id) else {
+            context.ui.notify(
+                &format!("Could not switch back to {}", pending.previous),
+                NotificationType::Warning,
+            );
+            return;
+        };
+        // The revert is session-only too: the saved default model never changes.
+        match api.set_session_model(model).await {
+            Ok(true) => {}
+            Ok(false) => context.ui.notify(
+                &format!("Could not switch back to {}", pending.previous),
+                NotificationType::Warning,
+            ),
+            Err(error) => context.ui.notify(
+                &format!(
+                    "Could not switch back to {}: {}",
+                    pending.previous, error.message
+                ),
+                NotificationType::Warning,
+            ),
+        }
+    }
+}
+
 fn mcp_declaration(config: compat::McpServerConfig) -> McpServerDeclaration {
     match config {
         compat::McpServerConfig::Local {
@@ -246,154 +415,5 @@ fn mcp_declaration(config: compat::McpServerConfig) -> McpServerDeclaration {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_resources_load_project_overrides_without_opencode_discovery() -> std::io::Result<()> {
-        // Given
-        let root = tempfile::tempdir()?;
-        let home = root.path().join("home");
-        let claude = home.join(".claude");
-        let cwd = root.path().join("project");
-        for path in [
-            claude.join("commands"),
-            cwd.join(".claude/commands"),
-            cwd.join(".claude/skills/example"),
-            cwd.join(".opencode/commands"),
-        ] {
-            std::fs::create_dir_all(path)?;
-        }
-        std::fs::write(claude.join("commands/shared.md"), "user")?;
-        std::fs::write(
-            cwd.join(".claude/commands/shared.md"),
-            "---\nargument-hint: file\n---\nproject",
-        )?;
-        std::fs::write(cwd.join(".opencode/commands/ignored.md"), "ignored")?;
-        std::fs::write(
-            cwd.join(".mcp.json"),
-            r#"{"mcpServers":{"local":{"command":"native","args":["serve"]}}}"#,
-        )?;
-        // When
-        let resources = NativeClaudeResources::load(&cwd, &home, &claude)?;
-        // Then
-        assert_eq!(resources.commands.len(), 1);
-        assert_eq!(
-            resources.commands["shared"].argument_hint.as_deref(),
-            Some("file")
-        );
-        assert_eq!(resources.skill_paths, vec![cwd.join(".claude/skills")]);
-        let declaration = mcp_declaration(resources.mcp_servers["local"].clone());
-        assert_eq!(declaration.command.as_deref(), Some("native"));
-        assert_eq!(declaration.args, Some(vec!["serve".into()]));
-        Ok(())
-    }
-
-    #[test]
-    fn remote_mcp_keeps_native_oauth_and_disabled_state() {
-        // Given
-        let config = compat::McpServerConfig::Remote {
-            url: "https://example.test/mcp".into(),
-            headers: Some(BTreeMap::from([("X-Test".into(), "value".into())])),
-            oauth: Some(compat::McpOAuthConfig {
-                client_id: Some("native".into()),
-                scopes: Some(vec!["read".into()]),
-            }),
-            enabled: false,
-        };
-        // When
-        let declaration = mcp_declaration(config);
-        // Then
-        assert_eq!(declaration.transport, Some(McpTransport::Http));
-        assert_eq!(declaration.enabled, Some(false));
-        let oauth = declaration.oauth.expect("OAuth declaration");
-        assert_eq!(oauth.client_id.as_deref(), Some("native"));
-        assert_eq!(oauth.scopes, Some(vec!["read".into()]));
-    }
-
-    #[test]
-    fn loaded_commands_and_mcps_reach_the_native_host_registration() {
-        // Given
-        let resources = NativeClaudeResources {
-            commands: BTreeMap::from([(
-                "demo:run".into(),
-                compat::CommandDefinition {
-                    argument_hint: Some("path".into()),
-                    template: "$ARGUMENTS".into(),
-                    ..Default::default()
-                },
-            )]),
-            mcp_servers: BTreeMap::from([(
-                "demo:mcp".into(),
-                compat::McpServerConfig::Local {
-                    command: vec!["native".into(), "serve".into()],
-                    environment: None,
-                    enabled: true,
-                },
-            )]),
-            skill_paths: Vec::new(),
-        };
-        let mut api = ExtensionApi::new(
-            maho_ext_api::LoadedExtension::new(
-                "compat-test",
-                PathBuf::from("/repo"),
-                Default::default(),
-            ),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-        );
-        // When
-        resources.register(&mut api);
-        // Then
-        assert_eq!(api.registered.commands.len(), 1);
-        assert_eq!(api.registered.commands[0].name, "demo:run");
-        assert_eq!(
-            api.registered.commands[0].argument_hint.as_deref(),
-            Some("path")
-        );
-        assert_eq!(api.registered.mcp_servers.len(), 1);
-        assert_eq!(
-            api.registered.mcp_servers[0].config.command.as_deref(),
-            Some("native")
-        );
-    }
-
-    #[test]
-    fn installed_plugin_commands_skills_and_mcps_enter_native_resources() -> std::io::Result<()> {
-        // Given
-        let root = tempfile::tempdir()?;
-        let home = root.path().join("home");
-        let claude = home.join(".claude");
-        let cwd = root.path().join("project");
-        let plugin = root.path().join("plugin");
-        for path in [
-            claude.join("plugins"),
-            cwd.clone(),
-            plugin.join("commands"),
-            plugin.join("skills/check"),
-        ] {
-            std::fs::create_dir_all(path)?;
-        }
-        std::fs::write(claude.join("plugins/installed_plugins.json"), serde_json::json!({
-            "version":1,"plugins":{"demo@test":{"installPath":plugin,"scope":"user","version":"1"}}
-        }).to_string())?;
-        std::fs::write(plugin.join("commands/run.md"), "Run")?;
-        std::fs::write(
-            plugin.join("skills/check/SKILL.md"),
-            "---\nname: check\ndescription: Check\n---\nCheck",
-        )?;
-        std::fs::write(
-            plugin.join(".mcp.json"),
-            r#"{"mcpServers":{"local":{"command":"native"}}}"#,
-        )?;
-        // When
-        let resources = NativeClaudeResources::load(&cwd, &home, &claude)?;
-        // Then
-        assert!(resources.commands.contains_key("demo:run"));
-        assert!(resources.commands.contains_key("demo:check"));
-        assert_eq!(resources.skill_paths, vec![plugin.join("skills")]);
-        assert_eq!(resources.mcp_servers.len(), 1);
-        Ok(())
-    }
-}
+#[path = "claude_compat_tests.rs"]
+mod tests;
