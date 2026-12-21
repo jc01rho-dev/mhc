@@ -3,8 +3,8 @@ use crate::{
     config_schema::{LoadMcpConfigOptions, McpServerState, ResolvedMcpConfig},
     host_registry::HostMcpRegistry,
     service_connection::{
-        McpSessionConnection, SessionConnectionOptions, create_shared_mcp_session_connection,
-        dispose_entry_connection,
+        McpSessionConnection, SessionConnectionOptions,
+        create_worker_shared_mcp_session_connection, dispose_entry_connection,
     },
     service_types::McpServerSnapshot,
 };
@@ -102,6 +102,17 @@ pub struct McpRegistrationInputs {
     pub tool_search:
         Option<Arc<tokio::sync::Mutex<maho_ext_tool_search::service::ToolSearchService>>>,
 }
+/// One session attach's inputs (upstream `McpAttachOptions`): where the session runs, what it declares,
+/// and the session's own `--mcp-config` file.
+pub struct McpAttachOptions<'a> {
+    pub cwd: &'a Path,
+    pub agent_dir: &'a Path,
+    pub env: &'a BTreeMap<String, String>,
+    pub project_trusted: bool,
+    pub declarations: &'a [maho_ext_api::RegisteredMcpServerDeclaration],
+    /// The session's `--mcp-config` value; `None` reads nothing beyond the configured files.
+    pub mcp_config: Option<&'a maho_ext_api::FlagValue>,
+}
 /// How many credential re-keys a manual reconnect follows before it gives up and names the way back (senpi#7650).
 const MAX_RECONNECT_REKEY_HOPS: usize = 3;
 pub struct McpService {
@@ -117,6 +128,7 @@ pub struct McpService {
     skill_server_warnings: std::collections::BTreeSet<String>,
     deferred: Arc<crate::startup_race::McpDeferredAttach>,
     deferred_registration: Arc<crate::startup_race::McpDeferredAttach>,
+    background_cancel: crate::startup_race::McpBackgroundCancel,
     pending_auth:
         Arc<std::sync::Mutex<BTreeMap<String, crate::auth::oauth_provider::McpOAuthProvider>>>,
     interactive_auth_servers: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
@@ -148,10 +160,16 @@ pub struct McpService {
     /// The session runs a restricted role (`memory_write`/`effect_tools` denied): only the builtin
     /// MCP extension's servers load ([`crate::config::retain_role_restricted_servers`]).
     role_restricted: bool,
+    /// service.ts `declarer.pi.sessionKind === "worker"`: a task worker pools directory-bound global and
+    /// extension servers with the other workers of its directory.
+    worker_session: bool,
     /// Each session's own instructions block, built from the servers it declares (senpi#8251): one service can
     /// serve several sessions, so a single merged block would leak a peer's server instructions into a prompt.
-    mcp_instructions: String,
-    mcp_instructions_by_session: BTreeMap<String, String>,
+    mcp_instructions: std::sync::Mutex<Option<String>>,
+    mcp_instructions_by_session: std::sync::Mutex<BTreeMap<String, String>>,
+    /// Upstream `#mcpInstructions`: the block the last rebuild built, readable by a turn the service lock does
+    /// not admit.
+    mcp_instructions_handle: crate::instructions::McpInstructionsHandle,
 }
 type ServerStateListeners = Arc<
     std::sync::Mutex<
@@ -348,7 +366,11 @@ impl McpSessionBinding {
                 crate::config_schema::McpServerSource::Skill
                 | crate::config_schema::McpServerSource::Extension,
             ) => crate::form_types::McpFormServerSource::Plugin,
-            _ => crate::form_types::McpFormServerSource::User,
+            Some(
+                crate::config_schema::McpServerSource::Global
+                | crate::config_schema::McpServerSource::Flag,
+            )
+            | None => crate::form_types::McpFormServerSource::User,
         });
         let lifetime = self.lifetime();
         let mut sources = vec![lifetime.clone(), connection.request_lifetime_signal()];
@@ -441,6 +463,7 @@ impl McpService {
             skill_server_warnings: Default::default(),
             deferred: Default::default(),
             deferred_registration: Default::default(),
+            background_cancel: Default::default(),
             pending_auth: Arc::default(),
             interactive_auth_servers: Arc::default(),
             policy_notices: Default::default(),
@@ -460,14 +483,20 @@ impl McpService {
             prompt_servers_access: Arc::default(),
             server_state_listeners: Arc::default(),
             role_restricted: false,
-            mcp_instructions: String::new(),
-            mcp_instructions_by_session: BTreeMap::new(),
+            worker_session: false,
+            mcp_instructions: std::sync::Mutex::new(None),
+            mcp_instructions_by_session: std::sync::Mutex::new(BTreeMap::new()),
+            mcp_instructions_handle: Default::default(),
         }
     }
     /// Restrict this session to the builtin MCP extension's servers (a restricted session role).
     /// Takes effect from the next config sync; never lifted.
     pub fn restrict_to_builtin_servers(&mut self) {
         self.role_restricted = true;
+    }
+    /// The declaring session's kind; takes effect from the next config sync.
+    pub fn set_session_kind(&mut self, kind: maho_ext_api::SessionKind) {
+        self.worker_session = kind == maho_ext_api::SessionKind::Worker;
     }
     /// Upstream `bindMcpMrtrPresentation`: keeps the binding's presentation current (a missing one keeps
     /// the last grant, as upstream does).
@@ -526,12 +555,36 @@ impl McpService {
         project_trusted: bool,
         declarations: &[maho_ext_api::RegisteredMcpServerDeclaration],
     ) -> Result<(), McpServiceError> {
+        self.attach_session_with_options(McpAttachOptions {
+            cwd,
+            agent_dir,
+            env,
+            project_trusted,
+            declarations,
+            mcp_config: None,
+        })
+        .await
+    }
+    pub async fn attach_session_with_options(
+        &mut self,
+        options: McpAttachOptions<'_>,
+    ) -> Result<(), McpServiceError> {
+        let McpAttachOptions {
+            cwd,
+            agent_dir,
+            env,
+            project_trusted,
+            declarations,
+            mcp_config,
+        } = options;
         // A new attach replaces the binding: origins the previous one issued end here.
         self.binding.renew();
         // Upstream `releaseSession` drops a released session's instructions block (senpi#8251): only the session
         // this binding now serves keeps one.
         let bound = self.binding.session_id();
         self.mcp_instructions_by_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|session_id, _| bound.as_deref() == Some(session_id.as_str()));
         self.project_trusted = project_trusted;
         let mut config = load_mcp_config(LoadMcpConfigOptions {
@@ -543,6 +596,24 @@ impl McpService {
             claude_config_dir: None,
         })?;
         crate::config::merge_extension_mcp_servers_in(&mut config, declarations, Some(agent_dir))?;
+        // The session's own servers win over every file and extension source; a file that cannot
+        // be used costs only its own servers, an invalid server only itself, and each error
+        // reaches the user, not just the log.
+        let flag_errors = crate::config::merge_session_mcp_config(
+            &mut config,
+            mcp_config,
+            env,
+            agent_dir,
+            &|path: &Path| std::fs::read_to_string(path),
+        )
+        .unwrap_or_else(|error| vec![error]);
+        for error in flag_errors {
+            maho_ext_api::diagnostic(&error.0);
+            if let Some(ui) = &self.elicitation_ui {
+                ui.notify(&error.0, maho_ext_api::NotificationType::Error);
+            }
+            config.diagnostics.push(error.0);
+        }
         if let Some(previous) = &self.config {
             for (name, server) in &previous.servers {
                 if server.source == crate::config_schema::McpServerSource::Skill
@@ -632,6 +703,25 @@ impl McpService {
                     )
                 })
         };
+        // service.ts `worker` and service-connection.ts `workerCwd`: a worker pools a global or extension server
+        // whose scope is `directory` with the workers of the same directory, keyed by that directory.
+        let worker_session = self.worker_session;
+        let session_cwd = cwd.to_string_lossy().into_owned();
+        let pools_in_directory = |source: crate::config_schema::McpServerSource| {
+            worker_session
+                && matches!(
+                    source,
+                    crate::config_schema::McpServerSource::Global
+                        | crate::config_schema::McpServerSource::Extension
+                )
+        };
+        let worker_cwd = |source: crate::config_schema::McpServerSource,
+                          config: &crate::config_schema::McpServerConfig| {
+            (pools_in_directory(source)
+                && crate::sharing_policy::mcp_sharing_scope(config, Some(session_cwd.as_str()))
+                    == crate::config_schema::McpSharingScope::Directory)
+                .then(|| session_cwd.clone())
+        };
         let existing = self.connections.keys().cloned().collect::<Vec<_>>();
         for name in existing {
             let entry = self.connections[&name].entry.lock().await;
@@ -645,13 +735,14 @@ impl McpService {
                         == Some(&entry.config_hash)
                     && generations.get(&name).is_some_and(|generation| {
                         entry.key
-                            == crate::sharing_policy::shared_mcp_key(
+                            == crate::sharing_policy::shared_mcp_key_for_worker(
                                 &name,
                                 &generation.config,
                                 Some(env),
                                 credential_identity(&name).as_deref(),
                                 &agent_dir.to_string_lossy(),
                                 &cwd.to_string_lossy(),
+                                worker_cwd(server.source, &generation.config).as_deref(),
                             )
                     })
             }) && self.agent_dir.as_deref() == Some(agent_dir)
@@ -676,15 +767,16 @@ impl McpService {
             };
             let server_config = &generation.config;
             let hash = &generation_hash(name, declared_hash);
-            let key = crate::sharing_policy::shared_mcp_key(
+            let key = crate::sharing_policy::shared_mcp_key_for_worker(
                 name,
                 server_config,
                 Some(env),
                 credential_identity(name).as_deref(),
                 &agent_dir.to_string_lossy(),
                 &cwd.to_string_lossy(),
+                worker_cwd(server.source, server_config).as_deref(),
             );
-            let mut connection = create_shared_mcp_session_connection(
+            let mut connection = create_worker_shared_mcp_session_connection(
                 SessionConnectionOptions {
                     registry: &self.registry,
                     owner: self.owner,
@@ -699,6 +791,7 @@ impl McpService {
                     elicitation_enabled: self.elicitation_enabled,
                 },
                 &cwd.to_string_lossy(),
+                pools_in_directory(server.source),
             )?;
             // service.ts `credentialsCurrent`: the identity this connection is admitted under is still live.
             if let Some(declared) = server.config.clone() {
@@ -842,12 +935,10 @@ impl McpService {
                 let self_weak = self.self_weak.clone();
                 let registration_inputs = self.registration_inputs.clone();
                 let deferred_registration = self.deferred_registration.clone();
+                // Taken at the connect's spawn, so a shutdown during the connect cancels the
+                // registration that follows it.
+                let registration_cancel = self.background_cancel.token();
                 let race_window_closed = race_window_closed.clone();
-                let timeout = crate::startup_race::resolve_mcp_startup_timeout_ms(
-                    server_config.startup_timeout_ms,
-                    env.get(crate::startup_race::MCP_STARTUP_TIMEOUT_ENV)
-                        .map(String::as_str),
-                );
                 let (sender, settled) = tokio::sync::watch::channel(false);
                 self.deferred.track(async move {
                     if let Some(shared) = shared {
@@ -898,6 +989,9 @@ impl McpService {
                     if (credentials_stale || settled_after_race)
                         && let Some(service) = self_weak.as_ref().and_then(std::sync::Weak::upgrade)
                     {
+                        // Only the catalog registration is cancellable. A stale-credentials resync
+                        // runs to the end: cancelled mid-await it could drop a removed connection
+                        // before its registry detach, or a new one between creation and insertion.
                         if credentials_stale {
                             deferred_registration.track(async move {
                                 let mut service = service.lock().await;
@@ -909,23 +1003,33 @@ impl McpService {
                             });
                         } else if let Some(inputs) = registration_inputs {
                             deferred_registration.track(async move {
-                                let mut service = service.lock().await;
+                                // A registration cancelled before it took the lock settles its waiters.
+                                let Some(mut service) =
+                                    registration_cancel.cancellable(service.lock_owned()).await
+                                else {
+                                    return;
+                                };
                                 if !(credentials_current)() {
                                     if let Err(error) = service.resync_current_config().await {
                                         service.report_registration_error(&error.to_string());
                                     }
                                 } else {
-                                    let mut tool_search = match &inputs.tool_search {
-                                        Some(tool_search) => Some(tool_search.lock().await),
-                                        None => None,
-                                    };
-                                    if let Err(error) = service
-                                        .register_session_tools(
-                                            inputs.registrar.clone(),
-                                            tool_search.as_deref_mut(),
-                                        )
-                                        .await
-                                    {
+                                    let service = &mut *service;
+                                    let registered = registration_cancel
+                                        .cancellable(async {
+                                            let mut tool_search = match &inputs.tool_search {
+                                                Some(tool_search) => Some(tool_search.lock().await),
+                                                None => None,
+                                            };
+                                            service
+                                                .register_session_tools(
+                                                    inputs.registrar.clone(),
+                                                    tool_search.as_deref_mut(),
+                                                )
+                                                .await
+                                        })
+                                        .await;
+                                    if let Some(Err(error)) = registered {
                                         service.report_registration_error(&error.to_string());
                                     }
                                 }
@@ -933,28 +1037,27 @@ impl McpService {
                         }
                     }
                 });
-                races.push((timeout, settled));
+                races.push(settled);
             }
         }
         // PERF-DIVERGENCE(senpi mcp service.ts): upstream wires list-changed before racing and runs every
         // startup race concurrently (Promise.all). The earlier port raced each server in turn and wired
         // list-changed after the race, so wire_list_changed queued on the entry lock the connect task holds
-        // and waited out each whole connect (~5s at startup). Same wiring and deadlines; only ordering/overlap.
-        let _ =
-            futures::future::join_all(races.into_iter().map(|(timeout, mut settled)| async move {
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs_f64(timeout / 1000.0),
-                    async {
-                        while !*settled.borrow() {
-                            if settled.changed().await.is_err() {
-                                break;
-                            }
-                        }
-                    },
-                )
-                .await;
-            }))
+        // and waited out each whole connect (~5s at startup). Upstream now races with `deadlineMs: 0`, so the
+        // wait only observes connects already settled; the fork keeps the same zero deadline.
+        let _ = futures::future::join_all(races.into_iter().map(|mut settled| async move {
+            // upstream `#syncFromConfig` passes `deadlineMs: 0` on every attach and re-sync
+            // (startup, new, resume, fork, reload): the race only sees connects already settled.
+            let _ = tokio::time::timeout(std::time::Duration::ZERO, async {
+                while !*settled.borrow() {
+                    if settled.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
             .await;
+        }))
+        .await;
         race_window_closed.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut declared = BTreeMap::new();
         for (name, connection) in &self.connections {
@@ -1119,6 +1222,12 @@ impl McpService {
         Ok(warnings)
     }
     async fn register_bound_session_tools(&mut self) -> Result<(), McpServiceError> {
+        self.register_bound_session_tools_with_previous(None).await
+    }
+    async fn register_bound_session_tools_with_previous(
+        &mut self,
+        previous: Option<crate::expose::session::McpSessionReuse>,
+    ) -> Result<(), McpServiceError> {
         let Some(inputs) = self.registration_inputs.clone() else {
             return Ok(());
         };
@@ -1126,6 +1235,10 @@ impl McpService {
             Some(tool_search) => Some(tool_search.lock().await),
             None => None,
         };
+        // Set after the only await before the registration call: register_mcp_service_direct_tools
+        // takes the snapshot before its first await, so a cancelled refresh leaves it None rather
+        // than a stale reuse for the next registration.
+        self.tier_b_registry.previous = previous;
         self.register_session_tools(inputs.registrar.clone(), tool_search.as_deref_mut())
             .await
     }
@@ -1139,6 +1252,10 @@ impl McpService {
         let entry_handle = connection.entry.clone();
         let mut entry = entry_handle.lock().await;
         let weak = self.self_weak.clone();
+        // The token is taken when the connection is wired, not per callback: a `tools_changed` that
+        // arrives after shutdown's `cancel_all()` is cancelled at once instead of locking the
+        // service ahead of the pending dispose.
+        let cancel = self.background_cancel.token();
         let name_owned = name.to_owned();
         // senpi#8310: forward every state transition to the service's #serverStateListeners; the listener is wired
         // here, when the connection is registered, before its first connect starts.
@@ -1167,7 +1284,7 @@ impl McpService {
             move |connect_only| {
                 let weak = weak.clone();
                 let name = name_owned.clone();
-                async move {
+                let refresh = cancel.cancellable(async move {
                     let Some(service) = weak.as_ref().and_then(std::sync::Weak::upgrade) else {
                         return Ok(());
                     };
@@ -1181,7 +1298,9 @@ impl McpService {
                                 error.to_string(),
                             )
                         })
-                }
+                });
+                // A refresh the session shutdown cancelled has nothing left to publish.
+                async move { refresh.await.unwrap_or(Ok(())) }
             },
             sink,
         );
@@ -1248,7 +1367,19 @@ impl McpService {
                     registered_identity,
                     register: Box::new(move || {
                         Box::pin(async move {
-                            self.register_bound_session_tools().await.map_err(|error| {
+                            // senpi 74de0e55ae `mcpRefreshTarget`: a server change reuses this session's
+                            // registration, read at publish time, for the servers that did not change.
+                            // Handed to the registration directly instead of parking it in
+                            // `tier_b_registry.previous` across an await: a cancelled refresh must
+                            // not leave a stale reuse snapshot for the next registration.
+                            let previous = self
+                                .registration
+                                .as_ref()
+                                .map(crate::expose::session::McpSessionRegistration::reuse);
+                            let result = self
+                                .register_bound_session_tools_with_previous(previous)
+                                .await;
+                            result.map_err(|error| {
                                 crate::errors::McpError::new(
                                     crate::errors::McpErrorKind::ToolExec,
                                     error.to_string(),
@@ -1333,6 +1464,10 @@ impl McpService {
             .as_ref()
             .map(|registration| registration.prompt_servers.clone())
             .unwrap_or_default();
+        // service.ts: the block was captured before a raced server connected; rebuild it so the next
+        // turn carries that server's instructions.
+        let session_id = self.binding.session_id();
+        self.refresh_mcp_instructions(session_id.as_deref()).await;
         // Upstream `for (const listener of this.#registrationListeners) listener()`.
         self.registration_events
             .send_modify(|generation| *generation += 1);
@@ -1593,6 +1728,10 @@ impl McpService {
     pub fn deferred_registration(&self) -> Arc<crate::startup_race::McpDeferredAttach> {
         self.deferred_registration.clone()
     }
+    /// The shutdown cancel for background refreshes and late registrations, used without the lock.
+    pub fn background_cancel(&self) -> crate::startup_race::McpBackgroundCancel {
+        self.background_cancel.clone()
+    }
     pub async fn wait_for_deferred_attach(
         &self,
         timeout: std::time::Duration,
@@ -1747,13 +1886,20 @@ impl McpService {
     }
     /// Upstream `setMcpInstructions(instructions, sessionId?)`: a session id keeps that session's own block; none
     /// keeps the merged one.
-    pub fn set_mcp_instructions(&mut self, instructions: String, session_id: Option<&str>) {
+    pub fn set_mcp_instructions(&self, instructions: String, session_id: Option<&str>) {
         match session_id {
             Some(session_id) => {
                 self.mcp_instructions_by_session
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(session_id.to_owned(), instructions);
             }
-            None => self.mcp_instructions = instructions,
+            None => {
+                *self
+                    .mcp_instructions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(instructions);
+            }
         }
     }
     /// Upstream `getMcpInstructions(sessionId?)`: a session with no block yet reads `""`, as its own build would.
@@ -1761,11 +1907,51 @@ impl McpService {
         match session_id {
             Some(session_id) => self
                 .mcp_instructions_by_session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(session_id)
                 .cloned()
                 .unwrap_or_default(),
-            None => self.mcp_instructions.clone(),
+            None => self
+                .mcp_instructions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                .unwrap_or_default(),
         }
+    }
+    /// Upstream `refreshMcpInstructionsForSession`: rebuild the session's instructions block and keep it for a
+    /// turn that finds the service lock held.
+    pub async fn refresh_mcp_instructions(&self, session_id: Option<&str>) -> String {
+        let block =
+            crate::instructions::refresh_mcp_instructions_for_session(self, session_id).await;
+        let credentials = self
+            .connections
+            .values()
+            .map(|connection| connection.credentials_current.clone())
+            .collect();
+        let snapshot = crate::instructions::McpInstructionsSnapshot {
+            merged: self
+                .mcp_instructions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            by_session: self
+                .mcp_instructions_by_session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        };
+        *self
+            .mcp_instructions_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            crate::instructions::McpInstructionsCache::new(snapshot, credentials);
+        block
+    }
+    /// The instructions block cell, readable without the service lock.
+    pub fn mcp_instructions_handle(&self) -> crate::instructions::McpInstructionsHandle {
+        self.mcp_instructions_handle.clone()
     }
     pub async fn status(&self, title: &str) -> String {
         let mut rows = Vec::new();
@@ -2013,8 +2199,18 @@ impl McpService {
         self.deferred.wait(deadline).await;
         self.output_artifacts.cleanup()?;
         self.config = None;
-        self.mcp_instructions.clear();
-        self.mcp_instructions_by_session.clear();
+        self.mcp_instructions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        self.mcp_instructions_by_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        *self
+            .mcp_instructions_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
         self.agent_dir = None;
         self.session_cwd = None;
         self.session_env.clear();

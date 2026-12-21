@@ -104,6 +104,10 @@ async fn real_service_reauthorization_disable_cancels_prompt_and_prevents_spawn(
         .attach_skill_mcp_servers(&declarations)
         .await
         .unwrap();
+    // The attach races its startup connect with deadline 0, so that connect settles in the
+    // background; wait for the deferred attach (and its first materialization) before the
+    // fresh-connect reauthorization below.
+    service.when_attach_settled().await;
     let connection = service.connections["probe"]
         .entry
         .lock()

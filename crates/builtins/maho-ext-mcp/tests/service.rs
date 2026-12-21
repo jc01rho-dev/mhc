@@ -274,18 +274,18 @@ async fn session_instructions_prefer_live_values_and_fall_back_only_when_disconn
     let client = connection.client().unwrap();
     *client.instructions.write().await = Some("live".into());
     let live =
-        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&mut service, None).await;
+        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&service, None).await;
     assert!(live.contains("live"));
     assert!(!live.contains("cached"));
     *client.instructions.write().await = None;
     assert!(
-        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&mut service, None)
+        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&service, None)
             .await
             .is_empty()
     );
     connection.bump_generation().await.unwrap();
     assert!(
-        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&mut service, None)
+        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&service, None)
             .await
             .contains("cached")
     );
@@ -497,6 +497,7 @@ fn seed_cache(
             resource_templates: Vec::new(),
             prompts: vec![],
             instructions: None,
+            list_cache_hints: None,
         },
     )
     .expect("write the seeded mcp catalog");
@@ -574,10 +575,39 @@ async fn disposal_waits_for_a_pending_startup_continuation() {
     );
 }
 
-/// senpi#7498: reconnecting an OAuth server whose saved sign-in is gone reports needs_auth with the way back, never a
-/// generic failure.
+/// senpi#7498 (upstream 14a2011f09): a reconnecting OAuth server with no saved sign-in sends its request
+/// unauthenticated, so the server's 401 challenge is what reports needs_auth with the way back, never a generic
+/// failure.
 #[tokio::test]
 async fn reconnect_of_a_server_without_a_saved_sign_in_reports_needs_auth() {
+    use axum::{
+        Router,
+        http::{HeaderValue, StatusCode, header},
+        routing::post,
+    };
+    let app = Router::new().route(
+        "/mcp",
+        post(|| async {
+            (
+                StatusCode::UNAUTHORIZED,
+                [(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("Bearer realm=\"mcp\""),
+                )],
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let registry = Arc::new(HostMcpRegistry::default());
@@ -586,7 +616,7 @@ async fn reconnect_of_a_server_without_a_saved_sign_in_reports_needs_auth() {
         name: "oauth-gone".into(),
         config: maho_ext_api::McpServerDeclaration {
             transport: Some(maho_ext_api::McpTransport::Http),
-            url: Some("http://127.0.0.1:9/mcp".into()),
+            url: Some(format!("http://{address}/mcp")),
             oauth: Some(maho_ext_api::McpOAuth {
                 client_id: Some("fixture-client".into()),
                 callback_port: None,
@@ -623,6 +653,11 @@ async fn reconnect_of_a_server_without_a_saved_sign_in_reports_needs_auth() {
     );
     service.dispose().await.unwrap();
     registry.dispose().await.unwrap();
+    stop.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 /// service.ts `reconnectServer`: a reconnect for a server that is not configured names it instead of resolving
@@ -1024,11 +1059,11 @@ async fn session_instructions_carry_only_the_servers_that_session_declares() {
         .await
         .unwrap();
     // A block built before the servers connect must not stick: the turn after the connect carries them.
-    refresh_mcp_instructions_for_session(&mut service, Some("alpha")).await;
+    refresh_mcp_instructions_for_session(&service, Some("alpha")).await;
     for name in ["fx", "extra"] {
         service.connect_server(name).await.unwrap();
     }
-    let alpha = inject_mcp_instructions_for_session(&mut service, "base", Some("alpha"))
+    let alpha = inject_mcp_instructions_for_session(&service, "base", Some("alpha"))
         .await
         .expect("alpha's prompt carries its servers' instructions");
     assert!(
@@ -1048,12 +1083,12 @@ async fn session_instructions_carry_only_the_servers_that_session_declares() {
         .clone();
     let client = connection.client().unwrap();
     *client.instructions.write().await = Some("rotated fx guidance".into());
-    let rotated = inject_mcp_instructions_for_session(&mut service, "base", Some("alpha"))
+    let rotated = inject_mcp_instructions_for_session(&service, "base", Some("alpha"))
         .await
         .expect("alpha's prompt carries its servers' instructions");
     assert!(rotated.contains("rotated fx guidance"), "{rotated}");
     // Without a session id, the first read builds the merged view.
-    let merged = inject_mcp_instructions_for_session(&mut service, "base", None)
+    let merged = inject_mcp_instructions_for_session(&service, "base", None)
         .await
         .expect("the merged view carries every server's instructions");
     assert!(
@@ -1072,7 +1107,7 @@ async fn session_instructions_carry_only_the_servers_that_session_declares() {
         )
         .await
         .unwrap();
-    let bravo = inject_mcp_instructions_for_session(&mut service, "base", Some("bravo"))
+    let bravo = inject_mcp_instructions_for_session(&service, "base", Some("bravo"))
         .await
         .expect("bravo's prompt carries the shared server's instructions");
     assert!(
@@ -1083,7 +1118,7 @@ async fn session_instructions_carry_only_the_servers_that_session_declares() {
     // The replaced binding's session keeps no block, and a rebuild for it never borrows bravo's servers.
     assert_eq!(service.mcp_instructions(Some("alpha")), "");
     assert_eq!(
-        inject_mcp_instructions_for_session(&mut service, "base", Some("alpha")).await,
+        inject_mcp_instructions_for_session(&service, "base", Some("alpha")).await,
         None
     );
     service.dispose().await.unwrap();

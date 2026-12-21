@@ -46,65 +46,70 @@ pub fn build_mcp_tool_definitions(
     map_mcp_catalog_names(entries)
         .into_iter()
         .map(|named| {
-            let entry = named.entry;
-            let label = format!("{}/{}", entry.server, entry.tool);
-            let description = entry
-                .description
-                .clone()
-                .unwrap_or_else(|| format!("MCP tool {label}"));
-            let schema = super::schema_compat::convert_json_schema_to_type_box_with(
-                &entry.schema,
-                entry.modern,
-            )
-            .schema;
-            let defaults = McpGuardDefaults {
-                agent_dir: agent_dir.clone(),
-                artifacts: artifacts.clone(),
-                output_guard: output_guard.clone(),
-            };
-            let identity_entry = entry.clone();
-            let name = named.name.clone();
-            let mut tool = ToolDefinition::new(
+            create_mcp_tool_definition(
+                named.entry,
                 &named.name,
-                &description,
-                schema,
-                Arc::new(move |call| {
-                    let entry = entry.clone();
-                    let defaults = defaults.clone();
-                    let name = name.clone();
-                    Box::pin(async move {
-                        call.signal.check()?;
-                        let params = if call.params.is_object() || entry.modern {
-                            call.params.clone()
-                        } else {
-                            json!({})
-                        };
-                        // register.ts: the invocation input is the definition's own (record) arguments.
-                        let invocation = crate::invocation::McpInvocation::from_call(
-                            &call,
-                            &name,
-                            params.clone(),
-                        );
-                        execute_mcp_catalog_entry(&entry, params, &call, &invocation, &defaults)
-                            .await
-                    })
-                }),
-            );
-            // register.ts `registerDispatchIdentity(schema, () => entry.invocation?.identity(entry))`.
-            maho_ext_permission_system::dispatch_metadata::register_dispatch_identity(
-                &mut tool,
-                move |_| {
-                    identity_entry
-                        .invocation
-                        .as_ref()
-                        .map(|resolver| resolver.identity(&identity_entry))
+                McpGuardDefaults {
+                    agent_dir: agent_dir.clone(),
+                    artifacts: artifacts.clone(),
+                    output_guard: output_guard.clone(),
                 },
-            );
-            tool.label = label;
-            tool.execution_mode = Some(ToolExecutionMode::Parallel);
-            tool
+            )
         })
         .collect()
+}
+
+/// register.ts `createMcpToolDefinition`: the full definition of one named catalog entry.
+pub fn create_mcp_tool_definition(
+    entry: McpToolCatalogEntry,
+    name: &str,
+    defaults: McpGuardDefaults,
+) -> ToolDefinition {
+    let label = format!("{}/{}", entry.server, entry.tool);
+    let description = entry
+        .description
+        .clone()
+        .unwrap_or_else(|| format!("MCP tool {label}"));
+    let schema =
+        super::schema_compat::convert_json_schema_to_type_box_with(&entry.schema, entry.modern)
+            .schema;
+    let identity_entry = entry.clone();
+    let call_name = name.to_owned();
+    let mut tool = ToolDefinition::new(
+        name,
+        &description,
+        schema,
+        Arc::new(move |call| {
+            let entry = entry.clone();
+            let defaults = defaults.clone();
+            let name = call_name.clone();
+            Box::pin(async move {
+                call.signal.check()?;
+                let params = if call.params.is_object() || entry.modern {
+                    call.params.clone()
+                } else {
+                    json!({})
+                };
+                // register.ts: the invocation input is the definition's own (record) arguments.
+                let invocation =
+                    crate::invocation::McpInvocation::from_call(&call, &name, params.clone());
+                execute_mcp_catalog_entry(&entry, params, &call, &invocation, &defaults).await
+            })
+        }),
+    );
+    // register.ts `registerDispatchIdentity(schema, () => entry.invocation?.identity(entry))`.
+    maho_ext_permission_system::dispatch_metadata::register_dispatch_identity(
+        &mut tool,
+        move |_| {
+            identity_entry
+                .invocation
+                .as_ref()
+                .map(|resolver| resolver.identity(&identity_entry))
+        },
+    );
+    tool.label = label;
+    tool.execution_mode = Some(ToolExecutionMode::Parallel);
+    tool
 }
 
 /// The output-guard settings a definition falls back to when its catalog entry carries none.
