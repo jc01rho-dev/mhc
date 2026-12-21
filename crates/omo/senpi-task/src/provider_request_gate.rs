@@ -164,6 +164,21 @@ pub fn refuse_child_when_engine_cannot_enforce(
     ))
 }
 
+/// A launch with `task.allowedProviders` set onto an engine older than senpi#8465; `detail` names
+/// that engine (omo#16617).
+pub fn engine_cannot_enforce_refusal(detail: &str) -> RunnerError {
+    let message = format!(
+        "task.allowedProviders is set in omo.json, but {detail}, so the delegated child could reach a provider outside the list. The child is not started; upgrade that senpi or remove task.allowedProviders."
+    );
+    RunnerError::caused_by(
+        RunnerFailureKind::ModelUnavailable,
+        message.clone(),
+        HostError {
+            message: format!("{DELEGATION_REFUSED_ENGINE_CANNOT_ENFORCE_ERROR}: {message}"),
+        },
+    )
+}
+
 pub fn ancestry_unrecorded_refusal(detail: &str) -> RunnerError {
     let message = format!(
         "task.allowedProviders is set in omo.json, but {detail}, so the child's provider gate could not tell it is a delegated task. The child is not started; upgrade senpi or remove task.allowedProviders."

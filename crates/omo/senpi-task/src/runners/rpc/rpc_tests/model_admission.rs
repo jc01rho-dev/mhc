@@ -20,6 +20,8 @@ fn shell_descriptor(script: &str) -> RpcSpawnDescriptor {
         args: vec!["-c".to_string(), script.to_string()],
         cwd: std::env::temp_dir().to_string_lossy().into_owned(),
         env: std::env::vars().collect(),
+
+        ..RpcSpawnDescriptor::default()
     }
 }
 
@@ -177,6 +179,8 @@ fn cache_descriptor() -> RpcSpawnDescriptor {
         args: vec!["--list-models".to_string()],
         cwd: "/tmp".to_string(),
         env: [("HOME".to_string(), "/tmp".to_string())].into(),
+
+        ..RpcSpawnDescriptor::default()
     }
 }
 

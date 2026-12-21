@@ -45,7 +45,7 @@ pub use agents::resolve_task_agents;
 pub use child_model_scope::{
     AvailableModels, ChildModelScopeEmptyError, ChildModelScopeNotAppliedError,
     ChildModelScopePort, ChildModelScopeRegistry, ChildScopedModel, allowed_providers_from_config,
-    apply_child_model_scope, child_model_scope,
+    apply_child_model_scope, child_model_scope, stricter_allowed_providers,
 };
 pub use completion::{
     ParentModelFallback, ParentModelFallbackPhase, ParentModelFallbackReason,
@@ -75,7 +75,8 @@ pub use provider_request_gate::{
     DelegationRefusedEngineCannotEnforce, EngineRefusalProbe, PROVIDER_REQUEST_REFUSED_ERROR,
     ProviderRequestGateError, ProviderRequestModel, ProviderRequestRefusedError,
     ancestry_unrecorded_refusal, default_engine_refuses_provider_requests,
-    refuse_child_when_engine_cannot_enforce, refuse_compaction_when_engine_cannot_enforce,
-    refuse_launch_outside_allowed_providers, refuse_ungated_dag_child,
-    refuse_unlisted_provider_request, refuse_unlisted_provider_request_with_probe,
+    engine_cannot_enforce_refusal, refuse_child_when_engine_cannot_enforce,
+    refuse_compaction_when_engine_cannot_enforce, refuse_launch_outside_allowed_providers,
+    refuse_ungated_dag_child, refuse_unlisted_provider_request,
+    refuse_unlisted_provider_request_with_probe,
 };

@@ -108,6 +108,28 @@ pub fn compose_task_engine_with_live_config(
 ) -> TaskEngine {
     compose_task_engine_parts(deps, rpc_respawn, None, Some(resolve_config))
 }
+/// Narrows a live config's `task.allowedProviders` to the stricter of `kept` and the live list.
+fn narrow_task_allowed_providers(config: &mut Value, kept: &Option<Vec<String>>) {
+    let live = senpi_task::child_model_scope::allowed_providers_from_config(config);
+    let Some(allowed) =
+        senpi_task::child_model_scope::stricter_allowed_providers(kept.clone(), live)
+    else {
+        return;
+    };
+    let Some(root) = config.as_object_mut() else {
+        return;
+    };
+    let task = root
+        .entry("task")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Some(task) = task.as_object_mut() {
+        task.insert(
+            "allowedProviders".to_string(),
+            Value::Array(allowed.into_iter().map(Value::String).collect()),
+        );
+    }
+}
+
 fn compose_task_engine_parts(
     deps: ComposeTaskEngineDeps,
     rpc_respawn: Option<Arc<dyn senpi_task::manager::types::RpcRespawnRunner>>,
@@ -206,13 +228,25 @@ fn compose_task_engine_parts(
         .unwrap_or_else(PoisonError::into_inner)
         .set_live_config(live_config_for_gate);
     let planner = match resolve_config {
-        Some(resolve_config) => crate::planner::create_task_child_planner_live(
-            resolve_config,
-            agents.clone().into_iter().collect(),
-            deps.resolve_registry,
-            Arc::new(|| None),
-            None,
-        ),
+        Some(resolve_config) => {
+            // A session holds a task launch and model choice to the stricter of the list it
+            // started with and the live one (omo:544c3915b2, #16403 F3).
+            let started_allowed =
+                senpi_task::child_model_scope::allowed_providers_from_config(&deps.config);
+            let live = resolve_config;
+            let resolve_config: crate::planner::ResolveOmoConfig = Arc::new(move || {
+                let mut config = live();
+                narrow_task_allowed_providers(&mut config, &started_allowed);
+                config
+            });
+            crate::planner::create_task_child_planner_live(
+                resolve_config,
+                agents.clone().into_iter().collect(),
+                deps.resolve_registry,
+                Arc::new(|| None),
+                None,
+            )
+        }
         None => create_task_child_planner(
             deps.config.clone(),
             agents.clone().into_iter().collect(),

@@ -271,6 +271,23 @@ pub fn allowed_providers_from_config(config: &Value) -> Option<Vec<String>> {
     )
 }
 
+/// The stricter of the list a session started with and the one it reads now (omo:544c3915b2):
+/// both set -> the intersection; only one set -> that one; neither -> `None`.
+pub fn stricter_allowed_providers(
+    kept: Option<Vec<String>>,
+    live: Option<Vec<String>>,
+) -> Option<Vec<String>> {
+    match (kept, live) {
+        (Some(kept), Some(live)) => Some(
+            kept.into_iter()
+                .filter(|provider| live.contains(provider))
+                .collect(),
+        ),
+        (Some(only), None) | (None, Some(only)) => Some(only),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;

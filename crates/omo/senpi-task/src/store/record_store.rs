@@ -853,6 +853,17 @@ impl TaskRecordStore {
         Ok(result)
     }
 
+    /// The tombstoned record an interrupted expunge left behind (upstream `loadTombstone`);
+    /// `None` when the tombstone is absent.
+    pub fn load_tombstone(&self, task_id: &str) -> Result<Option<TaskRecord>, StoreError> {
+        let parsed = parse_task_id(task_id)?;
+        let path = self.tombstone_path(parsed);
+        if !path.exists() {
+            return Ok(None);
+        }
+        read_record(&path, &mut Vec::new())
+    }
+
     /// TTL expunge phase 2 and crash recovery; the record is already committed to deletion.
     pub fn complete_expunge(&self, task_id: &str) -> Result<(), StoreError> {
         let parsed = parse_task_id(task_id)?;

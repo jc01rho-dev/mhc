@@ -3357,6 +3357,10 @@ impl ExtensionRunner {
         self.emit_before_provider_request_with_metadata(payload, None, None, exclude_path)
             .await
     }
+
+    /// senpi's `ProviderRequestRefusedError` (senpi#8465): a `before_provider_request` handler
+    /// refuses the request, and the throw is the engine's stop signal, not a reportable failure.
+    const PROVIDER_REQUEST_REFUSED_ERROR: &str = "ProviderRequestRefusedError";
     pub async fn emit_before_provider_request_with_metadata(
         &mut self,
         payload: JsonValue,
@@ -3382,7 +3386,15 @@ impl ExtensionRunner {
                     }
                 }
                 Ok(_) => {}
-                Err(error) => self.report(&path, EventKind::BeforeProviderRequest, error),
+                Err(error) => {
+                    // senpi#8465 `isProviderRequestRefusal`: an allowlist refusal from a
+                    // `before_provider_request` handler must stop the request instead of being
+                    // reported while the engine sends it anyway (omo#10378).
+                    if error.class.as_deref() == Some(PROVIDER_REQUEST_REFUSED_ERROR) {
+                        return Err(error);
+                    }
+                    self.report(&path, EventKind::BeforeProviderRequest, error);
+                }
             }
             self.runtime.assert_active()?;
         }

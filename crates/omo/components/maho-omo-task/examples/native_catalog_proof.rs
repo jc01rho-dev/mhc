@@ -41,6 +41,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
             ("PATH".into(), "/usr/bin:/bin".into()),
         ]),
+
+        ..RpcSpawnDescriptor::default()
     };
     let admission = create_rpc_model_admission(RpcModelAdmissionOptions {
         build_spawn: Some(Arc::new(move |_| descriptor.clone())),

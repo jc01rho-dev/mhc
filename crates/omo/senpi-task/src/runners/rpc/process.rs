@@ -17,6 +17,12 @@ pub struct RpcSpawnDescriptor {
     pub args: Vec<String>,
     pub cwd: String,
     pub env: BTreeMap<String, String>,
+    /// The engine version the child will run on, when readable from its launcher manifest
+    /// (omo#16617); `None` for mhc's own engine or an unreadable target.
+    pub engine_version: Option<String>,
+    /// Why a launch demanding ancestry must be refused before spawning, naming the target engine
+    /// (omo#10378). `None` when the launcher records ancestry or none was demanded.
+    pub ancestry_refusal: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

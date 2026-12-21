@@ -2090,6 +2090,45 @@ async fn provider_payload_transform_chains_and_supports_null() {
     );
 }
 #[tokio::test]
+async fn provider_request_refusal_is_rethrown_and_stops_dispatch() {
+    let refused: ExtensionHandler = Arc::new(|_, _| {
+        Box::pin(async {
+            Err(ExtensionFailure::classified(
+                "Provider opengateway/glm-5.3 is not in task.allowedProviders.",
+                Some("ProviderRequestRefusedError".into()),
+                None,
+            ))
+        })
+    });
+    let later_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let later_flag = Arc::clone(&later_called);
+    let later: ExtensionHandler = Arc::new(move |_, _| {
+        let later_flag = Arc::clone(&later_flag);
+        Box::pin(async move {
+            later_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(EventResult::None)
+        })
+    });
+    let mut runner = runner(vec![
+        extension("gate", EventKind::BeforeProviderRequest, refused),
+        extension("after", EventKind::BeforeProviderRequest, later),
+    ]);
+
+    let error = runner
+        .emit_before_provider_request(JsonValue::Null, None)
+        .await
+        .expect_err("the refusal must stop the request");
+
+    assert_eq!(error.class.as_deref(), Some("ProviderRequestRefusedError"));
+    assert!(!later_called.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        runner.errors.is_empty(),
+        "a refusal is propagated, not reported as a handler error: {:?}",
+        runner.errors
+    );
+}
+
+#[tokio::test]
 async fn provider_payload_excluded_extension_does_not_run() {
     assert_eq!(
         runner(vec![extension(

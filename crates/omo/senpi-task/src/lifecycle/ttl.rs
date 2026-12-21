@@ -15,7 +15,12 @@ pub fn cleanup_expired_records(
 ) -> Result<CleanupResult, LifecycleError> {
     let mut result = CleanupResult::default();
     for task_id in context.store.list_expunging()? {
+        // Crash recovery: read the tombstone so the name a deleted task held is released too.
+        let record = context.store.load_tombstone(&task_id)?;
         context.store.complete_expunge(&task_id)?;
+        if let Some(record) = record {
+            crate::manager::names::release_deleted_task_name(context.store.state_dir(), &record);
+        }
         result.deleted.push(task_id);
     }
 

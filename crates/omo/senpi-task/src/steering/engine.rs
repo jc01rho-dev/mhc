@@ -457,11 +457,21 @@ impl SteeringEngine {
                 workpool: None,
             });
             position = queue.len();
-            TaskRecord {
+            let mut next = TaskRecord {
                 pending_steering: Some(queue),
                 ..fresh.clone()
+            };
+            if let Some(reason) = detach_reason {
+                next.residency_state = crate::state::ResidencyState::RpcDetached;
+                next.suspension_reason = Some(reason);
             }
+            next
         })?;
+        // The run moved under the record lock: the refusal belongs to the replaced run, so
+        // nothing was parked (6526fd466c).
+        if let Some(stale) = stale {
+            return Ok(stale);
+        }
         let Some(updated) = updated else {
             return Ok(not_found(&record.task_id));
         };

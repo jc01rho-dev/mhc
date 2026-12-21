@@ -418,15 +418,35 @@ pub fn build_rpc_spawn_for_engine(
     // The host path logs its drop; this one names the launch target so a dropped ancestry is
     // diagnosable (#11352, 234e7d30b6). A Windows npm shim launches Node with the Senpi CLI as
     // its first prefix arg: name the CLI, whose version this is (07f062a8a2).
+    let target_name = match &target.launcher {
+        Some(launcher) => launcher
+            .prefix_args
+            .first()
+            .cloned()
+            .unwrap_or_else(|| launcher.command.clone()),
+        None => (runtime.resolve_rpc_entry)(),
+    };
+    let engine_version = target.engine_version.clone();
+    // A launch that demands ancestry (`task.allowedProviders`) and cannot record it is refused
+    // (omo#10378). mhc's own engine carries no senpi package version (`engine_version` is `None`)
+    // and still receives ancestry through its host profile, so only a readable senpi target
+    // too old for `--spawned-by` is refused on version grounds.
+    let ancestry_refusal = if spec.require_ancestry {
+        if spawned_by.is_none() {
+            Some("the child has no parent session to record".to_string())
+        } else if !accepts && engine_version.is_some() {
+            Some(format!(
+                "{} (engine version {}) does not accept --spawned-by",
+                target_name,
+                engine_version.as_deref().unwrap_or("unknown")
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if !accepts && spawned_by.is_some() {
-        let target_name = match &target.launcher {
-            Some(launcher) => launcher
-                .prefix_args
-                .first()
-                .cloned()
-                .unwrap_or_else(|| launcher.command.clone()),
-            None => (runtime.resolve_rpc_entry)(),
-        };
         let warning = format!(
             "senpi-task: launching {} without --spawned-by: its engine version ({}) does not accept it",
             target_name,
@@ -452,6 +472,8 @@ pub fn build_rpc_spawn_for_engine(
             args,
             cwd: spec.cwd.clone(),
             env,
+            engine_version,
+            ancestry_refusal,
         };
     }
     let mut args = vec![(runtime.resolve_rpc_entry)()];
@@ -462,6 +484,8 @@ pub fn build_rpc_spawn_for_engine(
         args,
         cwd: spec.cwd.clone(),
         env,
+        engine_version,
+        ancestry_refusal,
     }
 }
 

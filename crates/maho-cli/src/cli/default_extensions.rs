@@ -1014,9 +1014,14 @@ impl Extension for Task {
                 };
                 let mut native = super::task_runners::with_inherited_permission_preset(native, explicit_preset);
                 let (config, live_config) = super::task_runners::live_omo_config(&ctx.cwd, &environment);
+                // Hold every task launch to the stricter of the list the session started with and
+                // the live one (omo:544c3915b2): a reload that widens cannot widen the running
+                // session, a reload that narrows holds the next launch at once.
+                let started_allowed = senpi_task::child_model_scope::allowed_providers_from_config(&config);
                 let allowed_config = live_config.clone();
                 let allowed_providers: senpi_task::child_model_scope::AllowedProvidersGetter = Arc::new(move || {
-                    senpi_task::child_model_scope::allowed_providers_from_config(&allowed_config())
+                    let live = senpi_task::child_model_scope::allowed_providers_from_config(&allowed_config());
+                    senpi_task::child_model_scope::stricter_allowed_providers(started_allowed.clone(), live)
                 });
                 // omo.json `task.parent_model_fallback: false` holds process children to their designated chain (omo #12006).
                 native.designated_chain_only = config["task"]["parent_model_fallback"].as_bool() == Some(false);

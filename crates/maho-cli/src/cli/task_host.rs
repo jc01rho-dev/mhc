@@ -199,6 +199,11 @@ impl HostAssembly {
         spec: &mut senpi_task::runners::types::RpcRunnerSpec,
     ) -> Result<(), senpi_task::runners::RunnerFailure> {
         let allowed = self.allowed_providers.as_ref().and_then(|getter| getter());
+        if allowed.is_some() {
+            // A host child held to task.allowedProviders must have its spawn ancestry recorded
+            // (omo#10378): opening refuses a host that cannot record or enforce it.
+            spec.require_ancestry = true;
+        }
         senpi_task::child_model_scope::scope_rpc_spec(spec, allowed.as_deref(), || {
             (self.parent)()
                 .map(|session| {
@@ -385,7 +390,15 @@ impl HostAssembly {
                     spec.model=Some(decorators.base);spec.reasoning=spec.reasoning.or(spec.variant.clone()).or(decorators.thinking_level);
                 }
                 let mut request=json!({"sessionPath":path,"cwd":spec.cwd,"kind":context.kind,"context":context.context,"retainOnDisconnect":true,"autoTitle":false});
-                session_client_opening::with_spawned_by(&mut request, &spec, info["data"]["engineVersion"].as_str(), &socket);
+                let spawned_by_sent=session_client_opening::with_spawned_by(&mut request, &spec, info["data"]["engineVersion"].as_str(), &socket);
+                if spec.require_ancestry {
+                    request["requireSpawnedBy"]=true.into();
+                    if let Some(message)=session_client_opening::require_spawned_by_refusal(&spec, info["data"]["engineVersion"].as_str(), spawned_by_sent) {
+                        bind_client(None);
+                        client.stop().await;
+                        return Err(HostSessionOpenError::Refused { code: "capability".into(), session_path: path, retry_after_ms: None, message });
+                    }
+                }
                 if let Some(reference)=spec.model.as_deref() {
                     let (provider,id)=reference.split_once('/').ok_or_else(||error("model_unavailable: noncanonical host model pin"))?;
                     request["provider"]=provider.into();request["modelId"]=id.into();

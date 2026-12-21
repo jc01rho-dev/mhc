@@ -49,6 +49,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
             ("PATH".into(), "/usr/bin:/bin".into()),
         ]),
+
+        ..RpcSpawnDescriptor::default()
     };
     let child = Arc::new(RpcChildProcess::spawn(&descriptor));
     let cleanup = ProcessCleanup(child.clone());

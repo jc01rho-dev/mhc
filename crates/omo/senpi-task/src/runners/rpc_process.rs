@@ -210,6 +210,32 @@ impl RpcProcessRunner {
         }
         (self.model_admission)(&spec)?;
         let descriptor = (self.build_spawn)(&spec);
+        // The child's engine, not the parent's, decides whether it can hold task.allowedProviders
+        // (omo#16617, c3c2ba7243): a launch whose readable target engine predates the provider
+        // refusal release is refused before spawning.
+        if let Some(detail) = descriptor.ancestry_refusal.as_deref() {
+            let refusal = crate::provider_request_gate::ancestry_unrecorded_refusal(detail);
+            return Err(RunnerFailure::new(
+                refusal.failure.kind,
+                refusal.failure.message,
+            ));
+        }
+        if spec.require_ancestry
+            && let Some(version) = descriptor.engine_version.as_deref()
+            && !crate::runners::engine_spawned_by::engine_refuses_provider_requests_at(Some(
+                version,
+            ))
+        {
+            let refusal = crate::provider_request_gate::engine_cannot_enforce_refusal(&format!(
+                "the child target {} runs engine version {version}, older than senpi {}",
+                descriptor.command,
+                crate::runners::engine_spawned_by::PROVIDER_REFUSAL_MIN_ENGINE_VERSION
+            ));
+            return Err(RunnerFailure::new(
+                refusal.failure.kind,
+                refusal.failure.message,
+            ));
+        }
         let child = (self.spawn_child)(&descriptor);
         let protocol = Arc::new(RpcProtocolClient::new(
             child,
@@ -723,6 +749,7 @@ mod startup_tests {
                     args: vec!["-c".into(), script.clone()],
                     cwd: "/tmp".into(),
                     env: std::env::vars().collect(),
+                    ..RpcSpawnDescriptor::default()
                 })),
                 ..Default::default()
             });
