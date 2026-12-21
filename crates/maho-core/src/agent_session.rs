@@ -32,6 +32,7 @@ tokio::task_local! {
     static NESTED_TOOL_SCOPE: (String, Arc<Mutex<crate::session_record::NestedCallRecorder>>, Arc<AtomicU64>);
     static NESTED_TOOL_QUEUE_HELD: bool;
     static HELD_COMMAND_SESSION: String;
+    static SETTLED_OBSERVER_COMPLETION: tokio::sync::watch::Receiver<bool>;
 }
 struct PeerReleaseFlightGuard(Option<AgentSession>);
 
@@ -1684,6 +1685,7 @@ pub struct AgentSessionInner {
     tool_barrier: crate::session_work_barrier::ToolBarrier,
     session_thinking_memory: Mutex<crate::session_thinking_memory::SessionThinkingMemory>,
     settling_with_background_work: std::sync::atomic::AtomicBool,
+    settled_observer_windows: Arc<AtomicU64>,
     /// senpi `_isAgentRunActive`: set right before the agent run starts, cleared when it settles.
     agent_run_active: std::sync::atomic::AtomicBool,
     /// One delivery is offered to input handlers at a time, so the one out of its place is always the only one and
@@ -1924,6 +1926,23 @@ struct SettlingBackgroundWorkGuard<'a>(&'a std::sync::atomic::AtomicBool);
 impl Drop for SettlingBackgroundWorkGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct SettledObserverWindowGuard {
+    session: std::sync::Weak<AgentSessionInner>,
+    window: u64,
+    active: Arc<AtomicU64>,
+    completion: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for SettledObserverWindowGuard {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.upgrade() {
+            lock(&session.settled_delivery).cancel_window(self.window);
+        }
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        self.completion.send_replace(true);
     }
 }
 
@@ -2716,10 +2735,9 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
         self.session().map(|_| ())
     }
     fn agent_settled_delivery_done(&self) -> maho_ext_api::ExtensionFuture<'static, ()> {
-        let completion = self.session().map(|session| {
-            let delivery = lock(&session.settled_delivery);
-            delivery.completion()
-        });
+        let completion = self
+            .session()
+            .map(|_| SETTLED_OBSERVER_COMPLETION.try_with(Clone::clone).ok());
         Box::pin(async move {
             if let Some(mut completion) = completion? {
                 completion
@@ -5744,6 +5762,7 @@ impl AgentSession {
                     crate::session_thinking_memory::SessionThinkingMemory::new(),
                 ),
                 settling_with_background_work: std::sync::atomic::AtomicBool::new(false),
+                settled_observer_windows: Arc::new(AtomicU64::new(0)),
                 agent_run_active: std::sync::atomic::AtomicBool::new(false),
                 delivery_offer_turn: tokio::sync::Mutex::new(()),
                 run_background_jobs: maho_ext_api::RunBackgroundJobs::default(),
@@ -18254,7 +18273,9 @@ impl AgentSession {
         if !*self.session_start_settled.subscribe().borrow() {
             return Some("A session is starting.");
         }
-        if lock(&self.settled_delivery).active() {
+        if self.settled_observer_windows.load(Ordering::SeqCst) > 0
+            || lock(&self.settled_delivery).active()
+        {
             return Some("A turn is settling.");
         }
         None
@@ -22829,28 +22850,42 @@ impl AgentSession {
         let generation = self.user_abort_generation.load(Ordering::SeqCst);
         let runtime_generation = self.monitor_generation.load(Ordering::SeqCst);
         let epoch = self.settlement_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        lock(&self.settled_delivery).begin(generation);
+        let window = lock(&self.settled_delivery).begin_window(generation);
+        let (completion, receiver) = tokio::sync::watch::channel(false);
+        let active = Arc::clone(&self.settled_observer_windows);
+        active.fetch_add(1, Ordering::SeqCst);
+        let observer_window = SettledObserverWindowGuard {
+            session: Arc::downgrade(&self.inner),
+            window,
+            active,
+            completion,
+        };
         // Match senpi's _settlingWithBackgroundWork (agent-session.ts:1896/1905): the ctx idle gate
         // reports busy for the agent_settled window only while background wake sources are active,
         // and the flag is restored on every exit path via the guard, as senpi does in its `finally`.
         self.settling_with_background_work
             .store(self.state().wake_sources.has_active(), Ordering::SeqCst);
         let settling = SettlingBackgroundWorkGuard(&self.settling_with_background_work);
-        self.dispatch_extension_event(maho_ext_api::ExtensionEvent::AgentSettled)
+        let batch = SETTLED_OBSERVER_COMPLETION
+            .scope(receiver, async {
+                self.dispatch_extension_event(maho_ext_api::ExtensionEvent::AgentSettled)
+                    .await;
+                self.emit(AgentSessionEvent::AgentSettled);
+                // senpi emits agent_settled first, then delivers a late User join as session_abort. The take
+                // and the boundary close happen atomically so a join arriving after this point is not
+                // swallowed (source cleared -> normal abort path) and the captured join is delivered once.
+                let late_user_abort = self.state().abort_provenance.take_late_join_and_close();
+                if late_user_abort {
+                    self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort)
+                        .await;
+                    self.emit(AgentSessionEvent::SessionAbort);
+                }
+                lock(&self.settled_delivery)
+                    .finish_window(window, self.user_abort_generation.load(Ordering::SeqCst))
+            })
             .await;
-        self.emit(AgentSessionEvent::AgentSettled);
-        // senpi emits agent_settled first, then delivers a late User join as session_abort. The take
-        // and the boundary close happen atomically so a join arriving after this point is not
-        // swallowed (source cleared -> normal abort path) and the captured join is delivered once.
-        let late_user_abort = self.state().abort_provenance.take_late_join_and_close();
-        if late_user_abort {
-            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionAbort)
-                .await;
-            self.emit(AgentSessionEvent::SessionAbort);
-        }
-        let batch =
-            lock(&self.settled_delivery).finish(self.user_abort_generation.load(Ordering::SeqCst));
         drop(settling);
+        drop(observer_window);
         for action in batch.actions {
             action();
         }

@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeferredTurnDisposition {
@@ -70,7 +70,8 @@ pub struct AgentSettledDelivery {
     generation: Option<u64>,
     actions: Vec<DeferredAgentSettledAction>,
     turn_claims: Vec<Arc<DeferredTurnClaim>>,
-    completion: Option<watch::Sender<bool>>,
+    next_window: u64,
+    current_window: Option<u64>,
 }
 
 impl AgentSettledDelivery {
@@ -84,15 +85,18 @@ impl AgentSettledDelivery {
     }
 
     pub fn begin(&mut self, user_abort_generation: u64) {
-        self.cancel();
-        self.generation = Some(user_abort_generation);
-        self.completion = Some(watch::channel(false).0);
-        self.actions.clear();
-        self.turn_claims.clear();
+        self.begin_window(user_abort_generation);
     }
 
-    pub fn completion(&self) -> Option<watch::Receiver<bool>> {
-        self.completion.as_ref().map(watch::Sender::subscribe)
+    pub fn begin_window(&mut self, user_abort_generation: u64) -> u64 {
+        self.cancel();
+        self.next_window = self.next_window.wrapping_add(1);
+        let window = self.next_window;
+        self.current_window = Some(window);
+        self.generation = Some(user_abort_generation);
+        self.actions.clear();
+        self.turn_claims.clear();
+        window
     }
 
     pub fn defer(&mut self, action: DeferredAgentSettledAction) -> bool {
@@ -117,6 +121,20 @@ impl AgentSettledDelivery {
     }
 
     pub fn finish(&mut self, user_abort_generation: u64) -> DeferredAgentSettledBatch {
+        let Some(window) = self.current_window else {
+            return DeferredAgentSettledBatch::default();
+        };
+        self.finish_window(window, user_abort_generation)
+    }
+
+    pub fn finish_window(
+        &mut self,
+        window: u64,
+        user_abort_generation: u64,
+    ) -> DeferredAgentSettledBatch {
+        if self.current_window != Some(window) {
+            return DeferredAgentSettledBatch::default();
+        }
         let batch = if self.generation == Some(user_abort_generation) {
             DeferredAgentSettledBatch {
                 actions: std::mem::take(&mut self.actions),
@@ -129,9 +147,7 @@ impl AgentSettledDelivery {
             DeferredAgentSettledBatch::default()
         };
         self.generation = None;
-        if let Some(completion) = self.completion.take() {
-            completion.send_replace(true);
-        }
+        self.current_window = None;
         self.actions.clear();
         self.turn_claims.clear();
         batch
@@ -142,11 +158,15 @@ impl AgentSettledDelivery {
             claim.resolve(DeferredTurnDisposition::FinishedWithoutStart);
         }
         self.generation = None;
-        if let Some(completion) = self.completion.take() {
-            completion.send_replace(true);
-        }
+        self.current_window = None;
         self.actions.clear();
         self.turn_claims.clear();
+    }
+
+    pub fn cancel_window(&mut self, window: u64) {
+        if self.current_window == Some(window) {
+            self.cancel();
+        }
     }
 }
 
@@ -166,21 +186,15 @@ mod tests {
     }
 
     #[test]
-    fn completion_is_signalled_on_finish_and_cancel_without_crossing_generations() {
+    fn an_older_window_cannot_finish_or_cancel_a_newer_window() {
         let mut delivery = AgentSettledDelivery::new();
-        assert!(delivery.completion().is_none());
-        delivery.begin(1);
-        let first = delivery.completion().expect("first window");
-        assert!(!*first.borrow());
-        delivery.finish(1);
-        assert!(*first.borrow());
-
-        delivery.begin(2);
-        let second = delivery.completion().expect("second window");
-        assert!(!*second.borrow());
-        assert!(*first.borrow());
-        delivery.cancel();
-        assert!(*second.borrow());
+        let first = delivery.begin_window(1);
+        let second = delivery.begin_window(1);
+        assert!(delivery.defer(Box::new(|| {})));
+        assert!(delivery.finish_window(first, 1).actions.is_empty());
+        delivery.cancel_window(first);
+        assert!(delivery.active());
+        assert_eq!(delivery.finish_window(second, 1).actions.len(), 1);
     }
 
     #[test]

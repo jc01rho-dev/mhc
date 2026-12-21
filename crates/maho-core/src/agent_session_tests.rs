@@ -9697,6 +9697,168 @@ async fn reload_is_vetoed_while_settled_observers_are_running() {
     lock(&session.settled_delivery).cancel();
 }
 
+type SettledCompletion = maho_ext_api::ExtensionFuture<'static, ()>;
+type SettledGate = (
+    tokio::sync::oneshot::Receiver<SettledCompletion>,
+    tokio::sync::oneshot::Sender<()>,
+);
+
+fn held_settled_observers(
+    session: &AgentSession,
+    count: usize,
+) -> (maho_ext_host::ExtensionRunner, Vec<SettledGate>) {
+    let mut pending = std::collections::VecDeque::new();
+    let mut gates = Vec::new();
+    for _ in 0..count {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        pending.push_back((entered_tx, release_rx));
+        gates.push((entered_rx, release_tx));
+    }
+    let pending = Arc::new(Mutex::new(pending));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:held-settled-observer>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::AgentSettled,
+        vec![Arc::new(move |_, ctx| {
+            let (entered, release) = lock(&pending).pop_front().expect("settled gate");
+            Box::pin(async move {
+                let completion = ctx.actions()?.agent_settled_delivery_done();
+                entered
+                    .send(completion)
+                    .map_err(|_| maho_ext_api::ExtensionFailure::new("settled gate closed"))?;
+                release
+                    .await
+                    .map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    (
+        maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(session),
+        ),
+        gates,
+    )
+}
+
+#[tokio::test]
+async fn user_abort_does_not_finish_an_active_settled_observer_window() {
+    let session = test_session_with_stream_function(false);
+    let (runner, mut gates) = held_settled_observers(&session, 1);
+    session.set_extension_runner(runner).await;
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    let worker = session.clone();
+    let task = tokio::spawn(async move { worker.emit_agent_settled().await });
+    let (entered, release) = gates.pop().expect("gate");
+    let mut completion = tokio::time::timeout(std::time::Duration::from_secs(5), entered)
+        .await
+        .expect("bounded observer entry")
+        .expect("observer entry");
+
+    let _ = session.begin_user_abort(false);
+    assert_eq!(session.reload_busy_reason(), Some("A turn is settling."));
+    let mut context = std::task::Context::from_waker(futures::task::noop_waker_ref());
+    assert!(std::future::Future::poll(completion.as_mut(), &mut context).is_pending());
+
+    release.send(()).expect("release observer");
+    tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .expect("bounded settlement")
+        .expect("settlement task");
+    tokio::time::timeout(std::time::Duration::from_secs(5), completion)
+        .await
+        .expect("bounded completion")
+        .expect("completion signal");
+    assert_eq!(session.reload_busy_reason(), None);
+}
+
+#[tokio::test]
+async fn overlapping_settled_windows_keep_independent_completion_signals() {
+    let session = test_session_with_stream_function(false);
+    let (runner, gates) = held_settled_observers(&session, 2);
+    session.set_extension_runner(runner).await;
+    let mut gates = gates.into_iter();
+    let (first_entered, first_release) = gates.next().expect("first gate");
+    let (second_entered, second_release) = gates.next().expect("second gate");
+
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    let first_session = session.clone();
+    let first = tokio::spawn(async move { first_session.emit_agent_settled().await });
+    let first_completion = tokio::time::timeout(std::time::Duration::from_secs(5), first_entered)
+        .await
+        .expect("bounded first entry")
+        .expect("first entry");
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    let second_session = session.clone();
+    let second = tokio::spawn(async move { second_session.emit_agent_settled().await });
+    let mut second_completion =
+        tokio::time::timeout(std::time::Duration::from_secs(5), second_entered)
+            .await
+            .expect("bounded second entry")
+            .expect("second entry");
+
+    first_release.send(()).expect("release first");
+    tokio::time::timeout(std::time::Duration::from_secs(5), first)
+        .await
+        .expect("bounded first settlement")
+        .expect("first task");
+    tokio::time::timeout(std::time::Duration::from_secs(5), first_completion)
+        .await
+        .expect("bounded first completion")
+        .expect("first signal");
+    let mut context = std::task::Context::from_waker(futures::task::noop_waker_ref());
+    assert!(std::future::Future::poll(second_completion.as_mut(), &mut context).is_pending());
+    assert_eq!(session.reload_busy_reason(), Some("A turn is settling."));
+
+    second_release.send(()).expect("release second");
+    tokio::time::timeout(std::time::Duration::from_secs(5), second)
+        .await
+        .expect("bounded second settlement")
+        .expect("second task");
+    tokio::time::timeout(std::time::Duration::from_secs(5), second_completion)
+        .await
+        .expect("bounded second completion")
+        .expect("second signal");
+    assert_eq!(session.reload_busy_reason(), None);
+}
+
+#[tokio::test]
+async fn dropping_a_settled_future_closes_its_completion_window() {
+    let session = test_session_with_stream_function(false);
+    let (runner, mut gates) = held_settled_observers(&session, 1);
+    session.set_extension_runner(runner).await;
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    let worker = session.clone();
+    let task = tokio::spawn(async move { worker.emit_agent_settled().await });
+    let (entered, _release) = gates.pop().expect("gate");
+    let completion = tokio::time::timeout(std::time::Duration::from_secs(5), entered)
+        .await
+        .expect("bounded observer entry")
+        .expect("observer entry");
+
+    task.abort();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("bounded cancellation")
+            .expect_err("cancelled task")
+            .is_cancelled()
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), completion)
+        .await
+        .expect("bounded completion")
+        .expect("completion signal");
+    assert!(!lock(&session.settled_delivery).active());
+    assert_eq!(session.reload_busy_reason(), None);
+}
+
 #[tokio::test]
 async fn a_reload_from_a_settled_handler_keeps_later_observers_live() {
     type CompletionSlot = Arc<Mutex<Option<maho_ext_api::ExtensionFuture<'static, ()>>>>;
