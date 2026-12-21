@@ -116,7 +116,7 @@ impl Backend for ListedBackend {
     }
 
     fn clock(&self) -> Option<&dyn BackendClock> {
-        self.fake.clock()
+        Backend::clock(&self.fake)
     }
 
     fn reduced_motion(&self) -> bool {
