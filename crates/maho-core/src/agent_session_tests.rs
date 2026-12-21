@@ -2470,6 +2470,164 @@ async fn session_context_entry_ids_stamp_projected_messages_only() {
 }
 
 #[tokio::test]
+async fn provider_hydration_projects_incomplete_assistant_blocks_without_touching_session_context()
+{
+    let thinking = json!({
+        "type": "thinking",
+        "thinking": "keep thought",
+        "thinkingSignature": "thinking-signature"
+    });
+    let signed = json!({
+        "type": "text",
+        "text": "keep",
+        "textSignature": "text-signature"
+    });
+    let empty = json!({ "type": "text", "text": "" });
+    let call = json!({
+        "type": "toolCall",
+        "name": "read",
+        "id": "native",
+        "arguments": { "path": "test" }
+    });
+    let expected_content = json!([
+        signed.clone(),
+        thinking.clone(),
+        signed.clone(),
+        empty.clone(),
+        call.clone()
+    ]);
+
+    let mut manager = SessionManager::in_memory("/tmp", None, None);
+    let first = manager.append_message(json!({
+        "role": "user",
+        "content": "first",
+        "timestamp": 1
+    }));
+    let mixed = manager.append_message(json!({
+        "role": "assistant",
+        "content": [
+            signed.clone(),
+            { "type": "text", "text": 12 },
+            null,
+            thinking.clone(),
+            signed.clone(),
+            null,
+            empty.clone(),
+            call.clone()
+        ],
+        "api": "faux",
+        "provider": "faux",
+        "model": "faux-1",
+        "usage": maho_ai::types::Usage::default(),
+        "stopReason": "stop",
+        "timestamp": 2
+    }));
+    let only_incomplete = manager.append_message(json!({
+        "role": "assistant",
+        "content": [{ "type": "text" }, null, { "type": "text", "text": 12 }],
+        "api": "faux",
+        "provider": "faux",
+        "model": "faux-1",
+        "usage": maho_ai::types::Usage::default(),
+        "stopReason": "stop",
+        "timestamp": 3
+    }));
+    let last = manager.append_message(json!({
+        "role": "user",
+        "content": "next",
+        "timestamp": 4
+    }));
+    let session = test_session_with_manager(manager);
+    let observed = Arc::new(Mutex::new(
+        Vec::<(Vec<AgentMessage>, Vec<Option<String>>)>::new(),
+    ));
+    let sink = observed.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:replay-hydration>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::Context,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::Context {
+                messages,
+                entry_ids,
+                ..
+            } = event
+            else {
+                panic!("context event")
+            };
+            let stamps = entry_ids.get(messages).to_vec();
+            lock(&sink).push((messages.clone(), stamps));
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let raw_before = session.with_session_manager(|manager| manager.current_context());
+    let entries_before = session.with_session_manager(|manager| manager.entries());
+    assert_eq!(raw_before.messages.len(), 4);
+    assert_eq!(raw_before.entry_ids.len(), 4);
+    assert_eq!(
+        raw_before.messages[2]["content"],
+        json!([{ "type": "text" }, null, { "type": "text", "text": 12 }])
+    );
+
+    session
+        .runtime_messages_tokenized
+        .store(true, Ordering::SeqCst);
+    let transform = session
+        .agent
+        .transform_context()
+        .expect("the provider request gate is installed with the extension runner");
+    let provider_messages = transform(Vec::new(), None).await;
+
+    assert_eq!(provider_messages.len(), 3);
+    assert_eq!(provider_messages[0].role(), "user");
+    assert_eq!(provider_messages[1].role(), "assistant");
+    assert_eq!(provider_messages[2].role(), "user");
+    let assistant = serde_json::to_value(&provider_messages[1]).expect("assistant JSON");
+    assert_eq!(assistant["provider"], "faux");
+    assert_eq!(assistant["model"], "faux-1");
+    assert_eq!(assistant["stopReason"], "stop");
+    assert_eq!(assistant["timestamp"], 2);
+    assert_eq!(assistant["content"], expected_content);
+
+    let expected_entry_ids = vec![
+        first["id"].as_str().map(str::to_owned),
+        mixed["id"].as_str().map(str::to_owned),
+        last["id"].as_str().map(str::to_owned),
+    ];
+    let captured = lock(&observed);
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].0, provider_messages);
+    assert_eq!(captured[0].1, expected_entry_ids);
+    drop(captured);
+    assert!(
+        expected_entry_ids
+            .iter()
+            .all(|entry_id| entry_id.as_deref() != only_incomplete["id"].as_str()),
+        "the dropped assistant entry must not stamp another message"
+    );
+
+    let raw_after = session.with_session_manager(|manager| manager.current_context());
+    assert_eq!(raw_after.messages, raw_before.messages);
+    assert_eq!(raw_after.entry_ids, raw_before.entry_ids);
+    assert_eq!(
+        session.with_session_manager(|manager| manager.entries()),
+        entries_before
+    );
+    session.dispose().await;
+}
+
+#[tokio::test]
 async fn tree_preparation_hook_observes_navigation_abort() {
     let session = test_session();
     let root = session.with_session_manager_mut(|manager| {

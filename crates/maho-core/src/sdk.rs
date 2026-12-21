@@ -650,11 +650,7 @@ pub async fn create_agent_session(
             .map(crate::compaction::compaction::estimate_tokens)
             .sum::<u64>()
     });
-    let messages = context
-        .messages
-        .into_iter()
-        .map(crate::agent_session::session_message_from_value)
-        .collect::<Result<Vec<_>, _>>()
+    let messages = crate::agent_session::runtime_session_messages_from_values(context.messages)
         .map_err(|error| error.to_string())?;
     let provider_retry_settings = settings.get_provider_retry_settings();
     // senpi sdk.ts: one internal channel per session, handed to both the Agent and the AgentSession at construction
