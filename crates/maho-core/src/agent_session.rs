@@ -10459,6 +10459,14 @@ impl AgentSession {
             }
         };
         self.state().pending_session_title_prompt = None;
+        if self.agent.signal().is_some()
+            && let Some(error) = finish_error
+        {
+            session_work.release();
+            drop(_admission);
+            drop(_prompt_start);
+            return Err(error);
+        }
         let transcript_failure = lock(&self.transcript_write_failures).take_report();
         if finish_error.is_none() {
             self.flush_pending_bash_messages();
@@ -11132,13 +11140,15 @@ impl AgentSession {
             self.agent_run_active.store(false, Ordering::SeqCst);
             return parked;
         }
-        let finish_error = self.finish_provider_turn().await.err();
-        if finish_error.is_none() {
+        let finish_ok = self.finish_provider_turn().await.is_ok();
+        if finish_ok {
             self.flush_pending_bash_messages();
         }
         drop(_work);
         drop(_admission);
-        self.emit_agent_settled().await;
+        if finish_ok || self.agent.signal().is_none() {
+            self.emit_agent_settled().await;
+        }
         parked
     }
 
@@ -22982,7 +22992,9 @@ impl AgentSession {
         }
         drop(_work);
         drop(_admission);
-        self.emit_agent_settled().await;
+        if finish_error.is_none() || self.agent.signal().is_none() {
+            self.emit_agent_settled().await;
+        }
         if let Some(error) = finish_error {
             return Err(ContinueSessionError::Failed(error));
         }
@@ -25279,7 +25291,9 @@ impl AgentSession {
         }
         drop(_work);
         drop(_admission);
-        self.emit_agent_settled().await;
+        if finish_error.is_none() || self.agent.signal().is_none() {
+            self.emit_agent_settled().await;
+        }
         if let Some(error) = finish_error {
             return Err(error);
         }
