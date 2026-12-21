@@ -3390,7 +3390,7 @@ impl ExtensionRunner {
                     // senpi#8465 `isProviderRequestRefusal`: an allowlist refusal from a
                     // `before_provider_request` handler must stop the request instead of being
                     // reported while the engine sends it anyway (omo#10378).
-                    if error.class.as_deref() == Some(PROVIDER_REQUEST_REFUSED_ERROR) {
+                    if error.class.as_deref() == Some(Self::PROVIDER_REQUEST_REFUSED_ERROR) {
                         return Err(error);
                     }
                     self.report(&path, EventKind::BeforeProviderRequest, error);

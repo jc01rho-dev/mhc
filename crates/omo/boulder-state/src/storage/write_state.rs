@@ -198,7 +198,7 @@ fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     // The retry budget is zero on every platform but Windows, where the destination may be
     // held open by another process for a moment.
     let attempts = if cfg!(windows) { 5 } else { 1 };
-    let mut attempt = 0;
+    let mut attempt: u32 = 0;
     loop {
         match std::fs::rename(from, to) {
             Ok(()) => return Ok(()),
@@ -224,7 +224,7 @@ mod atomic_write_tests {
 
     use crate::error::BoulderStateError;
 
-    use super::write_state_atomically_with;
+    use super::{remove_temp_file, write_state_atomically_with};
 
     #[test]
     fn partial_temp_write_keeps_previous_state_and_removes_temporary_file() {
@@ -235,12 +235,16 @@ mod atomic_write_tests {
         std::fs::write(&path, previous).expect("seed previous state");
 
         // when
-        let error =
-            write_state_atomically_with(&path, b"replacement state", &|temporary, bytes| {
-                std::fs::write(temporary, &bytes[..bytes.len() / 2])?;
+        let error = write_state_atomically_with(
+            &path,
+            b"replacement state",
+            &|file, bytes| {
+                std::io::Write::write_all(file, &bytes[..bytes.len() / 2])?;
                 Err(io::Error::new(io::ErrorKind::StorageFull, "no space left"))
-            })
-            .expect_err("injected partial write must fail");
+            },
+            &remove_temp_file,
+        )
+        .expect_err("injected partial write must fail");
 
         // then
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);

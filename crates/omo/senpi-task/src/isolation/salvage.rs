@@ -43,6 +43,7 @@ pub fn salvage_crashed_isolation(ports: &SalvagePorts<'_>, record: &TaskRecord) 
         reason: Some("host_crashed"),
         baseline: None,
         handle: None,
+        claim_apply: None,
     });
     (ports.mutate)(
         &record.task_id,

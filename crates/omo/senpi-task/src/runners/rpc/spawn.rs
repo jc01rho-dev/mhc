@@ -503,6 +503,7 @@ pub fn build_rpc_model_catalog_spawn(
             args,
             cwd: spec.cwd.clone(),
             env,
+            ..RpcSpawnDescriptor::default()
         };
     }
     let entry = (runtime.resolve_rpc_entry)();
@@ -517,5 +518,6 @@ pub fn build_rpc_model_catalog_spawn(
         args,
         cwd: spec.cwd.clone(),
         env,
+        ..RpcSpawnDescriptor::default()
     }
 }
