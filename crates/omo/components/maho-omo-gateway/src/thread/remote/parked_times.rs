@@ -60,31 +60,14 @@ pub async fn parked_times(
     }
     let now = call_budget::now_ms();
     let until = now + call_budget::command_wait_ms(LOOKUP_MS, now);
-    let mut jobs: Vec<Job> = Vec::new();
-    for (device, ids) in wanted {
-        // A device this port cannot name endpoints for is not asked; a port with no `endpoint_keys` asks nothing.
-        let Some(endpoints) = port.endpoint_keys(device.clone()).await else {
-            continue;
-        };
-        for endpoint in endpoints {
-            jobs.push((device.clone(), endpoint, Arc::clone(&ids)));
-        }
-    }
-    if jobs.is_empty() {
-        return rows;
-    }
-    let jobs = Arc::new(Mutex::new(jobs));
     let times: Arc<Mutex<HashMap<usize, (i64, i64)>>> = Arc::new(Mutex::new(HashMap::new()));
     let remaining_ms = (until - call_budget::now_ms()).max(0);
     let budget = Duration::from_millis(u64::try_from(remaining_ms).unwrap_or(0));
     if tokio::runtime::Handle::try_current().is_ok() {
-        let _ = tokio::time::timeout(
-            budget,
-            ask(port, Arc::clone(&jobs), Arc::clone(&times), until),
-        )
-        .await;
+        let _ = tokio::time::timeout(budget, fetch_times(port, wanted, Arc::clone(&times), until))
+            .await;
     } else {
-        ask(port, jobs, Arc::clone(&times), until).await;
+        fetch_times(port, wanted, Arc::clone(&times), until).await;
     }
     let times = lock(&times).clone();
     rows.into_iter()
@@ -97,6 +80,37 @@ pub async fn parked_times(
             row
         })
         .collect()
+}
+
+async fn fetch_times(
+    port: &dyn RemoteSessionsPort,
+    wanted: Vec<(String, Ids)>,
+    times: Arc<Mutex<HashMap<usize, (i64, i64)>>>,
+    until: i64,
+) {
+    if call_budget::now_ms() >= until {
+        return;
+    }
+    let discovered = join_all(wanted.into_iter().map(|(device, ids)| async move {
+        // A device this port cannot name endpoints for is not asked; a port with no `endpoint_keys` asks nothing.
+        let endpoints = port.endpoint_keys(device.clone()).await;
+        (device, ids, endpoints)
+    }))
+    .await;
+    let mut jobs: Vec<Job> = Vec::new();
+    for (device, ids, endpoints) in discovered {
+        let Some(endpoints) = endpoints else {
+            continue;
+        };
+        for endpoint in endpoints {
+            jobs.push((device.clone(), endpoint, Arc::clone(&ids)));
+        }
+    }
+    if jobs.is_empty() || call_budget::now_ms() >= until {
+        return;
+    }
+    let jobs = Arc::new(Mutex::new(jobs));
+    ask(port, jobs, times, until).await;
 }
 
 async fn ask(

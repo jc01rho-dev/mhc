@@ -338,7 +338,10 @@ pub fn with_closed_rows(remote: Arc<RemoteThreadSurface>) -> Arc<RemoteThreadSur
     entries.retain(|entry| entry.sessions.strong_count() > 0 && entry.wrapped.strong_count() > 0);
     let existing = entries.iter().find_map(|entry| {
         let sessions = entry.sessions.upgrade()?;
-        Arc::ptr_eq(&sessions, &remote.sessions).then(|| entry.wrapped.upgrade())?
+        let wrapped = entry.wrapped.upgrade()?;
+        let matches = std::ptr::addr_eq(Arc::as_ptr(&sessions), Arc::as_ptr(&remote.sessions))
+            || std::ptr::addr_eq(Arc::as_ptr(&wrapped), Arc::as_ptr(&remote.sessions));
+        matches.then_some(wrapped)
     });
     let wrapped = match existing {
         Some(wrapped) => wrapped,
@@ -672,5 +675,32 @@ mod tests {
         let rows = block_on(second.sessions.sessions(None)).expect("sessions");
         assert_eq!(rows[0].state, "ended");
         assert_eq!(rows[0].session_file.as_deref(), Some("/b/dur-1.jsonl"));
+    }
+
+    #[test]
+    fn rewrapping_a_closed_rows_surface_reuses_the_existing_wrapper() {
+        let sessions: Arc<dyn RemoteSessionsPort> = Arc::new(StubSessions {
+            listed: Mutex::new(RemoteListing {
+                rows: vec![base_row(1000, "rk-idempotent", "idle")],
+                incomplete: Vec::new(),
+                devices: None,
+            }),
+        });
+        let first = with_closed_rows(Arc::new(RemoteThreadSurface::new(
+            sessions,
+            Arc::new(StubClient),
+            None,
+        )));
+        let second = with_closed_rows(Arc::clone(&first));
+
+        assert!(std::ptr::addr_eq(
+            Arc::as_ptr(&first.sessions),
+            Arc::as_ptr(&second.sessions),
+        ));
+
+        let row = base_row(1000, "rk-idempotent", "idle");
+        first.sessions.closed(&row, Some("/b/dur-1.jsonl"), None);
+        let rows = block_on(second.sessions.sessions(None)).expect("sessions");
+        assert_eq!(rows[0].state, "ended");
     }
 }

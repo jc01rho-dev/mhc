@@ -6,7 +6,8 @@
 use serde_json::{Map, Value};
 
 use super::control::operations::error_json;
-use super::errors::{ThreadToolFailure, thread_tool_failure};
+use super::errors::ThreadToolFailure;
+use super::operation_errors::thread_operation_failure;
 use super::remote::ports::iso_from_ms;
 use super::wake::session_target::parse_iso_timestamp_ms;
 
@@ -54,7 +55,7 @@ pub fn retired_tool_failure(
     if let Some(device) = device {
         details.insert("device".to_owned(), Value::String(device.to_owned()));
     }
-    thread_tool_failure(
+    thread_operation_failure(
         "target_retired",
         format!(
             "Thread {thread} was retired at {} and takes no message.{handed_to}",

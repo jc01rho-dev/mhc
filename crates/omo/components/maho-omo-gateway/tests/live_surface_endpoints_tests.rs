@@ -767,3 +767,43 @@ fn a_legacy_host_cannot_fall_back_to_get_messages_for_a_large_transcript() {
             .any(|frame| frame["type"] == "get_messages")
     );
 }
+
+#[test]
+fn malformed_cursor_is_rejected_without_touching_socket_even_on_large_transcript() {
+    for scenario in ["tail", "legacy"] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("large.jsonl");
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(5 * 1024 * 1024)
+            .unwrap();
+        let host = Arc::new(ReadHost {
+            frames: Mutex::new(Vec::new()),
+            scenario,
+            path: path.to_string_lossy().into_owned(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+        });
+        let component = read_component(&dir, host.clone(), Arc::new(Mutex::new(Vec::new())));
+        let call_id = format!(
+            "read-{}",
+            super::NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        );
+        let result = block_on(
+            component
+                .execute(
+                    "thread_read",
+                    &call_id,
+                    json!({ "thread": "dur-large", "cursor": "not-a-cursor" }),
+                )
+                .expect("thread_read"),
+        );
+        assert_eq!(result["kind"], "error", "{result}");
+        assert_eq!(result["error"]["code"], "cursor_invalid");
+        assert!(
+            host.frames.lock().unwrap().iter().all(|frame| !matches!(
+                frame["type"].as_str(),
+                Some("get_entries" | "get_messages")
+            ))
+        );
+    }
+}

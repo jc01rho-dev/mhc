@@ -10,7 +10,8 @@ use std::path::Path;
 
 use serde_json::json;
 
-use super::errors::{ThreadToolFailure, thread_tool_failure};
+use super::errors::ThreadToolFailure;
+use super::operation_errors::thread_operation_failure;
 
 /// The most transcript bytes one bounded live read may take.
 pub const MAX_TRANSCRIPT_BYTES: u64 = 4 * 1024 * 1024;
@@ -27,7 +28,7 @@ const ENCODED_PREFIX: &str = "local_read_failure:";
 
 /// A transcript larger than the bounded live read window: `message_too_large`, pointing at the smaller read.
 pub fn transcript_too_large() -> ThreadToolFailure {
-    thread_tool_failure(
+    thread_operation_failure(
         "message_too_large",
         "The transcript exceeds the bounded live read window.",
         "Retry with a smaller limit or inspect the session file.",
@@ -52,7 +53,7 @@ pub fn local_read_failure(code: Option<&str>, message: &str) -> ThreadToolFailur
         return transcript_too_large();
     }
     if matches!(code, Some("host_busy" | "overloaded")) {
-        return thread_tool_failure(
+        return thread_operation_failure(
             "overloaded",
             "The thread host is busy.",
             "Retry after a short wait.",
@@ -60,7 +61,7 @@ pub fn local_read_failure(code: Option<&str>, message: &str) -> ThreadToolFailur
         );
     }
     if matches!(code, Some("target_retired" | "session_retired")) {
-        return thread_tool_failure(
+        return thread_operation_failure(
             "target_retired",
             "The session was retired.",
             "Read its successor instead.",
@@ -87,7 +88,7 @@ pub fn local_read_failure(code: Option<&str>, message: &str) -> ThreadToolFailur
     } else {
         "host_read_failed"
     };
-    thread_tool_failure(
+    thread_operation_failure(
         "device_unavailable",
         "The thread host could not answer the transcript read.",
         "Check thread_list (tool.thread_list() in an eval cell) and retry when the host is ready.",

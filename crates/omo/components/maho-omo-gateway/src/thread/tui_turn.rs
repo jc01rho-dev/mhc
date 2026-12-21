@@ -4,7 +4,6 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -87,6 +86,7 @@ struct PublisherState {
     key: Option<[u8; 32]>,
     published: bool,
     warned: bool,
+    generation: u64,
     timer: Option<tokio::task::AbortHandle>,
 }
 
@@ -120,6 +120,7 @@ impl TuiTurnPublisher {
                     key: None,
                     published: false,
                     warned: false,
+                    generation: 0,
                     timer: None,
                 }),
             }),
@@ -136,6 +137,8 @@ impl TuiTurnPublisher {
             if state.timer.is_some() {
                 return;
             }
+            let generation = state.generation.wrapping_add(1);
+            state.generation = generation;
             // Extension-initiated turns can skip the preflight hook.
             let message = publish_locked(&self.inner, &mut state);
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -146,7 +149,9 @@ impl TuiTurnPublisher {
                         tokio::time::interval_at(tokio::time::Instant::now() + period, period);
                     loop {
                         ticker.tick().await;
-                        publish_inner(&inner);
+                        if !publish_for_generation(&inner, generation) {
+                            break;
+                        }
                     }
                 });
                 state.timer = Some(task.abort_handle());
@@ -161,13 +166,14 @@ impl TuiTurnPublisher {
     pub fn stop(&self) {
         let failed = {
             let mut state = lock_state(&self.inner);
+            state.generation = state.generation.wrapping_add(1);
+            if let Some(timer) = state.timer.take() {
+                timer.abort();
+            }
             if !state.published {
                 return;
             }
             state.published = false;
-            if let Some(timer) = state.timer.take() {
-                timer.abort();
-            }
             let path = format!("{}.turn", self.inner.socket);
             let temp = format!("{path}.tmp");
             remove_file_force(&path)
@@ -178,6 +184,34 @@ impl TuiTurnPublisher {
             (self.inner.log)(REMOVE_WARNING);
         }
     }
+}
+
+impl Drop for TuiTurnPublisher {
+    fn drop(&mut self) {
+        let should_stop = {
+            let mut state = lock_state(&self.inner);
+            state.generation = state.generation.wrapping_add(1);
+            state.timer.is_some()
+        };
+        if should_stop {
+            self.stop();
+        }
+    }
+}
+
+fn publish_for_generation(inner: &PublisherInner, generation: u64) -> bool {
+    let (keep_running, message) = {
+        let mut state = lock_state(inner);
+        if state.timer.is_none() || state.generation != generation {
+            (false, None)
+        } else {
+            (true, publish_locked(inner, &mut state))
+        }
+    };
+    if let Some(message) = message {
+        (inner.log)(message);
+    }
+    keep_running
 }
 
 fn publish_inner(inner: &PublisherInner) {
@@ -265,7 +299,12 @@ pub fn read_tui_turn<F>(socket: &str, now_ms: i64, read_key: F) -> Option<Thread
 where
     F: FnOnce(&str) -> Option<Vec<u8>>,
 {
-    read_tui_turn_with_liveness(socket, now_ms, read_key, process_alive)
+    read_tui_turn_with_liveness(
+        socket,
+        now_ms,
+        read_key,
+        maho_rpc::host_reservations::process_is_live,
+    )
 }
 
 pub fn read_tui_turn_with_liveness<F, P>(
@@ -293,8 +332,8 @@ where
     let pid = parsed
         .get("pid")
         .and_then(Value::as_i64)
-        .and_then(|pid| u32::try_from(pid).ok())
-        .filter(|pid| *pid > 0)?;
+        .filter(|pid| (1..=2_147_483_647).contains(pid))
+        .and_then(|pid| u32::try_from(pid).ok())?;
     let at = parsed.get("at").and_then(Value::as_i64)?;
     let session_id = parsed
         .get("sessionId")
@@ -352,20 +391,11 @@ fn is_socket(_path: &str) -> bool {
     false
 }
 
-fn process_alive(pid: u32) -> bool {
-    if pid == std::process::id() {
-        return true;
-    }
-    let proc_root = Path::new("/proc");
-    if proc_root.join("self").exists() {
-        proc_root.join(pid.to_string()).exists()
-    } else {
-        true
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::path::Path;
+
     use super::*;
 
     #[cfg(unix)]
@@ -646,6 +676,7 @@ mod tests {
         let invalid = [
             r#"{"pid":0,"at":1000,"sessionId":"current","cwd":"/work"}"#,
             r#"{"pid":-1,"at":1000,"sessionId":"current","cwd":"/work"}"#,
+            r#"{"pid":2147483648,"at":1000,"sessionId":"current","cwd":"/work"}"#,
             r#"{"pid":4294967296,"at":1000,"sessionId":"current","cwd":"/work"}"#,
             r#"{"pid":1.5,"at":1000,"sessionId":"current","cwd":"/work"}"#,
             r#"{"pid":1,"at":"1000","sessionId":"current","cwd":"/work"}"#,
@@ -670,7 +701,7 @@ mod tests {
             &key,
             &format!(
                 r#"{{"pid":{},"at":1000,"sessionId":"current","cwd":"/work"}}"#,
-                u32::MAX
+                i32::MAX
             ),
         );
         let session = read_tui_turn_with_liveness(&socket, 1000, |_| Some(secret_key()), |_| true)
@@ -878,6 +909,86 @@ mod tests {
         publisher.stop();
         assert!(lock_state(&publisher.inner).timer.is_none());
         assert!(!Path::new(&turn).exists());
+        assert!(log_messages(&logs).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reader_rejects_a_reaped_child_pid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = temp_socket(&dir);
+        let _listener = bind_socket(&socket);
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn dead child");
+        let dead_pid = child.id();
+        child.wait().expect("wait for dead child");
+        write_signed_turn(
+            &socket,
+            &key32(),
+            &format!(r#"{{"pid":{dead_pid},"at":1000,"sessionId":"current","cwd":"/work"}}"#),
+        );
+
+        assert!(
+            read_tui_turn_with_liveness(&socket, 1000, |_| Some(secret_key()), |_| true).is_some()
+        );
+        assert!(read_tui_turn(&socket, 1000, |_| Some(secret_key())).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stale_timer_generation_cannot_recreate_heartbeat_after_stop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = temp_socket(&dir);
+        let _listener = bind_socket(&socket);
+        write_secret(&socket, &secret_key());
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let publisher = publisher_with(&socket, Some("/sessions/current.jsonl"), &logs);
+        let turn = format!("{socket}.turn");
+
+        publisher.start();
+        let first_gen = lock_state(&publisher.inner).generation;
+        assert!(Path::new(&turn).exists());
+
+        publisher.stop();
+        assert!(!Path::new(&turn).exists());
+        assert!(!publish_for_generation(&publisher.inner, first_gen));
+        assert!(!Path::new(&turn).exists());
+        assert!(!lock_state(&publisher.inner).published);
+
+        publisher.start();
+        let second_gen = lock_state(&publisher.inner).generation;
+        assert_ne!(first_gen, second_gen);
+        assert!(!publish_for_generation(&publisher.inner, first_gen));
+        publisher.stop();
+        assert!(log_messages(&logs).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn dropping_started_publisher_aborts_timer_and_removes_heartbeat() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = temp_socket(&dir);
+        let _listener = bind_socket(&socket);
+        write_secret(&socket, &secret_key());
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let publisher = publisher_with(&socket, Some("/sessions/current.jsonl"), &logs);
+        let turn = format!("{socket}.turn");
+        let weak = Arc::downgrade(&publisher.inner);
+
+        publisher.start();
+        assert!(Path::new(&turn).exists());
+        assert_eq!(weak.strong_count(), 2);
+
+        drop(publisher);
+        assert!(!Path::new(&turn).exists());
+        for _ in 0..8 {
+            if weak.strong_count() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(weak.strong_count(), 0);
         assert!(log_messages(&logs).is_empty());
     }
 }

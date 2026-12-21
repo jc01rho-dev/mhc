@@ -35,7 +35,7 @@ use super::paged_reader::{EntryPageOutcome, EntryRead, is_entry_cursor, stale_en
 use super::read_item::read_item;
 use super::reader::{
     CursorDirection, ReadSource, THREAD_TAIL_MAX_ITEMS, TranscriptReadOptions, TranscriptSlice,
-    cursor_direction, read_transcript_window,
+    cursor_direction, invalid_read_cursor, is_read_cursor, read_transcript_window,
 };
 use super::retired::{create_retirement_reader, encode_durable_id, retirement_of};
 use super::retired_failure::retired_tool_failure;
@@ -412,8 +412,8 @@ pub fn conflicting_window(
     ))
 }
 
-/// Reads a session's JSONL transcript through the bounded file reader. When `reason` marks a live-read fallback,
-/// entry cursors are rejected as stale and whole-file forward/older pages guard against oversized files.
+/// Reads a session's JSONL transcript through the bounded file reader. Entry cursors are always stale on file
+/// reads, and when `reason` marks a live-read fallback, whole-file forward/older pages guard against oversized files.
 pub fn read_session_file(
     thread_id: &str,
     title: Option<&str>,
@@ -422,10 +422,10 @@ pub fn read_session_file(
     reason: Option<ThreadFileReadReason>,
     error_note: Option<String>,
 ) -> Value {
+    if options.cursor.is_some_and(is_entry_cursor) {
+        return error_json(stale_entry_cursor());
+    }
     if reason.is_some() {
-        if options.cursor.is_some_and(is_entry_cursor) {
-            return error_json(stale_entry_cursor());
-        }
         let direction = options.cursor.and_then(cursor_direction);
         if options.from_start
             || matches!(
@@ -647,6 +647,11 @@ async fn live_transcript_slice(
     options: ReadThreadOptions<'_>,
     window_opts: TranscriptReadOptions<'_>,
 ) -> ControlResult<TranscriptSlice> {
+    if let Some(raw) = options.cursor
+        && !is_read_cursor(raw)
+    {
+        return Err(ControlError::Refused(Box::new(invalid_read_cursor())));
+    }
     if let Some(slice) = paged_read(control, options).await? {
         return Ok(slice);
     }
@@ -724,6 +729,13 @@ pub async fn read_thread_with(
             .and_then(|directory| retirement_of(directory, &id, None))
     {
         let failure = retired_tool_failure(&id, &retired, None);
+        emit_failure(on_failure, &id, &failure);
+        return Ok(error_json(failure));
+    }
+    if let Some(raw) = options.cursor
+        && !is_read_cursor(raw)
+    {
+        let failure = invalid_read_cursor();
         emit_failure(on_failure, &id, &failure);
         return Ok(error_json(failure));
     }
@@ -1682,6 +1694,87 @@ mod tests {
         assert_eq!(
             oversized["error"]["details"]["reason"],
             "transcript_too_large"
+        );
+    }
+
+    #[test]
+    fn read_degraded_rejects_live_entry_cursors_as_stale() {
+        use crate::thread::read_cursor::{EntryCursor, encode_entry_cursor};
+        use crate::thread::store::{GatewayStoreOptions, create_gateway_store};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = create_gateway_store(GatewayStoreOptions::new(
+            dir.path().to_string_lossy().into_owned(),
+        ))
+        .expect("store");
+        let file = dir.path().join("degraded-cursor.jsonl");
+        write_jsonl_messages(&file, "d-closed", &[("user", "from file")]);
+        let mut entry = book_entry("d-closed", None, "Closed");
+        entry.status = ThreadStatus::Resumable;
+        entry.liveness = ThreadStatus::Resumable;
+        entry.session_path = Some(file.to_string_lossy().into_owned());
+        let call = test_call(
+            ThreadHostView::default(),
+            vec![entry],
+            ScriptedPort::new(Vec::new()),
+            None,
+        );
+        for window in [None, Some(10)] {
+            let cursor = encode_entry_cursor(&EntryCursor {
+                before: "e2".to_owned(),
+                floor: "e1".to_owned(),
+                revision: "rev".to_owned(),
+                window,
+            });
+            let answer = read_degraded(
+                &call,
+                store.as_ref(),
+                "d-closed",
+                TranscriptReadOptions {
+                    cursor: Some(&cursor),
+                    ..TranscriptReadOptions::default()
+                },
+            );
+            assert_eq!(answer["kind"], "error", "{answer}");
+            assert_eq!(answer["error"]["code"], "cursor_stale");
+        }
+    }
+
+    #[test]
+    fn read_thread_with_rejects_malformed_cursor_without_touching_host() {
+        use crate::thread::store::{GatewayStoreOptions, create_gateway_store};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = create_gateway_store(GatewayStoreOptions::new(
+            dir.path().to_string_lossy().into_owned(),
+        ))
+        .expect("store");
+        let view = live_view(vec![scoped_session("d-live")]);
+        let port = ScriptedPort::new(Vec::new());
+        let call = test_call(view.clone(), book_of(&view, &[], NOW), port.clone(), None);
+        let logs = std::sync::Mutex::new(Vec::new());
+        let record = |line: &str| logs.lock().expect("logs").push(line.to_owned());
+
+        let answer = futures::executor::block_on(read_thread_with(
+            &call,
+            store.as_ref(),
+            "d-live",
+            false,
+            ReadThreadOptions {
+                cursor: Some("not-a-cursor"),
+                on_read_failure: Some(&record),
+                ..ReadThreadOptions::default()
+            },
+        ))
+        .expect("malformed cursor");
+        assert_eq!(answer["kind"], "error", "{answer}");
+        assert_eq!(answer["error"]["code"], "cursor_invalid");
+        assert!(port.sent_types().is_empty());
+        assert_eq!(
+            *logs.lock().expect("logs"),
+            vec![
+                "[thread-read] thread=d-live code=cursor_invalid reason=cursor_invalid".to_owned()
+            ]
         );
     }
 
