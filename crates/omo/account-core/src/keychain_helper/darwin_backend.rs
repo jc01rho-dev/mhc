@@ -60,11 +60,10 @@ pub fn helper_candidates(module_file: &Path) -> Vec<PathBuf> {
         .map(PathBuf::from)
         .collect();
     let home = account_home();
-    let exec_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
     store_candidates(
         &registered,
         module_file,
-        &exec_path,
+        std::env::current_exe().ok().as_deref(),
         &home,
         std::env::consts::ARCH,
     )

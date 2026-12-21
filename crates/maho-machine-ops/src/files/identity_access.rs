@@ -202,7 +202,7 @@ async fn read_linux_mountinfo(
     }
 }
 
-async fn canonicalize_answered(
+pub(crate) async fn canonicalize_answered(
     path: &Path,
     signal: Option<&CancellationToken>,
     deadline_ms: u64,
@@ -415,8 +415,8 @@ async fn file_identity_of_path(
     deadline_ms: u64,
 ) -> Result<Option<FileIdentity>, MachineOpError> {
     let owned = path.to_path_buf();
-    let join = tokio::task::spawn_blocking(move || windows_identity_for_path(&owned));
     let lookup = async move {
+        let join = tokio::task::spawn_blocking(move || windows_identity_for_path(&owned));
         match join.await {
             Ok(result) => result,
             Err(error) => Err(io::Error::other(format!(
@@ -447,14 +447,13 @@ async fn file_identity_of_open(
         .await?
         .into_std()
         .await;
-    let join = tokio::task::spawn_blocking(move || windows_identity_for_file(&std_file));
     let lookup = async move {
+        let join = tokio::task::spawn_blocking(move || windows_identity_for_file(&std_file));
         match join.await {
             Ok(result) => result,
-            Err(error) => Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("file identity lookup failed: {error}"),
-            )),
+            Err(error) => Err(io::Error::other(format!(
+                "file identity lookup failed: {error}"
+            ))),
         }
     };
     match lookup_answered(lookup, path, signal, deadline_ms).await {

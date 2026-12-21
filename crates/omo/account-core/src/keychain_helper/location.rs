@@ -35,9 +35,23 @@ pub fn bundle_candidates(module_file: &Path) -> Vec<PathBuf> {
 /// The helper that sits beside the running executable: `<dir of exec_path>/omo-keychain` (upstream
 /// `executableCandidates`). Under Bun or Node that copy may simply be missing and is skipped; a
 /// compiled binary ships its helper next to it.
+///
+/// Rejects an absent path (`current_exe` failed, so the CWD is never searched), a nonabsolute path,
+/// an empty path, and a path with no nonempty parent: each names no `<dir>/omo-keychain` copy.
 #[must_use]
-pub fn executable_candidates(exec_path: &Path) -> Vec<PathBuf> {
-    let dir = exec_path.parent().unwrap_or_else(|| Path::new("."));
+pub fn executable_candidates(exec_path: Option<&Path>) -> Vec<PathBuf> {
+    let Some(exec_path) = exec_path else {
+        return Vec::new();
+    };
+    if !exec_path.is_absolute() {
+        return Vec::new();
+    }
+    let Some(dir) = exec_path.parent() else {
+        return Vec::new();
+    };
+    if dir.as_os_str().is_empty() {
+        return Vec::new();
+    }
     vec![dir.join("omo-keychain")]
 }
 
@@ -49,7 +63,7 @@ pub fn executable_candidates(exec_path: &Path) -> Vec<PathBuf> {
 pub fn store_candidates(
     registered: &[PathBuf],
     module_file: &Path,
-    exec_path: &Path,
+    exec_path: Option<&Path>,
     home: &str,
     arch: &str,
 ) -> Vec<PathBuf> {

@@ -11,10 +11,11 @@ use regex::Regex;
 use crate::cancel::CancellationToken;
 use crate::errors::{MachineOpError, OpErrorCode};
 use crate::files::filesystem_answer::{FILESYSTEM_ANSWER_DEADLINE_MS, filesystem_answer_ms};
-use crate::files::identity_access::{IdentitySnapshot, is_symlink_loop_error};
+use crate::files::identity_access::{
+    IdentitySnapshot, canonicalize_answered, is_symlink_loop_error,
+};
 use crate::files::identity_walk::{identity_walk, walked};
 use crate::files::smallest::Smallest;
-use crate::policy::filesystem::canonicalize_filesystem_path;
 use crate::types::{GlobEntry, GlobOrder, GlobResult};
 
 const DEFAULT_LIMIT: usize = 1000;
@@ -285,7 +286,7 @@ pub(crate) async fn local_glob_guarded_with_deadline(
                 };
             let mut symlink_loop = false;
             if kind.is_symlink() {
-                match canonicalize_filesystem_path(&full).await {
+                match canonicalize_answered(&full, Some(signal), deadline_ms).await {
                     Ok(target) if walk.hidden(&target) => continue,
                     Ok(_) => {}
                     Err(error)

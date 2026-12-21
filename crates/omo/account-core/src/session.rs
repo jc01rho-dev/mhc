@@ -176,17 +176,6 @@ pub trait DeviceServiceHandoff: Send + Sync {
     fn machine_device(&self) -> BoxFuture<'_, MachineDeviceState> {
         async { MachineDeviceState::Absent }.boxed()
     }
-
-    /// `notHanded` (omo#14471): why the last `adopt` did not reach the installed device service, as
-    /// the line naming the cause and the step that clears it; `None` when it reached one or none is
-    /// installed. Optional upstream (`notHanded?`); this default says a handoff keeps no such line.
-    ///
-    /// The hosted `omo login` guard that exits 1 when this is set is not ported: the fork has no
-    /// hosted `omo login`, and the inbound `mhc account adopt` verb is deliberately not failed on a
-    /// hand-off error (the sign-in itself already succeeded).
-    fn not_handed(&self) -> Option<String> {
-        None
-    }
 }
 
 /// `Pick<Session, "accessSnapshot">`: the stored sign-in as the next token call would see it,

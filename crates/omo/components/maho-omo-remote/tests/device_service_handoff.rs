@@ -6,8 +6,7 @@
 //!
 //! The component-level persisted `notHanded()` getter from row 10 is not ported
 //! here: it would need a new field on `CliDeviceServiceHandoff`, which the
-//! exhaustive struct literals in `tests/account_cli.rs` (a file we may not touch)
-//! cannot accept. The log line, which is the behaviour the fork delivers and the
+//! exhaustive struct literals in `tests/account_cli.rs` cannot accept. The log line, which is the behaviour the fork delivers and the
 //! hosted login guard would read, is asserted instead.
 
 use std::sync::{Arc, Mutex, PoisonError};

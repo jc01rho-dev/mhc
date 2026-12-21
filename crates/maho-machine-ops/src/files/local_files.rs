@@ -17,15 +17,15 @@ use crate::files::filesystem_answer::{FILESYSTEM_ANSWER_DEADLINE_MS, filesystem_
 use crate::files::glob::local_glob_guarded_with_deadline;
 use crate::files::grep::local_grep_guarded_with_deadline;
 use crate::files::identity_access::{
-    FileIdentity, IdentitySnapshot, ToolFileOpen, check_identity_access_with_identity_signal,
-    check_identity_access_with_signal, is_symlink_loop_error, open_tool_file_with_signal,
-    write_whole_with_signal,
+    FileIdentity, IdentitySnapshot, ToolFileOpen, canonicalize_answered,
+    check_identity_access_with_identity_signal, check_identity_access_with_signal,
+    is_symlink_loop_error, open_tool_file_with_signal, write_whole_with_signal,
 };
 use crate::files::identity_walk::identity_walk;
 use crate::files::path_lock::acquire_file_mutation_lock;
 use crate::files::privacy_protected::current_privacy_protected_dirs;
 use crate::node_path::{is_absolute_pattern, resolve};
-use crate::policy::filesystem::{FilesystemOperation, canonicalize_filesystem_path};
+use crate::policy::filesystem::FilesystemOperation;
 use crate::policy::gate::{check_path, gated, resolve_op_path};
 use crate::types::{
     AccessMode, EditRequest, EditResult, EntryType, GlobRequest, GlobResult, GrepRequest,
@@ -522,7 +522,7 @@ impl LocalFileOps {
                 }
                 let mut symlink_loop = false;
                 if kind.is_symlink() {
-                    match canonicalize_filesystem_path(&file).await {
+                    match canonicalize_answered(&file, Some(&ctx.signal), deadline_ms).await {
                         Ok(target) if walk.hidden(&target) => continue,
                         Ok(_) => {}
                         Err(error)
@@ -577,7 +577,13 @@ fn pattern_anchor_len(pattern: &str) -> usize {
     for component in Path::new(pattern).components() {
         match component {
             Component::Prefix(prefix) => len += prefix.as_os_str().len(),
-            Component::RootDir => return len + 1,
+            Component::RootDir => {
+                return if matches!(pattern.as_bytes().get(len), Some(b'/' | b'\\')) {
+                    len + 1
+                } else {
+                    len
+                };
+            }
             _ => break,
         }
     }
@@ -722,6 +728,34 @@ mod tests {
             split_glob_base(r"C:\*.ts", cwd),
             Some((PathBuf::from(r"C:\"), "*.ts".to_owned()))
         );
+        // Additional Windows edge cases for pattern_anchor_len
+        assert_eq!(
+            split_glob_base(r"\\?\UNC\server\share\*", cwd),
+            Some((PathBuf::from(r"\\?\UNC\server\share"), "*".to_owned()))
+        );
+        assert_eq!(
+            split_glob_base(r"\\?\C:*", cwd),
+            Some((PathBuf::from(r"\\?\C:"), "*".to_owned()))
+        );
+        assert_eq!(
+            split_glob_base(r"\\?\C:\*", cwd),
+            Some((PathBuf::from(r"\\?\C:\"), "*".to_owned()))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn implicit_windows_roots_never_exceed_the_pattern_length() {
+        for pattern in [
+            r"\\server\share",
+            r"\\?\C:",
+            r"\\?\*.ts",
+            r"\\?\UNC\server\share",
+            r"\\.\pipe",
+        ] {
+            assert!(pattern_anchor_len(pattern) <= pattern.len(), "{pattern}");
+            let _ = split_glob_base(pattern, Path::new(r"C:\cwd"));
+        }
     }
 
     #[cfg(unix)]

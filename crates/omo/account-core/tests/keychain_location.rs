@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use account_core::keychain_helper::creator_handoff::desktop_runtime_candidates;
 use account_core::keychain_helper::location::{
-    HelperLocation, bundle_candidates, locate_helper, machine_candidates, store_candidates,
+    HelperLocation, bundle_candidates, executable_candidates, locate_helper, machine_candidates,
+    store_candidates,
 };
 use account_core::keychain_helper::signature::SignatureVerdict;
 
@@ -155,7 +156,7 @@ fn a_compiled_bundle_without_registered_candidates_finds_the_helper_beside_the_e
     let candidates = store_candidates(
         &[],
         std::path::Path::new("/$bunfs/root/omo.js"),
-        exec_path,
+        Some(exec_path),
         "/Users/someone",
         "arm64",
     );
@@ -187,7 +188,7 @@ fn a_registered_entry_candidate_still_comes_first() {
     let candidates = store_candidates(
         &registered,
         std::path::Path::new("/mod/omo.js"),
-        std::path::Path::new("/exec/omo"),
+        Some(std::path::Path::new("/exec/omo")),
         "/Users/someone",
         "arm64",
     );
@@ -343,4 +344,38 @@ fn a_replaced_helper_never_leaves_a_stale_cached_verdict() {
         .expect_err("helper-owned refuses");
     assert_eq!(resolutions.load(Ordering::SeqCst), 4);
     assert!(!third.to_string().contains("not signed by OmO"), "{third}");
+}
+
+#[test]
+fn executable_candidates_with_none_rejects_without_searching_cwd() {
+    assert_eq!(executable_candidates(None), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn executable_candidates_rejects_nonabsolute_empty_and_root_paths() {
+    assert_eq!(
+        executable_candidates(Some(Path::new("omo"))),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        executable_candidates(Some(Path::new(""))),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        executable_candidates(Some(Path::new("/"))),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        executable_candidates(Some(Path::new("relative/omo-keychain"))),
+        Vec::<PathBuf>::new()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn executable_candidates_names_helper_next_to_absolute_exec() {
+    assert_eq!(
+        executable_candidates(Some(Path::new("/opt/omo/runtime/omo"))),
+        vec![PathBuf::from("/opt/omo/runtime/omo-keychain")]
+    );
 }

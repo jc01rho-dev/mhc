@@ -106,7 +106,9 @@ impl WriteOperations for LocalWriteOperations {
         Box::pin(async move {
             maho_machine_ops::files::identity_access::write_whole(path, content.as_bytes())
                 .await
-                .map_err(crate::path_utils::machine_op_error_to_tool_error)?;
+                .map_err(|error| {
+                    crate::path_utils::machine_op_error_to_node_tool_error(error, "open", path)
+                })?;
             Ok(())
         })
     }

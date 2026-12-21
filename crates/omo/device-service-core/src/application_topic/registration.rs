@@ -201,6 +201,10 @@ fn register_application_topic_with_stat_hook(
                 }
                 worker_seq.store(message.seq, Ordering::SeqCst);
                 publish(&worker_listeners, ApplicationTopicEvent::Message(message))?;
+                #[cfg(test)]
+                if let Some(hook) = &between_stat_and_open {
+                    hook();
+                }
             }
             Ok(())
         };
@@ -256,8 +260,9 @@ pub fn register_application_topic(
 mod tests {
     use super::*;
     use std::fs;
+    use std::io::Write;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
 
     #[test]
     fn reader_does_not_commit_old_offset_when_stat_and_open_see_different_inodes() {
@@ -270,11 +275,21 @@ mod tests {
         )
         .expect("seed inbox");
 
-        let fired = Arc::new(AtomicBool::new(false));
-        let fired_clone = Arc::clone(&fired);
+        let hook_invocation_count = std::sync::atomic::AtomicUsize::new(0);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let ready_rx = Mutex::new(ready_rx);
         let path_clone = path.clone();
         let hook = Arc::new(move || {
-            if fired_clone.swap(true, Ordering::SeqCst) {
+            let count = hook_invocation_count.fetch_add(1, Ordering::SeqCst);
+            if count == 1 {
+                ready_rx
+                    .lock()
+                    .expect("hook lock")
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("append signal");
+                return;
+            }
+            if count != 2 {
                 return;
             }
             let replacement = format!("{}.next", path_clone.display());
@@ -290,17 +305,34 @@ mod tests {
             register_application_topic_with_stat_hook(dir.path(), "chat", 0, Some(hook))
                 .expect("register");
 
-        // Await positive delivery of replacement message.
+        // Await positive delivery of seq1 first (consumed to establish positive offset).
+        let ApplicationTopicEvent::Message(message) = events
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("seq1 message")
+        else {
+            panic!("expected seq1 message");
+        };
+        assert_eq!(message.seq, 1);
+        let mut old = fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open old inbox");
+        writeln!(
+            old,
+            "{{\"seq\":3,\"topic\":\"chat\",\"atMs\":1,\"principal\":null,\"body\":3}}"
+        )
+        .expect("append old inbox");
+        drop(old);
+        ready_tx.send(()).expect("signal append");
         let ApplicationTopicEvent::Message(message) = events
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("replacement message")
         else {
-            panic!("expected a message");
+            panic!("expected replacement message");
         };
         assert_eq!(message.seq, 2);
         assert_eq!(registration.last_seq(), 2);
 
         registration.stop().expect("stop");
-        let _ = fired;
     }
 }

@@ -252,3 +252,18 @@ async fn custom_read_operations_own_their_filesystem() {
     let result = execute(&tool, json!({"path": "pipe"})).await.unwrap();
     assert_eq!(text(&result), "custom");
 }
+
+#[tokio::test]
+async fn write_to_directory_fails_with_eisdir() {
+    let dir = tempfile::tempdir().unwrap();
+    let subdir = dir.path().join("subdir");
+    std::fs::create_dir(&subdir).unwrap();
+    let subdir_path = subdir.to_string_lossy().to_string();
+    let tool = create_write_tool_definition(dir.path().into(), WriteToolOptions::default());
+    let error = execute(&tool, json!({"path": subdir_path, "content": "test"}))
+        .await
+        .expect_err("write to directory should fail");
+    let msg = error.to_string();
+    assert!(msg.contains("EISDIR"), "{msg}");
+    assert!(msg.contains(subdir.to_string_lossy().as_ref()), "{msg}");
+}

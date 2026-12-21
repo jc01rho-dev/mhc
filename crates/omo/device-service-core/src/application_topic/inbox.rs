@@ -149,20 +149,33 @@ pub struct InboxStat {
 /// The inbox's metadata, so a consumer detects truncation, atomic replacement, and
 /// unchanged polling ticks with one `stat` instead of open/fstat/close.
 pub fn inbox_stat(path: &Path) -> io::Result<Option<InboxStat>> {
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
     #[cfg(windows)]
     {
-        let Some((volume, index)) = not_found_as_none(windows_identity_for_path(path))? else {
+        // Windows: open one metadata-only handle with correct sharing, then use
+        // inbox_stat_of_file for the file identity. NotFound => None; other
+        // errors propagate.
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+        let Some(file) = not_found_as_none(
+            std::fs::OpenOptions::new()
+                .access_mode(0)
+                .share_mode(FILE_SHARE_ALL)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path),
+        )?
+        else {
             return Ok(None);
         };
-        Ok(Some(inbox_stat_from_metadata(&metadata, volume, index)))
+        not_found_as_none(inbox_stat_of_file(&file))
     }
     #[cfg(not(windows))]
     {
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
         Ok(Some(inbox_stat_of(&metadata)))
     }
 }
@@ -219,20 +232,6 @@ fn inbox_stat_from_metadata(metadata: &Metadata, volume: u64, index: u64) -> Inb
         mtime_ns,
         ctime_ns: 0,
     }
-}
-
-#[cfg(windows)]
-fn windows_identity_for_path(path: &Path) -> io::Result<(u64, u64)> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
-    let file = std::fs::OpenOptions::new()
-        .access_mode(0)
-        .share_mode(FILE_SHARE_ALL)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?;
-    let info = winapi_util::file::information(&file)?;
-    Ok((info.volume_serial_number(), info.file_index()))
 }
 
 #[cfg(not(windows))]
