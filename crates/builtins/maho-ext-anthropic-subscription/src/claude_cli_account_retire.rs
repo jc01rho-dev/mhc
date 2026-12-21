@@ -476,6 +476,8 @@ mod tests {
         let reports = collect_reports();
         let report_a = reports.clone();
         let report_b = reports.clone();
+        let on_report_a = |message| report_a.lock().expect("reports").push(message);
+        let on_report_b = |message| report_b.lock().expect("reports").push(message);
         let resolve = fixture.resolver();
 
         tokio::join!(
@@ -485,7 +487,7 @@ mod tests {
                 &fixture.environment,
                 &resolve,
                 None,
-                &|message| report_a.lock().expect("reports").push(message),
+                &on_report_a,
             ),
             retire_duplicates_in_store(
                 &store,
@@ -493,7 +495,7 @@ mod tests {
                 &fixture.environment,
                 &resolve,
                 None,
-                &|message| report_b.lock().expect("reports").push(message),
+                &on_report_b,
             ),
         );
 
