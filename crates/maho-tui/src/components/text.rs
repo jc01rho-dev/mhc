@@ -152,7 +152,9 @@ impl Component for Text {
         let last_line_start = self.text.rfind('\n').map_or(0, |index| index + 1);
         self.wrap_state = (last_line_start > 0 && !self.text[..last_line_start].contains('\x1b'))
             .then(|| {
-                let prefix = &self.text[..last_line_start - 1];
+                let prefix = self.text[..last_line_start - 1]
+                    .strip_suffix('\r')
+                    .unwrap_or(&self.text[..last_line_start - 1]);
                 WrapState {
                     text: self.text.clone(),
                     width,
@@ -168,5 +170,20 @@ impl Component for Text {
         } else {
             result
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn growing_text_after_crlf_matches_a_fresh_render() {
+        let mut text = Text::with_padding("first\r\nsecond", 0, 0);
+        text.render(40);
+        text.set_text("first\r\nsecond updated");
+        let actual = text.render(40);
+        let expected = Text::with_padding("first\r\nsecond updated", 0, 0).render(40);
+        assert_eq!(actual, expected);
     }
 }
