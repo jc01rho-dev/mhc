@@ -570,10 +570,10 @@ pub fn read_transcript_window(
             WindowOutcome::Changed => return Err(stale_entry_cursor()),
         };
         let revision = view_revision(tail_revision_of(&tail));
-        if let Some((cursor_revision, before, _)) = file_tail {
-            if cursor_revision != &revision || before > tail.entries.len() {
-                return Err(stale_entry_cursor());
-            }
+        if let Some((cursor_revision, before, _)) = file_tail
+            && (cursor_revision != &revision || before > tail.entries.len())
+        {
+            return Err(stale_entry_cursor());
         }
         let has_message = if message_view {
             !tail.entries.is_empty()

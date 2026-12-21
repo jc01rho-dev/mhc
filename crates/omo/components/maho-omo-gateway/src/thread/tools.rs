@@ -7,6 +7,7 @@ pub mod parentage;
 
 pub type ExecuteCallback = Arc<dyn Fn(&str, Value) -> BoxFuture<Value> + Send + Sync>;
 pub type ThreadSendAs = Arc<dyn Fn(String, Value) -> BoxFuture<Value> + Send + Sync>;
+pub type ReadFailureLogger = Arc<dyn Fn(&str) + Send + Sync>;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -70,7 +71,7 @@ pub struct ThreadToolsOptions {
     /// known and no `engine_outdated` is claimed.
     pub installed_engine_version: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     /// Receives one diagnostic line per failed local read (upstream `ThreadToolSurfaceOptions.onReadFailure`).
-    pub on_read_failure: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub on_read_failure: Option<ReadFailureLogger>,
     /// Where an unexpected failure goes (security ruling B8, #14951): the engine's local log; never into a tool answer.
     /// Absent, nowhere.
     pub on_unexpected: Option<super::errors::UnexpectedPort>,

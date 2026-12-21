@@ -243,12 +243,13 @@ fn directory_entries(directory: &Path) -> Option<HashSet<String>> {
     }
 }
 
+/// Snapshot-backed retirement lookup closure for batch listing.
+pub type RetirementReader = Box<dyn Fn(&str, Option<i64>) -> Option<Retirement> + Send + Sync>;
+
 /// Snapshot-backed retirement lookup for batch listing (`listCandidates`): scans the two retirement
 /// directories once so non-retired threads cost zero file reads while preserving exact
 /// `retirement_of` semantics.
-pub fn create_retirement_reader(
-    sessions_directory: &Path,
-) -> Box<dyn Fn(&str, Option<i64>) -> Option<Retirement> + Send + Sync> {
+pub fn create_retirement_reader(sessions_directory: &Path) -> RetirementReader {
     let sessions_directory = sessions_directory.to_path_buf();
     let mark_files = directory_entries(&sessions_directory.join(RETIRED_DIRECTORY));
     let engine_files = directory_entries(

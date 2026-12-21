@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use maho_omo_gateway::thread::adapter::BoxFuture;
 use maho_omo_gateway::thread::contracts_results::ThreadResultSummary;
 use maho_omo_gateway::thread::control::port::{
-    ControlError, ControlResult, SessionOpenOptions, SessionOpenRequest,
+    ControlError, ControlResult, SessionHost, SessionOpenOptions, SessionOpenRequest,
 };
 use maho_omo_gateway::thread::control::relay_session_host::create_relay_session_host;
 use maho_omo_gateway::thread::errors::ThreadToolFailure;

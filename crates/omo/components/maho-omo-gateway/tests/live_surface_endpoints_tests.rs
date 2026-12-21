@@ -22,7 +22,7 @@ use maho_omo_gateway::thread::endpoint_registry::{
 };
 use maho_omo_gateway::thread::engine::GatewayResolution;
 use maho_omo_gateway::thread::errors::thread_tool_failure;
-use maho_omo_gateway::thread::host_view::ThreadHostView;
+use maho_omo_gateway::thread::host_view::{ThreadHost, ThreadHostView};
 use maho_omo_gateway::thread::live_surface::{
     HOST_ENDPOINTS_CACHE_TTL_MS, HostEndpointReport, LiveThreadSurface, LiveThreadSurfaceOptions,
     SharedEnumeration,

@@ -753,7 +753,10 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn recording_log() -> (Arc<Mutex<Vec<String>>>, Arc<dyn Fn(&str) + Send + Sync>) {
+    type RecordedLog = (Arc<Mutex<Vec<String>>>, Arc<dyn Fn(&str) + Send + Sync>);
+
+    #[cfg(unix)]
+    fn recording_log() -> RecordedLog {
         let lines: Arc<Mutex<Vec<String>>> = Arc::default();
         let sink = lines.clone();
         (
