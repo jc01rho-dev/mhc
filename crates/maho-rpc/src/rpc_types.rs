@@ -330,9 +330,9 @@ pub enum RpcCommandBody {
         provider: String,
         model_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        scope: Option<String>,
+        scope: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        effect_id: Option<String>,
+        effect_id: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settings_revision: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

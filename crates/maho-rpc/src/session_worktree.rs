@@ -12,11 +12,8 @@ pub struct SessionWorktree {
     pub branch: Option<String>,
 }
 
-fn metadata_line(path: &str) -> Option<String> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(_) => return None,
-    };
+fn metadata_line(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
@@ -50,15 +47,15 @@ fn is_hex(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn read_head(root: &str, git: &str) -> SessionWorktree {
-    let head = match metadata_line(&format!("{}/HEAD", git.trim_end_matches('/'))) {
-        Some(s) => s,
-        None => return SessionWorktree::default(),
+fn read_head(root: &Path, git: &Path) -> SessionWorktree {
+    let Some(head) = metadata_line(&git.join("HEAD")) else {
+        return SessionWorktree::default();
     };
+    let worktree = root.to_string_lossy().into_owned();
     // detached HEAD: 40 or 64 hex chars
     if (head.len() == 40 || head.len() == 64) && is_hex(&head) {
         return SessionWorktree {
-            worktree: Some(root.to_owned()),
+            worktree: Some(worktree),
             branch: None,
         };
     }
@@ -69,7 +66,7 @@ fn read_head(root: &str, git: &str) -> SessionWorktree {
     let branch = &head[prefix.len()..];
     if branch == ".invalid" {
         return SessionWorktree {
-            worktree: Some(root.to_owned()),
+            worktree: Some(worktree),
             branch: None,
         };
     }
@@ -88,7 +85,7 @@ fn read_head(root: &str, git: &str) -> SessionWorktree {
         return SessionWorktree::default();
     }
     SessionWorktree {
-        worktree: Some(root.to_owned()),
+        worktree: Some(worktree),
         branch: Some(branch.to_owned()),
     }
 }
@@ -117,19 +114,18 @@ fn normalize_join(dir: &Path, target: &str) -> PathBuf {
     }
 }
 
-fn inspect(dir: &str, cache: &mut BTreeMap<String, SessionWorktree>) -> SessionWorktree {
-    let marker = format!("{}/.git", dir.trim_end_matches('/'));
+fn inspect(dir: &Path, cache: &mut BTreeMap<PathBuf, SessionWorktree>) -> SessionWorktree {
+    let marker = dir.join(".git");
     let stat = match std::fs::symlink_metadata(&marker) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let parent = Path::new(dir)
-                .parent()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if parent.is_empty() || parent == dir {
+            let Some(parent) = dir.parent() else {
+                return SessionWorktree::default();
+            };
+            if parent == dir {
                 return SessionWorktree::default();
             }
-            return lookup(&parent, cache);
+            return lookup(parent, cache);
         }
         Err(_) => return SessionWorktree::default(),
     };
@@ -140,15 +136,13 @@ fn inspect(dir: &str, cache: &mut BTreeMap<String, SessionWorktree>) -> SessionW
         return read_head(dir, &marker);
     }
     if stat.is_file() {
-        let target = match metadata_line(&marker) {
-            Some(s) => s,
-            None => return SessionWorktree::default(),
+        let Some(target) = metadata_line(&marker) else {
+            return SessionWorktree::default();
         };
-        let caps = regex_gitdir(&target);
-        match caps {
+        match regex_gitdir(&target) {
             Some(t) => {
-                let git = normalize_join(Path::new(dir), &t);
-                read_head(dir, &git.to_string_lossy())
+                let git = normalize_join(dir, &t);
+                read_head(dir, &git)
             }
             None => SessionWorktree::default(),
         }
@@ -167,12 +161,12 @@ fn regex_gitdir(s: &str) -> Option<String> {
     Some(rest.to_owned())
 }
 
-fn lookup(dir: &str, cache: &mut BTreeMap<String, SessionWorktree>) -> SessionWorktree {
+fn lookup(dir: &Path, cache: &mut BTreeMap<PathBuf, SessionWorktree>) -> SessionWorktree {
     if let Some(v) = cache.get(dir) {
         return v.clone();
     }
     let value = inspect(dir, cache);
-    cache.insert(dir.to_owned(), value.clone());
+    cache.insert(dir.to_path_buf(), value.clone());
     value
 }
 
@@ -187,20 +181,21 @@ where
     for c in cwds {
         unique.insert(c.clone());
     }
-    let mut cache: BTreeMap<String, SessionWorktree> = BTreeMap::new();
+    let mut cache: BTreeMap<PathBuf, SessionWorktree> = BTreeMap::new();
     let remaining: Vec<String> = unique.into_iter().collect();
     for cwd in &remaining {
         if !Path::new(cwd).is_absolute() {
             continue;
         }
-        let realpath = match std::fs::canonicalize(cwd) {
+        let realpath = match std::fs::canonicalize(cwd).map(maho_core::paths::strip_verbatim_prefix)
+        {
             Ok(p) => p,
             Err(_) => {
                 result.insert(cwd.clone(), SessionWorktree::default());
                 continue;
             }
         };
-        let val = lookup(&realpath.to_string_lossy(), &mut cache);
+        let val = lookup(&realpath, &mut cache);
         result.insert(cwd.clone(), val);
     }
     result
@@ -224,7 +219,9 @@ mod tests {
     #[test]
     fn resolves_shared_checkout_and_nested() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let dir = std::fs::canonicalize(temp.path()).expect("canonicalize temp");
+        let dir = maho_core::paths::strip_verbatim_prefix(
+            std::fs::canonicalize(temp.path()).expect("canonicalize temp"),
+        );
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         std::fs::create_dir_all(dir.join("first")).unwrap();
         std::fs::create_dir_all(dir.join("second").join("nested").join(".git")).unwrap();
@@ -276,7 +273,9 @@ mod tests {
     #[test]
     fn invalid_branches_report_nothing() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let dir = std::fs::canonicalize(temp.path()).expect("canonicalize temp");
+        let dir = maho_core::paths::strip_verbatim_prefix(
+            std::fs::canonicalize(temp.path()).expect("canonicalize temp"),
+        );
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         std::fs::create_dir_all(dir.join("first")).unwrap();
         let head = dir.join(".git").join("HEAD");
@@ -306,7 +305,9 @@ mod tests {
     #[tokio::test]
     async fn async_session_worktrees_resolves_off_thread() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let dir = std::fs::canonicalize(temp.path()).expect("canonicalize temp");
+        let dir = maho_core::paths::strip_verbatim_prefix(
+            std::fs::canonicalize(temp.path()).expect("canonicalize temp"),
+        );
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         std::fs::write(dir.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         let cwd = dir.to_string_lossy().to_string();
@@ -316,6 +317,29 @@ mod tests {
             Some(&SessionWorktree {
                 worktree: Some(cwd.clone()),
                 branch: Some("main".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn linked_worktree_gitdir_file_resolves_root_and_branch() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = maho_core::paths::strip_verbatim_prefix(
+            std::fs::canonicalize(temp.path()).expect("canonicalize temp"),
+        );
+        let gitdir = dir.join("repo.git").join("worktrees").join("wt-1");
+        let linked = dir.join("wt-1");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::create_dir_all(linked.join("sub")).unwrap();
+        std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/feature/wt\n").unwrap();
+        std::fs::write(linked.join(".git"), "gitdir: ../repo.git/worktrees/wt-1\n").unwrap();
+        let sub = linked.join("sub").to_string_lossy().to_string();
+        let locations = session_worktrees_sync([sub.as_str()]);
+        assert_eq!(
+            locations.get(&sub),
+            Some(&SessionWorktree {
+                worktree: Some(linked.to_string_lossy().to_string()),
+                branch: Some("feature/wt".to_owned()),
             })
         );
     }

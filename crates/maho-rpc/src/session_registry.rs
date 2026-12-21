@@ -787,13 +787,17 @@ impl RpcSessionRegistry {
         let created =
             maho_ai::node::provider_scope::run_with_provider_scope_async(&scope, create).await;
         match created {
-            Ok(Ok(runtime)) => match self.install_runtime(handle, Arc::new(runtime)) {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    self.rollback_open(handle).await;
-                    Err(error)
+            Ok(Ok(runtime)) => {
+                let runtime = Arc::new(runtime);
+                match self.install_runtime(handle, Arc::clone(&runtime)) {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        runtime.dispose().await;
+                        self.rollback_open(handle).await;
+                        Err(error)
+                    }
                 }
-            },
+            }
             result => {
                 self.rollback_open(handle).await;
                 let reason = match result {

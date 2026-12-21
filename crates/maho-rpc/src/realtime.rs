@@ -157,7 +157,7 @@ impl RpcRealtime {
         start: StartInput,
         emit: RealtimeEventHandler,
     ) -> Result<(), String> {
-        let (id, signal) = {
+        let (id, signal, model) = {
             let mut state = lock(&self.state);
             if state.active.is_some() {
                 return Err("Realtime session already active.".into());
@@ -174,9 +174,8 @@ impl RpcRealtime {
                 controller,
                 stream: None,
             });
-            (state.next_id, signal)
+            (state.next_id, signal, model)
         };
-        let model = session.model();
         let auth = session
             .model_registry()
             .get_api_key_and_headers_for_session(&model, &session.session_id())

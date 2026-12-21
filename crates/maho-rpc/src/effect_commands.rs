@@ -509,6 +509,9 @@ fn defer_tracked_model(
             None,
         );
     }
+    // Capture the runtime handle while on an async worker so an `AgentIdle` emitted from a
+    // non-Tokio thread can still schedule the deferred delivery.
+    let runtime = tokio::runtime::Handle::try_current().ok();
     // A deferred selection is installed only once its receipt is accepted; a refused request must
     // never supersede the waiting entry left by an earlier selection.
     let Ok(status) = ledger.transition(
@@ -556,7 +559,10 @@ fn defer_tracked_model(
     let resume_ledger = Arc::clone(ledger);
     let resume_session = Arc::clone(session);
     let on_idle: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |waiting_id| {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let Some(handle) = runtime
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
             return;
         };
         let ledger = Arc::clone(&resume_ledger);
@@ -590,7 +596,23 @@ fn defer_tracked_model(
                 .await;
         });
     });
-    ledger.install_waiting_model(on_cancel, on_idle);
+    let waiting_id = ledger.install_waiting_model(Arc::clone(&on_cancel), Arc::clone(&on_idle));
+    // Re-check streaming/abort state after installation so an `AgentIdle` or `SessionAbort` that
+    // raced with the synchronous `turn_active` transition cannot strand the receipt.
+    if session.current_abort_source().is_some() {
+        if ledger.take_waiting_model_if(waiting_id) {
+            on_cancel(EffectOutcome {
+                kind: EffectOutcomeKind::Refused,
+                reason: Some("interrupted".into()),
+                detail: None,
+                action: None,
+                abort_source: None,
+                aborted_by: None,
+            });
+        }
+    } else if !session.is_streaming() {
+        on_idle(waiting_id);
+    }
     answer
 }
 
@@ -861,10 +883,12 @@ fn deliver_tracked_model_locked(
 
 pub async fn run_set_model(ctx: &EffectCommandContext, command: &Value) -> Value {
     let id = &command["id"];
-    let effect_id = command["effectId"].as_str();
+    let effect_id_val = command.get("effectId").filter(|v| !v.is_null());
+    let scope_val = command.get("scope").filter(|v| !v.is_null());
+    let effect_id = effect_id_val.and_then(Value::as_str);
     let provider = command["provider"].as_str().unwrap_or_default();
     let model_id = command["modelId"].as_str().unwrap_or_default();
-    let scope = command["scope"].as_str();
+    let scope = scope_val.and_then(Value::as_str);
     let has_settings_revision = command
         .get("settingsRevision")
         .is_some_and(|v| !v.is_null());
@@ -957,6 +981,15 @@ pub async fn run_set_model(ctx: &EffectCommandContext, command: &Value) -> Value
                 .await
             })
             .await;
+    }
+    if effect_id_val.is_some_and(|v| !v.is_string()) || scope_val.is_some_and(|v| !v.is_string()) {
+        return refuse(
+            id,
+            "set_model",
+            "Invalid session model request",
+            Some(RPC_ERROR_INVALID_ARGUMENT),
+            None,
+        );
     }
     match begin_if_effect(ctx, EffectCommandKind::SetModel, command, None).await {
         Err(response) => return response,
@@ -1567,5 +1600,127 @@ mod tests {
             Some("interrupted")
         );
         forget("ec-tracked-idle");
+    }
+
+    #[tokio::test]
+    async fn defer_tracked_model_resumes_from_non_tokio_thread_and_handles_missed_idle_or_abort() {
+        let (fake, ctx) = context("ec-tracked-race");
+        let durable = fake.durable_session_id();
+        let ledger = EffectLedger::for_session(&ctx.session).await;
+
+        // 1. AgentIdle emitted from a non-Tokio OS thread still resumes via the captured runtime handle.
+        fake.streaming
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let deferred = run_set_model(
+            &ctx,
+            &json!({"type":"set_model","scope":"session","provider":"anthropic","modelId":"claude","effectId":"e-non-tokio","settingsRevision":"rev-1","expectedDurableSessionId":durable}),
+        )
+        .await;
+        assert_eq!(deferred["data"]["effect"]["disposition"], "turn_active");
+        fake.streaming
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let ledger_for_thread = Arc::clone(&ledger);
+        std::thread::spawn(move || {
+            ledger_for_thread.observe(&crate::effect_session::EffectSessionEvent::AgentIdle);
+        })
+        .join()
+        .expect("non-tokio idle thread");
+        let settled = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(status) = ledger.status("e-non-tokio", None)
+                    && status.state == EffectState::Done
+                {
+                    return status;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("non-tokio AgentIdle resumed tracked model");
+        assert_eq!(settled.disposition.as_deref(), Some("applied"));
+
+        // 2. Lost-wakeup window: session already became idle before `install_waiting_model`.
+        let cmd_idle = json!({"type":"set_model","scope":"session","provider":"anthropic","modelId":"claude","effectId":"e-lost-idle","settingsRevision":"rev-2","expectedDurableSessionId":durable});
+        let _ = ledger
+            .begin(
+                EffectCommandKind::SetModel,
+                "e-lost-idle",
+                &cmd_idle,
+                ctx.by.clone(),
+                Some(crate::effect_record::ModelRequest {
+                    provider: "anthropic".into(),
+                    model_id: "claude".into(),
+                    settings_revision: "rev-2".into(),
+                }),
+            )
+            .await
+            .expect("begin e-lost-idle");
+        let _ = defer_tracked_model(
+            &ledger,
+            &ctx.session,
+            TrackedModelRequest {
+                id: Value::Null,
+                effect_id: "e-lost-idle".into(),
+                provider: "anthropic".into(),
+                model_id: "claude".into(),
+                expected_durable: durable.clone(),
+                session_id: None,
+            },
+        );
+        let settled_idle = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(status) = ledger.status("e-lost-idle", None)
+                    && status.state == EffectState::Done
+                {
+                    return status;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("already-idle defer settled without a second AgentIdle");
+        assert_eq!(settled_idle.disposition.as_deref(), Some("applied"));
+
+        // 3. Lost-abort window: abort already recorded before `install_waiting_model`.
+        fake.streaming
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *fake.abort_source.lock().unwrap() = Some("user".into());
+        let cmd_abort = json!({"type":"set_model","scope":"session","provider":"anthropic","modelId":"claude","effectId":"e-lost-abort","settingsRevision":"rev-3","expectedDurableSessionId":durable});
+        let _ = ledger
+            .begin(
+                EffectCommandKind::SetModel,
+                "e-lost-abort",
+                &cmd_abort,
+                ctx.by.clone(),
+                Some(crate::effect_record::ModelRequest {
+                    provider: "anthropic".into(),
+                    model_id: "claude".into(),
+                    settings_revision: "rev-3".into(),
+                }),
+            )
+            .await
+            .expect("begin e-lost-abort");
+        let _ = defer_tracked_model(
+            &ledger,
+            &ctx.session,
+            TrackedModelRequest {
+                id: Value::Null,
+                effect_id: "e-lost-abort".into(),
+                provider: "anthropic".into(),
+                model_id: "claude".into(),
+                expected_durable: durable,
+                session_id: None,
+            },
+        );
+        let failed_abort = ledger.status("e-lost-abort", None).expect("abort status");
+        assert_eq!(failed_abort.state, EffectState::Failed);
+        assert_eq!(
+            failed_abort
+                .outcome
+                .as_ref()
+                .and_then(|o| o.reason.as_deref()),
+            Some("interrupted")
+        );
+        forget("ec-tracked-race");
     }
 }

@@ -241,7 +241,7 @@ impl SessionStatusStream {
                     WorktreeSlot {
                         cwd: cwd.clone(),
                         fields: crate::session_worktree::SessionWorktree::default(),
-                        revision: 0,
+                        revision: revision.saturating_sub(1),
                     },
                 );
             }
@@ -287,6 +287,7 @@ impl SessionStatusStream {
             let fields = locations.get(&cwd).cloned().unwrap_or_default();
             if let Some(Some(key)) = plan.slot_keys.get(index)
                 && let Some(slot) = self.worktrees.get_mut(key)
+                && slot.cwd == cwd
                 && slot.revision < plan.revision
             {
                 slot.revision = plan.revision;
@@ -1040,5 +1041,91 @@ mod tests {
         );
         assert!(after.snapshot[0].get("worktree").is_none());
         assert!(after.snapshot[0].get("branch").is_none());
+    }
+
+    #[test]
+    fn finish_observe_worktrees_ignores_stale_completion_after_cwd_change() {
+        let mut stream = SessionStatusStream::default();
+        let old_rows = vec![json!({"sessionId": "s", "cwd": "/old"})];
+        let new_rows = vec![json!({"sessionId": "s", "cwd": "/new"})];
+        let back_rows = vec![json!({"sessionId": "s", "cwd": "/old"})];
+
+        let plan_old = stream.begin_observe_worktrees(&old_rows, true);
+        let plan_new = stream.begin_observe_worktrees(&new_rows, true);
+
+        let old_locations = std::collections::BTreeMap::from([(
+            "/old".to_owned(),
+            crate::session_worktree::SessionWorktree {
+                worktree: Some("/old".to_owned()),
+                branch: Some("old-branch".to_owned()),
+            },
+        )]);
+        let new_locations = std::collections::BTreeMap::from([(
+            "/new".to_owned(),
+            crate::session_worktree::SessionWorktree {
+                worktree: Some("/new".to_owned()),
+                branch: Some("new-branch".to_owned()),
+            },
+        )]);
+
+        // Old cwd observation finishes out of order after the session moved to /new.
+        stream.finish_observe_worktrees(&old_rows, plan_old, &old_locations);
+        let delivery = Sent::default();
+        let new_source = FixedSource {
+            id: "s".to_owned(),
+            cwd: "/new".to_owned(),
+        };
+        let mid = stream.subscribe(
+            &new_source,
+            &delivery,
+            "c-mid",
+            parse_subscription(&json!({})).unwrap(),
+        );
+        assert!(mid.snapshot[0].get("worktree").is_none());
+        assert!(mid.snapshot[0].get("branch").is_none());
+
+        // Finishing /new populates the /new slot.
+        stream.finish_observe_worktrees(&new_rows, plan_new, &new_locations);
+        let settled = stream.subscribe(
+            &new_source,
+            &delivery,
+            "c-new",
+            parse_subscription(&json!({})).unwrap(),
+        );
+        assert_eq!(settled.snapshot[0]["worktree"], "/new");
+        assert_eq!(settled.snapshot[0]["branch"], "new-branch");
+
+        // A-B-A: moving back to /old while an earlier /old observation arrives late must not
+        // commit the stale observation over the newer plan.
+        let plan_old_early = stream.begin_observe_worktrees(&back_rows, true);
+        let _plan_mid = stream.begin_observe_worktrees(&new_rows, true);
+        let plan_old_latest = stream.begin_observe_worktrees(&back_rows, true);
+        let stale_old_locations = std::collections::BTreeMap::from([(
+            "/old".to_owned(),
+            crate::session_worktree::SessionWorktree {
+                worktree: Some("/old".to_owned()),
+                branch: Some("stale-branch".to_owned()),
+            },
+        )]);
+        stream.finish_observe_worktrees(&back_rows, plan_old_early, &stale_old_locations);
+        let old_source = FixedSource {
+            id: "s".to_owned(),
+            cwd: "/old".to_owned(),
+        };
+        let before_latest = stream.subscribe(
+            &old_source,
+            &delivery,
+            "c-aba-1",
+            parse_subscription(&json!({})).unwrap(),
+        );
+        assert!(before_latest.snapshot[0].get("branch").is_none());
+        stream.finish_observe_worktrees(&back_rows, plan_old_latest, &old_locations);
+        let after_latest = stream.subscribe(
+            &old_source,
+            &delivery,
+            "c-aba-2",
+            parse_subscription(&json!({})).unwrap(),
+        );
+        assert_eq!(after_latest.snapshot[0]["branch"], "old-branch");
     }
 }

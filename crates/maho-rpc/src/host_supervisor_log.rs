@@ -135,7 +135,10 @@ pub fn install_supervised_host_log_prefix_with(env: &std::collections::HashMap<S
     else {
         return;
     };
-    if env.get(HOST_DAEMON_DIR_ENV).is_some() {
+    if env
+        .get(HOST_DAEMON_DIR_ENV)
+        .is_some_and(|dir| !dir.trim().is_empty())
+    {
         install_host_log_prefix(&instance_id, std::process::id());
     }
 }
@@ -392,6 +395,14 @@ mod tests {
                     (instance_env, ""),
                     (daemon_env, "/tmp/rpc-host-daemon/endpoint"),
                 ],
+            ),
+            (
+                "empty daemon dir",
+                vec![(instance_env, "abcdef1234567890"), (daemon_env, "")],
+            ),
+            (
+                "blank daemon dir",
+                vec![(instance_env, "abcdef1234567890"), (daemon_env, "   ")],
             ),
         ];
 

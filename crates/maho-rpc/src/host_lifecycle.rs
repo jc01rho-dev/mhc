@@ -1405,7 +1405,6 @@ fn write_child_pid_record(
 fn internal_key_pipe(
     key: &[u8; 32],
 ) -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
-    use std::os::fd::AsRawFd;
     #[cfg(not(target_vendor = "apple"))]
     let (read_end, write_end) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
     #[cfg(target_vendor = "apple")]
@@ -1415,12 +1414,11 @@ fn internal_key_pipe(
         rustix::io::fcntl_setfd(&write_end, rustix::io::FdFlags::CLOEXEC)?;
         (read_end, write_end)
     };
-    // Never hand out a stdio descriptor (0..=2) when a caller closed stdio before spawning.
-    let read_end = if read_end.as_raw_fd() < 3 {
-        rustix::io::fcntl_dupfd_cloexec(&read_end, 3)?
-    } else {
-        read_end
-    };
+    // Place the inherited read end strictly above every fixed inherited slot (stdio 0..=2,
+    // HOST_CHILD_WATCH_FD 3, and MCP_PRESENTER_BOOTSTRAP_FD 4 which the presenter `/bin/sh`
+    // wrapper rebinds at `exec` time). Mirrors `OwnerPipe::new`.
+    let read_end =
+        rustix::io::fcntl_dupfd_cloexec(&read_end, crate::internal_bootstrap::INTERNAL_KEY_MIN_FD)?;
     // A write failure is the child's to report (internal_key_unavailable); it must not crash the supervisor.
     if let Ok(writer) = write_end.try_clone() {
         let _ = std::io::Write::write_all(&mut std::fs::File::from(writer), key);
@@ -1970,8 +1968,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_internal_key_pipe_hands_the_child_an_inheritable_read_end_holding_the_key() {
+        use std::os::fd::AsRawFd;
         let key = [9u8; 32];
         let (read_end, write_end) = internal_key_pipe(&key).unwrap();
+        assert!(
+            read_end.as_raw_fd() >= crate::internal_bootstrap::INTERNAL_KEY_MIN_FD,
+            "key pipe fd {} must sit above stdio (0..=2), child watch (3), and presenter (4)",
+            read_end.as_raw_fd()
+        );
         assert!(
             !rustix::io::fcntl_getfd(&read_end)
                 .unwrap()

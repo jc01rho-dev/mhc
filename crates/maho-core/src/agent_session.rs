@@ -15626,14 +15626,17 @@ impl AgentSession {
                     "{} needs {} fewer tokens than this conversation holds. It is compacted on your next message, and the switch applies after that.",
                     model.id, budget.shortfall_tokens
                 );
-                self.state().pending_model_switch = Some(PendingModelSwitch {
-                    model: model.clone(),
-                    budget: budget.clone(),
-                    persist_default: true,
-                    notice: notice.clone(),
-                    switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
-                    effect_id: None,
-                });
+                self.replace_pending_model_switch(
+                    Some(PendingModelSwitch {
+                        model: model.clone(),
+                        budget: budget.clone(),
+                        persist_default: true,
+                        notice: notice.clone(),
+                        switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                        effect_id: None,
+                    }),
+                    None,
+                );
                 self.emit(AgentSessionEvent::ModelChangePending {
                     model,
                     budget,
@@ -15900,14 +15903,17 @@ impl AgentSession {
             },
         )?;
         if after.live_context_tokens == live {
-            self.state().pending_model_switch = Some(PendingModelSwitch {
-                model,
-                budget,
-                persist_default: false,
-                notice: "Resume compaction required before the first provider request".into(),
-                switch_token_scale: 1.0,
-                effect_id: None,
-            });
+            self.replace_pending_model_switch(
+                Some(PendingModelSwitch {
+                    model,
+                    budget,
+                    persist_default: false,
+                    notice: "Resume compaction required before the first provider request".into(),
+                    switch_token_scale: 1.0,
+                    effect_id: None,
+                }),
+                None,
+            );
         }
         Ok(())
     }

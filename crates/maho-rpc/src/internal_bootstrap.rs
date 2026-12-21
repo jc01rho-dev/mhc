@@ -17,6 +17,10 @@ use std::sync::OnceLock;
 
 pub const INTERNAL_KEY_FD_ENV: &str = "SENPI_RPC_INTERNAL_KEY_FD";
 pub const INTERNAL_KEY_DEADLINE_MS: u64 = 2000;
+/// Lowest descriptor allowed for the inherited internal key pipe: strictly above stdio (`0..=2`),
+/// `HOST_CHILD_WATCH_FD` (`3`), and `MCP_PRESENTER_BOOTSTRAP_FD` (`4`, which the presenter
+/// `/bin/sh` wrapper rebinds at `exec` time).
+pub const INTERNAL_KEY_MIN_FD: i32 = crate::mcp_presenter_bootstrap::MCP_PRESENTER_BOOTSTRAP_FD + 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InternalHostBootstrap {
@@ -106,11 +110,12 @@ fn bootstrap(
     };
     // senpi#8515: this process's first stderr lines are written here, into its generation's shared log.
     install_supervised_host_log_prefix_with(env);
-    // The descriptor the supervisor named: an inherited non-stdio fd, never 0, 1 or 2.
+    // The descriptor the supervisor named: an inherited fd strictly above stdio (0..=2),
+    // HOST_CHILD_WATCH_FD (3), and MCP_PRESENTER_BOOTSTRAP_FD (4).
     let fd = (!named.is_empty() && named.bytes().all(|byte| byte.is_ascii_digit()))
         .then(|| named.parse::<i32>().ok())
         .flatten()
-        .filter(|fd| *fd >= 3)
+        .filter(|fd| *fd >= INTERNAL_KEY_MIN_FD)
         .ok_or_else(|| {
             InternalBootstrapError("internal_key_unavailable: invalid key descriptor".into())
         })?;
@@ -151,9 +156,10 @@ fn bootstrap(
 #[allow(unsafe_code)]
 fn adopt_key_descriptor(fd: i32) -> std::os::fd::OwnedFd {
     use std::os::fd::FromRawFd;
-    // SAFETY: the supervisor hands this process the read end of its key pipe at `fd` (3 or above) and nothing else in
-    // the process knows that number; the bootstrap runs before anything can open, close or inherit it, and the
-    // returned owner is the only one that ever closes it.
+    // SAFETY: the supervisor hands this process the read end of its key pipe at `fd`
+    // (`INTERNAL_KEY_MIN_FD` or above, clear of stdio and fixed bootstrap slots) and nothing else
+    // in the process knows that number; the bootstrap runs before anything can open, close or
+    // inherit it, and the returned owner is the only one that ever closes it.
     unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }
 }
 
@@ -194,7 +200,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_invalid_key_descriptor_is_rejected() {
-        for named in ["", "0", "2", "-1", "+5", "five"] {
+        for named in ["", "0", "2", "3", "4", "-1", "+5", "five"] {
             let env = HashMap::from([(INTERNAL_KEY_FD_ENV.to_owned(), named.to_owned())]);
             assert_eq!(
                 bootstrap(&env),
@@ -211,18 +217,29 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_key_is_read_from_the_named_descriptor_and_stdin_is_left_alone() {
-        use std::os::fd::IntoRawFd;
+        use std::os::fd::{AsRawFd, IntoRawFd};
         let (read_end, write_end) = rustix::pipe::pipe().unwrap();
+        let read_end = if read_end.as_raw_fd() < INTERNAL_KEY_MIN_FD {
+            rustix::io::fcntl_dupfd_cloexec(&read_end, INTERNAL_KEY_MIN_FD).unwrap()
+        } else {
+            read_end
+        };
         let key = [7u8; 32];
         std::io::Write::write_all(&mut std::fs::File::from(write_end), &key).unwrap();
         let stdin = std::fs::read_link("/proc/self/fd/0").ok();
         let raw_fd = read_end.into_raw_fd();
+        let before = std::fs::read_link(format!("/proc/self/fd/{raw_fd}")).ok();
+        assert!(
+            before.is_some(),
+            "key descriptor {raw_fd} must exist before bootstrap"
+        );
         let env = HashMap::from([(INTERNAL_KEY_FD_ENV.to_owned(), raw_fd.to_string())]);
         let bootstrapped = bootstrap(&env).unwrap().expect("a keyed host bootstraps");
         assert_eq!(bootstrapped.key, key);
         assert_eq!(std::fs::read_link("/proc/self/fd/0").ok(), stdin);
-        assert!(
-            std::fs::metadata(format!("/proc/self/fd/{raw_fd}")).is_err(),
+        assert_ne!(
+            std::fs::read_link(format!("/proc/self/fd/{raw_fd}")).ok(),
+            before,
             "key descriptor {raw_fd} must be closed after bootstrap"
         );
         if let Some(lifetime_fd) = bootstrapped.lifetime_fd {

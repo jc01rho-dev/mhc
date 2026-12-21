@@ -1889,8 +1889,8 @@ async fn handle_session_command_with_sink(
             })
         }),
         RpcCommandBody::GetAvailableModels=>{let models=session.model_registry().get_available().into_iter().map(|model|{let mut value=serde_json::json!(model);value["supportedThinkingLevels"]=serde_json::json!(maho_core::thinking_levels::get_supported_thinking_levels(&model));value}).collect::<Vec<_>>();("get_available_models",Ok(Some(serde_json::json!({"models":models}))))},
-        RpcCommandBody::SetModel{provider,model_id,effect_id,settings_revision,expected_durable_session_id,..}=>{
-            if effect_id.is_some()||settings_revision.is_some()||expected_durable_session_id.is_some(){
+        RpcCommandBody::SetModel{provider,model_id,scope,effect_id,settings_revision,expected_durable_session_id}=>{
+            if effect_id.is_some()||settings_revision.is_some()||expected_durable_session_id.is_some()||scope.as_ref().is_some_and(|value|!value.is_string()){
                 let value=serde_json::to_value(command).unwrap_or(serde_json::Value::Null);
                 let ctx=effect_context(session,command.session_id.clone());
                 let answer=crate::effect_commands::run_set_model(&ctx,&value).await;
@@ -7196,6 +7196,36 @@ mod connection_events_tests {
             bad["errorCode"],
             crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT
         );
+        for bad_cmd in [
+            serde_json::json!({
+                "id":"m1b",
+                "type":"set_model",
+                "scope":"session",
+                "provider":"faux",
+                "modelId":"faux-2",
+                "effectId":123,
+                "settingsRevision":"rev-1",
+                "expectedDurableSessionId":durable,
+            }),
+            serde_json::json!({
+                "id":"m1c",
+                "type":"set_model",
+                "scope":123,
+                "provider":"faux",
+                "modelId":"faux-2",
+                "effectId":"eff-1c",
+                "settingsRevision":"rev-1",
+                "expectedDurableSessionId":durable,
+            }),
+        ] {
+            let refused = answer(&rpc, bad_cmd).await;
+            assert_eq!(refused["success"], false, "{refused}");
+            assert_eq!(
+                refused["errorCode"],
+                crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT,
+                "{refused}"
+            );
+        }
 
         let ok = answer(
             &rpc,
