@@ -20,6 +20,7 @@ struct WrapState {
     text: String,
     width: usize,
     wrapped: Vec<String>,
+    padded: Vec<String>,
     /// Where the last source line starts; 0 when there is one line or the prefix holds ANSI codes.
     last_line_start: usize,
     /// Wrapped rows the source lines before the last one produced.
@@ -104,21 +105,24 @@ impl Component for Text {
             }
             Some((
                 previous.wrapped[..previous.rows_before].to_vec(),
+                previous.padded[..previous.rows_before].to_vec(),
                 self.text[start..].replace('\t', "   "),
             ))
         });
-        let wrapped_lines = match reused {
-            Some((mut prefix, rest)) => {
+        let (wrapped_lines, mut content_lines) = match reused {
+            Some((mut prefix, padded, rest)) => {
                 prefix.extend(wrap_text_with_ansi(&rest, content_width));
-                prefix
+                (prefix, padded)
             }
-            None => wrap_text_with_ansi(&normalized_text, content_width),
+            None => (
+                wrap_text_with_ansi(&normalized_text, content_width),
+                Vec::new(),
+            ),
         };
 
         let left_margin = " ".repeat(padding_x);
         let right_margin = " ".repeat(padding_x);
-        let mut content_lines = Vec::with_capacity(wrapped_lines.len());
-        for line in &wrapped_lines {
+        for line in wrapped_lines.iter().skip(content_lines.len()) {
             let line_with_margins = format!("{left_margin}{line}{right_margin}");
             let rendered = match &self.custom_bg_fn {
                 Some(bg_fn) => apply_background_to_line(&line_with_margins, width, bg_fn.as_ref()),
@@ -143,7 +147,7 @@ impl Component for Text {
 
         let mut result = Vec::with_capacity(empty_lines.len() * 2 + content_lines.len());
         result.extend(empty_lines.iter().cloned());
-        result.extend(content_lines);
+        result.extend(content_lines.iter().cloned());
         result.extend(empty_lines);
 
         self.cached_text = Some(self.text.clone());
@@ -159,6 +163,7 @@ impl Component for Text {
                     text: self.text.clone(),
                     width,
                     wrapped: wrapped_lines.clone(),
+                    padded: content_lines,
                     last_line_start,
                     rows_before: wrap_text_with_ansi(&prefix.replace('\t', "   "), content_width)
                         .len(),
@@ -176,6 +181,31 @@ impl Component for Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn growing_text_reuses_unchanged_padded_rows() {
+        use std::{cell::Cell, rc::Rc};
+
+        let calls = Rc::new(Cell::new(0));
+        let count = Rc::clone(&calls);
+        let background: BackgroundFn = Rc::new(move |line| {
+            count.set(count.get() + 1);
+            line.to_owned()
+        });
+        let mut text = Text::with_padding("first\nsecond\nthird", 0, 0);
+        text.set_custom_bg_fn(Some(Rc::clone(&background)));
+        text.render(40);
+        calls.set(0);
+        text.set_text("first\nsecond\nthird updated");
+        let reused = text.render(40);
+        let reused_calls = calls.get();
+
+        calls.set(0);
+        let mut fresh = Text::with_padding("first\nsecond\nthird updated", 0, 0);
+        fresh.set_custom_bg_fn(Some(background));
+        assert_eq!(reused, fresh.render(40));
+        assert!(reused_calls < calls.get());
+    }
 
     #[test]
     fn growing_text_after_crlf_matches_a_fresh_render() {
