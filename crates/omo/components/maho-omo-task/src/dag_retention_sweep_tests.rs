@@ -9,6 +9,9 @@ use super::{
 #[derive(Default)]
 struct Log(Mutex<Vec<String>>);
 
+type SweepHook = Arc<dyn Fn() + Send + Sync>;
+type RecordedSweeps = Arc<Mutex<Vec<SweepHook>>>;
+
 impl DagRetentionSweepLogger for Log {
     fn info(&self, message: &str) {
         self.0
@@ -216,7 +219,7 @@ fn given_a_long_lived_runtime_when_the_repeat_fires_then_later_history_is_reclai
     };
     seed("expired-now");
     let logger = Arc::new(Log::default());
-    let sweeps: Arc<Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(Mutex::new(Vec::new()));
+    let sweeps: RecordedSweeps = Arc::new(Mutex::new(Vec::new()));
     let cancelled = Arc::new(AtomicBool::new(false));
     let captured = Arc::clone(&sweeps);
     let cancel_flag = Arc::clone(&cancelled);
