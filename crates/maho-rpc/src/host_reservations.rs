@@ -44,17 +44,23 @@ pub fn read_process_start_time(pid: u32) -> Option<String> {
         .nth(19)
         .map(str::to_owned)
 }
-/// darwin start identity from libproc `proc_bsdinfo` (arg 1 = zombies too), read in process: the
-/// pinned source spawns `ps -o lstart=`, which is the probe-child shape #1507 removed elsewhere.
+/// darwin start identity (senpi#8593): `proc_pidinfo` for this process and the shared
+/// `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID, pid)` reader for other PIDs. Seatbelt permits
+/// `proc_pidinfo` on self but can deny it on a child after `exec`; both format `<sec>.<usec>`
+/// from the kernel's `p_start` `timeval`, so self and parent reads match identically.
 #[cfg(target_os = "macos")]
 pub fn read_process_start_time(pid: u32) -> Option<String> {
-    let info =
-        libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(i32::try_from(pid).ok()?, 1)
-            .ok()?;
-    Some(format!(
-        "{}.{:06}",
-        info.pbi_start_tvsec, info.pbi_start_tvusec
-    ))
+    if pid == std::process::id() {
+        let info =
+            libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(i32::try_from(pid).ok()?, 1)
+                .ok()?;
+        return Some(format!(
+            "{}.{:06}",
+            info.pbi_start_tvsec, info.pbi_start_tvusec
+        ));
+    }
+    maho_tools::kernel_process_identity::read_darwin_kinfo_proc(pid)
+        .map(maho_tools::kernel_process_identity::DarwinKinfoRecord::libproc_start_string)
 }
 #[cfg(not(unix))]
 pub fn read_process_start_time(pid: u32) -> Option<String> {
@@ -139,12 +145,16 @@ fn process_is_zombie(pid: u32) -> bool {
 }
 #[cfg(target_os = "macos")]
 fn process_is_zombie(pid: u32) -> bool {
-    /// `SZOMB` from `<sys/proc.h>`.
-    const SZOMB: u32 = 5;
-    i32::try_from(pid)
-        .ok()
-        .and_then(|pid| libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 1).ok())
-        .is_some_and(|info| info.pbi_status == SZOMB)
+    if pid == std::process::id() {
+        /// `SZOMB` from `<sys/proc.h>`.
+        const SZOMB: u32 = 5;
+        return i32::try_from(pid)
+            .ok()
+            .and_then(|pid| libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 1).ok())
+            .is_some_and(|info| info.pbi_status == SZOMB);
+    }
+    maho_tools::kernel_process_identity::read_darwin_kinfo_proc(pid)
+        .is_some_and(|record| record.zombie)
 }
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn process_is_zombie(_pid: u32) -> bool {
@@ -827,5 +837,16 @@ mod tests {
                 .trim()
                 .is_empty()
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_self_proc_pidinfo_and_sysctl_kinfo_report_identical_start_time() {
+        let pid = std::process::id();
+        let via_libproc = read_process_start_time(pid).expect("self libproc start");
+        let via_sysctl = maho_tools::kernel_process_identity::read_darwin_kinfo_proc(pid)
+            .expect("self sysctl kinfo_proc")
+            .libproc_start_string();
+        assert_eq!(via_libproc, via_sysctl);
     }
 }

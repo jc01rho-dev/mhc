@@ -112,6 +112,22 @@ fn split_nul(output: &[u8]) -> Vec<String> {
         .collect()
 }
 
+fn escape_rg_glob(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '[' | ']' | '*' | '?' | '{' | '}' | '!' => {
+                escaped.push('[');
+                escaped.push(ch);
+                escaped.push(']');
+            }
+            '\\' => escaped.push('/'),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn enumerate_candidates(
     roots: &[Arc<Root>],
@@ -120,6 +136,8 @@ pub async fn enumerate_candidates(
     result: &mut GrepEngineResult,
     deadline: Instant,
     signal: &AbortSignal,
+    excluded_directories: &[PathBuf],
+    hides: impl Fn(&Path, &std::fs::Metadata) -> std::io::Result<bool>,
 ) -> Result<Vec<Candidate>, GrepEngineError> {
     let mut candidates: BTreeMap<PathBuf, Candidate> = BTreeMap::new();
     for root in roots {
@@ -145,6 +163,16 @@ pub async fn enumerate_candidates(
             args.extend(order);
             args.extend(walk.iter().cloned());
             args.extend(prune);
+            // Keep rg from walking into any protected identity directory beneath this root (senpi#7528).
+            for dir in excluded_directories {
+                if let Ok(rel) = dir.strip_prefix(&root.path)
+                    && !rel.as_os_str().is_empty()
+                {
+                    let escaped = escape_rg_glob(&rel.to_string_lossy());
+                    args.extend(["-g".into(), format!("!{escaped}")]);
+                    args.extend(["-g".into(), format!("!{escaped}/**")]);
+                }
+            }
             args.extend(["--".into(), root.path.to_string_lossy().into_owned()]);
             split_nul(&run(&args, &root.cwd, None, deadline, signal).await?)
         };
@@ -167,6 +195,10 @@ pub async fn enumerate_candidates(
                     return Err(io_error(error));
                 }
             };
+            // Drop protected identity files and their hard-link aliases before rg ever reads them (senpi#7528).
+            if hides(&canonical, &metadata).map_err(io_error)? {
+                continue;
+            }
             let inner = relative_path(&absolute, &root.path);
             let alias = if inner.is_empty() {
                 root.alias.clone()
@@ -291,6 +323,9 @@ mod tests {
         let roots = resolve_roots(&request, &mut result)
             .await
             .expect("resolve roots");
+        let guard = crate::grep::roots::IdentityGuard::load()
+            .await
+            .expect("load identity guard");
         let ordered = enumerate_candidates(
             &roots,
             Path::new(&cwd),
@@ -298,6 +333,8 @@ mod tests {
             &mut result,
             Instant::now() + Duration::from_secs(30),
             &AbortSignal::default(),
+            &guard.dirs,
+            |canonical, metadata| guard.hides(canonical, metadata),
         )
         .await
         .expect("enumerate");

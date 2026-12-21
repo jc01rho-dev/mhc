@@ -7,7 +7,7 @@ pub fn project_lsp_config_paths(cwd: &Path) -> Vec<PathBuf> {
         .collect()
 }
 fn first_existing_or_branded(home: &Path, file: &str, exists: impl Fn(&Path) -> bool) -> PathBuf {
-    let branded = home.join(".omo").join(file);
+    let branded = omo_home_from_env(home, std::env::var("OMO_HOME").ok().as_deref()).join(file);
     if exists(&branded) {
         return branded;
     }
@@ -19,6 +19,25 @@ pub fn user_lsp_config_path(home: &Path, exists: impl Fn(&Path) -> bool) -> Path
 }
 pub fn lsp_install_decisions_path(home: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
     first_existing_or_branded(home, "lsp-install-decisions.json", exists)
+}
+
+fn omo_home_from_env(home: &std::path::Path, configured: Option<&str>) -> std::path::PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return home.join(".omo");
+    };
+    let absolute = std::path::absolute(std::path::Path::new(raw))
+        .unwrap_or_else(|_| std::path::PathBuf::from(raw));
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 #[cfg(test)]

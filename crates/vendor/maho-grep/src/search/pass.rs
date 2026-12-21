@@ -1,6 +1,7 @@
-use super::read::{search_one, FileResult};
+use super::read::{FileResult, search_one};
 use super::sink::in_context;
 use crate::cancel::CancelToken;
+use crate::identity::Identities;
 use crate::matcher;
 use crate::walk::{self, Candidate};
 use crate::{GrepError, GrepFileCount, GrepMode, GrepOptions, GrepResult, GrepWarning};
@@ -83,18 +84,45 @@ pub fn search(options: &GrepOptions, cancel: &CancelToken) -> Result<GrepResult,
     search_guarded(options, cancel, &[], &[])
 }
 
+/// [`search`] that never walks into `excluded_directories` and never reads one of `identities` (senpi#7528).
 pub fn search_guarded(
     options: &GrepOptions,
     cancel: &CancelToken,
     identities: &[String],
     excluded_directories: &[String],
 ) -> Result<GrepResult, GrepError> {
+    search_with_identity_policy(options, cancel, identities, excluded_directories, false)
+}
+
+/// Search a parent tree while omitting identity files discovered beneath it.
+pub fn search_filtered(
+    options: &GrepOptions,
+    cancel: &CancelToken,
+    identities: &[String],
+    excluded_directories: &[String],
+) -> Result<GrepResult, GrepError> {
+    search_with_identity_policy(options, cancel, identities, excluded_directories, true)
+}
+
+fn search_with_identity_policy(
+    options: &GrepOptions,
+    cancel: &CancelToken,
+    identities: &[String],
+    excluded_directories: &[String],
+    skip_identities: bool,
+) -> Result<GrepResult, GrepError> {
     let start = Instant::now();
     if cancel.is_aborted() {
         return Err(GrepError::Aborted);
     }
     let regex = matcher::compile(options)?;
-    let candidates = walk::collect(options, cancel, excluded_directories)?;
+    let identities = Identities::new(identities);
+    let mut candidates = walk::collect(options, cancel, excluded_directories)?;
+    if skip_identities {
+        candidates
+            .files
+            .retain(|candidate| !identities.is_identity(&candidate.path));
+    }
     let mut result = GrepResult::empty(options);
     result.missing_paths = candidates.missing;
     result.warnings = candidates.warnings;
@@ -116,7 +144,7 @@ pub fn search_guarded(
     'chunks: for chunk in remaining.chunks(chunk_size) {
         let files: Vec<_> = chunk
             .par_iter()
-            .map(|candidate| search_one(candidate, options, &regex, cancel, identities))
+            .map(|candidate| search_one(candidate, options, &regex, cancel, &identities))
             .collect();
         let mut committed = 0u32;
         for (candidate, file) in chunk.iter().zip(files) {

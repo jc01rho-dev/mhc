@@ -115,6 +115,7 @@ fn run_batch(
         signal: None,
         ctx: &context,
         run_in_background: true,
+        promote: true,
         start_item,
         skill_summary_for,
         options: ForegroundWaitOptions::default(),

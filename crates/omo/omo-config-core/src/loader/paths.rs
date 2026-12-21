@@ -43,8 +43,21 @@ pub fn resolve_home_dir(env: &OmoConfigEnv) -> String {
     }
 }
 
+/// The omo home in this crate's posix form: `OMO_HOME` when set (omo#17049), else `<home>/.omo`. A
+/// local twin of `omo_home_dir` (maho-core): this core package keeps no workspace dependencies.
+pub fn resolve_omo_home_dir(env: &OmoConfigEnv) -> String {
+    let Some(configured) = env
+        .get("OMO_HOME")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    else {
+        return posix_join(&[resolve_home_dir(env).as_str(), ".omo"]);
+    };
+    to_posix_path(&posix_resolve(&[configured]))
+}
+
 pub fn resolve_user_omo_config_directory(env: &OmoConfigEnv) -> String {
-    posix_join(&[resolve_home_dir(env).as_str(), ".omo"])
+    resolve_omo_home_dir(env)
 }
 
 pub fn resolve_user_omo_config_path(env: &OmoConfigEnv) -> String {
@@ -184,4 +197,20 @@ pub fn resolve_omo_config_paths(
             }),
     );
     candidates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omo_home_overrides_user_config_directory() {
+        let mut env = OmoConfigEnv::new();
+        env.insert("HOME".to_owned(), "/home/u".to_owned());
+        assert_eq!(resolve_user_omo_config_directory(&env), "/home/u/.omo");
+        env.insert("OMO_HOME".to_owned(), "/app/omo".to_owned());
+        assert_eq!(resolve_user_omo_config_directory(&env), "/app/omo");
+        env.insert("OMO_HOME".to_owned(), "   ".to_owned());
+        assert_eq!(resolve_user_omo_config_directory(&env), "/home/u/.omo");
+    }
 }

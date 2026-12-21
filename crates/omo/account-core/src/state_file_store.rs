@@ -59,7 +59,7 @@ impl std::error::Error for StateFileRefused {}
 
 #[must_use]
 pub fn state_file_directory(home: &str) -> PathBuf {
-    Path::new(home).join(".omo").join(ACCOUNT_STATE_DIR)
+    crate::account_home::omo_home_in(home).join(ACCOUNT_STATE_DIR)
 }
 
 #[must_use]

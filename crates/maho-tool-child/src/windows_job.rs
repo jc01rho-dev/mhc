@@ -1,11 +1,14 @@
 //! The Windows containment handle for one tool child generation (senpi#3566, plan todo 4): a Job Object the server
 //! creates and keeps, so the child's process tree can be terminated even after the child itself is gone.
 //!
-//! The job is created with `KILL_ON_JOB_CLOSE | BREAKAWAY_OK`: closing the server's handle ends every member, and a
-//! launch that explicitly asked to be detached can leave the job with `CREATE_BREAKAWAY_FROM_JOB`. Membership evidence
-//! is creation-time (`command_started`); the process-id listing here only confirms, never refutes. Upstream reaches
-//! kernel32 through `bun:ffi`; here `RealKernel32Job` calls it through `windows-sys` (Windows builds only), and every
-//! other platform has no kernel (`load_kernel32_job` is `None`), exactly as upstream on non-win32.
+//! The job is created with `KILL_ON_JOB_CLOSE | BREAKAWAY_OK | SILENT_BREAKAWAY_OK`: closing the server's handle ends
+//! every member, a launch that explicitly asked to be detached leaves with `CREATE_BREAKAWAY_FROM_JOB`, and every other
+//! process a member starts is outside the job from creation (senpi#4230), so a daemon a CLI starts itself outlives the
+//! job. The members are exactly the processes assigned to it: the tool child and each command it records - by the
+//! server, or (a synchronous command, whose pid arrives only after it ended) by the launch shim, which opens the job by
+//! its per-generation name and assigns the command before it runs. Upstream reaches kernel32 through `bun:ffi`; here
+//! `RealKernel32Job` calls it through `windows-sys` (Windows builds only), and every other platform has no kernel
+//! (`load_kernel32_job` is `None`), exactly as upstream on non-win32.
 //!
 //! senpi `modes/rpc/tool-child/windows-job.ts`. Handles are `usize` (0 is NULL), the Rust stand-in for FFI pointers.
 // SAFETY (module-wide): the only `unsafe` is in `real`, one documented Win32 call per block; see there.
@@ -14,7 +17,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use crate::windows_breakaway::utf16z;
+
 pub const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
+pub const JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: u32 = 0x0000_1000;
 pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
 pub const JOB_OBJECT_BASIC_PROCESS_ID_LIST_CLASS: i32 = 3;
@@ -27,10 +33,41 @@ const PROCESS_ID_LIST_BYTES: usize = 8 + PROCESS_ID_LIST_CAPACITY * 8;
 const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_SET_QUOTA: u32 = 0x0100;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
+const JOB_OBJECT_QUERY: u32 = 0x0004;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const WAIT_OBJECT_0: u32 = 0;
+
+/// A fresh name for one generation's job, in this logon session's namespace (`randomUUID()`).
+pub fn new_windows_job_name() -> String {
+    format!("Local\\senpi-tool-child-{}", uuid::Uuid::new_v4())
+}
+
+/// The outcome of an assignment: proven a member, or confirmed gone. Anything else is an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobAssignment {
+    Assigned,
+    Exited,
+}
+
+impl JobAssignment {
+    /// The upstream outcome string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobAssignment::Assigned => "assigned",
+            JobAssignment::Exited => "exited",
+        }
+    }
+}
 
 /// The kernel32 surface the job needs. Handles are `usize`; 0 is NULL. Buffers are the raw x64 struct bytes.
 pub trait Kernel32Job: Send + Sync {
-    fn create_job_object_w(&self) -> usize;
+    /// `name` is the UTF-16 NUL-terminated job name, or `None` for an unnamed job.
+    fn create_job_object_w(&self, name: Option<&[u8]>) -> usize;
+    fn open_job_object_w(&self, access: u32, inherit: i32, name: &[u8]) -> usize;
+    fn wait_for_single_object(&self, handle: usize, ms: u32) -> u32;
     fn set_information_job_object(
         &self,
         job: usize,
@@ -79,7 +116,9 @@ impl WindowsJobError {
 
 pub fn extended_limit_information() -> Vec<u8> {
     let mut info = vec![0u8; EXTENDED_LIMIT_INFORMATION_BYTES];
-    let flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    let flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
     info[LIMIT_FLAGS_OFFSET..LIMIT_FLAGS_OFFSET + 4].copy_from_slice(&flags.to_le_bytes());
     info
 }
@@ -99,13 +138,28 @@ impl WindowsJob {
         }
     }
 
-    pub fn create(kernel: Arc<dyn Kernel32Job>) -> Result<WindowsJob, WindowsJobError> {
-        let handle = kernel.create_job_object_w();
+    /// A name another process could already hold is refused: the job must be one this server created.
+    pub fn create(
+        kernel: Arc<dyn Kernel32Job>,
+        name: Option<&str>,
+    ) -> Result<WindowsJob, WindowsJobError> {
+        let encoded = name.map(utf16z);
+        let handle = kernel.create_job_object_w(encoded.as_deref());
         if handle == 0 {
             return Err(WindowsJobError::new(
                 "CreateJobObjectW",
                 kernel.get_last_error(),
             ));
+        }
+        if name.is_some() {
+            let error = kernel.get_last_error();
+            if error == ERROR_ALREADY_EXISTS {
+                kernel.close_handle(handle);
+                return Err(WindowsJobError::new(
+                    "CreateJobObjectW",
+                    ERROR_ALREADY_EXISTS,
+                ));
+            }
         }
         let info = extended_limit_information();
         if kernel.set_information_job_object(
@@ -122,33 +176,50 @@ impl WindowsJob {
         Ok(WindowsJob::new(kernel, handle))
     }
 
-    pub fn assign(&self, pid: u32) -> Result<(), WindowsJobError> {
+    /// Opens an existing job by name with just the rights an assignment needs (the launch shim's view of the job).
+    pub fn open(kernel: Arc<dyn Kernel32Job>, name: &str) -> Result<WindowsJob, WindowsJobError> {
+        let handle = kernel.open_job_object_w(
+            JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_QUERY,
+            0,
+            &utf16z(name),
+        );
+        if handle == 0 {
+            return Err(WindowsJobError::new(
+                "OpenJobObjectW",
+                kernel.get_last_error(),
+            ));
+        }
+        Ok(WindowsJob::new(kernel, handle))
+    }
+
+    /// Assigns `pid` and proves it with `IsProcessInJob`. `Exited` only for a confirmed exit: the pid names no process,
+    /// or the process it names has ended. Any other failure throws, since the process may still be running outside
+    /// the job.
+    pub fn assign(&self, pid: u32) -> Result<JobAssignment, WindowsJobError> {
         let process = self.kernel.open_process(
-            PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
             0,
             pid,
         );
         if process == 0 {
-            return Err(WindowsJobError::new(
-                "OpenProcess",
-                self.kernel.get_last_error(),
-            ));
+            let error = self.kernel.get_last_error();
+            if error == ERROR_INVALID_PARAMETER {
+                return Ok(JobAssignment::Exited);
+            }
+            return Err(WindowsJobError::new("OpenProcess", error));
         }
         let result = self.assign_opened(process);
         self.kernel.close_handle(process);
         result
     }
 
-    fn assign_opened(&self, process: usize) -> Result<(), WindowsJobError> {
+    fn assign_opened(&self, process: usize) -> Result<JobAssignment, WindowsJobError> {
         if self
             .kernel
             .assign_process_to_job_object(self.handle, process)
             == 0
         {
-            return Err(WindowsJobError::new(
-                "AssignProcessToJobObject",
-                self.kernel.get_last_error(),
-            ));
+            return self.exited_or(process, "AssignProcessToJobObject");
         }
         let mut in_job = [0u8; 4];
         if self
@@ -157,15 +228,22 @@ impl WindowsJob {
             == 0
             || i32::from_le_bytes(in_job) == 0
         {
-            return Err(WindowsJobError::new(
-                "IsProcessInJob",
-                self.kernel.get_last_error(),
-            ));
+            return self.exited_or(process, "IsProcessInJob");
         }
-        Ok(())
+        Ok(JobAssignment::Assigned)
     }
 
-    /// Confirmation only: a running pid listed here is a member; absence never proves a creation-time member left.
+    /// The process was refused; it is only tolerated when waiting on it proves it has ended. The step's own error is
+    /// read before the wait, which would overwrite it.
+    fn exited_or(&self, process: usize, step: &str) -> Result<JobAssignment, WindowsJobError> {
+        let error = self.kernel.get_last_error();
+        if self.kernel.wait_for_single_object(process, 0) == WAIT_OBJECT_0 {
+            return Ok(JobAssignment::Exited);
+        }
+        Err(WindowsJobError::new(step, error))
+    }
+
+    /// Confirmation only: a running pid listed here is a member; absence never proves an assigned member left.
     pub fn member_pids(&self) -> Vec<u64> {
         let mut list = vec![0u8; PROCESS_ID_LIST_BYTES];
         let length = list.len() as u32;
@@ -243,10 +321,12 @@ mod real {
     use std::ptr;
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, QueryInformationJobObject,
-        SetInformationJobObject, TerminateJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, OpenJobObjectW,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, WaitForSingleObject,
+    };
 
     pub struct RealKernel32Job;
 
@@ -270,10 +350,34 @@ mod real {
         }
     }
 
+    fn wide(bytes: &[u8]) -> Vec<u16> {
+        bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect()
+    }
+
     impl Kernel32Job for RealKernel32Job {
-        fn create_job_object_w(&self) -> usize {
-            // SAFETY: both arguments are documented as optional NULLs; the call has no other preconditions.
-            unsafe { CreateJobObjectW(ptr::null(), ptr::null()) as usize }
+        fn create_job_object_w(&self, name: Option<&[u8]>) -> usize {
+            let name = name.map(wide).unwrap_or_default();
+            let pointer = if name.is_empty() {
+                ptr::null()
+            } else {
+                name.as_ptr()
+            };
+            // SAFETY: both arguments are documented as optional NULLs; `name` is a live NUL-terminated UTF-16 buffer.
+            unsafe { CreateJobObjectW(ptr::null(), pointer) as usize }
+        }
+
+        fn open_job_object_w(&self, access: u32, inherit: i32, name: &[u8]) -> usize {
+            let name = wide(name);
+            // SAFETY: `name` is a live NUL-terminated UTF-16 buffer and `inherit` is not TRUE.
+            unsafe { OpenJobObjectW(access, inherit, name.as_ptr()) as usize }
+        }
+
+        fn wait_for_single_object(&self, value: usize, ms: u32) -> u32 {
+            // SAFETY: `value` is an open handle the caller owns and keeps live across the call.
+            unsafe { WaitForSingleObject(handle(value), ms) }
         }
 
         fn set_information_job_object(
@@ -365,6 +469,19 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    const JOB: usize = 7;
+    const SELF_PROCESS: usize = 99;
+
+    fn utf16_of(bytes: &[u8]) -> String {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+            .trim_end_matches('\0')
+            .to_string()
+    }
+
     /// A recording kernel32; `QueryInformationJobObject` reports pids 101 and 202.
     struct Recorded {
         calls: Mutex<Vec<String>>,
@@ -372,6 +489,11 @@ mod tests {
         set_info_ok: bool,
         in_job: Option<i32>,
         current_in_job: Option<bool>,
+        last_error: u32,
+        wait_result: u32,
+        open_process_ok: bool,
+        assign_ok: bool,
+        open_job_ok: bool,
     }
 
     impl Recorded {
@@ -382,6 +504,11 @@ mod tests {
                 set_info_ok: true,
                 in_job: None,
                 current_in_job: None,
+                last_error: 5,
+                wait_result: 258,
+                open_process_ok: true,
+                assign_ok: true,
+                open_job_ok: true,
             })
         }
         fn push(&self, call: String) {
@@ -392,13 +519,24 @@ mod tests {
         }
     }
 
-    const JOB: usize = 7;
-    const SELF_PROCESS: usize = 99;
-
     impl Kernel32Job for Recorded {
-        fn create_job_object_w(&self) -> usize {
-            self.push("CreateJobObjectW".into());
+        fn create_job_object_w(&self, name: Option<&[u8]>) -> usize {
+            match name {
+                None => self.push("CreateJobObjectW".into()),
+                Some(name) => self.push(format!("CreateJobObjectW:{}", utf16_of(name))),
+            }
             JOB
+        }
+        fn open_job_object_w(&self, access: u32, inherit: i32, name: &[u8]) -> usize {
+            self.push(format!(
+                "OpenJobObjectW:{access}:{inherit}:{}",
+                utf16_of(name)
+            ));
+            if self.open_job_ok { JOB } else { 0 }
+        }
+        fn wait_for_single_object(&self, handle: usize, ms: u32) -> u32 {
+            self.push(format!("Wait:{handle}:{ms}"));
+            self.wait_result
         }
         fn set_information_job_object(
             &self,
@@ -426,11 +564,15 @@ mod tests {
         }
         fn open_process(&self, _access: u32, _inherit: i32, pid: u32) -> usize {
             self.push(format!("OpenProcess:{pid}"));
-            1000 + pid as usize
+            if self.open_process_ok {
+                1000 + pid as usize
+            } else {
+                0
+            }
         }
         fn assign_process_to_job_object(&self, _job: usize, _process: usize) -> i32 {
             self.push("Assign".into());
-            1
+            i32::from(self.assign_ok)
         }
         fn is_process_in_job(&self, process: usize, job: Option<usize>, result: &mut [u8]) -> i32 {
             self.push("IsProcessInJob".into());
@@ -450,7 +592,7 @@ mod tests {
             1
         }
         fn get_last_error(&self) -> u32 {
-            5
+            self.last_error
         }
         fn get_current_process(&self) -> usize {
             SELF_PROCESS
@@ -463,10 +605,13 @@ mod tests {
         Arc::new(kernel)
     }
 
+    // senpi#4230: SILENT_BREAKAWAY_OK lets a daemon a CLI starts itself (plain CreateProcess) leave the job; only the
+    // processes senpi assigns stay members and die with it.
     #[test]
-    fn creates_the_job_with_kill_on_job_close_and_breakaway_ok_in_the_extended_limits() {
+    fn creates_the_job_with_kill_on_job_close_breakaway_ok_and_silent_breakaway_ok_in_the_extended_limits()
+     {
         let kernel = Recorded::new();
-        WindowsJob::create(kernel.clone()).unwrap();
+        WindowsJob::create(kernel.clone(), None).unwrap();
         assert_eq!(
             kernel.calls(),
             vec![
@@ -484,16 +629,17 @@ mod tests {
             info[LIMIT_FLAGS_OFFSET + 2],
             info[LIMIT_FLAGS_OFFSET + 3],
         ]);
-        assert_eq!(flags, 0x2800);
+        assert_eq!(flags, 0x3800);
     }
 
     #[test]
     fn assigns_a_pid_proves_it_with_is_process_in_job_and_closes_the_process_handle() {
         let kernel = Recorded::new();
-        WindowsJob::create(kernel.clone())
+        let outcome = WindowsJob::create(kernel.clone(), None)
             .unwrap()
             .assign(42)
             .unwrap();
+        assert_eq!(outcome, JobAssignment::Assigned);
         assert_eq!(
             kernel.calls()[2..].to_vec(),
             vec!["OpenProcess:42", "Assign", "IsProcessInJob", "Close:1042"]
@@ -501,17 +647,135 @@ mod tests {
     }
 
     #[test]
-    fn fails_the_assignment_when_is_process_in_job_reports_the_process_outside_the_job() {
+    fn fails_the_assignment_when_is_process_in_job_reports_a_live_process_outside_the_job() {
         let kernel = with(|k| k.in_job = Some(0));
-        let result = WindowsJob::create(kernel.clone()).unwrap().assign(42);
-        assert_eq!(result.unwrap_err().step, "IsProcessInJob");
-        assert_eq!(kernel.calls().last().unwrap(), "Close:1042");
+        let error = WindowsJob::create(kernel.clone(), None)
+            .unwrap()
+            .assign(42)
+            .err()
+            .unwrap();
+        assert_eq!(error.step, "IsProcessInJob");
+        assert_eq!(
+            kernel.calls()[kernel.calls().len() - 2..].to_vec(),
+            vec!["Wait:1042:0", "Close:1042"]
+        );
+    }
+
+    // senpi#8555 review: only a confirmed exit is tolerated; a live or unknown process that cannot be assigned throws.
+    #[test]
+    fn reports_a_process_that_is_gone_or_has_exited_as_exited_never_as_assigned() {
+        let gone = with(|k| {
+            k.open_process_ok = false;
+            k.last_error = 87;
+        });
+        assert_eq!(
+            WindowsJob::create(gone.clone(), None)
+                .unwrap()
+                .assign(42)
+                .unwrap(),
+            JobAssignment::Exited
+        );
+        let exited = with(|k| {
+            k.assign_ok = false;
+            k.wait_result = 0;
+        });
+        assert_eq!(
+            WindowsJob::create(exited.clone(), None)
+                .unwrap()
+                .assign(42)
+                .unwrap(),
+            JobAssignment::Exited
+        );
+        assert_eq!(exited.calls().last().unwrap(), "Close:1042");
+    }
+
+    #[test]
+    fn throws_when_a_process_it_cannot_open_is_not_proven_gone() {
+        let kernel = with(|k| {
+            k.open_process_ok = false;
+            k.last_error = 5;
+        });
+        let error = WindowsJob::create(kernel.clone(), None)
+            .unwrap()
+            .assign(42)
+            .err()
+            .unwrap();
+        assert_eq!(error.step, "OpenProcess");
+        assert_eq!(error.win32_error, 5);
+        assert!(
+            error
+                .to_string()
+                .contains("OpenProcess failed (win32 error 5)")
+        );
+    }
+
+    #[test]
+    fn throws_when_assign_process_to_job_object_refuses_a_process_that_is_still_running() {
+        let kernel = with(|k| k.assign_ok = false);
+        let error = WindowsJob::create(kernel.clone(), None)
+            .unwrap()
+            .assign(42)
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("AssignProcessToJobObject failed")
+        );
+    }
+
+    // The launch shim reaches the generation's job by name to assign a synchronous command before it runs.
+    #[test]
+    fn creates_a_named_job_refuses_a_name_that_already_exists_and_opens_one_by_name_for_assignment()
+    {
+        let named = Recorded::new();
+        WindowsJob::create(named.clone(), Some("Local\\senpi-x")).unwrap();
+        assert_eq!(named.calls()[0], "CreateJobObjectW:Local\\senpi-x");
+        let taken = with(|k| k.last_error = 183);
+        let error = WindowsJob::create(taken.clone(), Some("Local\\senpi-x"))
+            .err()
+            .unwrap();
+        assert_eq!(error.step, "CreateJobObjectW");
+        assert_eq!(error.win32_error, 183);
+        assert!(
+            error
+                .to_string()
+                .contains("CreateJobObjectW failed (win32 error 183)")
+        );
+        assert_eq!(taken.calls().last().unwrap(), "Close:7");
+        let opened = Recorded::new();
+        let outcome = WindowsJob::open(opened.clone(), "Local\\senpi-x")
+            .unwrap()
+            .assign(7)
+            .unwrap();
+        assert_eq!(outcome, JobAssignment::Assigned);
+        assert_eq!(opened.calls()[0], "OpenJobObjectW:5:0:Local\\senpi-x");
+        let missing = with(|k| {
+            k.open_job_ok = false;
+            k.last_error = 2;
+        });
+        let error = WindowsJob::open(missing, "Local\\senpi-x").err().unwrap();
+        assert_eq!(error.step, "OpenJobObjectW");
+        assert_eq!(error.win32_error, 2);
+        assert!(
+            error
+                .to_string()
+                .contains("OpenJobObjectW failed (win32 error 2)")
+        );
+    }
+
+    #[test]
+    fn names_a_fresh_job_in_this_logon_sessions_namespace() {
+        let first = new_windows_job_name();
+        let second = new_windows_job_name();
+        assert!(first.starts_with("Local\\senpi-tool-child-"));
+        assert_ne!(first, second);
     }
 
     #[test]
     fn closes_the_job_handle_when_the_limits_cannot_be_set() {
         let kernel = with(|k| k.set_info_ok = false);
-        let error = WindowsJob::create(kernel.clone()).err().unwrap();
+        let error = WindowsJob::create(kernel.clone(), None).err().unwrap();
         assert!(
             error
                 .to_string()
@@ -530,7 +794,7 @@ mod tests {
     #[test]
     fn lists_member_pids_terminates_and_closes_once() {
         let kernel = Recorded::new();
-        let job = WindowsJob::create(kernel.clone()).unwrap();
+        let job = WindowsJob::create(kernel.clone(), None).unwrap();
         assert_eq!(job.member_pids(), vec![101, 202]);
         job.terminate(9);
         job.close();

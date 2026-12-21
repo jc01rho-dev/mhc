@@ -130,6 +130,18 @@ pub(crate) fn collect(
     }
     let types = types.build().map_err(|e| GrepError::UnknownType(e.to_string()))?;
     let cwd = Path::new(&options.cwd);
+    let mut excluded_dirs: Vec<PathBuf> = Vec::new();
+    for dir in excluded_directories {
+        let raw = PathBuf::from(dir);
+        if !excluded_dirs.contains(&raw) {
+            excluded_dirs.push(raw);
+        }
+        if let Ok(canon) = fs::canonicalize(dir) {
+            if !excluded_dirs.contains(&canon) {
+                excluded_dirs.push(canon);
+            }
+        }
+    }
     let mut result = Candidates::default();
     let mut roots = HashMap::new();
     let mut existing = 0;
@@ -139,7 +151,7 @@ pub(crate) fn collect(
             .and_then(|metadata| fs::canonicalize(root).map(|canonical| (metadata, canonical)))
         {
             Ok((metadata, canonical)) => {
-                if excluded_directories.iter().any(|p| canonical.starts_with(p)) {
+                if excluded_dirs.iter().any(|dir| canonical.starts_with(dir)) {
                     return Err(GrepError::EngineUnavailable(format!(
                         "IDENTITY_FILE_REFUSED {}",
                         canonical.display()
@@ -174,20 +186,17 @@ pub(crate) fn collect(
             "line selectors require one file and an inclusive 1-based range".into(),
         ));
     }
-    let excluded: Vec<PathBuf> = roots
-        .iter()
-        .flat_map(|(alias, canonical)| {
-            excluded_directories.iter().filter_map(move |dir| {
-                Path::new(dir)
-                    .strip_prefix(canonical)
-                    .ok()
-                    .map(|suffix| alias.join(suffix))
-            })
-        })
-        .collect();
     let files = Mutex::new(Vec::new());
     let warnings = Mutex::new(Vec::new());
     let gitignore = options.gitignore.unwrap_or(true);
+    let excluded: Vec<PathBuf> = roots
+        .iter()
+        .flat_map(|(alias, canonical)| {
+            excluded_dirs
+                .iter()
+                .filter_map(move |dir| dir.strip_prefix(canonical).ok().map(|suffix| alias.join(suffix)))
+        })
+        .collect();
     let mut builder = WalkBuilder::from_iter(roots.keys());
     builder
         .threads(std::thread::available_parallelism().map_or(1, |n| n.get()))
@@ -199,6 +208,8 @@ pub(crate) fn collect(
         .require_git(false)
         .follow_links(false)
         .types(types.clone())
+        // filter_entry is evaluated before a child is scheduled. A visitor-only
+        // filter is too late: the walker has already loaded that directory's rules.
         .filter_entry(move |entry| {
             !in_git(entry.path()) && !excluded.iter().any(|dir| entry.path().starts_with(dir))
         });

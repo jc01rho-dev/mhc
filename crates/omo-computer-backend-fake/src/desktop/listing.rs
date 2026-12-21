@@ -39,6 +39,7 @@ impl FakeBackend {
             focused: window.focused,
             is_on_screen: true,
             space: None,
+            placement: window.placement,
             minimized: false,
             elevated: window.elevated.unwrap_or(false),
             z: u32::try_from(z).unwrap_or(u32::MAX),

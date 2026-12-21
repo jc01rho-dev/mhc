@@ -1,8 +1,9 @@
-//! Starting a command outside the tool child's Job Object (senpi#3566, plan todo 4): the only way an explicit
-//! `detached: true` launch on Windows can outlive the child. `CreateProcessW` with `CREATE_BREAKAWAY_FROM_JOB`
-//! (allowed because the job sets `JOB_OBJECT_LIMIT_BREAKAWAY_OK`); the command inherits the caller's standard handles
-//! and an explicit environment block with every internal variable removed. Struct layouts are the x64 ones
-//! (`STARTUPINFOW` 104 bytes, `PROCESS_INFORMATION` 24 bytes).
+//! Starting a command for the Windows launch shim (senpi#3566, plan todo 4). `start_breakaway`: outside the tool
+//! child's Job Object, the only way an explicit `detached: true` launch can outlive the child - `CreateProcessW` with
+//! `CREATE_BREAKAWAY_FROM_JOB` (allowed because the job sets `JOB_OBJECT_LIMIT_BREAKAWAY_OK`). `start_in_jobs`:
+//! suspended, assigned to each job, and only then resumed, so a synchronous command is a member before it runs
+//! (senpi#4230). The command inherits the caller's standard handles and an explicit environment block with every
+//! internal variable removed. Struct layouts are the x64 ones (`STARTUPINFOW` 104 bytes, `PROCESS_INFORMATION` 24 bytes).
 //!
 //! senpi `modes/rpc/tool-child/windows-breakaway.ts`. Upstream reaches kernel32 through `bun:ffi`; here the real
 //! `Kernel32Process` calls it through `windows-sys` (Windows builds only) and other platforms have none.
@@ -14,9 +15,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::launch_env_names::without_internal_env_on;
+use crate::windows_job::{JobAssignment, WindowsJobError};
 
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
 const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+const RESUME_FAILED: u32 = 0xffff_ffff;
 const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
 const STARTUPINFOW_BYTES: usize = 104;
 const STARTUPINFO_FLAGS_OFFSET: usize = 60;
@@ -40,6 +44,8 @@ pub trait Kernel32Process: Send + Sync {
     fn wait_for_single_object(&self, handle: u64, ms: u32) -> u32;
     fn get_exit_code_process(&self, handle: u64, exit_code: &mut [u8]) -> i32;
     fn close_handle(&self, handle: u64) -> i32;
+    fn resume_thread(&self, thread: u64) -> u32;
+    fn terminate_process(&self, process: u64, exit_code: u32) -> i32;
     fn get_last_error(&self) -> u32;
 }
 
@@ -65,7 +71,8 @@ impl BreakawayError {
     }
 }
 
-fn utf16z(text: &str) -> Vec<u8> {
+/// A UTF-16 NUL-terminated guess at the bytes `CreateProcessW` and friends expect.
+pub fn utf16z(text: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity((text.len() + 1) * 2);
     for unit in text.encode_utf16().chain(std::iter::once(0)) {
         bytes.extend_from_slice(&unit.to_le_bytes());
@@ -147,11 +154,95 @@ impl Drop for BreakawayProcess {
     }
 }
 
+/// A job the command joins before it runs; `Exited` (impossible for a suspended command) counts as a refusal.
+pub trait CommandJob {
+    fn assign(&self, pid: u32) -> Result<JobAssignment, WindowsJobError>;
+}
+
+impl CommandJob for crate::windows_job::WindowsJob {
+    fn assign(&self, pid: u32) -> Result<JobAssignment, WindowsJobError> {
+        crate::windows_job::WindowsJob::assign(self, pid)
+    }
+}
+
+/// Starting a command in the launch shim's job mode: the command, the jobs it joins, or the resume.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InJobStartError {
+    #[error(transparent)]
+    Breakaway(#[from] BreakawayError),
+    #[error(transparent)]
+    Job(#[from] WindowsJobError),
+    /// The suspended command was reported gone by a job it was assigned to.
+    #[error("tool_child_job_assign_failed: suspended command {0} reported exited")]
+    SuspendedExited(u32),
+}
+
+impl InJobStartError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            InJobStartError::Breakaway(error) => error.code(),
+            InJobStartError::Job(error) => error.code(),
+            InJobStartError::SuspendedExited(_) => WindowsJobError::CODE,
+        }
+    }
+}
+
 pub fn start_breakaway(
     kernel: Arc<dyn Kernel32Process>,
     command_line: &str,
     env: &HashMap<String, String>,
 ) -> Result<BreakawayProcess, BreakawayError> {
+    let created = create_process(kernel.clone(), command_line, env, CREATE_BREAKAWAY_FROM_JOB)?;
+    kernel.close_handle(created.thread);
+    Ok(running(kernel, created))
+}
+
+/// Starts the command suspended, assigns it to every job in order (a nested job after its parent), then resumes it. A
+/// job that refuses it ends the command before it ran a single instruction, and the refusal propagates.
+pub fn start_in_jobs(
+    kernel: Arc<dyn Kernel32Process>,
+    command_line: &str,
+    env: &HashMap<String, String>,
+    jobs: &[Arc<dyn CommandJob>],
+) -> Result<BreakawayProcess, InJobStartError> {
+    let created = create_process(kernel.clone(), command_line, env, CREATE_SUSPENDED)?;
+    let resume = (|| -> Result<(), InJobStartError> {
+        for job in jobs {
+            if job.assign(created.pid)? != JobAssignment::Assigned {
+                return Err(InJobStartError::SuspendedExited(created.pid));
+            }
+        }
+        if kernel.resume_thread(created.thread) == RESUME_FAILED {
+            return Err(InJobStartError::Breakaway(BreakawayError::new(
+                "ResumeThread",
+                kernel.get_last_error(),
+            )));
+        }
+        Ok(())
+    })();
+    if let Err(error) = resume {
+        kernel.terminate_process(created.process, 1);
+        kernel.close_handle(created.thread);
+        kernel.close_handle(created.process);
+        return Err(error);
+    }
+    kernel.close_handle(created.thread);
+    Ok(running(kernel, created))
+}
+
+/// The handles and pid `CreateProcessW` reported.
+struct CreatedProcess {
+    process: u64,
+    thread: u64,
+    pid: u32,
+}
+
+fn create_process(
+    kernel: Arc<dyn Kernel32Process>,
+    command_line: &str,
+    env: &HashMap<String, String>,
+    placement: u32,
+) -> Result<CreatedProcess, BreakawayError> {
     let mut startup_info = vec![0u8; STARTUPINFOW_BYTES];
     startup_info[0..4].copy_from_slice(&(STARTUPINFOW_BYTES as u32).to_le_bytes());
     startup_info[STARTUPINFO_FLAGS_OFFSET..STARTUPINFO_FLAGS_OFFSET + 4]
@@ -161,7 +252,7 @@ pub fn start_breakaway(
         startup_info[at..at + 8].copy_from_slice(&kernel.get_std_handle(*which).to_le_bytes());
     }
     let mut process_info = vec![0u8; PROCESS_INFORMATION_BYTES];
-    let flags = CREATE_BREAKAWAY_FROM_JOB | CREATE_UNICODE_ENVIRONMENT;
+    let flags = placement | CREATE_UNICODE_ENVIRONMENT;
     if kernel.create_process_w(
         &utf16z(command_line),
         flags,
@@ -180,15 +271,21 @@ pub fn start_breakaway(
         raw.copy_from_slice(&process_info[at..at + 8]);
         u64::from_le_bytes(raw)
     };
-    let process = read_u64(0);
-    kernel.close_handle(read_u64(8));
     let mut pid = [0u8; 4];
     pid.copy_from_slice(&process_info[PROCESS_ID_OFFSET..PROCESS_ID_OFFSET + 4]);
-    Ok(BreakawayProcess {
+    Ok(CreatedProcess {
+        process: read_u64(0),
+        thread: read_u64(8),
         pid: u32::from_le_bytes(pid),
-        kernel,
-        process: AtomicU64::new(process),
     })
+}
+
+fn running(kernel: Arc<dyn Kernel32Process>, created: CreatedProcess) -> BreakawayProcess {
+    BreakawayProcess {
+        pid: created.pid,
+        kernel,
+        process: AtomicU64::new(created.process),
+    }
 }
 
 /// The real kernel32, or `None` off Windows (upstream: `process.platform !== "win32"` or no `bun:ffi`).
@@ -215,8 +312,8 @@ mod real {
     use windows_sys::Win32::System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
         GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTUPINFOEXW, STARTUPINFOW,
-        UpdateProcThreadAttribute, WaitForSingleObject,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW,
+        STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
     };
 
     pub struct RealKernel32Process;
@@ -402,6 +499,16 @@ mod real {
             unsafe { CloseHandle(handle as usize as HANDLE) }
         }
 
+        fn resume_thread(&self, thread: u64) -> u32 {
+            // SAFETY: `thread` is the suspended thread handle `CreateProcessW` returned and the caller still owns.
+            unsafe { ResumeThread(thread as usize as HANDLE) }
+        }
+
+        fn terminate_process(&self, process: u64, exit_code: u32) -> i32 {
+            // SAFETY: `process` is a process handle with PROCESS_TERMINATE that `CreateProcessW` returned.
+            unsafe { TerminateProcess(process as usize as HANDLE, exit_code) }
+        }
+
         fn get_last_error(&self) -> u32 {
             // SAFETY: reads the calling thread's last-error value.
             unsafe { GetLastError() }
@@ -484,6 +591,17 @@ mod tests {
             self.calls.lock().unwrap().push(format!("close:{handle}"));
             1
         }
+        fn resume_thread(&self, thread: u64) -> u32 {
+            self.calls.lock().unwrap().push(format!("resume:{thread}"));
+            1
+        }
+        fn terminate_process(&self, process: u64, exit_code: u32) -> i32 {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("terminate:{process}:{exit_code}"));
+            1
+        }
         fn get_last_error(&self) -> u32 {
             87
         }
@@ -509,6 +627,115 @@ mod tests {
         let mut raw = [0u8; 8];
         raw.copy_from_slice(&bytes[at..at + 8]);
         u64::from_le_bytes(raw)
+    }
+
+    struct RecordedJob {
+        name: &'static str,
+        calls: Arc<Mutex<Vec<String>>>,
+        outcome: JobAssignment,
+        refuse: bool,
+    }
+
+    impl CommandJob for RecordedJob {
+        fn assign(&self, pid: u32) -> Result<JobAssignment, WindowsJobError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("assign:{}:{pid}", self.name));
+            if self.refuse {
+                return Err(WindowsJobError::new("AssignProcessToJobObject", 5));
+            }
+            Ok(self.outcome)
+        }
+    }
+
+    fn jobs(
+        calls: &Arc<Mutex<Vec<String>>>,
+        outcomes: [(&'static str, JobAssignment, bool); 2],
+    ) -> Vec<Arc<dyn CommandJob>> {
+        outcomes
+            .into_iter()
+            .map(|(name, outcome, refuse)| {
+                Arc::new(RecordedJob {
+                    name,
+                    calls: Arc::clone(calls),
+                    outcome,
+                    refuse,
+                }) as Arc<dyn CommandJob>
+            })
+            .collect()
+    }
+
+    // senpi#8555 review P1: a synchronous command joins its jobs before it runs a single instruction.
+    #[test]
+    fn starts_a_command_in_jobs_suspended_assigns_it_to_each_in_order_then_resumes_it() {
+        let kernel = fake(true);
+        let shared: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let assigned = jobs(
+            &shared,
+            [
+                ("generation", JobAssignment::Assigned, false),
+                ("own", JobAssignment::Assigned, false),
+            ],
+        );
+        let command = start_in_jobs(kernel.clone(), "x.exe", &HashMap::new(), &assigned).unwrap();
+        let seen = kernel.seen.lock().unwrap();
+        assert_eq!(seen.flags & 0x4, 0x4);
+        assert_eq!(seen.flags & 0x0100_0000, 0);
+        assert_eq!(command.pid, 5150);
+        let mut recorded = shared.lock().unwrap().clone();
+        recorded.extend(calls(&kernel));
+        assert_eq!(
+            recorded,
+            vec![
+                "assign:generation:5150",
+                "assign:own:5150",
+                "resume:546",
+                "close:546"
+            ]
+        );
+    }
+
+    #[test]
+    fn ends_the_suspended_command_and_never_resumes_it_when_a_job_refuses_it() {
+        for (outcome, refuse) in [
+            (JobAssignment::Assigned, true),
+            (JobAssignment::Exited, false),
+        ] {
+            let kernel = fake(true);
+            let shared: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let refused: Vec<Arc<dyn CommandJob>> = vec![Arc::new(RecordedJob {
+                name: "generation",
+                calls: Arc::clone(&shared),
+                outcome,
+                refuse,
+            })];
+            let error = start_in_jobs(kernel.clone(), "x.exe", &HashMap::new(), &refused)
+                .err()
+                .unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("tool_child_job_assign_failed:"),
+                "{error}"
+            );
+            assert_eq!(
+                calls(&kernel),
+                vec!["terminate:273:1", "close:546", "close:273"]
+            );
+        }
+    }
+
+    #[test]
+    fn reports_the_win32_error_of_a_command_that_cannot_be_created_in_a_job() {
+        let kernel = fake(false);
+        let error = start_in_jobs(kernel, "x.exe", &HashMap::new(), &[])
+            .err()
+            .unwrap();
+        match error {
+            InJobStartError::Breakaway(breakaway) => assert_eq!(breakaway.win32_error, 87),
+            other => panic!("expected a breakaway error, got {other:?}"),
+        }
     }
 
     #[test]

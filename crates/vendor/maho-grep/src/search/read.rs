@@ -1,5 +1,6 @@
 use super::sink::search_reader;
 use crate::cancel::{CancelToken, Checkpoint};
+use crate::identity::Identities;
 use crate::walk::Candidate;
 use crate::{GrepMatch, GrepOptions, GrepWarning};
 use grep_regex::RegexMatcher;
@@ -89,17 +90,17 @@ fn search_file(
     options: &GrepOptions,
     regex: &RegexMatcher,
     cancel: &CancelToken,
-    identities: &[String],
+    identities: &Identities,
 ) -> io::Result<FileResult> {
     cancel.check(Checkpoint::BeforeRead)?;
     let file = open_candidate(&candidate.path)?;
     let metadata = file.metadata()?;
-    for path in identities {
+    for path in identities.paths() {
         match same_identity(&file, &metadata, path) {
             Ok(true) => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    IdentityFileRefused(path.clone()),
+                    IdentityFileRefused(path.display().to_string()),
                 ));
             }
             Ok(false) => {}
@@ -112,19 +113,26 @@ fn search_file(
     if !metadata.is_file() {
         return Err(io::Error::other("candidate is no longer a regular file"));
     }
+    // Check the opened descriptor itself before reading a byte: catches both Windows hard links and TOCTOU swaps.
+    if let Some(path) = identities.of_open_file(&file, &metadata)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            IdentityFileRefused(path.display().to_string()),
+        ));
+    }
     cancel.check(Checkpoint::Read)?;
     search_reader(candidate, options, regex, cancel, file)
 }
 
 #[cfg(unix)]
-fn same_identity(_: &std::fs::File, info: &std::fs::Metadata, path: &str) -> io::Result<bool> {
+fn same_identity(_: &std::fs::File, info: &std::fs::Metadata, path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let protected = std::fs::metadata(path)?;
     Ok((protected.dev(), protected.ino()) == (info.dev(), info.ino()))
 }
 
 #[cfg(not(unix))]
-fn same_identity(file: &std::fs::File, _: &std::fs::Metadata, path: &str) -> io::Result<bool> {
+fn same_identity(file: &std::fs::File, _: &std::fs::Metadata, path: &Path) -> io::Result<bool> {
     use std::os::windows::fs::OpenOptionsExt;
     let protected = std::fs::File::options().access_mode(0).open(path)?;
     Ok(same_file::Handle::from_file(protected)? == same_file::Handle::from_file(file.try_clone()?)?)
@@ -135,7 +143,7 @@ pub(super) fn search_one(
     options: &GrepOptions,
     regex: &RegexMatcher,
     cancel: &CancelToken,
-    identities: &[String],
+    identities: &Identities,
 ) -> io::Result<FileResult> {
     match search_file(candidate, options, regex, cancel, identities) {
         Ok(result) => Ok(result),
@@ -174,11 +182,13 @@ mod tests {
             display: "candidate".into(),
         };
         std::fs::remove_file(&path).expect("replace candidate");
-        assert!(std::process::Command::new("mkfifo")
-            .arg(&path)
-            .status()
-            .expect("mkfifo")
-            .success());
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let options = GrepOptions {
@@ -186,7 +196,13 @@ mod tests {
                 ..Default::default()
             };
             let regex = crate::matcher::compile(&options).expect("regex");
-            let result = search_file(&candidate, &options, &regex, &CancelToken::new(None), &[]);
+            let result = search_file(
+                &candidate,
+                &options,
+                &regex,
+                &CancelToken::new(None),
+                &Identities::new::<&Path>(&[]),
+            );
             tx.send(result.err().map(|error| error.kind())).expect("result");
         });
         let observed = rx.recv_timeout(Duration::from_secs(5));

@@ -114,7 +114,11 @@ impl ImportReport {
 pub fn default_root(env_home: Option<&str>, home: &Path) -> PathBuf {
     match env_home.map(str::trim).filter(|value| !value.is_empty()) {
         Some(value) => PathBuf::from(value),
-        None => home.join(".omo").join("memory"),
+        None => crate::identity_layout::omo_home_from_env(
+            home,
+            std::env::var("OMO_HOME").ok().as_deref(),
+        )
+        .join("memory"),
     }
 }
 

@@ -274,7 +274,7 @@ async fn rpc_fast_mode_switches_persists_and_refuses_unsupported_models()
         .expect("bound session actions")
         .prepare_provider_request(Vec::new())
         .await?;
-    let payload = (preparation.transform_payload)(json!({"model":"codex"})).await?;
+    let payload = (preparation.transform_payload)(json!({"model":"codex"}), None).await?;
     assert_eq!(payload["service_tier"], "priority");
     assert_eq!(payload["model"], "codex");
 
