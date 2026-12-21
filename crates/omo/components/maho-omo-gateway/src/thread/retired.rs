@@ -552,13 +552,13 @@ mod tests {
         let reader = create_retirement_reader(&sessions);
         assert_eq!(reader("late", None), Some(retirement_at(1_000, None, None)));
         // A reader made before the reopen reads the reopened mark and lifts the retirement.
+        let reader_before = create_retirement_reader(&sessions);
         record_reopen(&sessions, "late", 2_000).expect("reopen");
+        assert_eq!(reader_before("late", None), None);
+        assert_eq!(reader_before("late", Some(1_500)), None);
         let reader = create_retirement_reader(&sessions);
         assert_eq!(reader("late", None), None);
-        assert_eq!(
-            reader("late", Some(1_500)),
-            Some(retirement_at(1_500, None, None))
-        );
+        assert_eq!(reader("late", Some(1_500)), None);
         // The holder's transcript close later than the reopen retires it again.
         assert_eq!(
             reader("late", Some(2_001)),

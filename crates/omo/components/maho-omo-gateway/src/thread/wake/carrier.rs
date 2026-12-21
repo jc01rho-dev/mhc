@@ -333,11 +333,13 @@ pub fn create_carrier(options: CarrierOptions) -> Carrier {
 
 impl Carrier {
     pub fn wake(&self, durable_id: &str) -> Result<CarrierWakeOutcome, CarrierError> {
-        self.inner.serial(durable_id, || {
-            // A wake leaves a row the timer must tend (a retry, a carried session's lease).
-            self.inner.arm();
-            self.inner.wake_now(durable_id)
-        })
+        let outcome = self
+            .inner
+            .serial(durable_id, || self.inner.wake_now(durable_id));
+        // A wake leaves a row the timer must tend (a retry, a carried session's lease); arm outside the
+        // serial mutex so a schedule callback that synchronously calls `stop()` never deadlocks on it.
+        self.inner.arm();
+        outcome
     }
 
     pub fn evaluate(&self, durable_id: &str) -> Result<CarrierEvaluation, CarrierError> {

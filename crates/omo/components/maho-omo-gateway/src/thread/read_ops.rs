@@ -883,12 +883,12 @@ mod tests {
         }
     }
 
-    fn session(id: &str) -> ThreadHostSession {
+    fn session_in(id: &str, cwd: &str) -> ThreadHostSession {
         ThreadHostSession::from_listing(
             &serde_json::json!({
                 "sessionId": id,
                 "durableSessionId": id,
-                "cwd": "/work/builder",
+                "cwd": cwd,
                 "status": "open",
                 "activity": "idle",
             }),
@@ -897,6 +897,14 @@ mod tests {
             &[],
         )
         .expect("session")
+    }
+
+    fn session(id: &str) -> ThreadHostSession {
+        session_in(id, "/work/builder")
+    }
+
+    fn scoped_session(id: &str) -> ThreadHostSession {
+        session_in(id, ROOT)
     }
 
     fn host(
@@ -1710,7 +1718,7 @@ mod tests {
             },
         )
         .expect("retire");
-        let retired_view = live_view(vec![session(retired_id)]);
+        let retired_view = live_view(vec![scoped_session(retired_id)]);
         let retired_port = ScriptedPort::new(Vec::new());
         let retired_call = test_call(
             retired_view.clone(),
@@ -1744,7 +1752,7 @@ mod tests {
                 "sessionId": "d-tui",
                 "durableSessionId": "d-tui",
                 "sessionPath": tui_path,
-                "cwd": "/work/builder",
+                "cwd": ROOT,
                 "status": "open",
                 "busyTurn": true,
             }),
@@ -1796,7 +1804,7 @@ mod tests {
                 "sessionId": "d-tui",
                 "durableSessionId": "d-tui",
                 "sessionPath": tui_path,
-                "cwd": "/work/builder",
+                "cwd": ROOT,
                 "status": "open",
             }),
             "/run/t-1.sock",
@@ -1851,7 +1859,7 @@ mod tests {
         assert_eq!(timeout_port.sent_types(), vec!["get_entries"]);
 
         // Paged get_entries succeeds and an entry cursor fails cursor_stale when get_entries becomes unsupported.
-        let paged_view = live_view(vec![session("d-paged")]);
+        let paged_view = live_view(vec![scoped_session("d-paged")]);
         let paged_port = ScriptedPort::new(vec![
             Ok(json!({
                 "success": true,

@@ -73,14 +73,14 @@ fn tui_endpoint_with_owner(root: &str, socket: &str, instance: &str, pid: Value)
         format!("{dir}/host.pid"),
         json!({ "instance_id": instance }).to_string(),
     )
-    .unwrap();
+    .expect("write outer host.pid");
     let generation = format!("{dir}/generations/{instance}");
-    fs::create_dir_all(&generation).unwrap();
+    fs::create_dir_all(&generation).expect("create generation dir");
     fs::write(
         format!("{generation}/host.pid"),
         json!({ "instance_id": instance, "socket": socket, "pid": pid }).to_string(),
     )
-    .unwrap();
+    .expect("write generation host.pid");
     dir
 }
 

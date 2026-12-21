@@ -97,18 +97,24 @@ fn runtime_for_drain(admitted: Arc<Mutex<Vec<String>>>) -> SessionRuntimePort {
             editor_revision: 1,
             turn_epoch: 1,
         }),
-        admit_external_message: Arc::new(move |input| {
-            admitted
-                .lock()
-                .expect("admitted")
-                .push(input.delivery_id.clone());
-            Ok(AdmitResult {
-                kind: ExternalAdmissionKind::Started,
-                turn_epoch: 1,
+        admit_external_message: {
+            let admitted = admitted.clone();
+            Arc::new(move |input| {
+                admitted
+                    .lock()
+                    .expect("admitted")
+                    .push(input.delivery_id.clone());
+                Ok(AdmitResult {
+                    kind: ExternalAdmissionKind::Started,
+                    turn_epoch: 1,
+                })
             })
-        }),
+        },
         reserve_turns_through: None,
-        list_admitted_deliveries: Arc::new(AdmissionLedger::default),
+        list_admitted_deliveries: Arc::new(move || AdmissionLedger {
+            pending: Vec::new(),
+            emitted: admitted.lock().expect("admitted").clone(),
+        }),
     }
 }
 

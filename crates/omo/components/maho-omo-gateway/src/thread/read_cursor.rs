@@ -540,8 +540,8 @@ mod tests {
         let hash = "a".repeat(64);
         let tail = TranscriptCursor::FileTail {
             revision: format!("5.{hash}"),
-            before: 7,
-            count: 4,
+            before: 4,
+            count: 7,
         };
         let raw = encode_transcript_cursor(&tail);
         assert_eq!(decode_transcript_cursor(&raw), Some(tail.clone()));

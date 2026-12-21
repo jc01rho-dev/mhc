@@ -141,7 +141,7 @@ fn clocked_surface(
         socket: socket.to_owned(),
         transport,
         status_all: Some(status_all),
-        now: Some(Arc::new(move || *now.lock().unwrap())),
+        now: Some(Arc::new(move || *now.lock().expect("clock"))),
         enumerations: None,
         registry: Some(registry_of(Vec::new())),
     })
@@ -593,7 +593,7 @@ impl RpcTransport for ReadHost {
             }),
             _ => json!({ "success": false, "error": "unsupported" }),
         };
-        self.frames.lock().unwrap().push(command);
+        self.frames.lock().expect("frames").push(command);
         Box::pin(async move { Ok(response) })
     }
 }
@@ -643,7 +643,7 @@ fn read_component(
         endpoints: GatewayEndpointPort::inert(),
         notify: None,
         log: Some(Arc::new(move |line| {
-            diagnostics.lock().unwrap().push(line.to_owned())
+            diagnostics.lock().expect("diagnostics").push(line.to_owned())
         })),
         host: Some(Arc::new(surface)),
         caller_workspace_root: Arc::new(move || cwd.clone()),
@@ -673,11 +673,15 @@ fn bounded_local_thread_reads_never_cross_socket_for_whole_transcript() {
             cwd: dir.path().to_string_lossy().into_owned(),
         });
         let component = read_component(&dir, host.clone(), diagnostics.clone());
+        let call_id = format!(
+            "read-{}",
+            super::NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        );
         let result = block_on(
             component
                 .execute(
                     "thread_read",
-                    "read",
+                    &call_id,
                     json!({ "thread": "dur-large", "limit": 1 }),
                 )
                 .expect("thread_read"),
@@ -738,9 +742,13 @@ fn a_legacy_host_cannot_fall_back_to_get_messages_for_a_large_transcript() {
         json!({ "thread": "dur-large", "limit": 1 }),
         json!({ "thread": "dur-large", "from_start": true }),
     ] {
+        let call_id = format!(
+            "read-{}",
+            super::NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        );
         let result = block_on(
             component
-                .execute("thread_read", "read", request)
+                .execute("thread_read", &call_id, request)
                 .expect("thread_read"),
         );
         assert_eq!(result["kind"], "error");
