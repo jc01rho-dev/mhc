@@ -611,10 +611,14 @@ async fn a_session_abort_cancels_a_routed_command_and_posts_no_result() {
     // When the command runs and the session is aborted while its task runs
     let running = handler("src/lib.rs", &context);
     tokio::pin!(running);
-    tokio::select! {
-        () = &mut entered => {}
-        result = &mut running => panic!("the command ended before its task started: {result:?}"),
-    }
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! {
+            () = &mut entered => {}
+            result = &mut running => panic!("the command ended before its task started: {result:?}"),
+        }
+    })
+    .await
+    .expect("the task started");
     signal.abort();
 
     // Then the task sees the abort and the command ends without a failure
