@@ -679,7 +679,6 @@ async fn queued_refresh_publishes_nothing_when_shutdown_is_emitted_first() {
 
 #[tokio::test]
 async fn dropping_a_queued_changed_future_releases_coalescing_for_later_changes() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     struct Gated {
         records: Mutex<Vec<TaskRecord>>,
         lists: AtomicUsize,
@@ -772,7 +771,6 @@ async fn dropping_a_queued_changed_future_releases_coalescing_for_later_changes(
 
 #[tokio::test]
 async fn changed_after_shutdown_and_restart_is_not_coalesced_into_pre_shutdown_changed() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     struct Gated {
         records: Mutex<Vec<TaskRecord>>,
         lists: AtomicUsize,

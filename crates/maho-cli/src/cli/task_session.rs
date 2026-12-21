@@ -1752,9 +1752,11 @@ mod provider_gate_tests {
             workpool_identity: None,
             cwd: child_cwd.clone(),
             session_manager: Arc::new(
-                ChildSessionManager::create(&child_cwd, &child_cwd).expect("session manager"),
+                ChildSessionManager::create(&child_cwd, &child_cwd)
+                    .expect("session manager")
+                    .with_provider_request_gate(gate),
             ),
-            resource_loader: ChildResourceLoader::Custom(Arc::new(gate)),
+            resource_loader: ChildResourceLoader::Minimal,
             system_prompt: None,
             custom_tools: Vec::new(),
             agent_dir: Some(dir.path().join("agent").to_string_lossy().into_owned()),

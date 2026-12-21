@@ -1119,11 +1119,15 @@ mod tests {
         let notifier = StubNotifier::away();
         let (_dir, engine, bridge, _) = bridge_over(
             Arc::new(|| Err(restore_failure())),
-            LostParticipantRecovery::default(),
+            LostParticipantRecovery {
+                delays: Vec::new(),
+                sleep: Arc::new(|_| {}),
+            },
         );
         let bridge = bridge.with_native(notifier.clone());
 
         let outcome = stop_then_resume(&bridge, 7, 7);
+        bridge.lost_recovery_settled(PARENT);
         assert!(matches!(
             outcome,
             BridgeOutcome::Resumed {
@@ -1184,12 +1188,17 @@ mod tests {
                     Ok(ResumeParticipantResult::Resumed { turn_id: None })
                 }
             }),
-            LostParticipantRecovery::default(),
+            LostParticipantRecovery {
+                delays: Vec::new(),
+                sleep: Arc::new(|_| {}),
+            },
         );
         let bridge = bridge.with_native(notifier.clone());
 
         let _ = stop_then_resume(&bridge, 7, 7);
+        bridge.lost_recovery_settled(PARENT);
         let _ = stop_then_resume(&bridge, 8, 8);
+        bridge.lost_recovery_settled(PARENT);
         assert!(notifier.taken().is_empty());
         let queued = engine
             .restore(PARENT)
