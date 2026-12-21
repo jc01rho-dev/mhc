@@ -12,11 +12,34 @@ pub fn default_management_key_path() -> PathBuf {
 
 /// ts `defaultModelsStorePath`'s directory rule: `CODING_AGENT_DIR` when set, else
 /// `~/.omo/agent`. Kept local so this crate needs no core dependency.
+pub fn omo_home_dir() -> PathBuf {
+    omo_home_from_env(&home_dir(), std::env::var("OMO_HOME").ok().as_deref())
+}
+
 pub fn agent_dir() -> PathBuf {
     match std::env::var("CODING_AGENT_DIR") {
         Ok(directory) if !directory.trim().is_empty() => PathBuf::from(directory.trim()),
-        _ => home_dir().join(".omo").join("agent"),
+        _ => omo_home_dir().join("agent"),
     }
+}
+
+fn omo_home_from_env(home: &std::path::Path, configured: Option<&str>) -> std::path::PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return home.join(".omo");
+    };
+    let absolute = std::path::absolute(std::path::Path::new(raw))
+        .unwrap_or_else(|_| std::path::PathBuf::from(raw));
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 pub fn home_dir() -> PathBuf {

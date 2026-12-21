@@ -174,6 +174,35 @@ pub fn stream_anthropic_subscription(
     let stream = create_assistant_message_event_stream();
     let events = stream.clone();
     tokio::spawn(async move {
+        // The lane sends through the Claude Code subprocess, not an HTTP payload, so the request hook sees the turn's
+        // context (read-only) before anything starts and can refuse it (senpi#8465).
+        if let Some(options) = options.as_ref() {
+            let payload = json!({
+                "model": model.id.clone(),
+                "systemPrompt": context.system_prompt.clone(),
+                "messages": context.messages.clone(),
+            });
+            if let Err(error) = options
+                .stream
+                .request
+                .apply_payload_hook(&payload, &model, None)
+                .await
+            {
+                let mut mapper = crate::stream_events::StreamEventContext::new(
+                    model.clone(),
+                    (deps.now)(),
+                    BTreeMap::new(),
+                );
+                mapper.output.stop_reason = StopReason::Error;
+                mapper.output.error_message = Some(error);
+                events.push(Event::Error {
+                    reason: ErrorReason::Error,
+                    error: mapper.output,
+                });
+                events.end(None);
+                return;
+            }
+        }
         let signal = options
             .as_ref()
             .and_then(|options| options.stream.request.signal.clone());
@@ -198,6 +227,36 @@ pub fn stream_anthropic_subscription(
             Err(error) => (None, Some(error)),
         };
         let mut pool_error = pool_error;
+        // senpi#5600: duplicate Claude CLI account dirs left by a re-link are signed out and removed after a
+        // successful pool load, outside its store lock, serialized per `agent_dir` and non-blocking so stream
+        // startup never stalls on `claude auth logout`.
+        if pool_error.is_none() {
+            let retire_store = Arc::clone(&deps.store);
+            let retire_agent_dir = deps.agent_dir.clone();
+            let retire_environment = deps.environment.clone();
+            let retire_executable = deps.executable.clone();
+            let retire_source = deps.source;
+            let retire_signal = signal.clone();
+            tokio::spawn(async move {
+                let retire_resolve: crate::executable::ExecutableResolver = Arc::new(
+                    move || -> anyhow::Result<(
+                        PathBuf,
+                        Option<crate::executable::ExecutableSource>,
+                    )> {
+                        Ok((retire_executable.clone(), retire_source))
+                    },
+                );
+                crate::claude_cli_account_retire::retire_duplicates_in_store(
+                    retire_store.as_ref(),
+                    &retire_agent_dir,
+                    &retire_environment,
+                    &retire_resolve,
+                    retire_signal.as_ref(),
+                    &|message| maho_ext_api::diagnostic(&message),
+                )
+                .await;
+            });
+        }
         let session = options.as_ref().and_then(|options| {
             options
                 .stream

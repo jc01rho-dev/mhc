@@ -11,6 +11,9 @@ use crate::paths::normalize_path;
 
 pub const FLAT_LAYOUT_SENTINEL: &str = "settings.json";
 
+/// Names the directory that replaces `<home>/.omo` for one process and everything it starts (#17049).
+pub const OMO_HOME_ENV: &str = "OMO_HOME";
+
 pub fn app_name() -> String {
     brand_profile().name
 }
@@ -58,8 +61,110 @@ pub fn agent_dir_label() -> String {
     }
 }
 
-/// `resolveAgentDir(cwd, homeDir, envDir)`.
+fn configured_omo_home(env: &HashMap<String, String>) -> Option<&str> {
+    env.get(OMO_HOME_ENV)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+}
+
+/// `path.resolve`: an absolute path keeps its root, a relative one resolves against the process cwd,
+/// and `.`/`..` collapse lexically.
+pub fn resolve_omo_home_path(configured: &str) -> String {
+    let absolute =
+        std::path::absolute(Path::new(configured)).unwrap_or_else(|_| PathBuf::from(configured));
+    crate::paths::lexical_resolve(&absolute.to_string_lossy())
+}
+
+/// `omoHomeDir` (omo `packages/utils/src/home-directory.ts`): `OMO_HOME` when set (a blank value
+/// counts as unset), resolved to an absolute path, else `<home>/.omo`. `HOME` itself is untouched,
+/// so tools the engine starts still see the user's real home.
+pub fn omo_home_dir_in(home: &str, env: &HashMap<String, String>) -> String {
+    match configured_omo_home(env) {
+        Some(configured) => resolve_omo_home_path(configured),
+        None => join(home, ".omo"),
+    }
+}
+
+/// [`omo_home_dir_in`] for the process environment and `HOME`/`USERPROFILE`.
+pub fn omo_home_dir() -> String {
+    omo_home_dir_in(&home_dir(), &current_env())
+}
+
+/// `omo --omo-home` flag spelling: sets `OMO_HOME` and is removed from argv before anything runs.
+pub const OMO_HOME_FLAG: &str = "--omo-home";
+
+/// `--omo-home` without a directory: the start refuses instead of silently using the user's omo home.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("--omo-home needs a directory: --omo-home <dir> or --omo-home=<dir>")]
+pub struct OmoHomeFlagError;
+
+/// What applying `--omo-home` (or normalizing an existing `OMO_HOME` env var) exported: the
+/// resolved absolute omo home directory, if any.
+pub struct AppliedOmoHomeFlag {
+    pub directory: Option<String>,
+}
+
+/// The CLI spelling of `OMO_HOME` (#17049): removes every `--omo-home <dir>` / `--omo-home=<dir>`
+/// before a `--` from `argv` and exports the last one as `OMO_HOME`, resolved to an absolute path;
+/// when no flag is given, an existing non-blank `OMO_HOME` in `env` is normalized to an absolute
+/// path once at startup so the command, the engine and every child process (regardless of its own
+/// working directory) see one omo home. `argv` excludes the program name. A flag with no directory,
+/// an empty one, or a separate value starting with `-` refuses and exports nothing.
+pub fn apply_omo_home_flag(
+    argv: &mut Vec<String>,
+    env: &mut HashMap<String, String>,
+) -> Result<AppliedOmoHomeFlag, OmoHomeFlagError> {
+    let inline_prefix = format!("{OMO_HOME_FLAG}=");
+    let mut directory: Option<String> = None;
+    let mut index = 0;
+    while index < argv.len() && argv[index] != "--" {
+        let argument = argv[index].as_str();
+        let (inline, value) = if argument == OMO_HOME_FLAG {
+            (false, argv.get(index + 1).cloned())
+        } else if let Some(rest) = argument.strip_prefix(&inline_prefix) {
+            (true, Some(rest.to_owned()))
+        } else {
+            index += 1;
+            continue;
+        };
+        let Some(value) =
+            value.filter(|value| !value.trim().is_empty() && (inline || !value.starts_with('-')))
+        else {
+            return Err(OmoHomeFlagError);
+        };
+        directory = Some(value);
+        let removed = if inline { 1 } else { 2 };
+        argv.drain(index..index + removed);
+    }
+    let resolved = directory
+        .as_deref()
+        .or_else(|| configured_omo_home(env))
+        .map(resolve_omo_home_path);
+    if let Some(dir) = &resolved {
+        env.insert(OMO_HOME_ENV.to_owned(), dir.clone());
+    }
+    Ok(AppliedOmoHomeFlag {
+        directory: resolved,
+    })
+}
+
+/// `resolveAgentDir(cwd, homeDir, envDir)`: reads `OMO_HOME` from the process environment.
 pub fn resolve_agent_dir(cwd: &str, home_dir: &str, env_dir: Option<&str>) -> String {
+    let mut env = HashMap::new();
+    if let Ok(configured) = std::env::var(OMO_HOME_ENV) {
+        env.insert(OMO_HOME_ENV.to_owned(), configured);
+    }
+    resolve_agent_dir_in(cwd, home_dir, env_dir, &env)
+}
+
+/// [`resolve_agent_dir`] over an explicit environment: an explicit agent dir still wins, then
+/// `OMO_HOME`'s `<omo home>/agent`, else the brand config dir under `home_dir`.
+pub fn resolve_agent_dir_in(
+    cwd: &str,
+    home_dir: &str,
+    env_dir: Option<&str>,
+    env: &HashMap<String, String>,
+) -> String {
     if let Some(env_dir) = env_dir.filter(|value| !value.is_empty()) {
         return normalize_path(
             env_dir,
@@ -70,11 +175,13 @@ pub fn resolve_agent_dir(cwd: &str, home_dir: &str, env_dir: Option<&str>) -> St
         );
     }
     let config_dir = config_dir_name();
+    let omo_home = configured_omo_home(env).map(resolve_omo_home_path);
     // Standalone mhc shares omo's `.omo` home, and omo pins its agent dir to `~/.omo/agent`
     // (launcher `canonicalAgentDir`). Projects keep omo state under `.omo/` too, so a project
     // `.omo/agent` (e.g. project skills) must not be taken for a separate, login-less agent home.
     if crate::brand::injected_brand_profile().is_none() {
-        return join(&join(home_dir, &config_dir), "agent");
+        let root = omo_home.unwrap_or_else(|| join(home_dir, &config_dir));
+        return join(&root, "agent");
     }
     if config_flat_layout() {
         let flat = crate::nearest_parent_config::find_nearest_parent_config_dir(
@@ -84,7 +191,7 @@ pub fn resolve_agent_dir(cwd: &str, home_dir: &str, env_dir: Option<&str>) -> St
             None,
             Some(FLAT_LAYOUT_SENTINEL),
         );
-        return flat.unwrap_or_else(|| join(home_dir, &config_dir));
+        return flat.unwrap_or_else(|| omo_home.unwrap_or_else(|| join(home_dir, &config_dir)));
     }
     match crate::nearest_parent_config::find_nearest_parent_config_dir(
         cwd,
@@ -94,7 +201,10 @@ pub fn resolve_agent_dir(cwd: &str, home_dir: &str, env_dir: Option<&str>) -> St
         None,
     ) {
         Some(project) => join(&project, "agent"),
-        None => join(&join(home_dir, &config_dir), "agent"),
+        None => {
+            let root = omo_home.unwrap_or_else(|| join(home_dir, &config_dir));
+            join(&root, "agent")
+        }
     }
 }
 
@@ -228,7 +338,7 @@ pub fn get_agent_dir() -> String {
     let home = home_dir();
     let env = current_env();
     let env_override = env_value("CODING_AGENT_DIR", &env);
-    let agent_dir = resolve_agent_dir(&cwd, &home, env_override.as_deref());
+    let agent_dir = resolve_agent_dir_in(&cwd, &home, env_override.as_deref(), &env);
     if let Err(error) = assert_agent_dir_allowed_in_tests(&agent_dir, &config_dir_name(), &env) {
         panic!("{}", error);
     }
@@ -245,7 +355,7 @@ pub fn get_bin_dir() -> String {
 
 pub fn get_agent_dir_with(cwd: &str, home_dir: &str, env: &HashMap<String, String>) -> String {
     let env_dir = env_value("CODING_AGENT_DIR", env);
-    resolve_agent_dir(cwd, home_dir, env_dir.as_deref())
+    resolve_agent_dir_in(cwd, home_dir, env_dir.as_deref(), env)
 }
 
 /// The parent of the claude CLI account dirs (senpi `accountDirFor`: `<agentDir>/anthropic-subscription-claude`).
@@ -481,6 +591,146 @@ mod tests {
         assert_eq!(
             resolved,
             home.join(config_dir_name()).join("agent").to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn omo_home_relocates_the_omo_home_and_the_default_agent_dir() {
+        // Given OMO_HOME naming an omo home of the app's own, beside the user's HOME.
+        let env = HashMap::from([
+            ("HOME".to_owned(), "/home/u".to_owned()),
+            (OMO_HOME_ENV.to_owned(), "/app/omo".to_owned()),
+        ]);
+        // When resolving the omo home and the default agent dir.
+        assert_eq!(omo_home_dir_in("/home/u", &env), "/app/omo");
+        assert_eq!(
+            resolve_agent_dir_in("/work", "/home/u", None, &env),
+            Path::new("/app/omo").join("agent").to_string_lossy()
+        );
+        // Then an explicit agent-dir override still wins.
+        assert_eq!(
+            resolve_agent_dir_in("/work", "/home/u", Some("/explicit"), &env),
+            "/explicit"
+        );
+        // And a blank or absent OMO_HOME keeps the home's `.omo`.
+        let blank = HashMap::from([(OMO_HOME_ENV.to_owned(), "  ".to_owned())]);
+        assert_eq!(
+            omo_home_dir_in("/home/u", &blank),
+            Path::new("/home/u").join(".omo").to_string_lossy()
+        );
+        assert_eq!(
+            omo_home_dir_in("/home/u", &HashMap::new()),
+            Path::new("/home/u").join(".omo").to_string_lossy()
+        );
+        // A relative OMO_HOME resolves against the process cwd, like `path.resolve`.
+        let cwd = std::env::current_dir().expect("cwd");
+        assert_eq!(
+            omo_home_dir_in(
+                "/home/u",
+                &HashMap::from([(OMO_HOME_ENV.to_owned(), "app-omo".to_owned())])
+            ),
+            cwd.join("app-omo").to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn apply_omo_home_flag_strips_flag_resolves_last_and_stops_at_double_dash() {
+        let mut argv: Vec<String> = [
+            "status",
+            "--foo",
+            "--omo-home",
+            "/first/omo",
+            "--omo-home=/second/omo",
+            "--",
+            "--omo-home",
+            "/after-dash",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut env = HashMap::new();
+        let applied = apply_omo_home_flag(&mut argv, &mut env).expect("apply");
+        assert_eq!(applied.directory.as_deref(), Some("/second/omo"));
+        assert_eq!(
+            env.get(OMO_HOME_ENV).map(String::as_str),
+            Some("/second/omo")
+        );
+        assert_eq!(
+            argv,
+            vec!["status", "--foo", "--", "--omo-home", "/after-dash"]
+        );
+
+        // Missing, blank, or flag-like separate values refuse without touching env.
+        for bad in [
+            &["--omo-home"][..],
+            &["--omo-home="][..],
+            &["--omo-home=   "][..],
+            &["--omo-home", "--help"][..],
+        ] {
+            let mut argv: Vec<String> = bad.iter().copied().map(str::to_owned).collect();
+            let mut env = HashMap::new();
+            assert_eq!(
+                apply_omo_home_flag(&mut argv, &mut env).err(),
+                Some(OmoHomeFlagError)
+            );
+            assert!(!env.contains_key(OMO_HOME_ENV));
+        }
+    }
+
+    #[test]
+    fn apply_omo_home_flag_normalizes_relative_omo_home_env_for_children_in_other_cwds() {
+        const CHILD_EXPECTED_ENV: &str = "MAHO_CORE_TEST_NORMALIZED_OMO_HOME";
+        if let Ok(expected) = std::env::var(CHILD_EXPECTED_ENV) {
+            assert_eq!(omo_home_dir(), expected);
+            let child_cwd = std::env::current_dir().expect("child cwd");
+            assert_eq!(
+                resolve_agent_dir(&child_cwd.to_string_lossy(), "/home/u", None),
+                Path::new(&expected).join("agent").to_string_lossy()
+            );
+            println!("normalized-omo-home-child-ran");
+            std::process::exit(0);
+        }
+
+        let mut blank_env = HashMap::from([(OMO_HOME_ENV.to_owned(), "   ".to_owned())]);
+        let blank =
+            apply_omo_home_flag(&mut vec!["status".to_owned()], &mut blank_env).expect("blank env");
+        assert_eq!(blank.directory, None);
+
+        let mut argv = vec!["status".to_owned()];
+        let mut env = HashMap::from([(OMO_HOME_ENV.to_owned(), "./rel-omo".to_owned())]);
+        let expected = resolve_omo_home_path("./rel-omo");
+        assert!(Path::new(&expected).is_absolute());
+        let applied = apply_omo_home_flag(&mut argv, &mut env).expect("normalize env");
+        assert_eq!(applied.directory.as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            env.get(OMO_HOME_ENV).map(String::as_str),
+            Some(expected.as_str())
+        );
+
+        // Spawn a child in a different working directory carrying the exported OMO_HOME.
+        let other_dir = tempfile::tempdir().expect("tempdir");
+        let test_exe = std::env::current_exe().expect("test binary");
+        let output = std::process::Command::new(test_exe)
+            .env(CHILD_EXPECTED_ENV, &expected)
+            .env(OMO_HOME_ENV, &expected)
+            .args([
+                "config::tests::apply_omo_home_flag_normalizes_relative_omo_home_env_for_children_in_other_cwds",
+                "--exact",
+                "--nocapture",
+            ])
+            .current_dir(other_dir.path())
+            .output()
+            .expect("run normalized omo home child");
+        assert!(
+            output.status.success(),
+            "child: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("normalized-omo-home-child-ran"),
+            "child did not run the body: {}",
+            String::from_utf8_lossy(&output.stdout)
         );
     }
 

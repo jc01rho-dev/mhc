@@ -48,7 +48,7 @@ fn the_table_has_one_call_per_row_key_and_no_duplicate() {
         assert!(seen.insert(call.key), "duplicate call {}", call.key);
     }
     assert_eq!(seen.len(), ROOT_CALLS.len());
-    assert_eq!(ROOT_CALLS.len(), 134);
+    assert_eq!(ROOT_CALLS.len(), 135);
 }
 
 #[test]

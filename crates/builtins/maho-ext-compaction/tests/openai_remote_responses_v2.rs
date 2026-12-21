@@ -103,7 +103,7 @@ fn transforming_preparation(
     let transform = std::sync::Arc::new(transform);
     maho_ext_api::ProviderRequestPreparation {
         messages: Vec::new(),
-        transform_payload: std::sync::Arc::new(move |payload| {
+        transform_payload: std::sync::Arc::new(move |payload, _model| {
             let transform = std::sync::Arc::clone(&transform);
             Box::pin(async move { Ok(transform(payload)) })
         }),

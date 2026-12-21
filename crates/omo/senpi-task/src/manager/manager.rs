@@ -528,7 +528,9 @@ pub fn public_start_failure_message(error: &ManagedRunnerError) -> &'static str 
             RunnerFailureKind::ChildTurnFailed => GENERIC_START_FAILURE_MESSAGE,
         },
         ManagedRunnerError::HostSessionOpen(open) => match open {
-            HostSessionOpenError::Host { .. } => "The task host is unavailable.",
+            HostSessionOpenError::Host { .. } | HostSessionOpenError::HostUnavailable(_) => {
+                "The task host is unavailable."
+            }
             HostSessionOpenError::SessionPathInUse { .. } => {
                 "The task host refused the child session (session_path_in_use)."
             }

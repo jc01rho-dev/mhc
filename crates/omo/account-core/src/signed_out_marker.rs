@@ -17,8 +17,7 @@ pub struct SignedOutMarker {
 }
 
 pub fn signed_out_marker_path(home: &str, credential: &str) -> PathBuf {
-    Path::new(home)
-        .join(".omo")
+    crate::account_home::omo_home_in(home)
         .join("account-state")
         .join(format!("{credential}.signed-out.json"))
 }

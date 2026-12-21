@@ -84,6 +84,7 @@ pub async fn search_with_options(
         super::rg::process::check(deadline, signal)?;
         let roots = super::rg::enumerate::resolve_roots(&request, &mut result).await?;
         super::rg::process::check(deadline, signal)?;
+        let guard = super::roots::IdentityGuard::load().await?;
         let walk = super::rg::args::walker_flags(&request);
         let matcher = super::rg::args::matcher_flags(&request);
         ordered = super::rg::enumerate::enumerate_candidates(
@@ -94,6 +95,8 @@ pub async fn search_with_options(
             options.batch_budget,
             deadline,
             signal,
+            &guard.dirs,
+            |canonical, metadata| guard.hides(canonical, metadata),
         )
         .await?;
         walked = true;

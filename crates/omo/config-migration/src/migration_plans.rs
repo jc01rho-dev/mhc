@@ -111,9 +111,9 @@ fn descriptors(
 ) -> Result<Vec<MigrationSourceDescriptor>, DiscoveryFsError> {
     let home_dir = canonical_path(options.home_dir, options)?;
     let path_operations = host_path_operations(options);
+    let omo_home = canonical_path(&crate::discovery::user_omo_home(options), options)?;
     let user_backup_root = path_operations.join(&[
-        &home_dir,
-        ".omo",
+        &omo_home,
         &format!("migration-backup-{timestamp}-opencode-config"),
     ]);
     Ok(sources
@@ -343,7 +343,8 @@ pub fn create_legacy_config_migration_plans(
         return Ok(Vec::new());
     };
     let path_operations = host_path_operations(discovery);
-    let user_target_path = path_operations.join(&[discovery.home_dir, ".omo", "omo.jsonc"]);
+    let omo_home = crate::discovery::user_omo_home(discovery);
+    let user_target_path = path_operations.join(&[&omo_home, "omo.jsonc"]);
 
     let mut user_sources = Vec::new();
     let mut project_sources: Vec<(String, Vec<DiscoveredLegacyConfigSource>)> = Vec::new();
@@ -405,9 +406,7 @@ pub fn create_legacy_config_migration_plans(
         }
         Ok(())
     };
-    let user_omo_directory = discovery
-        .path_operations
-        .join(&[discovery.home_dir, ".omo"]);
+    let user_omo_directory = crate::discovery::user_omo_home(discovery);
     add_reasoning_target(existing_omo_config_path(&user_omo_directory, discovery)?)?;
     for project_root in project_directories(discovery)? {
         let directory = discovery.path_operations.join(&[&project_root, ".omo"]);

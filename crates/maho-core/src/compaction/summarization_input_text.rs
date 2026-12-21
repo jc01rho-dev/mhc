@@ -14,11 +14,10 @@ fn flush_run(run: &mut Vec<Value>, parts: &mut Vec<String>) {
     if run.is_empty() {
         return;
     }
-    let text = serialize_conversation(&convert_to_llm(run));
+    let text = serialize_conversation(&convert_to_llm(std::mem::take(run)));
     if !text.is_empty() {
         parts.push(text);
     }
-    run.clear();
 }
 
 /// Serializes the bounded summary input `kept`, taken from `source` in order, with a marker at each place messages

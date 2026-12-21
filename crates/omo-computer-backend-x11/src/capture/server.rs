@@ -102,6 +102,8 @@ pub struct ClientWindow {
     pub pid: Option<u32>,
     pub focused: bool,
     pub desktop: Option<u32>,
+    /// Root `_NET_CURRENT_DESKTOP` read in the same listing, `None` when the WM omits it.
+    pub current_desktop: Option<u32>,
     pub placement: WindowPlacement,
 }
 

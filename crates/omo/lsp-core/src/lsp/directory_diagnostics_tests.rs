@@ -109,6 +109,7 @@ impl ManagedLspClient for FakeClient {
             (self.handler)(file_path).map(|items| LspDiagnosticsResult {
                 items,
                 transient_error: None,
+                unconfirmed: None,
             })
         })
     }

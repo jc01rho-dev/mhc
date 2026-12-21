@@ -2,7 +2,7 @@
 use maho_ext_api::*;
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -174,4 +174,36 @@ pub fn env_for_home(home: &Path) -> std::collections::BTreeMap<String, String> {
         ("HOME".to_owned(), path.clone()),
         ("USERPROFILE".to_owned(), path),
     ])
+}
+
+pub fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../..")
+}
+
+pub fn overlay_root() -> PathBuf {
+    repo_root().join("assets/omo-latest")
+}
+
+pub fn skills_root() -> PathBuf {
+    overlay_root().join("skills")
+}
+
+pub fn find_bun() -> Option<PathBuf> {
+    // An absolute path is required: the scaffolder test replaces PATH with an empty
+    // directory, so a bare "bun" would no longer resolve at spawn time.
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("bun");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let candidate = Path::new(&home).join(".bun/bin/bun");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }

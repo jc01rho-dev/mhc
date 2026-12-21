@@ -50,6 +50,33 @@ pub fn refusal(
     Box::new(thread_tool_failure(code, message, next_action, details))
 }
 
+/// The recovery step of every refusal that found one session on more than one device.
+pub const DEVICE_ADDRESS_HINT: &str =
+    "Address the session on one device with <device>/<session id>.";
+
+/// The account listing (or device list) that could not be reached (upstream `listingFailure`): `device_unavailable`
+/// with the reason, and the device when one is named. `message` defaults upstream to [`LISTING_UNREACHABLE`].
+pub fn listing_failure(
+    reason: impl Into<String>,
+    message: impl Into<String>,
+    device: Option<&str>,
+) -> ThreadToolFailure {
+    let mut details = Map::new();
+    if let Some(device) = device {
+        details.insert("device".to_owned(), Value::String(device.to_owned()));
+    }
+    details.insert("reason".to_owned(), Value::String(reason.into()));
+    thread_tool_failure(
+        "device_unavailable",
+        message,
+        "Retry when the device service is reachable.",
+        Some(Value::Object(details)),
+    )
+}
+
+/// `listingFailure`'s default message.
+pub const LISTING_UNREACHABLE: &str = "The account's session listing could not be reached.";
+
 pub fn as_failure(refused: &ThreadToolFailure) -> ThreadToolFailure {
     refused.clone()
 }
@@ -332,4 +359,26 @@ where
     map.insert("candidates".to_owned(), Value::Array(candidates));
     error.details = Some(Value::Object(map));
     Box::new(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_listing_failure_is_device_unavailable_with_the_reason_and_only_a_named_device() {
+        let plain = listing_failure("socket closed", LISTING_UNREACHABLE, None);
+        assert_eq!(plain.code.as_str(), "device_unavailable");
+        assert_eq!(plain.details, Some(json!({ "reason": "socket closed" })));
+
+        let named = listing_failure(
+            "timeout".to_owned(),
+            "This device's device service could not list the account's devices.",
+            Some("dev-a"),
+        );
+        assert_eq!(
+            named.details,
+            Some(json!({ "device": "dev-a", "reason": "timeout" }))
+        );
+    }
 }

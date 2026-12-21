@@ -10,6 +10,7 @@ pub mod handle_recovery;
 pub mod handle_session_identity;
 pub mod handle_teardown;
 pub mod host_command_dispatch;
+pub mod host_unavailable;
 pub mod host_warmup;
 pub mod open_session;
 pub mod own_endpoint;
@@ -25,8 +26,44 @@ pub mod store_index;
 pub mod task_parent_wire;
 pub mod unresponsive_close;
 use crate::host::HostError;
+pub use host_unavailable::{HostUnavailableError, HostUnavailableReason};
 pub use session_open::HostSessionOpenError;
 use std::sync::Arc;
+
+/// senpi `RpcHostRunner.delegate` (omo#8975): whether a start failure is a host refusal that allows the child to run
+/// as its own isolated process instead.
+pub fn allows_isolation_fallback(error: &crate::manager::types::ManagedRunnerError) -> bool {
+    matches!(
+        error,
+        crate::manager::types::ManagedRunnerError::HostSessionOpen(
+            HostSessionOpenError::HostUnavailable(unavailable)
+        ) if unavailable.fallback_allowed
+    )
+}
+
+/// senpi `RpcHostRunner.delegate`'s warning for a host refusal that sends a child to its own isolated process: one
+/// warning per reason across the process, so every later fallback of the same kind stays quiet.
+pub fn warn_isolation_fallback(error: &crate::manager::types::ManagedRunnerError) {
+    let crate::manager::types::ManagedRunnerError::HostSessionOpen(
+        HostSessionOpenError::HostUnavailable(unavailable),
+    ) = error
+    else {
+        return;
+    };
+    static WARNED: std::sync::Mutex<Vec<HostUnavailableReason>> = std::sync::Mutex::new(Vec::new());
+    let mut warned = WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if warned.contains(&unavailable.reason) {
+        return;
+    }
+    warned.push(unavailable.reason);
+    eprintln!(
+        "task host refused the child ({}); running it in its own isolated process: {}",
+        unavailable.reason.as_str(),
+        unavailable.detail
+    );
+}
 pub type OpenHostSession = Arc<
     dyn Fn(
             &crate::runners::types::RpcRunnerSpec,
@@ -140,5 +177,36 @@ impl RpcHostRunner {
         let opened = self.opener.settle_teardowns();
         let fallback = (self.settle_fallback)();
         opened.and(fallback)
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use crate::manager::types::ManagedRunnerError;
+
+    fn refusal(fallback_allowed: bool) -> ManagedRunnerError {
+        ManagedRunnerError::HostSessionOpen(HostSessionOpenError::HostUnavailable(
+            HostUnavailableError::new(
+                HostUnavailableReason::ProfileIsolationUnmet,
+                fallback_allowed,
+                "/rpc/shards/p-1.sock discovers extensions",
+            ),
+        ))
+    }
+
+    // omo#8975: only a refusal that allows it sends the child to its own isolated process.
+    #[test]
+    fn only_a_refusal_that_allows_fallback_sends_the_child_to_its_own_process() {
+        assert!(allows_isolation_fallback(&refusal(true)));
+        assert!(!allows_isolation_fallback(&refusal(false)));
+        assert!(!allows_isolation_fallback(
+            &ManagedRunnerError::HostSessionOpen(HostSessionOpenError::Host {
+                message: "own_host_unreachable".into(),
+            },)
+        ));
+        assert!(!allows_isolation_fallback(&ManagedRunnerError::Other(
+            "host_busy".into()
+        )));
     }
 }

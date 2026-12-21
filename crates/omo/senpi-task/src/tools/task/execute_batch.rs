@@ -57,6 +57,7 @@ pub struct ExecuteBatchInput<'a> {
     pub signal: Option<&'a AbortSignal>,
     pub ctx: &'a TaskToolContext,
     pub run_in_background: bool,
+    pub promote: bool,
     pub start_item: &'a StartItem,
     pub skill_summary_for: Option<&'a SkillSummaryFor>,
     pub options: ForegroundWaitOptions,
@@ -446,6 +447,7 @@ fn wait_all(input: &ExecuteBatchInput<'_>, live: &[&StartedTask]) -> Vec<Settled
     let signal = input.signal;
     let ctx = input.ctx;
     let options = &input.options;
+    let promote = input.promote;
     std::thread::scope(|scope| {
         let handles: Vec<_> = live
             .iter()
@@ -458,6 +460,7 @@ fn wait_all(input: &ExecuteBatchInput<'_>, live: &[&StartedTask]) -> Vec<Settled
                         signal,
                         ctx,
                         options: options.clone(),
+                        promote,
                     })
                 })
             })
@@ -490,6 +493,7 @@ fn sync_result(input: &ExecuteBatchInput<'_>, starts: &[BatchStart<'_>]) -> Task
     }
 
     let mut live_index = 0;
+    let mut promoted: Vec<String> = Vec::new();
     let outputs: Vec<BatchItemOutput> = starts
         .iter()
         .map(|start| match start {
@@ -516,6 +520,7 @@ fn sync_result(input: &ExecuteBatchInput<'_>, starts: &[BatchStart<'_>]) -> Task
                         record_output(record, result, skills.as_ref())
                     }
                     Some(Some(Ok(ForegroundWaitResult::Promoted { budget_seconds }))) => {
+                        promoted.push(result.task_id().to_string());
                         promoted_output(item, result, skills.as_ref(), *budget_seconds)
                     }
                     Some(Some(Err(error))) => {
@@ -542,6 +547,7 @@ fn sync_result(input: &ExecuteBatchInput<'_>, starts: &[BatchStart<'_>]) -> Task
             status: status.to_string(),
             mode: TaskToolMode::Spawn,
             run_in_background: Some(run_in_background),
+            promoted,
             items: Some(items),
             ..Default::default()
         },
