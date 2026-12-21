@@ -1442,7 +1442,7 @@ impl HostCore {
             self.fanout
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .has_actor(c)
+                .has_connection(c)
         };
         let holds_sessions = |c: &str| {
             !self
@@ -1482,7 +1482,7 @@ impl HostCore {
             self.fanout
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .has_actor(c)
+                .has_connection(c)
         };
         let holds_sessions = |c: &str| {
             !self
@@ -12576,7 +12576,6 @@ async fn serve_socket_connection(
         let begin = core.occupancy_begin(&connection, &line);
         let core = core.clone();
         let tag = connection.clone();
-        let line_for_end = line.clone();
         commands.push(Box::pin(async move {
             let result = core.handle(Some(&tag), &line).await;
             if begin {

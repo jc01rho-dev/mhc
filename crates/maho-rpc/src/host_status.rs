@@ -166,7 +166,7 @@ async fn read_host_status_in_key_root(
         let reply = read_session_listing(socket, include_workers, timeout_ms).await;
         (
             parse_session_rows(&reply),
-            Some(restoring_from_listing_reply(&reply)),
+            restoring_from_listing_reply(&reply),
         )
     };
     let sessions = count_sessions(&listing);
@@ -290,6 +290,23 @@ pub fn process_start_time_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_restoring_uses_none_for_missing_progress() {
+        assert_eq!(restoring_from_listing_reply(&Value::Null), None);
+        assert_eq!(restoring_from_listing_reply(&serde_json::json!({})), None);
+        assert_eq!(
+            restoring_from_listing_reply(&serde_json::json!({"handover": {"pending": 1}})),
+            Some(true)
+        );
+        assert_eq!(
+            restoring_from_listing_reply(
+                &serde_json::json!({"handover": {"pending": 0, "predecessor_draining": false}})
+            ),
+            Some(false)
+        );
+    }
+
     #[test]
     fn defaults_malformed_rows_and_counts_foreign_occupancy() {
         let counts = session_counts(
