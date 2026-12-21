@@ -28193,6 +28193,8 @@ async fn drained_settled_session_refuses_late_prompt_and_keeps_drain_hold() {
         .expect("first turn");
     session.hold_automatic_turns();
     assert!(session.drain_held());
+    let lifecycle_before = session.lifecycle_snapshot();
+    let human_pending_before = session.lifecycle_human_pending.load(Ordering::SeqCst);
 
     let err = session
         .prompt(
@@ -28209,6 +28211,11 @@ async fn drained_settled_session_refuses_late_prompt_and_keeps_drain_hold() {
         "{err}"
     );
     assert!(session.drain_held(), "refused input keeps the drain hold");
+    assert_eq!(session.lifecycle_snapshot(), lifecycle_before);
+    assert_eq!(
+        session.lifecycle_human_pending.load(Ordering::SeqCst),
+        human_pending_before
+    );
     assert_eq!(session.pending_message_count(), 0);
     assert!(
         !session
@@ -29366,4 +29373,27 @@ async fn a_quota_diagnostic_failure_records_the_run_limit_reset() {
     let run_limit = session.state().run_limit.clone();
     assert!(run_limit.failure);
     assert_eq!(run_limit.resets, [reset_at]);
+
+    // A new run clears prior limit failures/resets instead of leaking across runs.
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::AgentStart,
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    assert_eq!(
+        session.state().run_limit,
+        crate::retry_fallback::run_limit::RunLimit::default()
+    );
+
+    // Settling an active run consumes and resets `run_limit` once.
+    session.state().run_limit.failure = true;
+    session.state().run_limit.fallback_exhausted = true;
+    session.state().run_limit.resets.push(reset_at);
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.emit_agent_settled().await;
+    assert_eq!(
+        session.state().run_limit,
+        crate::retry_fallback::run_limit::RunLimit::default()
+    );
 }

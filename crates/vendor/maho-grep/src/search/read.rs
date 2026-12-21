@@ -73,6 +73,17 @@ fn open_candidate(path: &Path) -> io::Result<File> {
 /// an oversized single line into a search error instead of an OOM.
 pub(super) const SEARCH_HEAP_LIMIT: usize = 64 * 1024 * 1024;
 
+#[derive(Debug)]
+struct IdentityFileRefused(String);
+
+impl std::fmt::Display for IdentityFileRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "IDENTITY_FILE_REFUSED {}", self.0)
+    }
+}
+
+impl std::error::Error for IdentityFileRefused {}
+
 fn search_file(
     candidate: &Candidate,
     options: &GrepOptions,
@@ -88,7 +99,7 @@ fn search_file(
             Ok(true) => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    format!("IDENTITY_FILE_REFUSED {path}"),
+                    IdentityFileRefused(path.clone()),
                 ));
             }
             Ok(false) => {}
@@ -129,7 +140,13 @@ pub(super) fn search_one(
     match search_file(candidate, options, regex, cancel, identities) {
         Ok(result) => Ok(result),
         Err(error) if cancel.is_aborted() || cancel.timed_out() => Err(error),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Err(error),
+        Err(error)
+            if error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<IdentityFileRefused>()) =>
+        {
+            Err(error)
+        }
         Err(error) => Ok(FileResult {
             warning: Some(GrepWarning {
                 path: Some(candidate.display.clone()),

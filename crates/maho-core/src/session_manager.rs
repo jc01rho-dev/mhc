@@ -1160,6 +1160,7 @@ pub struct SessionManager {
     cwd: String,
     persist: bool,
     flushed: bool,
+    deferred_migration_hash: Option<String>,
     /// The file `persist_header_now` created in this process; only it may be discarded on close (senpi#3263).
     owned_header_file: Option<String>,
     file_entries: Vec<Value>,
@@ -1287,6 +1288,7 @@ impl SessionManager {
             cwd: resolve_path(cwd, cwd, &PathInputOptions::default()),
             persist,
             flushed: false,
+            deferred_migration_hash: None,
             owned_header_file: None,
             file_entries: Vec::new(),
             entries_cache: EntriesCache::default(),
@@ -1816,6 +1818,7 @@ impl SessionManager {
         self.trimmed_entry_count = 0;
         self.resident_store.clear();
         self.malformed_move_id_at_load = false;
+        self.deferred_migration_hash = None;
         let Some(current) = self.session_file.clone() else {
             return Ok(());
         };
@@ -1840,6 +1843,14 @@ impl SessionManager {
             if self.persist {
                 self.settle_final_line(&current, recovery_cause)?;
             }
+            self.deferred_migration_hash = None;
+            let original_raw_hash = if self.persist && is_legacy_session_file(&current) {
+                Some(hash_file_raw_bytes(&current).map_err(|error| {
+                    format!("Failed to read legacy session before migration: {error}")
+                })?)
+            } else {
+                None
+            };
             // PERF-DIVERGENCE(senpi session-manager.ts): upstream parses every entry, then externalizes the
             // list. Here each entry's large strings move into a staging store as its line is parsed and are
             // handed to the resident store once this session's blob directory is settled, so loading never
@@ -1860,20 +1871,8 @@ impl SessionManager {
                 },
             );
             let mut malformed_move_id = false;
-            let mut original_hash: Option<sha2::Sha256> = None;
             let (entries, identity) = {
-                let mut saw_header = false;
                 let mut prepare = |entry: &mut Value| {
-                    if !saw_header {
-                        saw_header = true;
-                        let version = entry.get("version").and_then(Value::as_i64).unwrap_or(1);
-                        if entry_type(entry) == "session" && version < CURRENT_SESSION_VERSION {
-                            original_hash = Some(<sha2::Sha256 as sha2::Digest>::new());
-                        }
-                    }
-                    if let Some(hasher) = original_hash.as_mut() {
-                        migration_fingerprint_line(hasher, entry);
-                    }
                     crate::session_move::extension_state::fold_malformed_move_id(
                         &mut malformed_move_id,
                         entry,
@@ -1932,44 +1931,49 @@ impl SessionManager {
             // is the authority for every entry, so clearing them bounds the directory to one process lifetime.
             self.release_blobs_dir_unless_shared();
             self.resident_store.absorb(&staging);
+            let mut migration_deferred = false;
             if migrate_to_current_version(&mut self.file_entries) {
                 #[cfg(test)]
                 tests::run_before_migration_recheck_hook();
                 if self.persist {
+                    let expected = original_raw_hash.ok_or_else(|| {
+                        "Failed to fingerprint legacy session before migration".to_owned()
+                    })?;
                     match crate::session_file_lock::lock_transcript(&current) {
                         Ok(_lock) => {
-                            if let Some(expected) = original_hash
-                                .map(|hasher| hex::encode(sha2::Digest::finalize(hasher)))
-                            {
-                                let mut on_disk = <sha2::Sha256 as sha2::Digest>::new();
-                                for entry in load_entries_from_file(&current) {
-                                    migration_fingerprint_line(&mut on_disk, &entry);
-                                }
-                                if hex::encode(sha2::Digest::finalize(on_disk)) != expected {
-                                    return Err(
-                                        "Session changed during migration; reopen it before writing"
-                                            .to_owned(),
-                                    );
-                                }
+                            let on_disk = hash_file_raw_bytes(&current).map_err(|error| {
+                                format!("Failed to verify session before migration: {error}")
+                            })?;
+                            if on_disk != expected {
+                                return Err(
+                                    "Session changed during migration; reopen it before writing"
+                                        .to_owned(),
+                                );
                             }
+                            self.last_write_error = None;
                             self.rewrite_file_locked(&current);
+                            if let Some(error) = self.last_write_error.take() {
+                                return Err(format!("Failed to rewrite migrated session: {error}"));
+                            }
                         }
                         Err(error) if crate::session_file_lock::unavailable(&error) => {
                             self.last_write_error = None;
+                            self.deferred_migration_hash = Some(expected);
+                            migration_deferred = true;
                         }
                         Err(error) => {
-                            self.last_write_error = Some(error.to_string());
+                            return Err(format!("Failed to lock session for migration: {error}"));
                         }
                     }
                 }
             }
             self.build_index();
-            self.flushed = true;
+            self.flushed = !migration_deferred;
             // senpi#7762: the history before the latest compaction is only ever read through a
             // whole-history read, so an open folds it into one stub-sized mirror now instead of keeping
             // every pre-compaction entry of a long session resident. The same trim a live compaction
             // applies, applied to the file's own last compaction.
-            if trim_at_load {
+            if trim_at_load && !migration_deferred {
                 self.trim_mirror_at_load();
             }
         } else {
@@ -2076,6 +2080,7 @@ impl SessionManager {
         self.settled_cache = crate::session_settled::NOT_SETTLED;
         self.usage_totals = UsageTotals::default();
         self.flushed = false;
+        self.deferred_migration_hash = None;
         timestamp
     }
 
@@ -2279,7 +2284,26 @@ impl SessionManager {
                 return;
             }
         };
+        if let Some(expected) = self.deferred_migration_hash.clone() {
+            match hash_file_raw_bytes(&session_file) {
+                Ok(on_disk) if on_disk == expected => {}
+                Ok(_) => {
+                    self.last_write_error = Some(
+                        "Session changed during migration; reopen it before writing".to_owned(),
+                    );
+                    return;
+                }
+                Err(error) => {
+                    self.last_write_error = Some(error.to_string());
+                    return;
+                }
+            }
+        }
+        self.last_write_error = None;
         self.rewrite_file_locked(&session_file);
+        if self.last_write_error.is_none() && self.deferred_migration_hash.take().is_some() {
+            self.flushed = true;
+        }
     }
 
     fn rewrite_file_locked(&mut self, session_file: &str) {
@@ -2330,6 +2354,23 @@ impl SessionManager {
             .assert_owned(&session_file)
             .map_err(std::io::Error::other)?;
         crate::session_write_reservation::reserve_session_write(&session_file);
+        if let Some(expected) = self.deferred_migration_hash.clone() {
+            let _lock = crate::session_file_lock::lock_transcript(&session_file)?;
+            let on_disk = hash_file_raw_bytes(&session_file)?;
+            if on_disk != expected {
+                return Err(std::io::Error::other(
+                    "Session changed during migration; reopen it before writing",
+                ));
+            }
+            self.last_write_error = None;
+            self.rewrite_file_locked(&session_file);
+            if let Some(error) = self.last_write_error.take() {
+                return Err(std::io::Error::other(error));
+            }
+            self.deferred_migration_hash = None;
+            self.flushed = true;
+            return Ok(());
+        }
         // PERF-DIVERGENCE(senpi session-manager.ts _persist): upstream scans every entry for an assistant message on each append; once flushed both branches below append the line regardless, so this skips the O(n) scan (and the materialize) then. Bytes written are identical.
         if self.flushed {
             let _lock = crate::session_file_lock::lock_transcript(&session_file)?;
@@ -4590,10 +4631,45 @@ pub fn serialize_entry(entry: &Value) -> String {
     serde_json::to_string(entry).unwrap_or_else(|_| "null".to_owned())
 }
 
-fn migration_fingerprint_line(hasher: &mut sha2::Sha256, entry: &Value) {
+fn is_legacy_session_file(file_path: &str) -> bool {
+    let Ok(file) = std::fs::File::open(file_path) else {
+        return false;
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match std::io::BufRead::read_line(&mut reader, &mut line) {
+            Ok(0) => return false,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(header) = serde_json::from_str::<Value>(trimmed) else {
+                    return true;
+                };
+                let version = header.get("version").and_then(Value::as_i64).unwrap_or(1);
+                return !(entry_type(&header) == "session" && version >= CURRENT_SESSION_VERSION);
+            }
+            Err(_) => return true,
+        }
+    }
+}
+
+fn hash_file_raw_bytes(file_path: &str) -> std::io::Result<String> {
     use sha2::Digest;
-    hasher.update(serialize_entry(entry).as_bytes());
-    hasher.update(b"\n");
+    let mut file = std::fs::File::open(file_path)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn append_line(session_file: &str, entry: &Value, separator: bool) -> std::io::Result<()> {
@@ -4766,16 +4842,75 @@ impl crate::session_history_reduce::HistorySource for ManagerHistory<'_> {
 
     fn visit_branch(&self, tip: &str, visit: &mut dyn FnMut(Value)) {
         let manager = self.0;
-        if manager.mirror_trimmed && manager.session_file.is_some() {
-            let entries = manager.entries();
-            if !entries
-                .iter()
-                .any(|entry| entry.get("id").and_then(Value::as_str) == Some(tip))
-            {
+        if manager.mirror_trimmed
+            && let Some(session_file) = manager.session_file.as_deref()
+        {
+            let mut graph: HashMap<String, (Option<String>, usize)> = HashMap::new();
+            let mut seq = 0usize;
+            visit_persisted_entries(session_file, &mut |entry| {
+                let current = seq;
+                seq += 1;
+                if entry_type(&entry) != "session"
+                    && let Some(id) = entry.get("id").and_then(Value::as_str)
+                {
+                    let parent = entry
+                        .get("parentId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    graph.insert(id.to_owned(), (parent, current));
+                }
+                ControlFlow::Continue(())
+            });
+            if !graph.contains_key(tip) {
                 return;
             }
-            for entry in build_session_path(&entries, Some(tip)) {
-                visit(entry);
+            let mut path_seqs: Vec<usize> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut cursor = Some(tip.to_owned());
+            while let Some(id) = cursor {
+                if !seen.insert(id.clone()) {
+                    break;
+                }
+                let Some((parent, order)) = graph.get(&id) else {
+                    break;
+                };
+                path_seqs.push(*order);
+                cursor = parent.clone();
+            }
+            path_seqs.reverse();
+            let ordered_in_file = path_seqs.windows(2).all(|window| window[0] < window[1]);
+            let mut wanted: std::collections::HashSet<usize> = path_seqs.iter().copied().collect();
+            let mut scan = 0usize;
+            if ordered_in_file {
+                visit_persisted_entries(session_file, &mut |entry| {
+                    let current = scan;
+                    scan += 1;
+                    if wanted.remove(&current) {
+                        visit(manager.resident_store.materialize(&entry));
+                        if wanted.is_empty() {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    ControlFlow::Continue(())
+                });
+            } else {
+                let mut collected: HashMap<usize, Value> = HashMap::with_capacity(path_seqs.len());
+                visit_persisted_entries(session_file, &mut |entry| {
+                    let current = scan;
+                    scan += 1;
+                    if wanted.remove(&current) {
+                        collected.insert(current, manager.resident_store.materialize(&entry));
+                        if wanted.is_empty() {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    ControlFlow::Continue(())
+                });
+                for order in path_seqs {
+                    if let Some(entry) = collected.remove(&order) {
+                        visit(entry);
+                    }
+                }
             }
             return;
         }
@@ -4871,6 +5006,77 @@ mod tests {
                 )
             }),
             "unexpected staging or lock artifacts left behind: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn opening_a_v2_file_refuses_migration_when_peer_appends_torn_bytes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let path = tmp.path().join("legacy-torn.jsonl");
+        let fixture = format!(
+            "{}\n{}\n",
+            json!({"type":"session","version":2,"id":"legacy-torn","timestamp":"2026-01-01T00:00:00.000Z","cwd":dir}),
+            json!({"type":"message","id":"m1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"hello","timestamp":1}})
+        );
+        let torn = format!("{fixture}{{\"type\":\"message\",\"id\":\"peer");
+        std::fs::write(&path, &fixture).expect("write fixture");
+        let hook_path = path.clone();
+        let hook_torn = torn.clone();
+        BEFORE_MIGRATION_RECHECK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(&hook_path, &hook_torn).expect("peer torn write");
+            }));
+        });
+        let err = SessionManager::open(&path.to_string_lossy(), Some(&dir), None, None)
+            .expect_err("migration must detect unparseable torn bytes added by a peer");
+        assert!(err.to_lowercase().contains("changed"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), torn);
+    }
+
+    #[test]
+    fn opening_a_locked_v2_file_defers_migration_and_rewrites_whole_v3_on_first_write() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let path = tmp.path().join("legacy-locked.jsonl");
+        let fixture = format!(
+            "{}\n{}\n",
+            json!({"type":"session","version":2,"id":"legacy-locked","timestamp":"2026-01-01T00:00:00.000Z","cwd":dir}),
+            json!({"type":"message","id":"m1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"hello","timestamp":1}})
+        );
+        std::fs::write(&path, &fixture).expect("write fixture");
+        let path_s = path.to_string_lossy().into_owned();
+
+        let held = crate::session_file_lock::lock_transcript(&path_s).expect("hold lock");
+        let mut manager = SessionManager::open(&path_s, Some(&dir), None, None)
+            .expect("locked v2 file opens with deferred migration");
+        assert!(!manager.flushed);
+        assert!(manager.deferred_migration_hash.is_some());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("disk unchanged"),
+            fixture
+        );
+
+        manager.append_message(json!({"role":"user","content":"while-locked","timestamp":2}));
+        assert!(manager.last_write_error.is_some());
+        assert_eq!(std::fs::read_to_string(&path).expect("still v2"), fixture);
+
+        drop(held);
+        manager.append_message(json!({"role":"user","content":"after-unlock","timestamp":3}));
+        assert_eq!(manager.last_write_error, None);
+        assert!(manager.flushed);
+        assert!(manager.deferred_migration_hash.is_none());
+        let rewritten = load_entries_from_file(&path_s);
+        assert_eq!(rewritten[0]["version"], CURRENT_SESSION_VERSION);
+        assert!(
+            rewritten
+                .iter()
+                .any(|e| e["message"]["content"] == "while-locked")
+        );
+        assert!(
+            rewritten
+                .iter()
+                .any(|e| e["message"]["content"] == "after-unlock")
         );
     }
 
@@ -8017,6 +8223,7 @@ mod tests {
             session.reduce_history_branch(&BRANCH_IDS_FOLD, &abandoned),
             vec![root.clone(), abandoned.clone()]
         );
+        assert!(!session.has_materialized_view());
         let next = id_of(session.append_custom("note", Some(json!("next"))));
         assert_eq!(
             session.reduce_history_branch(&BRANCH_IDS_FOLD, &next),

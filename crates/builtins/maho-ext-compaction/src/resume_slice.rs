@@ -1,6 +1,9 @@
 use crate::model_usability_budget::ModelUsabilityBudgetProjection;
 use maho_core::{
-    compaction::compaction::{estimate_tokens, find_cut_point},
+    compaction::{
+        compaction::{estimate_tokens, find_cut_point},
+        resume_slice::{plan_at_earliest_fitting_user_turn, resume_slice_user_turns},
+    },
     session_manager::build_session_context,
 };
 use serde_json::{Value, json};
@@ -77,42 +80,44 @@ pub fn plan_resume_slice(
             .unwrap_or(i + 1)
     });
     let summary = build_slice_summary(entries);
+    let plan_at = |cut_index: usize| -> Option<ResumeSlicePlan> {
+        let id = entries
+            .get(cut_index)
+            .and_then(|e| e.get("id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())?;
+        let mut preview = entries.to_vec();
+        let mut checkpoint = json!({"type":"compaction","id":PREVIEW_ENTRY_ID,"parentId":entries.last().and_then(|e|e.get("id")),"timestamp":"1970-01-01T00:00:00.000Z","summary":summary,"firstKeptEntryId":id,"tokensBefore":projection.live_context_tokens,"fromHook":false});
+        if let Some(pin) = maho_core::session_brief::pin_before_kept_window(entries, id) {
+            checkpoint["firstUserMessage"] = pin;
+        }
+        preview.push(checkpoint);
+        let after = build_session_context(&preview, Some(PREVIEW_ENTRY_ID))
+            .messages
+            .iter()
+            .map(estimate_tokens)
+            .sum::<u64>() as f64;
+        (after + overhead <= projection.context_window).then(|| ResumeSlicePlan {
+            first_kept_entry_id: id.into(),
+            summary: summary.clone(),
+            tokens_before: projection.live_context_tokens,
+            tokens_after: after,
+            dropped_entries: cut_index.saturating_sub(boundary),
+        })
+    };
     let mut measured = None;
     while target >= 1024.0 {
         let cut = find_cut_point(entries, boundary, entries.len(), target as i64);
         if measured != Some(cut.first_kept_entry_index) {
             measured = Some(cut.first_kept_entry_index);
-            if let Some(id) = entries
-                .get(cut.first_kept_entry_index)
-                .and_then(|e| e.get("id"))
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-            {
-                let mut preview = entries.to_vec();
-                let mut checkpoint = json!({"type":"compaction","id":PREVIEW_ENTRY_ID,"parentId":entries.last().and_then(|e|e.get("id")),"timestamp":"1970-01-01T00:00:00.000Z","summary":summary,"firstKeptEntryId":id,"tokensBefore":projection.live_context_tokens,"fromHook":false});
-                if let Some(pin) = maho_core::session_brief::pin_before_kept_window(entries, id) {
-                    checkpoint["firstUserMessage"] = pin;
-                }
-                preview.push(checkpoint);
-                let after = build_session_context(&preview, Some(PREVIEW_ENTRY_ID))
-                    .messages
-                    .iter()
-                    .map(estimate_tokens)
-                    .sum::<u64>() as f64;
-                if after + overhead <= projection.context_window {
-                    return Some(ResumeSlicePlan {
-                        first_kept_entry_id: id.into(),
-                        summary,
-                        tokens_before: projection.live_context_tokens,
-                        tokens_after: after,
-                        dropped_entries: cut.first_kept_entry_index.saturating_sub(boundary),
-                    });
-                }
+            if let Some(plan) = plan_at(cut.first_kept_entry_index) {
+                return Some(plan);
             }
         }
         target = (target / 2.0).floor();
     }
-    None
+    let user_turns = resume_slice_user_turns(entries, boundary);
+    plan_at_earliest_fitting_user_turn(&user_turns, plan_at)
 }
 
 #[cfg(test)]
@@ -145,5 +150,52 @@ mod tests {
             .1;
         assert_eq!(bounded.encode_utf16().count(), 8000);
         assert!(bounded.ends_with("\u{fffd}\n[Earlier checkpoint truncated]"));
+    }
+
+    #[test]
+    fn plan_resume_slice_drops_oversized_oldest_turn_and_refuses_only_failed_request() {
+        let projection = ModelUsabilityBudgetProjection {
+            model: "faux/small".into(),
+            context_window: 10_000.0,
+            live_context_tokens: 20_000.0,
+            system_prompt_tokens: 1_000.0,
+            active_tool_schema_tokens: 0.0,
+            output_reserve_tokens: 1_000.0,
+            compaction_reserve_tokens: 1_000.0,
+            speculation_lead_tokens: 0.0,
+            safety_margin_tokens: 0.0,
+            safety_margin_profile: "default",
+            required_tokens: 23_000.0,
+            shortfall_tokens: 13_000.0,
+            usable: false,
+            admission: crate::model_usability_budget::ModelUsabilityAdmission::Resume,
+            verdict: crate::model_usability_budget::ModelUsabilityVerdict::FitsAfterCompaction,
+            post_compaction_required_tokens: 4_000.0,
+            compaction_required_tokens: 23_000.0,
+            kept_first_message_tokens: 0.0,
+            kept_first_message_outgrows_window: false,
+        };
+        let brief = "w ".repeat(800);
+        let huge_turn = "w ".repeat(14_000);
+        let entries = vec![
+            json!({"type":"message","id":"u0","parentId":null,"timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":brief,"timestamp":0}}),
+            json!({"type":"message","id":"u1","parentId":"u0","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":huge_turn,"timestamp":1}}),
+            json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"api":"faux","provider":"faux","model":"small","stopReason":"stop","timestamp":2}}),
+            json!({"type":"message","id":"u2","parentId":"a1","timestamp":"2026-01-01T00:00:03.000Z","message":{"role":"user","content":"later turn","timestamp":3}}),
+            json!({"type":"message","id":"a2","parentId":"u2","timestamp":"2026-01-01T00:00:04.000Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"api":"faux","provider":"faux","model":"small","stopReason":"stop","timestamp":4}}),
+        ];
+        let plan = plan_resume_slice(&entries, &projection)
+            .expect("fallback must cut at earliest fitting user turn");
+        assert_eq!(plan.first_kept_entry_id, "u2");
+        assert!(plan.tokens_after + 3_000.0 <= 10_000.0);
+
+        let failed_only = vec![
+            json!({"type":"message","id":"u0","parentId":null,"timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":brief,"timestamp":0}}),
+            json!({"type":"message","id":"u1","parentId":"u0","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":huge_turn,"timestamp":1}}),
+            json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"api":"faux","provider":"faux","model":"small","stopReason":"stop","timestamp":2}}),
+            json!({"type":"message","id":"u2","parentId":"a1","timestamp":"2026-01-01T00:00:03.000Z","message":{"role":"user","content":"failed turn","timestamp":3}}),
+            json!({"type":"message","id":"a2","parentId":"u2","timestamp":"2026-01-01T00:00:04.000Z","message":{"role":"assistant","content":[],"api":"faux","provider":"faux","model":"small","stopReason":"error","errorMessage":"boom","timestamp":4}}),
+        ];
+        assert_eq!(plan_resume_slice(&failed_only, &projection), None);
     }
 }

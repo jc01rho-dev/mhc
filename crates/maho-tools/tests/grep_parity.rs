@@ -260,3 +260,47 @@ async fn ripgrep_searches_more_than_one_descriptor_batch() {
     assert_eq!(result.files_searched, 205);
     assert_eq!(result.counts.matches, Some(204));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rg_engine_warns_and_continues_past_unreadable_sibling_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let tree = directory.path().join("tree");
+    std::fs::create_dir_all(&tree).expect("tree");
+    let readable = tree.join("good.txt");
+    let unreadable = tree.join("locked.txt");
+    std::fs::write(&readable, "needle\n").expect("readable");
+    std::fs::write(&unreadable, "needle\n").expect("unreadable");
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod 000");
+    if std::fs::File::open(&unreadable).is_ok() {
+        let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644));
+        return;
+    }
+
+    let cwd = tree.to_string_lossy().into_owned();
+    let outcome = rg_engine::search(
+        GrepEngineRequest {
+            pattern: "needle".into(),
+            cwd: cwd.clone(),
+            paths: vec![cwd],
+            ..Default::default()
+        },
+        &AbortSignal::default(),
+    )
+    .await;
+    let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644));
+    let result = outcome.expect("unreadable sibling must warn, not abort rg search");
+    let matched: Vec<&str> = result.matches.iter().map(|m| m.path.as_str()).collect();
+    assert_eq!(matched, vec!["good.txt"]);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|warning| warning.path.as_deref() == Some("locked.txt")
+                && warning.code == "IO_ERROR"),
+        "{:?}",
+        result.warnings
+    );
+}

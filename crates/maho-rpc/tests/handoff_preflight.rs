@@ -622,6 +622,25 @@ async fn draining_host_past_grace_refuses_late_prompt_on_idle_session_and_parks_
     let session_path = dir.path().join("late-refusal.jsonl");
     let session_id = open_session(&core, &mut client, &session_path).await;
 
+    let session = {
+        let registry = core.registry.lock().await;
+        registry
+            .get(&session_id)
+            .and_then(|entry| entry.runtime.as_ref())
+            .expect("open runtime")
+            .session()
+            .clone()
+    };
+    let (settled_tx, mut settled_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _settled_sub = session.subscribe(Arc::new(move |event| {
+        if matches!(
+            event,
+            maho_core::agent_session::AgentSessionEvent::AgentSettled
+        ) {
+            let _ = settled_tx.send(());
+        }
+    }));
+
     let run_core = Arc::clone(&core);
     let run_sid = session_id.clone();
     let first = tokio::spawn(async move {
@@ -650,25 +669,17 @@ async fn draining_host_past_grace_refuses_late_prompt_on_idle_session_and_parks_
         .expect("first settled")
         .expect("join")
         .expect("handle");
-
-    // Wait for the runtime's handoff activity to settle before sending the late prompt.
-    for _ in 0..200 {
-        let busy = {
-            let registry = core.registry.lock().await;
-            registry
-                .get(&session_id)
-                .and_then(|entry| entry.runtime.as_ref())
-                .is_some_and(|runtime| {
-                    maho_rpc::handoff_activity::is_handoff_busy(
-                        runtime.session().activity_snapshot(),
-                    )
-                })
-        };
-        if !busy {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(BOUND, settled_rx.recv())
+        .await
+        .expect("first turn settled")
+        .expect("settled event");
+    tokio::time::timeout(BOUND, session.wait_for_idle())
+        .await
+        .expect("first turn idle");
+    assert!(
+        !maho_rpc::handoff_activity::is_handoff_busy(session.activity_snapshot()),
+        "session must be handoff-idle after AgentSettled"
+    );
 
     core.handle(
         Some("c"),
@@ -677,20 +688,26 @@ async fn draining_host_past_grace_refuses_late_prompt_on_idle_session_and_parks_
     )
     .await
     .expect("late handle");
-    let late_reply = reply_to(&mut client, "p2").await;
+    let mut late_reply = None;
+    let mut saw_closed = false;
+    tokio::time::timeout(BOUND, async {
+        while late_reply.is_none() || !saw_closed {
+            let record = next(&mut client).await;
+            if record["id"] == "p2" {
+                late_reply = Some(record);
+            } else if record["type"] == "session_closed" && record["sessionId"] == session_id {
+                saw_closed = true;
+            }
+        }
+    })
+    .await
+    .expect("late prompt refused and idle session parked");
+    let late_reply = late_reply.expect("late reply");
     assert_eq!(late_reply["success"], false, "{late_reply}");
     assert_eq!(late_reply["errorCode"], "handoff_preflight_expired");
     let texts = user_texts(&session_path);
     assert!(texts.iter().any(|text| text == "first"), "{texts:?}");
     assert!(!texts.iter().any(|text| text == "late"), "{texts:?}");
-
-    for _ in 0..200 {
-        if !loaded(&core, &session_id).await {
-            break;
-        }
-        core.drain_sweep().await;
-        tokio::task::yield_now().await;
-    }
     assert!(
         !loaded(&core, &session_id).await,
         "refused idle session must park via drain_sweep"

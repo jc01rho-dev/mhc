@@ -448,7 +448,7 @@ impl RetirementLock {
 
     /// Removes the marker.
     pub fn clear(&self) -> Result<(), RetirementFault> {
-        // Ownership was rechecked by `RetirementAdmission::consume` before this call (senpi#8969).
+        self.assert_held()?;
         let store = store_dir(&self.agent_dir);
         match std::fs::remove_file(marker_file(&self.agent_dir, &self.id)) {
             Ok(()) => self
@@ -717,10 +717,27 @@ async fn reclaim_retirement_directory(path: &Path) -> io::Result<bool> {
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     ));
     match std::fs::rename(path, &dir_aside) {
-        Ok(()) => {
-            let _ = std::fs::remove_dir_all(&dir_aside);
-            Ok(true)
-        }
+        Ok(()) => match std::fs::symlink_metadata(&dir_aside) {
+            Ok(meta) if meta.is_dir() && (raw.is_some() || lock_predates_boot(&dir_aside)) => {
+                let _ = std::fs::remove_dir_all(&dir_aside);
+                Ok(true)
+            }
+            Ok(meta) => {
+                // A racing contender replaced `path` (e.g. with a fresh file lock) before our
+                // rename; restore it without clobbering any newer lock.
+                if meta.is_dir() {
+                    if !path.exists() {
+                        let _ = std::fs::rename(&dir_aside, path);
+                    }
+                } else if std::fs::hard_link(&dir_aside, path).is_ok() {
+                    let _ = std::fs::remove_file(&dir_aside);
+                } else if !path.exists() {
+                    let _ = std::fs::rename(&dir_aside, path);
+                }
+                Ok(false)
+            }
+            Err(_) => Ok(false),
+        },
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
         Err(_) => Ok(false),
     }
@@ -1903,6 +1920,35 @@ mod tests {
         held.rollback().unwrap();
 
         assert_eq!(read_session_retirement(agent, id).unwrap(), Some(marker));
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), replacement);
+    }
+
+    #[tokio::test]
+    async fn direct_lock_clear_refuses_when_lock_was_lost() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = temp.path();
+        let id = "direct-clear";
+        let store = store_dir(agent);
+        std::fs::create_dir_all(&store).unwrap();
+        let lock = RetirementLock::acquire(agent.to_path_buf(), id.into())
+            .await
+            .unwrap();
+        let marker = lock.record(RetirementReason::Requested).unwrap();
+        let lock_path = store.join(format!("{id}.json.lock"));
+        let (_, start) = crate::schedule::runner_lease::native_identity().unwrap();
+        let replacement = serde_json::json!({
+            "pid": std::process::id(),
+            "processStartedAtMs": start,
+            "token": "stolen",
+        })
+        .to_string();
+        std::fs::write(&lock_path, &replacement).unwrap();
+
+        let err = lock.clear().unwrap_err();
+        assert_eq!(err.code(), "retirement_store_unavailable");
+        assert_eq!(err.detail()["action"], "check_retirement_store_and_retry");
+        assert_eq!(read_session_retirement(agent, id).unwrap(), Some(marker));
+        lock.release().unwrap();
         assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), replacement);
     }
 

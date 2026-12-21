@@ -206,35 +206,65 @@ struct DecodedTrustFile {
     data: Arc<TrustFile>,
 }
 
-static LAST_DECODED: Mutex<Option<DecodedTrustFile>> = Mutex::new(None);
+struct TrustFileCache {
+    slot: Mutex<Option<DecodedTrustFile>>,
+    #[cfg(test)]
+    parses: Mutex<Vec<String>>,
+}
 
-fn decode_trust_file(path: &str, text: &str) -> Result<Arc<TrustFile>, String> {
-    {
-        let last = LAST_DECODED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cached) = last.as_ref()
-            && cached.path == path
-            && cached.text == text
-        {
+impl TrustFileCache {
+    const fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
             #[cfg(test)]
-            tests::record_parse(text, false);
-            return Ok(Arc::clone(&cached.data));
+            parses: Mutex::new(Vec::new()),
         }
     }
+
+    fn decode(&self, path: &str, text: &str) -> Result<Arc<TrustFile>, String> {
+        {
+            let last = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = last.as_ref()
+                && cached.path == path
+                && cached.text == text
+            {
+                return Ok(Arc::clone(&cached.data));
+            }
+        }
+        #[cfg(test)]
+        self.parses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(text.to_owned());
+        let data = Arc::new(parse_trust_file(path, text)?);
+        let mut last = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *last = (text.chars().count() <= MAX_CACHED_TRUST_CHARS).then(|| DecodedTrustFile {
+            path: path.to_owned(),
+            text: text.to_owned(),
+            data: Arc::clone(&data),
+        });
+        Ok(data)
+    }
+
     #[cfg(test)]
-    tests::record_parse(text, true);
-    let data = Arc::new(parse_trust_file(path, text)?);
-    let mut last = LAST_DECODED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *last = (text.chars().count() <= MAX_CACHED_TRUST_CHARS).then(|| DecodedTrustFile {
-        path: path.to_owned(),
-        text: text.to_owned(),
-        data: Arc::clone(&data),
-    });
-    Ok(data)
+    fn parses_of(&self, text: &str) -> usize {
+        self.parses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|logged| logged.as_str() == text)
+            .count()
+    }
 }
+
+static LAST_DECODED: std::sync::LazyLock<Arc<TrustFileCache>> =
+    std::sync::LazyLock::new(|| Arc::new(TrustFileCache::new()));
 
 pub fn write_trust_file(path: &str, data: &TrustFile) -> Result<(), String> {
     let mut sorted = serde_json::Map::new();
@@ -431,15 +461,21 @@ pub fn list_trust_gated_project_content(
 
 pub struct ProjectTrustStore {
     trust_path: String,
+    cache: Arc<TrustFileCache>,
 }
 
 impl ProjectTrustStore {
     pub fn new(agent_dir: &str) -> Self {
+        Self::with_cache(agent_dir, Arc::clone(&LAST_DECODED))
+    }
+
+    fn with_cache(agent_dir: &str, cache: Arc<TrustFileCache>) -> Self {
         Self {
             trust_path: Path::new(&resolve(agent_dir))
                 .join("trust.json")
                 .to_string_lossy()
                 .into_owned(),
+            cache,
         }
     }
 
@@ -462,10 +498,11 @@ impl ProjectTrustStore {
         }
         let lock_path = self.trust_path.clone();
         let trust_path = self.trust_path.clone();
+        let cache = Arc::clone(&self.cache);
         let cwd = cwd.to_owned();
         with_trust_file_lock(&lock_path, move || {
             let data = match read_trust_text(&trust_path)? {
-                Some(text) => Some(decode_trust_file(&trust_path, &text)?),
+                Some(text) => Some(cache.decode(&trust_path, &text)?),
                 None => None,
             };
             Ok(data
@@ -1139,30 +1176,9 @@ mod tests {
         assert_eq!(store.get(&child).expect("get"), Some(true));
     }
 
-    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
-    static PARSE_LOG: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
-
-    pub(super) fn record_parse(text: &str, missed: bool) {
-        PARSE_LOG
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((text.to_owned(), missed));
-    }
-
-    fn parses_of(text: &str) -> usize {
-        PARSE_LOG
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter(|(logged, missed)| *missed && logged == text)
-            .count()
-    }
-
     #[test]
     fn decodes_one_unchanged_store_once_across_fresh_instances() {
-        let _guard = CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache = Arc::new(TrustFileCache::new());
         let tmp = tempfile::tempdir().expect("tempdir");
         let agent_dir = tmp.path().join("agent");
         let project = tmp.path().join("project");
@@ -1171,14 +1187,14 @@ mod tests {
         let agent_str = agent_dir.to_string_lossy().into_owned();
         let root_key = normalize_cwd(&tmp.path().to_string_lossy());
         let project_key = normalize_cwd(&project.to_string_lossy());
-        let store = ProjectTrustStore::new(&agent_str);
+        let store = ProjectTrustStore::with_cache(&agent_str, Arc::clone(&cache));
         let text =
             serde_json::json!({ root_key.clone(): true, project_key: Value::Null }).to_string();
         std::fs::write(store.trust_path(), &text).expect("write");
 
         assert_eq!(store.get(&root_key).expect("first get"), Some(true));
         assert_eq!(
-            ProjectTrustStore::new(&agent_str)
+            ProjectTrustStore::with_cache(&agent_str, Arc::clone(&cache))
                 .get_entry(&project.to_string_lossy())
                 .expect("second get"),
             Some(ProjectTrustStoreEntry {
@@ -1186,14 +1202,12 @@ mod tests {
                 decision: true,
             })
         );
-        assert_eq!(parses_of(&text), 1);
+        assert_eq!(cache.parses_of(&text), 1);
     }
 
     #[test]
     fn retains_at_most_one_bounded_store_and_still_validates_oversized_inputs() {
-        let _guard = CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache = Arc::new(TrustFileCache::new());
         let tmp = tempfile::tempdir().expect("tempdir");
         let agent_a = tmp.path().join("agent-a");
         let agent_b = tmp.path().join("agent-b");
@@ -1201,8 +1215,8 @@ mod tests {
         std::fs::create_dir_all(&agent_a).expect("agent-a");
         std::fs::create_dir_all(&agent_b).expect("agent-b");
         std::fs::create_dir_all(&project).expect("project");
-        let store = ProjectTrustStore::new(&agent_a.to_string_lossy());
-        let second = ProjectTrustStore::new(&agent_b.to_string_lossy());
+        let store = ProjectTrustStore::with_cache(&agent_a.to_string_lossy(), Arc::clone(&cache));
+        let second = ProjectTrustStore::with_cache(&agent_b.to_string_lossy(), Arc::clone(&cache));
         let project_str = project.to_string_lossy().into_owned();
         let project_key = normalize_cwd(&project_str);
         let mut small = serde_json::json!({ project_key: true }).to_string();
@@ -1217,12 +1231,12 @@ mod tests {
         assert_eq!(store.get(&project_str).expect("2"), Some(true));
         assert_eq!(second.get(&project_str).expect("3"), Some(true));
         assert_eq!(store.get(&project_str).expect("4"), Some(true));
-        assert_eq!(parses_of(&small), 3);
+        assert_eq!(cache.parses_of(&small), 3);
 
         std::fs::write(store.trust_path(), &large).expect("write large");
         assert_eq!(store.get(&project_str).expect("large 1"), Some(true));
         assert_eq!(store.get(&project_str).expect("large 2"), Some(true));
-        assert_eq!(parses_of(&large), 2);
+        assert_eq!(cache.parses_of(&large), 2);
 
         std::fs::write(store.trust_path(), format!("{large}!")).expect("write corrupt");
         let err = store.get(&project_str).expect_err("invalid json");
@@ -1231,15 +1245,13 @@ mod tests {
 
     #[test]
     fn observes_in_place_revocation_and_never_falls_back_on_errors_or_deletion() {
-        let _guard = CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache = Arc::new(TrustFileCache::new());
         let tmp = tempfile::tempdir().expect("tempdir");
         let agent_dir = tmp.path().join("agent");
         let project = tmp.path().join("project");
         std::fs::create_dir_all(&agent_dir).expect("agent");
         std::fs::create_dir_all(&project).expect("project");
-        let store = ProjectTrustStore::new(&agent_dir.to_string_lossy());
+        let store = ProjectTrustStore::with_cache(&agent_dir.to_string_lossy(), Arc::clone(&cache));
         let root_key = normalize_cwd(&tmp.path().to_string_lossy());
         let project_str = project.to_string_lossy().into_owned();
         let project_key = normalize_cwd(&project_str);
@@ -1268,9 +1280,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn resolves_the_current_workspace_link_on_every_lookup_of_identical_text() {
-        let _guard = CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache = Arc::new(TrustFileCache::new());
         let tmp = tempfile::tempdir().expect("tempdir");
         let agent_dir = tmp.path().join("agent");
         let target_a = tmp.path().join("target-a");
@@ -1280,7 +1290,7 @@ mod tests {
         std::fs::create_dir_all(&target_a).expect("a");
         std::fs::create_dir_all(&target_b).expect("b");
         std::os::unix::fs::symlink(&target_a, &link).expect("symlink a");
-        let store = ProjectTrustStore::new(&agent_dir.to_string_lossy());
+        let store = ProjectTrustStore::with_cache(&agent_dir.to_string_lossy(), Arc::clone(&cache));
         let text = serde_json::json!({
             normalize_cwd(&target_a.to_string_lossy()): true,
             normalize_cwd(&target_b.to_string_lossy()): false,
@@ -1292,20 +1302,18 @@ mod tests {
         std::fs::remove_file(&link).expect("unlink");
         std::os::unix::fs::symlink(&target_b, &link).expect("symlink b");
         assert_eq!(store.get(&link.to_string_lossy()).expect("b"), Some(false));
-        assert_eq!(parses_of(&text), 1);
+        assert_eq!(cache.parses_of(&text), 1);
     }
 
     #[test]
     fn set_many_parses_private_table_without_mutating_cached_snapshot() {
-        let _guard = CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache = Arc::new(TrustFileCache::new());
         let tmp = tempfile::tempdir().expect("tempdir");
         let agent_dir = tmp.path().join("agent");
         let project = tmp.path().join("project");
         std::fs::create_dir_all(&agent_dir).expect("agent");
         std::fs::create_dir_all(&project).expect("project");
-        let store = ProjectTrustStore::new(&agent_dir.to_string_lossy());
+        let store = ProjectTrustStore::with_cache(&agent_dir.to_string_lossy(), Arc::clone(&cache));
         let root_key = normalize_cwd(&tmp.path().to_string_lossy());
         let project_str = project.to_string_lossy().into_owned();
         let project_key = normalize_cwd(&project_str);
@@ -1313,16 +1321,16 @@ mod tests {
         std::fs::write(store.trust_path(), &text).expect("write");
 
         assert_eq!(store.get(&project_str).expect("cached"), Some(true));
-        assert_eq!(parses_of(&text), 1);
+        assert_eq!(cache.parses_of(&text), 1);
         store
             .set_many(&[ProjectTrustUpdate {
                 path: project_str.clone(),
                 decision: None,
             }])
             .expect("set_many");
-        assert_eq!(parses_of(&text), 1);
+        assert_eq!(cache.parses_of(&text), 1);
         assert_eq!(
-            ProjectTrustStore::new(&agent_dir.to_string_lossy())
+            ProjectTrustStore::with_cache(&agent_dir.to_string_lossy(), Arc::clone(&cache))
                 .get(&project_str)
                 .expect("after set_many"),
             Some(false)

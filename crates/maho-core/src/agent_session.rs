@@ -6093,6 +6093,7 @@ impl AgentSession {
                     // next run. A boundary left open would make `begin_user_abort` treat a user
                     // abort of this run as a late join of the finished one and never abort it.
                     state.abort_provenance.close_agent_end_boundary();
+                    state.run_limit = Default::default();
                     *lock(&self.custody_run_id) = uuid::Uuid::new_v4().to_string();
                     state.queued_input_ages.note_run_started();
                     *lock(&self.stop_interrupt) = None;
@@ -8814,6 +8815,38 @@ impl AgentSession {
                 .holds()
                 .iter()
                 .any(|h| h.kind == crate::engine_turn_hold::HoldKind::RunFence);
+        let origin = options
+            .input_origin
+            .unwrap_or_else(|| input_origin_of(options.source));
+        let has_inherited_hold = self
+            .holds()
+            .iter()
+            .any(|h| h.kind == crate::engine_turn_hold::HoldKind::InheritedHold);
+        if origin == InputOrigin::Person && !has_inherited_hold && self.drain_holds_next_turn() {
+            let command = if !handover_journal_wired() || options.client_message_id.is_none() {
+                false
+            } else {
+                match text.strip_prefix('/') {
+                    Some(command_text) => {
+                        let name = command_text
+                            .split_once(' ')
+                            .map_or(command_text, |(name, _)| name);
+                        self.extension_runner
+                            .lock()
+                            .await
+                            .as_ref()
+                            .is_some_and(|runner| runner.get_command(name).is_some())
+                    }
+                    None => false,
+                }
+            };
+            if !handover_journal_wired() || options.client_message_id.is_none() || command {
+                return Err(
+                    "This host is handing the session to its successor; send the input again once the session reopens there."
+                        .into(),
+                );
+            }
+        }
         let input_hold = Arc::new(self.external_admission.begin_input(
             text.starts_with('/'),
             options.source == Some(InputSource::Extension),
@@ -14488,6 +14521,7 @@ impl AgentSession {
                             .map(|state| state.original_selector.clone());
                     }
                     if !switched && let Some(chain_key) = controller.exhausted_chain_key.clone() {
+                        self.state().run_limit.fallback_exhausted = true;
                         self.emit(AgentSessionEvent::RetryFallbackExhausted {
                             chain_key,
                             last_error: error.clone(),
@@ -23118,6 +23152,10 @@ impl AgentSession {
             return;
         }
         self.agent_run_active.store(false, Ordering::SeqCst);
+        let _ = self
+            .state()
+            .run_limit
+            .take_fallback_exhaustion(maho_ai::utils::diagnostics::now_ms());
         let ended_lifecycle_run = {
             let mut ledger = lock(&self.lifecycle);
             if ledger.run_active {

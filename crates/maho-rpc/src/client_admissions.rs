@@ -535,10 +535,10 @@ impl ClientAdmissions {
                 break;
             }
         }
+        self.lock().restoring = false;
         if restored.is_ok() {
             self.session.queued_input_restored();
         }
-        self.lock().restoring = false;
         restored
     }
 

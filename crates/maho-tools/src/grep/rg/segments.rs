@@ -195,20 +195,23 @@ pub async fn search_segments(
             .collect();
         let mut batch: BTreeMap<String, FileRows<'_>> = BTreeMap::new();
         if let Some(&first) = searchable.first() {
-            matcher_ran = true;
-            let output = super::pinned_files::search_pinned(
+            let (output, ran) = super::pinned_files::search_pinned(
                 &searchable,
                 &segment_flags(&[], &request.pattern, walk, matcher),
                 &first.root.cwd,
+                &mut result.warnings,
                 deadline,
                 signal,
             )
             .await?;
+            matcher_ran |= ran;
             check(deadline, signal)?;
-            let collected = collect_segment_rows(&output, &searchable, request)?;
-            result.skipped_binary +=
-                u32::try_from(collected.segment_binary.len()).unwrap_or(u32::MAX);
-            batch = collected.files;
+            if ran {
+                let collected = collect_segment_rows(&output, &searchable, request)?;
+                result.skipped_binary +=
+                    u32::try_from(collected.segment_binary.len()).unwrap_or(u32::MAX);
+                batch = collected.files;
+            }
         }
         // Commit in path order, one file at a time, so a cap leaves an exact ordered prefix.
         for (index, candidate) in segment.iter().enumerate() {

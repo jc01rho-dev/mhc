@@ -528,12 +528,45 @@ fn nested_spans(
     let mut i = start;
     while i < end {
         if bytes[i] == b'\\' {
-            let width = if bytes.get(i + 1) == Some(&b'u') {
-                6
+            if i + 1 >= end {
+                break;
+            }
+            let width = if bytes[i + 1] == b'u' {
+                if i + 6 > end {
+                    break;
+                }
+                let Some(code) = parse_hex4(text, i + 2) else {
+                    return Vec::new();
+                };
+                if (0xD800..=0xDBFF).contains(&code) {
+                    if i + 12 <= end
+                        && bytes.get(i + 6) == Some(&b'\\')
+                        && bytes.get(i + 7) == Some(&b'u')
+                        && let Some(low) = parse_hex4(text, i + 8)
+                        && (0xDC00..=0xDFFF).contains(&low)
+                    {
+                        12
+                    } else if i + 6 == end
+                        || (i + 12 > end
+                            && bytes.get(i + 6) == Some(&b'\\')
+                            && (i + 7 == end
+                                || (bytes.get(i + 7) == Some(&b'u')
+                                    && bytes[i + 8..end].iter().all(|b| b.is_ascii_hexdigit()))))
+                    {
+                        break;
+                    } else {
+                        return Vec::new();
+                    }
+                } else {
+                    6
+                }
             } else {
-                2
+                let Some(next) = text[i + 1..end].chars().next() else {
+                    break;
+                };
+                1 + next.len_utf8()
             };
-            if i + width > end {
+            if i + width > end || !text.is_char_boundary(i + width) {
                 break;
             }
             let piece = &text[i..i + width];
@@ -830,4 +863,37 @@ pub fn splice(text: &str, mut changes: Vec<Span>) -> String {
     }
     out.push_str(&text[offset..]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::identity_output::IdentityOutputStream;
+
+    #[test]
+    fn nested_spans_handles_non_ascii_after_backslash_without_panicking() {
+        let korean = r#"{"payload":"{\한","secretKey":"not-human"}"#;
+        assert_eq!(redact_identity_text(korean), korean);
+
+        let invalid_u = r#"{"payload":"{\u한abc"}"#;
+        assert_eq!(redact_identity_text(invalid_u), invalid_u);
+
+        let mut stream = IdentityOutputStream::new();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"{\"payload\":\"{\\");
+        raw.push(0xFF);
+        raw.extend_from_slice(b"\"}");
+        let mut out = stream.push_bytes(&raw);
+        out.extend_from_slice(&stream.finish_bytes());
+        assert_eq!(out, raw);
+    }
+
+    #[test]
+    fn nested_json_with_utf16_surrogate_pair_still_redacts_human_secrets() {
+        let input = r#"{"payload":"{\"emoji\":\"\uD83D\uDE00\",\"kind\":\"human\",\"v\":1,\"secretKey\":\"fixture-pass\",\"sealedKey\":\"fixture-box\"}"}"#;
+        let redacted = redact_identity_text(input);
+        assert!(!redacted.contains("fixture-pass"), "{redacted}");
+        assert!(!redacted.contains("fixture-box"), "{redacted}");
+        assert!(redacted.contains(IDENTITY_MASK), "{redacted}");
+    }
 }

@@ -12,21 +12,30 @@ use tokio::io::AsyncReadExt;
 pub(crate) const CHUNK_BYTES: usize = 65536;
 pub(crate) const FD_BATCH: usize = 200;
 
-fn refused_or(error: maho_machine_ops::MachineOpError) -> GrepEngineError {
-    GrepEngineError::EngineUnavailable(error.message)
+pub(crate) enum PinnedFileError {
+    Refused(String),
+    Io(String),
+}
+
+fn classify_open_error(error: maho_machine_ops::MachineOpError) -> PinnedFileError {
+    if error.code == maho_machine_ops::OpErrorCode::PolicyDenied {
+        PinnedFileError::Refused(error.message)
+    } else {
+        PinnedFileError::Io(error.message)
+    }
 }
 
 /// Whether the file holds a NUL anywhere, read in bounded chunks through an authorized descriptor.
-pub(crate) async fn contains_nul(path: &Path) -> Result<bool, GrepEngineError> {
+pub(crate) async fn contains_nul(path: &Path) -> Result<bool, PinnedFileError> {
     let mut file = open_tool_file(path, ToolFileOpen::read())
         .await
-        .map_err(refused_or)?;
+        .map_err(classify_open_error)?;
     let mut buffer = vec![0_u8; CHUNK_BYTES];
     loop {
         let read = file
             .read(&mut buffer)
             .await
-            .map_err(|error| GrepEngineError::EngineUnavailable(error.to_string()))?;
+            .map_err(|error| PinnedFileError::Io(error.to_string()))?;
         if read == 0 {
             return Ok(false);
         }
@@ -36,41 +45,66 @@ pub(crate) async fn contains_nul(path: &Path) -> Result<bool, GrepEngineError> {
     }
 }
 
-/// The `/dev/fd/N` argument list for a batch of `count` descriptors inherited at fd 3.
+/// The `/dev/fd/<raw_fd>` argument list for each opened descriptor passed to `rg`.
 #[cfg(unix)]
-pub(crate) fn descriptor_paths(count: usize) -> Vec<String> {
-    (0..count)
-        .map(|index| format!("/dev/fd/{}", index + 3))
+pub(crate) fn descriptor_paths(descriptors: &[i32]) -> Vec<String> {
+    descriptors
+        .iter()
+        .map(|fd| format!("/dev/fd/{fd}"))
         .collect()
 }
 
-/// Search `candidates` in batches of at most [`FD_BATCH`] descriptors per rg launch, returning rg JSON
-/// whose `data.path.text` is each candidate's absolute path.
+/// Search `candidates` in batches bounded by `RLIMIT_NOFILE` headroom (at most [`FD_BATCH`]) per
+/// rg launch, returning rg JSON whose `data.path.text` is each candidate's absolute path and
+/// whether at least one rg invocation ran. Identity policy denials abort the search; ordinary file
+/// open/read errors become warnings and skip only that candidate.
 pub(crate) async fn search_pinned(
     candidates: &[&Candidate],
     args: &[String],
     cwd: &Path,
+    warnings: &mut Vec<maho_grep::GrepWarning>,
     deadline: Instant,
     signal: &AbortSignal,
-) -> Result<Vec<u8>, GrepEngineError> {
+) -> Result<(Vec<u8>, bool), GrepEngineError> {
     let mut combined = Vec::new();
-    for batch in candidates.chunks(FD_BATCH) {
+    let mut ran_matcher = false;
+    #[cfg(unix)]
+    let batch_size = super::process::descriptors::batch_limit(FD_BATCH);
+    #[cfg(not(unix))]
+    let batch_size = FD_BATCH;
+    for batch in candidates.chunks(batch_size) {
         super::process::check(deadline, signal)?;
+        let mut opened_candidates = Vec::with_capacity(batch.len());
         let mut files = Vec::with_capacity(batch.len());
-        for candidate in batch {
-            files.push(
-                open_tool_file(&candidate.absolute, ToolFileOpen::read())
-                    .await
-                    .map_err(refused_or)?,
-            );
+        for &candidate in batch {
+            match open_tool_file(&candidate.absolute, ToolFileOpen::read()).await {
+                Ok(file) => {
+                    opened_candidates.push(candidate);
+                    files.push(file);
+                }
+                Err(error) if error.code == maho_machine_ops::OpErrorCode::PolicyDenied => {
+                    return Err(GrepEngineError::EngineUnavailable(error.message));
+                }
+                Err(error) => {
+                    warnings.push(maho_grep::GrepWarning {
+                        path: Some(candidate.display.clone()),
+                        code: "IO_ERROR".into(),
+                        message: error.message,
+                    });
+                }
+            }
+        }
+        if files.is_empty() {
+            continue;
         }
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
-            let paths = descriptor_paths(batch.len());
+            let descriptors: Vec<i32> = files.iter().map(AsRawFd::as_raw_fd).collect();
+            let paths = descriptor_paths(&descriptors);
             let mut launch = args.to_vec();
             launch.extend(paths.iter().cloned());
-            let descriptors: Vec<i32> = files.iter().map(AsRawFd::as_raw_fd).collect();
+            ran_matcher = true;
             let output = super::process::run_with_descriptors(
                 &launch,
                 cwd,
@@ -80,22 +114,33 @@ pub(crate) async fn search_pinned(
                 &descriptors,
             )
             .await?;
-            rewrite_paths(&mut combined, &output, batch, Some(&paths))?;
+            rewrite_paths(&mut combined, &output, &opened_candidates, Some(&paths))?;
         }
         #[cfg(not(unix))]
         {
             for (index, mut file) in files.into_iter().enumerate() {
                 let mut content = Vec::new();
-                file.read_to_end(&mut content)
-                    .await
-                    .map_err(|error| GrepEngineError::EngineUnavailable(error.to_string()))?;
+                if let Err(error) = file.read_to_end(&mut content).await {
+                    warnings.push(maho_grep::GrepWarning {
+                        path: Some(opened_candidates[index].display.clone()),
+                        code: "IO_ERROR".into(),
+                        message: error.to_string(),
+                    });
+                    continue;
+                }
+                ran_matcher = true;
                 let output =
                     super::process::run(args, cwd, Some(content), deadline, signal).await?;
-                rewrite_paths(&mut combined, &output, &batch[index..index + 1], None)?;
+                rewrite_paths(
+                    &mut combined,
+                    &output,
+                    &opened_candidates[index..index + 1],
+                    None,
+                )?;
             }
         }
     }
-    Ok(combined)
+    Ok((combined, ran_matcher))
 }
 
 fn rewrite_paths(
@@ -150,13 +195,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn descriptor_paths_are_three_through_batch_plus_two() {
+    fn descriptor_paths_format_each_raw_descriptor() {
         assert_eq!(
-            descriptor_paths(FD_BATCH),
-            (0..FD_BATCH)
-                .map(|i| format!("/dev/fd/{}", i + 3))
-                .collect::<Vec<_>>()
+            descriptor_paths(&[11, 42, 105]),
+            vec!["/dev/fd/11", "/dev/fd/42", "/dev/fd/105"]
         );
+        let limit = crate::grep::rg::process::descriptors::batch_limit(FD_BATCH);
+        assert!((1..=FD_BATCH).contains(&limit), "limit={limit}");
     }
 
     #[test]

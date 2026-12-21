@@ -200,13 +200,29 @@ pub async fn enumerate_candidates(
         }
     }
     let mut binary_paths = BTreeSet::new();
+    let mut skipped_paths = BTreeSet::new();
     // Every candidate is classified over its whole content through an identity-authorized descriptor.
     for candidate in candidates.values() {
         check(deadline, signal)?;
-        if super::pinned_files::contains_nul(&candidate.absolute).await? {
-            binary_paths.insert(candidate.canonical.clone());
+        match super::pinned_files::contains_nul(&candidate.absolute).await {
+            Ok(true) => {
+                binary_paths.insert(candidate.canonical.clone());
+            }
+            Ok(false) => {}
+            Err(super::pinned_files::PinnedFileError::Refused(message)) => {
+                return Err(GrepEngineError::EngineUnavailable(message));
+            }
+            Err(super::pinned_files::PinnedFileError::Io(message)) => {
+                result.warnings.push(maho_grep::GrepWarning {
+                    path: Some(candidate.display.clone()),
+                    code: "IO_ERROR".into(),
+                    message,
+                });
+                skipped_paths.insert(candidate.canonical.clone());
+            }
         }
     }
+    candidates.retain(|canonical, _| !skipped_paths.contains(canonical));
     result.skipped_binary = u32::try_from(
         binary_paths
             .iter()
