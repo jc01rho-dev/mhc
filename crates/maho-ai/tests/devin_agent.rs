@@ -1223,6 +1223,95 @@ async fn awaits_payload_hook_before_sending_devin_chat_and_stops_on_refusal() {
 }
 
 #[tokio::test]
+async fn payload_hook_inspects_messages_and_tools_and_rewrites_transmitted_devin_request() {
+    let chat: ChatHandler = Arc::new(|_, _| ChatReply {
+        status: 200,
+        content_type: "application/connect+proto",
+        body: [
+            frame(GetChatMessageResponse {
+                message_id: "m1".into(),
+                delta_text: "ok".into(),
+                ..Default::default()
+            }),
+            trailer_frame(),
+        ]
+        .concat(),
+        keep_open: false,
+        abort: None,
+    });
+    let mut edge = serve_edge(EdgeOptions::default(), chat).await;
+    let mut ctx = context();
+    ctx.system_prompt = Some("original system".into());
+    ctx.messages = vec![Message::User(UserMessage {
+        content: UserContent::Text("hello devin".into()),
+        timestamp: 0,
+        client_message_id: None,
+    })];
+    ctx.tools = Some(vec![maho_ai::types::Tool {
+        name: "read".into(),
+        description: "read a file".into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": { "path": { "type": "string" } }
+        }),
+        output_schema: None,
+        freeform: None,
+        constrained_sampling: None,
+    }]);
+    let mut options = StreamOptions::default();
+    options.request.api_key = Some("session-payload-rewrite".into());
+    options.request.fetch = Some(reqwest::Client::new());
+    options.request.async_on_payload = Some(Arc::new(|payload, _, _| {
+        Box::pin(async move {
+            assert_eq!(payload["prompt"], "original system");
+            assert_eq!(payload["chatMessagePrompts"][0]["prompt"], "hello devin");
+            assert_eq!(payload["tools"][0]["name"], "read");
+            assert_eq!(payload["tools"][0]["description"], "read a file");
+            let mut updated = payload.clone();
+            updated["prompt"] = serde_json::json!("rewritten system");
+            updated["configuration"]["maxTokens"] = serde_json::json!(1234);
+            updated["chatMessagePrompts"][0]["prompt"] = serde_json::json!("rewritten user");
+            updated["tools"][0]["description"] = serde_json::json!("rewritten tool");
+            Ok(Some(updated))
+        })
+    }));
+    let stream = maho_ai::api::devin_agent::stream(&model(&edge.base_url), &ctx, Some(options));
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), stream.result())
+        .await
+        .expect("result timeout")
+        .expect("result");
+    assert_eq!(result.stop_reason, MessageStopReason::Stop);
+
+    let chat_body = {
+        let seen = edge.seen.seen.lock().expect("seen");
+        seen.iter()
+            .find(|(path, _, _)| path == DEVIN_CHAT_MESSAGE_PATH)
+            .expect("chat request sent")
+            .2
+            .clone()
+    };
+    let decoded = decode_chat_frame(&chat_body);
+    assert_eq!(decoded.prompt, "rewritten system");
+    assert_eq!(
+        decoded.configuration.as_ref().map(|cfg| cfg.max_tokens),
+        Some(1234)
+    );
+    assert_eq!(decoded.chat_message_prompts.len(), 1);
+    assert_eq!(decoded.chat_message_prompts[0].prompt, "rewritten user");
+    assert_eq!(decoded.tools.len(), 1);
+    assert_eq!(decoded.tools[0].description, "rewritten tool");
+
+    edge.shutdown.abort();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), &mut edge.shutdown)
+            .await
+            .expect("cleanup timeout")
+            .expect_err("server aborted")
+            .is_cancelled()
+    );
+}
+
+#[tokio::test]
 async fn follows_the_account_host_get_user_jwt_hands_back_instead_of_the_seeded_base() {
     let tenant_chat: ChatHandler = Arc::new(|_headers, _body| ChatReply {
         status: 200,

@@ -98,16 +98,18 @@ pub const OMO_HOME_FLAG: &str = "--omo-home";
 #[error("--omo-home needs a directory: --omo-home <dir> or --omo-home=<dir>")]
 pub struct OmoHomeFlagError;
 
-/// What applying `--omo-home` did to an argv: the directory it exported (resolved absolute), if any.
+/// What applying `--omo-home` (or normalizing an existing `OMO_HOME` env var) exported: the
+/// resolved absolute omo home directory, if any.
 pub struct AppliedOmoHomeFlag {
     pub directory: Option<String>,
 }
 
 /// The CLI spelling of `OMO_HOME` (#17049): removes every `--omo-home <dir>` / `--omo-home=<dir>`
-/// before a `--` from `argv` and exports the last one as `OMO_HOME`, resolved to an absolute path,
-/// so the command, the engine and every process they start see one omo home. `argv` excludes the
-/// program name. A flag with no directory, an empty one, or a separate value starting with `-`
-/// refuses and exports nothing.
+/// before a `--` from `argv` and exports the last one as `OMO_HOME`, resolved to an absolute path;
+/// when no flag is given, an existing non-blank `OMO_HOME` in `env` is normalized to an absolute
+/// path once at startup so the command, the engine and every child process (regardless of its own
+/// working directory) see one omo home. `argv` excludes the program name. A flag with no directory,
+/// an empty one, or a separate value starting with `-` refuses and exports nothing.
 pub fn apply_omo_home_flag(
     argv: &mut Vec<String>,
     env: &mut HashMap<String, String>,
@@ -134,7 +136,10 @@ pub fn apply_omo_home_flag(
         let removed = if inline { 1 } else { 2 };
         argv.drain(index..index + removed);
     }
-    let resolved = directory.as_deref().map(resolve_omo_home_path);
+    let resolved = directory
+        .as_deref()
+        .or_else(|| configured_omo_home(env))
+        .map(resolve_omo_home_path);
     if let Some(dir) = &resolved {
         env.insert(OMO_HOME_ENV.to_owned(), dir.clone());
     }
@@ -670,6 +675,63 @@ mod tests {
             );
             assert!(!env.contains_key(OMO_HOME_ENV));
         }
+    }
+
+    #[test]
+    fn apply_omo_home_flag_normalizes_relative_omo_home_env_for_children_in_other_cwds() {
+        const CHILD_EXPECTED_ENV: &str = "MAHO_CORE_TEST_NORMALIZED_OMO_HOME";
+        if let Ok(expected) = std::env::var(CHILD_EXPECTED_ENV) {
+            assert_eq!(omo_home_dir(), expected);
+            let child_cwd = std::env::current_dir().expect("child cwd");
+            assert_eq!(
+                resolve_agent_dir(&child_cwd.to_string_lossy(), "/home/u", None),
+                Path::new(&expected).join("agent").to_string_lossy()
+            );
+            println!("normalized-omo-home-child-ran");
+            std::process::exit(0);
+        }
+
+        let mut blank_env = HashMap::from([(OMO_HOME_ENV.to_owned(), "   ".to_owned())]);
+        let blank =
+            apply_omo_home_flag(&mut vec!["status".to_owned()], &mut blank_env).expect("blank env");
+        assert_eq!(blank.directory, None);
+
+        let mut argv = vec!["status".to_owned()];
+        let mut env = HashMap::from([(OMO_HOME_ENV.to_owned(), "./rel-omo".to_owned())]);
+        let expected = resolve_omo_home_path("./rel-omo");
+        assert!(Path::new(&expected).is_absolute());
+        let applied = apply_omo_home_flag(&mut argv, &mut env).expect("normalize env");
+        assert_eq!(applied.directory.as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            env.get(OMO_HOME_ENV).map(String::as_str),
+            Some(expected.as_str())
+        );
+
+        // Spawn a child in a different working directory carrying the exported OMO_HOME.
+        let other_dir = tempfile::tempdir().expect("tempdir");
+        let test_exe = std::env::current_exe().expect("test binary");
+        let output = std::process::Command::new(test_exe)
+            .env(CHILD_EXPECTED_ENV, &expected)
+            .env(OMO_HOME_ENV, &expected)
+            .args([
+                "config::tests::apply_omo_home_flag_normalizes_relative_omo_home_env_for_children_in_other_cwds",
+                "--exact",
+                "--nocapture",
+            ])
+            .current_dir(other_dir.path())
+            .output()
+            .expect("run normalized omo home child");
+        assert!(
+            output.status.success(),
+            "child: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("normalized-omo-home-child-ran"),
+            "child did not run the body: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 
     #[test]

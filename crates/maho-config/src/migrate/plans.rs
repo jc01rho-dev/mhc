@@ -11,7 +11,7 @@ use super::{
 use crate::env::{Env, forward_slashes};
 use crate::fs::RealFs;
 use crate::legacy_names::{has_legacy_category, has_legacy_harness};
-use crate::paths::{MAX_WALK_DEPTH, project_file_in, user_candidate};
+use crate::paths::{MAX_WALK_DEPTH, project_file_in, user_candidate_in};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -53,7 +53,7 @@ pub fn discover_targets(discovery: &Discovery, import_targets: &[PathBuf]) -> Ve
             out.push(path);
         }
     };
-    let user = user_candidate(&discovery.home, &fs);
+    let user = user_candidate_in(&discovery.home, &discovery.env, &fs);
     if user.exists() {
         push(user, &mut out);
     }
@@ -96,18 +96,23 @@ fn replace_plan(
     }
 }
 
-/// The import plan for `<home>/.omo/config.jsonc`.
-pub fn codex_import_plan(home: &Path, stamp: &str) -> Plan {
-    let omo = crate::env::omo_home_dir_from_home(home);
-    let target = user_candidate(home, &RealFs);
+/// The import plan for `<omo home>/config.jsonc` resolved from `env`.
+pub fn codex_import_plan_in(home: &Path, env: &Env, stamp: &str) -> Plan {
+    let omo = crate::env::omo_home_dir_in(home, env);
+    let target = user_candidate_in(home, env, &RealFs);
     let backup_dir = omo.join(format!("migration-backup-{stamp}-opencode-config"));
     let source = omo.join("config.jsonc");
     let sidecar = omo.join("config.jsonc.migrations.json");
     let backup_for = |path: &Path| {
         let relative = path
             .strip_prefix(home)
+            .or_else(|_| path.strip_prefix(&omo))
             .map(Path::to_path_buf)
-            .unwrap_or_else(|_| path.to_path_buf());
+            .unwrap_or_else(|_| {
+                path.file_name()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| path.to_path_buf())
+            });
         backup_dir.join(relative)
     };
     let sources = vec![
@@ -143,10 +148,15 @@ pub fn codex_import_plan(home: &Path, stamp: &str) -> Plan {
     }
 }
 
+/// The import plan for `<omo home>/config.jsonc` resolved from the process environment.
+pub fn codex_import_plan(home: &Path, stamp: &str) -> Plan {
+    codex_import_plan_in(home, &crate::env::process_env(), stamp)
+}
+
 /// Every startup plan in execution order: import plans first, then each in-place plan for every
 /// target before the next in-place plan.
 pub fn startup_migration_plans(discovery: &Discovery, stamp: &str) -> Vec<Plan> {
-    let import = codex_import_plan(&discovery.home, stamp);
+    let import = codex_import_plan_in(&discovery.home, &discovery.env, stamp);
     let targets = discover_targets(discovery, std::slice::from_ref(&import.target));
     let mut plans = vec![import];
     for target in &targets {

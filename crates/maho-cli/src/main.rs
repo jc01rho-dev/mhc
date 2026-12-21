@@ -32,15 +32,16 @@ fn main() {
         let _ = writeln!(std::io::stderr(), "{error}");
         std::process::exit(1);
     }
-    // omo#17049: parse --omo-home first (after cwd recovery) while single-threaded, so the CLI,
-    // internal roles, hooks, and every child process share one relocated omo home.
+    // omo#17049: parse --omo-home (and normalize any relative OMO_HOME env var) first while
+    // single-threaded, so the CLI, internal roles, hooks, and every child process share one
+    // absolute relocated omo home regardless of each child's working directory.
     let mut cli_args: Vec<String> = std::env::args().skip(1).collect();
     {
         let before_env = maho_core::config::current_env();
         let mut next_env = before_env.clone();
         match maho_core::config::apply_omo_home_flag(&mut cli_args, &mut next_env) {
             Ok(applied) => {
-                if applied.directory.is_some() {
+                if applied.directory.is_some() && next_env != before_env {
                     maho_process_env::apply(&before_env, &next_env);
                 }
             }

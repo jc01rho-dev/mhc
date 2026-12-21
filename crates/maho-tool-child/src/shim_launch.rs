@@ -130,7 +130,7 @@ pub struct JobShimLaunch {
 }
 
 impl JobShimLaunch {
-    /// The shim's report; `None` when it ended before writing one (a caller's timeout).
+    /// The shim's report; `None` when the shim exited before writing one.
     pub fn report(&self) -> Option<Result<JobShimReport, ShimLaunchError>> {
         let text = std::fs::read_to_string(&self.report_path).ok()?;
         Some(parse_job_shim_report(&text))
@@ -215,7 +215,7 @@ pub type JobShimOutcome = Result<JobShimRun, ShimLaunchError>;
 /// The result of one synchronous launch through the shim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobShimRun {
-    /// The command's pid, or 0 when the shim reported no started command (it was a refusal, not a launch).
+    /// The command's pid reported by the shim.
     pub pid: u32,
     pub status: Option<i32>,
     pub stdout: Vec<u8>,
@@ -244,7 +244,23 @@ pub fn job_spawn_sync(
         stderr: output.stderr.clone(),
     };
     match report {
-        None => Ok(run(0)),
+        None => {
+            let detail = match status {
+                Some(code) => format!("exit {code}"),
+                None => "terminated by signal".to_string(),
+            };
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = stderr.trim();
+            let message = if stderr.is_empty() {
+                format!("launch shim exited ({detail}) without writing a report")
+            } else {
+                format!("launch shim exited ({detail}) without writing a report: {stderr}")
+            };
+            Err(ShimLaunchError::new(
+                "tool_child_launch_shim_failed",
+                message,
+            ))
+        }
         Some(Err(error)) => Err(error),
         Some(Ok(JobShimReport::Started { pid })) => Ok(run(pid)),
         Some(Ok(JobShimReport::Failed { code, message })) => Err(ShimLaunchError { code, message }),
@@ -449,5 +465,36 @@ mod tests {
             report,
             JobShimReport::Failed { ref code, .. } if code == "tool_child_job_assign_failed"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fails_when_the_shim_exits_without_writing_a_report() {
+        let silent_exit = ShimConfig {
+            reentry: Some(
+                serde_json::json!({ "command": "/bin/sh", "args": ["-c", "exit 0"] }).to_string(),
+            ),
+            job_name: Some("Local\\senpi-tool-child-test".to_string()),
+        };
+        let error = job_spawn_sync(&silent_exit, "x.exe", &HashMap::new(), None)
+            .expect_err("shim exiting with status 0 without writing a report must fail");
+        assert_eq!(error.code, "tool_child_launch_shim_failed");
+        assert!(error.message.contains("exit 0"), "{}", error.message);
+
+        let crashing_exit = ShimConfig {
+            reentry: Some(
+                serde_json::json!({
+                    "command": "/bin/sh",
+                    "args": ["-c", "printf '%s' 'shim crashed' >&2; exit 71"]
+                })
+                .to_string(),
+            ),
+            job_name: Some("Local\\senpi-tool-child-test".to_string()),
+        };
+        let error = job_spawn_sync(&crashing_exit, "x.exe", &HashMap::new(), None)
+            .expect_err("shim crashing before writing a report must fail");
+        assert_eq!(error.code, "tool_child_launch_shim_failed");
+        assert!(error.message.contains("exit 71"), "{}", error.message);
+        assert!(error.message.contains("shim crashed"), "{}", error.message);
     }
 }

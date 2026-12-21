@@ -27,9 +27,72 @@ async fn read_bytes(
     .await
 }
 
+struct FullTextFolder;
+
+impl ReadFolder for FullTextFolder {
+    fn summarize<'a>(&'a self, input: ReadSummaryInput<'a>) -> ToolFuture<'a, Option<String>> {
+        Box::pin(async move {
+            assert_eq!(input.offset, Some(2));
+            assert_eq!(input.limit, Some(1));
+            assert!(input.truncated);
+            Ok(Some(input.text.to_owned()))
+        })
+    }
+}
+
+#[tokio::test]
+async fn custom_folder_can_recover_full_lossy_text_from_truncated_window() {
+    // Given invalid UTF-8 outside an oversized requested line and a trailing empty line.
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let bytes = [
+        b"\xff\r\n".as_slice(),
+        &vec![b'a'; DEFAULT_MAX_BYTES + 1],
+        b"\nend\n",
+    ]
+    .concat();
+    std::fs::write(dir.path().join("fixture"), &bytes).expect("fixture file");
+    let tool = create_read_tool_definition(
+        dir.path().into(),
+        ReadToolOptions {
+            folder: Some(Arc::new(FullTextFolder)),
+            ..Default::default()
+        },
+    );
+    // When the custom folder chooses to return the original file as its summary.
+    let result = (tool.execute)(ToolCall {
+        id: "folder",
+        params: json!({"path":"fixture","offset":2,"limit":1}),
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: None,
+    })
+    .await
+    .expect("read tool result");
+    // Then the summary supersedes truncation, with no truncation details or notice.
+    let [
+        ToolContent::Text {
+            text,
+            audience: None,
+        },
+    ] = result.content.as_slice()
+    else {
+        panic!("expected a single visible summary");
+    };
+    assert_eq!(text.as_str(), String::from_utf8_lossy(&bytes));
+    eprintln!(
+        "RP2_OWNER {}",
+        serde_json::json!({"tag": "folder", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"length":text.len(),"prefix":text.get(..5),"suffix":text.get(text.len()-5..),"aCount":text.bytes().filter(|b| *b == b'a').count(),"detailsAbsent":result.details.is_none()}})
+    );
+    assert!(result.details.is_none());
+}
+
 struct SelectedTextFolder;
 
 impl ReadFolder for SelectedTextFolder {
+    fn accepts_truncated_selection(&self) -> bool {
+        true
+    }
+
     fn summarize<'a>(&'a self, input: ReadSummaryInput<'a>) -> ToolFuture<'a, Option<String>> {
         Box::pin(async move {
             assert_eq!(input.offset, Some(2));

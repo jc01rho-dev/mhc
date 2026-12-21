@@ -1730,3 +1730,39 @@ fn evidence_retention_days_accepts_zero_and_rejects_negative() {
     let invalid = t.load("home/p");
     assert!(!invalid.diagnostics.is_empty());
 }
+
+#[test]
+fn explicit_env_omo_home_controls_user_load_and_write_consistently() {
+    let t = Tree::new();
+    let cwd = t.mkdir("home/p");
+    let home_file = t.write(
+        "home/.omo/omo.jsonc",
+        r#"{"disabled_skills": ["from-home"]}"#,
+    );
+    let env_file = t.write(
+        "custom-omo/omo.jsonc",
+        r#"{"disabled_skills": ["from-env"]}"#,
+    );
+    let custom_omo = t.root.join("custom-omo");
+    let mut env = t.env();
+    env.insert("OMO_HOME".into(), custom_omo.to_string_lossy().into_owned());
+
+    let paths = resolve_paths(&cwd, &env, &RealFs, None);
+    assert_eq!(paths[0].scope, Scope::User);
+    assert_eq!(paths[0].path, env_file);
+
+    let loaded = t.load_at(&cwd, env.clone());
+    assert_eq!(loaded.view["disabled_skills"], json!(["from-env"]));
+
+    let outcome = update_config(
+        &[Edit::set(&["disabled_skills"], json!(["updated-via-env"]))],
+        &WriteOptions::new(WriteTarget::User, env.clone()),
+    )
+    .expect("write user config");
+    assert_eq!(outcome.path, env_file);
+
+    let reloaded = t.load_at(&cwd, env);
+    assert_eq!(reloaded.view["disabled_skills"], json!(["updated-via-env"]));
+    let untouched_home = std::fs::read_to_string(&home_file).expect("read home");
+    assert!(untouched_home.contains("from-home"), "{untouched_home}");
+}

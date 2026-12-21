@@ -96,31 +96,30 @@ pub fn omo_home_dir_from_home(home: &Path) -> PathBuf {
     omo_home_from_env(home, std::env::var("OMO_HOME").ok().as_deref())
 }
 
-/// `OMO_HOME` from `env` when set and non-blank, else `<home>/.omo`.
-pub fn user_config_dir(env: &Env) -> PathBuf {
-    omo_home_from_env(&home_dir(env), env.get("OMO_HOME").map(String::as_str))
+/// `OMO_HOME` from `env` when set and non-blank, resolved to an absolute path, else `<home>/.omo`.
+pub fn omo_home_dir_in(home: &Path, env: &Env) -> PathBuf {
+    omo_home_from_env(home, env.get("OMO_HOME").map(String::as_str))
 }
 
-pub(crate) fn omo_home_from_env(
-    home: &std::path::Path,
+/// `OMO_HOME` from `env` when set and non-blank, else `<home>/.omo`.
+pub fn user_config_dir(env: &Env) -> PathBuf {
+    omo_home_dir_in(&home_dir(env), env)
+}
+
+pub(crate) fn omo_home_from_env_with_cwd(
+    home: &Path,
     configured: Option<&str>,
-) -> std::path::PathBuf {
+    cwd: &Path,
+) -> PathBuf {
     let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
         return home.join(".omo");
     };
-    let absolute = std::path::absolute(std::path::Path::new(raw))
-        .unwrap_or_else(|_| std::path::PathBuf::from(raw));
-    let mut normalized = std::path::PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
+    absolute_normalised(raw, cwd)
+}
+
+pub(crate) fn omo_home_from_env(home: &Path, configured: Option<&str>) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    omo_home_from_env_with_cwd(home, configured, &cwd)
 }
 
 /// The user configuration file: `omo.jsonc` if present, else an existing `omo.json`, else the

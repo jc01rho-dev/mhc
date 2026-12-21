@@ -198,12 +198,25 @@ pub struct ReadSummaryInput<'a> {
     pub truncated: bool,
 }
 pub trait ReadFolder: Send + Sync {
+    /// Whether `summarize` operates on the already-truncated selected window instead of the whole
+    /// decoded file. Defaults to `false` so custom folders still receive full decoded text even
+    /// when the selected range is truncated or begins with an oversized line; folders that only
+    /// summarize whole un-truncated reads (such as [`SelectedReadFolder`]) opt in to skip
+    /// decoding unselected bytes.
+    fn accepts_truncated_selection(&self) -> bool {
+        false
+    }
+
     fn summarize<'a>(&'a self, input: ReadSummaryInput<'a>) -> ToolFuture<'a, Option<String>>;
 }
 /// The measured folder senpi passes as `folder: selectedReadFolder`: prepares the selected
 /// harness folder for the path and renders the default segmented read summary.
 pub struct SelectedReadFolder;
 impl ReadFolder for SelectedReadFolder {
+    fn accepts_truncated_selection(&self) -> bool {
+        true
+    }
+
     fn summarize<'a>(&'a self, input: ReadSummaryInput<'a>) -> ToolFuture<'a, Option<String>> {
         Box::pin(async move {
             let path = input.path.to_string_lossy();
@@ -604,10 +617,17 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
                     start.saturating_add(limit).min(total_file_lines)
                 });
                 let summary = if let Some(folder) = &options.folder {
+                    let full_text;
+                    let folder_text = if folder.accepts_truncated_selection() {
+                        truncation.content.as_str()
+                    } else {
+                        full_text = String::from_utf8_lossy(&buffer);
+                        full_text.as_ref()
+                    };
                     folder
                         .summarize(ReadSummaryInput {
                             path: &path,
-                            text: &truncation.content,
+                            text: folder_text,
                             offset: input.offset,
                             limit: input.limit,
                             truncated: truncation.truncated,

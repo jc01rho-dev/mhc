@@ -1067,6 +1067,32 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn fails_spawn_sync_when_the_job_shim_exits_without_a_report() {
+        let client = sync_client();
+        let reentry = serde_json::json!({
+            "command": "/bin/sh",
+            "args": ["-c", "printf '%s' 'shim boom' >&2; exit 0"]
+        });
+        let shim = ShimConfig {
+            reentry: Some(reentry.to_string()),
+            job_name: Some("Local\\senpi-tool-child-test".to_string()),
+        };
+        let cp = create_gated_child_process(Arc::clone(&client), true, shim);
+        let error = match cp.spawn_sync("x.exe", &[], &SpawnOptions::default()) {
+            Err(error) => error,
+            Ok(run) => panic!("missing report must fail, got {run:?}"),
+        };
+        match error {
+            GatedSpawnError::Shim(error) => {
+                assert_eq!(error.code, "tool_child_launch_shim_failed");
+                assert!(error.message.contains("shim boom"), "{}", error.message);
+            }
+            other => panic!("expected shim failure, got {other}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn refuses_a_synchronous_launch_when_the_shim_cannot_place_the_command_in_the_job() {
         let client = sync_client();
         // A job that cannot be opened fails with win32 error 2 too: it is a refusal, never a missing program.
