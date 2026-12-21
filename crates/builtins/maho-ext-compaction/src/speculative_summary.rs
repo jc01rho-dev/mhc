@@ -95,13 +95,13 @@ pub fn summarization_reasoning_options(model: &Model) -> Value {
             {
                 return json!({"reasoningSummary":null});
             }
-            effort.map_or(
-                json!({}),
+            effort.map_or_else(
+                || json!({}),
                 |effort| json!({"reasoningEffort":effort,"reasoningSummary":null}),
             )
         }
         "openai-completions" => {
-            effort.map_or(json!({}), |effort| json!({"reasoningEffort":effort}))
+            effort.map_or_else(|| json!({}), |effort| json!({"reasoningEffort":effort}))
         }
         _ => json!({}),
     }

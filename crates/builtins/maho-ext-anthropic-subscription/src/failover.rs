@@ -1852,7 +1852,7 @@ mod tests {
             .await
             .expect("a retry step");
         assert!(
-            matches!(step, FailureStep::RetrySame { account, .. } if account == "a"),
+            matches!(&step, FailureStep::RetrySame { account, .. } if account == "a"),
             "expected a same-account retry, got {step:?}"
         );
         assert_eq!(

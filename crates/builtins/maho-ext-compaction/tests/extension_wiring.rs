@@ -104,7 +104,8 @@ fn host_checkpoint_lookup_matches_the_entry_scan() {
         json!({"type":"custom","id":"d","customType":checkpoint,"data":"unparseable"}),
         json!({"type":"custom","id":"e","customType":checkpoint}),
     ]);
-    let pick: &mut CustomDataPick<'_> = &mut |data: &serde_json::Value| parse_checkpoint(data);
+    let mut pick_fn = parse_checkpoint;
+    let pick: &mut CustomDataPick<'_> = &mut pick_fn;
     assert_eq!(
         maho_ext_api::SessionManager::find_latest_custom_data(&listing, checkpoint, pick),
         get_latest_checkpoint(&listing.0)

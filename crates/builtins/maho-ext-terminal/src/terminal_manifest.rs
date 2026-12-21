@@ -898,8 +898,8 @@ mod tests {
             .expect("deferred notice")
             .expect("event");
         assert!(
-            matches!(event, crate::monitor_registry::MonitorEvent::Line { line, .. }
-                if line == format!("changed while detached: created {}", path.display())),
+            matches!(&event, crate::monitor_registry::MonitorEvent::Line { line, .. }
+                if *line == format!("changed while detached: created {}", path.display())),
             "{event:?}"
         );
         second.flush(60.0).await;

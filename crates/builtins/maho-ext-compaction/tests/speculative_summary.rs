@@ -1,6 +1,6 @@
 use maho_ai::types::Model;
 use maho_ext_compaction::speculative_summary::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[test]
 fn summary_joins_only_text_blocks() {

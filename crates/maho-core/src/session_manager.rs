@@ -3554,7 +3554,10 @@ impl SessionManager {
             if entry.get("customType").and_then(Value::as_str) != Some(custom_type) {
                 continue;
             }
-            if let Some(found) = entry.get("data").and_then(|data| pick(data)) {
+            let Some(data) = entry.get("data") else {
+                continue;
+            };
+            if let Some(found) = pick(data) {
                 return Some(found);
             }
         }
@@ -7433,17 +7436,16 @@ mod tests {
         let check = |manager: &SessionManager| {
             for custom_type in [kind, long_kind.as_str(), "missing"] {
                 for wanted in [None, Some(1), Some(2), Some(4), Some(5), Some(9)] {
-                    let pick =
+                    let mut pick =
                         |data: &Value| wanted.is_none_or(|n| data["n"] == n).then(|| data.clone());
                     let expected = manager
                         .entries_of_types(&["custom"])
                         .into_iter()
                         .rev()
                         .filter(|entry| entry["customType"] == custom_type)
-                        .find_map(|entry| entry.get("data").and_then(|data| pick(data)));
+                        .find_map(|entry| pick(entry.get("data")?));
                     assert_eq!(
-                        manager
-                            .find_latest_custom_data(custom_type, &mut |data: &Value| pick(data)),
+                        manager.find_latest_custom_data(custom_type, &mut pick),
                         expected,
                         "type {} wanted {wanted:?}",
                         custom_type.len()

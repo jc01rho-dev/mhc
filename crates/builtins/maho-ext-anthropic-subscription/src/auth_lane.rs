@@ -1454,22 +1454,20 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            crate::session_continuity::decide_native_continuity(
-                crate::session_continuity::ContinuityInput {
-                    entry: Some(&entry),
-                    binding: None,
-                    current_hashes: &hashes,
-                    account_name: "owner",
-                    model_id: "claude-test",
-                    system_prompt_hash: "prompt",
-                    toolset_hash: "tools",
-                    transcript_available: true,
-                    cross_account_resume_supported: true,
-                    idle_expired: false,
-                    invalidation_reason: None,
-                    credential_digest: Some(&next.credential_digest),
-                }
-            ),
+            crate::session_continuity::decide(&crate::session_continuity::ContinuityInput {
+                entry: Some(&entry),
+                binding: None,
+                current_hashes: &hashes,
+                account_name: "owner",
+                model_id: "claude-test",
+                system_prompt_hash: "prompt",
+                toolset_hash: "tools",
+                transcript_available: true,
+                cross_account_resume_supported: true,
+                idle_expired: false,
+                invalidation_reason: None,
+                credential_digest: Some(&next.credential_digest),
+            }),
             crate::session_continuity::Decision::Reattach {
                 sdk_session_id: "original".into(),
                 from: 2,
@@ -1702,6 +1700,7 @@ mod tests {
             for generation in 1..=2_usize {
                 let check_now = expires - 60_000;
                 now_clock.store(check_now, Ordering::SeqCst);
+                let linked_input = LinkedRunInput::default();
                 let (first, second) = tokio::join!(
                     prepared_environment(
                         &environment,
@@ -1710,7 +1709,7 @@ mod tests {
                         &run_dir,
                         0,
                         &boundary,
-                        &LinkedRunInput::default(),
+                        &linked_input,
                     ),
                     prepared_environment(
                         &environment,
@@ -1719,7 +1718,7 @@ mod tests {
                         &run_dir,
                         0,
                         &boundary,
-                        &LinkedRunInput::default(),
+                        &linked_input,
                     ),
                 );
                 let first = first.expect("first concurrent prepare");

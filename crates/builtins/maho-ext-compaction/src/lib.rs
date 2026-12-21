@@ -829,7 +829,11 @@ impl maho_ext_api::Extension for CompactionExtension {
                 }
                 idle_since_end.store(false,std::sync::atomic::Ordering::SeqCst);
                 // PERF-DIVERGENCE(senpi compaction): upstream hands every session entry to the checkpoint lookup; we ask the host for the newest checkpoint entry whose data parses (the one `get_latest_checkpoint` picks), which it reads from its resident entries newest-first instead of re-reading the session file once a compaction trimmed them. The chosen checkpoint is identical.
-                let checkpoint = context.session_manager.find_latest_custom_data(checkpoint_state::CHECKPOINT_CUSTOM_TYPE, &mut |data: &serde_json::Value| checkpoint_state::parse_checkpoint(data));
+                let mut pick = checkpoint_state::parse_checkpoint;
+                let checkpoint = context.session_manager.find_latest_custom_data(
+                    checkpoint_state::CHECKPOINT_CUSTOM_TYPE,
+                    &mut pick,
+                );
                 let checkpoint = extension_wiring::recent_checkpoint(checkpoint, chrono::Utc::now().timestamp_millis() as f64);
                 let pending = restoration_tracker::consume_pending_payload(&mut restoration.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
                 let message = checkpoint_state::attach_restoration_directive(&mut directive.lock().unwrap_or_else(std::sync::PoisonError::into_inner), checkpoint.as_ref(), pending);

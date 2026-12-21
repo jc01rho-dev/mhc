@@ -389,7 +389,7 @@ mod filesystem_tests {
             .expect("deferred line")
             .expect("event");
         assert!(
-            matches!(event, crate::monitor_registry::MonitorEvent::Line { line, .. }
+            matches!(&event, crate::monitor_registry::MonitorEvent::Line { line, .. }
                 if line == "changed while detached: modified watched"),
             "{event:?}"
         );
