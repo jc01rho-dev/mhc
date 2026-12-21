@@ -181,7 +181,8 @@ mod tests {
             "media":[
                 {"type":"audio","data":"AQID","mimeType":"audio/wav"},
                 {"type":"video","data":"BAUG","mimeType":"video/mp4"}
-            ]
+            ],
+            "entryId":"e1"
         });
         let mut entries = Vec::new();
         let mut held = HeldInputs::new(&[]);
