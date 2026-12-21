@@ -7,6 +7,13 @@ use serde_json::Value;
 const GATEWAY_BOILERPLATE_KEYS: [&str; 4] =
     ["taskContext", "outputLanguage", "turnPlan", "authority"];
 
+const GATEWAY_ENVELOPE_METADATA_KEYS: [&str; 4] =
+    ["channelId", "messageId", "requestKind", "language"];
+
+const GATEWAY_PLATFORMS: [&str; 5] = ["slack", "discord", "mattermost", "telegram", "buzz"];
+
+const GATEWAY_ROLES: [&str; 3] = ["owner", "member", "observation"];
+
 const INELIGIBLE_PREFIXES: [&str; 4] = [
     "[LEAD]",
     "subtask (",
@@ -19,6 +26,29 @@ fn has_ineligible_prefix(text: &str) -> bool {
     INELIGIBLE_PREFIXES
         .iter()
         .any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn is_gateway_source(source: &str) -> bool {
+    if source.starts_with("internal-") && source.len() > "internal-".len() {
+        return true;
+    }
+    let Some((platform, role)) = source.split_once('-') else {
+        return false;
+    };
+    GATEWAY_PLATFORMS.contains(&platform) && GATEWAY_ROLES.contains(&role)
+}
+
+fn is_gateway_envelope(map: &serde_json::Map<String, Value>) -> bool {
+    let valid_source = map
+        .get("source")
+        .and_then(Value::as_str)
+        .is_some_and(is_gateway_source);
+    if !valid_source || !map.get("content").is_some_and(Value::is_string) {
+        return false;
+    }
+    GATEWAY_ENVELOPE_METADATA_KEYS
+        .iter()
+        .any(|key| map.get(*key).is_some_and(Value::is_string))
 }
 
 fn is_ineligible_gateway_source(source: &str) -> bool {
@@ -59,12 +89,12 @@ pub fn strip_gateway_envelope_boilerplate(text: &str) -> Cow<'_, str> {
     let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(trimmed) else {
         return Cow::Borrowed(text);
     };
-    if !map.contains_key("source") || !map.contains_key("content") {
+    if !is_gateway_envelope(&map) {
         return Cow::Borrowed(text);
     }
     let mut removed = false;
     for key in GATEWAY_BOILERPLATE_KEYS {
-        if map.remove(key).is_some() {
+        if map.get(key).is_some_and(Value::is_string) && map.remove(key).is_some() {
             removed = true;
         }
     }

@@ -70,9 +70,18 @@ fn leaves_non_gateway_text_and_plain_json_unchanged() {
     for raw in [
         "일반 한국어 메시지",
         r#"{"taskContext":"keep when not a gateway envelope"}"#,
-        r#"{"source":"slack-owner","content":"no boilerplate keys"}"#,
+        r#"{"source":"slack-owner","channelId":"bridge:abc","content":"no boilerplate keys"}"#,
+        r#"{"source":"import.json","content":"설정 설명","authority":"관리자"}"#,
+        r#"{"source":"import.json","channelId":"doc-1","content":"설정 설명","authority":"관리자"}"#,
+        r#"{"source":"slack-owner","content":"설정 설명","authority":"관리자"}"#,
+        r#"{"source":"slack-owner","channelId":"bridge:abc","content":123,"authority":"관리자"}"#,
+        r#"{"source":"slack-owner","channelId":"bridge:abc","content":"설명","authority":{"role":"admin"}}"#,
     ] {
         let out = strip_gateway_envelope_boilerplate(raw);
-        assert_eq!(out.as_ref(), raw);
+        assert_eq!(
+            out.as_ref(),
+            raw,
+            "must not modify non-gateway input: {raw}"
+        );
     }
 }

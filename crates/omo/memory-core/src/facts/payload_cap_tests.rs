@@ -566,6 +566,7 @@ fn tool_args_and_results_are_masked_in_serialized_payload() {
 fn gateway_boilerplate_is_stripped_from_serialized_user_payload() {
     let envelope_text = serde_json::json!({
         "source": "slack-owner",
+        "channelId": "bridge:alpha",
         "taskContext": "[게이트웨이 자동 문맥] 답변 언어: 항상 한국어",
         "outputLanguage": "한국어 전용(Korean only)",
         "turnPlan": "OMOMEOW_FIRST_TURN",
@@ -586,4 +587,15 @@ fn gateway_boilerplate_is_stripped_from_serialized_user_payload() {
         payload.entries[0].entries[0].text(),
         Some(envelope_text.as_str())
     );
+
+    let plain_user_json = serde_json::json!({
+        "source": "import.json",
+        "content": "설정 설명",
+        "authority": "관리자"
+    })
+    .to_string();
+    let plain_entry = sample_entry("beta", "m1", 1, Some(&plain_user_json), None);
+    let plain_serialized = serialize_facts_payload(&test_envelope().to_payload(vec![plain_entry]));
+    assert!(plain_serialized.contains("관리자"));
+    assert!(plain_serialized.contains("authority"));
 }
