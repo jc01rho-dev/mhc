@@ -64,6 +64,15 @@ async fn start_session(
     evidence_env: BTreeMap<String, String>,
     logger: &Arc<support::RecordingLogger>,
 ) {
+    start_session_with_sizes_only(cwd, evidence_env, logger, false).await;
+}
+
+async fn start_session_with_sizes_only(
+    cwd: &Path,
+    evidence_env: BTreeMap<String, String>,
+    logger: &Arc<support::RecordingLogger>,
+    sizes_only: bool,
+) {
     let mut api = ExtensionApi::new(
         LoadedExtension::new("loop", cwd.to_path_buf(), SourceInfo::default()),
         ExtensionSessionProfile::default(),
@@ -88,7 +97,7 @@ async fn start_session(
     ctx.cwd = cwd.to_path_buf();
     ctx.logger = Some(component_logger);
     let mut event = ExtensionEvent::SessionStart(SessionStartEvent {
-        sizes_only: false,
+        sizes_only,
         reason: SessionReason::Startup,
         initial_model_provenance: None,
         previous_session_file: None,
@@ -97,6 +106,17 @@ async fn start_session(
     api.registered.handlers[&EventKind::SessionStart][0](&mut event, &ctx)
         .await
         .expect("session start");
+}
+
+#[tokio::test]
+async fn sizes_only_session_start_keeps_expired_evidence() {
+    let workspace = workspace();
+    let expired = evidence_folder(&workspace.project, "expired", 400);
+    let logger = Arc::new(support::RecordingLogger::default());
+
+    start_session_with_sizes_only(&workspace.project, env(&workspace.home), &logger, true).await;
+
+    assert!(expired.exists());
 }
 
 #[tokio::test]

@@ -4,19 +4,21 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use omo_computer_core::backend::SettleSource;
 
 use super::Server;
+use crate::uia::WinUia;
 use crate::uia::handlers::{Handler, HandlerSet};
 use crate::uia::seam::UiaServer;
-use crate::uia::WinUia;
 
 const FIXTURE: &str = include_str!("uia-settle-fixture.ps1");
 const WAKE_MS: u64 = 5_000;
 const SILENT_MS: u64 = 2_000;
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture {
     child: Child,
@@ -28,8 +30,11 @@ struct Fixture {
 
 impl Fixture {
     fn start() -> Self {
-        let script =
-            std::env::temp_dir().join(format!("omo-uia-fixture-{}.ps1", std::process::id()));
+        let script = std::env::temp_dir().join(format!(
+            "omo-uia-fixture-{}-{}.ps1",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::write(&script, FIXTURE).expect("fixture script");
         let mut child = Command::new("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File"])

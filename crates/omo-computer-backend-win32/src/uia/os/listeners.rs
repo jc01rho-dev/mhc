@@ -18,8 +18,8 @@ use uiautomation::{UIAutomation, UIElement, UITreeWalker};
 
 use super::owner::root_of;
 use crate::uia::handlers::{
-    automation_kind, property_kind, structure_kind, Handler, HandlerSet, AUTOMATION_EVENTS,
-    FOCUS_KIND, PROPERTIES,
+    AUTOMATION_EVENTS, FOCUS_KIND, Handler, HandlerSet, PROPERTIES, automation_kind, property_kind,
+    structure_kind,
 };
 use crate::uia::seam::Change;
 
@@ -112,14 +112,13 @@ impl Listeners {
         }
         let sink = self.sink.clone();
         let entry = self.windows.entry(hwnd).or_default();
-        entry.element.get_or_insert_with(|| element.clone());
         let send = move |kind: String| {
             let _ = sink.try_send(Change {
                 kind,
                 window: Some(hwnd),
             });
         };
-        match handler {
+        let registered = match handler {
             Handler::Automation if entry.automation.is_none() => {
                 let on_event: Box<CustomEventHandlerFn> = Box::new(move |_, event: UIEventType| {
                     send(automation_kind(event as i32));
@@ -186,7 +185,16 @@ impl Listeners {
                 ok
             }
             Handler::Automation | Handler::Property | Handler::Structure | Handler::Focus => true,
+        };
+        if registered {
+            entry.element.get_or_insert_with(|| element.clone());
+        } else if entry.automation.is_none()
+            && entry.property.is_none()
+            && entry.structure.is_none()
+        {
+            self.windows.remove(&hwnd);
         }
+        registered
     }
 
     /// Removes the handlers of a closed window (the focus handler stays).

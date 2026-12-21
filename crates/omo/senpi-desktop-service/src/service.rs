@@ -115,7 +115,10 @@ impl DesktopService {
         let last_stop_path = Arc::new(std::sync::Mutex::new(None));
         let lsp_clone = Arc::clone(&last_stop_path);
         hub.on_stop_path_change(move |status| {
-            if let Ok(mut g) = lsp_clone.lock() {
+            if let Ok(mut g) = lsp_clone.lock()
+                && (status.suspended
+                    || !g.as_ref().is_some_and(|old: &StopPathStatus| old.suspended))
+            {
                 *g = Some(status);
             }
         });
@@ -462,8 +465,13 @@ impl DesktopService {
         // Read before `stopPath.start`: a fresh engine answers unsuspended, which would clobber it.
         let relatch = self.latched_stop();
         if let Some(ref chord) = desired.chord {
-            self.call_stop_path(conn, "stopPath.start", json!({ "chord": chord }))
-                .await?;
+            self.call_stop_path_with_tracking(
+                conn,
+                "stopPath.start",
+                json!({ "chord": chord }),
+                !relatch,
+            )
+            .await?;
             *conn.armed_chord.lock().await = Some(chord.clone());
         }
 
@@ -500,6 +508,17 @@ impl DesktopService {
         method: &str,
         params: Value,
     ) -> Result<StopPathStatus, DesktopError> {
+        self.call_stop_path_with_tracking(conn, method, params, true)
+            .await
+    }
+
+    async fn call_stop_path_with_tracking(
+        &self,
+        conn: &Connection,
+        method: &str,
+        params: Value,
+        track: bool,
+    ) -> Result<StopPathStatus, DesktopError> {
         let val = conn
             .rpc
             .request(method, params, CallOptions::default())
@@ -509,7 +528,7 @@ impl DesktopService {
                 "desktop engine sent a malformed {method} result"
             ))
         })?;
-        if let Ok(mut g) = self.last_stop_path.lock() {
+        if track && let Ok(mut g) = self.last_stop_path.lock() {
             *g = Some(status.clone());
         }
         Ok(status)

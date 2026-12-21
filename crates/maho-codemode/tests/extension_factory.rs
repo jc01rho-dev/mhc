@@ -861,7 +861,7 @@ async fn lazy_kernel_starts_with_the_latest_provider_after_provider_only_switche
             params: serde_json::json!({"language":"js","code":"JSON.stringify({provider:process.env.PI_PROVIDER,model:process.env.PI_MODEL})","summary":"lazy start environment","on_timeout":"error"}),
             signal: Default::default(),
             on_update: None,
-            context: Some(&ctx),
+            context: None,
         }),
     )
     .await;

@@ -2,7 +2,7 @@
 use maho_machine_ops::with_device_identity_directory;
 use maho_tools::definition::AbortSignal;
 use maho_tools::grep::engine::{GrepEngineRequest, GrepMode};
-use maho_tools::grep::rg_engine;
+use maho_tools::grep::{native_engine, rg_engine};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
@@ -74,5 +74,47 @@ async fn the_rg_engine_neither_opens_nor_numbers_an_identity_or_its_alias() {
     assert_eq!(
         (page.files_searched, page.files_total, page.resume_after),
         (2, Some(4), Some("b.txt".to_owned()))
+    );
+}
+
+#[tokio::test]
+async fn the_native_engine_excludes_the_identity_directory_and_refuses_it_as_root() {
+    let (_directory, root, service) = identity_root();
+    std::fs::write(service.join("notes.txt"), "device secret\n").unwrap();
+    std::fs::write(root.join("plain.txt"), "device public\n").unwrap();
+    let cwd = root.to_string_lossy().into_owned();
+    let request = GrepEngineRequest {
+        pattern: "device".into(),
+        cwd: cwd.clone(),
+        paths: vec![cwd],
+        mode: Some(GrepMode::Files),
+        ..Default::default()
+    };
+    let protected_request = GrepEngineRequest {
+        paths: vec![service.to_string_lossy().into_owned()],
+        ..request.clone()
+    };
+    let (result, refused) = with_device_identity_directory(Some(service), async {
+        (
+            native_engine::search(request, &AbortSignal::default()).await,
+            native_engine::search(protected_request, &AbortSignal::default()).await,
+        )
+    })
+    .await;
+    let result = result.unwrap();
+    assert_eq!(
+        result
+            .file_counts
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        ["plain.txt"]
+    );
+    assert_eq!((result.files_searched, result.files_total), (1, Some(1)));
+    assert!(
+        refused
+            .unwrap_err()
+            .to_string()
+            .contains("IDENTITY_FILE_REFUSED")
     );
 }

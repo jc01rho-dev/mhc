@@ -170,7 +170,14 @@ impl Extension for UlwLoopComponent {
 
         api.on(
             EventKind::SessionStart,
-            Arc::new(move |_, ctx| {
+            Arc::new(move |event, ctx| {
+                let sizes_only = matches!(
+                    event,
+                    ExtensionEvent::SessionStart(SessionStartEvent {
+                        sizes_only: true,
+                        ..
+                    })
+                );
                 let footer = Arc::clone(&start_footer);
                 let reader = start_reader.clone();
                 let logger = start_logger.clone();
@@ -179,23 +186,25 @@ impl Extension for UlwLoopComponent {
                 let mtime_cache = Arc::clone(&start_mtime_cache);
                 let evidence_env = start_evidence_env.clone();
                 Box::pin(async move {
-                    let retention_cwd = ctx.cwd.clone();
-                    let retention_logger = ctx.logger.clone().or_else(|| logger.clone());
-                    let retention_env = evidence_env;
-                    // Upstream `deferUntilAfterFirstPaint`: the sweep runs once the host's deferred
-                    // tick fires, inline on a host without one (isolated component tests).
-                    let run_retention = move || {
-                        let env = retention_env.unwrap_or_else(omo_config_core::process_env);
-                        crate::evidence_retention::sweep_session_evidence(
-                            &retention_cwd,
-                            &env,
-                            SystemTime::now(),
-                            retention_logger.as_deref(),
-                        );
-                    };
-                    match ctx.defer_macrotask.clone() {
-                        Some(defer) => defer(Box::new(run_retention)),
-                        None => run_retention(),
+                    if !sizes_only {
+                        let retention_cwd = ctx.cwd.clone();
+                        let retention_logger = ctx.logger.clone().or_else(|| logger.clone());
+                        let retention_env = evidence_env;
+                        // Upstream `deferUntilAfterFirstPaint`: the sweep runs once the host's deferred
+                        // tick fires, inline on a host without one (isolated component tests).
+                        let run_retention = move || {
+                            let env = retention_env.unwrap_or_else(omo_config_core::process_env);
+                            crate::evidence_retention::sweep_session_evidence(
+                                &retention_cwd,
+                                &env,
+                                SystemTime::now(),
+                                retention_logger.as_deref(),
+                            );
+                        };
+                        match ctx.defer_macrotask.clone() {
+                            Some(defer) => defer(Box::new(run_retention)),
+                            None => run_retention(),
+                        }
                     }
                     let active = status(
                         &ctx.cwd,
