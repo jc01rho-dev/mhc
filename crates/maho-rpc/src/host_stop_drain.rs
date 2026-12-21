@@ -213,7 +213,10 @@ pub async fn drain_host(
     }
     // SIGUSR1 terminates a process that installed no handler for it, and a host that grants its own handoffs ignores
     // it: only a POSIX host that advertises the legacy drain, and that is the generation being asked, is signalled.
-    let answers_as_target = named.is_none() || answering.as_deref() == named;
+    // The generation asked is the named one, else the pointer's proven owner: a socket answering as another
+    // generation is never signalled (senpi `answersAsTarget`).
+    let target_id = owner.map(|owner| owner.instance_id.as_str()).or(named);
+    let answers_as_target = target_id.is_none() || answering.as_deref() == target_id;
     let capable = host.as_ref().is_some_and(|host| {
         crate::host_decision::handoff_support(&host.capabilities)
             == Some(crate::host_decision::HandoffSupport::Legacy)
@@ -735,9 +738,7 @@ mod tests {
             &paths,
             DrainHostOptions {
                 socket: socket.into(),
-                // The generation the pointer names is asked by name: a socket that answers as another generation
-                // is never signalled (senpi 9dc2de2df8, `answersAsTarget = named === undefined || answering === named`).
-                instance_id: Some("current".into()),
+                instance_id: None,
                 wait_ms: None,
                 if_idle: false,
                 timeout_ms: Some(5_000),

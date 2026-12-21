@@ -498,22 +498,6 @@ pub async fn authenticated_host_socket(
         Ok(info) => info,
         Err(error) => return Err(error.into()),
     };
-    // senpi#7388, omo#16510: host admission refuses the handshake of a draining or unserved host with
-    // `host_unavailable`; keep the wire code typed so the thread surface translates it to `device_unavailable`.
-    if info["success"] == false
-        && (info["errorCode"] == socket_auth::RPC_HOST_UNAVAILABLE
-            || info["error"] == socket_auth::RPC_HOST_UNAVAILABLE
-            || info["error"]
-                .as_str()
-                .is_some_and(|text| text.starts_with("host_unavailable:")))
-    {
-        return Err(Box::new(socket_auth::host_unavailable_error(
-            endpoint,
-            info["error"]
-                .as_str()
-                .unwrap_or(socket_auth::RPC_HOST_UNAVAILABLE),
-        )));
-    }
     // senpi#7055/#16235: a host that refuses the challenge before admission says so typed (senpi-task
     // `preAdmissionRefusal`): an overloaded supervisor, a busy internal hop (`host_busy`) or an unavailable host
     // keeps the `errorData.retry_after_ms` it named instead of letting this client's handshake deadline expire in

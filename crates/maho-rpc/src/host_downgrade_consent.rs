@@ -81,7 +81,8 @@ pub fn take_downgrade_consent(
         }
         _ => None,
     };
-    let used = age.is_some_and(|age| age <= CONSENT_MAX_AGE_MS);
+    // A consent stamped in the future (negative age) is never a fresh one: it would otherwise never expire.
+    let used = age.is_some_and(|age| (0..=CONSENT_MAX_AGE_MS).contains(&age));
     if !used && record.is_some() {
         let _ = std::fs::hard_link(&claimed, &file);
     }

@@ -158,6 +158,7 @@ async fn read_host_status_in_key_root(
     // only spend a second budget on a hung endpoint.
     let silent_or_stopping = host.as_ref().is_none_or(|host| {
         host.lifecycle == Some(crate::host_protocol_info::HostLifecycle::Stopping)
+            || host.lifecycle == Some(crate::host_protocol_info::HostLifecycle::Unresponsive)
     });
     let (listing, snapshot_restoring) = if silent_or_stopping {
         (Vec::new(), None)
@@ -250,23 +251,22 @@ pub(crate) fn generation_status_rows(
         .collect()
 }
 /// Whether a `list_sessions` reply carries takeover-in-progress progress (senpi#8653).
-fn restoring_from_listing_reply(reply: &Value) -> bool {
-    let progress = reply.get("handover");
-    match progress {
-        Some(progress) if progress.is_object() => {
-            let pending = progress
-                .get("pending")
-                .and_then(Value::as_f64)
-                .map(|value| value > 0.0)
-                .unwrap_or(false);
-            let predecessor_draining = progress
-                .get("predecessor_draining")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            pending || predecessor_draining
-        }
-        _ => false,
+fn restoring_from_listing_reply(reply: &Value) -> Option<bool> {
+    if !reply.is_object() {
+        return None;
     }
+    let progress = reply.get("handover");
+    let progress = progress.filter(|p| p.is_object())?;
+    let pending = progress
+        .get("pending")
+        .and_then(Value::as_f64)
+        .map(|value| value > 0.0)
+        .unwrap_or(false);
+    let predecessor_draining = progress
+        .get("predecessor_draining")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(pending || predecessor_draining)
 }
 /// The answering host's lifecycle (`ready` / `stopping` / `unresponsive`); `None` when nothing answers or it predates
 /// the field.

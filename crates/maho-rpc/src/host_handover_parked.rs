@@ -377,7 +377,19 @@ pub async fn clear_parked_session_if_unchanged(
 ) -> bool {
     let _guard = MUTATIONS.lock().await;
     let file = entry_file(daemon_dir, &read.session_path);
-    let recorded = std::fs::read_to_string(&file)
+    let claimed = claimed_file(&file);
+    // A claimed park a dead reopen left behind is also a valid park here, so check both spellings.
+    let target = if file.exists() {
+        Some(file.clone())
+    } else if claimed.exists() {
+        Some(claimed.clone())
+    } else {
+        None
+    };
+    let Some(target) = target else {
+        return false;
+    };
+    let recorded = std::fs::read_to_string(&target)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
     // Compared on the record as this version reads and writes it, so a file byte-spelling difference is not a rewrite.
@@ -390,7 +402,7 @@ pub async fn clear_parked_session_if_unchanged(
     if !unchanged {
         return false;
     }
-    match std::fs::remove_file(&file) {
+    match std::fs::remove_file(&target) {
         Ok(()) => true,
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }

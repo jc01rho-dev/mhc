@@ -76,10 +76,18 @@ fn read_owner(
     let Some(instance_id) = record.get("instanceId").and_then(|value| value.as_str()) else {
         return Ok(None);
     };
-    let retiring = record
-        .get("retiring")
-        .filter(|value| !value.is_null())
-        .and_then(|value| serde_json::from_value::<EndpointRetirement>(value.clone()).ok());
+    let retiring = match record.get("retiring") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => match serde_json::from_value::<EndpointRetirement>(value.clone()) {
+            Ok(retirement) => Some(retirement),
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "endpoint-owner.json retiring field is present but malformed",
+                ));
+            }
+        },
+    };
     Ok(Some(EndpointOwnerRecord {
         instance_id: instance_id.to_owned(),
         pid: record

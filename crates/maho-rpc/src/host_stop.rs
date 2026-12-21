@@ -181,26 +181,33 @@ async fn stop_all_locked(
     paths: &crate::host_daemon_paths::HostDaemonPaths,
     options: &StopHostOptions,
 ) -> std::io::Result<StopAllHostsOutcome> {
-    let timeout_ms = options.timeout_ms.unwrap_or(10_000);
-    let host = match crate::host_probe::probe_protocol_info_or_refusal(&options.socket, timeout_ms)
-        .await
-    {
-        Ok(host) => host,
-        Err(refusal) => {
-            return Ok(StopAllHostsOutcome::Refuse {
-                reason: refusal.code,
-            });
-        }
-    };
-    let sessions = crate::host_probe::probe_session_count(&options.socket, timeout_ms).await;
-    if !options.force
-        && let Some(reason) = crate::host_stop_all::all_generations_occupancy(
+    // A forced stop does not ask the host: an overloaded, busy, unavailable or auth-refusing endpoint would refuse
+    // the probe and keep every generation alive, when the force path only reads the disk records.
+    if !options.force {
+        let timeout_ms = options.timeout_ms.unwrap_or(10_000);
+        let host =
+            match crate::host_probe::probe_protocol_info_or_refusal(&options.socket, timeout_ms)
+                .await
+            {
+                Ok(host) => host,
+                Err(refusal) => {
+                    return Ok(StopAllHostsOutcome::Refuse {
+                        reason: refusal.code,
+                    });
+                }
+            };
+        let sessions = if host.is_some() {
+            crate::host_probe::probe_session_count(&options.socket, timeout_ms).await
+        } else {
+            None
+        };
+        if let Some(reason) = crate::host_stop_all::all_generations_occupancy(
             &crate::host_generations::read_generation_rows(paths)?,
             host.is_some(),
             sessions,
-        )
-    {
-        return Ok(StopAllHostsOutcome::Refuse { reason });
+        ) {
+            return Ok(StopAllHostsOutcome::Refuse { reason });
+        }
     }
     #[cfg(unix)]
     let signal =

@@ -13,7 +13,9 @@
 use crate::host_daemon_paths::HostDaemonPaths;
 use crate::host_daemon_state::{parse_json, read_file_or_undefined};
 use crate::host_decision::{HandoffSupport, handoff_support};
-use crate::host_handoff_admission_request::{HandoffAdmissionOutcome, HandoffAdmissionTerms};
+use crate::host_handoff_admission_request::{
+    AdmittedDrainOutcome, HandoffAdmissionOutcome, HandoffAdmissionTerms,
+};
 use crate::host_probe::{probe_protocol_info, probe_session_count};
 use crate::host_reservations::process_is_live;
 use serde_json::Value;
@@ -232,7 +234,15 @@ async fn ask_to_drain(
             )));
         }
     };
-    admission.drain(LEGACY_PROBE_TIMEOUT_MS).await;
+    match admission.drain(LEGACY_PROBE_TIMEOUT_MS).await {
+        AdmittedDrainOutcome::Unconfirmed => {
+            return Ok(Some(format!(
+                "pid {} ({}) did not confirm the drain; it keeps serving",
+                host.record.pid, host.socket
+            )));
+        }
+        _ => {}
+    }
     admission.close();
     Ok(None)
 }

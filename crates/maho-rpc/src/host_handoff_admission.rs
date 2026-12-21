@@ -230,19 +230,27 @@ impl HostHandoffAdmissions {
     /// Answers a `drain_for_handoff` record received on `connection`: it drains only for the live grant of its own
     /// connection, and uses that grant up. The caller delivers the answer before it starts the drain.
     pub async fn drain(&self, record: &Map<String, Value>, connection: &str) -> HandoffDrainAnswer {
-        let grant = self.grants().get(connection).cloned();
         let presented = record.get("admission_id").and_then(Value::as_str);
-        let expired = grant
-            .as_ref()
-            .is_some_and(|grant| self.now() >= grant.expires_at);
-        let live = grant
-            .as_ref()
-            .filter(|grant| presented == Some(grant.id.as_str()) && !expired)
-            .cloned();
-        let Some(live) = live else {
-            if expired {
-                self.grants().remove(connection);
+        // Check and consume the single-use grant under one lock: two concurrent `drain_for_handoff` records of
+        // the same connection can never both pass it (senpi#7044).
+        let live = {
+            let mut grants = self.grants();
+            let grant = grants.get(connection).cloned();
+            let expired = grant
+                .as_ref()
+                .is_some_and(|grant| self.now() >= grant.expires_at);
+            let live = grant
+                .as_ref()
+                .filter(|grant| presented == Some(grant.id.as_str()) && !expired)
+                .cloned();
+            if live.is_some() {
+                grants.remove(connection);
+            } else if expired {
+                grants.remove(connection);
             }
+            live
+        };
+        let Some(live) = live else {
             (self.hooks.log)(
                 "drain_for_handoff refused: it presents no live admission of its connection; still serving"
                     .to_owned(),
@@ -258,7 +266,6 @@ impl HostHandoffAdmissions {
                 admitted: None,
             };
         };
-        self.grants().remove(connection);
         if let Some(mismatch) = self.successor_mismatch(&live).await {
             (self.hooks.log)(format!(
                 "drain_for_handoff refused for admission {}: {mismatch}; still serving",

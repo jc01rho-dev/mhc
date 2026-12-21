@@ -736,7 +736,8 @@ pub async fn stop_outcome_with(
             ]),
         ));
     }
-    if all && (drain || expected_generation.is_some()) {
+    if all && (drain || expected_generation.is_some() || instance_id.is_some() || wait_ms.is_some())
+    {
         return Ok(refusal(
             false,
             None,

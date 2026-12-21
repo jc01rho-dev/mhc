@@ -263,6 +263,8 @@ pub struct HostCore {
     pub(crate) workers:
         Option<std::sync::Arc<crate::worker_session_registry::WorkerSessionRegistry>>,
     warm: Option<crate::host_warm::HostWarm>,
+    /// Occupancy watch state for `watch_host_occupancy` (senpi `host-occupancy-watch.ts`, oh-my-openagent#14272).
+    pub occupancy: std::sync::Mutex<crate::host_occupancy_watch::HostOccupancyWatch>,
     session_owner: Option<String>,
     session_takeover: Option<std::sync::Arc<dyn crate::attach_ledger::AttachLedger>>,
     /// Who each connection speaks for (senpi `SessionCommandRouter.connectionRoles`, senpi#3811).
@@ -509,6 +511,7 @@ impl HostCore {
             handoff_parks_settled: tokio::sync::Notify::new(),
             workers: None,
             warm: None,
+            occupancy: std::sync::Mutex::new(crate::host_occupancy_watch::HostOccupancyWatch::new()),
             session_owner: None,
             session_takeover: None,
             connection_roles: Default::default(),
@@ -1427,6 +1430,86 @@ impl HostCore {
             }),
         );
     }
+    /// Begins an occupancy hold for `connection` processing `line`, returning whether the caller must end it.
+    /// Wires `HostOccupancyWatch::begin` into the socket host's request path (oh-my-openagent#14272).
+    pub fn occupancy_begin(&self, connection: &str, line: &str) -> bool {
+        let connections: Vec<String> = self
+            .fanout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .connection_ids();
+        let attached = |c: &str| {
+            self.fanout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .has_actor(c)
+        };
+        let holds_sessions = |c: &str| {
+            !self
+                .attachments
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .owned_by(c)
+                .is_empty()
+        };
+        let mut occ = self
+            .occupancy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        occ.begin(
+            connection,
+            line,
+            connections.iter().map(|s| s.as_str()),
+            attached,
+            holds_sessions,
+            |watcher, value| {
+                self.fanout
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .enqueue_raw_line(watcher, &value.to_string());
+            },
+        )
+    }
+
+    /// Ends an occupancy hold started by [`Self::occupancy_begin`].
+    pub fn occupancy_end(&self, connection: &str) {
+        let connections: Vec<String> = self
+            .fanout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .connection_ids();
+        let attached = |c: &str| {
+            self.fanout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .has_actor(c)
+        };
+        let holds_sessions = |c: &str| {
+            !self
+                .attachments
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .owned_by(c)
+                .is_empty()
+        };
+        let mut occ = self
+            .occupancy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        occ.end(
+            connection,
+            connections.iter().map(|s| s.as_str()),
+            attached,
+            holds_sessions,
+            |watcher, value| {
+                self.fanout
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .enqueue_raw_line(watcher, &value.to_string());
+            },
+        );
+    }
+
     /// Unregisters a connection's sink, its capabilities and its render widths.
     pub fn unregister_connection(&self, connection: &str) {
         // senpi#7572: the connection is nobody's answerer any more; a reconnect presents the key.
@@ -2037,6 +2120,10 @@ impl HostCore {
     pub async fn join_handoff_parks(&self) {
         loop {
             let settled = self.handoff_parks_settled.notified();
+            tokio::pin!(settled);
+            // Register before the counter check, so a park that settles between the check and the await is
+            // never lost (tokio's notify_waiters stores no permit).
+            settled.as_mut().enable();
             if self.handoff_parks.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                 return;
             }
@@ -4618,8 +4705,26 @@ impl HostCore {
                 crate::rpc_types::RPC_ERROR_SESSION_CLOSING,
             ));
         }
-        let mut opened = self
-            .open_admitted(
+        let mut opened = {
+            // senpi `openUnderDormantHandle`'s finally: the binding goes when the open ends (loaded or refused), and
+            // a future cancelled mid-open releases it on drop too, so a listed park can never stay `Opening`.
+            struct ReleaseDormantOnDrop<'a> {
+                handles: &'a std::sync::Mutex<crate::session_dormant::DormantHandles>,
+                path: &'a str,
+            }
+            impl Drop for ReleaseDormantOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.handles
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .release_path(self.path);
+                }
+            }
+            let _dormant_open = opened_path.as_deref().map(|path| ReleaseDormantOnDrop {
+                handles: &self.dormant_handles,
+                path,
+            });
+            self.open_admitted(
                 connection,
                 profile,
                 retain,
@@ -4627,15 +4732,8 @@ impl HostCore {
                 attach_only,
                 reserved_handle,
             )
-            .await;
-        // senpi `open`: the bound handle served exactly this one open (senpi `openUnderDormantHandle`'s finally),
-        // released once the open ended - a listing during the open still names the handle it was listed under.
-        if let Some(path) = opened_path.as_deref() {
-            self.dormant_handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .release_path(path);
-        }
+            .await
+        };
         // senpi `open`: the marker is consumed only at the successful reply; a failed open rolls it back.
         if opened.is_ok()
             && let Some(admission) = retirement.as_mut()
@@ -11991,10 +12089,12 @@ async fn run_socket_host(
             }),
             public_owner: {
                 let own_path = path.clone();
+                let fallback_socket = handoff_public_socket.clone();
                 Box::new(
                     move || -> crate::host_handoff_admission::PublicOwnerFuture {
                         let socket = crate::host_internal_transport::host_watchdog_binding()
                             .and_then(|binding| binding.public_socket)
+                            .or_else(|| fallback_socket.clone())
                             .unwrap_or_else(|| own_path.clone());
                         Box::pin(async move {
                             let owner =
@@ -12473,9 +12573,17 @@ async fn serve_socket_connection(
             .trim_end_matches('\n')
             .trim_end_matches('\r')
             .to_owned();
+        let begin = core.occupancy_begin(&connection, &line);
         let core = core.clone();
         let tag = connection.clone();
-        commands.push(Box::pin(async move { core.handle(Some(&tag), &line).await }) as HostCommand);
+        let line_for_end = line.clone();
+        commands.push(Box::pin(async move {
+            let result = core.handle(Some(&tag), &line).await;
+            if begin {
+                core.occupancy_end(&tag);
+            }
+            result
+        }) as HostCommand);
     }
     // senpi `endAfterPeerFin` (senpi#7354): after the peer's FIN the connection still answers what the peer asked
     // before it - every command it sent settles and its replies are flushed - and only then ends, within

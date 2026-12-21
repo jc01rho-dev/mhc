@@ -513,9 +513,14 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     // senpi `owner.reclaimable(activity)` read by the protocol report (#8645): the owner ticker keeps this flag
     // current, so a routable host that lost its owner and sees no remaining lease or work names reclaim_reason.
     let reclaimable_now = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let draining_now = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let admission_reclaimable: std::sync::Arc<dyn Fn() -> bool + Send + Sync> = {
         let reclaimable_now = reclaimable_now.clone();
-        std::sync::Arc::new(move || reclaimable_now.load(std::sync::atomic::Ordering::SeqCst))
+        let draining_now = draining_now.clone();
+        std::sync::Arc::new(move || {
+            reclaimable_now.load(std::sync::atomic::Ordering::SeqCst)
+                && !draining_now.load(std::sync::atomic::Ordering::SeqCst)
+        })
     };
     let admission = std::sync::Arc::new(crate::host_admission::HostAdmission::with_reclaimable(
         serde_json::json!({"protocolVersion":1,"serverVersion":maho_core::engine_build_identity::engine_build_identity().text,"capabilities":[],"instanceId":instance_id})
@@ -1034,6 +1039,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
             changed=drain_rx.changed()=>{
                 if changed.is_ok()&&*drain_rx.borrow()&&!draining{
                     draining=true;
+                    draining_now.store(true,std::sync::atomic::Ordering::SeqCst);
                     // senpi `SupervisorDrain.drain`: admission stops, the child is asked, the soft grace re-asks.
                     supervisor_drain.drain();
                 }

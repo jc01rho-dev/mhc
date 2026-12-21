@@ -43,6 +43,11 @@ pub fn pre_admission_refusal(reply: &Value) -> Option<&'static str> {
         .get("errorCode")
         .and_then(Value::as_str)
         .or_else(|| reply.get("error").and_then(Value::as_str))?;
+    let code = if code.starts_with("host_unavailable:") {
+        RPC_HOST_UNAVAILABLE
+    } else {
+        code
+    };
     match code {
         "auth_required" => Some("auth_required"),
         RPC_HOST_OVERLOADED => Some(RPC_HOST_OVERLOADED),

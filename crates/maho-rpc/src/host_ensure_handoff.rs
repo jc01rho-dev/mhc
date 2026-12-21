@@ -61,7 +61,7 @@ fn isolated_like(mut handoff: HandoffOptions, recorded: &RpcLaunchProfile) -> Ha
             args.next();
             continue;
         }
-        if arg != "--no-extensions" {
+        if arg != "--no-extensions" && arg != "-ne" {
             kept.push(arg);
         }
     }

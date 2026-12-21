@@ -526,6 +526,9 @@ pub fn profile_to_wire(
     if profile.memory_only {
         value["persistence"] = "none".into();
     }
+    if profile.continued {
+        value["continued"] = true.into();
+    }
     if let Some(endpoint) = &profile.holder_endpoint {
         let mut holder = serde_json::Map::new();
         if let Some(instance) = &endpoint.host_instance {
@@ -633,7 +636,10 @@ pub fn profile_from_wire(
         persona: crate::session_persona::parse_session_persona(value.get("persona")),
         memory_only: value.get("persistence").and_then(serde_json::Value::as_str) == Some("none"),
         speculative: false,
-        continued: false,
+        continued: value
+            .get("continued")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
     })
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

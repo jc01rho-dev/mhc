@@ -681,7 +681,7 @@ impl WorkerSessionRegistry {
             output: Box::new(move |record, connection| (output_routes.output)(record, connection)),
             request_close: Box::new(move || (close_routes.request_close)()),
             failure: Box::new(move |error| {
-                if let Some(state) = failure.upgrade() {
+                let closing = if let Some(state) = failure.upgrade() {
                     let mut state = lock(&state);
                     let closing = state
                         .entries
@@ -693,6 +693,12 @@ impl WorkerSessionRegistry {
                     if !closing {
                         set_state(&mut state, &failure_handle, RpcSessionState::Quarantined);
                     }
+                    closing
+                } else {
+                    false
+                };
+                if closing {
+                    return;
                 }
                 eprintln!("senpi rpc session {failure_handle} quarantined: {error}");
                 (failure_routes.failure)(error);

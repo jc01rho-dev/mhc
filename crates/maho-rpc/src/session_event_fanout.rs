@@ -60,6 +60,19 @@ struct ResyncView {
     recovering: BTreeSet<String>,
 }
 impl SessionEventFanout {
+    pub fn connection_ids(&self) -> Vec<String> {
+        self.actors.keys().cloned().collect()
+    }
+    pub fn has_connection(&self, connection: &str) -> bool {
+        self.actors.contains_key(connection)
+    }
+    pub fn enqueue_raw_line(&self, connection: &str, line: &str) -> bool {
+        if let Some(actor) = self.actors.get(connection) {
+            actor.enqueue_raw(line.to_owned())
+        } else {
+            false
+        }
+    }
     pub fn grants_for_connection(&self, connection: &str) -> Vec<(String, String)> {
         self.grants
             .iter()
