@@ -160,6 +160,13 @@ pub trait ChildSession: Send + Sync {
     fn model(&self) -> Option<crate::runners::pinned_model_equivalence::ModelIdentity> {
         None
     }
+    fn catalog_model(
+        &self,
+    ) -> Option<crate::runners::pinned_model_equivalence::CatalogModelIdentity> {
+        self.model().map(|id| {
+            crate::runners::pinned_model_equivalence::CatalogModelIdentity::from_identity(&id)
+        })
+    }
     fn hold_session(&self) -> Option<Arc<dyn super::native_run_pause::RunHoldSession>> {
         None
     }

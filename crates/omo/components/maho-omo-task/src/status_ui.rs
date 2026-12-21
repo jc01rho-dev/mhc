@@ -86,6 +86,7 @@ struct State {
     live_refresh: Option<u64>,
     /// A child event arrived since the last record refresh; the next render refreshes first.
     records_stale: bool,
+    disposed: bool,
 }
 pub struct TaskStatusUi {
     pub manager: Arc<dyn StatusUiManager>,
@@ -132,10 +133,13 @@ impl TaskStatusUi {
             return false;
         }
         // Clear before listing so a child event racing `list` re-marks the cache stale.
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .records_stale = false;
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.disposed {
+                return false;
+            }
+            state.records_stale = false;
+        }
         let session = self
             .runtime
             .lock()
@@ -160,6 +164,9 @@ impl TaskStatusUi {
         // re-enters subscription setup.
         let to_subscribe: Vec<String> = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.disposed {
+                return false;
+            }
             state.records = records;
             let active_ids: std::collections::HashSet<&str> =
                 active.iter().map(String::as_str).collect();
@@ -196,11 +203,18 @@ impl TaskStatusUi {
                 }
             });
             if let Some(unsubscribe) = self.manager.subscribe_child(&id, listener) {
-                self.state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .subscriptions
-                    .insert(id, unsubscribe);
+                let drop_sub = {
+                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if state.disposed || state.subscriptions.contains_key(&id) {
+                        Some(unsubscribe)
+                    } else {
+                        state.subscriptions.insert(id, unsubscribe);
+                        None
+                    }
+                };
+                if let Some(unsubscribe) = drop_sub {
+                    unsubscribe();
+                }
             }
         }
         true
@@ -286,7 +300,7 @@ impl TaskStatusUi {
     /// one, so a burst of activity coalesces into the next paint instead of re-arming the timer.
     fn schedule_paint(self: &Arc<Self>, restart_debounce: bool) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.live_refresh.is_some() {
+        if state.disposed || state.live_refresh.is_some() {
             return;
         }
         if let Some(handle) = state.pending.take() {
@@ -326,7 +340,7 @@ impl TaskStatusUi {
     }
     fn schedule_live_refresh(self: &Arc<Self>) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.live_refresh.is_some() {
+        if state.disposed || state.live_refresh.is_some() {
             return;
         }
         // A subscription can replay activity synchronously during a refresh. Its pending paint
@@ -367,6 +381,7 @@ impl TaskStatusUi {
     pub fn dispose(&self) {
         self.cost_feed.dispose();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.disposed = true;
         if let Some(handle) = state.pending.take() {
             self.timers.clear(handle);
         }

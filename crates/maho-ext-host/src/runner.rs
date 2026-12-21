@@ -3382,7 +3382,17 @@ impl ExtensionRunner {
                     }
                 }
                 Ok(_) => {}
-                Err(error) => self.report(&path, EventKind::BeforeProviderRequest, error),
+                Err(error) => {
+                    if matches!(
+                        error.class.as_deref(),
+                        Some(
+                            "ProviderRequestRefusedError" | "DelegationRefusedEngineCannotEnforce"
+                        )
+                    ) {
+                        return Err(error);
+                    }
+                    self.report(&path, EventKind::BeforeProviderRequest, error);
+                }
             }
             self.runtime.assert_active()?;
         }

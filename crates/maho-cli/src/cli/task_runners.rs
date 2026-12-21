@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use senpi_task::runners::rpc::{
     model_admission::{RpcModelAdmissionOptions, create_rpc_model_admission},
     process::RpcSpawnDescriptor,
-    spawn::{RpcSpawnRuntime, build_rpc_model_catalog_spawn, build_rpc_spawn},
+    spawn::{RpcSpawnRuntime, build_rpc_model_catalog_spawn, build_rpc_spawn_for_engine},
 };
 use senpi_task::runners::rpc_process::RpcProcessRunnerOptions;
 
@@ -676,9 +676,21 @@ pub fn native_rpc_options(
         on_warning: None,
     };
     let catalog = runtime.clone();
+    let native_engine_version = {
+        let current = maho_core::engine_build_identity::engine_version();
+        if senpi_task::runners::engine_spawned_by::engine_accepts_spawned_by(Some(current)) {
+            current
+        } else {
+            senpi_task::runners::engine_spawned_by::SPAWNED_BY_MIN_ENGINE_VERSION
+        }
+    };
     RpcProcessRunnerOptions {
         build_spawn: Some(Arc::new(move |spec| {
-            native_profile(build_rpc_spawn(spec, &runtime))
+            native_profile(build_rpc_spawn_for_engine(
+                spec,
+                &runtime,
+                Some(native_engine_version),
+            ))
         })),
         model_admission: Some(create_rpc_model_admission(RpcModelAdmissionOptions {
             build_spawn: Some(Arc::new(move |spec| {

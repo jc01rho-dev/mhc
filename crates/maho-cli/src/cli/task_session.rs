@@ -535,11 +535,35 @@ impl ChildSession for NativeChild {
     fn model(&self) -> Option<senpi_task::runners::pinned_model_equivalence::ModelIdentity> {
         let session = self.ensure_session().ok()?;
         let model = session.model();
+        let identity = senpi_task::runners::pinned_model_equivalence::ModelIdentity::new(
+            model.provider,
+            model.id,
+        );
+        Some(if model.api.is_empty() {
+            identity
+        } else {
+            identity.with_api(model.api)
+        })
+    }
+    fn catalog_model(
+        &self,
+    ) -> Option<senpi_task::runners::pinned_model_equivalence::CatalogModelIdentity> {
+        let session = self.ensure_session().ok()?;
+        let model = session.model();
+        let registry = session.model_registry();
+        let service_tier = registry
+            .get_service_tier(&model)
+            .and_then(|tier| serde_json::to_value(tier).ok())
+            .and_then(|value| value.as_str().map(str::to_string));
+        let upstream_model_id = registry.get_upstream_model_id(&model);
         Some(
-            senpi_task::runners::pinned_model_equivalence::ModelIdentity::new(
-                model.provider,
-                model.id,
-            ),
+            senpi_task::runners::pinned_model_equivalence::CatalogModelIdentity {
+                provider: model.provider,
+                id: model.id,
+                api: (!model.api.is_empty()).then_some(model.api),
+                service_tier,
+                upstream_model_id,
+            },
         )
     }
     fn run_pause(&self) -> Option<&dyn senpi_task::pause::native_child_pause::NativeRunPause> {
@@ -914,12 +938,103 @@ fn create_native_child_session(
                 workpool_events.clone(),
             ));
     }
+    let compaction_session: Arc<
+        std::sync::Mutex<Option<std::sync::Weak<maho_core::agent_session::AgentSession>>>,
+    > = Arc::new(std::sync::Mutex::new(None));
+    if let Some(gate) = options
+        .before_provider_request_gate()
+        .filter(|gate| gate.has_before_provider_request_gate())
+        .cloned()
+    {
+        let stop_slot = Arc::clone(&compaction_session);
+        let gate = gate.with_stop_compaction(Arc::new(move || {
+            if let Some(session) = stop_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+            {
+                session.abort_compaction();
+            }
+        }));
+        sdk_options
+            .child_extension_factories
+            .push(native_child_provider_gate_factory(gate));
+    }
     sdk_options.model = model;
     sdk_options.model_runtime = models;
     sdk_options.model_registry = registry;
     let create_session = maho_core::sdk::create_agent_session(sdk_options);
-    let session = block_on_sync(executor.clone(), create_session)?;
-    Ok(Arc::new(session.session))
+    let session = Arc::new(block_on_sync(executor.clone(), create_session)?.session);
+    *compaction_session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&session));
+    Ok(session)
+}
+
+/// Installs the in-process child's `task.allowedProviders` final-dispatch gate on the child's
+/// native `AgentSession` (`before_provider_request` + `session_before_compact`, omo#16403).
+fn native_child_provider_gate_factory(
+    gate: senpi_task::runners::in_process::child_loader::ChildResourceLoaderConfig,
+) -> maho_ext_host::loader::NativeAsyncExtensionFactory {
+    maho_ext_host::loader::NativeAsyncExtensionFactory {
+        path: "senpi-task-child-provider-gate".into(),
+        source_info: Default::default(),
+        factory: Arc::new(move |api| {
+            let request_gate = gate.clone();
+            api.on(
+                maho_ext_api::EventKind::BeforeProviderRequest,
+                Arc::new(move |event, ctx| {
+                    let gate = request_gate.clone();
+                    Box::pin(async move {
+                        let model = match event {
+                            maho_ext_api::ExtensionEvent::BeforeProviderRequest {
+                                model, ..
+                            } => model.as_ref().map(|model| {
+                                senpi_task::provider_request_gate::ProviderRequestModel {
+                                    provider: model.provider.as_str(),
+                                    id: model.id.as_str(),
+                                }
+                            }),
+                            _ => None,
+                        };
+                        let abort_turn: &dyn Fn() = &|| {
+                            let _ = ctx.abort(Some(maho_ext_api::AbortSource::System));
+                        };
+                        if let Err(refusal) =
+                            gate.check_before_provider_request_with_abort(model, Some(abort_turn))
+                        {
+                            return Err(maho_ext_api::ExtensionFailure::classified(
+                                refusal.message(),
+                                Some(refusal.name().to_string()),
+                                None,
+                            ));
+                        }
+                        Ok(maho_ext_api::EventResult::None)
+                    })
+                }),
+            );
+            let compact_gate = gate.clone();
+            api.on(
+                maho_ext_api::EventKind::SessionBeforeCompact,
+                Arc::new(move |_event, _ctx| {
+                    let gate = compact_gate.clone();
+                    Box::pin(async move {
+                        if let Some(decision) = gate.check_session_before_compact() {
+                            return Ok(maho_ext_api::EventResult::SessionBefore(
+                                maho_ext_api::SessionBeforeEventResult {
+                                    cancel: Some(decision.cancel),
+                                    ..Default::default()
+                                },
+                            ));
+                        }
+                        Ok(maho_ext_api::EventResult::None)
+                    })
+                }),
+            );
+            Box::pin(async { Ok(()) })
+        }),
+    }
 }
 
 pub fn factory_with_workpool_events(
@@ -981,6 +1096,21 @@ impl senpi_task::runners::pinned_model_equivalence::PriorityPairingRegistry for 
         let registry = session.model_registry();
         let model = registry.find(&identity.provider, &identity.id)?;
         registry.get_upstream_model_id(&model)
+    }
+    fn get_api(
+        &self,
+        identity: &senpi_task::runners::pinned_model_equivalence::ModelIdentity,
+    ) -> Option<String> {
+        let session = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session
+            .clone()?;
+        let model = session
+            .model_registry()
+            .find(&identity.provider, &identity.id)?;
+        (!model.api.is_empty()).then_some(model.api)
     }
 }
 
@@ -1562,6 +1692,138 @@ mod pending_work_tests {
         assert_eq!(
             pending_work_of(&[detail("senpi-task-member", 1.0, false, &[])]),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod provider_gate_tests {
+    use super::factory;
+    use senpi_task::runners::in_process::{
+        child_loader::{ChildResourceLoaderOptions, create_child_resource_loader},
+        child_options::{ChildResourceLoader, ChildSessionOptions},
+        session_manager::ChildSessionManager,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_child_provider_gate_blocks_unlisted_provider_before_wire_transmission() {
+        super::super::setup::register_builtin_apis();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let dir = tempfile::tempdir().expect("isolated child");
+        let child_cwd = dir.path().to_string_lossy().into_owned();
+        let mut model_runtime = maho_core::model_runtime::ModelRuntime::create_sync(
+            maho_core::model_runtime::CreateModelRuntimeOptions {
+                providers: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .expect("valid model runtime");
+        model_runtime
+            .register_provider(
+                "wire-disallowed",
+                maho_core::provider_composer::ProviderConfigInput {
+                    config: maho_core::model_config_schema::ModelsJsonProvider {
+                        api: Some("openai-completions".into()),
+                        base_url: Some(format!("http://{address}/v1")),
+                        api_key: Some("fixture-key".into()),
+                        models: Some(vec![maho_core::model_config_schema::ModelsJsonModel {
+                            id: "fixture".into(),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("register provider");
+        let model = model_runtime
+            .get_model("wire-disallowed", "fixture")
+            .expect("model");
+        let registry = maho_core::model_registry::ModelRegistry::new(model_runtime.clone());
+        let gate = create_child_resource_loader(ChildResourceLoaderOptions {
+            allowed_providers: Some(Arc::new(|| Some(vec!["allowed-only".to_string()]))),
+            ..Default::default()
+        });
+        let options = ChildSessionOptions {
+            workpool_identity: None,
+            cwd: child_cwd.clone(),
+            session_manager: Arc::new(
+                ChildSessionManager::create(&child_cwd, &child_cwd).expect("session manager"),
+            ),
+            resource_loader: ChildResourceLoader::Custom(Arc::new(gate)),
+            system_prompt: None,
+            custom_tools: Vec::new(),
+            agent_dir: Some(dir.path().join("agent").to_string_lossy().into_owned()),
+            auth_storage: Some(registry.auth_storage.clone()),
+            model_registry: Some(Arc::new(
+                super::super::task_runners::NativeChildModelRegistry(registry),
+            )),
+            model_runtime: Some(Arc::new(model_runtime)),
+            model: Some(Arc::new(model)),
+            thinking_level: None,
+            scoped_models: None,
+            settings: Default::default(),
+            tools: Some(Vec::new()),
+            exclude_tools: None,
+        };
+        let parent_accessor: Arc<
+            dyn Fn() -> Option<maho_core::agent_session::AgentSession> + Send + Sync,
+        > = Arc::new(|| None);
+        let child = factory(tokio::runtime::Handle::current(), parent_accessor)(options)
+            .expect("native child");
+
+        // Also pin #11104: NativeChild exposes the model's protocol API for pin equivalence.
+        let identity = child.model().expect("model identity");
+        assert_eq!(identity.api.as_deref(), Some("openai-completions"));
+        assert_eq!(
+            child.catalog_model().and_then(|entry| entry.api),
+            Some("openai-completions".to_string())
+        );
+        assert_eq!(
+            child
+                .priority_pairing_registry()
+                .and_then(|pairing| pairing.get_api(&identity)),
+            Some("openai-completions".to_string())
+        );
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed = events.clone();
+        let unsubscribe = child.subscribe(Arc::new(move |event| {
+            observed.lock().expect("events").push(event.clone());
+        }));
+        let prompt_result = tokio::task::spawn_blocking(move || {
+            let result = child.prompt("must not reach wire");
+            child.dispose();
+            result
+        })
+        .await
+        .expect("child prompt worker");
+        unsubscribe();
+
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                listener.poll_accept(cx).is_pending()
+            ))
+            .await,
+            "unlisted provider request must be refused before any TCP connection reaches the wire"
+        );
+        let reported_in_err = prompt_result
+            .as_ref()
+            .err()
+            .is_some_and(|err| err.message.contains("task.allowedProviders"));
+        let reported_in_events = events
+            .lock()
+            .expect("events")
+            .iter()
+            .any(|event| event.to_string().contains("task.allowedProviders"));
+        assert!(
+            reported_in_err || reported_in_events,
+            "expected task.allowedProviders refusal, got err={prompt_result:?}, events={:?}",
+            events.lock().expect("events")
         );
     }
 }

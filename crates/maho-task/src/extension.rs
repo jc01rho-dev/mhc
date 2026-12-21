@@ -407,19 +407,24 @@ impl Shared {
                 })
             }))
         };
-        manager.set_steer_channel(self.steer.clone());
         // An instance whose runtime a reload retired (the process-wide workflow scheduler still
-        // holds it) leaves the live session's permission source and settled batcher alone: its
-        // sender could only fail as stale.
+        // holds it) leaves the live session's steer channel, permission source, model sources, and
+        // settled batcher alone: its sender could only fail as stale.
         let active = self.runtime.as_ref().map(ExtensionRuntime::assert_active);
         if matches!(active, Some(Err(_))) {
             return manager;
         }
+        manager.set_steer_channel(self.steer.clone());
         if let Some(source) = self.runtime.clone().and_then(permission_source) {
             manager.set_permission_source(session_id, source);
         }
-        // Read at each launch and run under a list, so a login made mid-session counts.
-        manager.set_available_models_source(session_id, Arc::clone(&self.config.available_models));
+        // Read at each launch and run under a list, so a login made mid-session counts; keep
+        // execution-gate-blocked models out of child scopes too (docs/divergences.md GATE-1).
+        let available = Arc::clone(&self.config.available_models);
+        manager.set_available_models_source(
+            session_id,
+            Arc::new(move || maho_model_select::without_gate_blocked(available())),
+        );
         let kept = self.settings.allowed_providers.clone();
         manager.set_allowed_providers_source(session_id, Arc::new(move || kept.clone()));
         if let Some(sender) = &self.sender {

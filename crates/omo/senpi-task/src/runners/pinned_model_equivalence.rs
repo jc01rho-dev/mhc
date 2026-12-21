@@ -146,6 +146,12 @@ pub trait PriorityPairingRegistry: Send + Sync {
     fn get_service_tier(&self, model: &ModelIdentity) -> Option<String>;
     fn get_upstream_model_id(&self, model: &ModelIdentity) -> Option<String>;
 
+    /// The protocol API of `model` from the host registry, when the caller's opaque model handle
+    /// does not carry a `CatalogModelIdentity` directly.
+    fn get_api(&self, _model: &ModelIdentity) -> Option<String> {
+        None
+    }
+
     fn has_pairing_accessors(&self) -> bool {
         true
     }

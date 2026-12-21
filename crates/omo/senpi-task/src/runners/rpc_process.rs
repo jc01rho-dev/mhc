@@ -17,7 +17,7 @@ use crate::runners::rpc::process::{RpcChildProcess, RpcSpawnDescriptor};
 use crate::runners::rpc::protocol_client::{
     MalformedLineHandler, RpcClientPort, RpcProtocolClient, RpcProtocolClientOptions,
 };
-use crate::runners::rpc::spawn::{RpcSpawnRuntime, build_rpc_spawn};
+use crate::runners::rpc::spawn::{RpcSpawnRuntime, try_build_rpc_spawn};
 use crate::runners::types::{ChildExitOutcome, RpcRunnerSpec, RpcSpawnSpec};
 use crate::runners::{RunnerFailure, RunnerFailureKind};
 
@@ -86,7 +86,8 @@ pub struct RpcProcessRunner {
     exclude_models: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
     pending_teardowns: Mutex<Vec<JoinHandle<()>>>,
     spawn_child: SpawnChild,
-    build_spawn: BuildSpawn,
+    build_spawn:
+        Arc<dyn Fn(&RpcRunnerSpec) -> Result<RpcSpawnDescriptor, RunnerFailure> + Send + Sync>,
     heartbeat_interval_ms: u64,
     on_malformed_line: Option<MalformedLineHandler>,
     now: Clock,
@@ -124,14 +125,30 @@ impl RpcProcessRunner {
             spawn_child: options.spawn_child.unwrap_or_else(|| {
                 Arc::new(|descriptor| Arc::new(RpcChildProcess::spawn(descriptor)))
             }),
-            build_spawn: options.build_spawn.unwrap_or_else(|| {
-                // Spawn diagnostics reach this runner's warning sink (07f062a8a2).
-                let runtime = RpcSpawnRuntime {
-                    on_warning: options.on_warning.clone(),
-                    ..Default::default()
-                };
-                Arc::new(move |spec| build_rpc_spawn(spec, &runtime))
-            }),
+            build_spawn: match options.build_spawn {
+                Some(build_spawn) => Arc::new(move |spec: &RpcRunnerSpec| {
+                    let descriptor = build_spawn(spec);
+                    if spec.require_ancestry
+                        && !descriptor.args.iter().any(|arg| arg == "--spawned-by")
+                    {
+                        return Err(crate::provider_request_gate::ancestry_unrecorded_refusal(
+                            "the child spawn command does not pass --spawned-by",
+                        )
+                        .failure);
+                    }
+                    Ok(descriptor)
+                }),
+                None => {
+                    // Spawn diagnostics reach this runner's warning sink (07f062a8a2).
+                    let runtime = RpcSpawnRuntime {
+                        on_warning: options.on_warning.clone(),
+                        ..Default::default()
+                    };
+                    Arc::new(move |spec: &RpcRunnerSpec| {
+                        try_build_rpc_spawn(spec, &runtime).map_err(|error| error.failure)
+                    })
+                }
+            },
             heartbeat_interval_ms: options
                 .heartbeat_interval_ms
                 .unwrap_or(DEFAULT_HEARTBEAT_INTERVAL_MS),
@@ -209,7 +226,7 @@ impl RpcProcessRunner {
             spec.extensions = Some(self.inherited_extensions.clone());
         }
         (self.model_admission)(&spec)?;
-        let descriptor = (self.build_spawn)(&spec);
+        let descriptor = (self.build_spawn)(&spec)?;
         let child = (self.spawn_child)(&descriptor);
         let protocol = Arc::new(RpcProtocolClient::new(
             child,

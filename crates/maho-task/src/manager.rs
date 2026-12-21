@@ -10,7 +10,7 @@ use crate::credentials::{
 };
 use crate::ids::{IdAllocator, name_from_task};
 use crate::isolation::{TaskObserver, WorkspaceIsolation};
-use crate::models::{FallbackPlan, ModelChoice, resolve_without};
+use crate::models::{FallbackPlan, ModelChoice, resolve_without_allowed};
 use crate::record::{
     MODEL_CHAIN_EXHAUSTED, ModelRefusal, PendingMessage, RefusalReason, StateDir, TaskRecord,
     TaskStatus, is_task_child, now_ms, reconcile,
@@ -359,14 +359,25 @@ impl TaskManager {
         owner: Option<&str>,
         model: Option<&str>,
     ) -> Result<(), String> {
+        self.checked_child_scope(owner, model).map(|_| ())
+    }
+
+    /// Re-checks `model` against the live `task.allowedProviders` list and computes the child's
+    /// model scope under that same snapshot (omo #16403, #16712). Without a list the child keeps
+    /// its own scope.
+    fn checked_child_scope(
+        &self,
+        owner: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<Option<Vec<String>>, String> {
         let Some(allowed) = self.allowed_providers_for(owner) else {
-            return Ok(());
+            return Ok(None);
         };
         let model = model.unwrap_or_default();
         if !is_provider_allowed(model, Some(allowed.as_slice())) {
             return Err(allowed_providers_refusal(model, &allowed));
         }
-        self.scope_under(owner, &allowed).map(|_| ())
+        self.scope_under(owner, &allowed)
     }
 
     /// The `task.allowedProviders` the `owner` session reads now, else the one this manager started
@@ -383,15 +394,6 @@ impl TaskManager {
     fn available_models_for(&self, owner: Option<&str>) -> Option<Vec<String>> {
         let source = owner.and_then(|owner| lock(&self.available_models).get(owner).cloned())?;
         Some(source())
-    }
-
-    /// The model scope a run of a task owned by `owner` starts with (omo #16712). The models are
-    /// read only under a list: without one the child keeps its own scope.
-    fn child_scope(&self, owner: Option<&str>) -> Result<Option<Vec<String>>, String> {
-        match self.allowed_providers_for(owner) {
-            Some(allowed) => self.scope_under(owner, &allowed),
-            None => Ok(None),
-        }
     }
 
     /// The scope of a child of `owner` under the list `allowed`: the listed models among those
@@ -759,10 +761,21 @@ impl TaskManager {
         } else if !dropped_models.contains(&failed) {
             dropped_models.push(failed.clone());
         }
+        let allowed = self.allowed_providers_for(settled.owner_session.as_deref());
         let with_parent = refusal.reason == RefusalReason::NotSignedIn;
-        let Some((model, thinking)) = resolve_without(plan, &dropped, &dropped_models, with_parent)
-        else {
-            self.exhaust(settled, entry, &log_tail, plan.parent_model.as_deref());
+        let Some((model, thinking)) = resolve_without_allowed(
+            plan,
+            &dropped,
+            &dropped_models,
+            with_parent,
+            allowed.as_deref(),
+        ) else {
+            let parent_for_exhaust = plan.parent_model.as_deref().filter(|parent| {
+                allowed
+                    .as_deref()
+                    .is_none_or(|list| is_provider_allowed(parent, Some(list)))
+            });
+            self.exhaust(settled, entry, &log_tail, parent_for_exhaust);
             return None;
         };
         // Steers written to the refused attempt were never acted on; their pending entries ride
@@ -1005,8 +1018,11 @@ impl TaskManager {
         for observer in &self.options.observers {
             observer.started_in(&record, state);
         }
-        // Read at every run, so a list a reload narrowed scopes a queued or resumed run too.
-        let scoped_models = match self.child_scope(record.owner_session.as_deref()) {
+        // Read at every run, so a list a reload narrowed refuses an unlisted queued/resumed model
+        // and scopes the child under the same live list.
+        let scoped_models = match self
+            .checked_child_scope(record.owner_session.as_deref(), record.model.as_deref())
+        {
             Ok(scope) => scope,
             Err(error) => {
                 let outcome = RunOutcome {

@@ -56,13 +56,7 @@ impl TaskRuntimeContext {
             self.cwd = ctx.cwd.clone();
         }
         self.model_registry = Some(ctx.model_registry.clone());
-        // A context of another session must not keep the previous session's UI and mode: the
-        // warning of a Resume reaches only the session that owns it (omo 225dc01053).
         let session_id = ctx.session_manager.session_id();
-        if self.session_id.as_deref() != Some(session_id) {
-            self.ui = None;
-            self.mode = None;
-        }
         self.session_id = Some(session_id.into());
         self.session_file = ctx.session_manager.session_file().map(ToOwned::to_owned);
         self.ui = Some(ctx.ui.clone());

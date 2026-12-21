@@ -46,6 +46,9 @@ pub struct CreateAgentSessionOptions {
     /// senpi `appendSystemPromptText`: literal instructions appended after `append_system_prompt`, never read as a file.
     pub append_system_prompt_text: Option<String>,
     pub extension_factories: Vec<maho_ext_host::loader::NativeAsyncExtensionFactory>,
+    /// Internal child-session extension factories (such as delegated provider-request gates)
+    /// preserved even when `minimal_resources` strips parent extensions and resource discovery.
+    pub child_extension_factories: Vec<maho_ext_host::loader::NativeAsyncExtensionFactory>,
     pub loaded_extensions: Option<maho_ext_host::loader::LoadExtensionsResult>,
     pub hook_resources: Vec<crate::package_manager::ResolvedResource>,
     pub additional_hook_paths: Vec<String>,
@@ -276,6 +279,11 @@ pub async fn create_agent_session(
         options.system_prompt = None;
         options.append_system_prompt.clear();
         options.context_files.clear();
+    }
+    if !options.child_extension_factories.is_empty() {
+        options
+            .extension_factories
+            .extend(options.child_extension_factories.drain(..));
     }
     let cwd = options.cwd.take().unwrap_or_else(|| {
         std::env::current_dir()

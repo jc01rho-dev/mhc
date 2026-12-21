@@ -464,7 +464,20 @@ impl ExtensionActions for Sink {
     }
 }
 
-fn shared_with(dir: &Path, runner: Arc<dyn TaskRunner>, sink: &Arc<Sink>) -> Arc<Shared> {
+struct RecordingSteer(&'static str);
+
+impl crate::control::SteerChannel for RecordingSteer {
+    fn steer(&self, _: &str, _: &str, _: &str) -> Option<std::path::PathBuf> {
+        Some(std::path::PathBuf::from(self.0))
+    }
+}
+
+fn shared_with(
+    dir: &Path,
+    runner: Arc<dyn TaskRunner>,
+    sink: &Arc<Sink>,
+    steer: Option<Arc<dyn crate::control::SteerChannel>>,
+) -> Arc<Shared> {
     let runtime = ExtensionRuntime::default();
     runtime.bind(Arc::clone(sink) as Arc<dyn ExtensionActions>);
     let sender = Arc::new(ExtensionApi::new(
@@ -485,13 +498,14 @@ fn shared_with(dir: &Path, runner: Arc<dyn TaskRunner>, sink: &Arc<Sink>) -> Arc
         lineage: Lineage::default(),
         available: OnceLock::new(),
         sender: Some(sender),
-        steer: None,
+        steer,
         runtime: Some(runtime),
     })
 }
 
 /// F3: a retired instance asking for the manager (as the process-wide workflow scheduler does
-/// after a reload) leaves the live session's settled batcher and permission source in place.
+/// after a reload) leaves the live session's steer channel, settled batcher, and permission source
+/// in place.
 #[tokio::test]
 async fn a_retired_instance_leaves_the_live_bindings_in_place() {
     const SESSION: &str = "parent";
@@ -503,10 +517,20 @@ async fn a_retired_instance_leaves_the_live_bindings_in_place() {
         release: tokio::sync::Semaphore::new(0),
     });
     let (old_sink, _old_rx) = Sink::new();
-    let old = shared_with(dir.path(), Arc::clone(&runner), &old_sink);
+    let old = shared_with(
+        dir.path(),
+        Arc::clone(&runner),
+        &old_sink,
+        Some(Arc::new(RecordingSteer("old"))),
+    );
     old.manager(SESSION);
     let (live_sink, mut delivered) = Sink::new();
-    let live = shared_with(dir.path(), Arc::clone(&runner), &live_sink);
+    let live = shared_with(
+        dir.path(),
+        Arc::clone(&runner),
+        &live_sink,
+        Some(Arc::new(RecordingSteer("live"))),
+    );
     let live_manager = live.manager(SESSION);
     old.runtime
         .as_ref()
@@ -514,6 +538,13 @@ async fn a_retired_instance_leaves_the_live_bindings_in_place() {
         .invalidate("session replaced");
     // The retired instance asks for the manager again; the guard must return before rebinding.
     old.manager(SESSION);
+    assert_eq!(
+        live_manager
+            .steer_channel()
+            .and_then(|channel| channel.steer("child", SESSION, "ping")),
+        Some(std::path::PathBuf::from("live")),
+        "retired instance must not overwrite the live steer channel"
+    );
     let request = TaskScope {
         shared: Arc::clone(&live),
         info: Arc::new(CallInfo {
@@ -624,4 +655,80 @@ async fn exclusions_bound_after_registration_are_read_live() {
         harness.spec_of(&id).permissions.exclude_tools,
         vec!["computer".to_owned()]
     );
+}
+
+/// GATE-1: execution-gate-blocked models are filtered out of the child's available-models scope
+/// as well, failing closed when only gate-blocked models exist under `task.allowedProviders`.
+#[tokio::test]
+async fn gate_blocked_models_are_excluded_from_child_scope() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let (sender, mut started) = mpsc::unbounded_channel();
+    let fake = Arc::new(Fake {
+        specs: Mutex::default(),
+        started: sender,
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let mut cfg = config(dir.path(), Arc::clone(&fake) as Arc<dyn TaskRunner>);
+    cfg.available_models = Arc::new(|| {
+        vec![
+            "anthropic/claude-fable-5-2".to_owned(),
+            "anthropic/claude-sonnet-4-5".to_owned(),
+        ]
+    });
+    let scope = TaskScope::detached(
+        cfg,
+        dir.path().to_path_buf(),
+        "S-gate",
+        json!({"task": {"allowedProviders": ["anthropic"]}}),
+    );
+    let manager = scope.manager();
+    let req = scope
+        .request(
+            &json!({"task": "work", "name": "Work", "model": "anthropic/claude-sonnet-4-5"}),
+            None,
+        )
+        .expect("request");
+    let record = manager.start(req).expect("started");
+    let _ = tokio::time::timeout(LIMIT, started.recv())
+        .await
+        .expect("started in time");
+    tokio::time::timeout(LIMIT, manager.wait(&record.id, Some(LIMIT)))
+        .await
+        .expect("settled in time");
+    let spec = lock(&fake.specs).pop().expect("run spec");
+    assert_eq!(
+        spec.scoped_models,
+        Some(vec!["anthropic/claude-sonnet-4-5".to_owned()])
+    );
+
+    // When only a gate-blocked model exists under the allowlist, launch fails closed.
+    let dir2 = tempfile::tempdir().expect("tmp");
+    let (sender2, _started2) = mpsc::unbounded_channel();
+    let fake2 = Arc::new(Fake {
+        specs: Mutex::default(),
+        started: sender2,
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let mut cfg2 = config(dir2.path(), fake2);
+    cfg2.available_models = Arc::new(|| vec!["anthropic/claude-fable-5-2".to_owned()]);
+    let scope2 = TaskScope::detached(
+        cfg2,
+        dir2.path().to_path_buf(),
+        "S-gate-only",
+        json!({"task": {"allowedProviders": ["anthropic"]}}),
+    );
+    let manager2 = scope2.manager();
+    let req2 = scope2
+        .request(
+            &json!({"task": "work", "name": "Work", "model": "anthropic/claude-sonnet-4-5"}),
+            None,
+        )
+        .expect("request");
+    let error = manager2
+        .start(req2)
+        .expect_err("only gate-blocked model leaves empty child scope");
+    let expected = crate::child_model_scope::ChildModelScopeEmptyError {
+        allowed_providers: vec!["anthropic".to_owned()],
+    };
+    assert_eq!(error, expected.to_string());
 }

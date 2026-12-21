@@ -676,3 +676,172 @@ async fn queued_refresh_publishes_nothing_when_shutdown_is_emitted_first() {
     );
     drop(subscription);
 }
+
+#[tokio::test]
+async fn dropping_a_queued_changed_future_releases_coalescing_for_later_changes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Gated {
+        records: Mutex<Vec<TaskRecord>>,
+        lists: AtomicUsize,
+        entered: tokio::sync::mpsc::UnboundedSender<()>,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+    impl ResumptionChannelManager for Gated {
+        fn list(&self, _: &str) -> Vec<TaskRecord> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            self.records.lock().expect("records").clone()
+        }
+        fn was_background(&self, _: &str) -> bool {
+            false
+        }
+        fn is_owned_team_member(&self, _: &TaskRecord, _: &str) -> bool {
+            true
+        }
+        fn resolve_owned_team_member<'a>(
+            &'a self,
+            _: &'a TaskRecord,
+            _: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+            let entered = self.entered.clone();
+            let gate = self.gate.clone();
+            Box::pin(async move {
+                let _ = entered.send(());
+                let permit = gate.acquire().await.expect("gate open");
+                permit.forget();
+                true
+            })
+        }
+    }
+    let first = create_task_record(TaskRecordInput::default(), Some(1)).expect("first");
+    let second = create_task_record(TaskRecordInput::default(), Some(2)).expect("second");
+    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let manager = Arc::new(Gated {
+        records: Mutex::new(vec![first]),
+        lists: AtomicUsize::new(0),
+        entered: entered_tx,
+        gate: gate.clone(),
+    });
+    let events = EventBus::default();
+    let values = Arc::new(Mutex::new(Vec::new()));
+    let captured = values.clone();
+    let subscription = events.on(
+        RESUMPTION_CHANNEL_STATE_EVENT,
+        Arc::new(move |event| captured.lock().expect("events").push(event.clone())),
+    );
+    let emitter = QueuedResumptionChannelEmitter::new(
+        events,
+        manager.clone(),
+        Arc::new(|| Some("session".into())),
+    );
+
+    let start = tokio::spawn(emitter.emit_session_start());
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("start entered timeout")
+        .expect("start entered resolution");
+
+    // Queue a Changed refresh behind the blocked Start, then drop it before it runs.
+    let dropped_change = emitter.emit_if_changed();
+    drop(dropped_change);
+
+    // Mutate state and queue a later Changed: it must NOT stay coalesced into the dropped future.
+    manager.records.lock().expect("records").push(second);
+    let later_change = tokio::spawn(emitter.emit_if_changed());
+
+    gate.add_permits(8);
+    tokio::time::timeout(std::time::Duration::from_secs(5), start)
+        .await
+        .expect("start timeout")
+        .expect("start join");
+    tokio::time::timeout(std::time::Duration::from_secs(5), later_change)
+        .await
+        .expect("later change timeout")
+        .expect("later change join");
+
+    let last = values
+        .lock()
+        .expect("events")
+        .last()
+        .cloned()
+        .expect("at least one event");
+    assert_eq!(last["activeCount"], 2);
+    assert_eq!(manager.lists.load(Ordering::SeqCst), 2);
+    drop(subscription);
+}
+
+#[tokio::test]
+async fn changed_after_shutdown_and_restart_is_not_coalesced_into_pre_shutdown_changed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Gated {
+        records: Mutex<Vec<TaskRecord>>,
+        lists: AtomicUsize,
+        entered: tokio::sync::mpsc::UnboundedSender<()>,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+    impl ResumptionChannelManager for Gated {
+        fn list(&self, _: &str) -> Vec<TaskRecord> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            self.records.lock().expect("records").clone()
+        }
+        fn was_background(&self, _: &str) -> bool {
+            false
+        }
+        fn is_owned_team_member(&self, _: &TaskRecord, _: &str) -> bool {
+            true
+        }
+        fn resolve_owned_team_member<'a>(
+            &'a self,
+            _: &'a TaskRecord,
+            _: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+            let entered = self.entered.clone();
+            let gate = self.gate.clone();
+            Box::pin(async move {
+                let _ = entered.send(());
+                let permit = gate.acquire().await.expect("gate open");
+                permit.forget();
+                true
+            })
+        }
+    }
+    let record = create_task_record(TaskRecordInput::default(), Some(1)).expect("record");
+    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let manager = Arc::new(Gated {
+        records: Mutex::new(vec![record]),
+        lists: AtomicUsize::new(0),
+        entered: entered_tx,
+        gate: gate.clone(),
+    });
+    let events = EventBus::default();
+    let emitter = QueuedResumptionChannelEmitter::new(
+        events,
+        manager.clone(),
+        Arc::new(|| Some("session".into())),
+    );
+
+    let start1 = tokio::spawn(emitter.emit_session_start());
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("start1 entered timeout")
+        .expect("start1 entered resolution");
+
+    // Queue Changed #1 -> Shutdown -> Start #2 -> Changed #2 while Start #1 is still blocked.
+    // Shutdown/Start reset the coalescing slot so Changed #2 runs its own snapshot instead of
+    // piggybacking onto Changed #1.
+    let changed1 = tokio::spawn(emitter.emit_if_changed());
+    let shutdown = tokio::spawn(emitter.emit_shutdown());
+    let start2 = tokio::spawn(emitter.emit_session_start());
+    let changed2 = tokio::spawn(emitter.emit_if_changed());
+
+    gate.add_permits(16);
+    for handle in [start1, changed1, shutdown, start2, changed2] {
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("emission timeout")
+            .expect("emission join");
+    }
+    // start1 (#1), changed1 (#2), start2 (#3), changed2 (#4) each listed once.
+    assert_eq!(manager.lists.load(Ordering::SeqCst), 4);
+}
