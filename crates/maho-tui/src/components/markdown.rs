@@ -226,7 +226,10 @@ impl Markdown {
     /// Marks the text as a streaming intermediate state: renders skip the shared parse and
     /// render caches, whose entries would never be hit again once the next delta arrives.
     pub fn set_streaming(&mut self, streaming: bool) {
-        self.streaming = streaming;
+        if self.streaming != streaming {
+            self.streaming = streaming;
+            self.invalidate();
+        }
     }
 
     pub fn set_text(&mut self, text: &str) {
@@ -318,10 +321,15 @@ impl Markdown {
             }
         };
 
+        let growing_code = self
+            .streaming
+            .then(|| trailing_code_block(&tokens))
+            .flatten();
         let mut rendered_lines: Vec<String> = Vec::new();
         for index in 0..tokens.len() {
             let next_type = tokens.get(index + 1).map(Token::type_name);
-            let token_lines = self.render_token(&tokens[index], content_width, next_type, None);
+            let token_lines =
+                self.render_token(&tokens[index], content_width, next_type, None, growing_code);
             rendered_lines.extend(token_lines);
         }
 
@@ -604,10 +612,21 @@ impl Markdown {
         code.len() > MAX_HIGHLIGHT_BYTES
     }
 
-    fn highlight_code_block(&self, code: &str, lang: Option<&str>) -> Option<Arc<Vec<String>>> {
+    fn highlight_code_block(
+        &self,
+        code: &str,
+        lang: Option<&str>,
+        cacheable: bool,
+    ) -> Option<Arc<Vec<String>>> {
         let highlight = self.theme.highlight_code.clone()?;
         if self.exceeds_highlight_cap(code) {
             return None;
+        }
+        if !cacheable {
+            *HIGHLIGHT_CALL_COUNT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+            return Some(Arc::new(highlight(code, lang)));
         }
         let key = format!("{}\u{0}{}\u{0}{code}", self.theme_id(), lang.unwrap_or(""));
         {
@@ -642,12 +661,13 @@ impl Markdown {
         code: &str,
         lang: Option<&str>,
         indent: &str,
+        cacheable: bool,
     ) {
         lines.push((self.theme.code_block_border)(&format!(
             "```{}",
             lang.unwrap_or("")
         )));
-        match self.highlight_code_block(code, lang) {
+        match self.highlight_code_block(code, lang, cacheable) {
             Some(highlighted) => {
                 for line in highlighted.iter() {
                     lines.push(format!("{indent}{line}"));
@@ -676,6 +696,7 @@ impl Markdown {
         width: usize,
         next_token_type: Option<&str>,
         style_context: Option<InlineStyleContext>,
+        growing_code: Option<&Token>,
     ) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
 
@@ -751,14 +772,16 @@ impl Markdown {
                     .code_block_indent
                     .clone()
                     .unwrap_or_else(|| "  ".to_string());
-                self.render_code_block(&mut lines, text, lang.as_deref(), &indent);
+                let cacheable = !growing_code.is_some_and(|growing| std::ptr::eq(growing, token));
+                self.render_code_block(&mut lines, text, lang.as_deref(), &indent, cacheable);
                 if next_token_type.is_some_and(|value| value != "space") {
                     lines.push(String::new());
                 }
             }
 
             Token::List { .. } => {
-                let list_lines = self.render_list(token, 0, width, style_context.as_ref());
+                let list_lines =
+                    self.render_list(token, 0, width, style_context.as_ref(), growing_code);
                 lines.extend(list_lines);
             }
 
@@ -801,6 +824,7 @@ impl Markdown {
                             apply_text: quote_inline_style_context.apply_text.clone(),
                             style_prefix: quote_inline_style_context.style_prefix.clone(),
                         }),
+                        growing_code,
                     ));
                 }
 
@@ -1004,6 +1028,7 @@ impl Markdown {
         depth: usize,
         width: usize,
         style_context: Option<&InlineStyleContext>,
+        growing_code: Option<&Token>,
     ) -> Vec<String> {
         let Token::List {
             items,
@@ -1056,12 +1081,23 @@ impl Markdown {
 
             for item_token in item_tokens {
                 if let Token::List { .. } = item_token {
-                    lines.extend(self.render_list(item_token, depth + 1, width, style_context));
+                    lines.extend(self.render_list(
+                        item_token,
+                        depth + 1,
+                        width,
+                        style_context,
+                        growing_code,
+                    ));
                     rendered_any_line = true;
                     continue;
                 }
-                let item_lines =
-                    self.render_token(item_token, item_width, None, style_context.cloned());
+                let item_lines = self.render_token(
+                    item_token,
+                    item_width,
+                    None,
+                    style_context.cloned(),
+                    growing_code,
+                );
                 for line in item_lines {
                     for wrapped_line in wrap_text_with_ansi(&line, item_width) {
                         let line_prefix = if rendered_any_line {
@@ -1372,6 +1408,18 @@ static UNORDERED_LIST_MARKER: LazyLock<crate::components::markdown_helpers::Rule
             "",
         )
     });
+
+fn trailing_code_block(tokens: &[Token]) -> Option<&Token> {
+    match tokens.last()? {
+        Token::List { items, .. } => match items.last()? {
+            Token::ListItem { tokens, .. } => trailing_code_block(tokens),
+            _ => None,
+        },
+        Token::Blockquote { tokens, .. } => trailing_code_block(tokens),
+        token @ Token::Code { .. } => Some(token),
+        _ => None,
+    }
+}
 
 fn trim_partial_closing_fences(tokens: &mut [Token]) {
     let Some(last) = tokens.last_mut() else {
