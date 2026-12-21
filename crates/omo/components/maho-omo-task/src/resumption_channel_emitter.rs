@@ -5,6 +5,7 @@ use crate::status_row_format::task_status_description;
 use maho_ext_api::{BusSubscription, EventBus};
 use senpi_task::state::TaskRecord;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub const RESUMPTION_CHANNEL_STATE_EVENT: &str = "wake_source_state";
@@ -42,13 +43,18 @@ enum Emission {
     Shutdown,
     Snapshot,
 }
+struct QueueEntry {
+    id: u64,
+    wake: Option<tokio::sync::oneshot::Sender<()>>,
+    waiters: Vec<tokio::sync::oneshot::Sender<()>>,
+}
 struct QueuedState {
     last_ids: String,
-    tail: Option<tokio::sync::oneshot::Receiver<()>>,
-    /// Generation of the queued `Changed` refresh that has not started building its snapshot yet
-    /// (omo f9044533c0): later mutations await the chain tail instead of queueing another refresh.
+    queue: VecDeque<QueueEntry>,
+    /// Queue entry ID of the queued `Changed` refresh that has not started building its snapshot
+    /// yet (omo f9044533c0): later mutations await that refresh instead of queueing another.
     refresh_queued: Option<u64>,
-    next_refresh_gen: u64,
+    next_id: u64,
 }
 pub struct QueuedResumptionChannelEmitter {
     events: EventBus,
@@ -58,40 +64,40 @@ pub struct QueuedResumptionChannelEmitter {
     active: std::sync::atomic::AtomicBool,
     state: std::sync::Mutex<QueuedState>,
 }
-struct Completion(Option<tokio::sync::oneshot::Sender<()>>);
-impl Drop for Completion {
-    fn drop(&mut self) {
-        if let Some(sender) = self.0.take() {
-            let _ = sender.send(());
-        }
-    }
-}
-/// Clears `QueuedState::refresh_queued` for one queued `Changed` emission when its snapshot
-/// starts or if the future is dropped before running.
-struct RefreshQueuedGuard {
+/// Removes one queued emission from `QueuedState::queue` when it completes or is dropped early,
+/// notifying coalesced waiters and promoting the next queued head without letting a dropped
+/// middle future allow later emissions to overtake an active head.
+struct QueueGuard {
     emitter: Arc<QueuedResumptionChannelEmitter>,
-    generation: u64,
-    armed: bool,
+    id: u64,
 }
-impl RefreshQueuedGuard {
-    fn clear(&mut self) {
-        if !self.armed {
-            return;
-        }
-        self.armed = false;
-        let mut state = self
-            .emitter
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.refresh_queued == Some(self.generation) {
-            state.refresh_queued = None;
-        }
-    }
-}
-impl Drop for RefreshQueuedGuard {
+impl Drop for QueueGuard {
     fn drop(&mut self) {
-        self.clear();
+        let (removed, next_wake) = {
+            let mut state = self
+                .emitter
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.refresh_queued == Some(self.id) {
+                state.refresh_queued = None;
+            }
+            let removed = state
+                .queue
+                .iter()
+                .position(|entry| entry.id == self.id)
+                .and_then(|index| state.queue.remove(index));
+            let next_wake = state.queue.front_mut().and_then(|front| front.wake.take());
+            (removed, next_wake)
+        };
+        if let Some(entry) = removed {
+            for waiter in entry.waiters {
+                let _ = waiter.send(());
+            }
+        }
+        if let Some(wake) = next_wake {
+            let _ = wake.send(());
+        }
     }
 }
 type EmissionFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
@@ -272,9 +278,9 @@ impl QueuedResumptionChannelEmitter {
             active: std::sync::atomic::AtomicBool::new(false),
             state: std::sync::Mutex::new(QueuedState {
                 last_ids: String::new(),
-                tail: None,
+                queue: VecDeque::new(),
                 refresh_queued: None,
-                next_refresh_gen: 0,
+                next_id: 0,
             }),
         })
     }
@@ -298,37 +304,21 @@ impl QueuedResumptionChannelEmitter {
     pub fn emit_if_changed(
         self: &Arc<Self>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let (previous, refresh_guard) = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.refresh_queued.is_some() {
-                let previous = state.tail.replace(receiver);
-                drop(state);
-                let completion = Completion(Some(sender));
-                return Box::pin(async move {
-                    let _completion = completion;
-                    if let Some(previous) = previous {
-                        let _ = previous.await;
-                    }
-                });
-            }
-            state.next_refresh_gen = state.next_refresh_gen.wrapping_add(1);
-            let generation = state.next_refresh_gen;
-            state.refresh_queued = Some(generation);
-            let previous = state.tail.replace(receiver);
-            (
-                previous,
-                Some(RefreshQueuedGuard {
-                    emitter: self.clone(),
-                    generation,
-                    armed: true,
-                }),
-            )
-        };
-        self.run_enqueued(Emission::Changed, previous, sender, refresh_guard)
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(queued_id) = state.refresh_queued
+            && let Some(entry) = state.queue.iter_mut().find(|entry| entry.id == queued_id)
+        {
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            entry.waiters.push(sender);
+            drop(state);
+            return Box::pin(async move {
+                let _ = receiver.await;
+            });
+        }
+        self.enqueue_locked(state, Emission::Changed)
     }
     fn emit_snapshot(
         self: &Arc<Self>,
@@ -346,35 +336,59 @@ impl QueuedResumptionChannelEmitter {
         self: &Arc<Self>,
         emission: Emission,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let previous = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if matches!(emission, Emission::Start | Emission::Shutdown) {
-                state.refresh_queued = None;
-            }
-            state.tail.replace(receiver)
-        };
-        self.run_enqueued(emission, previous, sender, None)
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.enqueue_locked(state, emission)
     }
-    fn run_enqueued(
+    fn enqueue_locked(
         self: &Arc<Self>,
+        mut state: std::sync::MutexGuard<'_, QueuedState>,
         emission: Emission,
-        previous: Option<tokio::sync::oneshot::Receiver<()>>,
-        sender: tokio::sync::oneshot::Sender<()>,
-        mut refresh_guard: Option<RefreshQueuedGuard>,
     ) -> EmissionFuture {
-        let completion = Completion(Some(sender));
+        state.next_id = state.next_id.wrapping_add(1);
+        let id = state.next_id;
+        match emission {
+            Emission::Start | Emission::Shutdown => state.refresh_queued = None,
+            Emission::Changed => state.refresh_queued = Some(id),
+            Emission::Snapshot => {}
+        }
+        let turn_rx = if state.queue.is_empty() {
+            state.queue.push_back(QueueEntry {
+                id,
+                wake: None,
+                waiters: Vec::new(),
+            });
+            None
+        } else {
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            state.queue.push_back(QueueEntry {
+                id,
+                wake: Some(sender),
+                waiters: Vec::new(),
+            });
+            Some(receiver)
+        };
+        drop(state);
+        let guard = QueueGuard {
+            emitter: self.clone(),
+            id,
+        };
         let emitter = self.clone();
         Box::pin(async move {
-            let _completion = completion;
-            if let Some(previous) = previous {
-                let _ = previous.await;
+            let _guard = guard;
+            if let Some(turn_rx) = turn_rx {
+                let _ = turn_rx.await;
             }
-            if let Some(guard) = refresh_guard.as_mut() {
-                guard.clear();
+            if matches!(emission, Emission::Changed) {
+                let mut state = emitter
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.refresh_queued == Some(id) {
+                    state.refresh_queued = None;
+                }
             }
             if matches!(emission, Emission::Changed | Emission::Snapshot)
                 && !emitter.active.load(std::sync::atomic::Ordering::SeqCst)

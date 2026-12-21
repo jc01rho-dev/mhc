@@ -359,13 +359,22 @@ impl TaskManager {
         owner: Option<&str>,
         model: Option<&str>,
     ) -> Result<(), String> {
-        self.checked_child_scope(owner, model).map(|_| ())
+        let Some(allowed) = self.allowed_providers_for(owner) else {
+            return Ok(());
+        };
+        let model = model.unwrap_or_default();
+        if !is_provider_allowed(model, Some(allowed.as_slice())) {
+            return Err(allowed_providers_refusal(model, &allowed));
+        }
+        self.scope_under(owner, &allowed).map(|_| ())
     }
 
-    /// Re-checks `model` against the live `task.allowedProviders` list and computes the child's
-    /// model scope under that same snapshot (omo #16403, #16712). Without a list the child keeps
-    /// its own scope.
-    fn checked_child_scope(
+    /// Computes the child's model scope and re-checks `model` under the same live
+    /// `task.allowedProviders` snapshot when a queued or resumed run starts (omo #16403, #16712).
+    /// Checks the scope first so a reload that leaves no available models under the list reports
+    /// `ChildModelScopeEmptyError` / `ChildModelScopeUnknownError`, then refuses a model that the
+    /// narrowed list no longer permits. Without a list the child keeps its own scope.
+    fn child_scope_for_run(
         &self,
         owner: Option<&str>,
         model: Option<&str>,
@@ -373,11 +382,12 @@ impl TaskManager {
         let Some(allowed) = self.allowed_providers_for(owner) else {
             return Ok(None);
         };
+        let scoped = self.scope_under(owner, &allowed)?;
         let model = model.unwrap_or_default();
         if !is_provider_allowed(model, Some(allowed.as_slice())) {
             return Err(allowed_providers_refusal(model, &allowed));
         }
-        self.scope_under(owner, &allowed)
+        Ok(scoped)
     }
 
     /// The `task.allowedProviders` the `owner` session reads now, else the one this manager started
@@ -1021,7 +1031,7 @@ impl TaskManager {
         // Read at every run, so a list a reload narrowed refuses an unlisted queued/resumed model
         // and scopes the child under the same live list.
         let scoped_models = match self
-            .checked_child_scope(record.owner_session.as_deref(), record.model.as_deref())
+            .child_scope_for_run(record.owner_session.as_deref(), record.model.as_deref())
         {
             Ok(scope) => scope,
             Err(error) => {

@@ -1183,7 +1183,7 @@ mod tests {
                 if n == 0 {
                     Err("paused child st_b restore failed (respawn_failed): first".into())
                 } else if n == 1 {
-                    Err("paused child st_b restore failed (prompt_rejected): second".into())
+                    Err("paused child st_b restore failed (paused_child_lost): second".into())
                 } else {
                     Ok(ResumeParticipantResult::Resumed { turn_id: None })
                 }
@@ -1206,7 +1206,7 @@ mod tests {
             .pending_resume_failure_notices;
         assert_eq!(queued.len(), 2);
         assert!(queued[0].text.contains("respawn_failed"));
-        assert!(queued[1].text.contains("prompt_rejected"));
+        assert!(queued[1].text.contains("paused_child_lost"));
 
         // A clean Stop/Resume at seq 9 (0 failures) after the parent returns flushes both queued notices.
         notifier.set_present(true);
@@ -1222,7 +1222,7 @@ mod tests {
         let delivered = notifier.taken();
         assert_eq!(delivered.len(), 2);
         assert!(delivered[0].contains("respawn_failed"));
-        assert!(delivered[1].contains("prompt_rejected"));
+        assert!(delivered[1].contains("paused_child_lost"));
         assert!(
             engine
                 .restore(PARENT)
