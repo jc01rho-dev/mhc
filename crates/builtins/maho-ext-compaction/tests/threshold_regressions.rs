@@ -360,7 +360,7 @@ impl ExtensionContextActions for Actions {
         Box::pin(async move {
             Ok(ProviderRequestPreparation {
                 messages,
-                transform_payload: Arc::new(|payload| Box::pin(async move { Ok(payload) })),
+                transform_payload: Arc::new(|payload, _model| Box::pin(async move { Ok(payload) })),
                 transform_headers: Arc::new(|headers| Box::pin(async move { Ok(headers) })),
             })
         })

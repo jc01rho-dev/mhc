@@ -79,6 +79,31 @@ pub async fn complete(
             )
         },
     );
+    // A completion is a provider request of this session like any other: it passes the session's
+    // before_provider_request and header handlers, so a handler that refuses a provider stops it here too (senpi#8465).
+    let preparation = if context
+        .session_manager
+        .extension_context_actions()
+        .is_some()
+    {
+        Some(
+            context
+                .prepare_provider_request(Vec::new())
+                .await
+                .map_err(|error| CompletionError(error.message))?,
+        )
+    } else {
+        None
+    };
+    let headers = match preparation.as_ref() {
+        Some(preparation) => Some(
+            (preparation.transform_headers)(auth.auth.headers.unwrap_or_default())
+                .await
+                .map_err(|error| CompletionError(error.message))?,
+        ),
+        None => auth.auth.headers,
+    };
+    let payload_transform = preparation.map(|preparation| preparation.transform_payload);
     let controller = maho_ai::utils::abort::AbortController::new();
     let _cancellation = CompletionCancellation(controller.clone());
     if context
@@ -87,6 +112,33 @@ pub async fn complete(
         .is_some_and(|signal| signal.is_aborted())
     {
         return Err(CompletionError("completion() request aborted.".into()));
+    }
+    let mut options = maho_ai::types::SimpleStreamOptions {
+        stream: maho_ai::types::StreamOptions {
+            request: maho_ai::types::ProviderRequestOptions {
+                api_key: Some(api_key),
+                headers,
+                env: auth.env,
+                signal: Some(controller.signal()),
+                ..Default::default()
+            },
+            extra_body: auth.extra_body,
+            ..Default::default()
+        },
+        service_tier: auth.service_tier,
+        ..Default::default()
+    };
+    if let Some(transform) = payload_transform {
+        options.stream.request.async_on_payload =
+            Some(std::sync::Arc::new(move |payload, model, _| {
+                let transform = std::sync::Arc::clone(&transform);
+                Box::pin(async move {
+                    transform(payload, Some(model))
+                        .await
+                        .map(Some)
+                        .map_err(|error| error.message)
+                })
+            }));
     }
     let stream = context
         .model_registry
@@ -109,21 +161,7 @@ pub async fn complete(
                 })],
                 tools: None,
             },
-            Some(maho_ai::types::SimpleStreamOptions {
-                stream: maho_ai::types::StreamOptions {
-                    request: maho_ai::types::ProviderRequestOptions {
-                        api_key: Some(api_key),
-                        headers: auth.auth.headers,
-                        env: auth.env,
-                        signal: Some(controller.signal()),
-                        ..Default::default()
-                    },
-                    extra_body: auth.extra_body,
-                    ..Default::default()
-                },
-                service_tier: auth.service_tier,
-                ..Default::default()
-            }),
+            Some(options),
         )
         .map_err(|error| CompletionError(error.message))?;
     let result = if let Some(signal) = context.signal {

@@ -1,5 +1,6 @@
 use super::sink::search_reader;
 use crate::cancel::{CancelToken, Checkpoint};
+use crate::identity::Identities;
 use crate::walk::Candidate;
 use crate::{GrepMatch, GrepOptions, GrepWarning};
 use grep_regex::RegexMatcher;
@@ -78,11 +79,17 @@ fn search_file(
     options: &GrepOptions,
     regex: &RegexMatcher,
     cancel: &CancelToken,
+    identities: &Identities,
 ) -> io::Result<FileResult> {
     cancel.check(Checkpoint::BeforeRead)?;
     let file = open_candidate(&candidate.path)?;
-    if !file.metadata()?.is_file() {
+    let info = file.metadata()?;
+    if !info.is_file() {
         return Err(io::Error::other("candidate is no longer a regular file"));
+    }
+    // Check the opened descriptor itself before reading a byte: catches both Windows hard links and TOCTOU swaps.
+    if identities.of_open_file(&file, &info)?.is_some() {
+        return Ok(FileResult::default());
     }
     cancel.check(Checkpoint::Read)?;
     search_reader(candidate, options, regex, cancel, file)
@@ -93,8 +100,9 @@ pub(super) fn search_one(
     options: &GrepOptions,
     regex: &RegexMatcher,
     cancel: &CancelToken,
+    identities: &Identities,
 ) -> io::Result<FileResult> {
-    match search_file(candidate, options, regex, cancel) {
+    match search_file(candidate, options, regex, cancel, identities) {
         Ok(result) => Ok(result),
         Err(error) if cancel.is_aborted() || cancel.timed_out() => Err(error),
         Err(error) => Ok(FileResult {
@@ -136,7 +144,13 @@ mod tests {
                 ..Default::default()
             };
             let regex = crate::matcher::compile(&options).expect("regex");
-            let result = search_file(&candidate, &options, &regex, &CancelToken::new(None));
+            let result = search_file(
+                &candidate,
+                &options,
+                &regex,
+                &CancelToken::new(None),
+                &Identities::new::<&Path>(&[]),
+            );
             tx.send(result.err().map(|error| error.kind())).expect("result");
         });
         let observed = rx.recv_timeout(Duration::from_secs(5));

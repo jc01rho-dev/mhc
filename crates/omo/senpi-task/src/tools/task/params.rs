@@ -37,6 +37,10 @@ fn build_task_tool_params() -> Value {
                 "type": "boolean",
                 "description": "true returns a child task id immediately; false (default) waits and returns the final response."
             },
+            "promote": {
+                "type": "boolean",
+                "description": "Foreground tasks only: `false` keeps waiting for the result however long it takes instead of moving the task to the background once a longer wait would let the prompt cache expire (default true)"
+            },
             "isolated": {
                 "type": "boolean",
                 "description": "Run the child in a copy-on-write clone of the checkout and merge its changes back on completion; defaults to task.isolation.enabled."

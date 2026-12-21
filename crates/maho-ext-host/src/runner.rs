@@ -59,6 +59,9 @@ impl ExtensionActions for GatedActions {
     fn get_all_tools(&self) -> Result<Vec<ToolInfo>, ExtensionFailure> {
         self.inner.get_all_tools()
     }
+    fn excluded_tool_names(&self) -> Result<Vec<String>, ExtensionFailure> {
+        self.inner.excluded_tool_names()
+    }
     fn lifecycle(&self) -> Result<Arc<dyn LifecycleApi>, ExtensionFailure> {
         self.inner.lifecycle()
     }
@@ -1546,13 +1549,18 @@ impl ExtensionRunner {
         let header_runner = self.clone();
         Ok(ProviderRequestPreparation {
             messages,
-            transform_payload: Arc::new(move |payload| {
+            transform_payload: Arc::new(move |payload, model| {
                 let mut runner = payload_runner.clone();
                 let exclude = exclude_path.clone();
                 Box::pin(async move {
                     runner.runtime.assert_active()?;
                     runner
-                        .emit_before_provider_request(payload, exclude.as_deref())
+                        .emit_before_provider_request_with_metadata(
+                            payload,
+                            model,
+                            None,
+                            exclude.as_deref(),
+                        )
                         .await
                 })
             }),
@@ -3379,6 +3387,9 @@ impl ExtensionRunner {
                     }
                 }
                 Ok(_) => {}
+                // senpi#8465: a handler that refuses the request stops it; any other failure is reported and the
+                // request goes out as if the handler had returned nothing.
+                Err(error) if is_provider_request_refusal(&error) => return Err(error),
                 Err(error) => self.report(&path, EventKind::BeforeProviderRequest, error),
             }
             self.runtime.assert_active()?;

@@ -25,6 +25,7 @@ fn listed(id: &str, pid: u32, bounds: Rect, z: u32, focused: bool) -> WindowInfo
         focused,
         is_on_screen: true,
         space: None,
+        placement: omo_computer_core::listing::Placement::Unknown,
         minimized: false,
         elevated: false,
         z,

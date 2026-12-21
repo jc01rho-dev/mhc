@@ -122,8 +122,27 @@ fn expand_home_directory(directory: &str) -> PathBuf {
 pub fn resolve_base_dir(config: &TeamModeConfig) -> PathBuf {
     match &config.base_dir {
         Some(base_dir) => expand_home_directory(base_dir),
-        None => home_dir().join(".omo"),
+        None => omo_home_from_env(&home_dir(), std::env::var("OMO_HOME").ok().as_deref()),
     }
+}
+
+fn omo_home_from_env(home: &std::path::Path, configured: Option<&str>) -> std::path::PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return home.join(".omo");
+    };
+    let absolute = std::path::absolute(std::path::Path::new(raw))
+        .unwrap_or_else(|_| std::path::PathBuf::from(raw));
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 #[must_use]

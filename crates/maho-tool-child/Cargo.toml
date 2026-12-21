@@ -20,6 +20,7 @@ subtle = "=2.6.1"
 notify = "=8.2.0"
 libc.workspace = true
 tokio = { workspace = true, features = ["io-util", "sync", "rt", "macros", "net", "time", "fs", "process"] }
+uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", features = ["process", "fs"] }

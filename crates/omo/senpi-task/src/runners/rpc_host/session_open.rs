@@ -1,5 +1,6 @@
 //! Failed initial input never gives up ownership of eventual cleanup.
 use super::handle::HostSessionHandle;
+use super::host_unavailable::HostUnavailableError;
 use crate::host::HostError;
 use crate::manager::child_handle::ManagedChildHandle;
 use std::sync::{Arc, Mutex};
@@ -8,6 +9,9 @@ use std::sync::{Arc, Mutex};
 pub enum HostSessionOpenError {
     #[error("host call failed: {message}")]
     Host { message: String },
+    /// The host this child would attach to cannot serve it (`HostUnavailableError`, senpi#8586 / omo#8975).
+    #[error(transparent)]
+    HostUnavailable(HostUnavailableError),
     #[error("session {session_path} is held by {}: {message}", .owner.as_deref().unwrap_or("another owner"))]
     SessionPathInUse {
         session_path: String,
@@ -28,6 +32,7 @@ impl HostSessionOpenError {
     pub fn message(&self) -> &str {
         match self {
             Self::Host { message } => message,
+            Self::HostUnavailable(unavailable) => &unavailable.detail,
             Self::SessionPathInUse { message, .. } => message,
             Self::Refused { message, .. } => message,
         }
@@ -37,12 +42,18 @@ impl HostSessionOpenError {
         match self {
             Self::SessionPathInUse { retry_after_ms, .. } => *retry_after_ms,
             Self::Refused { retry_after_ms, .. } => *retry_after_ms,
-            Self::Host { .. } => None,
+            Self::Host { .. } | Self::HostUnavailable(_) => None,
         }
     }
 
     pub fn is_session_path_in_use(&self) -> bool {
         matches!(self, Self::SessionPathInUse { .. })
+    }
+}
+
+impl From<HostUnavailableError> for HostSessionOpenError {
+    fn from(error: HostUnavailableError) -> Self {
+        Self::HostUnavailable(error)
     }
 }
 

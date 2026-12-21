@@ -155,13 +155,15 @@ pub(crate) fn transformed_payload_hook(
 ) -> maho_ai::types::AsyncOnPayload {
     let transform =
         provider_request.map(|prepared| std::sync::Arc::clone(&prepared.transform_payload));
-    std::sync::Arc::new(move |payload, _, _| {
+    std::sync::Arc::new(move |payload, model, _| {
         let rewritten = rewrite(&payload);
         let transform = transform.clone();
         Box::pin(async move {
             let rewritten = rewritten.ok_or_else(|| rewrite_error.to_owned())?;
             let transformed = match transform {
-                Some(transform) => transform(rewritten).await.map_err(|error| error.message)?,
+                Some(transform) => transform(rewritten, Some(model))
+                    .await
+                    .map_err(|error| error.message)?,
                 None => rewritten,
             };
             if validate(&transformed) {

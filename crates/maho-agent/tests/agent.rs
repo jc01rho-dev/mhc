@@ -979,6 +979,235 @@ async fn subscription_order_is_preserved_for_a_slow_subscriber_inside_its_budget
     assert_eq!(*order.lock().unwrap(), vec!["first", "second"]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_unbounded_subscriber_outlives_the_budget_without_failing_the_run_or_being_released() {
+    let agent = agent_with_listener_timeout(100);
+    let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+    agent.subscribe_unbounded(Arc::new(move |event, _signal| {
+        let sender = matches!(event, AgentEvent::AgentEnd { .. })
+            .then(|| entered_tx.lock().unwrap().take())
+            .flatten();
+        Box::pin(async move {
+            if let Some(sender) = sender {
+                let _ = sender.send(());
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        })
+    }));
+    let started = tokio::time::Instant::now();
+    let runner = agent.clone();
+    let prompt = tokio::spawn(async move { runner.prompt(AgentPromptInput::text("first")).await });
+    entered.await.expect("the subscriber holds agent_end");
+    assert_eq!(agent.release_held_listeners(), 0);
+    prompt.await.expect("the run settles");
+    assert_eq!(
+        tokio::time::Instant::now() - started,
+        std::time::Duration::from_millis(250)
+    );
+    let last = agent
+        .state()
+        .messages()
+        .last()
+        .and_then(AgentMessage::as_assistant)
+        .cloned()
+        .expect("assistant message");
+    assert_eq!(last.stop_reason, StopReason::Stop);
+}
+
+#[tokio::test]
+async fn abandon_run_without_an_active_run_reports_false() {
+    let agent = agent_with(unused_stream_fn());
+    assert!(
+        !agent
+            .abandon_run(AbortReason::new("Error", "nothing to abandon"))
+            .await
+    );
+}
+
+/// senpi#8804: a subscriber that ignores the abort holds the run; abandoning it emits the aborted
+/// terminal events, frees the agent, drops the abandoned loop's late events and leaves queued
+/// input queued.
+#[tokio::test]
+async fn abandon_run_terminalizes_a_held_run_and_keeps_queued_input() {
+    let run = hanging_run();
+    let agent = agent_with(run.stream_fn);
+    let events: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+    let sink = Arc::clone(&events);
+    agent.subscribe(Arc::new(move |event, _signal| {
+        sink.lock()
+            .unwrap()
+            .push(support::event_name(&event).to_owned());
+        let holds = matches!(
+            &event,
+            AgentEvent::MessageStart { message, .. } if message.as_assistant().is_some()
+        );
+        let sender = holds.then(|| entered_tx.lock().unwrap().take()).flatten();
+        Box::pin(async move {
+            if let Some(sender) = sender {
+                let _ = sender.send(());
+                std::future::pending::<()>().await;
+            }
+        })
+    }));
+    let assistant_starts: Arc<std::sync::Mutex<Vec<StopReason>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let later_sink = Arc::clone(&assistant_starts);
+    agent.subscribe(Arc::new(move |event, _signal| {
+        if let AgentEvent::MessageStart { message, .. } = &event
+            && let Some(assistant) = message.as_assistant()
+        {
+            later_sink.lock().unwrap().push(assistant.stop_reason);
+        }
+        Box::pin(async {})
+    }));
+    let runner = agent.clone();
+    let abandoned =
+        tokio::spawn(async move { runner.prompt(AgentPromptInput::text("hello")).await });
+    entered
+        .await
+        .expect("the subscriber holds the assistant stream");
+    let steer = user_message("steer");
+    let later = user_message("later");
+    agent.steer(steer.clone());
+    agent.follow_up(later.clone());
+
+    assert!(
+        agent
+            .abandon_run(AbortReason::new("Error", "turn abandoned"))
+            .await
+    );
+    assert!(!agent.state().is_streaming);
+    agent.wait_for_idle().await;
+    let terminal = agent
+        .state()
+        .messages()
+        .last()
+        .and_then(AgentMessage::as_assistant)
+        .cloned()
+        .expect("terminal assistant message");
+    assert_eq!(terminal.stop_reason, StopReason::Aborted);
+    assert_eq!(terminal.error_message.as_deref(), Some("turn abandoned"));
+    let events_at_abandon = events.lock().unwrap().clone();
+    assert_eq!(
+        events_at_abandon[events_at_abandon.len() - 4..],
+        ["message_start", "message_end", "turn_end", "agent_end"]
+    );
+    let messages_at_abandon = agent.message_count();
+
+    abandoned.await.expect("the released loop winds down");
+    assert_eq!(*events.lock().unwrap(), events_at_abandon);
+    assert_eq!(agent.message_count(), messages_at_abandon);
+    assert_eq!(agent.queued_messages(PendingQueue::Steering), vec![steer]);
+    assert_eq!(agent.queued_messages(PendingQueue::FollowUp), vec![later]);
+    assert!(!agent.state().is_streaming);
+    assert_eq!(
+        *assistant_starts.lock().unwrap(),
+        [StopReason::Aborted],
+        "the abandoned loop's held message_start must not reach the next subscriber once released"
+    );
+}
+
+/// Dropping `abandon_run` while `emit_abandoned_run` is awaiting subscribers must still finish the
+/// terminal run via `RunGuard`, leaving the agent idle and able to accept subsequent prompts.
+#[tokio::test]
+async fn abandon_run_cancellation_still_settles_the_agent() {
+    let run = hanging_run();
+    let agent = agent_with(run.stream_fn);
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+    let held_tx = std::sync::Mutex::new(Some(held_tx));
+    let (abandon_emit_tx, abandon_emit_rx) = tokio::sync::oneshot::channel::<()>();
+    let abandon_emit_tx = std::sync::Mutex::new(Some(abandon_emit_tx));
+    agent.subscribe(Arc::new(move |event, _signal| {
+        let is_pending_start = matches!(
+            &event,
+            AgentEvent::MessageStart { message, .. }
+                if message
+                    .as_assistant()
+                    .is_some_and(|assistant| assistant.stop_reason == StopReason::Pending)
+        );
+        let is_abandoned_start = matches!(
+            &event,
+            AgentEvent::MessageStart { message, .. }
+                if message
+                    .as_assistant()
+                    .is_some_and(|assistant| assistant.stop_reason == StopReason::Aborted)
+        );
+        let first_sender = is_pending_start
+            .then(|| held_tx.lock().unwrap().take())
+            .flatten();
+        let second_sender = is_abandoned_start
+            .then(|| abandon_emit_tx.lock().unwrap().take())
+            .flatten();
+        Box::pin(async move {
+            if let Some(sender) = first_sender {
+                let _ = sender.send(());
+                std::future::pending::<()>().await;
+            }
+            if let Some(sender) = second_sender {
+                let _ = sender.send(());
+                std::future::pending::<()>().await;
+            }
+        })
+    }));
+    let runner = agent.clone();
+    let abandoned_prompt =
+        tokio::spawn(async move { runner.prompt(AgentPromptInput::text("hello")).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), held_rx)
+        .await
+        .expect("the initial run reached the subscriber")
+        .ok();
+
+    let abandon_agent = agent.clone();
+    let abandon_task = tokio::spawn(async move {
+        abandon_agent
+            .abandon_run(AbortReason::new("Error", "deadline abandoned"))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), abandon_emit_rx)
+        .await
+        .expect("abandon_run entered emit_abandoned_run")
+        .ok();
+    // Cancel `abandon_run` mid-emission: `RunGuard` must finish the terminal run anyway.
+    abandon_task.abort();
+    let _ = abandon_task.await;
+
+    assert!(!agent.state().is_streaming);
+    tokio::time::timeout(std::time::Duration::from_secs(5), agent.wait_for_idle())
+        .await
+        .expect("agent becomes idle after cancelled abandon_run");
+    abandoned_prompt.await.expect("released loop exits");
+    agent.set_stream_function(Arc::new(|_model, _context, _options| {
+        let stream = AssistantMessageEventStream::assistant();
+        let done = assistant(
+            vec![maho_ai::types::ContentBlock::text("recovered")],
+            StopReason::Stop,
+        );
+        stream.push(maho_ai::types::AssistantMessageEvent::Done {
+            reason: maho_ai::types::DoneReason::Stop,
+            message: done.clone(),
+        });
+        stream.end(Some(done));
+        stream
+    }));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        agent.prompt(AgentPromptInput::text("next")),
+    )
+    .await
+    .expect("agent accepts a follow-up prompt after cancelled abandon_run");
+    let last = agent
+        .state()
+        .messages()
+        .last()
+        .and_then(AgentMessage::as_assistant)
+        .cloned()
+        .expect("recovered assistant message");
+    assert_eq!(last.stop_reason, StopReason::Stop);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn emitted_events_carry_the_usage_as_of_their_own_push() {
     use maho_ai::types::{AssistantMessageEvent, Usage};
