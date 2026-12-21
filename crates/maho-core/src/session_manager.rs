@@ -5441,6 +5441,50 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_append_is_not_lost_when_a_later_append_succeeds() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mut manager, _sessions, path) = flushed_session_in(tmp.path());
+        let file = path.to_string_lossy().into_owned();
+        let held = crate::session_file_lock::lock_transcript(&file).expect("hold lock");
+
+        manager.append_message(json!({"role":"user","content":"while-locked","timestamp":3}));
+        assert!(manager.last_persistence_error().is_some());
+        drop(held);
+        manager.append_message(json!({"role":"user","content":"after-unlock","timestamp":4}));
+
+        let entries = load_entries_from_file(&file);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["message"]["content"] == "while-locked")
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["message"]["content"] == "after-unlock")
+        );
+    }
+
+    #[test]
+    fn a_vanished_file_rewrite_refuses_to_replace_a_recreated_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mut manager, _sessions, path) = flushed_session_in(tmp.path());
+        let peer_contents = "{\"type\":\"session\",\"id\":\"peer\"}\n";
+        std::fs::write(&path, peer_contents).expect("peer recreated file");
+
+        let result = manager.rewrite_history_from_memory(&path.to_string_lossy());
+
+        assert!(
+            result.is_err(),
+            "a recreated transcript must not be replaced"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("peer file"),
+            peer_contents
+        );
+    }
+
+    #[test]
     fn a_vanished_file_is_not_rewritten_from_a_trimmed_mirror() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (mut manager, sessions, path) = flushed_session_in(tmp.path());
