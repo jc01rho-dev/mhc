@@ -4074,6 +4074,13 @@ impl Inner {
             &message,
             cause,
         );
+        // `#failSpawn`: once the refused record is terminal the requested name is freed, so a
+        // retry may take it again (omo 844cc01d4c, 27b9bf7f55).
+        if let Some(terminal) = self.try_load(&claimed.task_id)
+            && is_terminal_record(&terminal)
+        {
+            lock(&self.names).release(&spec.parent_session_id, name);
+        }
         StartResult::StartFailed(StartFailure {
             task_id: claimed.task_id.clone(),
             name: name.to_string(),
@@ -5816,7 +5823,6 @@ impl Inner {
             return;
         };
         if is_terminal_record(&record) {
-            lock(&self.names).release_task(&record);
             if let Some(handle) = self.live_handle(task_id) {
                 let status = record.status;
                 let task_id = task_id.to_string();
