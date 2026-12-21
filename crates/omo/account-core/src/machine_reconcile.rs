@@ -134,8 +134,7 @@ pub struct ReconcileOptions<'a> {
 /// Where a `machine_exists` refusal is remembered: a non-secret note beside the account's
 /// signed-out marker.
 pub fn machine_refusal_path(home: &str, credential: &str) -> PathBuf {
-    Path::new(home)
-        .join(".omo")
+    crate::account_home::omo_home_in(home)
         .join("account-state")
         .join(format!("{credential}.machine-exists.json"))
 }

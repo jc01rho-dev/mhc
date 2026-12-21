@@ -233,6 +233,16 @@ fn given_model_or_host_failures_with_secrets_when_start_fails_then_their_class_i
             "The task host is unavailable.",
         ),
         (
+            ManagedRunnerError::HostSessionOpen(HostSessionOpenError::HostUnavailable(
+                crate::runners::rpc_host::HostUnavailableError::new(
+                    crate::runners::rpc_host::HostUnavailableReason::ProfileIsolationUnmet,
+                    true,
+                    ADVERSARIAL_ERROR,
+                ),
+            )),
+            "The task host is unavailable.",
+        ),
+        (
             ManagedRunnerError::HostSessionOpen(HostSessionOpenError::Refused {
                 code: ADVERSARIAL_ERROR.to_string(),
                 session_path: ADVERSARIAL_ERROR.to_string(),

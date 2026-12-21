@@ -108,8 +108,8 @@ impl ManagedLspClient for FakeClient {
             self.active.fetch_sub(1, Ordering::SeqCst);
             (self.handler)(file_path).map(|items| LspDiagnosticsResult {
                 items,
-                unconfirmed: None,
                 transient_error: None,
+                unconfirmed: None,
             })
         })
     }

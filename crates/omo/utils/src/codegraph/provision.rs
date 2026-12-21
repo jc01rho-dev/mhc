@@ -52,10 +52,8 @@ fn marker_path(install_dir: &Path, version: &str) -> PathBuf {
 }
 
 fn default_install_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from(""))
-        .join(".omo")
-        .join("codegraph")
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from(""));
+    crate::home_directory::omo_home_path(&home).join("codegraph")
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

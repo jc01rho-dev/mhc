@@ -3,7 +3,7 @@ use std::cell::{Cell, RefCell};
 use serde_json::{Value, json};
 
 use crate::internal::posix_path::{posix_join, to_posix_path};
-use crate::loader::paths::resolve_home_dir;
+use crate::loader::paths::resolve_omo_home_dir;
 use crate::migration::types::{
     DEFAULT_LEASE_DURATION_MS, GUARD_LEASE_DURATION_MS, LIVE_OWNER_STALE_LEASE_MULTIPLIER,
     MUTATION_GUARD_RETRY_DELAYS_MS, MigrationClock, MigrationEnvironment, MigrationError,
@@ -96,8 +96,7 @@ impl<'a> Drop for MigrationLock<'a> {
 
 pub fn migration_lock_path(env: &MigrationEnvironment) -> String {
     to_posix_path(&posix_join(&[
-        &resolve_home_dir(env),
-        ".omo",
+        &resolve_omo_home_dir(env),
         ".migration.lock",
     ]))
 }
@@ -220,7 +219,7 @@ pub fn acquire_migration_lock<'a>(
 ) -> Result<Option<MigrationLock<'a>>, MigrationError> {
     let lease_duration_ms = input.lease_duration_ms.unwrap_or(DEFAULT_LEASE_DURATION_MS);
     let path = migration_lock_path(input.env);
-    let dot_omo = to_posix_path(&posix_join(&[&resolve_home_dir(input.env), ".omo"]));
+    let dot_omo = to_posix_path(&resolve_omo_home_dir(input.env));
     input.file_system.mkdirs(&dot_omo)?;
 
     for _attempt in 0..3 {

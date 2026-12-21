@@ -10,6 +10,7 @@ use crate::lsp::types::FormattingOptions;
 use crate::lsp::types::ResolvedServer;
 use crate::lsp::types::TextEdit;
 use crate::lsp::workspace_document_state::DiagnosticSnapshot;
+use crate::lsp::workspace_document_state::PreviousPublishedDiagnostics;
 use crate::lsp::workspace_document_state::PullDiagnosticsReport;
 use crate::lsp::workspace_document_state::PushDiagnosticsResolution;
 use crate::lsp::workspace_document_state::WorkspaceDocumentState;
@@ -47,8 +48,8 @@ pub struct DiagnosticsTransientError {
     pub message: String,
 }
 
-/// TS `LspDiagnosticsResult.unconfirmed`: a push-only server's last publish for an
-/// earlier edit, never a confirmed result for this one.
+/// TS `LspDiagnosticsResult.unconfirmed`: a push-only server published nothing for the current edit
+/// before the freshness window closed; `items` are its last publish for an earlier state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiagnosticsUnconfirmed {
     pub kind: &'static str,
@@ -61,9 +62,9 @@ pub struct DiagnosticsUnconfirmed {
 pub struct LspDiagnosticsResult {
     pub items: Vec<Diagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub unconfirmed: Option<DiagnosticsUnconfirmed>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub transient_error: Option<DiagnosticsTransientError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unconfirmed: Option<DiagnosticsUnconfirmed>,
 }
 
 /// TS `LspClientOptions`.
@@ -354,7 +355,6 @@ impl LspClient {
     fn freshness_timeout(&self, abs_path: &str) -> LspDiagnosticsResult {
         LspDiagnosticsResult {
             items: Vec::new(),
-            unconfirmed: None,
             transient_error: Some(DiagnosticsTransientError {
                 kind: "freshness_timeout",
                 message: format!(
@@ -362,20 +362,29 @@ impl LspClient {
                     self.diagnostics_freshness_timeout_ms
                 ),
             }),
+            unconfirmed: None,
         }
     }
 
-    fn not_republished(&self, abs_path: &str, previous: Vec<Diagnostic>) -> LspDiagnosticsResult {
+    fn not_republished(
+        &self,
+        abs_path: &str,
+        previous: PreviousPublishedDiagnostics,
+    ) -> LspDiagnosticsResult {
+        let published_for = match previous.version {
+            Some(version) => format!("document version {version}"),
+            None => "an earlier state of the file".to_owned(),
+        };
         LspDiagnosticsResult {
-            items: previous,
+            items: previous.diagnostics,
+            transient_error: None,
             unconfirmed: Some(DiagnosticsUnconfirmed {
                 kind: "not_republished",
                 message: format!(
-                    "The language server did not republish diagnostics for {abs_path} within {}ms. Its last diagnostics may not reflect the current edit.",
+                    "The language server published no diagnostics for the current edit of {abs_path} within {}ms (servers often skip republishing an unchanged result). Showing its last published diagnostics, for {published_for}; they may not reflect the edit.",
                     self.diagnostics_freshness_timeout_ms
                 ),
             }),
-            transient_error: None,
         }
     }
 
@@ -516,8 +525,8 @@ impl LspClient {
             if let PushDiagnosticsResolution::Ready(items) = push {
                 return Ok(LspDiagnosticsResult {
                     items,
-                    unconfirmed: None,
                     transient_error: None,
+                    unconfirmed: None,
                 });
             }
 
@@ -561,8 +570,8 @@ impl LspClient {
                                 );
                                 return Ok(LspDiagnosticsResult {
                                     items: diagnostics,
-                                    unconfirmed: None,
                                     transient_error: None,
+                                    unconfirmed: None,
                                 });
                             }
                             PullReport::Unchanged { result_id } => {
@@ -572,8 +581,8 @@ impl LspClient {
                                 }) {
                                     return Ok(LspDiagnosticsResult {
                                         items: cached.diagnostics,
-                                        unconfirmed: None,
                                         transient_error: None,
+                                        unconfirmed: None,
                                     });
                                 }
                             }
@@ -602,48 +611,42 @@ impl LspClient {
             if !push_fallback_only {
                 continue;
             }
+            let probed = probed_document
+                .as_ref()
+                .is_some_and(|probed| probed.0 == snapshot.path && probed.1 == snapshot.version);
             let remaining = remaining_ms();
             if remaining <= 0.0 {
                 // A server that never advertised (or rejected) pull diagnostics and never
                 // published for this document stays silent for a clean file (Marksman,
                 // #6131): return the version-current pull cache or an explicit empty list.
-                if !self.transport.is_diagnostic_pull_supported()
-                    && snapshot.publish_generation == 0
-                {
-                    let items = self
-                        .documents
-                        .get_pull_cache(&snapshot)
-                        .map(|cached| cached.diagnostics)
-                        .unwrap_or_default();
-                    return Ok(LspDiagnosticsResult {
-                        items,
-                        unconfirmed: None,
-                        transient_error: None,
-                    });
-                }
-                // A failed TypeScript confirmation can mean tsserver found new errors. Keep its
-                // timeout instead of reporting the earlier clean publish for the document we just
-                // probed. A push-only server that skipped republishing an unchanged result (#9271)
-                // answers with its last publish flagged unconfirmed instead of timing out.
-                let probed = probed_document.as_ref().is_some_and(|probed| {
-                    probed.0 == snapshot.path && probed.1 == snapshot.version
-                });
-                let previous = if self.transport.is_diagnostic_pull_supported() || probed {
-                    None
-                } else {
-                    self.documents.previous_publish(&snapshot)
-                };
-                if let Some(previous) = previous {
-                    return Ok(self.not_republished(&abs_path, previous));
+                if !self.transport.is_diagnostic_pull_supported() {
+                    if snapshot.publish_generation == 0 {
+                        let items = self
+                            .documents
+                            .get_pull_cache(&snapshot)
+                            .map(|cached| cached.diagnostics)
+                            .unwrap_or_default();
+                        return Ok(LspDiagnosticsResult {
+                            items,
+                            transient_error: None,
+                            unconfirmed: None,
+                        });
+                    }
+                    // A failed TypeScript confirmation can mean tsserver found new errors. Keep its
+                    // timeout instead of reporting the earlier clean publish for the document we
+                    // just probed. Otherwise a push-only server that published for an earlier state
+                    // and stayed silent after the edit answers with its last publish, flagged
+                    // unconfirmed (#9271).
+                    if !probed && let Some(previous) = self.documents.previous_publish(&snapshot) {
+                        return Ok(self.not_republished(&abs_path, previous));
+                    }
                 }
                 return Ok(self.freshness_timeout(&abs_path));
             }
             if matches!(push, PushDiagnosticsResolution::Missing)
                 && !self.transport.is_diagnostic_pull_supported()
                 && self.transport.supports_typescript_server_requests()
-                && probed_document
-                    .as_ref()
-                    .is_none_or(|probed| probed != &(snapshot.path.clone(), snapshot.version))
+                && !probed
                 && self
                     .documents
                     .has_earlier_versionless_clean_publish(&snapshot)
@@ -664,8 +667,8 @@ impl LspClient {
                 {
                     return Ok(LspDiagnosticsResult {
                         items: Vec::new(),
-                        unconfirmed: None,
                         transient_error: None,
+                        unconfirmed: None,
                     });
                 }
                 continue;

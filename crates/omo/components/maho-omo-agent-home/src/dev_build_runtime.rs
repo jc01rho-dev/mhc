@@ -58,11 +58,8 @@ fn shared_agent_dirs(homes: Option<&[PathBuf]>) -> Option<Vec<PathBuf>> {
         homes
             .iter()
             .flat_map(|home| {
-                [
-                    home.join(".omo").join("agent"),
-                    home.join(".omo"),
-                    home.join(".senpi").join("agent"),
-                ]
+                let omo = omo_home_from_env(home, std::env::var("OMO_HOME").ok().as_deref());
+                [omo.join("agent"), omo, home.join(".senpi").join("agent")]
             })
             .collect()
     })
@@ -177,6 +174,25 @@ fn canonical(path: &Path, depth: usize) -> PathBuf {
         (Some(parent), Some(name)) => canonical(parent, depth + 1).join(name),
         _ => target,
     }
+}
+
+fn omo_home_from_env(home: &std::path::Path, configured: Option<&str>) -> std::path::PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return home.join(".omo");
+    };
+    let absolute = std::path::absolute(std::path::Path::new(raw))
+        .unwrap_or_else(|_| std::path::PathBuf::from(raw));
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 #[cfg(test)]

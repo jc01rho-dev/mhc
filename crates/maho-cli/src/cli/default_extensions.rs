@@ -1015,8 +1015,10 @@ impl Extension for Task {
                         .and_then(|value| value.as_str().map(str::to_owned))
                 };
                 let mut native = super::task_runners::with_inherited_permission_preset(native, explicit_preset);
-                let (config, live_config) = super::task_runners::live_omo_config(&ctx.cwd, &environment);
-                let allowed_config = live_config.clone();
+                let (config, live_config, dispatch_policy) =
+                    super::task_runners::live_omo_config(&ctx.cwd, &environment);
+                // `task.allowedProviders` is read fresh at every dispatch, not from the planner's 250 ms cache.
+                let allowed_config = dispatch_policy;
                 let allowed_providers: senpi_task::child_model_scope::AllowedProvidersGetter = Arc::new(move || {
                     senpi_task::child_model_scope::allowed_providers_from_config(&allowed_config())
                 });

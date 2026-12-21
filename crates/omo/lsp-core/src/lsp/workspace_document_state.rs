@@ -27,6 +27,13 @@ pub type SendNotificationFn =
 pub type ClearDiagnosticsFn = Arc<dyn Fn(&str) + Send + Sync>;
 pub type NowFn = Arc<dyn Fn() -> f64 + Send + Sync>;
 
+/// TS `PreviousPublishedDiagnostics`: what the server last published for an EARLIER state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviousPublishedDiagnostics {
+    pub diagnostics: Vec<Diagnostic>,
+    pub version: Option<f64>,
+}
+
 #[derive(Debug, Clone)]
 struct PublishedDiagnostics {
     diagnostics: Vec<Diagnostic>,
@@ -382,18 +389,29 @@ impl WorkspaceDocumentState {
         }
     }
 
-    /// TS `previousPublish`: what the server last published for an EARLIER state of this
-    /// document (#9271). A push-only server may skip republishing an unchanged result, so once
+    /// TS `previousPublish`: the server's last publish for an EARLIER state of this document. The
+    /// LSP spec asks a push-only server to push when it recomputes, not to repeat an unchanged
+    /// result, so after an edit that leaves its diagnostics as they were it may stay silent; once
     /// the freshness window closes this is its latest word on the file. A publish for a later
     /// version than the snapshot is never returned.
-    pub fn previous_publish(&self, snapshot: &DiagnosticSnapshot) -> Option<Vec<Diagnostic>> {
+    pub fn previous_publish(
+        &self,
+        snapshot: &DiagnosticSnapshot,
+    ) -> Option<PreviousPublishedDiagnostics> {
         let documents = self.lock();
         let publish = documents.by_uri(&snapshot.uri)?.last_publish.as_ref()?;
-        let earlier = match publish.version {
-            Some(version) => version < snapshot.version as f64,
-            None => publish.document_generation_at_arrival < snapshot.document_generation,
-        };
-        earlier.then(|| publish.diagnostics.clone())
+        if let Some(version) = publish.version {
+            return (version < snapshot.version as f64).then(|| PreviousPublishedDiagnostics {
+                diagnostics: publish.diagnostics.clone(),
+                version: publish.version,
+            });
+        }
+        (publish.document_generation_at_arrival < snapshot.document_generation).then(|| {
+            PreviousPublishedDiagnostics {
+                diagnostics: publish.diagnostics.clone(),
+                version: None,
+            }
+        })
     }
 
     /// TS `hasEarlierVersionlessCleanPublish`: an earlier versionless publish already proved

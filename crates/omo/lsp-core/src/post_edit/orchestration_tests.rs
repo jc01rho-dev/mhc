@@ -294,3 +294,65 @@ async fn freshness_timeout_reports_a_non_blocking_note() {
         PostEditObservationKind::Guidance
     );
 }
+
+#[tokio::test]
+async fn unconfirmed_report_without_remaining_errors_is_guidance() {
+    // given (#16433): the last publish holds no errors after severity filtering.
+    let result = collect_post_edit_diagnostics(CollectPostEditDiagnosticsInput {
+        file_paths: &paths(&["src/file.ts"]),
+        cache: None,
+        max_concurrency: None,
+        locate_file: None,
+        run_diagnostics: |_| async {
+            Ok(PostEditDiagnosticsOutcome::Unconfirmed {
+                text: "The previous report may not reflect this edit.\nNo diagnostics found".into(),
+                total_diagnostics: 0,
+            })
+        },
+    })
+    .await;
+
+    // then: the caveat is context, never a blocking request.
+    assert_eq!(
+        result.blocks,
+        vec![PostEditDiagnosticsBlock {
+            file_path: "src/file.ts".to_string(),
+            diagnostics: "The previous report may not reflect this edit.\nNo diagnostics found"
+                .to_string(),
+            blocking: false,
+        }]
+    );
+    assert_eq!(
+        result.observations[0].kind,
+        PostEditObservationKind::Guidance
+    );
+}
+
+#[tokio::test]
+async fn unconfirmed_report_with_remaining_errors_blocks() {
+    // given (#16433): the last publish still holds an error after severity filtering.
+    let result = collect_post_edit_diagnostics(CollectPostEditDiagnosticsInput {
+        file_paths: &paths(&["src/file.ts"]),
+        cache: None,
+        max_concurrency: None,
+        locate_file: None,
+        run_diagnostics: |_| async {
+            Ok(PostEditDiagnosticsOutcome::Unconfirmed {
+                text: "The previous report may not reflect this edit.\nerror TS2322".into(),
+                total_diagnostics: 1,
+            })
+        },
+    })
+    .await;
+
+    // then: the report still blocks.
+    assert_eq!(
+        result.blocks,
+        vec![PostEditDiagnosticsBlock {
+            file_path: "src/file.ts".to_string(),
+            diagnostics: "The previous report may not reflect this edit.\nerror TS2322".to_string(),
+            blocking: true,
+        }]
+    );
+    assert_eq!(result.observations[0].kind, PostEditObservationKind::Block);
+}
