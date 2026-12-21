@@ -1776,7 +1776,7 @@ mod tests {
         let fake_cli = root.join("claude-expired");
         std::fs::write(
             &fake_cli,
-            "#!/usr/bin/python3\nimport json,sys\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':f['request_id'],'response':{'account':{'apiProvider':'firstParty','tokenSource':'claude.ai','apiKeySource':'none'}}}}),flush=True)\n  continue\n print(json.dumps({'type':'result','subtype':'error_during_execution','is_error':true,'errors':['OAuth session expired and could not be refreshed']}),flush=True)\n",
+            "#!/usr/bin/python3\nimport json,sys\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':f['request_id'],'response':{'account':{'apiProvider':'firstParty','tokenSource':'claude.ai','apiKeySource':'none'}}}}),flush=True)\n  continue\n print(json.dumps({'type':'result','subtype':'error_during_execution','is_error':True,'errors':['OAuth session expired and could not be refreshed']}),flush=True)\n",
         )
         .expect("write fake cli");
         std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700))

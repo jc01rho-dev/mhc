@@ -7523,6 +7523,9 @@ mod tests {
         let kept =
             manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
         let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        manager.append_message(
+            json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+        );
         manager.append_compaction("digest", &kept_id, 10, None, None, None);
         assert!(manager.mirror_trimmed);
         assert!(

@@ -899,7 +899,7 @@ mod tests {
             .expect("event");
         assert!(
             matches!(&event, crate::monitor_registry::MonitorEvent::Line { line, .. }
-                if *line == format!("changed while detached: created {}", path.display())),
+                if *line == "changed while detached: created late.txt"),
             "{event:?}"
         );
         second.flush(60.0).await;

@@ -105,8 +105,7 @@ fn target_is_protected_store_with(target: &str, store: &Path, network: bool) -> 
         let name = |spelling: &str| {
             spelling
                 .split(['\\', '/'])
-                .filter(|part| !part.is_empty())
-                .next_back()
+                .rfind(|part| !part.is_empty())
                 .map(str::to_lowercase)
         };
         return target.to_lowercase() == store_text.to_lowercase()
