@@ -4,13 +4,23 @@
 
 use super::*;
 use maho_ext_api::{
+    AbortSignal, AbortSource, AgentMessage, ApplyCompactionOptions, ApplyCompactionResult,
+    AskUserSettings, AutocompleteProviderFactory, BeginCompactionOptions, BuildSystemPromptOptions,
+    CompactOptions, CompactionResult, CompactionSettings, ComponentFactory, ContextUsage,
+    CustomMessage, CustomUiOptions, EndCompactionOptions, ExecOptions, ExecResult,
     ExecuteToolError, ExecuteToolErrorCode, ExecuteToolFuture, ExecuteToolOptions,
-    ExtensionActions, ExtensionSessionActions, ExtensionUi, ExtensionUiDialogOptions, Model,
-    ModelRegistry, NotificationType, SessionEntry, SessionManager, SlashCommandInfo, ThinkingLevel,
-    ToolInfo, ToolSessionManager, UiFuture,
+    ExtensionActions, ExtensionContextActions, ExtensionEvent, ExtensionFuture,
+    ExtensionKernelTools, ExtensionMode, ExtensionRuntime, ExtensionSessionActions,
+    ExtensionSessionSettings, ExtensionUi, ExtensionUiDialogOptions, ExtensionWidgetOptions,
+    FallbackRevertPolicy, ImageSettings, JsonValue, LazyToolActivator, LoadedHookSources,
+    LookAtSettings, Model, ModelRegistry, NotificationType, PromptCacheKeepAliveSettings,
+    ProviderRequestPreparation, RegisteredCommand, ReloadVetoDecision, RetryFallbackSettings,
+    RetryFallbackStatus, ScopedModel, SendMessageOptions, ServiceTier, SessionEntry,
+    SessionManager, SlashCommandInfo, Theme, ThinkingLevel, ToolInfo, ToolSessionManager, UiFuture,
+    UpdateCompactionOptions, UserMessageContent, WidgetContent,
 };
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -105,7 +115,11 @@ impl ExtensionActions for RecordingActions {
     }
 }
 
-struct TestSession;
+/// The session model is mutable state the extension reads through `ExtensionContextActions`
+/// and switches through `ExtensionSessionActions`, like the real host session.
+struct TestSession {
+    switches: Arc<Switches>,
+}
 impl ToolSessionManager for TestSession {
     fn session_id(&self) -> &str {
         "session"
@@ -115,6 +129,9 @@ impl ToolSessionManager for TestSession {
     }
 }
 impl SessionManager for TestSession {
+    fn extension_context_actions(&self) -> Option<&dyn ExtensionContextActions> {
+        Some(self)
+    }
     fn get_entries(&self) -> Vec<SessionEntry> {
         Vec::new()
     }
@@ -125,6 +142,165 @@ impl SessionManager for TestSession {
         None
     }
     fn get_session_name(&self) -> Option<String> {
+        None
+    }
+}
+impl ExtensionContextActions for TestSession {
+    fn get_model(&self) -> Option<Model> {
+        self.switches.current.lock().expect("switches").clone()
+    }
+    fn get_service_tier(&self) -> Option<ServiceTier> {
+        None
+    }
+    fn get_scoped_models(&self) -> Vec<ScopedModel> {
+        Vec::new()
+    }
+    fn get_agent_dir(&self) -> PathBuf {
+        "/tmp/agent".into()
+    }
+    fn is_idle(&self) -> bool {
+        true
+    }
+    fn is_project_trusted(&self) -> bool {
+        true
+    }
+    fn get_signal(&self) -> Option<AbortSignal> {
+        None
+    }
+    fn abort(&self, _: Option<AbortSource>) {}
+    fn has_pending_messages(&self) -> bool {
+        false
+    }
+    fn request_reload(&self) -> ExtensionFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn is_compacting(&self) -> bool {
+        false
+    }
+    fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision> {
+        Box::pin(async {
+            Ok(ReloadVetoDecision {
+                cancelled: false,
+                reason: None,
+            })
+        })
+    }
+    fn shutdown(&self) {}
+    fn get_context_usage(&self) -> Option<ContextUsage> {
+        None
+    }
+    fn get_compaction_settings(&self) -> CompactionSettings {
+        CompactionSettings {
+            enabled: false,
+            reserve_tokens: 0,
+            keep_recent_tokens: 0,
+        }
+    }
+    fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
+        None
+    }
+    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
+        0.0
+    }
+    fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings {
+        PromptCacheKeepAliveSettings {
+            enabled: false,
+            max_requests_per_session: 0,
+            max_cost_usd_per_session: 0.0,
+            margin_seconds: 0.0,
+        }
+    }
+    fn get_look_at_settings(&self) -> LookAtSettings {
+        LookAtSettings {
+            enabled: false,
+            models: None,
+        }
+    }
+    fn get_ask_user_settings(&self) -> AskUserSettings {
+        AskUserSettings {
+            enabled: false,
+            timeout_minutes: 0.0,
+        }
+    }
+    fn get_image_settings(&self) -> ImageSettings {
+        ImageSettings {
+            auto_resize: false,
+            block_images: false,
+        }
+    }
+    fn session_settings(&self) -> &dyn ExtensionSessionSettings {
+        self
+    }
+    fn compact(&self, _: CompactOptions) {}
+    fn prepare_provider_request(
+        &self,
+        _: Vec<AgentMessage>,
+    ) -> ExtensionFuture<'_, ProviderRequestPreparation> {
+        Box::pin(async { Err(ExtensionFailure::new("unused provider request")) })
+    }
+    fn begin_compaction(&self, _: BeginCompactionOptions) -> Option<AbortSignal> {
+        None
+    }
+    fn update_compaction(&self, _: UpdateCompactionOptions) {}
+    fn end_compaction(&self, _: EndCompactionOptions) {}
+    fn get_message_revision(&self) -> u64 {
+        0
+    }
+    fn apply_compaction(
+        &self,
+        _: CompactionResult,
+        _: ApplyCompactionOptions,
+    ) -> ExtensionFuture<'_, ApplyCompactionResult> {
+        Box::pin(async { Ok(ApplyCompactionResult::Applied) })
+    }
+    fn get_system_prompt(&self) -> String {
+        String::new()
+    }
+    fn get_system_prompt_options(&self) -> BuildSystemPromptOptions {
+        BuildSystemPromptOptions::default()
+    }
+    fn get_loaded_hook_sources(&self) -> LoadedHookSources {
+        LoadedHookSources {
+            cwd: "/tmp".into(),
+            agent_dir: "/tmp/agent".into(),
+            global_hooks_path: "/tmp/global".into(),
+            project_hooks_path: "/tmp/project".into(),
+            global_settings_hooks: None,
+            project_settings_hooks: None,
+            global_hook_source_paths: Vec::new(),
+            project_hook_source_paths: Vec::new(),
+            pre_session_hook_source_paths: Vec::new(),
+            runtime_hook_source_paths: Vec::new(),
+        }
+    }
+    fn kernel_tools(&self) -> Option<&dyn ExtensionKernelTools> {
+        None
+    }
+}
+impl ExtensionSessionSettings for TestSession {
+    fn get_retry_fallback_settings(&self) -> RetryFallbackSettings {
+        RetryFallbackSettings {
+            model_fallback: false,
+            chains: Default::default(),
+            revert_policy: FallbackRevertPolicy::Never,
+        }
+    }
+    fn set_fallback_chain<'a>(&'a self, _: &'a str, _: &'a [String]) -> ExtensionFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn remove_fallback_chain<'a>(&'a self, _: &'a str) -> ExtensionFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn set_model_fallback_enabled(&self, _: bool) -> ExtensionFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn set_fallback_revert_policy(&self, _: FallbackRevertPolicy) -> ExtensionFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn reload(&self) -> ExtensionFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn get_fallback_status(&self) -> Option<RetryFallbackStatus> {
         None
     }
 }
@@ -161,11 +337,12 @@ impl ModelRegistry for Registry {
     }
 }
 
-/// Records which model-switch entry point the extension used.
+/// Records which model-switch entry point the extension used and holds the live session model.
 #[derive(Default)]
 struct Switches {
     session: Mutex<Vec<String>>,
     persisted: Mutex<Vec<String>>,
+    current: Mutex<Option<Model>>,
 }
 
 /// A session whose `task` tool blocks until its call is aborted.
@@ -228,7 +405,8 @@ impl ExtensionSessionActions for Actions {
             .persisted
             .lock()
             .expect("switches")
-            .push(model.id);
+            .push(model.id.clone());
+        *self.switches.current.lock().expect("switches") = Some(model);
         Box::pin(async { Ok(true) })
     }
     fn get_thinking_level(&self) -> Result<ThinkingLevel, ExtensionFailure> {
@@ -242,7 +420,8 @@ impl ExtensionSessionActions for Actions {
             .session
             .lock()
             .expect("switches")
-            .push(model.id);
+            .push(model.id.clone());
+        *self.switches.current.lock().expect("switches") = Some(model);
         Box::pin(async { Ok(true) })
     }
     fn set_session_thinking_level(&self, _: ThinkingLevel) -> Result<(), ExtensionFailure> {
@@ -280,6 +459,7 @@ impl Harness {
         std::fs::create_dir_all(&cwd).expect("cwd");
         let runtime = ExtensionRuntime::default();
         let switches = Arc::new(Switches::default());
+        *switches.current.lock().expect("switches") = Some(model("first", "faux"));
         let task_entered = Arc::new(Notify::new());
         let task_cancelled = Arc::new(Notify::new());
         let task_runs = Arc::new(AtomicUsize::new(0));
@@ -327,6 +507,42 @@ impl Harness {
             .unwrap_or_else(|| panic!("{name} registered"))
     }
 
+    fn current_model_id(&self) -> Option<String> {
+        self.switches
+            .current
+            .lock()
+            .expect("switches")
+            .as_ref()
+            .map(|model| model.id.clone())
+    }
+
+    /// Drives the extension's registered `agent_settled` handler, as the host does when a turn ends.
+    async fn settle(&self, context: &ExtensionContext) {
+        let handler = self
+            .api
+            .registered
+            .handlers
+            .get(&EventKind::AgentSettled)
+            .and_then(|handlers| handlers.first())
+            .cloned()
+            .expect("AgentSettled handler registered");
+        let mut event = ExtensionEvent::AgentSettled;
+        handler(&mut event, context)
+            .await
+            .expect("AgentSettled handler succeeds");
+    }
+
+    /// Switches the session model through the host's session action, as a manual `/model` does.
+    async fn set_session_model(&self, id: &str) {
+        assert!(
+            self.api
+                .set_session_model(model(id, "faux"))
+                .await
+                .expect("session model switch"),
+            "the session accepted the model switch"
+        );
+    }
+
     fn context(&self, signal: Option<AbortSignal>) -> ExtensionContext {
         ExtensionContext {
             ui: self.ui.clone(),
@@ -334,7 +550,9 @@ impl Harness {
             has_ui: false,
             cwd: self._root.path().join("project"),
             agent_dir: self._root.path().to_path_buf(),
-            session_manager: Arc::new(TestSession),
+            session_manager: Arc::new(TestSession {
+                switches: Arc::clone(&self.switches),
+            }),
             model_registry: Arc::new(Registry(vec![
                 model("first", "faux"),
                 model("second", "faux"),
@@ -520,7 +738,6 @@ async fn a_model_override_reverts_when_the_turn_settles() {
         command(Some("faux/second"), None, false),
     )]));
     let context = harness.context(None);
-    let api = harness.api.clone();
 
     // When /big runs, then the turn starts on the command's model
     (harness.command("big").handler)("x", &context)
@@ -530,15 +747,22 @@ async fn a_model_override_reverts_when_the_turn_settles() {
         *harness.switches.session.lock().expect("switches"),
         vec!["second".to_owned()]
     );
-    assert!(harness.overrides().take_pending_for_test().is_some());
+    assert_eq!(harness.current_model_id().as_deref(), Some("second"));
 
     // When the turn settles, then the session switches back to the model it had before
-    harness.settle(&api, &context).await;
+    harness.settle(&context).await;
     assert_eq!(
         *harness.switches.session.lock().expect("switches"),
         vec!["second".to_owned(), "first".to_owned()]
     );
-    assert!(harness.overrides().take_pending_for_test().is_none());
+    assert_eq!(harness.current_model_id().as_deref(), Some("first"));
+
+    // A second settlement does not switch again: the pending revert was consumed
+    harness.settle(&context).await;
+    assert_eq!(
+        *harness.switches.session.lock().expect("switches"),
+        vec!["second".to_owned(), "first".to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -549,18 +773,18 @@ async fn a_model_override_keeps_a_model_the_user_picked_meanwhile() {
         command(Some("faux/second"), None, false),
     )]));
     let context = harness.context(None);
-    let api = harness.api.clone();
     (harness.command("big").handler)("x", &context)
         .await
         .expect("command");
 
     // When the user switches to another model while that turn runs
-    harness.set_session_model("first");
+    harness.set_session_model("first").await;
 
     // Then the settlement does not undo the user's choice
-    harness.settle(&api, &context).await;
+    harness.settle(&context).await;
     assert_eq!(
         *harness.switches.session.lock().expect("switches"),
         vec!["second".to_owned(), "first".to_owned()]
     );
+    assert_eq!(harness.current_model_id().as_deref(), Some("first"));
 }
