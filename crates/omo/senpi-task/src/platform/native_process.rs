@@ -330,6 +330,70 @@ mod win32 {
         }
         Some(parents)
     }
+
+    pub(super) struct WindowsExitObserver {
+        handle: Handle,
+        closed: bool,
+    }
+
+    impl WindowsExitObserver {
+        pub(super) fn after_exit(&self) -> Option<u64> {
+            if self.closed {
+                return None;
+            }
+            let mut creation = FileTime::default();
+            let mut exit = FileTime::default();
+            let mut kernel = FileTime::default();
+            let mut user = FileTime::default();
+            // SAFETY: `handle` is a live process handle and all four out-pointers are valid stack locals.
+            let ok = unsafe {
+                GetProcessTimes(
+                    self.handle,
+                    &mut creation,
+                    &mut exit,
+                    &mut kernel,
+                    &mut user,
+                )
+            };
+            (ok != 0).then(|| exit.ticks())
+        }
+
+        pub(super) fn close(&mut self) {
+            if !self.closed {
+                // SAFETY: `handle` was opened above and is closed once here.
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.closed = true;
+            }
+        }
+    }
+
+    pub(super) fn observe_windows_exit(pid: u32, expected: u64) -> Option<WindowsExitObserver> {
+        // SAFETY: `OpenProcess` reads plain integer arguments; null return is checked before use.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        // SAFETY: `handle` is live and the four out-pointers are valid stack locals.
+        let ok =
+            unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+        if ok == 0 || creation.ticks() != expected {
+            // SAFETY: `handle` was opened above and is closed once here.
+            unsafe {
+                CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(WindowsExitObserver {
+            handle,
+            closed: false,
+        })
+    }
 }
 
 /// A start identity that changes when a pid is reused, or `None` when it cannot be read.
@@ -389,6 +453,62 @@ pub fn end_windows_descendant(pid: u32, born: u64) -> bool {
     {
         let _ = (pid, born);
         false
+    }
+}
+
+/// Retained handle to a Windows process whose exit time is observed across a late rescan
+/// (`observeWindowsExit`). On non-Windows platforms this is an inert placeholder.
+pub struct WindowsExitObserver {
+    #[cfg(target_os = "windows")]
+    inner: win32::WindowsExitObserver,
+}
+
+// SAFETY: a Windows process handle is an owned kernel object handle; closing it from another
+// thread is permitted, and this wrapper gives no shared access to the raw value.
+#[cfg(target_os = "windows")]
+unsafe impl Send for WindowsExitObserver {}
+
+impl WindowsExitObserver {
+    /// The process's exit time once it has exited, or `None` while it is still running
+    /// (or when the platform cannot observe it).
+    pub fn after_exit(&self) -> Option<u64> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.after_exit()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
+    /// Release the retained handle. Safe to call more than once.
+    pub fn close(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.close();
+        }
+    }
+}
+
+impl Drop for WindowsExitObserver {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Retain a handle to `pid` and verify its creation time is still `expected`, so a late
+/// process-table rescan can bound children by the root's exit time. Returns `None` when the
+/// platform cannot prove ownership (including all non-Windows platforms).
+pub fn observe_windows_exit(pid: u32, expected: u64) -> Option<WindowsExitObserver> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::observe_windows_exit(pid, expected).map(|inner| WindowsExitObserver { inner })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (pid, expected);
+        None
     }
 }
 

@@ -18,6 +18,18 @@ impl senpi_task::steering::DestructionPort for TaskLifecycleDestruction {
                 message: error.to_string(),
             })
     }
+    fn destroy_resident_task_if_current(
+        &self,
+        id: &str,
+        cause: DestroyCause,
+        handle: &Arc<dyn senpi_task::manager::ManagedChildHandle>,
+    ) -> Result<(), HostError> {
+        self.0
+            .destroy_resident_task_if_current(id, cause, handle)
+            .map_err(|error| HostError {
+                message: error.to_string(),
+            })
+    }
     fn host_session_cancel(&self) -> Option<Arc<dyn HostSessionCancelPort>> {
         Some(self.0.host_session_cancel())
     }

@@ -456,3 +456,49 @@ fn an_isolation_refusal_frees_the_requested_name_once_its_record_is_terminal() {
     let retried = started(harness.manager.start(&named("todo11")));
     assert_eq!(retried.name, "todo11");
 }
+
+#[test]
+fn a_late_spawn_refusal_does_not_release_a_name_reclaimed_by_another_task() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let harness = make_manager(HarnessOptions::default());
+    let registry = crate::manager::names::names_for_state_dir(harness.store.state_dir());
+    let phase = Arc::new(AtomicU8::new(0));
+    let reclaimed = Arc::new(Mutex::new(None));
+    let captured = Arc::clone(&reclaimed);
+    let manager = harness.manager.clone();
+    harness
+        .store
+        .set_write_listener(Some(Arc::new(move |record, previous| {
+            if previous.is_none()
+                && phase
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                // The ID-derived fallback becomes unavailable after the claim but before registration.
+                lock(&registry).register(&record.parent_session_id, Some(&record.task_id), None);
+            } else if previous == Some(TaskStatus::Pending)
+                && record.status == TaskStatus::Running
+                && phase
+                    .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                // The refused spawn released its renamed reservation; another task now takes it.
+                let name = format!("{}-2", record.task_id);
+                *lock(&captured) = Some(manager.start(&named(&name)));
+            }
+        })));
+
+    let refused = harness.manager.start(&ManagerStartSpec {
+        isolated: Some(true),
+        ..base_spec()
+    });
+    harness.store.set_write_listener(None);
+    let StartResult::StartFailed(failure) = refused else {
+        panic!("expected isolation refusal, got {refused:?}");
+    };
+    let other = started(lock(&reclaimed).take().expect("reclaim occurred"));
+    assert_eq!(other.name, failure.name);
+    let retry = started(harness.manager.start(&named(&failure.name)));
+    assert_eq!(retry.name, format!("{}-2", failure.name));
+}

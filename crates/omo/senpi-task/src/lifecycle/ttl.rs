@@ -15,8 +15,17 @@ pub fn cleanup_expired_records(
 ) -> Result<CleanupResult, LifecycleError> {
     let mut result = CleanupResult::default();
     for task_id in context.store.list_expunging()? {
-        // Crash recovery: read the tombstone so the name a deleted task held is released too.
-        let record = context.store.load_tombstone(&task_id)?;
+        // An unreadable tombstone cannot name a reservation; still complete its deletion.
+        let record = match context.store.load_tombstone(&task_id) {
+            Ok(record) => record,
+            Err(error) => {
+                utils::logger::log(
+                    "senpi-task ignored an unreadable TTL tombstone during expunge recovery",
+                    Some(&serde_json::json!({ "taskId": task_id, "error": error.to_string() })),
+                );
+                None
+            }
+        };
         context.store.complete_expunge(&task_id)?;
         if let Some(record) = record {
             crate::manager::names::release_deleted_task_name(context.store.state_dir(), &record);
@@ -51,7 +60,7 @@ pub fn cleanup_expired_records(
             destroy_resident_task(context, &record.task_id, DestroyCause::Ttl, Some(pid))?;
         }
         context.store.complete_expunge(&record.task_id)?;
-        crate::manager::names::release_deleted_task_name(context.store.state_dir(), &record);
+        crate::manager::names::release_deleted_task_name(context.store.state_dir(), &tombstoned);
         result.deleted.push(record.task_id);
     }
     Ok(result)

@@ -65,7 +65,7 @@ pub trait IsolationRuntime: Send + Sync {
     /// matching the producer. Never tears down isolation.
     fn merge(&self, options: IsolationMergeOptions)
     -> Result<IsolationMergeResult, IsolationError>;
-    fn cleanup(&self, handle: &IsolationHandle);
+    fn cleanup(&self, handle: &IsolationHandle) -> Result<(), IsolationError>;
     /// Rename the clone aside; returns the retained path.
     fn retain(&self, handle: &IsolationHandle, reason: &str) -> Result<PathBuf, IsolationError>;
     /// Re-stamp ownership once the child's identity (pid or host session) is known.
@@ -159,16 +159,8 @@ impl IsolationRuntime for CoreIsolationRuntime {
         isolation_core::merge_isolated_changes(options)
     }
 
-    fn cleanup(&self, handle: &IsolationHandle) {
-        // A cleanup failure is logged, not propagated: the caller's terminal path must still land.
-        if let Err(error) = isolation_core::cleanup_isolation(handle) {
-            utils::logger::log(
-                "senpi-task isolation cleanup failed",
-                Some(
-                    &serde_json::json!({ "base_dir": handle.base_dir.display().to_string(), "error": error.to_string() }),
-                ),
-            );
-        }
+    fn cleanup(&self, handle: &IsolationHandle) -> Result<(), IsolationError> {
+        isolation_core::cleanup_isolation(handle)
     }
 
     fn retain(&self, handle: &IsolationHandle, reason: &str) -> Result<PathBuf, IsolationError> {

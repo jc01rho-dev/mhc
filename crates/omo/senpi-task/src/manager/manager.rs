@@ -2249,19 +2249,29 @@ impl TaskManager {
         reason: Option<&str>,
         options: CancelOptions,
     ) -> Result<CancelOutcome, SteeringError> {
-        // Once merge can change the checkout, join that run. Steering again after the wait could
-        // stop a newer run (926a044c49).
-        if let Some(task_id) = self.inner.resolve_cancel_id(id_or_name)
-            && let Some(record) = self.inner.try_load(&task_id)
+        // Resolve once: the same task id must own both this gate and the subsequent cancel.
+        let Some(task_id) = self.inner.resolve_cancel_id(id_or_name) else {
+            return self.inner.steering.cancel_task(id_or_name, reason, options);
+        };
+        let gate = self.inner.isolation.merge_cancel_gate(&task_id);
+        let merge_cancel = lock(&gate);
+        // Cancellation either persists first or observes the same task's applying claim before
+        // it changes the checkout (926a044c49).
+        if let Some(record) = self.inner.try_load(&task_id)
             && self.inner.isolation.applying(&task_id)
-            && options
-                .expected_run_epoch
-                .is_none_or(|expected| record.notification.run_epoch == expected)
+            && options.expected_run_epoch.is_none_or(|expected| {
+                crate::state::fence_run(&record, expected) == crate::state::RunFence::Live
+            })
         {
-            let status = match self.wait_for(&task_id, None, None) {
-                Ok(terminal) => terminal.status,
-                Err(_) => record.status,
-            };
+            drop(merge_cancel);
+            let status = self
+                .wait_for(&task_id, None, None)
+                .map_err(|error| {
+                    SteeringError::Host(crate::host::HostError {
+                        message: format!("waiting for isolated task {task_id} failed: {error}"),
+                    })
+                })?
+                .status;
             return Ok(CancelOutcome::Noop {
                 task_id: task_id.clone(),
                 status,
@@ -2269,16 +2279,12 @@ impl TaskManager {
             });
         }
         // Only isolated live runs need settlement after cancellation releases handle ownership.
-        let armed = self
-            .inner
-            .resolve_cancel_id(id_or_name)
-            .and_then(|task_id| {
-                let record = self.inner.try_load(&task_id)?;
-                (record.status == TaskStatus::Running
-                    && record.isolation.is_some()
-                    && self.inner.live_handle(&task_id).is_some())
-                .then_some((task_id, record.notification.run_epoch))
-            });
+        let armed = self.inner.try_load(&task_id).and_then(|record| {
+            (record.status == TaskStatus::Running
+                && record.isolation.is_some()
+                && self.inner.live_handle(&task_id).is_some())
+            .then_some((task_id.clone(), record.notification.run_epoch))
+        });
         let mut guard = armed.map(|(task_id, epoch)| StopSettlementGuard {
             pending: self.inner.stops_pending.request(&task_id, epoch),
             stops: &self.inner.stops_pending,
@@ -2287,10 +2293,9 @@ impl TaskManager {
             consumed: false,
             deferred: false,
         });
-        let outcome = self
-            .inner
-            .steering
-            .cancel_task(id_or_name, reason, options)?;
+        let outcome = self.inner.steering.cancel_task(&task_id, reason, options);
+        drop(merge_cancel);
+        let outcome = outcome?;
         if let CancelOutcome::Cancelled { task_id, .. } = &outcome {
             self.inner.release_slot_for_task(task_id);
             let grants = lock(&self.inner.concurrency).release_task(task_id);
@@ -2528,14 +2533,58 @@ impl TaskManager {
     }
 
     pub fn forget(&self, task_id: &str) {
+        let _ = self.forget_with_pending(task_id, None, true);
+    }
+
+    pub fn forget_parked(&self, task_id: &str) {
+        let _ = self.forget_with_pending(task_id, None, false);
+    }
+
+    pub fn forget_if_current_handle(
+        &self,
+        task_id: &str,
+        expected: &Arc<dyn ManagedChildHandle>,
+        drop_pending: bool,
+    ) -> bool {
+        self.forget_with_pending(task_id, Some(expected), drop_pending)
+    }
+
+    fn forget_with_pending(
+        &self,
+        task_id: &str,
+        expected: Option<&Arc<dyn ManagedChildHandle>>,
+        drop_pending: bool,
+    ) -> bool {
+        if let Some(expected) = expected {
+            let state = lock(&self.inner.state);
+            let matches = state
+                .live
+                .get(task_id)
+                .map(|live| Arc::ptr_eq(&live.handle, expected))
+                .unwrap_or(false);
+            drop(state);
+            if !matches {
+                return false;
+            }
+        }
         self.inner.residency.notify(
             self.inner
                 .try_load(task_id)
                 .as_ref()
                 .map(|record| record.parent_session_id.as_str()),
         );
-        let (unsubscribe, detaches) = {
+        let collected = {
             let mut state = lock(&self.inner.state);
+            let can_remove = expected.map_or(true, |exp| {
+                state
+                    .live
+                    .get(task_id)
+                    .map(|live| Arc::ptr_eq(&live.handle, exp))
+                    .unwrap_or(false)
+            });
+            if !can_remove {
+                return false;
+            }
             let unsubscribe = state
                 .live
                 .remove(task_id)
@@ -2552,15 +2601,17 @@ impl TaskManager {
             state.run_stats.remove(task_id);
             (unsubscribe, detaches)
         };
+        let (unsubscribe, detaches) = collected;
         if let Some(unsubscribe) = unsubscribe {
             unsubscribe();
         }
         for detach in detaches {
             detach();
         }
-        if let Err(error) = self.inner.steering.drop_pending(task_id) {
+        if drop_pending && let Err(error) = self.inner.steering.drop_pending(task_id) {
             log("senpi-task manager drop pending failed", task_id, &error);
         }
+        true
     }
 
     pub fn get_resident_handle(&self, task_id: &str) -> Option<Arc<dyn ManagedChildHandle>> {
@@ -4053,11 +4104,10 @@ impl Inner {
         cause: Option<&crate::store::StoreError>,
         message_override: Option<&str>,
     ) -> StartResult {
-        // The requested name is released at most once: the marker write below can take a
-        // Windows hold up to 1,270 ms, and releasing it again afterwards could delete another
-        // spawn that re-took the name in that window. A terminal record keeps its name reserved
-        // (omo 27b9bf7f55 removed the release-on-fail marker).
-        if Some(name) != claimed.name.as_deref() {
+        // A requested name released before persisting a refusal must not be released again:
+        // another spawn may have claimed it while the marker was being written.
+        let requested_released = Some(name) != claimed.name.as_deref();
+        if requested_released {
             lock(&self.names).release(&spec.parent_session_id, name);
         }
         lock(&self.state).background.remove(&claimed.task_id);
@@ -4074,12 +4124,13 @@ impl Inner {
             &message,
             cause,
         );
-        // `#failSpawn`: once the refused record is terminal the requested name is freed, so a
-        // retry may take it again (omo 844cc01d4c, 27b9bf7f55).
-        if let Some(terminal) = self.try_load(&claimed.task_id)
+        // `#failSpawn`: once the refused record is terminal, release only the name this record
+        // still owns (omo 844cc01d4c, 27b9bf7f55).
+        if !requested_released
+            && let Some(terminal) = self.try_load(&claimed.task_id)
             && is_terminal_record(&terminal)
         {
-            lock(&self.names).release(&spec.parent_session_id, name);
+            lock(&self.names).release_task(&terminal);
         }
         StartResult::StartFailed(StartFailure {
             task_id: claimed.task_id.clone(),
@@ -6159,8 +6210,15 @@ impl OutcomeTrackerPorts for Inner {
         self.stops_pending.take_settlement(task_id, epoch)
     }
 
-    fn outcome_processed(&self) {
-        lock(&self.state).processed_outcomes += 1;
+    fn outcome_processed(&self, task_id: &str, epoch: i64, generation: u64) {
+        let mut state = lock(&self.state);
+        // A cancellation can arrive after this watcher passed its initial stop check while an
+        // isolation delta was being captured. An obsolete watcher must never clear a new one's
+        // pending stop, even if the newer watcher is for the same run epoch.
+        if state.tracking_generations.get(task_id).copied() == Some(generation) {
+            self.stops_pending.forget(task_id, epoch);
+        }
+        state.processed_outcomes += 1;
     }
 }
 

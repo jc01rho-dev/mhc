@@ -30,6 +30,15 @@ pub trait DestructionPort: Send + Sync {
                     .into(),
         })
     }
+    fn destroy_resident_task_if_current(
+        &self,
+        task_id: &str,
+        cause: DestroyCause,
+        handle: &Arc<dyn ManagedChildHandle>,
+    ) -> Result<(), HostError> {
+        let _ = (task_id, cause, handle);
+        self.destroy_resident_task(task_id, cause)
+    }
 }
 
 pub type RunStatsSnapshotFn = dyn Fn(&str) -> Option<TaskRunStats> + Send + Sync;

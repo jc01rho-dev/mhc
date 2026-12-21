@@ -427,14 +427,12 @@ pub fn build_rpc_spawn_for_engine(
         None => (runtime.resolve_rpc_entry)(),
     };
     let engine_version = target.engine_version.clone();
-    // A launch that demands ancestry (`task.allowedProviders`) and cannot record it is refused
-    // (omo#10378). mhc's own engine carries no senpi package version (`engine_version` is `None`)
-    // and still receives ancestry through its host profile, so only a readable senpi target
-    // too old for `--spawned-by` is refused on version grounds.
+    // A launch requiring ancestry must not start if the target cannot prove it records the
+    // field, including when its version is unreadable (omo#10378).
     let ancestry_refusal = if spec.require_ancestry {
         if spawned_by.is_none() {
             Some("the child has no parent session to record".to_string())
-        } else if !accepts && engine_version.is_some() {
+        } else if !accepts {
             Some(format!(
                 "{} (engine version {}) does not accept --spawned-by",
                 target_name,

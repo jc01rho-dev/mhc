@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use senpi_task::runners::rpc::{
     model_admission::{RpcModelAdmissionOptions, create_rpc_model_admission},
     process::RpcSpawnDescriptor,
-    spawn::{RpcSpawnRuntime, build_rpc_model_catalog_spawn, build_rpc_spawn},
+    spawn::{RpcSpawnRuntime, build_rpc_model_catalog_spawn, build_rpc_spawn_for_engine},
 };
 use senpi_task::runners::rpc_process::RpcProcessRunnerOptions;
 
@@ -663,6 +663,12 @@ pub fn native_rpc_options(
     // Upstream extensions write process.env (Orca deletes the consumed prefill and publishes the
     // status owner pid), so later children inherit those writes.
     maho_ext_api::process_env::apply(&mut parent_env);
+    let native_compatibility = std::env::current_exe()
+        .ok()
+        .and_then(|path| std::fs::canonicalize(path).ok())
+        .zip(std::fs::canonicalize(&executable).ok())
+        .is_some_and(|(running, target)| running == target)
+        .then_some(senpi_task::runners::engine_spawned_by::PROVIDER_REFUSAL_MIN_ENGINE_VERSION);
     let executable = executable.to_string_lossy().into_owned();
     let native = executable.clone();
     let runtime = RpcSpawnRuntime {
@@ -682,7 +688,13 @@ pub fn native_rpc_options(
     let catalog = runtime.clone();
     RpcProcessRunnerOptions {
         build_spawn: Some(Arc::new(move |spec| {
-            native_profile(build_rpc_spawn(spec, &runtime))
+            // Only the running executable inherits the native implementation's compatibility;
+            // another target must prove support using its own manifest.
+            native_profile(build_rpc_spawn_for_engine(
+                spec,
+                &runtime,
+                native_compatibility,
+            ))
         })),
         model_admission: Some(create_rpc_model_admission(RpcModelAdmissionOptions {
             build_spawn: Some(Arc::new(move |spec| {

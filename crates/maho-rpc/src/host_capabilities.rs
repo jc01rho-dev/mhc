@@ -104,6 +104,7 @@ pub fn host_tool_runtime_capabilities(kind: ToolRuntimeKind, negotiated: &[Strin
             .filter(|capability| {
                 *capability != MCP_FORM_PRESENTER_CAPABILITY
                     && *capability != crate::custom_capability::PARK_CLAIM_CAPABILITY
+                    && *capability != crate::custom_capability::TASK_PROVIDER_REFUSAL_CAPABILITY
                     && !is_host_owned_tool_runtime_capability(capability)
             })
             .cloned(),
@@ -220,6 +221,7 @@ pub fn multi_session_host_capabilities(
         crate::session_move_wire::MOVE_SESSION_STATUS_LANDING_CAPABILITY,
         SESSION_RELOCATION_CAPABILITY,
         SESSION_CONTEXT_CAPABILITY,
+        TASK_PROVIDER_REFUSAL_CAPABILITY,
         SESSION_KIND_CAPABILITY,
         SESSION_STATUS_CAPABILITY,
         AUTO_TITLE_PER_SESSION_CAPABILITY,
@@ -398,6 +400,24 @@ mod tests {
         assert_eq!(enforced[4], MCP_FORM_PRESENTER_CAPABILITY);
         assert!(enforced.iter().any(|capability| capability == "warm"));
     }
+    #[test]
+    fn provider_refusal_is_a_host_capability_not_a_negotiated_client_claim() {
+        let capability = crate::custom_capability::TASK_PROVIDER_REFUSAL_CAPABILITY;
+        let negotiated = vec![capability.to_owned()];
+        assert!(
+            !host_tool_runtime_capabilities(ToolRuntimeKind::InProcess, &negotiated)
+                .iter()
+                .any(|item| item == capability)
+        );
+        for kind in [ToolRuntimeKind::InProcess, ToolRuntimeKind::Child] {
+            let advertised = multi_session_host_capabilities(false, kind, &negotiated, false);
+            assert_eq!(
+                advertised.iter().filter(|item| *item == capability).count(),
+                1
+            );
+        }
+    }
+
     #[test]
     fn a_negotiated_tool_runtime_capability_is_dropped_and_the_host_answer_stands() {
         let negotiated = [

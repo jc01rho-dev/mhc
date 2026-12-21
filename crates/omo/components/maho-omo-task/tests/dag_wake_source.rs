@@ -161,6 +161,7 @@ fn multiple_live_runs_aggregate_and_terminal_runs_clear_channels() {
                     created_at: run.created_at.clone(),
                     updated_at: run.created_at.clone(),
                     counts: run.counts,
+                    outstanding_stop: None,
                 })
                 .collect()
         }

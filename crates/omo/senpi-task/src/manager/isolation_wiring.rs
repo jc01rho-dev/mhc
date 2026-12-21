@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use isolation_core::{BackendKind, IsolationHandle, IsolationOwner, OwnerChild, WorktreeBaseline};
 
@@ -86,6 +86,8 @@ pub struct IsolationWiring {
     bindings: Mutex<HashMap<String, Binding>>,
     /// Tasks whose completed child is applying its isolated merge to the parent checkout.
     applying: Mutex<HashSet<String>>,
+    /// Per-task gates serialize an apply decision with that task's cancellation.
+    merge_cancel_gates: Mutex<HashMap<String, Weak<Mutex<()>>>>,
 }
 
 pub fn create_isolation_wiring(ports: IsolationWiringPorts) -> IsolationWiring {
@@ -97,6 +99,7 @@ pub fn create_isolation_wiring(ports: IsolationWiringPorts) -> IsolationWiring {
         settings: ports.settings,
         bindings: Mutex::new(HashMap::new()),
         applying: Mutex::new(HashSet::new()),
+        merge_cancel_gates: Mutex::new(HashMap::new()),
     }
 }
 
@@ -140,7 +143,12 @@ impl IsolationWiring {
         let (Some(binding), Some(runtime)) = (binding, self.runtime.as_deref()) else {
             return;
         };
-        runtime.cleanup(&binding.handle);
+        if let Err(error) = runtime.cleanup(&binding.handle) {
+            utils::logger::log(
+                "senpi-task isolation cleanup failed",
+                Some(&serde_json::json!({ "taskId": task_id, "error": error.to_string() })),
+            );
+        }
     }
 
     /// Stamp the child's own identity onto the clone so a sweep can tell a live child from a dead host.
@@ -193,6 +201,8 @@ impl IsolationWiring {
         // No await between checking the durable cancel, claiming this run and handing off to
         // merge: a same-run cancel only joins the wait while a later run may cancel on its own.
         let claim_apply = || -> bool {
+            let gate = self.merge_cancel_gate(task_id);
+            let _gate = gate.lock().unwrap_or_else(PoisonError::into_inner);
             let Ok(Some(fresh)) = self.store.load(task_id) else {
                 return false;
             };
@@ -237,6 +247,21 @@ impl IsolationWiring {
                 Some(&serde_json::json!({ "taskId": task_id, "error": error.to_string() })),
             );
         }
+    }
+
+    /// Share one gate only between operations on the same task; idle gates are discarded.
+    pub fn merge_cancel_gate(&self, task_id: &str) -> Arc<Mutex<()>> {
+        let mut gates = self
+            .merge_cancel_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(gate) = gates.get(task_id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(Mutex::new(()));
+        gates.insert(task_id.to_string(), Arc::downgrade(&gate));
+        gate
     }
 
     /// Whether this task's isolated merge has been claimed and may be changing the parent.

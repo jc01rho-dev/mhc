@@ -858,9 +858,6 @@ impl TaskRecordStore {
     pub fn load_tombstone(&self, task_id: &str) -> Result<Option<TaskRecord>, StoreError> {
         let parsed = parse_task_id(task_id)?;
         let path = self.tombstone_path(parsed);
-        if !path.exists() {
-            return Ok(None);
-        }
         read_record(&path, &mut Vec::new())
     }
 

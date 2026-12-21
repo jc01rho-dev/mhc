@@ -115,15 +115,24 @@ mod platform {
         let deadline = Instant::now() + PROCESS_EXIT_OBSERVATION_TIMEOUT * 2;
         let mut observation = PROCESS_EXIT_OBSERVATION_TIMEOUT;
         let mut tree = None;
-        if options.park && child.end_stdin() {
+        // Capture the owned subtree *before* closing stdin: an EOF-cooperating root may exit as
+        // soon as its input closes, and its descendants must already be recorded (#16856).
+        let stdin_was_open = options.park && child.stdin_is_open();
+        if stdin_was_open {
             tree = capture_park_tree(pid);
+        }
+        if stdin_was_open {
             // Spend half the existing observation window, not an extra timeout.
             let grace = observation / 2;
-            observation -= grace;
-            let _ = child.wait_exit_timeout(grace);
+            // A missing snapshot prevents signalling descendants, not closing our own pipe.
+            if child.end_stdin() {
+                observation = observation.saturating_sub(grace);
+                let _ = child.wait_exit_timeout(grace);
+            }
         }
+        let mut taskkill: Option<std::process::Child> = None;
         if !child.has_exited() {
-            let mut taskkill = Command::new("taskkill.exe")
+            let mut lookup = Command::new("taskkill.exe")
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -138,24 +147,48 @@ mod platform {
                 let exited = child
                     .wait_exit_timeout(PROCESS_EXIT_OBSERVATION_INTERVAL)
                     .is_some();
-                if exited || taskkill.try_wait()?.is_some() || Instant::now() >= window_end {
+                if exited || lookup.try_wait()?.is_some() || Instant::now() >= window_end {
                     break;
                 }
             }
-            // A detached lookup may still be resolving the PID: don't block parking on it.
-            if taskkill.try_wait()?.is_none() {
-                let _ = taskkill.kill();
-            }
+            // A still-running tree kill is left to finish detached: killing the tool would stop
+            // /T /F partway and orphan descendants the child's own exit cannot reach (#14300 review M1).
+            // Do not kill taskkill.exe; leave it running, reaped by a background thread, so
+            // descendants are not orphaned.
+            taskkill = Some(lookup);
         }
         // The forced kill ends the process, but its exit is observed for a bounded window, never
         // waited on open-ended (#14106).
         if !child.has_exited() {
             child.wait_exit_timeout(remaining(deadline));
         }
+        // Retain the root observer until any outstanding taskkill lookup finishes (upstream
+        // tree.close on lookup exit), so PID reuse cannot be mistaken for the original root.
         if child.has_exited()
             && let Some(tree) = tree.as_mut()
         {
             reap_parked_descendants(&tree.survivors(), remaining(deadline))?;
+        }
+        let mut observer = tree.as_mut().map(|tree| tree.take_observer()).flatten();
+        if let Some(mut lookup) = taskkill {
+            if lookup.try_wait()?.is_some() {
+                if let Some(observer) = observer.take() {
+                    drop(observer);
+                }
+            } else {
+                // Hand ownership to a background thread that reaps the tool and then closes the
+                // retained root observer; never block teardown on the tool (#14300).
+                std::thread::spawn(move || {
+                    let _ = lookup.wait();
+                    if let Some(observer) = observer {
+                        drop(observer);
+                    }
+                });
+                observer = None;
+            }
+        }
+        if let Some(observer) = observer {
+            drop(observer);
         }
         Ok(())
     }

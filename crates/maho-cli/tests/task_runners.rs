@@ -383,6 +383,43 @@ fn native_child_settings_project_optional_retry_budgets_independently() {
 }
 
 #[test]
+fn only_the_running_native_executable_inherits_provider_refusal_support() {
+    let dir = tempfile::tempdir().expect("task state");
+    let current = std::fs::canonicalize(std::env::current_exe().expect("current executable"))
+        .expect("canonical executable");
+    let external = dir
+        .path()
+        .join(if cfg!(windows) { "other.exe" } else { "other" });
+    std::fs::write(&external, b"").expect("external target");
+    let spec = RpcRunnerSpec {
+        task_id: "child".into(),
+        parent_session_id: Some("parent".into()),
+        root_session_id: Some("root".into()),
+        state_dir: dir.path().to_string_lossy().into_owned(),
+        require_ancestry: true,
+        ..Default::default()
+    };
+    let native = native_rpc_options(current, "agent", BTreeMap::new(), Vec::new());
+    let native_spawn = native.build_spawn.expect("native builder")(&spec);
+    assert!(native_spawn.ancestry_refusal.is_none());
+    assert!(
+        native_spawn
+            .args
+            .iter()
+            .any(|argument| argument == "--spawned-by")
+    );
+    assert!(
+        senpi_task::runners::engine_spawned_by::engine_refuses_provider_requests_at(
+            native_spawn.engine_version.as_deref()
+        )
+    );
+
+    let other = native_rpc_options(external, "agent", BTreeMap::new(), Vec::new());
+    let other_spawn = other.build_spawn.expect("external builder")(&spec);
+    assert!(other_spawn.ancestry_refusal.is_some());
+}
+
+#[test]
 fn native_rpc_spawn_preserves_isolation_and_explicit_member_profile() {
     let dir = tempfile::tempdir().expect("isolated task state");
     let executable = if cfg!(windows) {

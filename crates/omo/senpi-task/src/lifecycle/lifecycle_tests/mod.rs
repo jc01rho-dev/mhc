@@ -19,6 +19,7 @@ mod reconcile_startup;
 mod residency;
 mod shutdown;
 mod single_writer_audit;
+mod suspended_expiry_ledger;
 mod ttl;
 
 use std::collections::{BTreeMap, HashSet};

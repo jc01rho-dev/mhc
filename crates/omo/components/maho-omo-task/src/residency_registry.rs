@@ -16,6 +16,9 @@ impl ResidentHandle for ManagedResident {
     fn is_same_managed(&self, handle: &Arc<dyn ManagedChildHandle>) -> Option<bool> {
         Some(Arc::ptr_eq(&self.0, handle))
     }
+    fn managed_handle(&self) -> Option<Arc<dyn ManagedChildHandle>> {
+        Some(self.0.clone())
+    }
     fn kind(&self) -> ResidentKind {
         if self.0.pid().is_some() || (self.0.has_terminate() && !self.0.is_host_session()) {
             ResidentKind::Rpc
@@ -83,6 +86,16 @@ impl ResidencyRegistry for ManagerResidencyRegistry {
     }
     fn forget(&self, task_id: &str) {
         (self.get_manager)().forget(task_id);
+    }
+    fn forget_if_current(&self, task_id: &str, resident: &Arc<dyn ResidentHandle>) -> bool {
+        if let Some(handle) = resident.managed_handle() {
+            (self.get_manager)().forget_if_current_handle(task_id, &handle, false)
+        } else {
+            false
+        }
+    }
+    fn forget_parked(&self, task_id: &str) {
+        (self.get_manager)().forget_parked(task_id);
     }
     fn has_pending_sends(&self, task_id: &str) -> bool {
         (self.get_manager)().has_pending_sends(task_id)

@@ -1422,6 +1422,30 @@ fn legacy_run_start_is_fixed_across_notification_epoch_moves() {
 }
 
 #[test]
+fn run_fence_accepts_in_run_epochs_and_fences_revived_or_unknown_runs() {
+    let mut record = pending_record();
+    record.run_start_epoch = 5;
+    record.notification.run_epoch = 9;
+    for (reference, expected) in [
+        (4, RunFence::Superseded),
+        (5, RunFence::Live),
+        (7, RunFence::Live),
+        (9, RunFence::Live),
+        (10, RunFence::Unknown),
+    ] {
+        assert_eq!(fence_run(&record, reference), expected);
+    }
+    record.run_start_epoch = LEGACY_RUN_START_EPOCH;
+    for (reference, expected) in [
+        (8, RunFence::Legacy),
+        (9, RunFence::Live),
+        (10, RunFence::Unknown),
+    ] {
+        assert_eq!(fence_run(&record, reference), expected);
+    }
+}
+
+#[test]
 fn fallback_provenance_round_trips_but_derived_phase_is_not_persisted() {
     let mut record = pending_record();
     record.parent_model = Some("parent/model".into());

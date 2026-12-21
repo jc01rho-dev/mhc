@@ -7,6 +7,34 @@ pub(crate) fn is_legacy_run_start_epoch(epoch: &i64) -> bool {
     *epoch == LEGACY_RUN_START_EPOCH
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunFence {
+    Live,
+    Superseded,
+    Legacy,
+    Unknown,
+}
+
+/// Whether an issued epoch still belongs to the record's current run.
+pub fn fence_run(record: &TaskRecord, reference_epoch: i64) -> RunFence {
+    let current = record.notification.run_epoch;
+    if reference_epoch > current {
+        return RunFence::Unknown;
+    }
+    if record.run_start_epoch == LEGACY_RUN_START_EPOCH {
+        return if reference_epoch == current {
+            RunFence::Live
+        } else {
+            RunFence::Legacy
+        };
+    }
+    if reference_epoch >= record.run_start_epoch {
+        RunFence::Live
+    } else {
+        RunFence::Superseded
+    }
+}
+
 /// No record means no run; old persisted records use the fixed legacy key.
 pub fn current_run_start_epoch(record: Option<&TaskRecord>) -> Option<i64> {
     record.map(|record| record.run_start_epoch)

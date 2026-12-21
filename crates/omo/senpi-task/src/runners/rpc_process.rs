@@ -221,13 +221,13 @@ impl RpcProcessRunner {
             ));
         }
         if spec.require_ancestry
-            && let Some(version) = descriptor.engine_version.as_deref()
-            && !crate::runners::engine_spawned_by::engine_refuses_provider_requests_at(Some(
-                version,
-            ))
+            && !crate::runners::engine_spawned_by::engine_refuses_provider_requests_at(
+                descriptor.engine_version.as_deref(),
+            )
         {
+            let version = descriptor.engine_version.as_deref().unwrap_or("unknown");
             let refusal = crate::provider_request_gate::engine_cannot_enforce_refusal(&format!(
-                "the child target {} runs engine version {version}, older than senpi {}",
+                "the child target {} runs engine version {version}, which cannot prove support for senpi {}",
                 descriptor.command,
                 crate::runners::engine_spawned_by::PROVIDER_REFUSAL_MIN_ENGINE_VERSION
             ));

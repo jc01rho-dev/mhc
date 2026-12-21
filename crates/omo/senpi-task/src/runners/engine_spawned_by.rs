@@ -48,13 +48,6 @@ pub fn engine_refuses_provider_requests_at(version: Option<&str>) -> bool {
     engine_at_least(version, PROVIDER_REFUSAL_MIN_ENGINE_VERSION)
 }
 
-/// Whether `version` is a readable senpi engine version (`YYYY.MM.DD-N`). mhc's own release
-/// strings (`YYYY.MM.DD`, `YYYY.MM.DD-<tag>`) are not, so version gates skip them and the
-/// probe decides.
-pub fn is_senpi_engine_version(version: Option<&str>) -> bool {
-    version.and_then(version_fields).is_some()
-}
-
 fn engine_at_least(version: Option<&str>, release: &str) -> bool {
     let (Some(fields), Some(minimum)) = (version.and_then(version_fields), version_fields(release))
     else {

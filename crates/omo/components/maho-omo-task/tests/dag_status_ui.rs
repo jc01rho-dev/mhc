@@ -77,6 +77,7 @@ impl DagStatusUiManager for Runs {
                 created_at: run.created_at.clone(),
                 updated_at: run.created_at.clone(),
                 counts: run.counts,
+                outstanding_stop: None,
             })
             .collect()
     }
@@ -573,6 +574,7 @@ fn unprojectable_live_run_keeps_tracking_status_and_refresh() {
                 created_at: "now".into(),
                 updated_at: "now".into(),
                 counts: Default::default(),
+                outstanding_stop: None,
             }]
         }
         fn snapshot(&self, _: &str, _: &str) -> Option<DagRunSnapshot> {

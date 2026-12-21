@@ -140,6 +140,14 @@ impl RpcChildProcess {
             .take()
     }
 
+    /// Whether the child's stdin pipe is still open and can be closed for EOF parking.
+    pub fn stdin_is_open(&self) -> bool {
+        self.stdin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
     /// Close the child's input (EOF): a parked stdio RPC host can then dispose its session and
     /// exit before the tree is killed. `false` when the pipe was already closed.
     pub fn end_stdin(&self) -> bool {

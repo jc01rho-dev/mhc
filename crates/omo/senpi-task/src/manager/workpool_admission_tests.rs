@@ -416,6 +416,7 @@ fn fresh_prepared_workpool_launch_carries_epoch_zero_to_manager_runner_spec() {
             &mut wire,
             &rpc,
             Some("2026.10.25-2"),
+            false,
             "fixture-socket"
         )
     );

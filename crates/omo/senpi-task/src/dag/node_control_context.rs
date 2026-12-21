@@ -1,6 +1,6 @@
 //! Shared ownership, journal, and error context for node-control verbs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use crate::dag::journal::{DagJournal, DagJournalOptions, create_dag_journal};
@@ -10,7 +10,8 @@ pub use crate::dag::scheduler::{
 };
 use crate::dag::store::{DagFileStore, DagStoreError};
 use crate::dag::types::{
-    DagDiagnostic, DagNodeError, DagNodeId, DagNodeState, DagRunEventPayload, DagRunId,
+    DagDiagnostic, DagNode, DagNodeError, DagNodeId, DagNodeState, DagOutstandingStop,
+    DagRunEventPayload, DagRunId, DagRunStatus,
 };
 
 pub use crate::dag::types::HELD_TRIGGER_MARK;
@@ -39,6 +40,72 @@ pub fn record_held_trigger(
     Ok(())
 }
 
+/// A node reference a run listing caches with its summary: only a node that can still run a
+/// child (running or scheduled, with a task) is kept, so a listing derives the run's stop without
+/// reading its checkpoint again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DagActiveNode {
+    pub task_id: String,
+    pub state: DagNodeState,
+}
+
+/// The active node references a run listing keeps with its summary.
+pub fn active_nodes_of(nodes: &[DagNode]) -> Vec<DagActiveNode> {
+    nodes
+        .iter()
+        .filter(|node| matches!(node.state, DagNodeState::Running | DagNodeState::Scheduled))
+        .filter_map(|node| {
+            node.task_id.as_ref().map(|task_id| DagActiveNode {
+                task_id: task_id.clone(),
+                state: node.state,
+            })
+        })
+        .collect()
+}
+
+/// The live children a settled run owes a stop for: those it owns that no active node of it runs.
+/// `except` leaves out the task a verb acts on itself.
+fn owed_live_task_ids<'a>(
+    status: DagRunStatus,
+    live_task_ids: impl IntoIterator<Item = String>,
+    active_nodes: impl IntoIterator<Item = (&'a str, DagNodeState)>,
+    except: Option<&str>,
+) -> Vec<String> {
+    if !status.is_terminal() {
+        return Vec::new();
+    }
+    let active: HashSet<&str> = active_nodes
+        .into_iter()
+        .filter(|(_, state)| matches!(state, DagNodeState::Running | DagNodeState::Scheduled))
+        .map(|(task_id, _)| task_id)
+        .collect();
+    live_task_ids
+        .into_iter()
+        .filter(|task_id| !active.contains(task_id.as_str()) && Some(task_id.as_str()) != except)
+        .collect()
+}
+
+fn outstanding_live_task_ids_from<'a>(
+    task_manager: &crate::manager::TaskManager,
+    run_id: &DagRunId,
+    status: DagRunStatus,
+    active_nodes: impl IntoIterator<Item = (&'a str, DagNodeState)>,
+    except: Option<&str>,
+) -> Vec<String> {
+    if !status.is_terminal() {
+        return Vec::new();
+    }
+    owed_live_task_ids(
+        status,
+        task_manager
+            .live_owned_tasks(run_id)
+            .into_iter()
+            .map(|task| task.task_id),
+        active_nodes,
+        except,
+    )
+}
+
 /// The live children a settled run owes a stop for: those it owns that no node of it runs (a node a
 /// send revived runs its child under this process's lease, so that child is not owed). Empty for a
 /// run that is not settled. `except` leaves out the task a verb acts on itself.
@@ -47,30 +114,45 @@ pub fn outstanding_live_task_ids(
     record: &DagRunRecordV1,
     except: Option<&str>,
 ) -> Vec<String> {
-    if !record.status.is_terminal() {
-        return Vec::new();
-    }
-    let running: Vec<&str> = record
-        .nodes
-        .iter()
-        .filter(|node| matches!(node.state, DagNodeState::Running | DagNodeState::Scheduled))
-        .filter_map(|node| node.task_id.as_deref())
-        .collect();
-    task_manager
-        .live_owned_tasks(&record.run_id)
-        .into_iter()
-        .map(|task| task.task_id)
-        .filter(|task_id| !running.contains(&task_id.as_str()) && Some(task_id.as_str()) != except)
-        .collect()
+    outstanding_live_task_ids_from(
+        task_manager,
+        &record.run_id,
+        record.status,
+        record
+            .nodes
+            .iter()
+            .filter_map(|node| node.task_id.as_deref().map(|task_id| (task_id, node.state))),
+        except,
+    )
+}
+
+/// The listing's form of the stop a settled run owes: the summary's identity and the active node
+/// references cached with it. Live child ownership is read fresh from `task_manager`, never cached.
+pub fn outstanding_stop_from_active_nodes(
+    task_manager: &crate::manager::TaskManager,
+    run_id: &DagRunId,
+    status: DagRunStatus,
+    active_nodes: &[DagActiveNode],
+) -> Option<DagOutstandingStop> {
+    let live_task_ids = outstanding_live_task_ids_from(
+        task_manager,
+        run_id,
+        status,
+        active_nodes
+            .iter()
+            .map(|node| (node.task_id.as_str(), node.state)),
+        None,
+    );
+    (!live_task_ids.is_empty()).then_some(DagOutstandingStop { live_task_ids })
 }
 
 /// The snapshot's form of the stop a settled run owes.
 pub fn outstanding_stop_of(
     task_manager: &crate::manager::TaskManager,
     record: &DagRunRecordV1,
-) -> Option<crate::dag::types::DagOutstandingStop> {
+) -> Option<DagOutstandingStop> {
     let live_task_ids = outstanding_live_task_ids(task_manager, record, None);
-    (!live_task_ids.is_empty()).then_some(crate::dag::types::DagOutstandingStop { live_task_ids })
+    (!live_task_ids.is_empty()).then_some(DagOutstandingStop { live_task_ids })
 }
 
 /// Why a settled run with an outstanding stop refuses a verb, or `None` when it owes none. A

@@ -149,6 +149,8 @@ fn dispose_workspace(
             .map_err(|error| error.to_string())?;
         return Ok(());
     }
-    input.runtime.cleanup(handle);
-    Ok(())
+    input
+        .runtime
+        .cleanup(handle)
+        .map_err(|error| error.to_string())
 }

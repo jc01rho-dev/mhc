@@ -107,6 +107,14 @@ impl TaskLifecycle {
     ) -> Result<(), LifecycleError> {
         super::destroy::evict_managed_if_current(&self.context, task_id, handle)
     }
+    pub fn destroy_resident_task_if_current(
+        &self,
+        task_id: &str,
+        cause: DestroyCause,
+        handle: &Arc<dyn crate::manager::ManagedChildHandle>,
+    ) -> Result<(), LifecycleError> {
+        super::destroy::destroy_resident_task_if_current(&self.context, task_id, cause, handle)
+    }
 
     pub fn admit_resident(
         &self,

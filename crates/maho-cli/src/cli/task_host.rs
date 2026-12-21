@@ -390,10 +390,16 @@ impl HostAssembly {
                     spec.model=Some(decorators.base);spec.reasoning=spec.reasoning.or(spec.variant.clone()).or(decorators.thinking_level);
                 }
                 let mut request=json!({"sessionPath":path,"cwd":spec.cwd,"kind":context.kind,"context":context.context,"retainOnDisconnect":true,"autoTitle":false});
-                let spawned_by_sent=session_client_opening::with_spawned_by(&mut request, &spec, info["data"]["engineVersion"].as_str(), &socket);
+                let native_provider_refusal = info["data"]["capabilities"].as_array().is_some_and(|caps| {
+                    caps.iter().any(|cap| {
+                        cap.as_str()
+                            == Some(maho_rpc::custom_capability::TASK_PROVIDER_REFUSAL_CAPABILITY)
+                    })
+                });
+                let spawned_by_sent=session_client_opening::with_spawned_by(&mut request, &spec, info["data"]["engineVersion"].as_str(), native_provider_refusal, &socket);
                 if spec.require_ancestry {
                     request["requireSpawnedBy"]=true.into();
-                    if let Some(message)=session_client_opening::require_spawned_by_refusal(&spec, info["data"]["engineVersion"].as_str(), spawned_by_sent) {
+                    if let Some(message)=session_client_opening::require_spawned_by_refusal(&spec, info["data"]["engineVersion"].as_str(), spawned_by_sent, native_provider_refusal) {
                         bind_client(None);
                         client.stop().await;
                         return Err(HostSessionOpenError::Refused { code: "capability".into(), session_path: path, retry_after_ms: None, message });

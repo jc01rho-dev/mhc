@@ -183,7 +183,7 @@ pub fn query_dag_rpc(
             return json!({"ok":true,"value":{"runs":[],"limit":limit}});
         };
         return attempt(manager.list(&session, Some(256)).map(|runs| {
-            let runs: Vec<_> = runs.into_iter().filter(|run| statuses.is_none_or(|statuses| statuses.iter().any(|status| status.as_str() == Some(run.status.as_str())))).take(limit).map(|run| json!({"runId":run.run_id,"runKey":run.run_key,"name":run.name,"parentSessionId":run.parent_session_id,"status":run.status,"createdAt":run.created_at,"updatedAt":run.updated_at,"counts":run.counts})).collect(); json!({"runs":runs,"limit":limit})
+            let runs: Vec<_> = runs.into_iter().filter(|run| statuses.is_none_or(|statuses| statuses.iter().any(|status| status.as_str() == Some(run.status.as_str())))).take(limit).map(|run| { let mut value = json!({"runId":run.run_id,"runKey":run.run_key,"name":run.name,"parentSessionId":run.parent_session_id,"status":run.status,"createdAt":run.created_at,"updatedAt":run.updated_at,"counts":run.counts}); if let Some(stop) = run.outstanding_stop { value["outstandingStop"] = json!(stop); } value }).collect(); json!({"runs":runs,"limit":limit})
         }));
     }
     let id = match run_id(value) {

@@ -736,6 +736,40 @@ fn cli_spawn_sends_spawned_by_only_when_the_launched_engine_accepts_it() {
 }
 
 #[test]
+fn an_ancestry_required_child_with_an_unproven_engine_is_not_spawned() {
+    use crate::runners::RunnerFailureKind;
+    use crate::runners::rpc::spawn::build_rpc_spawn_for_engine;
+    use crate::runners::rpc_process::{RpcProcessRunner, RpcProcessRunnerOptions};
+
+    for version in [None, Some("dev-build"), Some("2026.10.25-2")] {
+        let runtime = no_executable(runtime(env(&[("PATH", "")])));
+        let runner = RpcProcessRunner::new(RpcProcessRunnerOptions {
+            build_spawn: Some(Arc::new(move |spec| {
+                build_rpc_spawn_for_engine(spec, &runtime, version)
+            })),
+            model_admission: Some(Arc::new(|_| Ok(()))),
+            spawn_child: Some(Arc::new(|_| panic!("an unproven child must not spawn"))),
+            ..RpcProcessRunnerOptions::default()
+        });
+        let mut spec = ancestry_spec();
+        spec.require_ancestry = true;
+        let failure = runner.start(&spec).err().expect("launch refused");
+        assert_eq!(
+            failure.kind,
+            RunnerFailureKind::ModelUnavailable,
+            "{version:?}"
+        );
+    }
+
+    let runtime = no_executable(runtime(env(&[("PATH", "")])));
+    let mut spec = ancestry_spec();
+    spec.require_ancestry = true;
+    let descriptor = build_rpc_spawn_for_engine(&spec, &runtime, Some("2026.12.16-9"));
+    assert!(descriptor.ancestry_refusal.is_none());
+    assert!(descriptor.args.iter().any(|arg| arg == "--spawned-by"));
+}
+
+#[test]
 fn cli_spawn_omits_spawned_by_when_the_task_has_no_parent_session() {
     use crate::runners::rpc::spawn::build_rpc_spawn_for_engine;
     let dir = tempfile::tempdir().expect("scratch");

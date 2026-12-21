@@ -503,6 +503,18 @@ impl TaskDagEngine {
         manager.set_outstanding_stop_source(Arc::new(move |record: &DagRunRecordV1| {
             senpi_task::dag::node_control_context::outstanding_stop_of(&stop_tasks, record)
         }));
+        let list_stop_tasks = engine.manager.clone();
+        manager.set_list_outstanding_stop_source(Arc::new(
+            move |summary: &senpi_task::dag::manager::DagRunSummary,
+                  active_nodes: &[senpi_task::dag::node_control_context::DagActiveNode]| {
+                senpi_task::dag::node_control_context::outstanding_stop_from_active_nodes(
+                    &list_stop_tasks,
+                    &summary.run_id,
+                    summary.status,
+                    active_nodes,
+                )
+            },
+        ));
         let held = schedulers.clone();
         let stopped = stopped_admissions.clone();
         let stop_schedulers = schedulers.clone();

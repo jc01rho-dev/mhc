@@ -71,7 +71,7 @@ pub trait OutcomeTrackerPorts: Send + Sync {
         None
     }
     /// Called once per tracked outcome after it was applied or ignored.
-    fn outcome_processed(&self);
+    fn outcome_processed(&self, task_id: &str, epoch: i64, generation: u64);
 }
 
 pub fn owns_outcome(
@@ -151,7 +151,7 @@ pub fn track_outcome(
                 outcome,
             );
         }
-        ports.outcome_processed();
+        ports.outcome_processed(&task_id, epoch, generation);
         #[cfg(test)]
         test_barrier::note_consume(Arc::as_ptr(&handle) as *const () as usize);
     });
@@ -179,7 +179,7 @@ pub fn track_exact_outcome(
                 outcome,
             );
         }
-        ports.outcome_processed();
+        ports.outcome_processed(&task_id, epoch, generation);
     });
 }
 

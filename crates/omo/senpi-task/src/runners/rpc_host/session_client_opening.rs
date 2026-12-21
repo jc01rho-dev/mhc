@@ -15,7 +15,7 @@ use crate::host::HostError;
 use crate::runners::child_ancestry::rpc_child_ancestry;
 use crate::runners::engine_spawned_by::{
     PROVIDER_REFUSAL_MIN_ENGINE_VERSION, engine_accepts_spawned_by,
-    engine_refuses_provider_requests_at, is_senpi_engine_version,
+    engine_refuses_provider_requests_at,
 };
 use crate::runners::types::RpcRunnerSpec;
 
@@ -29,19 +29,19 @@ pub fn released_while_dialing() -> HostError {
     host_session_detached_error("open_session")
 }
 
-/// Adds the child's ancestry to an `open_session` request. No capability names `spawnedBy`, so the
-/// host's engine version decides; an unproven host opens the child without ancestry (logged).
+/// Adds ancestry when the host proves support by version or its native capability.
 /// Returns whether the field was sent.
 pub fn with_spawned_by(
     request: &mut Value,
     spec: &RpcRunnerSpec,
     host_engine_version: Option<&str>,
+    native_provider_refusal: bool,
     socket: &str,
 ) -> bool {
     let Some(spawned_by) = rpc_child_ancestry(spec) else {
         return false;
     };
-    if !engine_accepts_spawned_by(host_engine_version) {
+    if !native_provider_refusal && !engine_accepts_spawned_by(host_engine_version) {
         utils::logger::log(
             "senpi-task host engine does not accept spawnedBy; opening the child without ancestry",
             Some(&serde_json::json!({"socket": socket, "engineVersion": host_engine_version})),
@@ -52,14 +52,13 @@ pub fn with_spawned_by(
     true
 }
 
-/// Refusal for an open that demands ancestry (task.allowedProviders) the host cannot record or
-/// whose engine predates the provider refusal release (omo#10378, #16617). `None` when the open
-/// may proceed. mhc's own release version is not a senpi CalVer string, so version gates apply
-/// only to a readable senpi host engine.
+/// Refuses an ancestry-demanding open unless the host proves it records ancestry and enforces
+/// provider refusals, either by engine version or by its native capability (omo#10378, #16617).
 pub fn require_spawned_by_refusal(
     spec: &RpcRunnerSpec,
     host_engine_version: Option<&str>,
     spawned_by_sent: bool,
+    native_provider_refusal: bool,
 ) -> Option<String> {
     if !spec.require_ancestry {
         return None;
@@ -69,19 +68,16 @@ pub fn require_spawned_by_refusal(
             "task.allowedProviders is set and the child has no parent session whose ancestry the host could record".to_string(),
         );
     }
-    if !spawned_by_sent && is_senpi_engine_version(host_engine_version) {
+    if !spawned_by_sent {
         return Some(format!(
             "task.allowedProviders is set and this host's engine ({}) does not accept spawnedBy, so the child's provider gate could not tell it is a delegated task",
             host_engine_version.unwrap_or("unknown")
         ));
     }
-    if spawned_by_sent
-        && let Some(version) = host_engine_version
-        && is_senpi_engine_version(Some(version))
-        && !engine_refuses_provider_requests_at(Some(version))
-    {
+    if !native_provider_refusal && !engine_refuses_provider_requests_at(host_engine_version) {
         return Some(format!(
-            "task.allowedProviders is set and this host's engine ({version}) predates senpi {PROVIDER_REFUSAL_MIN_ENGINE_VERSION}, so the child could not refuse a provider request outside the list"
+            "task.allowedProviders is set and this host's engine ({}) cannot prove support for senpi {PROVIDER_REFUSAL_MIN_ENGINE_VERSION}, so the child could not refuse a provider request outside the list",
+            host_engine_version.unwrap_or("unknown")
         ));
     }
     None
@@ -147,6 +143,7 @@ mod tests {
             &mut accepted,
             &spec,
             Some("2026.10.25-2"),
+            false,
             "sock"
         ));
         assert_eq!(
@@ -155,7 +152,13 @@ mod tests {
         );
         for version in [Some("2026.10.24-3"), Some("dev-build"), None] {
             let mut dropped = json!({"sessionPath": "p", "cwd": "/w"});
-            assert!(!with_spawned_by(&mut dropped, &spec, version, "sock"));
+            assert!(!with_spawned_by(
+                &mut dropped,
+                &spec,
+                version,
+                false,
+                "sock"
+            ));
             assert!(dropped.get("spawnedBy").is_none());
         }
         let orphan = RpcRunnerSpec::default();
@@ -164,6 +167,7 @@ mod tests {
             &mut none,
             &orphan,
             Some("2026.10.25-2"),
+            false,
             "sock"
         ));
     }
@@ -179,41 +183,36 @@ mod tests {
             ..RpcRunnerSpec::default()
         };
         assert_eq!(
-            require_spawned_by_refusal(&spec, Some("2026.12.16-9"), true),
+            require_spawned_by_refusal(&spec, Some("2026.12.16-9"), true, false),
             None
         );
-        assert!(
-            require_spawned_by_refusal(&spec, Some("2026.12.16-8"), true)
-                .expect("old host")
-                .contains("predates senpi")
-        );
-        assert!(
-            require_spawned_by_refusal(&spec, Some("2026.10.24-3"), false)
-                .expect("no spawnedBy")
-                .contains("does not accept spawnedBy")
-        );
-        assert_eq!(
-            require_spawned_by_refusal(&spec, Some("2026.11.12.1"), true),
-            None,
-            "mhc release strings are not senpi CalVer and skip the version gate"
-        );
-        assert_eq!(
-            require_spawned_by_refusal(&spec, Some("2026.12.17-omomeow2"), true),
-            None,
-            "mhc tagged release strings are not senpi CalVer and skip the version gate"
-        );
+        assert!(require_spawned_by_refusal(&spec, Some("2026.12.16-8"), true, false).is_some());
+        assert!(require_spawned_by_refusal(&spec, Some("2026.10.24-3"), false, false).is_some());
+        assert!(require_spawned_by_refusal(&spec, Some("2026.12.16-9"), false, false).is_some());
+        for version in [None, Some("dev-build"), Some("2026.12.17-omomeow2")] {
+            assert!(require_spawned_by_refusal(&spec, version, false, false).is_some());
+            assert!(require_spawned_by_refusal(&spec, version, true, false).is_some());
+            let mut request = json!({});
+            assert!(with_spawned_by(&mut request, &spec, version, true, "sock"));
+            assert_eq!(
+                request["spawnedBy"],
+                json!({"parentSessionId":"parent","rootSessionId":"root","taskId":"worker-task"})
+            );
+            assert_eq!(require_spawned_by_refusal(&spec, version, true, true), None);
+        }
         let orphanned = RpcRunnerSpec {
             parent_session_id: None,
             root_session_id: None,
             ..spec
         };
         assert!(
-            require_spawned_by_refusal(&orphanned, Some("2026.12.16-9"), true)
-                .expect("no ancestry")
-                .contains("no parent session")
+            require_spawned_by_refusal(&orphanned, Some("2026.12.16-9"), true, false).is_some()
         );
         let mut relaxed = orphanned;
         relaxed.require_ancestry = false;
-        assert_eq!(require_spawned_by_refusal(&relaxed, None, false), None);
+        assert_eq!(
+            require_spawned_by_refusal(&relaxed, None, false, false),
+            None
+        );
     }
 }
