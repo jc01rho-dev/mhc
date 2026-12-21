@@ -1,11 +1,20 @@
 //! Port of senpi `packages/coding-agent/src/core/retry-fallback/limit-reset.ts`.
 
+use std::sync::LazyLock;
+
 use maho_ai::types::{AssistantMessage, ProviderDiagnosticCategory};
 use maho_ai::utils::retry_hint::{
     RetryHintInput, extract_429_retry_after_ms, parse_retry_after_ms_marker,
 };
 
 use crate::credential_pool::reset_time::usage_limit_reset_ms;
+
+static STATUS_LEAD: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)^(?:error:\s*)?(?:http(?:/\d(?:\.\d)?)?\s+)?([45]\d{2})(?:\s*(?:[:<{(]|$)|\s+status code\b|\s+(?:bad request|unauthorized|forbidden|not found|request timeout|too many requests|internal server error|bad gateway|service unavailable|gateway timeout|overloaded)\b)",
+    )
+    .ok()
+});
 
 /// The wall-clock moment (epoch ms) a failed request's limit lifts, when the failure names one:
 /// the adapter's structured quota/rate-limit reset first, then usage-limit reset prose or fields,
@@ -30,6 +39,22 @@ pub fn limit_reset_at(message: &AssistantMessage, wall_now: i64) -> Option<i64> 
         return None;
     }
     let text = message.error_message.as_deref().unwrap_or("");
+    let hint = RetryHintInput {
+        status: None,
+        headers: None,
+        body_text: text,
+    };
+    if diagnostic.is_none()
+        && STATUS_LEAD
+            .as_ref()
+            .and_then(|pattern| pattern.captures(text))
+            .and_then(|captures| captures.get(1))
+            .is_some_and(|status| status.as_str() != "429")
+        && super::usage_limit::usage_limit_scope_text(Some(text)).is_none()
+        && extract_429_retry_after_ms(&hint, Some(wall_now)).is_none()
+    {
+        return None;
+    }
     let status = diagnostic
         .and_then(|diagnostic| diagnostic.http_status)
         .or_else(|| is_limit_diagnostic.then_some(429));
@@ -103,6 +128,18 @@ mod tests {
 
         let plain_outage = error_message("503 Service unavailable, try again in 30s", None);
         assert_eq!(limit_reset_at(&plain_outage, 10_000), None);
+
+        let server_error = error_message("500 Internal server error, retry in 30s", None);
+        assert_eq!(limit_reset_at(&server_error, 10_000), None);
+
+        for text in [
+            "503: Service unavailable, try again in 30s",
+            "Error: 503 Service unavailable, retry in 30s",
+            "HTTP 503: unavailable (retry-after-ms: 30000)",
+            "408 Request timeout, try again in 30s",
+        ] {
+            assert_eq!(limit_reset_at(&error_message(text, None), 10_000), None);
+        }
     }
 
     #[test]
@@ -122,6 +159,9 @@ mod tests {
 
         let rate_prose = error_message("429 rate limit exceeded, try again in 30s", None);
         assert_eq!(limit_reset_at(&rate_prose, 10_000), Some(40_000));
+
+        let gateway_limit = error_message("503: rate limit exceeded, try again in 30s", None);
+        assert_eq!(limit_reset_at(&gateway_limit, 10_000), Some(40_000));
 
         let diag_prose = error_message(
             "Try again in 15s",
