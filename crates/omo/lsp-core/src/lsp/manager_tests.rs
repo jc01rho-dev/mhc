@@ -73,7 +73,6 @@ impl ManagedLspClient for FakeLspClient {
                 items: vec![],
                 unconfirmed: None,
                 transient_error: None,
-                unconfirmed: None,
             })
         })
     }

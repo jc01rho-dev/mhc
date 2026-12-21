@@ -110,7 +110,6 @@ impl ManagedLspClient for FakeClient {
                 items,
                 unconfirmed: None,
                 transient_error: None,
-                unconfirmed: None,
             })
         })
     }

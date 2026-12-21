@@ -77,7 +77,6 @@ impl ManagedLspClient for RecordingClient {
                 items: vec![diagnostic(&format!("checked by {first}"))],
                 unconfirmed: None,
                 transient_error: None,
-                unconfirmed: None,
             })
         })
     }
