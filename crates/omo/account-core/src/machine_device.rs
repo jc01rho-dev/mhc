@@ -229,7 +229,7 @@ pub async fn refuse_second_machine_device(
                 .into());
             }
             MachineDeviceState::Absent => {
-                session.forget().await;
+                session.forget().await.map_err(MachineRefusal::Session)?;
                 return Ok(());
             }
             MachineDeviceState::Unknown { .. } => {}

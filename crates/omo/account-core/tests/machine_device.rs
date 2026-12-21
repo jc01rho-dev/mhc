@@ -10,7 +10,7 @@ use futures::FutureExt;
 use futures::executor::block_on;
 use futures::future::BoxFuture;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const STEPS: &str = "To start over, remove this computer's device on the Devices page if it is still listed, then run omo account forget, then sign in again. omo account forget ends this computer's local sign-in and has its device service forget the device, without signing the device out on the OmO service.";
 
@@ -41,10 +41,27 @@ fn stored() -> Credentials {
 }
 
 type Read = Box<dyn Fn() -> Result<Option<Credentials>, SessionError> + Send + Sync>;
+type Forget = Box<dyn Fn() -> Result<(), SessionError> + Send + Sync>;
 
 struct Session {
     read: Read,
+    forget_fn: Forget,
     forgotten: Arc<AtomicBool>,
+    forget_calls: Arc<AtomicUsize>,
+}
+
+impl Session {
+    fn with_forget(
+        mut self,
+        forget: impl Fn() -> Result<(), SessionError> + Send + Sync + 'static,
+    ) -> Self {
+        self.forget_fn = Box::new(forget);
+        self
+    }
+
+    fn forget_calls(&self) -> usize {
+        self.forget_calls.load(Ordering::SeqCst)
+    }
 }
 
 impl AccessSnapshot for Session {
@@ -56,9 +73,13 @@ impl AccessSnapshot for Session {
         async move { read() }.boxed()
     }
 
-    fn forget(&self) -> BoxFuture<'_, ()> {
-        self.forgotten.store(true, Ordering::SeqCst);
-        async {}.boxed()
+    fn forget(&self) -> BoxFuture<'_, Result<(), SessionError>> {
+        self.forget_calls.fetch_add(1, Ordering::SeqCst);
+        let outcome = (self.forget_fn)();
+        if outcome.is_ok() {
+            self.forgotten.store(true, Ordering::SeqCst);
+        }
+        async move { outcome }.boxed()
     }
 }
 
@@ -67,7 +88,9 @@ fn session(
 ) -> Session {
     Session {
         read: Box::new(read),
+        forget_fn: Box::new(|| Ok(())),
         forgotten: Arc::new(AtomicBool::new(false)),
+        forget_calls: Arc::new(AtomicUsize::new(0)),
     }
 }
 
@@ -404,7 +427,31 @@ fn start_over_with_no_device_service_holding_forgets_the_uncertain_item_and_proc
         MachineDeviceOptions { start_over: true },
     );
     assert!(result.is_ok());
+    assert_eq!(session.forget_calls(), 1);
     assert!(matches!(block_on(session.access_snapshot()), Ok(None)));
+}
+
+#[test]
+fn start_over_fails_closed_when_forget_returns_a_store_error() {
+    let session = ended("refresh_recovery_expired").with_forget(|| {
+        Err(SessionError::Store {
+            message: "keychain locked".to_string(),
+        })
+    });
+    let result = refuse_with(
+        &session,
+        Some(&service(MachineDeviceState::Absent)),
+        MachineDeviceOptions { start_over: true },
+    );
+    assert!(matches!(
+        result,
+        Err(MachineRefusal::Session(SessionError::Store { message })) if message == "keychain locked"
+    ));
+    assert_eq!(session.forget_calls(), 1);
+    assert!(matches!(
+        block_on(session.access_snapshot()),
+        Err(SessionError::Ended(ended)) if ended.code == "refresh_recovery_expired"
+    ));
 }
 
 #[test]
@@ -417,10 +464,51 @@ fn start_over_with_the_device_service_holding_refuses_and_forgets_nothing() {
     ));
     assert!(refusal.message.contains("OmO Desktop on Studio"));
     assert!(refusal.message.contains("so omo did not start over"));
+    assert_eq!(session.forget_calls(), 0);
     assert!(matches!(
         block_on(session.access_snapshot()),
         Err(SessionError::Ended(ended)) if ended.code == "refresh_recovery_expired"
     ));
+}
+
+#[test]
+fn start_over_with_unknown_device_service_refuses_and_forgets_nothing() {
+    let session = ended("refresh_recovery_expired");
+    let refusal = already(refuse_with(
+        &session,
+        Some(&service(MachineDeviceState::Unknown {
+            reason: "timed out".to_string(),
+            endpoint: None,
+        })),
+        MachineDeviceOptions { start_over: true },
+    ));
+    assert!(refusal.message.contains("did not answer"));
+    assert!(refusal.message.contains("timed out"));
+    assert_eq!(session.forget_calls(), 0);
+    assert!(matches!(
+        block_on(session.access_snapshot()),
+        Err(SessionError::Ended(ended)) if ended.code == "refresh_recovery_expired"
+    ));
+}
+
+#[test]
+fn start_over_with_unreadable_credential_refuses_and_forgets_nothing() {
+    let session = session(|| {
+        Err(SessionError::InvalidState {
+            message: "corrupt".to_string(),
+        })
+    });
+    let refusal = unreadable_refusal(refuse_with(
+        &session,
+        Some(&service(MachineDeviceState::Absent)),
+        MachineDeviceOptions { start_over: true },
+    ));
+    assert!(
+        refusal
+            .message
+            .contains("could not read this computer's stored OmO sign-in")
+    );
+    assert_eq!(session.forget_calls(), 0);
 }
 
 #[test]
@@ -432,6 +520,7 @@ fn a_usable_sign_in_is_never_started_over_it_refuses_as_already_signed_in() {
         MachineDeviceOptions { start_over: true },
     );
     assert!(matches!(result, Err(MachineRefusal::AlreadySignedIn(_))));
+    assert_eq!(session.forget_calls(), 0);
     let stored = block_on(session.access_snapshot())
         .expect("read")
         .expect("stored");
@@ -448,6 +537,7 @@ fn without_start_over_an_uncertain_item_still_refuses_with_the_terminal_steps() 
             "This computer's OmO sign-in has a refresh whose outcome is unknown. omo kept its credential and keys and did not register another device. {STEPS}"
         )
     );
+    assert_eq!(session.forget_calls(), 0);
     assert!(matches!(
         block_on(session.access_snapshot()),
         Err(SessionError::Ended(ended)) if ended.code == "refresh_recovery_expired"

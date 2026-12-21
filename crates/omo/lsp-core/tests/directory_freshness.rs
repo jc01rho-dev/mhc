@@ -1,4 +1,5 @@
-//! Translation of `tools/directory-freshness.integration.test.ts`.
+//! Translation of `tools/directory-freshness.integration.test.ts` plus single-file unconfirmed
+//! diagnostics regression coverage (#9271 / a01f0dad7e).
 
 use crate::support::controlled_clock::within;
 use crate::support::typescript_projects::TypescriptProjects;
@@ -16,20 +17,20 @@ use lsp_core::lsp::manager::LspManager;
 use lsp_core::lsp::manager::LspManagerOptions;
 use lsp_core::lsp::manager::ManagedLspClient;
 use lsp_core::lsp::manager::SharedClient;
-use lsp_core::lsp::manager::set_default_lsp_manager_for_tests;
 use lsp_core::lsp::types::ResolvedServer;
 use lsp_core::request_context::scope_request_context;
-use lsp_core::tools::execute_lsp_diagnostics;
+use lsp_core::tools::execute_lsp_diagnostics_with_manager;
 use pretty_assertions::assert_eq;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const FRESHNESS_TIMEOUT_MS: u64 = 300;
 
-/// Routes the directory tool back to the same warm client the fixture started, like upstream
-/// spies on `getLspManager().getClient`.
+/// Routes the diagnostics tool back to the same warm client the fixture started, without touching
+/// the process-wide default manager.
 struct WarmClient {
     client: Arc<LspClient>,
 }
@@ -64,14 +65,6 @@ impl ManagedLspClient for WarmClient {
     }
 }
 
-struct RestoreDefaultManager(Option<Arc<LspManager>>);
-
-impl Drop for RestoreDefaultManager {
-    fn drop(&mut self) {
-        let _ = set_default_lsp_manager_for_tests(self.0.take());
-    }
-}
-
 fn fixture_options() -> LspClientOptions {
     LspClientOptions {
         diagnostics_freshness_timeout_ms: Some(FRESHNESS_TIMEOUT_MS),
@@ -94,11 +87,87 @@ fn manager_for(client: &Arc<LspClient>) -> Arc<LspManager> {
     })
 }
 
-fn diagnostics_args(directory: &str) -> Map<String, Value> {
+fn diagnostics_args(target_path: &str) -> Map<String, Value> {
     Map::from_iter([
-        ("filePath".to_string(), json!(directory)),
+        ("filePath".to_string(), json!(target_path)),
         ("severity".to_string(), json!("all")),
     ])
+}
+
+struct WarmFixture {
+    _projects: TypescriptProjects,
+    workspace: PathBuf,
+    directory: PathBuf,
+    file: PathBuf,
+    file_path: String,
+    client: Arc<LspClient>,
+    manager: Arc<LspManager>,
+}
+
+async fn setup_warm_push_only_fixture(previous_messages: &[&str]) -> WarmFixture {
+    let mut projects = TypescriptProjects::new("lsp-directory-freshness-");
+    let workspace = projects.make_project();
+    let directory = workspace.join("src");
+    std::fs::create_dir(&directory).expect("create src");
+    let file = directory.join("edited.ts");
+    std::fs::write(&file, "const before = 1\n").expect("write edited.ts");
+    let scenario = json!({
+        "publishDiagnostics": [{
+            "trigger": "didOpen", "version": 1,
+            "diagnostics": previous_messages.iter().map(|message| json!({
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 1 },
+                },
+                "message": message,
+            })).collect::<Vec<_>>(),
+        }],
+    });
+    let scenario_path = workspace.join("scenario.json");
+    std::fs::write(&scenario_path, scenario.to_string()).expect("write scenario");
+    let events = workspace.join("events.jsonl");
+    std::fs::write(&events, "").expect("write events");
+    let server = ResolvedServer {
+        id: "directory-freshness-fixture".to_string(),
+        command: vec![
+            env!("CARGO_BIN_EXE_lsp_core_workspace_edit_fixture").to_string(),
+            path_string(&scenario_path),
+            path_string(&events),
+        ],
+        extensions: vec![".ts".to_string()],
+        priority: 0.0,
+        env: None,
+        initialization: None,
+    };
+    let client = Arc::new(LspClient::new(
+        path_string(&workspace),
+        server,
+        fixture_options(),
+    ));
+    client.start().expect("start fixture");
+    client.initialize().await.expect("initialize fixture");
+    let file_path = path_string(&file);
+    let first = within(
+        client.diagnostics(&file_path, None),
+        "the initial didOpen publish never resolved",
+    )
+    .await
+    .expect("initial diagnostics");
+    assert_eq!(first.items.len(), previous_messages.len());
+    assert_eq!(first.unconfirmed, None);
+    assert_eq!(first.transient_error, None);
+
+    install_typescript(&workspace.join("node_modules"), 7);
+    let manager = manager_for(&client);
+    WarmFixture {
+        _projects: projects,
+        workspace,
+        directory,
+        file,
+        file_path,
+        client,
+        manager,
+    }
 }
 
 #[tokio::test]
@@ -106,73 +175,20 @@ async fn marks_a_directory_result_unconfirmed_after_an_edit_with_either_an_empty
  {
     for previous_messages in [Vec::<&str>::new(), vec!["earlier problem"]] {
         // given: a push-only server published for didOpen and goes silent after the edit
-        let mut projects = TypescriptProjects::new("lsp-directory-freshness-");
-        let workspace = projects.make_project();
-        let directory = workspace.join("src");
-        std::fs::create_dir(&directory).expect("create src");
-        let file = directory.join("edited.ts");
-        std::fs::write(&file, "const before = 1\n").expect("write edited.ts");
-        let scenario = json!({
-            "publishDiagnostics": [{
-                "trigger": "didOpen", "version": 1,
-                "diagnostics": previous_messages.iter().map(|message| json!({
-                    "range": {
-                        "start": { "line": 0, "character": 0 },
-                        "end": { "line": 0, "character": 1 },
-                    },
-                    "message": message,
-                })).collect::<Vec<_>>(),
-            }],
-        });
-        let scenario_path = workspace.join("scenario.json");
-        std::fs::write(&scenario_path, scenario.to_string()).expect("write scenario");
-        let events = workspace.join("events.jsonl");
-        std::fs::write(&events, "").expect("write events");
-        let server = ResolvedServer {
-            id: "directory-freshness-fixture".to_string(),
-            command: vec![
-                env!("CARGO_BIN_EXE_lsp_core_workspace_edit_fixture").to_string(),
-                path_string(&scenario_path),
-                path_string(&events),
-            ],
-            extensions: vec![".ts".to_string()],
-            priority: 0.0,
-            env: None,
-            initialization: None,
-        };
-        let client = Arc::new(LspClient::new(
-            path_string(&workspace),
-            server,
-            fixture_options(),
-        ));
-        client.start().expect("start fixture");
-        client.initialize().await.expect("initialize fixture");
-        let file_path = path_string(&file);
-        let first = within(
-            client.diagnostics(&file_path, None),
-            "the initial didOpen publish never resolved",
-        )
-        .await
-        .expect("initial diagnostics");
-        assert_eq!(first.items.len(), previous_messages.len());
-        assert_eq!(first.unconfirmed, None);
-        assert_eq!(first.transient_error, None);
-
-        // route the real directory tool back to the same warm client
-        install_typescript(&workspace.join("node_modules"), 7);
-        let manager = manager_for(&client);
-        let restore = RestoreDefaultManager(set_default_lsp_manager_for_tests(Some(Arc::clone(
-            &manager,
-        ))));
-        let directory_string = path_string(&directory);
+        let fixture = setup_warm_push_only_fixture(&previous_messages).await;
+        let directory_string = path_string(&fixture.directory);
         let args = diagnostics_args(&directory_string);
-        std::fs::write(&file, "const after = 2\n").expect("write edited.ts");
+        std::fs::write(&fixture.file, "const after = 2\n").expect("write edited.ts");
 
         // when
         let result = within(
             scope_request_context(
-                context_for(&workspace),
-                execute_lsp_diagnostics(&args, None),
+                context_for(&fixture.workspace),
+                execute_lsp_diagnostics_with_manager(
+                    &args,
+                    None,
+                    Some(Arc::clone(&fixture.manager)),
+                ),
             ),
             "the directory diagnostics never settled",
         )
@@ -185,7 +201,7 @@ async fn marks_a_directory_result_unconfirmed_after_an_edit_with_either_an_empty
             output.contains(&format!("Total diagnostics: {}", previous_messages.len())),
             "{output}"
         );
-        assert!(output.contains(&file_path), "{output}");
+        assert!(output.contains(&fixture.file_path), "{output}");
         assert!(output.contains("may not reflect"), "{output}");
         assert!(output.contains("Unconfirmed diagnostics:"), "{output}");
         if !previous_messages.is_empty() {
@@ -205,7 +221,7 @@ async fn marks_a_directory_result_unconfirmed_after_an_edit_with_either_an_empty
         assert_eq!(unconfirmed.len(), 1);
         assert_eq!(
             unconfirmed[0].get("file").and_then(Value::as_str),
-            Some(file_path.as_str())
+            Some(fixture.file_path.as_str())
         );
         assert_eq!(
             unconfirmed[0].get("kind").and_then(Value::as_str),
@@ -220,8 +236,58 @@ async fn marks_a_directory_result_unconfirmed_after_an_edit_with_either_an_empty
             unconfirmed[0]
         );
 
-        drop(restore);
-        manager.stop_all().await;
-        client.stop().await;
+        fixture.manager.stop_all().await;
+        fixture.client.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn marks_a_single_file_result_unconfirmed_after_an_edit_with_either_an_empty_or_a_previous_diagnostic_publish()
+ {
+    for previous_messages in [Vec::<&str>::new(), vec!["earlier problem"]] {
+        // given: a push-only server published for didOpen and goes silent after the edit
+        let fixture = setup_warm_push_only_fixture(&previous_messages).await;
+        let args = diagnostics_args(&fixture.file_path);
+        std::fs::write(&fixture.file, "const after = 2\n").expect("write edited.ts");
+
+        // when
+        let result = within(
+            scope_request_context(
+                context_for(&fixture.workspace),
+                execute_lsp_diagnostics_with_manager(
+                    &args,
+                    None,
+                    Some(Arc::clone(&fixture.manager)),
+                ),
+            ),
+            "the single-file diagnostics never settled",
+        )
+        .await
+        .expect("single-file diagnostics");
+
+        // then: both output text and details flag the result as unconfirmed (#9271)
+        let output = result.first_text();
+        assert!(output.contains("may not reflect"), "{output}");
+        if previous_messages.is_empty() {
+            assert!(output.contains("No diagnostics found"), "{output}");
+        } else {
+            assert!(output.contains("earlier problem"), "{output}");
+        }
+        let details = Value::Object(result.details.clone());
+        assert_eq!(details.get("mode").and_then(Value::as_str), Some("file"));
+        assert_eq!(
+            details.get("totalDiagnostics").and_then(Value::as_u64),
+            Some(u64::try_from(previous_messages.len()).expect("count fits u64"))
+        );
+        assert!(
+            details
+                .get("unconfirmed")
+                .and_then(Value::as_str)
+                .is_some_and(|message| message.contains("may not reflect")),
+            "{details}"
+        );
+
+        fixture.manager.stop_all().await;
+        fixture.client.stop().await;
     }
 }

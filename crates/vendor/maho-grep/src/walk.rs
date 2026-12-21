@@ -200,6 +200,9 @@ impl Identities {
     /// The identity file an open descriptor is, if any; `info` is its `fstat`. A candidate can become one after the
     /// walk (a hard link swapped in), so the descriptor that will be read is the one checked.
     pub(crate) fn of_open_file(&self, file: &fs::File, info: &fs::Metadata) -> io::Result<Option<&Path>> {
+        if !self.0.iter().any(|identity| identity.object.is_some()) {
+            return Ok(None);
+        }
         Ok(object_of(file, info)?.and_then(|object| self.named_by(&object)))
     }
 

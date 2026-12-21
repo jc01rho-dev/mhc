@@ -808,18 +808,6 @@ fn env_freshness_timeout_ms_for(raw: &str) -> Option<u64> {
         .filter(|value| (1..=2_147_483_647).contains(value))
 }
 
-/// Test hook: replaces the process-wide default manager and returns the previous one. Upstream
-/// tests spied on `getLspManager().getClient`; the fork injects a manager whose client factory
-/// routes acquisition to a scripted client.
-pub fn set_default_lsp_manager_for_tests(
-    manager: Option<Arc<LspManager>>,
-) -> Option<Arc<LspManager>> {
-    let mut slot = default_slot()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    std::mem::replace(&mut *slot, manager)
-}
-
 /// TS `disposeDefaultLspManager`.
 pub async fn dispose_default_lsp_manager() {
     let manager = default_slot()

@@ -88,6 +88,50 @@ async fn a_chord_stop_keeps_the_engine_session_open() {
 }
 
 #[tokio::test]
+async fn a_chord_stop_relatches_after_an_engine_restart() {
+    let fixture = desktop_fixture(None, HashMap::new());
+    let ctx = host_context(None);
+    run_computer_command("on", &fixture.handle, &ctx).await;
+    press_stop_chord(&fixture).await;
+    assert!(fixture.handle.stop_latched());
+
+    // The first engine exits while the stop chord is latched; host memory keeps the latch.
+    let exited = fixture
+        .service
+        .call("fake.exit", json!({}), CallOptions::default())
+        .await;
+    assert!(exited.is_err(), "expected engine exit error");
+    assert!(fixture.handle.stop_latched());
+
+    // The next live call spawns a fresh engine, arms the stop chord via `stopPath.start`
+    // (whose unsuspended reply would otherwise clobber the latch), and re-latches `stopPath.stop`.
+    let status = fixture
+        .handle
+        .stop_path_status()
+        .await
+        .expect("restarted status")
+        .expect("running");
+    assert!(status.suspended);
+    assert!(fixture.handle.stop_latched());
+    assert_eq!(fixture.log.children_count.load(Ordering::SeqCst), 2);
+    fixture.log.wait_for_method("stopPath.start", 2, WAIT).await;
+    fixture.log.wait_for_method("stopPath.stop", 1, WAIT).await;
+    let methods = methods_of(&fixture.log).await;
+    let second_start = methods
+        .iter()
+        .rposition(|m| m == "stopPath.start")
+        .expect("second stopPath.start");
+    let relatch_stop = methods
+        .iter()
+        .rposition(|m| m == "stopPath.stop")
+        .expect("relatch stopPath.stop");
+    assert!(
+        relatch_stop > second_start,
+        "expected stopPath.stop after the restarted engine's stopPath.start: {methods:?}"
+    );
+}
+
+#[tokio::test]
 async fn close_without_a_stop_ends_the_engine_session() {
     let fixture = desktop_fixture(None, HashMap::new());
     let ctx = host_context(None);

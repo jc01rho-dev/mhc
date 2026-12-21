@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use omo_computer_core::ax::{AxHandle, AxReader, NodeRead, RootRead, Slice, WindowKey, SLICE_MS};
+use omo_computer_core::ax::{
+    AxHandle, AxReader, NodeRead, RootRead, Slice, WindowKey, RETAINED_OBJECTS, SLICE_MS,
+};
 use omo_computer_core::backend::{BackendResult, Refusal};
 use omo_computer_core::error::EngineCode;
 
@@ -70,6 +72,9 @@ impl<S: UiaServer> WinUia<S> {
         let handle = AxHandle(self.next);
         self.next += 1;
         self.handles.insert(handle, Retained { element, hwnd });
+        while self.handles.len() > RETAINED_OBJECTS {
+            self.handles.pop_first();
+        }
         handle
     }
 }

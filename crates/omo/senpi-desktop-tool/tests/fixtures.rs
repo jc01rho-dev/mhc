@@ -117,6 +117,24 @@ impl SpawnLog {
             }
         })
     }
+
+    pub async fn wait_for_method(&self, method: &str, count: usize, timeout: std::time::Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let guard = self.requests.lock().await;
+                if guard.iter().filter(|r| r.method == method).count() >= count {
+                    return;
+                }
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {count}x {method}"));
+        }
+    }
 }
 
 pub struct TestToolSessionManager {

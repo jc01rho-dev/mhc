@@ -1,36 +1,96 @@
-//! Port of `packages/omo-computer-prelude/test/functions.test.ts`: the v3 eval helpers bound on
-//! the kernel `computer` global of `prelude.js` and `prelude.py`, run in Bun and Python
-//! subprocesses against a stand-in tool bridge.
+//! Port of `packages/omo-computer-prelude/test/functions.test.ts`: the standalone v3 eval
+//! helpers in `v3_functions.js` (`createComputerPrelude`) and `v3_computer.py` (`Computer`),
+//! plus v2 non-regression checks proving `ComputerPreludeAssets` keeps its window-snapshot handle.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use senpi_desktop_prelude::ComputerPreludeAssets;
+use senpi_desktop_prelude::{ComputerPreludeAssets, ComputerV3PreludeAssets};
 use serde_json::{json, Value};
 
-const JS_DRIVER: &str = r#"
+const V3_JS_DRIVER: &str = r#"
 const fs = require('fs');
 const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
 const calls = [];
+const createComputerPrelude = new Function(payload.prelude + '
+return createComputerPrelude;')();
+const tool = {
+  computer: async (data) => {
+    const wire = JSON.parse(JSON.stringify(data));
+    calls.push({ tool: "computer", args: wire });
+    if (payload.responder) {
+      const fn = new Function('data', payload.responder);
+      return fn(wire);
+    }
+    return wire;
+  },
+  computer_actions: async (data) => {
+    const wire = JSON.parse(JSON.stringify(data));
+    calls.push({ tool: "computer_actions", args: wire });
+    if (payload.responder) {
+      const fn = new Function('data', payload.responder);
+      return fn(wire);
+    }
+    return wire;
+  },
+};
+const computer = createComputerPrelude(tool);
+
+(async () => {
+  try {
+    const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+    const runner = new AsyncFunction('computer', payload.script);
+    const out = await runner(computer);
+    process.stdout.write(JSON.stringify({ calls, out: out === undefined ? null : out, error: null }));
+  } catch (err) {
+    process.stdout.write(JSON.stringify({ calls, out: null, error: (err && err.name ? err.name + ': ' : '') + (err && err.message ? err.message : String(err)) }));
+  }
+})();
+"#;
+
+const V3_PYTHON_DRIVER: &str = r#"
+import json, sys
+payload = json.load(sys.stdin)
+calls = []
+
+class _Bridge:
+    def _reply(self, data, name):
+        calls.append({"tool": name, "args": data})
+        if payload.get("responder"):
+            return json.loads(payload["responder"])
+        return data
+
+    def computer(self, data):
+        return self._reply(data, "computer")
+
+    def computer_actions(self, data):
+        return self._reply(data, "computer_actions")
+
+ns = {}
+exec(payload["prelude"], ns)
+ns["computer"] = ns["Computer"](_Bridge())
+error = None
+try:
+    exec(payload["script"], ns)
+except Exception as caught:
+    error = f"{type(caught).__name__}: {caught}"
+print(json.dumps({"calls": calls, "out": ns.get("out"), "error": error}))
+"#;
+
+const V2_JS_DRIVER: &str = r#"
+const fs = require('fs');
+const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
+const calls = [];
+const WINDOW = { id: "101", app: "Code", title: "main.ts", pid: 42, bounds: { x: 0, y: 0, width: 800, height: 600 }, focused: true };
 const kernelGlobal = {
   tool: {
     computer: async (args) => {
       const wire = JSON.parse(JSON.stringify(args));
-      calls.push({ tool: "computer", args: wire });
-      if (payload.responder) {
-        const fn = new Function('args', payload.responder);
-        return fn(wire);
+      calls.push(wire);
+      if (wire.chain && wire.chain.length === 1 && wire.chain[0].method === "window") {
+        return { text: "", details: { value: WINDOW } };
       }
-      return { text: "", details: { value: wire } };
-    },
-    computer_actions: async (args) => {
-      const wire = JSON.parse(JSON.stringify(args));
-      calls.push({ tool: "computer_actions", args: wire });
-      if (payload.responder) {
-        const fn = new Function('args', payload.responder);
-        return fn(wire);
-      }
-      return { text: "", details: { value: wire } };
+      return { text: "", details: { value: null } };
     },
   },
   display: () => {},
@@ -49,23 +109,19 @@ new Function('globalThis', payload.prelude)(kernelGlobal);
 })();
 "#;
 
-const PYTHON_DRIVER: &str = r#"
+const V2_PYTHON_DRIVER: &str = r#"
 import json, sys
 payload = json.load(sys.stdin)
 calls = []
+WINDOW = {"id": "101", "app": "Code", "title": "main.ts", "pid": 42, "bounds": {"x": 0, "y": 0, "width": 800, "height": 600}, "focused": True}
 
 class _Tool:
-    def _reply(self, args, name):
-        calls.append({"tool": name, "args": args})
-        if payload.get("responder"):
-            return json.loads(payload["responder"])
-        return {"text": "", "details": {"value": args}, "images": [], "hasError": False}
-
     def computer(self, **args):
-        return self._reply(args, "computer")
-
-    def computer_actions(self, **args):
-        return self._reply(args, "computer_actions")
+        calls.append(args)
+        chain = args.get("chain") or []
+        if len(chain) == 1 and chain[0]["method"] == "window":
+            return {"text": "", "details": {"value": WINDOW}, "images": [], "hasError": False}
+        return {"text": "", "details": {"value": None}, "images": [], "hasError": False}
 
 ns = {"tool": _Tool(), "display": lambda image: None}
 exec(payload["prelude"], ns)
@@ -85,21 +141,21 @@ fn js_command() -> String {
     }
 }
 
-fn run_js(script: &str, responder: Option<&str>) -> Value {
+fn run_js_driver(driver: &str, prelude: &str, script: &str, responder: Option<&str>) -> Value {
     let input = json!({
-        "prelude": ComputerPreludeAssets::javascript(),
+        "prelude": prelude,
         "script": script,
         "responder": responder,
     });
     let cmd = js_command();
     let mut child = Command::new(&cmd)
         .arg("-e")
-        .arg(JS_DRIVER)
+        .arg(driver)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap_or_else(|_| panic!("Failed to spawn {}", cmd));
+        .unwrap_or_else(|_| panic!("Failed to spawn {cmd}"));
     let input_bytes = serde_json::to_vec(&input).expect("input JSON");
     child
         .stdin
@@ -116,9 +172,9 @@ fn run_js(script: &str, responder: Option<&str>) -> Value {
     serde_json::from_slice(&output.stdout).expect("JS runner JSON")
 }
 
-fn run_python(script: &str, responder: Option<&str>) -> Value {
+fn run_python_driver(driver: &str, prelude: &str, script: &str, responder: Option<&str>) -> Value {
     let input = json!({
-        "prelude": ComputerPreludeAssets::python(),
+        "prelude": prelude,
         "script": script,
         "responder": responder,
     });
@@ -126,7 +182,7 @@ fn run_python(script: &str, responder: Option<&str>) -> Value {
     let mut child = Command::new(cmd)
         .arg("-B")
         .arg("-c")
-        .arg(PYTHON_DRIVER)
+        .arg(driver)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -150,15 +206,16 @@ fn run_python(script: &str, responder: Option<&str>) -> Value {
 
 #[test]
 fn js_window_helper_calls_the_eval_bridge_once_and_carries_its_receipt() {
-    let res = run_js(
+    let res = run_js_driver(
+        V3_JS_DRIVER,
+        ComputerV3PreludeAssets::javascript(),
         r#"
-        return await computer.window("101").type("`literal`");
+        const result = await computer.window("101").type("`literal`");
+        return { result, hasRun: "run" in computer };
         "#,
-        Some(
-            "return { text: '', details: { value: { value: null, toolCallId: 'k', auditIds: ['42'] } } };",
-        ),
+        Some("return { value: null, toolCallId: 'k', auditIds: ['42'] };"),
     );
-    assert!(res["error"].is_null(), "facade error: {}", res["error"]);
+    assert!(res["error"].is_null(), "v3 prelude error: {}", res["error"]);
     assert_eq!(
         res["calls"],
         json!([{
@@ -172,19 +229,22 @@ fn js_window_helper_calls_the_eval_bridge_once_and_carries_its_receipt() {
             },
         }])
     );
-    assert_eq!(res["out"]["auditIds"], json!(["42"]));
+    assert_eq!(res["out"]["result"]["auditIds"], json!(["42"]));
+    assert_eq!(res["out"]["hasRun"], json!(false));
 }
 
 #[test]
 fn js_batch_passes_its_target_and_ordered_actions_in_one_bridge_request() {
-    let res = run_js(
+    let res = run_js_driver(
+        V3_JS_DRIVER,
+        ComputerV3PreludeAssets::javascript(),
         r#"
         const actions = [{ action: "type", text: "hi" }, { action: "screenshot" }];
         return await computer.window("101").batch(actions);
         "#,
         None,
     );
-    assert!(res["error"].is_null(), "facade error: {}", res["error"]);
+    assert!(res["error"].is_null(), "v3 prelude error: {}", res["error"]);
     assert_eq!(
         res["out"],
         json!({
@@ -200,18 +260,28 @@ fn js_batch_passes_its_target_and_ordered_actions_in_one_bridge_request() {
 
 #[test]
 fn js_window_requires_a_non_empty_id() {
-    let res = run_js(r#"computer.window("");"#, None);
+    let res = run_js_driver(
+        V3_JS_DRIVER,
+        ComputerV3PreludeAssets::javascript(),
+        r#"computer.window("");"#,
+        None,
+    );
     let error = res["error"].as_str().expect("window error");
+    assert!(error.contains("TypeError"), "{error}");
     assert!(error.contains("Expected window ID"), "{error}");
     assert!(res["calls"].as_array().expect("calls").is_empty());
 }
 
 #[test]
-fn js_observe_batch_and_ax_helpers_bind_on_the_computer_global() {
-    let res = run_js(
+fn js_observe_batch_capabilities_displays_and_ax_helpers_match_v3_wire_shape() {
+    let res = run_js_driver(
+        V3_JS_DRIVER,
+        ComputerV3PreludeAssets::javascript(),
         r#"
         await computer.observe();
         await computer.window("101").observe();
+        await computer.capabilities();
+        await computer.displays();
         await computer.ax.node("e1");
         await computer.ax.children("e1");
         await computer.ax.drill("e1");
@@ -220,7 +290,7 @@ fn js_observe_batch_and_ax_helpers_bind_on_the_computer_global() {
         "#,
         None,
     );
-    assert!(res["error"].is_null(), "facade error: {}", res["error"]);
+    assert!(res["error"].is_null(), "v3 prelude error: {}", res["error"]);
     assert_eq!(
         res["calls"],
         json!([
@@ -237,6 +307,14 @@ fn js_observe_batch_and_ax_helpers_bind_on_the_computer_global() {
                         { "method": "observe", "args": [] },
                     ],
                 },
+            },
+            {
+                "tool": "computer",
+                "args": { "action": "call", "chain": [{ "method": "capabilities", "args": [] }] },
+            },
+            {
+                "tool": "computer",
+                "args": { "action": "call", "chain": [{ "method": "displays", "args": [] }] },
             },
             {
                 "tool": "computer",
@@ -265,17 +343,18 @@ fn js_observe_batch_and_ax_helpers_bind_on_the_computer_global() {
 #[test]
 fn py_window_helper_calls_the_eval_bridge_once_and_carries_its_receipt() {
     let responder = json!({
-        "text": "",
-        "details": { "value": { "value": null, "toolCallId": "k", "auditIds": ["42"] } },
-        "images": [],
-        "hasError": false,
+        "value": null,
+        "toolCallId": "k",
+        "auditIds": ["42"],
     })
     .to_string();
-    let res = run_python(
-        r#"out = computer.window("101").type("`literal`")"#,
+    let res = run_python_driver(
+        V3_PYTHON_DRIVER,
+        ComputerV3PreludeAssets::python(),
+        r#"out = {"result": computer.window("101").type("`literal`"), "has_run": hasattr(computer, "run")}"#,
         Some(responder.as_str()),
     );
-    assert!(res["error"].is_null(), "facade error: {}", res["error"]);
+    assert!(res["error"].is_null(), "v3 prelude error: {}", res["error"]);
     assert_eq!(
         res["calls"],
         json!([{
@@ -289,16 +368,19 @@ fn py_window_helper_calls_the_eval_bridge_once_and_carries_its_receipt() {
             },
         }])
     );
-    assert_eq!(res["out"]["auditIds"], json!(["42"]));
+    assert_eq!(res["out"]["result"]["auditIds"], json!(["42"]));
+    assert_eq!(res["out"]["has_run"], json!(false));
 }
 
 #[test]
 fn py_batch_passes_its_target_and_ordered_actions_in_one_bridge_request() {
-    let res = run_python(
+    let res = run_python_driver(
+        V3_PYTHON_DRIVER,
+        ComputerV3PreludeAssets::python(),
         r#"out = computer.window("101").batch([{"action": "type", "text": "hi"}, {"action": "screenshot"}])"#,
         None,
     );
-    assert!(res["error"].is_null(), "facade error: {}", res["error"]);
+    assert!(res["error"].is_null(), "v3 prelude error: {}", res["error"]);
     assert_eq!(
         res["out"],
         json!({
@@ -314,7 +396,9 @@ fn py_batch_passes_its_target_and_ordered_actions_in_one_bridge_request() {
 
 #[test]
 fn py_window_requires_a_non_empty_id() {
-    let res = run_python(
+    let res = run_python_driver(
+        V3_PYTHON_DRIVER,
+        ComputerV3PreludeAssets::python(),
         r#"
 try:
     computer.window("")
@@ -329,11 +413,15 @@ except TypeError:
 }
 
 #[test]
-fn py_observe_batch_and_ax_helpers_bind_on_the_computer_global() {
-    let res = run_python(
+fn py_observe_batch_capabilities_displays_and_ax_helpers_match_v3_wire_shape() {
+    let res = run_python_driver(
+        V3_PYTHON_DRIVER,
+        ComputerV3PreludeAssets::python(),
         r#"
 computer.observe()
 computer.window("101").observe()
+computer.capabilities()
+computer.displays()
 computer.ax.node("e1")
 computer.ax.children("e1")
 computer.ax.drill("e1")
@@ -341,7 +429,7 @@ computer.batch([{"action": "type", "text": "hi"}])
 "#,
         None,
     );
-    assert!(res["error"].is_null(), "facade error: {}", res["error"]);
+    assert!(res["error"].is_null(), "v3 prelude error: {}", res["error"]);
     assert_eq!(
         res["calls"],
         json!([
@@ -358,6 +446,14 @@ computer.batch([{"action": "type", "text": "hi"}])
                         { "method": "observe", "args": [] },
                     ],
                 },
+            },
+            {
+                "tool": "computer",
+                "args": { "action": "call", "chain": [{ "method": "capabilities" }] },
+            },
+            {
+                "tool": "computer",
+                "args": { "action": "call", "chain": [{ "method": "displays" }] },
             },
             {
                 "tool": "computer",
@@ -380,5 +476,82 @@ computer.batch([{"action": "type", "text": "hi"}])
                 },
             },
         ])
+    );
+}
+
+#[test]
+fn v2_js_and_python_window_id_still_resolve_snapshot_handles() {
+    let js = run_js_driver(
+        V2_JS_DRIVER,
+        ComputerPreludeAssets::javascript(),
+        r#"
+        const win = await computer.window("101");
+        await win.click(10, 20, { button: "right" });
+        return {
+          id: win.id,
+          app: win.app,
+          title: win.title,
+          hasRaise: typeof win.raise === "function",
+          hasFind: typeof win.find === "function",
+          hasAx: typeof win.ax === "function",
+          hasRef: typeof win.ref === "function",
+        };
+        "#,
+        None,
+    );
+    assert!(js["error"].is_null(), "v2 js error: {}", js["error"]);
+    assert_eq!(
+        js["out"],
+        json!({
+            "id": "101",
+            "app": "Code",
+            "title": "main.ts",
+            "hasRaise": true,
+            "hasFind": true,
+            "hasAx": true,
+            "hasRef": true,
+        })
+    );
+    assert_eq!(
+        js["calls"][1],
+        json!({
+            "action": "call",
+            "chain": [
+                { "method": "window", "args": ["101"] },
+                { "method": "click", "args": [10, 20, { "button": "right" }] },
+            ],
+        })
+    );
+
+    let py = run_python_driver(
+        V2_PYTHON_DRIVER,
+        ComputerPreludeAssets::python(),
+        r#"
+win = computer.window("101")
+win.click(10, 20, button="right")
+out = {
+    "id": win.id,
+    "app": win.app,
+    "title": win.title,
+    "has_raise": callable(getattr(win, "raise_", None)),
+    "has_find": callable(getattr(win, "find", None)),
+    "has_ax": callable(getattr(win, "ax", None)),
+    "has_ref": callable(getattr(win, "ref", None)),
+}
+"#,
+        None,
+    );
+    assert!(py["error"].is_null(), "v2 py error: {}", py["error"]);
+    assert_eq!(
+        py["out"],
+        json!({
+            "id": "101",
+            "app": "Code",
+            "title": "main.ts",
+            "has_raise": true,
+            "has_find": true,
+            "has_ax": true,
+            "has_ref": true,
+        })
     );
 }

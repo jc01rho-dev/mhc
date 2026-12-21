@@ -83,6 +83,9 @@ fn search_file(
     cancel.check(Checkpoint::BeforeRead)?;
     let file = open_candidate(&candidate.path)?;
     let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("candidate is no longer a regular file"));
+    }
     // The descriptor is what gets read, so it is what is checked: a candidate swapped for a hard link to an identity
     // after the walk is refused here, whatever its name (senpi#7528). The caller skips it with a warning.
     if let Some(identity) = identities.of_open_file(&file, &metadata)? {
@@ -90,9 +93,6 @@ fn search_file(
             io::ErrorKind::PermissionDenied,
             format!("IDENTITY_FILE_REFUSED {}", identity.display()),
         ));
-    }
-    if !metadata.is_file() {
-        return Err(io::Error::other("candidate is no longer a regular file"));
     }
     cancel.check(Checkpoint::Read)?;
     search_reader(candidate, options, regex, cancel, file)
