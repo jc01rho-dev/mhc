@@ -12653,6 +12653,28 @@ mod tests {
         (core, client_read, directory)
     }
 
+    #[tokio::test]
+    async fn handoff_join_waits_for_the_last_park_to_settle() {
+        use std::future::Future;
+        use std::sync::atomic::Ordering;
+        use std::task::Poll;
+
+        let (core, _, _directory) = test_core();
+        core.handoff_parks.store(1, Ordering::SeqCst);
+        let waiting = core.join_handoff_parks();
+        tokio::pin!(waiting);
+        std::future::poll_fn(|cx| match waiting.as_mut().poll(cx) {
+            Poll::Pending => Poll::Ready(()),
+            Poll::Ready(()) => panic!("join returned before the park settled"),
+        })
+        .await;
+        core.handoff_parks.store(0, Ordering::SeqCst);
+        core.handoff_parks_settled.notify_waiters();
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+            .await
+            .expect("join did not observe the settled park");
+    }
+
     // Review MEDIUM 3 (senpi#7380): an idle park whose record cannot be completed keeps the session resident (not
     // force-closed, not Closing); once its profile can supply the choices, the sweep evicts it and writes the record.
     #[tokio::test]

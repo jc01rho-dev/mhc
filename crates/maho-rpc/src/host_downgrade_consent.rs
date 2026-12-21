@@ -90,6 +90,38 @@ pub fn take_downgrade_consent(
     used
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn future_consent_is_not_consumed_and_fresh_consent_is_single_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let nonce = grant_downgrade_consent(dir.path()).unwrap();
+        let record: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(CONSENT_FILE)).unwrap()).unwrap();
+        let timestamp = chrono::DateTime::parse_from_rfc3339(record["at"].as_str().unwrap())
+            .unwrap()
+            .timestamp_millis();
+        let nonce = Value::String(nonce);
+        assert!(!take_downgrade_consent(
+            Some(dir.path()),
+            Some(&nonce),
+            timestamp - 1
+        ));
+        assert!(take_downgrade_consent(
+            Some(dir.path()),
+            Some(&nonce),
+            timestamp
+        ));
+        assert!(!take_downgrade_consent(
+            Some(dir.path()),
+            Some(&nonce),
+            timestamp
+        ));
+    }
+}
+
 fn age_of(at: Option<&Value>, now_ms: i64) -> Option<i64> {
     let at = chrono::DateTime::parse_from_rfc3339(at?.as_str()?).ok()?;
     Some(now_ms - at.timestamp_millis())

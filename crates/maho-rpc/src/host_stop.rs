@@ -582,6 +582,32 @@ pub fn stop_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forced_stop_all_does_not_probe_an_unresponsive_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let options = StopHostOptions {
+            socket: socket.to_string_lossy().into_owned(),
+            agent_dir: Some(dir.path().to_path_buf()),
+            force: true,
+            timeout_ms: Some(10_000),
+            ..Default::default()
+        };
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_secs(2), stop_all_hosts(options))
+                .await
+                .expect("forced stop must not wait for a socket reply")
+                .unwrap();
+        assert!(matches!(outcome, StopAllHostsOutcome::StoppedAll(_)));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
     #[tokio::test]
     async fn a_bound_stop_cannot_be_combined_with_drain() {
         let error = stop_host_with(StopHostOptions {

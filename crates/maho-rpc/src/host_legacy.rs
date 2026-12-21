@@ -234,14 +234,11 @@ async fn ask_to_drain(
             )));
         }
     };
-    match admission.drain(LEGACY_PROBE_TIMEOUT_MS).await {
-        AdmittedDrainOutcome::Unconfirmed => {
-            return Ok(Some(format!(
-                "pid {} ({}) did not confirm the drain; it keeps serving",
-                host.record.pid, host.socket
-            )));
-        }
-        _ => {}
+    if admission.drain(LEGACY_PROBE_TIMEOUT_MS).await == AdmittedDrainOutcome::Unconfirmed {
+        return Ok(Some(format!(
+            "pid {} ({}) did not confirm the drain; it keeps serving",
+            host.record.pid, host.socket
+        )));
     }
     admission.close();
     Ok(None)

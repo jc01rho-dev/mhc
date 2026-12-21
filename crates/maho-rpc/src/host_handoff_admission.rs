@@ -243,9 +243,7 @@ impl HostHandoffAdmissions {
                 .as_ref()
                 .filter(|grant| presented == Some(grant.id.as_str()) && !expired)
                 .cloned();
-            if live.is_some() {
-                grants.remove(connection);
-            } else if expired {
+            if live.is_some() || expired {
                 grants.remove(connection);
             }
             live
@@ -363,6 +361,79 @@ pub fn handoff_unsupported_answer(record: &Map<String, Value>) -> Value {
         record,
         json!({"refused": "handoff_unsupported", "detail": "this host cannot drain into a successor"}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn a_grant_cannot_be_reused_while_the_first_drain_checks_its_successor() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let admissions = Arc::new(HostHandoffAdmissions::new(HandoffAdmissionHooks {
+            engine: engine_identity_of("test", [0.0; 5]),
+            drain: Box::new(|_| {}),
+            log: Box::new(|_| {}),
+            consent: Box::new(|_| false),
+            public_owner: Box::new({
+                let entered = entered.clone();
+                let release = release.clone();
+                move || {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    Box::pin(async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Some((
+                            PublicSocketOwner {
+                                instance_id: None,
+                                engine: None,
+                            },
+                            true,
+                        ))
+                    })
+                }
+            }),
+            session_count: Box::new(|| Box::pin(async { 0 })),
+            now: Some(Box::new(|| 0)),
+        }));
+        admissions.grants().insert(
+            "peer".into(),
+            AdmittedDrain {
+                id: "grant".into(),
+                expires_at: 1,
+                engine: None,
+            },
+        );
+        let record = json!({"type": DRAIN_FOR_HANDOFF_COMMAND, "admission_id": "grant"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let first = tokio::spawn({
+            let admissions = admissions.clone();
+            let record = record.clone();
+            async move { admissions.drain(&record, "peer").await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("first drain did not reach successor check");
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            admissions.drain(&record, "peer"),
+        )
+        .await
+        .expect("second drain must be refused without waiting for the successor");
+        assert!(second.admitted.is_none());
+        assert_eq!(second.answer["data"]["refused"], "unknown_admission");
+        release.notify_one();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), first)
+            .await
+            .expect("first drain did not finish")
+            .unwrap();
+        assert!(first.admitted.is_some());
+    }
 }
 
 fn same_engine(a: &EngineBuildIdentity, b: &EngineBuildIdentity) -> bool {
