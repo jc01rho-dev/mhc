@@ -1350,14 +1350,11 @@ mod tests {
 
     #[tokio::test]
     async fn extension_stream_simple_receives_tool_choice_and_reasoning_from_extra() {
-        let seen: Arc<
-            std::sync::Mutex<
-                Option<(
-                    Option<maho_ai::types::ToolChoice>,
-                    Option<maho_ai::types::ThinkingLevel>,
-                )>,
-            >,
-        > = Arc::new(std::sync::Mutex::new(None));
+        type ObservedSimpleOptions = (
+            Option<maho_ai::types::ToolChoice>,
+            Option<maho_ai::types::ThinkingLevel>,
+        );
+        let seen = Arc::new(std::sync::Mutex::new(None::<ObservedSimpleOptions>));
         let recorded = Arc::clone(&seen);
         let extension = ProviderConfigInput {
             config: ModelsJsonProvider {
