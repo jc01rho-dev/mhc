@@ -475,7 +475,7 @@ mod tests {
                     expanded: true,
                     theme: theme.clone(),
                 };
-                Some(component.render(120).join("\n"))
+                Some(maho_ext_api::Component::render(&mut component, 120).join("\n"))
             })
             .collect();
         assert_eq!(notices.len(), 1);

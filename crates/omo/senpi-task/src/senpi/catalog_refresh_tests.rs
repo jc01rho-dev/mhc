@@ -33,7 +33,7 @@ impl FakeCatalog {
         self.calls.lock().unwrap().len()
     }
     fn first_call(&self) -> CatalogRefreshOptions {
-        self.calls.lock().unwrap()[0].clone()
+        self.calls.lock().unwrap()[0]
     }
 }
 

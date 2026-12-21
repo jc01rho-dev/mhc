@@ -49,18 +49,24 @@ pub enum PreflightResult {
 pub struct ModelPreflight {
     cache: BTreeMap<String, (i64, BTreeSet<String>)>,
 }
+/// What one child model probe reads: the launcher, the child env, the config files that bound
+/// the cache and the clock/deadline it runs under.
+pub struct Probe<'a> {
+    pub launch: &'a Launcher,
+    pub env: &'a BTreeMap<String, String>,
+    pub sources: &'a [ConfigSource],
+    pub now: i64,
+    pub timeout_ms: u64,
+}
 impl ModelPreflight {
     async fn visible_models(
         &mut self,
-        launch: &Launcher,
-        env: &BTreeMap<String, String>,
-        sources: &[ConfigSource],
-        now: i64,
-        timeout_ms: u64,
+        probe: &Probe<'_>,
         extensions: bool,
         bypass_cache: bool,
     ) -> Result<BTreeSet<String>, String> {
-        let mtimes: Vec<_> = sources
+        let mtimes: Vec<_> = probe
+            .sources
             .iter()
             .filter(|s| s.exists)
             .map(|s| {
@@ -72,43 +78,35 @@ impl ModelPreflight {
             .collect();
         let key = format!(
             "{extensions}:{:?}:{:?}:{mtimes:?}",
-            launch.command, launch.prefix_args
+            probe.launch.command, probe.launch.prefix_args
         );
         if !bypass_cache
             && let Some((_, models)) = self
                 .cache
                 .get(&key)
-                .filter(|(at, _)| now.saturating_sub(*at) < CATALOG_CACHE_TTL_MS)
+                .filter(|(at, _)| probe.now.saturating_sub(*at) < CATALOG_CACHE_TTL_MS)
         {
             return Ok(models.clone());
         }
-        let visible = probe_child_models_mode(launch, env, timeout_ms, extensions).await?;
-        self.cache.insert(key, (now, visible.clone()));
+        let visible =
+            probe_child_models_mode(probe.launch, probe.env, probe.timeout_ms, extensions).await?;
+        self.cache.insert(key, (probe.now, visible.clone()));
         Ok(visible)
     }
     async fn visible_catalogs(
         &mut self,
         candidates: &[ReflectionModelCandidate],
-        launch: &Launcher,
-        env: &BTreeMap<String, String>,
-        sources: &[ConfigSource],
-        now: i64,
-        timeout_ms: u64,
+        probe: &Probe<'_>,
         bypass_cache: bool,
     ) -> Result<(BTreeSet<String>, BTreeSet<String>, Option<String>), String> {
-        let core = self
-            .visible_models(launch, env, sources, now, timeout_ms, false, bypass_cache)
-            .await?;
+        let core = self.visible_models(probe, false, bypass_cache).await?;
         if candidates
             .iter()
             .all(|candidate| core.contains(&candidate.model))
         {
             return Ok((core, BTreeSet::new(), None));
         }
-        let (extended, warning) = match self
-            .visible_models(launch, env, sources, now, timeout_ms, true, bypass_cache)
-            .await
-        {
+        let (extended, warning) = match self.visible_models(probe, true, bypass_cache).await {
             Ok(models) => (models, None),
             Err(error) => (
                 BTreeSet::new(),
@@ -128,8 +126,14 @@ impl ModelPreflight {
         now: i64,
         timeout_ms: u64,
     ) -> (PreflightResult, Option<String>) {
-        self.preflight_with_catalog(candidates, launch, env, sources, now, timeout_ms, None)
-            .await
+        let probe = Probe {
+            launch,
+            env,
+            sources,
+            now,
+            timeout_ms,
+        };
+        self.preflight_with_catalog(candidates, &probe, None).await
     }
     /// Confirm a candidate both child catalogs omit against one parent catalog refresh before
     /// leaving it rejected (omo #16732): an extension persists its refreshed catalog where the
@@ -137,16 +141,12 @@ impl ModelPreflight {
     pub async fn preflight_with_catalog(
         &mut self,
         candidates: &[ReflectionModelCandidate],
-        launch: &Launcher,
-        env: &BTreeMap<String, String>,
-        sources: &[ConfigSource],
-        now: i64,
-        timeout_ms: u64,
+        probe: &Probe<'_>,
         catalog: Option<&std::sync::Arc<dyn senpi_task::senpi::RefreshableModelCatalog>>,
     ) -> (PreflightResult, Option<String>) {
         let mut warnings: Vec<String> = Vec::new();
         let (mut core, mut extended, mut ext_warning) = match self
-            .visible_catalogs(candidates, launch, env, sources, now, timeout_ms, false)
+            .visible_catalogs(candidates, probe, false)
             .await
         {
             Ok(catalogs) => catalogs,
@@ -167,7 +167,7 @@ impl ModelPreflight {
         if missed && let Some(catalog) = catalog {
             let offline = ["OMO_OFFLINE", "SENPI_OFFLINE", "PI_OFFLINE"]
                 .iter()
-                .any(|name| env.contains_key(*name));
+                .any(|name| probe.env.contains_key(*name));
             let refresh_catalog = std::sync::Arc::clone(catalog);
             let options = senpi_task::host::CatalogRefreshOptions {
                 allow_network: !offline,
@@ -199,10 +199,7 @@ impl ModelPreflight {
                     ));
                 }
             }
-            match self
-                .visible_catalogs(candidates, launch, env, sources, now, timeout_ms, true)
-                .await
-            {
+            match self.visible_catalogs(candidates, probe, true).await {
                 Ok(refreshed) => {
                     core = refreshed.0;
                     extended = refreshed.1;
@@ -1055,11 +1052,13 @@ mod tests {
         let (result, warning) = ModelPreflight::default()
             .preflight_with_catalog(
                 &candidates(),
-                &launcher,
-                &env,
-                &sources,
-                0,
-                10_000,
+                &Probe {
+                    launch: &launcher,
+                    env: &env,
+                    sources: &sources,
+                    now: 0,
+                    timeout_ms: 10_000,
+                },
                 Some(&dyn_catalog),
             )
             .await;
@@ -1093,11 +1092,13 @@ mod tests {
         let (result, warning) = ModelPreflight::default()
             .preflight_with_catalog(
                 &candidates(),
-                &launcher,
-                &env,
-                &sources,
-                0,
-                10_000,
+                &Probe {
+                    launch: &launcher,
+                    env: &env,
+                    sources: &sources,
+                    now: 0,
+                    timeout_ms: 10_000,
+                },
                 Some(&dyn_catalog),
             )
             .await;

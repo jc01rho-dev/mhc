@@ -21,7 +21,7 @@ pub fn resolve_memory_model_after_refresh<F>(
     resolve: F,
     registry: &Arc<dyn SenpiModelRegistry>,
     env: Option<&BTreeMap<String, String>>,
-    warn: Option<&dyn Fn(&str, &str)>,
+    warn: senpi_task::senpi::CatalogRefreshWarn<'_>,
 ) -> Result<ReflectionModelResolution, HostError>
 where
     F: Fn() -> Result<ReflectionModelResolution, HostError> + Send + Sync,

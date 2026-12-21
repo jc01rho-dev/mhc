@@ -26,7 +26,7 @@ pub fn without_noop_segments(target: &str) -> String {
 /// for a raw path that cannot be canonicalized whole (e.g. a `..` after a missing segment).
 pub fn deepest_canonical_prefix(
     target: &Path,
-    canonicalize: impl Fn(&Path) -> Option<PathBuf>,
+    mut canonicalize: impl FnMut(&Path) -> Option<PathBuf>,
 ) -> Option<PathBuf> {
     let mut current = target;
     while let Some(prefix) = current.parent() {

@@ -544,6 +544,11 @@ fn assignment_value_end(value: &str, name_end: usize) -> Option<usize> {
                     }
                     _ => bare_value_len(rest),
                 }
+            } else if rest.starts_with("${") {
+                match rest.find('}') {
+                    Some(end) => end + 1 + bare_value_len(&rest[end + 1..]),
+                    None => bare_value_len(rest),
+                }
             } else {
                 bare_value_len(rest)
             };

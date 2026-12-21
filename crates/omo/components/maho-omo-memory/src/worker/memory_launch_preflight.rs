@@ -69,11 +69,13 @@ where
     let (preflight, warning) = cache
         .preflight_with_catalog(
             &candidates,
-            input.launch,
-            &env,
-            input.config_sources,
-            input.now_ms,
-            PREFLIGHT_TIMEOUT_MS,
+            &super::model_preflight::Probe {
+                launch: input.launch,
+                env: &env,
+                sources: input.config_sources,
+                now: input.now_ms,
+                timeout_ms: PREFLIGHT_TIMEOUT_MS,
+            },
             catalog,
         )
         .await;

@@ -274,7 +274,7 @@ mod tests {
     #[tokio::test]
     async fn run_manifest_carries_exact_clock_deadline_and_exit_port() {
         let mut harness = Ic8Harness::new("/bin/sh".into(), vec![]);
-        let run = harness.make_run("stubborn").await.unwrap();
+        let mut run = harness.make_run("stubborn").await.unwrap();
         let manifest: RunLaunchManifest =
             super::super::run_artifacts::read_run_json(&run.root.join("launch.json")).unwrap();
         assert_eq!(manifest.hard_deadline_at, 2000.0);

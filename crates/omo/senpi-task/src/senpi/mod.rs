@@ -9,8 +9,8 @@ mod thinking_level;
 
 pub use crate::host::{CatalogRefreshOptions, CatalogRefreshReport};
 pub use catalog_refresh::{
-    RefreshableModelCatalog, SenpiRegistryCatalog, recheck_after_catalog_refresh,
-    refreshable_model_catalog,
+    CatalogRefreshWarn, RefreshableModelCatalog, SenpiRegistryCatalog,
+    recheck_after_catalog_refresh, refreshable_model_catalog,
 };
 pub use model_decorators::{
     ModelDecorators, SENPI_SERVICE_TIERS, SENPI_THINKING_LEVELS, split_model_decorators,
