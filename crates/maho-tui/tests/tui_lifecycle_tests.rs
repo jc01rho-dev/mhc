@@ -393,6 +393,7 @@ fn take_program_status_from_keeps_the_report_without_rewriting_it() {
     );
 
     // The previous renderer gave its record away, so setting the same status there writes again.
+    previous_terminal.out.clear();
     previous.set_program_status(Some(&working), Some("omo"), &mut previous_terminal);
     assert_eq!(previous_terminal.out, working_sequence);
 }
