@@ -114,6 +114,7 @@ fn schedule_prompt(agent_dir: &Path, session_id: &str) {
             prompt: "check the deploy".to_owned(),
             due_at: 1_900_000_000_000,
             every_ms: None,
+            permissions: Default::default(),
         },
         1_800_000_000_000,
     )

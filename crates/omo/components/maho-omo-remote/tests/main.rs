@@ -6,5 +6,6 @@ mod display_escape;
 mod remote_command;
 #[cfg(unix)]
 mod tui_dial;
+mod usage_flag_parity;
 #[cfg(unix)]
 mod verbs_table;

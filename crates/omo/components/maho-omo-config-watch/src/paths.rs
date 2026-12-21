@@ -125,7 +125,7 @@ pub fn resolve_omo_config_watch_target_resolution_with(
         .into_iter()
         .filter_map(|p| PathBuf::from(p).parent().map(Path::to_owned)),
     );
-    let user = home.join(".omo");
+    let user = omo_home_from_env(home, std::env::var("OMO_HOME").ok().as_deref());
     let mut targets = Vec::new();
     if user.is_dir() {
         if resolve_file_system_type(&user) != Some(PLAN9_FILE_SYSTEM_TYPE) {
@@ -194,4 +194,23 @@ pub fn resolve_omo_config_watch_target_resolution_with(
             "reload_required"
         },
     }
+}
+
+fn omo_home_from_env(home: &std::path::Path, configured: Option<&str>) -> std::path::PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return home.join(".omo");
+    };
+    let absolute = std::path::absolute(std::path::Path::new(raw))
+        .unwrap_or_else(|_| std::path::PathBuf::from(raw));
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }

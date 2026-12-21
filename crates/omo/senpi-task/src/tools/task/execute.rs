@@ -83,6 +83,9 @@ impl TaskExecute<'_> {
             Ok(value) => value,
             Err(error) => return Ok(invalid_arguments(&error.message)),
         };
+        // `promote: false` (the eval `agent()` bridge): the caller blocks on the result anyway,
+        // so the foreground wait stays unbounded instead of promoting past the cache budget.
+        let promote = params.promote != Some(false);
 
         let items = match resolve_spawn_items(params) {
             Ok(items) => items,
@@ -135,6 +138,7 @@ impl TaskExecute<'_> {
                     on_update,
                     ctx,
                     options: self.options.clone(),
+                    promote,
                 },
             );
         }
@@ -219,6 +223,7 @@ impl TaskExecute<'_> {
             signal,
             ctx,
             run_in_background: run_in_background == Some(true),
+            promote,
             start_item: start_item_static,
             skill_summary_for: Some(skill_summary_static),
             options: self.options.clone(),

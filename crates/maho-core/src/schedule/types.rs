@@ -2,6 +2,60 @@
 use super::{Result, ScheduleError};
 use serde::{Deserialize, Serialize};
 
+/// senpi `DeliveryResult` failure: what went wrong delivering a scheduled prompt, and when a usage
+/// limit the delivered turn hit resets (epoch ms). A recurring job waits for that reset instead of
+/// firing into the same limit (senpi#8793).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryFailure {
+    pub error: String,
+    pub usage_limit_resets_at: Option<u64>,
+}
+
+impl DeliveryFailure {
+    pub fn new(error: impl Into<String>) -> Self {
+        Self {
+            error: error.into(),
+            usage_limit_resets_at: None,
+        }
+    }
+}
+
+impl std::fmt::Display for DeliveryFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.error)
+    }
+}
+
+impl From<String> for DeliveryFailure {
+    fn from(error: String) -> Self {
+        Self::new(error)
+    }
+}
+
+impl From<&str> for DeliveryFailure {
+    fn from(error: &str) -> Self {
+        Self::new(error)
+    }
+}
+
+impl From<ScheduleError> for DeliveryFailure {
+    fn from(error: ScheduleError) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
+impl From<std::io::Error> for DeliveryFailure {
+    fn from(error: std::io::Error) -> Self {
+        Self::new(ScheduleError::from(error).to_string())
+    }
+}
+
+impl From<serde_json::Error> for DeliveryFailure {
+    fn from(error: serde_json::Error) -> Self {
+        Self::new(ScheduleError::from(error).to_string())
+    }
+}
+
 pub const SCHEDULED_JOB_VERSION: u32 = 1;
 pub const MIN_EVERY_SECONDS: u64 = 60;
 pub const MAX_SCHEDULE_AHEAD_MS: u64 = 366 * 24 * 60 * 60 * 1000;
@@ -27,6 +81,44 @@ pub struct ScheduledJob {
     pub fire_count: u64,
     pub last_fired_at: Option<u64>,
     pub last_error: Option<String>,
+    /// The creating session's permission mode; absent in records written before it was kept.
+    #[serde(flatten)]
+    pub permissions: JobPermissions,
+}
+
+/// The permission mode of the session that created a job: its `--permission-preset` and
+/// `--permission` values and its `--exclude-tools` entries. A process started to deliver the job
+/// runs with the same mode, so a scheduled prompt never gets more than its creator had. Every
+/// field is optional on disk, so older records read as "no mode" and deliver as before.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct JobPermissions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_tools: Vec<String>,
+}
+
+impl JobPermissions {
+    /// The mhc arguments that apply this mode; none when nothing is set.
+    pub fn args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if !self.exclude_tools.is_empty() {
+            args.push("--exclude-tools".to_owned());
+            args.push(self.exclude_tools.join(","));
+        }
+        if let Some(preset) = &self.permission_preset {
+            args.push("--permission-preset".to_owned());
+            args.push(preset.clone());
+        }
+        if let Some(rules) = &self.permission {
+            args.push("--permission".to_owned());
+            args.push(rules.clone());
+        }
+        args
+    }
 }
 
 pub fn is_scheduled_job_id(id: &str) -> bool {

@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Clone, Debug, Default)]
 pub struct DesktopEngineLocatorOptions {
@@ -237,8 +237,11 @@ pub fn resolve_installed_engine(
             .or_else(|| env.get("USERPROFILE"))
             .cloned()
             .unwrap_or_else(|| "/tmp".to_string());
-        let cache_path = PathBuf::from(home)
-            .join(".omo")
+        let omo_home = omo_home_from_env(
+            std::path::Path::new(&home),
+            env.get("OMO_HOME").map(String::as_str),
+        );
+        let cache_path = omo_home
             .join("cache")
             .join("senpi-desktop-engine")
             .join(&host)
@@ -269,4 +272,23 @@ pub fn resolve_installed_engine(
     } else {
         InstalledEngine::NotInstalled(base)
     }
+}
+
+fn omo_home_from_env(home: &std::path::Path, configured: Option<&str>) -> std::path::PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return home.join(".omo");
+    };
+    let absolute = std::path::absolute(std::path::Path::new(raw))
+        .unwrap_or_else(|_| std::path::PathBuf::from(raw));
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }

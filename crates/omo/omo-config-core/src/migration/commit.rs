@@ -4,10 +4,10 @@ use serde_json::{Map, Value, json};
 
 use crate::internal::jsonc::parse_jsonc_safe;
 use crate::internal::plain_object::is_plain_object;
-use crate::internal::posix_path::{posix_dirname, posix_join, posix_resolve, to_posix_path};
+use crate::internal::posix_path::{posix_dirname, posix_resolve, to_posix_path};
 use crate::internal::validate::safe_parse;
 use crate::issue::PathSegment;
-use crate::loader::paths::resolve_home_dir;
+use crate::loader::paths::resolve_omo_home_dir;
 use crate::migration::diff_edits::{diff_edits, without_marker};
 use crate::migration::merge::{collect_migration_edits, merge_without_clobber};
 use crate::migration::predicate::has_migration_marker;
@@ -120,8 +120,7 @@ fn writer_input(
     target_path: &str,
     env: &MigrationEnvironment,
 ) -> Result<WriterInput, MigrationError> {
-    let home_dir = resolve_home_dir(env);
-    let user_directory = to_posix_path(&posix_join(&[&home_dir, ".omo"]));
+    let user_directory = to_posix_path(&resolve_omo_home_dir(env));
     let normalized_target = to_posix_path(target_path);
     let dir_name = posix_dirname(&normalized_target);
     let file_name = normalized_target.rsplit('/').next().unwrap_or("");

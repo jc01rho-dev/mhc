@@ -3886,6 +3886,8 @@ dependencies = [
  "ignore",
  "indexmap",
  "jiff",
+ "libc",
+ "libproc",
  "maho-agent",
  "maho-ai",
  "maho-ext-api",
@@ -5192,6 +5194,7 @@ dependencies = [
  "memchr",
  "rayon",
  "regex-syntax",
+ "same-file",
  "tempfile",
 ]
 
@@ -6267,8 +6270,10 @@ dependencies = [
 name = "maho-omo-ulw-loop"
 version = "0.0.0"
 dependencies = [
+ "filetime",
  "maho-ext-api",
  "maho-ext-host",
+ "maho-omo-config-core",
  "maho-omo-idle-injection",
  "maho-omo-start-work-continuation",
  "maho-test-support",
@@ -6918,6 +6923,7 @@ dependencies = [
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "tokio",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 

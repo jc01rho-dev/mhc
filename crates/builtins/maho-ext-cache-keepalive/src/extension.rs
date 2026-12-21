@@ -94,7 +94,7 @@ impl Default for CacheKeepalive {
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     let messages = maho_core::messages::convert_to_llm(
-                        &maho_core::messages::filter_context_excluded_messages(raw),
+                        maho_core::messages::filter_context_excluded_messages(raw),
                     )
                     .into_iter()
                     .map(|message| {
@@ -127,10 +127,10 @@ impl Default for CacheKeepalive {
                     options.cache_retention = model.cache_retention;
                     options.session_id = Some(ctx.session_manager.session_id().into());
                     let transform = prepared.transform_payload;
-                    options.request.async_on_payload = Some(Arc::new(move |payload, _, _| {
+                    options.request.async_on_payload = Some(Arc::new(move |payload, model, _| {
                         let transform = transform.clone();
                         Box::pin(async move {
-                            transform(payload)
+                            transform(payload, Some(model))
                                 .await
                                 .map(Some)
                                 .map_err(|error| error.to_string())

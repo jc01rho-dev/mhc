@@ -212,8 +212,31 @@ pub fn credential_id(api: &str) -> String {
     format!("{hash:016x}")
 }
 
+pub(crate) fn omo_home_dir(home: &Path) -> PathBuf {
+    omo_home_from_env(home, std::env::var("OMO_HOME").ok().as_deref())
+}
+
+fn omo_home_from_env(home: &std::path::Path, configured: Option<&str>) -> std::path::PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return home.join(".omo");
+    };
+    let absolute = std::path::absolute(std::path::Path::new(raw))
+        .unwrap_or_else(|_| std::path::PathBuf::from(raw));
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 pub fn signed_out_marker_path(home: &Path, credential: &str) -> PathBuf {
-    home.join(".omo")
+    omo_home_dir(home)
         .join("account-state")
         .join(format!("{credential}.signed-out.json"))
 }
@@ -297,7 +320,7 @@ pub struct FileAccountCredentialStore {
 
 impl FileAccountCredentialStore {
     pub fn new(home: &Path, api: &str) -> Self {
-        let dir = home.join(".omo").join("account-state");
+        let dir = omo_home_dir(home).join("account-state");
         let name = format!("omo-cli-{}.json", credential_id(api));
         Self {
             path: dir.join(name),

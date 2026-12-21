@@ -25,8 +25,9 @@ use crate::host_calls_child::{ChildHostCalls, HostCallTarget};
 use crate::host_calls_server::{ChannelSend, HostCallRefs};
 use crate::job_updates::{JobUpdates, JobUpdatesOptions};
 use crate::launch_env_names::{
-    ProcessEnv, TOOL_CHILD_LEDGER_ENV, TOOL_CHILD_REENTRY_ENV, TOOL_CHILD_REFS_ROOT_ENV,
-    process_env, remember_tool_child_reentry, scrub_process_env,
+    ProcessEnv, TOOL_CHILD_JOB_ENV, TOOL_CHILD_LEDGER_ENV, TOOL_CHILD_REENTRY_ENV,
+    TOOL_CHILD_REFS_ROOT_ENV, process_env, remember_tool_child_job, remember_tool_child_reentry,
+    scrub_process_env,
 };
 use crate::launch_gate::LaunchGate;
 use crate::orphan_sweep::sweep_ledger;
@@ -151,6 +152,7 @@ pub async fn run_tool_child(options: ToolChildEntryOptions) -> Result<(), Handle
     // Read once; from here no command this child starts may see them (the gated spawns pass their environment
     // explicitly).
     remember_tool_child_reentry(env.get(TOOL_CHILD_REENTRY_ENV).cloned());
+    remember_tool_child_job(env.get(TOOL_CHILD_JOB_ENV).cloned());
     if scrub {
         scrub_process_env();
     }

@@ -335,6 +335,24 @@ pub async fn latest_from_endpoint(
     endpoint_override: Option<&str>,
     target_override: Option<&str>,
 ) -> Result<Release, String> {
+    latest_from_endpoint_with_token(endpoint_override, target_override, None).await
+}
+
+/// GitHub token for the release lookup: `GH_TOKEN` first, then `GITHUB_TOKEN`; an empty value counts as unset.
+fn release_lookup_token(env: &std::collections::HashMap<String, String>) -> Option<String> {
+    ["GH_TOKEN", "GITHUB_TOKEN"]
+        .into_iter()
+        .find_map(|name| env.get(name).filter(|value| !value.is_empty()).cloned())
+}
+
+/// `token_override` replaces the environment token (tests inject it). Without one, `GH_TOKEN` then
+/// `GITHUB_TOKEN` authenticate the default GitHub endpoint only: a custom `MHC_UPDATE_RELEASE_URL`
+/// never receives the credential.
+pub async fn latest_from_endpoint_with_token(
+    endpoint_override: Option<&str>,
+    target_override: Option<&str>,
+    token_override: Option<&str>,
+) -> Result<Release, String> {
     let (endpoint, is_custom, is_loopback) = match endpoint_override
         .filter(|s| !s.trim().is_empty())
     {
@@ -381,10 +399,20 @@ pub async fn latest_from_endpoint(
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))?;
 
-    let mut response = client
+    let token = match token_override {
+        Some(token) => (!token.is_empty()).then(|| token.to_owned()),
+        None if !is_custom => release_lookup_token(&maho_core::config::current_env()),
+        None => None,
+    };
+
+    let mut request = client
         .get(&endpoint)
         .header("User-Agent", format!("mhc/{}", current_version()))
-        .header("Accept", "application/vnd.github+json, application/json")
+        .header("Accept", "application/vnd.github+json, application/json");
+    if let Some(token) = token.as_deref() {
+        request = request.bearer_auth(token);
+    }
+    let mut response = request
         .send()
         .await
         .map_err(|e| format!("release lookup request failed: {e}"))?;

@@ -33,6 +33,16 @@ pub fn attach_only_endpoint(
     }
 }
 
+/// Whether the host's own launch profile, as `get_protocol_info` reported it, runs without extension discovery (senpi
+/// `runsIsolated`, senpi#8586 / omo#8975). A host that reports no profile core counts as discovering.
+pub fn runs_isolated(protocol_info: &Value) -> bool {
+    protocol_info
+        .get("launch_profile")
+        .and_then(|profile| profile.get("core"))
+        .and_then(|core| core.get("no_extensions"))
+        == Some(&Value::Bool(true))
+}
+
 /// The rule the host stamps `host_socket` with: the directory canonicalised through its deepest
 /// EXISTING ancestor, the missing tail re-appended verbatim, then the socket's basename - so a shard
 /// whose `rpc/shards/` does not exist yet still compares equal across `/tmp` spellings.
@@ -211,5 +221,26 @@ mod tests {
             Some("/rpc/shards/p-1.sock"),
             false
         ));
+    }
+
+    // omo#8975: a nested child attaches only to a host whose own launch profile runs without extension discovery.
+    #[test]
+    fn a_host_runs_isolated_only_when_its_core_says_no_extensions() {
+        assert!(runs_isolated(&serde_json::json!({
+            "launch_profile": {"profile_id": "p", "core": {"extensions": [], "multi_session": true, "session_runtime": "in-process", "no_extensions": true}}
+        })));
+        assert!(!runs_isolated(&serde_json::json!({
+            "launch_profile": {"profile_id": "p", "core": {"extensions": []}}
+        })));
+        assert!(!runs_isolated(&serde_json::json!({
+            "launch_profile": {"profile_id": "p", "core": {}}
+        })));
+        assert!(!runs_isolated(&serde_json::json!({
+            "launch_profile": {"profile_id": "p"}
+        })));
+        assert!(!runs_isolated(&serde_json::json!({
+            "launch_profile": {"profile_id": "p", "core": {"no_extensions": "true"}}
+        })));
+        assert!(!runs_isolated(&Value::Null));
     }
 }

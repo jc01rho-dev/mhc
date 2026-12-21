@@ -473,7 +473,7 @@ fn run_account_store(deps: &AccountCommandDependencies, flags: &[String]) -> i32
         return AccountExit::Invalid.code();
     }
     if verb == "status" {
-        let path = deps.home.join(".omo").join("keychain");
+        let path = crate::account_store::omo_home_dir(&deps.home).join("keychain");
         return deps.reply(
             &json!({ "store": "login", "state": "absent", "path": path }),
             AccountExit::Ok,

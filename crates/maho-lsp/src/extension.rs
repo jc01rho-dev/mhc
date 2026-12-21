@@ -1,5 +1,5 @@
 //! LSP tools, `/lsp` command and post-edit diagnostics on the maho extension API.
-use crate::config::{ConfigPaths, ignored_project_commands, merged_servers};
+use crate::config::{ConfigPaths, ignored_project_settings, merged_servers};
 use crate::hooks::{HookChain, Mutation};
 use crate::manager::{DaemonMode, LspManager, LspManagerOptions};
 use crate::post_edit::{LspDiagnosticsHook, MUTATION_TOOLS, extract_mutated_file_paths};
@@ -92,6 +92,21 @@ fn trusted_project(ctx: &ExtensionContext) -> Option<PathBuf> {
     ctx.actions()
         .is_ok_and(|actions| actions.is_project_trusted())
         .then(|| ctx.cwd.clone())
+}
+
+/// Startup notice for project settings [`merged_servers`] ignores.
+fn ignored_settings_notice(path: &Path, ids: &[String], trusted: bool) -> String {
+    let ids = ids.join(", ");
+    let path = path.display();
+    if trusted {
+        format!(
+            "lsp: ignored `command`/`env` of {ids} in project config {path}; only the user config (~/.omo/agent/lsp-client.json) can choose a server program or its environment"
+        )
+    } else {
+        format!(
+            "lsp: ignored the settings of {ids} in project config {path} because the project is not trusted; until it is, a project config can only disable servers, and server programs are not looked up in its node_modules/.bin"
+        )
+    }
 }
 
 fn result(output: ToolOutput) -> ToolResult {
@@ -384,31 +399,47 @@ impl Extension for LspExtension {
         };
         let config =
             ConfigPaths::standard(&api.cwd, self.agent_dir.as_deref(), self.home.as_deref());
-        for (path, ids) in ignored_project_commands(&config) {
-            maho_ext_api::diagnostic(&format!(
-                "lsp: ignored `command`/`env` of {} in project config {}; a server binary can only be set in the user config (~/.omo/agent/lsp-client.json)",
-                ids.join(", "),
-                path.display()
-            ));
-        }
         let tools = LspTools::new(shared_manager(&options), config.clone());
         for definition in tool_definitions(&tools, &api.cwd) {
             if let Err(error) = api.try_register_tool(definition) {
                 maho_ext_api::diagnostic(&format!("lsp: {error}"));
             }
         }
-        let status = |options: LspManagerOptions| -> maho_ext_api::ExtensionHandler {
+        let status = |options: LspManagerOptions,
+                      on_start: Option<LspExtension>|
+         -> maho_ext_api::ExtensionHandler {
             Arc::new(move |_event, ctx| {
                 let manager = shared_manager(&options);
+                let on_start = on_start.clone();
                 Box::pin(async move {
+                    if let Some(extension) = on_start {
+                        let trusted = ctx
+                            .actions()
+                            .is_ok_and(|actions| actions.is_project_trusted());
+                        let config = ConfigPaths::standard(
+                            &ctx.cwd,
+                            extension.agent_dir.as_deref(),
+                            extension.home.as_deref(),
+                        );
+                        for (path, ids) in
+                            ignored_project_settings(&config, trusted.then_some(ctx.cwd.as_path()))
+                        {
+                            maho_ext_api::diagnostic(&ignored_settings_notice(
+                                &path, &ids, trusted,
+                            ));
+                        }
+                    }
                     ctx.ui
                         .set_status(STATUS_KEY, status_text(&manager).as_deref());
                     Ok(EventResult::None)
                 })
             })
         };
-        api.on(EventKind::SessionStart, status(options.clone()));
-        api.on(EventKind::TurnEnd, status(options.clone()));
+        api.on(
+            EventKind::SessionStart,
+            status(options.clone(), Some(self.clone())),
+        );
+        api.on(EventKind::TurnEnd, status(options.clone(), None));
         if self.post_edit_diagnostics {
             let hook_tools = tools.clone();
             api.on(
@@ -491,13 +522,13 @@ impl Extension for LspExtension {
                                 .notify("Usage: /lsp warmup <serverId>", NotificationType::Warning);
                             return Ok(());
                         }
-                        match merged_servers(&config)
+                        let trusted = trusted_project(ctx);
+                        match merged_servers(&config, trusted.as_deref())
                             .into_iter()
                             .find(|merged| merged.server.id == id)
                         {
-                            Some(mut merged) => {
+                            Some(merged) => {
                                 // The same pool slot a tool call of this session resolves to.
-                                merged.server.trusted_project = trusted_project(ctx);
                                 manager.warmup_client(&ctx.cwd, &merged.server);
                                 ctx.ui.notify(
                                     &format!("Warming up '{id}' in background"),
@@ -515,7 +546,7 @@ impl Extension for LspExtension {
                         let mut seen = Vec::new();
                         // Only a trusted project may supply a server from its own node_modules/.bin.
                         let trusted = trusted_project(ctx);
-                        for merged in merged_servers(&config) {
+                        for merged in merged_servers(&config, trusted.as_deref()) {
                             if !seen.contains(&merged.server.id)
                                 && crate::config::is_server_installed(
                                     &merged.server.command,
