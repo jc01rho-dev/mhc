@@ -22868,9 +22868,9 @@ impl AgentSession {
         let settling = SettlingBackgroundWorkGuard(&self.settling_with_background_work);
         let batch = SETTLED_OBSERVER_COMPLETION
             .scope(receiver, async {
+                self.emit(AgentSessionEvent::AgentSettled);
                 self.dispatch_extension_event(maho_ext_api::ExtensionEvent::AgentSettled)
                     .await;
-                self.emit(AgentSessionEvent::AgentSettled);
                 // senpi emits agent_settled first, then delivers a late User join as session_abort. The take
                 // and the boundary close happen atomically so a join arriving after this point is not
                 // swallowed (source cleared -> normal abort path) and the captured join is delivered once.

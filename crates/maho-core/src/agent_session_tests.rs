@@ -9749,6 +9749,44 @@ fn held_settled_observers(
 }
 
 #[tokio::test]
+async fn settled_notification_reaches_subscribers_before_a_held_extension_returns() {
+    let session = test_session_with_stream_function(false);
+    let (runner, mut gates) = held_settled_observers(&session, 1);
+    session.set_extension_runner(runner).await;
+    let (announced_tx, announced_rx) = tokio::sync::oneshot::channel();
+    let announced_tx = Arc::new(Mutex::new(Some(announced_tx)));
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::AgentSettled)
+            && let Some(sender) = lock(&announced_tx).take()
+        {
+            sender.send(()).expect("notification subscriber");
+        }
+    }));
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    let worker = session.clone();
+    let task = tokio::spawn(async move { worker.emit_agent_settled().await });
+    let (entered, release) = gates.pop().expect("gate");
+    let completion = tokio::time::timeout(std::time::Duration::from_secs(5), entered)
+        .await
+        .expect("bounded observer entry")
+        .expect("observer entry");
+    tokio::time::timeout(std::time::Duration::from_secs(5), announced_rx)
+        .await
+        .expect("bounded notification")
+        .expect("notification");
+
+    release.send(()).expect("release observer");
+    tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .expect("bounded settlement")
+        .expect("settlement task");
+    tokio::time::timeout(std::time::Duration::from_secs(5), completion)
+        .await
+        .expect("bounded completion")
+        .expect("completion signal");
+}
+
+#[tokio::test]
 async fn user_abort_does_not_finish_an_active_settled_observer_window() {
     let session = test_session_with_stream_function(false);
     let (runner, mut gates) = held_settled_observers(&session, 1);
