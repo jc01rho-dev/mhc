@@ -123,6 +123,8 @@ pub struct TaskToolDetails {
     pub fallback_attempts: Option<Vec<ResolvedModelRecord>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_in_background: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub promoted: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_position: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]

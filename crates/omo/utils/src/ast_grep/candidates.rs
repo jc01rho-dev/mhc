@@ -73,9 +73,15 @@ pub fn plan_sg_candidates(options: &SgResolverOptions<'_>) -> SgCandidatePlan {
             join(&codex_home, &["runtime", "ast-grep", &slug, binary]),
         ));
     }
+    let omo_home = crate::home_directory::omo_home_path_with(Path::new(&home_dir), |key| {
+        env_value(options.env, key)
+    });
     before_path.push(candidate(
         SgResolutionTier::OmoRuntime,
-        join(&home_dir, &[".omo", "runtime", "ast-grep", &slug, binary]),
+        join(
+            &omo_home.to_string_lossy(),
+            &["runtime", "ast-grep", &slug, binary],
+        ),
     ));
     let mut skill_dirs = Vec::new();
     if let Some(cache_dir) = env_value(options.env, AST_GREP_BIN_DIR_ENV_KEY) {

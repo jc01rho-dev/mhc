@@ -1,7 +1,21 @@
-//! The `launch-shim` role (senpi#3566, plan todo 4, Windows): started by a tool child for an explicit `detached: true`
-//! launch. It starts the command outside the child's Job Object, writes `{"pid":N}` on fd 3 so the child can report
-//! `command_started{breakaway:true}`, waits, and exits with the command's exit code. The shim itself stays in the job.
+//! The `launch-shim` role (senpi#3566, plan todo 4, Windows), started by a tool child for one command.
+//!
+//! Breakaway mode, for an explicit `detached: true` launch: it starts the command outside the child's Job Object, writes
+//! `{"pid":N}` on fd 3 so the child can report `command_started{breakaway:true}`, waits, and exits with the command's
+//! exit code. The shim, a plain child of the tool child, is outside the job as well (senpi#4230): it only waits on a
+//! command that outlives the job by contract.
+//!
+//! Job mode (`SENPI_TOOL_CHILD_JOB` set), for a synchronous launch (senpi#4230): it starts the command suspended inside
+//! the generation's job and a kill-on-close job of its own, resumes it, writes its report and exits with its exit code.
 use crate::launch_env_names::{LAUNCH_SHIM_COMMAND_LINE_ENV, ProcessEnv};
+#[cfg(windows)]
+use crate::launch_env_names::{LAUNCH_SHIM_REPORT_ENV, TOOL_CHILD_JOB_ENV};
+#[cfg(windows)]
+use crate::shim_launch::{JobShimReport, failure_report, start_in_generation_job};
+#[cfg(windows)]
+use crate::windows_job::load_kernel32_job;
+#[cfg(windows)]
+use std::io::Write;
 
 /// The descriptor the shim reports the command's pid on.
 pub const PID_FD: i32 = 3;
@@ -31,6 +45,9 @@ pub fn run_launch_shim_role(
         let Some(kernel) = kernel else {
             std::process::exit(70);
         };
+        if let Some(job_name) = env.get(TOOL_CHILD_JOB_ENV) {
+            run_in_job(kernel, command_line, job_name, env);
+        }
         // start_breakaway hands the command an environment without the shim's own role and command line.
         let code = match crate::windows_breakaway::start_breakaway(kernel, command_line, env) {
             Ok(command) => {
@@ -56,6 +73,51 @@ pub fn run_launch_shim_role(
     {
         let _ = (write_pid, kernel);
         std::process::exit(70);
+    }
+}
+
+/// Job mode: the command runs suspended inside the generation's job and the shim's own kill-on-close job, and the shim
+/// reports what it started (or why nothing started) in `SENPI_LAUNCH_SHIM_REPORT`.
+#[cfg(windows)]
+fn run_in_job(
+    kernel: std::sync::Arc<dyn crate::windows_breakaway::Kernel32Process>,
+    command_line: &str,
+    job_name: &str,
+    env: &ProcessEnv,
+) -> ! {
+    let report_path = env.get(LAUNCH_SHIM_REPORT_ENV);
+    let report = |value: &JobShimReport| {
+        if let Some(path) = report_path {
+            let text = match value {
+                JobShimReport::Started { pid } => serde_json::json!({ "pid": pid }).to_string(),
+                JobShimReport::Failed { code, message } => {
+                    serde_json::json!({ "code": code, "message": message }).to_string()
+                }
+            };
+            let _ = std::fs::write(path, text);
+        }
+    };
+    let Some(job_kernel) = load_kernel32_job() else {
+        report(&JobShimReport::Failed {
+            code: "tool_child_job_assign_failed".to_string(),
+            message: "launch-shim: kernel32 unavailable".to_string(),
+        });
+        std::process::exit(70);
+    };
+    let command = match start_in_generation_job(kernel, job_kernel, job_name, command_line, env) {
+        Ok(command) => command,
+        Err(error) => {
+            report(&failure_report(&error));
+            std::process::exit(70);
+        }
+    };
+    report(&JobShimReport::Started { pid: command.pid });
+    match command.wait() {
+        Ok(code) => std::process::exit(code as i32),
+        Err(error) => {
+            let _ = std::io::stderr().write_all(format!("{error}\n").as_bytes());
+            std::process::exit(1);
+        }
     }
 }
 

@@ -56,6 +56,7 @@ pub fn host_launch_profile(
             "--multi-session" => {
                 multi_session = true;
             }
+            // Both spellings select the host's extension isolation profile.
             "--no-extensions" | "-ne" => {
                 no_extensions = true;
             }
@@ -260,6 +261,41 @@ mod tests {
         assert_eq!(
             profile.profile_id,
             format!("{:x}", Sha256::digest(canonical))
+        );
+    }
+    #[test]
+    fn a_no_extensions_host_profile_differs_from_a_discovering_one() {
+        let discovering =
+            socket_host_launch_profile(&["--extension".to_owned(), "/x.js".to_owned()], "/root")
+                .expect("profile");
+        let isolated = socket_host_launch_profile(
+            &[
+                "--extension".to_owned(),
+                "/x.js".to_owned(),
+                "--no-extensions".to_owned(),
+            ],
+            "/root",
+        )
+        .expect("profile");
+        assert!(!discovering.core.no_extensions);
+        assert!(isolated.core.no_extensions);
+        // Two specs that differ only by `no_extensions` never share a profile id.
+        assert_ne!(discovering.profile_id, isolated.profile_id);
+        let canonical = launch_profile_from_core(RpcLaunchProfileCore {
+            extensions: Vec::new(),
+            multi_session: true,
+            no_extensions: true,
+            session_runtime: crate::host_protocol_info::SessionRuntimeKind::InProcess,
+        })
+        .expect("profile");
+        assert_eq!(
+            canonical.profile_id,
+            format!(
+                "{:x}",
+                Sha256::digest(
+                    br#"{"extensions":[],"multi_session":true,"no_extensions":true,"session_runtime":"in-process"}"#
+                )
+            )
         );
     }
     #[test]

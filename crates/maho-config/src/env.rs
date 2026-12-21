@@ -91,9 +91,35 @@ pub fn account_home() -> Option<PathBuf> {
     }
 }
 
-/// `<home>/.omo`.
+/// `OMO_HOME` when set (a blank value counts as unset), resolved to an absolute path, else `<home>/.omo` (omo#17049).
+pub fn omo_home_dir_from_home(home: &Path) -> PathBuf {
+    omo_home_from_env(home, std::env::var("OMO_HOME").ok().as_deref())
+}
+
+/// `OMO_HOME` from `env` when set and non-blank, resolved to an absolute path, else `<home>/.omo`.
+pub fn omo_home_dir_in(home: &Path, env: &Env) -> PathBuf {
+    omo_home_from_env(home, env.get("OMO_HOME").map(String::as_str))
+}
+
+/// `OMO_HOME` from `env` when set and non-blank, else `<home>/.omo`.
 pub fn user_config_dir(env: &Env) -> PathBuf {
-    home_dir(env).join(".omo")
+    omo_home_dir_in(&home_dir(env), env)
+}
+
+pub(crate) fn omo_home_from_env_with_cwd(
+    home: &Path,
+    configured: Option<&str>,
+    cwd: &Path,
+) -> PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return home.join(".omo");
+    };
+    absolute_normalised(raw, cwd)
+}
+
+pub(crate) fn omo_home_from_env(home: &Path, configured: Option<&str>) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    omo_home_from_env_with_cwd(home, configured, &cwd)
 }
 
 /// The user configuration file: `omo.jsonc` if present, else an existing `omo.json`, else the

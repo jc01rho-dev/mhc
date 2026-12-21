@@ -1,6 +1,7 @@
 //! The own window enumerator (design row M1).
 
 use omo_computer_core::backend::{CaptureOptions, Target, WindowFilter};
+use omo_computer_core::listing::Placement;
 
 use super::kit::{window, FakeOs, OWN_PID};
 use crate::capture::enumerate::MAX_LISTED;
@@ -22,6 +23,10 @@ fn window_identity_survives_pid_reuse() {
         .windows(&WindowFilter::default())
         .expect("first listing");
     assert_eq!(first.windows.len(), 2);
+    assert!(first
+        .windows
+        .iter()
+        .all(|w| w.placement == Placement::Current));
     assert!(first
         .windows
         .iter()
@@ -120,6 +125,7 @@ fn space_move_never_switches_user_space() {
     let list = capturer.windows(&WindowFilter::default()).expect("listing");
     assert_eq!(list.windows[0].space.as_deref(), Some("3"));
     assert!(!list.windows[0].is_on_screen);
+    assert_eq!(list.windows[0].placement, Placement::Unknown);
     capturer
         .capture(&Target::Window("5".into()), &NO_CURSOR)
         .expect("off-Space capture");

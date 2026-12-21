@@ -47,6 +47,7 @@ async fn early_spawn_failure_reaps_child_and_removes_its_registration() {
             .collect(),
         identity: maho_core::engine_build_identity::engine_build_identity().clone(),
         launch_profile: None,
+        requires_no_extensions: false,
         started_by_us: false,
         platform: "linux".into(),
     };
@@ -112,6 +113,7 @@ async fn ensure_preflight_probes_under_the_shared_ownership_lock() {
             .collect(),
         identity: maho_core::engine_build_identity::engine_build_identity().clone(),
         launch_profile: None,
+        requires_no_extensions: false,
         started_by_us: false,
         platform: "linux".into(),
     };
@@ -220,6 +222,7 @@ async fn host_runner_reuse_reports_identity_without_recording_spawn_environment(
             .collect(),
         identity: maho_core::engine_build_identity::engine_build_identity().clone(),
         launch_profile: None,
+        requires_no_extensions: false,
         started_by_us: false,
         platform: "linux".into(),
     };

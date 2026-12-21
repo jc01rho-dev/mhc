@@ -504,6 +504,7 @@ pub fn identity_payload(
             .collect(),
         identity: maho_core::engine_build_identity::engine_build_identity().clone(),
         launch_profile: None,
+        requires_no_extensions: false,
         started_by_us: false,
         platform: if cfg!(windows) {
             "win32"

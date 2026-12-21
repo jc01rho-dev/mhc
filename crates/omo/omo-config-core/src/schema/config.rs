@@ -9,6 +9,7 @@ use crate::schema::computer::{omo_computer_settings_layer_schema, omo_computer_s
 use crate::schema::device_service::{
     omo_device_service_settings_layer_schema, omo_device_service_settings_schema,
 };
+use crate::schema::evidence::omo_evidence_settings_schema;
 use crate::schema::format_on_mutation::{
     omo_format_on_mutation_layer_schema, omo_format_on_mutation_schema,
 };
@@ -86,6 +87,7 @@ pub fn omo_typed_harness_config_schema() -> Node {
             omo_github_cli_reminder_settings_schema(),
         ),
         optional("exclude_models", omo_excluded_models_schema()),
+        optional("evidence", omo_evidence_settings_schema()),
         optional("model_policy", omo_model_policy_schema()),
     ])
 }
@@ -117,6 +119,7 @@ pub fn omo_config_profile_schema() -> Node {
             omo_github_cli_reminder_settings_schema(),
         ),
         optional("exclude_models", omo_excluded_models_schema()),
+        optional("evidence", omo_evidence_settings_schema()),
         optional("model_policy", omo_model_policy_schema()),
         optional("[opencode]", omo_open_code_harness_config_schema()),
         optional("[native]", omo_typed_harness_config_schema()),
@@ -153,6 +156,7 @@ pub fn omo_config_schema() -> Node {
             omo_github_cli_reminder_settings_schema(),
         ),
         optional("exclude_models", omo_excluded_models_schema()),
+        optional("evidence", omo_evidence_settings_schema()),
         optional("model_policy", omo_model_policy_schema()),
         optional("[opencode]", omo_open_code_harness_config_schema()),
         optional("[native]", omo_typed_harness_config_schema()),
@@ -196,6 +200,7 @@ pub fn omo_config_layer_schema() -> Node {
             omo_github_cli_reminder_settings_schema(),
         ),
         optional("exclude_models", omo_excluded_models_schema()),
+        optional("evidence", omo_evidence_settings_schema()),
         optional("model_policy", omo_model_policy_schema()),
         optional("[opencode]", omo_open_code_harness_config_schema()),
         optional("[native]", omo_typed_harness_config_schema()),
