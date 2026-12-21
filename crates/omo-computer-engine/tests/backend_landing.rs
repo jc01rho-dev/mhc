@@ -45,9 +45,11 @@ fn click(target: &str, x: u32, call_id: &str) -> ClickParams {
     params(json!({ "target": target, "x": x, "y": 10, "callId": call_id }))
 }
 
+type WindowListFn = Box<dyn FnMut(&WindowFilter) -> BackendResult<WindowList> + Send>;
+
 struct ListedBackend {
     fake: FakeBackend,
-    list: Box<dyn FnMut(&WindowFilter) -> BackendResult<WindowList> + Send>,
+    list: WindowListFn,
 }
 
 impl Backend for ListedBackend {
