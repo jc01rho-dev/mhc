@@ -224,7 +224,8 @@ impl Extension for ConfigReload {
                                     }
                                 };
                                 if let Some(scope) = scope {
-                                    maho_ai::node::provider_scope::run_with_provider_scope_async(
+                                    // Fails only when the scope closed: the session is gone, with nothing to flush.
+                                    let _ = maho_ai::node::provider_scope::run_with_provider_scope_async(
                                         &scope, work,
                                     )
                                     .await;
