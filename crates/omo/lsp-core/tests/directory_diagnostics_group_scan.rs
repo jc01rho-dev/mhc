@@ -153,6 +153,7 @@ impl ManagedLspClient for FakeGroupClient {
             outcome.map(|items| LspDiagnosticsResult {
                 items,
                 transient_error: None,
+                unconfirmed: None,
             })
         })
     }

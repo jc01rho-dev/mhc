@@ -503,11 +503,13 @@ async fn run_stream(
             StopReason::Error
         };
         output.error_message = Some(stream_error_message(&error));
-        output.provider_diagnostic =
-            crate::utils::event_stream::StreamError::diagnostic_from_status(match &error {
-                GoogleRequestError::Sdk { status, .. } => *status,
-                _ => None,
-            });
+        if output.provider_diagnostic.is_none() {
+            output.provider_diagnostic =
+                crate::utils::event_stream::StreamError::diagnostic_from_status(match &error {
+                    GoogleRequestError::Sdk { status, .. } => *status,
+                    _ => None,
+                });
+        }
         sink.push(AssistantMessageEvent::Error {
             reason: if aborted {
                 ErrorReason::Aborted
@@ -567,7 +569,7 @@ async fn drive(
     // PERF-DIVERGENCE(senpi google-generative-ai.ts): upstream builds a new SDK client per request but Bun fetch shares a keep-alive agent; this port reuses one pooled reqwest client. Requests are identical.
     let http = crate::utils::http_client::shared_http_client();
     let body = request_body(&params, false)?;
-    let response = retry_google_request(
+    let response = match retry_google_request(
         move || {
             let http = http.clone();
             let url = url.clone();
@@ -594,7 +596,31 @@ async fn drive(
         },
     )
     .await
-    .map_err(map_retry_error)?;
+    .map_err(map_retry_error)
+    {
+        Ok(response) => response,
+        Err(error) => {
+            // senpi#8752: @google/genai serializes the HTTP 400 JSON body into ApiError.message.
+            if !options
+                .request
+                .signal
+                .as_ref()
+                .is_some_and(AbortSignal::aborted)
+                && let GoogleRequestError::Sdk {
+                    message,
+                    status: Some(400),
+                    ..
+                } = &error
+                && let Some(diagnostic) =
+                    crate::utils::provider_diagnostic_sources::google_key_rejection_diagnostic(
+                        message,
+                    )
+            {
+                output.provider_diagnostic = Some(diagnostic);
+            }
+            return Err(error);
+        }
+    };
 
     sink.push(AssistantMessageEvent::Start {
         partial: output.clone(),

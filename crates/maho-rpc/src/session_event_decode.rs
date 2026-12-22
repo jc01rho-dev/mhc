@@ -291,11 +291,26 @@ pub fn session_event_from_record(record: &Value) -> Option<AgentSessionEvent> {
             model: get(record, "model")?,
             thinking_level: get(record, "thinkingLevel")?,
             source: model_source(record.get("source")?.as_str()?)?,
+            effect_id: record
+                .get("effectId")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned),
         }),
         "model_change_pending" => Some(E::ModelChangePending {
             model: get(record, "model")?,
             budget: budget(record)?,
             notice: get(record, "notice")?,
+        }),
+        "model_change_cancelled" => Some(E::ModelChangeCancelled {
+            effect_id: record
+                .get("effectId")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned),
+            reason: get(record, "reason")?,
+            detail: record
+                .get("detail")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned),
         }),
         "model_change_rejected" => Some(E::ModelChangeRejected {
             model: get(record, "model")?,
@@ -505,6 +520,10 @@ mod tests {
             AgentSessionEvent::ContinuationError {
                 error_message: "boom".into(),
             },
+            AgentSessionEvent::ProviderWait {
+                silent_since: Some(1_767_225_600_000),
+            },
+            AgentSessionEvent::ProviderWait { silent_since: None },
             AgentSessionEvent::ResumeContextReduced {
                 tokens_before: 10,
                 tokens_after: 4,
@@ -553,6 +572,12 @@ mod tests {
                 model: model(),
                 thinking_level: maho_ai::types::ThinkingLevel::Minimal,
                 source: ModelSelectSource::Cycle,
+                effect_id: Some("eff-1".into()),
+            },
+            AgentSessionEvent::ModelChangeCancelled {
+                effect_id: Some("eff-2".into()),
+                reason: "context-budget".into(),
+                detail: Some("too small".into()),
             },
             AgentSessionEvent::SessionInfoChanged {
                 name: Some("named".into()),

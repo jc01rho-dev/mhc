@@ -35,8 +35,33 @@ pub trait AccountFacts: Send + Sync {
     fn warn(&self, message: &str);
 }
 
+/// The omo home for account state: `OMO_HOME` when set and non-blank (resolved absolute),
+/// else `<home>/.omo` (omo#17049).
+pub(crate) fn omo_home_in(home: &str) -> PathBuf {
+    omo_home_from_env(Path::new(home), std::env::var("OMO_HOME").ok().as_deref())
+}
+
+fn omo_home_from_env(home: &std::path::Path, configured: Option<&str>) -> std::path::PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return home.join(".omo");
+    };
+    let absolute = std::path::absolute(std::path::Path::new(raw))
+        .unwrap_or_else(|_| std::path::PathBuf::from(raw));
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 pub fn lock_directory_in(home: &str) -> PathBuf {
-    Path::new(home).join(".omo").join("session-locks")
+    omo_home_in(home).join("session-locks")
 }
 
 /// The OS user record's home. The credential item belongs to the OS user (the Secret

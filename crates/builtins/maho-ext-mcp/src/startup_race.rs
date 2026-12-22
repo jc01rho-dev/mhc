@@ -292,6 +292,54 @@ impl McpDeferredAttach {
             .clear();
     }
 }
+/// Session-shutdown cancel for the background catalog refreshes and late registrations. Each holds
+/// the service lock across a server round trip, and the shutdown's dispose queued behind that lock,
+/// so a `/new` right after a late connect waited for the whole refresh. Upstream disposes without
+/// waiting for them (its service has no lock); the shutdown cancels them before it takes the lock.
+#[derive(Clone)]
+pub struct McpBackgroundCancel(std::sync::Arc<tokio::sync::watch::Sender<u64>>);
+impl Default for McpBackgroundCancel {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(tokio::sync::watch::channel(0).0))
+    }
+}
+impl McpBackgroundCancel {
+    /// Cancels every `cancellable` future created before this call.
+    pub fn cancel_all(&self) {
+        self.0.send_modify(|generation| *generation += 1);
+    }
+    /// A token cancelled by every later `cancel_all`. Take it where the work starts (a connect
+    /// task's spawn), so work that only reaches its cancellable step after a shutdown is cancelled.
+    pub fn token(&self) -> McpCancelToken {
+        McpCancelToken(self.0.subscribe())
+    }
+    /// `work` under a token taken now.
+    pub fn cancellable<F: std::future::Future>(
+        &self,
+        work: F,
+    ) -> impl std::future::Future<Output = Option<F::Output>> + use<F> {
+        self.token().cancellable(work)
+    }
+}
+/// The generation a background task started in; see [`McpBackgroundCancel::token`].
+#[derive(Clone)]
+pub struct McpCancelToken(tokio::sync::watch::Receiver<u64>);
+impl McpCancelToken {
+    /// `work`, or `None` when a `cancel_all` after this token was taken runs first.
+    pub fn cancellable<F: std::future::Future>(
+        &self,
+        work: F,
+    ) -> impl std::future::Future<Output = Option<F::Output>> + use<F> {
+        let mut generation = self.0.clone();
+        async move {
+            tokio::select! {
+                biased;
+                _ = generation.changed() => None,
+                output = work => Some(output),
+            }
+        }
+    }
+}
 pub fn resolve_mcp_startup_timeout_ms(configured: Option<f64>, environment: Option<&str>) -> f64 {
     environment_milliseconds(environment)
         .or(configured)

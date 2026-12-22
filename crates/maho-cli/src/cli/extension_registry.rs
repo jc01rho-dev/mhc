@@ -22,7 +22,7 @@ use maho_ext_host::loader::{LoadExtensionsResult, NativeExtensionFactory, load_e
 pub const GLOBAL_DEFAULT_EXTENSION_IDS: [&str; 4] = ["diff", "files", "prompt-url-widget", "tps"];
 
 /// Builtin order, with search fallback routing before provider payload injection.
-pub const BUILTIN_EXTENSION_IDS: [&str; 50] = [
+pub const BUILTIN_EXTENSION_IDS: [&str; 51] = [
     "loop-guard",
     "kill-guard",
     "hooks",
@@ -70,6 +70,7 @@ pub const BUILTIN_EXTENSION_IDS: [&str; 50] = [
     "claude-sdk-oauth",
     "cursor-cli-oauth",
     "vertex-model-garden",
+    "google-per-user-quota",
     "config-reload",
     "tool-search",
     "mcp",
@@ -247,9 +248,12 @@ fn html_render() -> Box<dyn Extension> {
 fn vertex_model_garden() -> Box<dyn Extension> {
     Box::new(maho_ext_vertex_model_garden::VertexModelGarden)
 }
+fn google_per_user_quota() -> Box<dyn Extension> {
+    Box::new(super::google_per_user_quota::GooglePerUserQuota)
+}
 
 /// Linked builtin factories, in the pinned `builtinExtensions` relative order.
-static BUILTIN_FACTORIES: [NativeExtension; 32] = [
+static BUILTIN_FACTORIES: [NativeExtension; 33] = [
     NativeExtension {
         id: "loop-guard",
         crate_name: "maho-ext-loop-guard",
@@ -404,6 +408,11 @@ static BUILTIN_FACTORIES: [NativeExtension; 32] = [
         id: "vertex-model-garden",
         crate_name: "maho-ext-vertex-model-garden",
         factory: vertex_model_garden,
+    },
+    NativeExtension {
+        id: "google-per-user-quota",
+        crate_name: "maho-cli",
+        factory: google_per_user_quota,
     },
     NativeExtension {
         id: "config-reload",
@@ -681,7 +690,7 @@ fn orca_prefill() -> Box<dyn Extension> {
 /// Linked user/omo extension ports (`crates/extensions/*`) whose crate publishes the constructor.
 /// `pi-comment-checker` uses the SUL `comment-checker-core` helpers with `omo` and the MIT
 /// `maho-comment-checker` crate without it.
-const USER_FACTORY_COUNT: usize = 20;
+const USER_FACTORY_COUNT: usize = 21;
 static USER_FACTORIES: [NativeExtension; USER_FACTORY_COUNT] = [
     NativeExtension {
         id: "pi-ast-grep",
@@ -762,6 +771,13 @@ static USER_FACTORIES: [NativeExtension; USER_FACTORY_COUNT] = [
     },
     NativeExtension {
         id: "omomeow-worker",
+        crate_name: "maho-ext-omomeow",
+        factory: omomeow,
+    },
+    // The gateway and the shipped worker pass `<home>/src/model-provider.ts` as `--extension`; after
+    // TypeScript entries stopped mapping by package name, its stem needs its own id to resolve.
+    NativeExtension {
+        id: "model-provider",
         crate_name: "maho-ext-omomeow",
         factory: omomeow,
     },

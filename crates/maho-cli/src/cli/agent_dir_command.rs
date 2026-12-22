@@ -63,12 +63,21 @@ pub fn describe_selection(
         .into_iter()
         .find(|name| env.contains_key(name));
     let explicit = selector.filter(|name| env.get(name).is_some_and(|value| !value.is_empty()));
-    let brand_home =
-        std::path::PathBuf::from(maho_core::config::brand_home_dir_with(home_dir, env));
-    let home_default = if maho_core::config::config_flat_layout() {
-        brand_home
+    let config_dir = maho_core::config::config_dir_name();
+    let default_root = if maho_core::config::has_relocated_brand_home_with(env) {
+        std::path::PathBuf::from(maho_core::config::brand_home_dir_with(home_dir, env))
+    } else if env
+        .get(maho_core::config::OMO_HOME_ENV)
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        std::path::PathBuf::from(maho_core::config::omo_home_dir_in(home_dir, env))
     } else {
-        brand_home.join("agent")
+        std::path::Path::new(home_dir).join(&config_dir)
+    };
+    let home_default = if maho_core::config::config_flat_layout() {
+        default_root
+    } else {
+        default_root.join("agent")
     };
     let rule = if explicit.is_some() {
         "environment"
@@ -235,5 +244,21 @@ mod tests {
                 .join("agent")
         };
         assert_eq!(record["dir"], user_dir.to_string_lossy().into_owned());
+    }
+
+    #[test]
+    fn omo_home_reports_home_default_rule() {
+        let env = HashMap::from([(
+            maho_core::config::OMO_HOME_ENV.to_owned(),
+            "/app/omo".to_owned(),
+        )]);
+        let expected = if maho_core::config::config_flat_layout() {
+            "/app/omo"
+        } else {
+            "/app/omo/agent"
+        };
+        let record = describe_selection(expected, &env, "/home/u");
+        assert_eq!(record["rule"], "home-default");
+        assert_eq!(record["source"], "default");
     }
 }

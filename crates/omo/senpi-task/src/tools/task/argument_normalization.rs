@@ -195,6 +195,7 @@ pub fn normalize_task_tool_arguments(raw: &Value) -> Result<Value, TaskArgumentE
         normalized_tasks
     };
     let run_in_background = raw.get("run_in_background").and_then(Value::as_bool);
+    let promote = raw.get("promote").and_then(Value::as_bool);
 
     let mut out = Map::new();
     put_text(&mut out, "prompt", prompt);
@@ -220,6 +221,9 @@ pub fn normalize_task_tool_arguments(raw: &Value) -> Result<Value, TaskArgumentE
             "run_in_background".to_string(),
             Value::Bool(run_in_background),
         );
+    }
+    if let Some(promote) = promote {
+        out.insert("promote".to_string(), Value::Bool(promote));
     }
     put_text(&mut out, "name", identifier(raw.get("name")));
     put_text(&mut out, "model", identifier(raw.get("model")));

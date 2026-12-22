@@ -151,6 +151,7 @@ pub async fn ensure_prepared_host(
                 RefuseReason::Protocol => "protocol",
                 RefuseReason::Capability => "capability",
                 RefuseReason::HostStopping => "host_stopping",
+                RefuseReason::ProfileIsolationUnmet => "profile_isolation_unmet",
             }));
         }
         HostDecision::Handoff { .. } => {
@@ -369,18 +370,12 @@ pub fn start_host(
             .transpose()?;
         #[cfg(not(unix))]
         let owner_pipe = None::<crate::host_lifecycle_activity::OwnerPipe>;
-        let mut stderr_options = std::fs::OpenOptions::new();
-        stderr_options
-            .create(true)
-            .write(true)
-            .truncate(settings.generation == 0.)
-            .append(settings.generation != 0.);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            stderr_options.mode(0o600);
-        }
-        let stderr = stderr_options.open(&paths.stderr_log)?;
+        // senpi#8515: always O_APPEND; a fresh start truncates the log it starts over, but its offset-based
+        // writes still land at the end and cannot overwrite what a later generation appended.
+        let stderr = crate::host_daemon_paths::open_generation_stderr_log(
+            &paths.stderr_log,
+            settings.generation == 0.,
+        )?;
         // senpi `startHost`: the presenter channel enrolls this initial launch, and enforcement is the deployment opt-in.
         let bootstrap = crate::mcp_presenter_bootstrap::take_presenter_bootstrap();
         let args: Vec<String> = launch
@@ -683,6 +678,10 @@ async fn discover_host(
     Option<crate::host_protocol_info::HostProtocolInfo>,
     crate::host_decision::HostDecision,
 )> {
+    // Every reader of the pointer elects first (senpi#1911): a live generation whose pointer a prune dropped would
+    // otherwise read as no registration at all, and its socket as an unnamed `endpoint_occupied` holder forever
+    // (oh-my-openagent#14251).
+    crate::host_pointer_election::elect_pointer(paths, socket, true);
     let registration = crate::host_daemon_registration::read_host_registration(paths)?;
     let registered_here = registration.as_ref().filter(|registered| {
         registered
@@ -801,6 +800,24 @@ pub fn host_child_argv(args: &[String]) -> Vec<String> {
         .chain(args.iter().cloned())
         .collect()
 }
+/// The host arguments an ensure hands its supervisor: `--extension <path>` for every extension the caller names, the
+/// caller's own host args, and `--no-extensions` when the ensure runs without extension discovery (senpi#8586).
+pub fn ensure_host_args(options: &EnsureHostOptions) -> Vec<String> {
+    let mut args: Vec<String> = options
+        .extensions
+        .iter()
+        .flat_map(|extension| ["--extension".to_owned(), extension.clone()])
+        .collect();
+    args.extend(options.host_args.iter().cloned());
+    if options.no_extensions && !host_runs_without_extensions(&args) {
+        args.push("--no-extensions".into());
+    }
+    args
+}
+/// Whether a host argument vector runs `--no-extensions` (senpi#8586): a task host never discovers extensions.
+pub fn host_runs_without_extensions(host_args: &[String]) -> bool {
+    host_args.iter().any(|arg| arg == "--no-extensions")
+}
 /// Whether `start_host` failed because the spawned host never came up (senpi `ensureHost` refuses
 /// rather than reporting an opaque IO error for a host it could not bring online).
 fn is_host_start_failure(error: &std::io::Error) -> bool {
@@ -896,14 +913,14 @@ async fn ensure_host_in_key_root(
     );
     let generation = 0u64;
     let build = maho_core::engine_build_identity::engine_build_identity().clone();
-    let launch_profile = crate::protocol_identity::launch_profile_from_core(
-        crate::host_protocol_info::RpcLaunchProfileCore {
-            extensions: options.extensions.clone(),
-            multi_session: true,
-            session_runtime: crate::host_protocol_info::SessionRuntimeKind::InProcess,
-        },
-    )
-    .ok();
+    let host_args = ensure_host_args(&options);
+    let cwd = std::env::current_dir()
+        .map(|cwd| cwd.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // senpi `hostLaunchProfile(hostChildArgv(hostArgs), process.cwd())`: the profile describes the host child the
+    // supervisor launches (`--mode rpc --multi-session --listen unix://...` plus these args).
+    let launch_profile =
+        crate::protocol_identity::socket_host_launch_profile(&host_args, &cwd).ok();
     let client = crate::host_decision::HostDecisionClient {
         protocol_version: crate::host_decision::HOST_PROTOCOL_VERSION,
         required_capabilities: crate::host_decision::REQUIRED_HOST_CAPABILITIES
@@ -912,6 +929,7 @@ async fn ensure_host_in_key_root(
             .collect(),
         identity: build,
         launch_profile: launch_profile.clone(),
+        requires_no_extensions: host_runs_without_extensions(&host_args),
         started_by_us: false,
         platform: if cfg!(windows) {
             "win32"
@@ -928,8 +946,7 @@ async fn ensure_host_in_key_root(
         .await
         .map_err(|error| EnsureHostError::Io(std::io::Error::other(error.to_string())))?;
     prepared.stopping_timeout_ms = options.stopping_timeout_ms;
-    let supervisor_args =
-        ensure_supervisor_args(&socket, &agent_dir.to_string_lossy(), &options.host_args);
+    let supervisor_args = ensure_supervisor_args(&socket, &agent_dir.to_string_lossy(), &host_args);
     let launch = crate::host_launch::default_host_launch(&supervisor_args)?;
     let lifecycle = options.policy.clone().unwrap_or_default();
     let host_policy = crate::host_lifecycle::HostLifecyclePolicy {
@@ -1122,6 +1139,7 @@ mod tests {
                 required_capabilities: vec![],
                 identity: maho_core::engine_build_identity::engine_build_identity().clone(),
                 launch_profile: None,
+                requires_no_extensions: false,
                 started_by_us: false,
                 platform: "linux".into(),
             },
@@ -1331,6 +1349,49 @@ mod tests {
         let bare = read_host_holder(&paths, &registered);
         assert_eq!((bare.engine_version, bare.launch_profile_id), (None, None));
     }
+    /// oh-my-openagent#14251: the ensure elects the one live generation whose pointer a prune dropped before it reads
+    /// the registration, so that generation is named instead of reading as no registration at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_ensure_elects_a_live_generation_whose_pointer_was_dropped() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("h.sock").to_string_lossy().into_owned();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths(&socket, temp.path());
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        let generation = crate::host_daemon_paths::generation_paths(&paths, "live");
+        crate::host_daemon_paths::create_generation_directory(&generation).unwrap();
+        let pid = std::process::id();
+        std::fs::write(
+            &generation.pid_file,
+            serde_json::json!({"pid":pid,"processStartTime":crate::host_reservations::read_process_start_time(pid),"instance_id":"live","socket":socket,"writer":{"pid":pid}}).to_string(),
+        )
+        .unwrap();
+        assert!(!paths.pointer_file.exists());
+        let prepared = prepare_ensure_host(
+            &socket,
+            temp.path(),
+            crate::host_decision::HostDecisionClient {
+                protocol_version: 1,
+                required_capabilities: vec![],
+                identity: maho_core::engine_build_identity::engine_build_identity().clone(),
+                launch_profile: None,
+                requires_no_extensions: false,
+                started_by_us: false,
+                platform: "linux".into(),
+            },
+            crate::host_decision::HostDecisionPolicy::Never,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            prepared
+                .registration
+                .as_ref()
+                .map(|registered| registered.instance_id.as_str()),
+            Some("live")
+        );
+        assert!(paths.pointer_file.exists());
+    }
     #[test]
     fn fixed_host_wiring_wins_over_nullable_overrides() {
         let key = crate::protocol_identity::HOST_INSTANCE_ID_ENV;
@@ -1345,6 +1406,45 @@ mod tests {
         assert_eq!(env[key], "fresh");
         assert_eq!(env[&maho_core::config::env_agent_dir_var()], "/agent");
         assert!(!env.contains_key("REMOVE"));
+    }
+    #[test]
+    fn an_ensure_runs_its_extensions_explicitly_when_it_disables_discovery() {
+        let discovering = EnsureHostOptions {
+            extensions: vec!["/a.js".into()],
+            host_args: vec!["--tool-runtime".into(), "child".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            ensure_host_args(&discovering),
+            vec!["--extension", "/a.js", "--tool-runtime", "child"]
+        );
+        assert!(!host_runs_without_extensions(&ensure_host_args(
+            &discovering
+        )));
+        let isolated = EnsureHostOptions {
+            extensions: vec!["/a.js".into()],
+            host_args: vec!["--tool-runtime".into(), "child".into()],
+            no_extensions: true,
+            ..Default::default()
+        };
+        let args = ensure_host_args(&isolated);
+        assert_eq!(
+            args,
+            vec![
+                "--extension",
+                "/a.js",
+                "--tool-runtime",
+                "child",
+                "--no-extensions"
+            ]
+        );
+        assert!(host_runs_without_extensions(&args));
+        let stated = EnsureHostOptions {
+            host_args: vec!["--no-extensions".into()],
+            no_extensions: true,
+            ..Default::default()
+        };
+        assert_eq!(ensure_host_args(&stated), vec!["--no-extensions"]);
     }
     #[test]
     fn logical_socket_scheme_and_child_profile_args_match() {

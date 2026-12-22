@@ -11,7 +11,7 @@
 //!
 //! Module layout follows senpi, one module per TypeScript file: [`errors`], [`limits`], [`types`], [`local`],
 //! [`policy::filesystem`], [`policy::gate`], [`files::bounded_realpath`], [`files::realpath_without_open`],
-//! [`files::glob`], [`files::grep`], [`files::local_files`], [`files::path_lock`] (the core of
+//! [`files::filesystem_answer`], [`files::glob`], [`files::grep`], [`files::local_files`], [`files::path_lock`] (the core of
 //! `files/mutation-queue.ts`) and [`real_path`] (the confinement of `rpc-machine-op/real-path.ts`).
 //! [`cancel`] and [`node_path`] replace `AbortSignal` and `node:path`.
 //!
@@ -55,13 +55,19 @@ pub use files::bounded_realpath::{
     RESOLUTION_DEADLINE, RESOLUTION_DEADLINE_MS, ResolutionTimedOut,
     fold_path_for_case_insensitive_filesystem, is_missing_path_error, with_resolution_deadline,
 };
+pub use files::filesystem_answer::{
+    FILESYSTEM_ANSWER_DEADLINE_MS, FilesystemNotAnsweringError, filesystem_answer,
+    filesystem_answer_ms, lookup_answered, open_answered,
+};
 pub use files::glob::glob_to_regex;
 pub use files::identity_access::{
-    DEVICE_SERVICE_STATE_DIR_ENV, ToolFileOpen, XDG_CONFIG_HOME_ENV, check_identity_access,
-    identity_directories, identity_files_for_native_search, identity_names, open_tool_file,
-    read_tool_text, with_device_identity_directory, write_whole,
+    DEVICE_SERVICE_STATE_DIR_ENV, IDENTITY_FILE_REFUSED, ToolFileOpen, XDG_CONFIG_HOME_ENV,
+    check_identity_access, identity_directories, identity_files_for_native_search, identity_names,
+    open_tool_file, read_tool_text, with_device_identity_directory, write_whole,
 };
-pub use files::identity_walk::{IdentityWalk, identity_walk, mounted_identity_aliases};
+pub use files::identity_walk::{
+    IdentityWalk, identity_walk, mounted_identity_aliases, protected_directories,
+};
 pub use files::local_files::{LocalFileOps, create_local_file_ops};
 pub use files::mount_table::{
     MountEntry, MountView, parse_darwin_mount_table, parse_linux_mount_info, read_mount_table,
@@ -82,8 +88,8 @@ pub use policy::gate::{check_path, gated, resolve_op_path};
 pub use real_path::spawn_path_in;
 pub use types::{
     AccessMode, AuditEntry, AuditSink, AuditVerdict, BoxFuture, EditRequest, EditResult, EntryType,
-    GlobEntry, GlobRequest, GlobResult, GrepMatch, GrepRequest, GrepResult, ListEntry, ListRequest,
-    ListResult, OpArgs, OpContext, OpHooks, OpName, OpOutcome, PathLock, PolicyDecision,
-    PolicyHooks, Principal, PrincipalKind, ReadRequest, ReadResult, Scope, StatRequest, StatResult,
-    WriteRequest, WriteResult,
+    GlobEntry, GlobOrder, GlobRequest, GlobResult, GrepMatch, GrepRequest, GrepResult, ListEntry,
+    ListRequest, ListResult, OpArgs, OpContext, OpHooks, OpName, OpOutcome, PathLock,
+    PolicyDecision, PolicyHooks, Principal, PrincipalKind, ReadRequest, ReadResult, Scope,
+    StatRequest, StatResult, WriteRequest, WriteResult,
 };

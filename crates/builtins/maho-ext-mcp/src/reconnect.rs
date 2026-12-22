@@ -57,14 +57,16 @@ impl McpReconnect {
                 };
                 match event.state {
                     ServerConnectionState::Degraded => reconnect.schedule(event.generation),
+                    // A direct renew can fail again before the previous backoff expires.
                     ServerConnectionState::Connected => {
+                        reconnect.clear_timer();
                         reconnect
                             .state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .backoff = 0
+                            .backoff = 0;
                     }
-                    _ => (),
+                    _ => reconnect.clear_timer(),
                 }
             }
         });
@@ -79,7 +81,17 @@ impl McpReconnect {
             .attempts
             .retain(|at| at.elapsed() <= Duration::from_millis(MCP_RECONNECT_BREAKER_WINDOW_MS));
     }
+    fn clear_timer(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(timer) = state.timer.take() {
+            timer.abort();
+        }
+    }
     fn open_circuit(&self) {
+        self.clear_timer();
         let mut error = McpError::new(
             McpErrorKind::Connect,
             format!(
@@ -167,13 +179,19 @@ impl McpReconnect {
                 None
             }
             Err(error) => {
+                let disposed = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .disposed;
+                if disposed || self.connection.is_superseded_connect_failure(&error) {
+                    return if manual { Some(error) } else { None };
+                }
                 if !matches!(
                     self.connection.state(),
                     ServerConnectionState::Suspended | ServerConnectionState::NeedsAuth
                 ) {
-                    let visible = if error.message.contains("connect was superseded")
-                        || error.message.contains("transport closed")
-                    {
+                    let visible = if error.message.contains("transport closed") {
                         self.connection
                             .last_error()
                             .unwrap_or_else(|| error.clone())
@@ -230,6 +248,14 @@ impl McpReconnect {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::prune(&mut state);
         state.attempts.len()
+    }
+    /// Upstream `getMcpReconnectDebugSnapshot(connection).timerHasRef !== null`: a retry timer is pending.
+    pub fn timer_armed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .timer
+            .is_some()
     }
 }
 impl Drop for McpReconnect {

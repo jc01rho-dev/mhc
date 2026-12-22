@@ -36,6 +36,7 @@ use crate::job_supervisor::{
 use crate::launch::{
     SpawnToolChildOptions, ToolChildCommand, spawn_tool_child, tool_child_command,
 };
+use crate::launch_enforcer::AdoptMemberFn;
 use crate::launch_env_names::{ProcessEnv, process_env};
 use crate::orphan_sweep::{record_generation_child, sweep_stale_generations};
 use crate::payload_ref::{
@@ -45,6 +46,7 @@ use crate::payload_wire::unpack_payload;
 use crate::protocol::{
     ChildToServer, RefControl, RefNackReason, ServerToChild, TOOL_CHILD_LIMITS, ToolChildMessage,
 };
+use crate::windows_job::new_windows_job_name;
 
 type Signal = Shared<BoxFuture<'static, ()>>;
 
@@ -633,6 +635,17 @@ async fn bootstrap(inner: &Arc<Inner>, generation: u64) -> Result<(), ToolChildE
             }
         },
     };
+    // Windows: the job is named before the child starts, so its launch shim can open it (senpi#4230).
+    let job_name = {
+        let options = &inner.options;
+        let platform = options
+            .containment_host
+            .as_ref()
+            .map_or(if cfg!(windows) { "win32" } else { "posix" }, |host| {
+                host.platform
+            });
+        (platform == "win32").then(new_windows_job_name)
+    };
     let spawned = u32::try_from(generation)
         .map_err(std::io::Error::other)
         .and_then(|numbered| {
@@ -646,6 +659,7 @@ async fn bootstrap(inner: &Arc<Inner>, generation: u64) -> Result<(), ToolChildE
                 ledger_path: generation_ledger_path(&options.dir, generation)
                     .to_string_lossy()
                     .into_owned(),
+                job_name: job_name.clone(),
             })
         });
     let mut child = match spawned {
@@ -699,7 +713,7 @@ async fn bootstrap(inner: &Arc<Inner>, generation: u64) -> Result<(), ToolChildE
             &default_host
         }
     };
-    let containment = match contain_child(pid, host) {
+    let containment = match contain_child(pid, host, job_name.as_deref()) {
         Ok(containment) => Arc::new(containment),
         Err(error) => {
             // The child exists but nothing holds it: kill it before returning, or a containment
@@ -771,14 +785,16 @@ async fn bootstrap(inner: &Arc<Inner>, generation: u64) -> Result<(), ToolChildE
         dir: options.dir.clone(),
         generation,
         channel: Arc::new(channel.clone()),
-        confirm_member: containment.has_is_member().then(|| {
+        adopt_member: containment.has_adopt().then(|| {
             let containment = containment.clone();
             Arc::new(move |pid: i64| {
-                u64::try_from(pid)
-                    .ok()
-                    .and_then(|pid| containment.is_member(pid))
-                    .unwrap_or(true)
-            }) as Arc<dyn Fn(i64) -> bool + Send + Sync>
+                let pid = u32::try_from(pid)
+                    .map_err(|_| format!("tool_child_job_assign_failed: invalid pid {pid}"))?;
+                containment
+                    .adopt(pid)
+                    .unwrap_or(Ok(crate::windows_job::JobAssignment::Assigned))
+                    .map_err(|error| error.to_string())
+            }) as Arc<AdoptMemberFn>
         }),
         hold_ack: None,
         on_violation: {

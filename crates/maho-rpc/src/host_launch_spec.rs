@@ -21,10 +21,12 @@ pub struct HostLifecyclePolicyInput {
     pub idle_exit_ms: Option<f64>,
     pub cold_start: Option<String>,
 }
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HostLaunchSpec {
     pub session_runtime: String,
     pub extensions: Vec<String>,
+    /// senpi#8586: the host runs `--no-extensions`, so its sessions load `extensions` and nothing discovered.
+    pub no_extensions: bool,
     pub tunables: HostLifecyclePolicyInput,
     pub env: BTreeMap<String, String>,
 }
@@ -41,6 +43,7 @@ pub struct HostLaunchSpecCore {
     pub session_runtime: String,
     pub multi_session: bool,
     pub extensions: Vec<String>,
+    pub no_extensions: bool,
 }
 impl HostLaunchSpec {
     pub fn core(&self) -> HostLaunchSpecCore {
@@ -48,7 +51,18 @@ impl HostLaunchSpec {
             session_runtime: self.session_runtime.clone(),
             multi_session: true,
             extensions: self.extensions.clone(),
+            no_extensions: self.no_extensions,
         }
+    }
+}
+/// senpi `taskHostLaunchSpec` (senpi#8586): the spec a TASK host runs, the shipped spec without extension discovery. A
+/// task host serves task children only, so a child on it loads only the spec's extensions, exactly as an in-process
+/// or per-child RPC child does. The shipped file itself stays discovering, because `mhc host ensure` and Desktop
+/// thread hosts serve user sessions from it.
+pub fn task_host_launch_spec(spec: &HostLaunchSpec) -> HostLaunchSpec {
+    HostLaunchSpec {
+        no_extensions: true,
+        ..spec.clone()
     }
 }
 /// senpi `HostLaunchSpecRefusal`: every `reason` a [`HostLaunchSpecError`] carries.
@@ -108,6 +122,17 @@ pub fn parse_host_launch_spec(text: &str) -> Result<HostLaunchSpec, HostLaunchSp
                 "core.extensions must be an array of strings",
             )
         })?;
+    // senpi#8586: `no_extensions` is the literal `true` or absent; anything else is refused.
+    let no_extensions = match core.get("no_extensions") {
+        None => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => {
+            return Err(refusal(
+                "launch_spec_invalid",
+                "core.no_extensions must be true when set",
+            ));
+        }
+    };
     let mut tunables = HostLifecyclePolicyInput::default();
     if let Some(fields) = object.get("tunables").and_then(Value::as_object) {
         tunables.idle_exit_ms = fields
@@ -135,6 +160,7 @@ pub fn parse_host_launch_spec(text: &str) -> Result<HostLaunchSpec, HostLaunchSp
     Ok(HostLaunchSpec {
         session_runtime: runtime.into(),
         extensions,
+        no_extensions,
         tunables,
         env,
     })
@@ -221,6 +247,7 @@ pub fn load_host_launch_spec(
     }
     let root = absolute.parent().unwrap_or(Path::new("/"));
     let root_real = fs::canonicalize(root).unwrap_or_else(|_| root.into());
+    let no_extensions = spec.no_extensions;
     let mut host_args = vec!["--session-runtime".into(), spec.session_runtime];
     for entry in spec.extensions {
         let target = normalize(&root.join(&entry));
@@ -245,6 +272,9 @@ pub fn load_host_launch_spec(
         host_args.push("--extension".into());
         host_args.push(real.to_string_lossy().into_owned());
     }
+    if no_extensions {
+        host_args.push("--no-extensions".into());
+    }
     Ok(ResolvedHostLaunchSpec {
         host_args,
         policy: spec.tunables,
@@ -266,6 +296,45 @@ mod tests {
         assert_eq!(parsed.extensions, vec!["a.js"]);
         assert_eq!(parsed.tunables.idle_exit_ms, Some(1000.));
         assert_eq!(parsed.env["SENPI_X"], "1");
+    }
+    /// senpi#8586: `core.no_extensions` is the literal `true` or absent, and launches the host with `--no-extensions`.
+    #[test]
+    fn no_extensions_is_accepted_only_as_true_and_appends_the_flag() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let extension = root.join("probe.js");
+        fs::write(&extension, "").unwrap();
+        let mut value = spec(serde_json::json!(["probe.js"]));
+        value["core"]["no_extensions"] = serde_json::json!(true);
+        let parsed = parse_host_launch_spec(&value.to_string()).unwrap();
+        assert!(parsed.no_extensions);
+        assert!(parsed.core().no_extensions);
+        let discovering =
+            parse_host_launch_spec(&spec(serde_json::json!(["probe.js"])).to_string()).unwrap();
+        assert!(!discovering.no_extensions);
+        assert!(task_host_launch_spec(&discovering).no_extensions);
+        let path = root.join("launch.json");
+        write(&path, &value);
+        assert_eq!(
+            load_host_launch_spec(&path, "linux").unwrap().host_args,
+            vec![
+                "--session-runtime",
+                "in-process",
+                "--extension",
+                extension.to_str().unwrap(),
+                "--no-extensions"
+            ]
+        );
+        for invalid in [serde_json::json!(false), serde_json::json!("true")] {
+            let mut refused = spec(serde_json::json!([]));
+            refused["core"]["no_extensions"] = invalid;
+            assert_eq!(
+                parse_host_launch_spec(&refused.to_string())
+                    .unwrap_err()
+                    .reason,
+                "launch_spec_invalid"
+            );
+        }
     }
     #[test]
     fn rejects_invalid_documents() {
@@ -379,7 +448,8 @@ mod core_tests {
             HostLaunchSpecCore {
                 session_runtime: "worker".into(),
                 multi_session: true,
-                extensions: vec!["a".into()]
+                extensions: vec!["a".into()],
+                no_extensions: false,
             }
         );
         assert_eq!(
@@ -392,5 +462,56 @@ mod core_tests {
         );
         let refused = parse_host_launch_spec("{").expect_err("invalid");
         assert!(HOST_LAUNCH_SPEC_REFUSALS.contains(&refused.reason));
+    }
+    #[test]
+    fn core_no_extensions_parses_validates_and_forwards_the_flag() {
+        let omitted = parse_host_launch_spec(
+            r#"{"spec_version":1,"core":{"session_runtime":"in-process","multi_session":true,"extensions":[]}}"#,
+        )
+        .expect("omitted");
+        assert!(!omitted.no_extensions);
+        assert!(!omitted.core().no_extensions);
+
+        let enabled = parse_host_launch_spec(
+            r#"{"spec_version":1,"core":{"session_runtime":"in-process","multi_session":true,"extensions":[],"no_extensions":true}}"#,
+        )
+        .expect("true");
+        assert!(enabled.no_extensions);
+        assert!(enabled.core().no_extensions);
+
+        for bad in ["false", r#""yes""#, "1", "null"] {
+            let doc = format!(
+                r#"{{"spec_version":1,"core":{{"session_runtime":"in-process","multi_session":true,"extensions":[],"no_extensions":{bad}}}}}"#
+            );
+            assert_eq!(
+                parse_host_launch_spec(&doc).expect_err(bad).reason,
+                "launch_spec_invalid"
+            );
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("isolated.json");
+        {
+            use std::io::Write;
+            let mut options = fs::OpenOptions::new();
+            options.create(true).truncate(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&path).expect("open");
+            write!(
+                file,
+                r#"{{"spec_version":1,"core":{{"session_runtime":"in-process","multi_session":true,"extensions":[],"no_extensions":true}}}}"#
+            )
+            .expect("write");
+        }
+        assert_eq!(
+            load_host_launch_spec(&path, "linux")
+                .expect("load")
+                .host_args,
+            vec!["--session-runtime", "in-process", "--no-extensions"]
+        );
     }
 }

@@ -18,7 +18,7 @@ fn user_content(content: &Value) -> Vec<Value> {
     if let Some(text) = content.as_str() {
         return vec![json!({"type":"input_text","text":text})];
     }
-    content.as_array().into_iter().flatten().map(|b|if b.get("type").and_then(Value::as_str)==Some("text") {json!({"type":"input_text","text":b["text"]})} else {json!({"type":"input_image","detail":"auto","image_url":format!("data:{};base64,{}",b["mimeType"].as_str().unwrap_or_default(),b["data"].as_str().unwrap_or_default())})}).collect()
+    content.as_array().into_iter().flatten().map(|b|{let kind=b.get("type").and_then(Value::as_str).unwrap_or_default();if kind=="text" {json!({"type":"input_text","text":b["text"]})} else if kind=="image" {json!({"type":"input_image","detail":"auto","image_url":format!("data:{};base64,{}",b["mimeType"].as_str().unwrap_or_default(),b["data"].as_str().unwrap_or_default())})} else {json!({"type":"input_text","text":format!("({kind} omitted during compaction)")})}}).collect()
 }
 fn convert_message(message: &Value, index: usize, image_capable: bool) -> Vec<Value> {
     match message.get("role").and_then(Value::as_str) {
@@ -56,7 +56,7 @@ fn convert_message(message: &Value, index: usize, image_capable: bool) -> Vec<Va
     }
 }
 pub fn convert_pending_messages(messages: &[Value], image_capable: bool) -> Vec<Value> {
-    convert_to_llm(messages)
+    convert_to_llm(messages.to_vec())
         .iter()
         .enumerate()
         .flat_map(|(i, m)| convert_message(m, i, image_capable))
@@ -67,11 +67,10 @@ pub fn convert_branch_entries(entries: &[Value], image_capable: bool) -> Vec<Val
     let mut pending = Vec::new();
     let mut index = 0;
     let flush = |pending: &mut Vec<Value>, items: &mut Vec<Value>, index: &mut usize| {
-        for message in convert_to_llm(pending) {
+        for message in convert_to_llm(std::mem::take(pending)) {
             items.extend(convert_message(&message, *index, image_capable));
             *index += 1;
         }
-        pending.clear();
     };
     for entry in entries {
         if entry.get("type").and_then(Value::as_str) == Some("compaction")

@@ -47,6 +47,11 @@ photon-rs = { version = "=0.3.3", default-features = false }
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.28.0", features = ["signal", "process", "user", "feature", "fs"] }
 
+# darwin process start and boot instants without a `ps`/`sysctl` spawn (EPERM inside the macOS sandbox).
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "=0.14.11"
+libc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"] }
@@ -59,7 +64,8 @@ maho-ext-recommended-models = { path = "../builtins/maho-ext-recommended-models"
 maho-ext-permission-system = { path = "../builtins/maho-ext-permission-system" }
 
 # Mirrors the workspace lints with unsafe_code = "deny": auth_storage.rs calls Win32 security APIs
-# (owner-only DACL on auth.json), each behind a local allow with SAFETY comments.
+# (owner-only DACL on auth.json) and schedule/runner_lease.rs calls macOS sysctlbyname(kern.boottime),
+# each behind a local allow with SAFETY comments.
 [lints.rust]
 unsafe_code = "deny"
 

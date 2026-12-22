@@ -135,6 +135,8 @@ fn block_type(block: &ContentBlock) -> &'static str {
         ContentBlock::Text(_) => "text",
         ContentBlock::Thinking(_) => "thinking",
         ContentBlock::Image(_) => "image",
+        ContentBlock::Audio(_) => "audio",
+        ContentBlock::Video(_) => "video",
         ContentBlock::ToolCall(_) => "toolCall",
         ContentBlock::ProviderNative(_) => "providerNative",
     }

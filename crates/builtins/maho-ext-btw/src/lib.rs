@@ -142,7 +142,7 @@ impl Extension for Btw {
             let Some(model)=ctx.model.clone()else{ctx.ui.notify("No active model available for /btw.",NotificationType::Error);return Box::pin(async {Ok(())});};
             let entries=ctx.session_manager.get_entries().into_iter().map(|entry|entry.data).collect::<Vec<_>>();
             let snapshot=maho_core::session_manager::build_session_context(&entries,ctx.session_manager.get_leaf_id().as_deref());
-            let history=match maho_core::messages::convert_to_llm(&maho_core::messages::filter_context_excluded_messages(snapshot.messages)).into_iter().map(|message|serde_json::from_value(message).map_err(|error|ExtensionFailure::new(error.to_string()))).collect::<Result<Vec<_>,_>>(){Ok(history)=>history,Err(error)=>return Box::pin(async move{Err(error)})};
+            let history=match maho_core::messages::convert_to_llm(maho_core::messages::filter_context_excluded_messages(snapshot.messages)).into_iter().map(|message|serde_json::from_value(message).map_err(|error|ExtensionFailure::new(error.to_string()))).collect::<Result<Vec<_>,_>>(){Ok(history)=>history,Err(error)=>return Box::pin(async move{Err(error)})};
             let system_prompt=ctx.get_system_prompt();
             let thinking_level=thinking_level.clone();
             let state=state.clone();
@@ -178,7 +178,10 @@ impl Extension for Btw {
                     }
                 };
                 if signal.aborted(){return Err(ExtensionFailure::new("Side query cancelled"));}
+                // A side question passes `before_provider_request` like the session's own requests (senpi#8465).
+                let preparation=if ctx.session_manager.extension_context_actions().is_some(){Some(ctx.prepare_provider_request(Vec::new()).await?)}else{None};
                 let mut options=maho_ai::types::SimpleStreamOptions::default();options.stream.request.api_key=auth.auth.api_key;options.stream.request.headers=auth.auth.headers;options.stream.request.env=auth.env;options.stream.request.signal=Some(signal.clone());options.stream.request.affinity_session_id=Some(format!("{}:btw:{id}",ctx.session_manager.session_id()));options.stream.extra_body=auth.extra_body;options.reasoning=thinking_level;options.stream.request.cwd=Some(ctx.cwd.to_string_lossy().into_owned());
+                if let Some(preparation)=preparation{let transform=preparation.transform_payload;options.stream.request.async_on_payload=Some(Arc::new(move|payload,model,_|{let transform=Arc::clone(&transform);Box::pin(async move{transform(payload,Some(model)).await.map(Some).map_err(|error|error.message)})}));}
                 let stream=ctx.model_registry.stream_simple(&model,&context,Some(options))?;
                 let mut reply=String::new();
                 collect_with_signal(&stream,&signal,|delta|{reply.push_str(delta);if let Some(panel)=state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active.as_ref().filter(|active|active.id==id).and_then(|active|active.panel.clone()){panel.lock().unwrap_or_else(std::sync::PoisonError::into_inner).answer.push_str(delta);}}).await

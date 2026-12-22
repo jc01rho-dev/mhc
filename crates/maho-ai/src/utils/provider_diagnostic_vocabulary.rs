@@ -22,7 +22,10 @@ pub fn credential_pool_blocked_diagnostic(resets_at: i64) -> Option<ProviderDiag
 
 pub fn category_for_provider_code(code: &str) -> Option<Category> {
     Some(match code {
-        "authentication_error" | "invalid_api_key" | "account_pool_auth_blocked" => Category::Auth,
+        "authentication_error"
+        | "invalid_api_key"
+        | "API_KEY_INVALID"
+        | "account_pool_auth_blocked" => Category::Auth,
         "rate_limit_error"
         | "rate_limit_exceeded"
         | "account_pool_blocked"

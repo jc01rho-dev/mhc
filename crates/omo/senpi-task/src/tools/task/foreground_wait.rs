@@ -46,6 +46,9 @@ pub struct ForegroundWaitInput<'a> {
     pub signal: Option<&'a AbortSignal>,
     pub ctx: &'a TaskToolContext,
     pub options: ForegroundWaitOptions,
+    /// `false` (the eval `agent()` bridge) keeps waiting for the result however long it takes
+    /// instead of moving the run to the background once the prompt-cache budget expires.
+    pub promote: bool,
 }
 
 /// `Number.parseInt(raw, 10)`: leading whitespace, optional sign, leading digits; trailing text ignored.
@@ -85,6 +88,14 @@ pub fn resolve_prompt_cache_safe_wait_seconds(
 pub fn wait_for_foreground_task(
     input: &ForegroundWaitInput<'_>,
 ) -> Result<ForegroundWaitResult, WaitError> {
+    if !input.promote {
+        return input
+            .manager
+            .wait_for(input.task_id, input.signal, None)
+            .map(|record| ForegroundWaitResult::Completed {
+                record: Box::new(record),
+            });
+    }
     let budget = resolve_prompt_cache_safe_wait_seconds(input.ctx, input.options.env.as_ref());
     let Some(budget_seconds) = budget else {
         return input

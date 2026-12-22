@@ -226,7 +226,16 @@ fn parses_valid_output_modes() {
 }
 #[test]
 fn accepts_all_thinking_levels() {
-    for level in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+    for level in [
+        "off",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "persistent",
+    ] {
         assert_eq!(
             parse(&["--thinking", level]).thinking.as_deref(),
             Some(level)

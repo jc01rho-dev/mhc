@@ -285,6 +285,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -325,6 +326,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -391,6 +393,7 @@
                   "high",
                   "xhigh",
                   "max",
+                  "persistent",
                   "auto"
                 ]
               },
@@ -447,6 +450,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -487,6 +491,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -558,6 +563,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -598,6 +604,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -684,6 +691,7 @@
                   "high",
                   "xhigh",
                   "max",
+                  "persistent",
                   "auto"
                 ]
               },
@@ -766,6 +774,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -806,6 +815,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -872,6 +882,7 @@
                   "high",
                   "xhigh",
                   "max",
+                  "persistent",
                   "auto"
                 ]
               },
@@ -894,6 +905,7 @@
                   "high",
                   "xhigh",
                   "max",
+                  "persistent",
                   "auto"
                 ]
               },
@@ -1506,6 +1518,7 @@
                   "high",
                   "xhigh",
                   "max",
+                  "persistent",
                   "auto"
                 ]
               },
@@ -1528,6 +1541,7 @@
                   "high",
                   "xhigh",
                   "max",
+                  "persistent",
                   "auto"
                 ]
               },
@@ -1590,6 +1604,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -1630,6 +1645,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -2658,6 +2674,16 @@
         "type": "string"
       }
     },
+    "evidence": {
+      "type": "object",
+      "properties": {
+        "retention_days": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "model_policy": {
       "type": "object",
       "properties": {
@@ -2922,6 +2948,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -2962,6 +2989,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -3028,6 +3056,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -3084,6 +3113,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -3124,6 +3154,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -3195,6 +3226,7 @@
                                     "high",
                                     "xhigh",
                                     "max",
+                                    "persistent",
                                     "auto"
                                   ]
                                 },
@@ -3235,6 +3267,7 @@
                                     "high",
                                     "xhigh",
                                     "max",
+                                    "persistent",
                                     "auto"
                                   ]
                                 },
@@ -3321,6 +3354,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -3403,6 +3437,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -3443,6 +3478,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -3509,6 +3545,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -3531,6 +3568,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -4076,6 +4114,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -4098,6 +4137,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -4157,6 +4197,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -4197,6 +4238,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -5058,6 +5100,16 @@
           "items": {
             "type": "string"
           }
+        },
+        "evidence": {
+          "type": "object",
+          "properties": {
+            "retention_days": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
         },
         "model_policy": {
           "type": "object",
@@ -5322,6 +5374,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -5362,6 +5415,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -5428,6 +5482,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -5484,6 +5539,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -5524,6 +5580,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -5595,6 +5652,7 @@
                                     "high",
                                     "xhigh",
                                     "max",
+                                    "persistent",
                                     "auto"
                                   ]
                                 },
@@ -5635,6 +5693,7 @@
                                     "high",
                                     "xhigh",
                                     "max",
+                                    "persistent",
                                     "auto"
                                   ]
                                 },
@@ -5721,6 +5780,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -5803,6 +5863,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -5843,6 +5904,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -5909,6 +5971,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -5931,6 +5994,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -6476,6 +6540,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -6498,6 +6563,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -6557,6 +6623,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -6597,6 +6664,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -7458,6 +7526,16 @@
           "items": {
             "type": "string"
           }
+        },
+        "evidence": {
+          "type": "object",
+          "properties": {
+            "retention_days": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
         },
         "model_policy": {
           "type": "object",
@@ -7722,6 +7800,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -7762,6 +7841,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -7828,6 +7908,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -7884,6 +7965,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -7924,6 +8006,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -7995,6 +8078,7 @@
                                     "high",
                                     "xhigh",
                                     "max",
+                                    "persistent",
                                     "auto"
                                   ]
                                 },
@@ -8035,6 +8119,7 @@
                                     "high",
                                     "xhigh",
                                     "max",
+                                    "persistent",
                                     "auto"
                                   ]
                                 },
@@ -8121,6 +8206,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -8203,6 +8289,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -8243,6 +8330,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -8309,6 +8397,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -8331,6 +8420,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -8876,6 +8966,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -8898,6 +8989,7 @@
                       "high",
                       "xhigh",
                       "max",
+                      "persistent",
                       "auto"
                     ]
                   },
@@ -8957,6 +9049,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -8997,6 +9090,7 @@
                                 "high",
                                 "xhigh",
                                 "max",
+                                "persistent",
                                 "auto"
                               ]
                             },
@@ -9858,6 +9952,16 @@
           "items": {
             "type": "string"
           }
+        },
+        "evidence": {
+          "type": "object",
+          "properties": {
+            "retention_days": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
         },
         "model_policy": {
           "type": "object",
@@ -10124,6 +10228,7 @@
                                   "high",
                                   "xhigh",
                                   "max",
+                                  "persistent",
                                   "auto"
                                 ]
                               },
@@ -10164,6 +10269,7 @@
                                   "high",
                                   "xhigh",
                                   "max",
+                                  "persistent",
                                   "auto"
                                 ]
                               },
@@ -10230,6 +10336,7 @@
                         "high",
                         "xhigh",
                         "max",
+                        "persistent",
                         "auto"
                       ]
                     },
@@ -10286,6 +10393,7 @@
                                   "high",
                                   "xhigh",
                                   "max",
+                                  "persistent",
                                   "auto"
                                 ]
                               },
@@ -10326,6 +10434,7 @@
                                   "high",
                                   "xhigh",
                                   "max",
+                                  "persistent",
                                   "auto"
                                 ]
                               },
@@ -10397,6 +10506,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -10437,6 +10547,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -10523,6 +10634,7 @@
                         "high",
                         "xhigh",
                         "max",
+                        "persistent",
                         "auto"
                       ]
                     },
@@ -10605,6 +10717,7 @@
                                   "high",
                                   "xhigh",
                                   "max",
+                                  "persistent",
                                   "auto"
                                 ]
                               },
@@ -10645,6 +10758,7 @@
                                   "high",
                                   "xhigh",
                                   "max",
+                                  "persistent",
                                   "auto"
                                 ]
                               },
@@ -10711,6 +10825,7 @@
                         "high",
                         "xhigh",
                         "max",
+                        "persistent",
                         "auto"
                       ]
                     },
@@ -10733,6 +10848,7 @@
                         "high",
                         "xhigh",
                         "max",
+                        "persistent",
                         "auto"
                       ]
                     },
@@ -11278,6 +11394,7 @@
                         "high",
                         "xhigh",
                         "max",
+                        "persistent",
                         "auto"
                       ]
                     },
@@ -11300,6 +11417,7 @@
                         "high",
                         "xhigh",
                         "max",
+                        "persistent",
                         "auto"
                       ]
                     },
@@ -11359,6 +11477,7 @@
                                   "high",
                                   "xhigh",
                                   "max",
+                                  "persistent",
                                   "auto"
                                 ]
                               },
@@ -11399,6 +11518,7 @@
                                   "high",
                                   "xhigh",
                                   "max",
+                                  "persistent",
                                   "auto"
                                 ]
                               },
@@ -12261,6 +12381,16 @@
               "type": "string"
             }
           },
+          "evidence": {
+            "type": "object",
+            "properties": {
+              "retention_days": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false
+          },
           "model_policy": {
             "type": "object",
             "properties": {
@@ -12525,6 +12655,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -12565,6 +12696,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -12631,6 +12763,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -12687,6 +12820,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -12727,6 +12861,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -12798,6 +12933,7 @@
                                           "high",
                                           "xhigh",
                                           "max",
+                                          "persistent",
                                           "auto"
                                         ]
                                       },
@@ -12838,6 +12974,7 @@
                                           "high",
                                           "xhigh",
                                           "max",
+                                          "persistent",
                                           "auto"
                                         ]
                                       },
@@ -12924,6 +13061,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -13006,6 +13144,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -13046,6 +13185,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -13112,6 +13252,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -13134,6 +13275,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -13679,6 +13821,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -13701,6 +13844,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -13760,6 +13904,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -13800,6 +13945,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -14661,6 +14807,16 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "evidence": {
+                "type": "object",
+                "properties": {
+                  "retention_days": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "additionalProperties": false
               },
               "model_policy": {
                 "type": "object",
@@ -14925,6 +15081,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -14965,6 +15122,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -15031,6 +15189,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -15087,6 +15246,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -15127,6 +15287,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -15198,6 +15359,7 @@
                                           "high",
                                           "xhigh",
                                           "max",
+                                          "persistent",
                                           "auto"
                                         ]
                                       },
@@ -15238,6 +15400,7 @@
                                           "high",
                                           "xhigh",
                                           "max",
+                                          "persistent",
                                           "auto"
                                         ]
                                       },
@@ -15324,6 +15487,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -15406,6 +15570,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -15446,6 +15611,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -15512,6 +15678,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -15534,6 +15701,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -16079,6 +16247,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -16101,6 +16270,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -16160,6 +16330,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -16200,6 +16371,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -17061,6 +17233,16 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "evidence": {
+                "type": "object",
+                "properties": {
+                  "retention_days": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "additionalProperties": false
               },
               "model_policy": {
                 "type": "object",
@@ -17325,6 +17507,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -17365,6 +17548,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -17431,6 +17615,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -17487,6 +17672,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -17527,6 +17713,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -17598,6 +17785,7 @@
                                           "high",
                                           "xhigh",
                                           "max",
+                                          "persistent",
                                           "auto"
                                         ]
                                       },
@@ -17638,6 +17826,7 @@
                                           "high",
                                           "xhigh",
                                           "max",
+                                          "persistent",
                                           "auto"
                                         ]
                                       },
@@ -17724,6 +17913,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -17806,6 +17996,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -17846,6 +18037,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -17912,6 +18104,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -17934,6 +18127,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -18479,6 +18673,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -18501,6 +18696,7 @@
                             "high",
                             "xhigh",
                             "max",
+                            "persistent",
                             "auto"
                           ]
                         },
@@ -18560,6 +18756,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -18600,6 +18797,7 @@
                                       "high",
                                       "xhigh",
                                       "max",
+                                      "persistent",
                                       "auto"
                                     ]
                                   },
@@ -19461,6 +19659,16 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "evidence": {
+                "type": "object",
+                "properties": {
+                  "retention_days": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "additionalProperties": false
               },
               "model_policy": {
                 "type": "object",

@@ -142,7 +142,7 @@ impl Defaults {
         let text = |v: &JsonValue| matches!(v, JsonValue::String(_));
         match key {
             "model" => match value { JsonValue::Object(v) => v.len() == 2 && ["provider", "modelId"].iter().all(|k| v.iter().find(|(name,_)| name == &JsString::from(*k)).is_some_and(|(_,v)| matches!(v,JsonValue::String(s) if s.as_str().is_some_and(|s| !s.is_empty())))), _ => false },
-            "thinkingLevel" => matches!(value, JsonValue::String(v) if v.as_str().is_some_and(|v| ["off","minimal","low","medium","high","xhigh","max"].contains(&v))),
+            "thinkingLevel" => matches!(value, JsonValue::String(v) if v.as_str().is_some_and(|v| ["off","minimal","low","medium","high","xhigh","max","persistent"].contains(&v))),
             "selectedTools" => matches!(value,JsonValue::Array(v) if v.iter().all(text)),
             "profile" => text(value),
             "threshold" => matches!(value,JsonValue::Number(n) if n.as_f64().is_some_and(f64::is_finite)),

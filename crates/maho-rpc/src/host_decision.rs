@@ -20,6 +20,9 @@ pub struct HostDecisionClient {
     pub required_capabilities: Vec<String>,
     pub identity: EngineBuildIdentity,
     pub launch_profile: Option<RpcLaunchProfile>,
+    /// senpi#8586: the client's host runs `--no-extensions`, so a running host that discovers extensions is refused
+    /// `profile_isolation_unmet` instead of attached to.
+    pub requires_no_extensions: bool,
     pub started_by_us: bool,
     pub platform: String,
 }
@@ -73,6 +76,9 @@ pub enum RefuseReason {
     Protocol,
     Capability,
     HostStopping,
+    /// The running host discovers extensions and this client requires a host that does not (senpi#8586).
+    #[serde(rename = "profile_isolation_unmet")]
+    ProfileIsolationUnmet,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,6 +111,7 @@ pub enum HostRefusalReason {
     HostBusy,
     HostStopping,
     HostStalled,
+    ProfileIsolationUnmet,
 }
 impl HostRefusalReason {
     pub const fn as_str(self) -> &'static str {
@@ -116,6 +123,7 @@ impl HostRefusalReason {
             Self::HostBusy => "host_busy",
             Self::HostStopping => "host_stopping",
             Self::HostStalled => "host_stalled",
+            Self::ProfileIsolationUnmet => "profile_isolation_unmet",
         }
     }
 }
@@ -146,6 +154,7 @@ impl HostEnsureRefusedError {
             HostRefusalReason::HostBusy => "its socket accepts connections but did not answer inside the probe budget: a live host under load, which is never ended to make room for a replacement".into(),
             HostRefusalReason::HostStopping => "this generation is stopping; wait for its exit before launching a successor".into(),
             HostRefusalReason::HostStalled => "nothing reaches its socket, but its process is alive and its own loop-lag watchdog measured a recent stall: a stalled host is still serving its sessions, so it is neither stopped nor replaced".into(),
+            HostRefusalReason::ProfileIsolationUnmet => "this ensure asks for a host without extension discovery (core.no_extensions) and the running host discovers extensions; it is neither attached to nor replaced - hand it off, use another socket, or ask again without the flag".into(),
         };
         Self {
             socket: socket.into(),
@@ -166,13 +175,28 @@ impl HostEnsureRefusedError {
     }
 }
 
+/** Asked for by the field, or implied by a launch profile without discovery: a direct caller may pass either. */
+fn requires_no_extensions(client: &HostDecisionClient) -> bool {
+    client.requires_no_extensions
+        || client
+            .launch_profile
+            .as_ref()
+            .map(|profile| profile.core.no_extensions)
+            .unwrap_or(false)
+}
+
 fn covers(candidate: Option<&RpcLaunchProfile>, running: Option<&RpcLaunchProfile>) -> bool {
     match (candidate, running) {
-        (Some(candidate), Some(running)) => running
-            .core
-            .extensions
-            .iter()
-            .all(|extension| candidate.core.extensions.contains(extension)),
+        (Some(candidate), Some(running)) => {
+            // Isolation stays symmetric across handoff: an isolated host (core.no_extensions) is never
+            // replaced by a discovering successor, nor vice versa.
+            candidate.core.no_extensions == running.core.no_extensions
+                && running
+                    .core
+                    .extensions
+                    .iter()
+                    .all(|extension| candidate.core.extensions.contains(extension))
+        }
         _ => false,
     }
 }
@@ -191,6 +215,13 @@ fn profile_warning(
     } else {
         HostDecisionWarning::ProfileNarrowerAttached
     })
+}
+/// Whether the running host's own launch profile, as it answered `get_protocol_info`, runs without extension discovery
+/// (senpi#8586). A host that reports no profile core counts as discovering.
+fn runs_without_extensions(host: &HostProtocolInfo) -> bool {
+    host.launch_profile
+        .as_ref()
+        .is_some_and(|profile| profile.core.no_extensions)
 }
 fn newer(client: &HostDecisionClient, host: &HostProtocolInfo) -> bool {
     let Some(ordinal) = host.engine_ordinal else {
@@ -245,6 +276,14 @@ pub fn decide_host_action(
     {
         return HostDecision::Refuse {
             reason: RefuseReason::Protocol,
+            upgradeable: false,
+        };
+    }
+    // senpi#8586: an ensure that runs its host `--no-extensions` refuses a running host that discovers extensions
+    // instead of attaching to it; nothing is started beside the host that owns the socket.
+    if requires_no_extensions(client) && !runs_without_extensions(host) {
+        return HostDecision::Refuse {
+            reason: RefuseReason::ProfileIsolationUnmet,
             upgradeable: false,
         };
     }
@@ -346,6 +385,7 @@ mod tests {
             core: RpcLaunchProfileCore {
                 extensions: extensions.iter().map(|v| (*v).into()).collect(),
                 multi_session: true,
+                no_extensions: false,
                 session_runtime: SessionRuntimeKind::InProcess,
             },
         }
@@ -362,6 +402,7 @@ mod tests {
                 ..Default::default()
             }),
             launch_profile: Some(profile(&["/plugin"])),
+            requires_no_extensions: false,
             started_by_us: false,
             platform: "linux".into(),
         }
@@ -382,6 +423,7 @@ mod tests {
             engine_version: Some("2026.9.16-3".into()),
             engine_ordinal: Some([2026.0, 9.0, 16.0, 3.0, 0.0]),
             launch_profile: Some(profile(&["/plugin"])),
+            restoring: None,
             memory_pressure: None,
             agent_dir: None,
             handover: None,
@@ -736,6 +778,186 @@ mod tests {
                 "session_context",
                 "session_kind"
             ]
+        );
+    }
+    // senpi#8586 / omo#8975: an ensure that declares `no_extensions` refuses a running host that discovers extensions
+    // (`profile_isolation_unmet`), never attaching to it or handing it off, and only reuses an isolated one.
+    #[test]
+    fn a_client_requiring_no_extensions_refuses_a_discovering_host() {
+        let mut asking = client();
+        asking.requires_no_extensions = true;
+        let discovering = host();
+        assert_eq!(
+            serde_json::to_value(decide_host_action(
+                &asking,
+                Some(&discovering),
+                HostDecisionPolicy::Upgrade
+            ))
+            .expect("decision"),
+            serde_json::json!({"action":"refuse","reason":"profile_isolation_unmet","upgradeable":false})
+        );
+        let mut no_profile = host();
+        no_profile.launch_profile = None;
+        for policy in [
+            HostDecisionPolicy::Upgrade,
+            HostDecisionPolicy::Fallback,
+            HostDecisionPolicy::Never,
+        ] {
+            assert_eq!(
+                decide_host_action(&asking, Some(&no_profile), policy),
+                HostDecision::Refuse {
+                    reason: RefuseReason::ProfileIsolationUnmet,
+                    upgradeable: false,
+                }
+            );
+        }
+        let mut isolated = host();
+        let mut profile = isolated.launch_profile.clone().expect("profile");
+        profile.profile_id = "isolated-profile".into();
+        profile.core.no_extensions = true;
+        isolated.launch_profile = Some(profile);
+        assert!(!matches!(
+            decide_host_action(&asking, Some(&isolated), HostDecisionPolicy::Upgrade),
+            HostDecision::Refuse { .. }
+        ));
+        let mut without_requirement = client();
+        without_requirement.requires_no_extensions = false;
+        assert!(!matches!(
+            decide_host_action(
+                &without_requirement,
+                Some(&discovering),
+                HostDecisionPolicy::Upgrade
+            ),
+            HostDecision::Refuse {
+                reason: RefuseReason::ProfileIsolationUnmet,
+                ..
+            }
+        ));
+    }
+    fn isolated(extensions: &[&str]) -> RpcLaunchProfile {
+        let mut p = profile(extensions);
+        p.profile_id = format!("{}:no_extensions", p.profile_id);
+        p.core.no_extensions = true;
+        p
+    }
+    #[test]
+    fn no_extensions_client_refuses_discovering_host_under_every_policy_and_platform() {
+        let mut upgrade_client = client();
+        upgrade_client.launch_profile = Some(isolated(&["/plugin"]));
+        for policy in [
+            HostDecisionPolicy::Upgrade,
+            HostDecisionPolicy::Never,
+            HostDecisionPolicy::Fallback,
+        ] {
+            assert_eq!(
+                decide_host_action(&upgrade_client, Some(&host()), policy),
+                HostDecision::Refuse {
+                    reason: RefuseReason::ProfileIsolationUnmet,
+                    upgradeable: false,
+                }
+            );
+        }
+        let mut attach_only = client();
+        attach_only.launch_profile = None;
+        attach_only.requires_no_extensions = true;
+        assert_eq!(
+            decide_host_action(&attach_only, Some(&host()), HostDecisionPolicy::Never),
+            HostDecision::Refuse {
+                reason: RefuseReason::ProfileIsolationUnmet,
+                upgradeable: false,
+            }
+        );
+        let mut no_profile_host = host();
+        no_profile_host.launch_profile = None;
+        assert_eq!(
+            decide_host_action(
+                &attach_only,
+                Some(&no_profile_host),
+                HostDecisionPolicy::Never
+            ),
+            HostDecision::Refuse {
+                reason: RefuseReason::ProfileIsolationUnmet,
+                upgradeable: false,
+            }
+        );
+        let mut win_client = upgrade_client.clone();
+        win_client.platform = "win32".into();
+        assert_eq!(
+            decide_host_action(&win_client, Some(&host()), HostDecisionPolicy::Upgrade),
+            HostDecision::Refuse {
+                reason: RefuseReason::ProfileIsolationUnmet,
+                upgradeable: false,
+            }
+        );
+        let err = HostEnsureRefusedError::new("/s", HostRefusalReason::ProfileIsolationUnmet, None);
+        assert_eq!(err.reason.as_str(), "profile_isolation_unmet");
+        assert!(err.detail().contains("core.no_extensions"));
+    }
+    #[test]
+    fn no_extensions_isolation_is_preserved_across_handoff_and_reuse() {
+        let mut isolated_host = host();
+        isolated_host.launch_profile = Some(isolated(&["/plugin"]));
+
+        // Discovering newer client never hands off an isolated host to a discovering successor.
+        let discovering_newer = client();
+        assert_eq!(
+            decide_host_action(
+                &discovering_newer,
+                Some(&isolated_host),
+                HostDecisionPolicy::Upgrade
+            ),
+            HostDecision::Reuse {
+                reason: ReuseReason::Compatible,
+                upgradeable: true,
+                warning: Some(HostDecisionWarning::ProfileNarrowerAttached),
+            }
+        );
+
+        // Attach-only discovering client still attaches to an isolated host.
+        let mut attach_only = client();
+        attach_only.launch_profile = None;
+        assert_eq!(
+            decide_host_action(
+                &attach_only,
+                Some(&isolated_host),
+                HostDecisionPolicy::Never
+            ),
+            HostDecision::Reuse {
+                reason: ReuseReason::Compatible,
+                upgradeable: true,
+                warning: Some(HostDecisionWarning::ProfileMismatchAttached),
+            }
+        );
+
+        // Matching isolated newer client covers the isolated host and hands off cleanly.
+        let mut isolated_newer = client();
+        isolated_newer.launch_profile = Some(isolated(&["/plugin"]));
+        assert_eq!(
+            decide_host_action(
+                &isolated_newer,
+                Some(&isolated_host),
+                HostDecisionPolicy::Upgrade
+            ),
+            HostDecision::Handoff {
+                reason: HandoffReason::NewerEngine,
+                upgradeable: true,
+            }
+        );
+
+        // Same-engine isolated client reuses isolated host without warning.
+        let mut isolated_same = same_engine("2026.9.16-3");
+        isolated_same.launch_profile = Some(isolated(&["/plugin"]));
+        assert_eq!(
+            decide_host_action(
+                &isolated_same,
+                Some(&isolated_host),
+                HostDecisionPolicy::Upgrade
+            ),
+            HostDecision::Reuse {
+                reason: ReuseReason::Compatible,
+                upgradeable: true,
+                warning: None,
+            }
         );
     }
 }

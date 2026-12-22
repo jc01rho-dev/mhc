@@ -238,7 +238,7 @@ pub(crate) fn base_model(model: &str) -> &str {
         if !thinking
             && matches!(
                 suffix,
-                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent"
             )
         {
             thinking = true;

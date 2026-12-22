@@ -753,7 +753,7 @@ async fn efforts_rejects_unknown_token_with_usage() {
     assert_eq!(
         run(&h, &c, "efforts", "turbo").await,
         note(
-            "Usage: /efforts [minimal|low|medium|high|xhigh|max]",
+            "Usage: /efforts [minimal|low|medium|high|xhigh|max|persistent]",
             NotificationType::Error
         )
     );
@@ -768,7 +768,7 @@ async fn efforts_rejects_case_shifted_token_with_usage() {
     assert_eq!(
         run(&h, &c, "efforts", "HIGH").await,
         note(
-            "Usage: /efforts [minimal|low|medium|high|xhigh|max]",
+            "Usage: /efforts [minimal|low|medium|high|xhigh|max|persistent]",
             NotificationType::Error
         )
     );
@@ -783,7 +783,7 @@ async fn efforts_rejects_extra_arguments_with_usage() {
     assert_eq!(
         run(&h, &c, "efforts", "high extra-arg").await,
         note(
-            "Usage: /efforts [minimal|low|medium|high|xhigh|max]",
+            "Usage: /efforts [minimal|low|medium|high|xhigh|max|persistent]",
             NotificationType::Error
         )
     );
@@ -798,7 +798,7 @@ async fn efforts_rejects_unicode_token_with_usage() {
     assert_eq!(
         run(&h, &c, "efforts", "高").await,
         note(
-            "Usage: /efforts [minimal|low|medium|high|xhigh|max]",
+            "Usage: /efforts [minimal|low|medium|high|xhigh|max|persistent]",
             NotificationType::Error
         )
     );

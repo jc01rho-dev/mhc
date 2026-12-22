@@ -50,6 +50,7 @@ pub mod provider_env;
 pub mod provider_error;
 pub mod provider_failure_description;
 pub mod provider_retry;
+pub mod replay_header;
 pub mod reported_count;
 pub mod retry;
 pub mod retry_hint;

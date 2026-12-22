@@ -452,15 +452,22 @@ fn is_selector(value: &Value) -> bool {
     })
 }
 
-/// `sessionRetryFallbackError`: `{ modelFallback: boolean, fallbackChains: Record<string, string[]> }`, at most
-/// 32 chains of at most 32 non-empty selectors.
+/// `sessionRetryFallbackError`: `{ modelFallback: boolean, fallbackChains: Record<string, string[]>,
+/// modelConfigFallback?: boolean }`, at most 32 chains of at most 32 non-empty selectors.
 pub fn retry_fallback_error(value: Option<&Value>) -> Option<String> {
     let value = value?;
-    let shape = "retryFallback must be { modelFallback: boolean, fallbackChains: Record<string, string[]> }.".to_owned();
+    let shape = "retryFallback must be { modelFallback: boolean, fallbackChains: Record<string, string[]>, modelConfigFallback?: boolean }.".to_owned();
     let Some(record) = value.as_object() else {
         return Some(shape);
     };
     if !record.get("modelFallback").is_some_and(Value::is_boolean) {
+        return Some(shape);
+    }
+    // senpi#8557: the profile's optional `modelConfigFallback` answers the model configuration hop.
+    if record
+        .get("modelConfigFallback")
+        .is_some_and(|value| !value.is_boolean())
+    {
         return Some(shape);
     }
     let Some(chains) = record.get("fallbackChains").and_then(Value::as_object) else {

@@ -451,9 +451,10 @@ fn user_message_client_message_id_and_nested_is_error_and_legacy_turn_id_are_pre
         content: maho_ai::types::UserContent::Text("hello".to_owned()),
         timestamp: 123,
         client_message_id: Some("client-msg-77".to_owned()),
+        details: None,
     };
     let serialized = serde_json::to_value(&user).expect("serialize user message");
-    let converted = convert_to_llm(&[
+    let converted = convert_to_llm(vec![
         serialized,
         json!({ "role": "custom", "customType": "note", "content": "projected", "display": true, "timestamp": 124, "clientMessageId": "client-msg-78" }),
     ]);

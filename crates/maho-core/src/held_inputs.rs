@@ -32,6 +32,15 @@ fn is_held_input_data(v: &Value) -> bool {
                 })
             })
         })
+        && v.get("media").is_none_or(|media| {
+            media.as_array().is_some_and(|blocks| {
+                blocks.iter().all(|block| {
+                    matches!(block["type"].as_str(), Some("audio" | "video"))
+                        && block["data"].is_string()
+                        && block["mimeType"].is_string()
+                })
+            })
+        })
 }
 pub struct HeldInputs {
     inputs: IndexMap<String, Value>,
@@ -175,6 +184,31 @@ mod tests {
         let good = json!({"inputId":"j","revision":1,"text":"t","details":details});
         h.hold(good, |_, _| Ok("e2".into())).expect("hold");
         assert_eq!(h.pending()[0]["details"]["origin"], "ask-user-answer");
+    }
+
+    #[test]
+    fn held_media_survives_reopen_and_rejects_invalid_blocks() {
+        let input = json!({
+            "inputId":"media", "revision":1, "text":"inspect",
+            "media":[
+                {"type":"audio","data":"AQID","mimeType":"audio/wav"},
+                {"type":"video","data":"BAUG","mimeType":"video/mp4"}
+            ]
+        });
+        let mut entries = Vec::new();
+        let mut held = HeldInputs::new(&[]);
+        held.hold(input.clone(), |kind, data| {
+            entries.push(json!({"type":"custom","customType":kind,"id":"e1","data":data}));
+            Ok("e1".into())
+        })
+        .expect("hold");
+        let mut expected = input;
+        expected["entryId"] = json!("e1");
+        assert_eq!(HeldInputs::new(&entries).pending(), vec![expected]);
+        assert!(!is_held_input_data(&json!({
+            "inputId":"bad", "revision":1, "text":"inspect",
+            "media":[{"type":"video","data":42,"mimeType":"video/mp4"}]
+        })));
     }
 }
 

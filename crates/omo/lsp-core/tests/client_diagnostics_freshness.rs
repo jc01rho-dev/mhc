@@ -115,8 +115,14 @@ async fn pre_generation_versionless_publish_is_ignored_for_newer_version() {
         .await
         .expect("diagnostics");
 
-    assert_eq!(result.items, vec![]);
-    assert_eq!(transient_kind(&result), Some("freshness_timeout"));
+    // #9271: a push-only server may skip republishing an unchanged result after an edit, so its
+    // silence is not a failure. The answer is its last published diagnostics, flagged unconfirmed.
+    assert_eq!(result.items, vec![diagnostic("pre-generation-versionless")]);
+    assert_eq!(
+        result.unconfirmed.as_ref().map(|entry| entry.kind),
+        Some("not_republished")
+    );
+    assert_eq!(transient_kind(&result), None);
     context.stop().await;
 }
 
@@ -147,12 +153,23 @@ async fn stale_and_future_publish_versions_do_not_satisfy_current_version() {
             .await
             .expect("diagnostics");
 
-        assert_eq!(result.items, vec![], "{label}");
-        assert_eq!(
-            transient_kind(&result),
-            Some("freshness_timeout"),
-            "{label}"
-        );
+        if version == 1 {
+            assert_eq!(result.items, vec![diagnostic(label)], "{label}");
+            assert_eq!(
+                result.unconfirmed.as_ref().map(|entry| entry.kind),
+                Some("not_republished"),
+                "{label}"
+            );
+            assert_eq!(transient_kind(&result), None, "{label}");
+        } else {
+            assert_eq!(result.items, vec![], "{label}");
+            assert_eq!(
+                transient_kind(&result),
+                Some("freshness_timeout"),
+                "{label}"
+            );
+            assert_eq!(result.unconfirmed, None, "{label}");
+        }
         context.stop().await;
     }
 }

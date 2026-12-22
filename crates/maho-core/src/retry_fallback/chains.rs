@@ -80,6 +80,14 @@ fn format_parsed(selector: &FallbackSelector) -> String {
         .thinking_level
         .map_or_else(|| base.clone(), |l| format!("{base}:{}", l.as_str()))
 }
+fn explicit_thinking_level(selector: &str) -> Option<ModelThinkingLevel> {
+    selector
+        .trim()
+        .to_lowercase()
+        .rsplit_once(':')
+        .and_then(|(_, suffix)| ModelThinkingLevel::parse(suffix))
+}
+
 fn normalized_base(selector: &str) -> String {
     let normalized = selector.trim().to_lowercase();
     normalized
@@ -184,9 +192,13 @@ pub fn candidates_after<'a>(entries: &'a [String], current: &str) -> &'a [String
         .iter()
         .position(|entry| entry.to_lowercase() == exact)
         .or_else(|| {
-            entries
-                .iter()
-                .position(|entry| normalized_base(entry) == normalized_base(current))
+            // Only a same-base entry WITHOUT a level is the position: it inherits the
+            // running level, so it is the rung in flight. A same-base entry at another
+            // explicit level is a rung of its own (senpi#8557).
+            let base = normalized_base(current);
+            entries.iter().position(|entry| {
+                normalized_base(entry) == base && explicit_thinking_level(entry).is_none()
+            })
         });
     position.map_or(entries, |i| &entries[i + 1..])
 }

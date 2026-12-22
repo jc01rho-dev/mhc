@@ -93,6 +93,15 @@ pub struct EffectDeliveries {
     pub deliveries: Vec<String>,
 }
 
+/// The tracked session-model selection a durable receipt correlates (senpi#8714).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRequest {
+    pub provider: String,
+    pub model_id: String,
+    pub settings_revision: String,
+}
+
 /// One `rpc_effect` entry's data. `kind` never holds `input` (inputs use the admission entry).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -100,6 +109,8 @@ pub struct RpcEffectRecord {
     pub effect_id: String,
     pub kind: EffectKind,
     pub state: EffectState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_request: Option<ModelRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disposition: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,6 +154,8 @@ pub struct EffectStatus {
     pub effect_id: String,
     pub kind: EffectKind,
     pub state: EffectState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_request: Option<ModelRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disposition: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,7 +224,7 @@ impl EffectCommandKind {
     fn semantic_fields(self) -> &'static [&'static str] {
         match self {
             Self::Abort => &["awaitIdle", "clearQueue", "graceMs"],
-            Self::SetModel => &["provider", "modelId", "thinkingLevel"],
+            Self::SetModel => &["provider", "modelId", "thinkingLevel", "settingsRevision"],
             Self::SetThinkingLevel => &["level", "scope"],
             Self::Unload => &["interrupt", "clearQueue", "children", "force", "deliveries"],
             Self::Dequeue => &["queuedId", "expectedRevision"],
