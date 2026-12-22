@@ -5285,6 +5285,25 @@ impl InteractiveMode {
         use maho_agent::types::{AgentMessage, CustomAgentMessage};
         match message {
             AgentMessage::Llm(maho_ai::types::Message::Assistant(message)) => {
+                if crate::provider_error_presentation::is_retryable_provider_message(
+                    message,
+                    self.host_model().context_window,
+                ) {
+                    let expanded = self.tools_expanded;
+                    self.with_provider_errors(|errors| {
+                        errors.record(
+                            message.error_message.as_deref().unwrap_or_default(),
+                            expanded,
+                        );
+                        errors.finish(None, None);
+                    });
+                } else if matches!(
+                    message.stop_reason,
+                    maho_ai::types::StopReason::Stop | maho_ai::types::StopReason::ToolUse
+                ) && let Some(errors) = &self.provider_errors
+                {
+                    errors.borrow_mut().clear();
+                }
                 crate::replay_assistant_tools::replay_assistant_tools(message, self);
                 // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream looks the message
                 // up in its cache-miss map directly; the port keys that lookup on the serialized
@@ -6898,6 +6917,9 @@ impl InteractiveMode {
             return;
         }
         self.tools_expanded = expanded;
+        if let Some(errors) = &self.provider_errors {
+            errors.borrow_mut().set_expanded(expanded);
+        }
         // senpi `setToolsExpanded`: the active header follows the expansion.
         if self.custom_header.is_none()
             && let Some(expandable) = &self.built_in_expandable
@@ -13305,6 +13327,7 @@ impl InteractiveMode {
                 // senpi `message_update`: visible assistant text ends a pending retry indicator.
                 if let AgentEvent::MessageUpdate { message, .. } = event
                     && message.as_assistant().is_some_and(|assistant| assistant.content.iter().any(|block| matches!(block, maho_ai::types::ContentBlock::Text(text) if !text.text.trim().is_empty()))) {
+                    if let Some(errors) = &self.provider_errors { errors.borrow_mut().clear(); }
                     self.clear_status_indicator(Some(StatusIndicatorKind::Retry));
                 }
                 self.handle_event(event);
@@ -13493,7 +13516,14 @@ impl InteractiveMode {
                 let step = self.provider_wait.tick_line_now();
                 self.apply_provider_wait_line(step);
             }
-            AgentSessionEvent::AgentIdle | AgentSessionEvent::AgentSettled => { self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true; }
+            AgentSessionEvent::AgentIdle | AgentSessionEvent::AgentSettled => {
+                if matches!(event, AgentSessionEvent::AgentIdle)
+                    && let Some(errors) = &self.provider_errors
+                {
+                    errors.borrow_mut().finish(None, None);
+                }
+                self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true;
+            }
             AgentSessionEvent::SessionAbort => { self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true; self.clear_status_indicator(Some(StatusIndicatorKind::Retry)); }
             AgentSessionEvent::EntryAppended { entry } if entry.kind == "custom" => self.add_custom_entry_to_chat(&entry.data),
             _ => {}
@@ -15362,6 +15392,35 @@ impl InteractiveMode {
                     let rendered =
                         final_message.then(|| self.aborted_message_for_rendering(assistant));
                     let assistant = rendered.as_ref().unwrap_or(assistant);
+                    let provider_error_owned = matches!(
+                        assistant.stop_reason,
+                        maho_ai::types::StopReason::Aborted | maho_ai::types::StopReason::Error
+                    )
+                        && crate::provider_error_presentation::is_retryable_provider_message(
+                            assistant,
+                            self.host_model().context_window,
+                        );
+                    if final_message && self.streaming.is_some() {
+                        if provider_error_owned {
+                            let expanded = self.tools_expanded;
+                            self.with_provider_errors(|errors| {
+                                errors.record(
+                                    assistant.error_message.as_deref().unwrap_or_default(),
+                                    expanded,
+                                );
+                            });
+                        } else if matches!(
+                            assistant.stop_reason,
+                            maho_ai::types::StopReason::Stop | maho_ai::types::StopReason::ToolUse
+                        ) {
+                            if let Some(errors) = &self.provider_errors {
+                                errors.borrow_mut().clear();
+                            }
+                            self.clear_status_indicator(Some(
+                                crate::components::status_indicator::StatusIndicatorKind::Retry,
+                            ));
+                        }
+                    }
                     if let AgentEvent::MessageUpdate {
                         assistant_message_event:
                             maho_ai::types::AssistantMessageEvent::ToolcallDelta {
@@ -15403,7 +15462,13 @@ impl InteractiveMode {
                     let mut start = 0;
                     for (index, content) in assistant.content.iter().enumerate() {
                         if let maho_ai::types::ContentBlock::ToolCall(call) = content {
-                            self.update_assistant_segment(assistant, start, index, final_message);
+                            self.update_assistant_segment(
+                                assistant,
+                                start,
+                                index,
+                                final_message,
+                                provider_error_owned,
+                            );
                             start = index + 1;
                             // A tool call before the block now streaming is complete and its card already
                             // holds its arguments; only the streaming call needs its arguments re-applied.
@@ -15447,6 +15512,7 @@ impl InteractiveMode {
                         start,
                         assistant.content.len(),
                         final_message,
+                        provider_error_owned,
                     );
                     if matches!(event, AgentEvent::MessageEnd { .. })
                         && matches!(
@@ -15568,6 +15634,7 @@ impl InteractiveMode {
         start: usize,
         end: usize,
         final_message: bool,
+        provider_error_owned: bool,
     ) {
         if start == end && start != 0 {
             return;
@@ -15648,6 +15715,9 @@ impl InteractiveMode {
             } else {
                 value
             };
+            component
+                .borrow_mut()
+                .set_provider_error_owned(provider_error_owned);
             component
                 .borrow_mut()
                 .update_content(&value, Some(!final_message));
@@ -16012,6 +16082,11 @@ impl crate::replay_assistant_tools::ReplayToolHost for InteractiveMode {
         self.tools_expanded
     }
     fn add_message(&mut self, message: maho_ai::types::AssistantMessage, owns_turn_notice: bool) {
+        let provider_error_owned =
+            crate::provider_error_presentation::is_retryable_provider_message(
+                &message,
+                self.host_model().context_window,
+            );
         let component = Rc::new(RefCell::new(AssistantMessageComponent::new(
             Some(serde_json::to_value(message).expect("assistant")),
             self.reveal.hide_thinking,
@@ -16025,7 +16100,7 @@ impl crate::replay_assistant_tools::ReplayToolHost for InteractiveMode {
         component
             .borrow_mut()
             .set_hidden_thinking_label(&self.hidden_thinking_label);
-        if owns_turn_notice {
+        if owns_turn_notice && !provider_error_owned {
             component.borrow_mut().set_owns_turn_notice(true);
         } else {
             component.borrow_mut().set_provider_error_owned(true);
