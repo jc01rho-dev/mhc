@@ -75,6 +75,10 @@ impl Publisher {
         self.reader.clone()
     }
 
+    pub(crate) const fn point(&self) -> Option<Point> {
+        self.point
+    }
+
     /// Publishes one approved intent: an aimed point starts a glide; no point changes only the
     /// badge at the last aimed point.
     pub(crate) fn offer(&mut self, badge: Action, aim: Option<Point>) {

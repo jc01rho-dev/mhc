@@ -75,6 +75,7 @@ pub struct SpawnParamsInput {
     pub apply: Option<bool>,
     pub merge: Option<IsolationMergeMode>,
     pub run_in_background: Option<bool>,
+    pub promote: Option<bool>,
     pub tasks: Option<Vec<SpawnItemInput>>,
 }
 

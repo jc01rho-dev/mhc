@@ -12,6 +12,7 @@ use serde_json::json;
 
 mod binding;
 mod delivered;
+mod landing;
 mod last_pass;
 mod lock;
 mod readmit;
@@ -184,12 +185,15 @@ impl Session {
         }
         // D7: one approved intent, not a delivery receipt. Never publish on replay
         // or repeat the offer when the last pass has to reacquire the lock.
-        self.offer_cursor(&mutation);
+        let aim = self.cursor_aim(&mutation, &route, report_mode);
+        let previous = self.offer_cursor(mutation.method, aim);
+        let glide = self.wait_for_landing(report_mode, admission.pid, policy, previous, aim);
         // Time passes between the first gate and here (the busy wait, another holder of the
         // interaction lock, a takeover wait): the last pass runs the gate again under the lock,
         // after every wait, and nothing is SENT before it. (The exec permit and the marker
         // recovery come earlier; they send nothing.)
-        let lock = match self.last_pass(&mutation, &route, &mut admission, pausing, object) {
+        let lock = match self.last_pass(&mutation, &route, &mut admission, (pausing, object, glide))
+        {
             Ok(lock) => lock,
             Err(refused) => {
                 let (stage, out) = *refused;

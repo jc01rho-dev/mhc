@@ -4,10 +4,9 @@
 //! - Linux: `/proc/<pid>/stat`, fields 4 (ppid), 3 (state) and 22 (start in clock ticks since boot),
 //!   kept boot-relative so a stepped wall clock (an NTP step, a VM resume) never changes it, plus
 //!   `/proc/sys/kernel/random/boot_id`;
-//! - macOS: `ps -o ppid=,stat=,lstart=` in UTC, whole seconds (UTC has no repeated hour, so this agrees
-//!   with the kernel's stamp all year). senpi reads `sysctl(KERN_PROC)` through `bun:ffi` where it can; the
-//!   libproc/`sysctl` binding this crate now carries is used for the kill guard's table and the darwin zombie
-//!   probe (`darwin_process_table`), and this pid-scoped reader keeps the `ps` form.
+//! - macOS: shared `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID, pid)` reader over 64-bit
+//!   `struct kinfo_proc` (senpi#8593, self-checked once against this process so a shifted layout reads
+//!   nothing rather than a wrong parent); `parse_ps_identity` / `run_bounded_stdout` stay as helpers.
 //! - anything else: `None`.
 //!
 //! `started_at_ms` is derived the same way on every read on one boot, so two reads of one process
@@ -85,13 +84,185 @@ pub fn read_kernel_process_identity(pid: u32) -> Option<KernelProcessIdentity> {
     if pid == 0 {
         return None;
     }
-    let stdout = run_bounded_stdout(
-        "ps",
-        &["-o", "ppid=,stat=,lstart=", "-p", &pid.to_string()],
-        &[("LC_ALL", "C"), ("LANG", "C"), ("TZ", "UTC")],
-        std::time::Duration::from_millis(POSIX_IDENTITY_READ_TIMEOUT_MS),
-    )?;
-    parse_ps_identity(&stdout)
+    let record = read_darwin_kinfo_proc(pid)?;
+    Some(KernelProcessIdentity {
+        ppid: record.ppid,
+        started_at_ms: record.started_at_ms()?,
+        boot_id: None,
+        zombie: record.zombie,
+    })
+}
+
+/// `struct kinfo_proc` (darwin, 64-bit): its size, `p_starttime` (`tv_sec`, `tv_usec`), `p_stat`,
+/// `p_pid` and `e_ppid` (senpi#8593).
+pub const DARWIN_KINFO_PROC_BYTES: usize = 648;
+const DARWIN_KINFO_STARTTIME_SEC_OFFSET: usize = 0;
+const DARWIN_KINFO_STARTTIME_USEC_OFFSET: usize = 8;
+const DARWIN_KINFO_STAT_OFFSET: usize = 36;
+const DARWIN_KINFO_PID_OFFSET: usize = 40;
+const DARWIN_KINFO_PPID_OFFSET: usize = 560;
+const DARWIN_SZOMB: u8 = 5;
+/// Upper bound matching JS `Date` max timestamp (`8.64e15 ms`) so corrupted `tv_sec` values are rejected.
+const DARWIN_MAX_STARTTIME_SEC: u64 = 8_640_000_000_000;
+
+/// One decoded darwin 64-bit `struct kinfo_proc` record (senpi#8593).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DarwinKinfoRecord {
+    pub pid: u32,
+    pub ppid: u32,
+    pub start_tv_sec: u64,
+    pub start_tv_usec: u32,
+    pub zombie: bool,
+}
+
+impl DarwinKinfoRecord {
+    /// Whole-second UTC start timestamp in milliseconds.
+    pub fn started_at_ms(self) -> Option<u64> {
+        self.start_tv_sec.checked_mul(1_000)
+    }
+
+    /// `<sec>.<usec>` start string matching `libproc::bsd_info::BSDInfo`'s `pbi_start_tvsec`/`tvusec`.
+    pub fn libproc_start_string(self) -> String {
+        format!("{}.{:06}", self.start_tv_sec, self.start_tv_usec)
+    }
+}
+
+/// Parses one 64-bit darwin `struct kinfo_proc` buffer and rejects wrong length, mismatched `p_pid`,
+/// or invalid `p_starttime` (senpi#8593).
+pub fn parse_darwin_kinfo_proc(bytes: &[u8], expected_pid: u32) -> Option<DarwinKinfoRecord> {
+    if bytes.len() != DARWIN_KINFO_PROC_BYTES {
+        return None;
+    }
+    let expected_i32 = i32::try_from(expected_pid).ok()?;
+    if expected_i32 <= 0 {
+        return None;
+    }
+    let pid = i32::from_le_bytes(
+        bytes
+            .get(DARWIN_KINFO_PID_OFFSET..DARWIN_KINFO_PID_OFFSET + 4)?
+            .try_into()
+            .ok()?,
+    );
+    if pid != expected_i32 {
+        return None;
+    }
+    let tv_sec = i64::from_le_bytes(
+        bytes
+            .get(DARWIN_KINFO_STARTTIME_SEC_OFFSET..DARWIN_KINFO_STARTTIME_SEC_OFFSET + 8)?
+            .try_into()
+            .ok()?,
+    );
+    let tv_usec = i32::from_le_bytes(
+        bytes
+            .get(DARWIN_KINFO_STARTTIME_USEC_OFFSET..DARWIN_KINFO_STARTTIME_USEC_OFFSET + 4)?
+            .try_into()
+            .ok()?,
+    );
+    let start_tv_sec = u64::try_from(tv_sec)
+        .ok()
+        .filter(|&sec| sec > 0 && sec <= DARWIN_MAX_STARTTIME_SEC)?;
+    let start_tv_usec = u32::try_from(tv_usec)
+        .ok()
+        .filter(|&usec| usec < 1_000_000)?;
+    let ppid_raw = i32::from_le_bytes(
+        bytes
+            .get(DARWIN_KINFO_PPID_OFFSET..DARWIN_KINFO_PPID_OFFSET + 4)?
+            .try_into()
+            .ok()?,
+    );
+    let ppid = u32::try_from(ppid_raw).ok()?;
+    let zombie = bytes.get(DARWIN_KINFO_STAT_OFFSET).copied()? == DARWIN_SZOMB;
+    Some(DarwinKinfoRecord {
+        pid: expected_pid,
+        ppid,
+        start_tv_sec,
+        start_tv_usec,
+        zombie,
+    })
+}
+
+/// Layout self-check for the pinned `struct kinfo_proc` offsets: reading this process must yield its
+/// own pid, parent pid and a non-zombie state (senpi#8593).
+pub fn darwin_kinfo_self_check(
+    read: impl FnOnce(u32) -> Option<DarwinKinfoRecord>,
+    own_pid: u32,
+    own_ppid: u32,
+) -> bool {
+    matches!(
+        read(own_pid),
+        Some(record) if record.pid == own_pid && record.ppid == own_ppid && !record.zombie
+    )
+}
+
+/// Reads one darwin `struct kinfo_proc` record via `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID, pid)`,
+/// gated by a once-per-process layout self-check against this process (senpi#8593).
+#[cfg(target_os = "macos")]
+pub fn read_darwin_kinfo_proc(pid: u32) -> Option<DarwinKinfoRecord> {
+    darwin_sysctl::read(pid)
+}
+
+#[cfg(target_os = "macos")]
+mod darwin_sysctl {
+    #![allow(unsafe_code)]
+    //! `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID, pid)` binding through `nix::libc` (senpi#8593).
+    //! Seatbelt allows `proc_pidinfo` on self but can deny it on a child after `exec`; querying one
+    //! pid through `sysctl` works under the engine Seatbelt profile.
+
+    use super::{
+        DARWIN_KINFO_PROC_BYTES, DarwinKinfoRecord, darwin_kinfo_self_check,
+        parse_darwin_kinfo_proc,
+    };
+    use nix::libc;
+    use std::sync::OnceLock;
+
+    const CTL_KERN: i32 = 1;
+    const KERN_PROC: i32 = 14;
+    const KERN_PROC_PID: i32 = 1;
+
+    fn read_raw(pid: u32) -> Option<DarwinKinfoRecord> {
+        let pid_i32 = i32::try_from(pid).ok()?;
+        if pid_i32 <= 0 {
+            return None;
+        }
+        let mut mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid_i32];
+        let mut buffer = [0_u8; DARWIN_KINFO_PROC_BYTES];
+        let mut length = buffer.len();
+        // SAFETY: `mib` holds 4 `i32` entries (`CTL_KERN`, `KERN_PROC`, `KERN_PROC_PID`, `pid`),
+        // `buffer` is a writable array of `length` bytes, and no new value is supplied (`newp` is
+        // null and `newlen` is 0).
+        let status = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                4,
+                buffer.as_mut_ptr().cast(),
+                &mut length,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status != 0 || length != DARWIN_KINFO_PROC_BYTES {
+            return None;
+        }
+        parse_darwin_kinfo_proc(&buffer, pid)
+    }
+
+    fn reader_is_sane() -> bool {
+        static SANE: OnceLock<bool> = OnceLock::new();
+        *SANE.get_or_init(|| {
+            darwin_kinfo_self_check(
+                read_raw,
+                std::process::id(),
+                std::os::unix::process::parent_id(),
+            )
+        })
+    }
+
+    pub(super) fn read(pid: u32) -> Option<DarwinKinfoRecord> {
+        if !reader_is_sane() {
+            return None;
+        }
+        read_raw(pid)
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -336,5 +507,130 @@ mod tests {
         assert_eq!(identity.ppid, std::process::id());
         assert!(identity.started_at_ms >= me.started_at_ms);
         assert_eq!(identity.boot_id, me.boot_id);
+    }
+
+    fn kinfo_bytes(pid: i32, ppid: i32, tv_sec: i64, tv_usec: i32, stat: u8) -> Vec<u8> {
+        let mut buf = vec![0_u8; DARWIN_KINFO_PROC_BYTES];
+        buf[DARWIN_KINFO_STARTTIME_SEC_OFFSET..DARWIN_KINFO_STARTTIME_SEC_OFFSET + 8]
+            .copy_from_slice(&tv_sec.to_le_bytes());
+        buf[DARWIN_KINFO_STARTTIME_USEC_OFFSET..DARWIN_KINFO_STARTTIME_USEC_OFFSET + 4]
+            .copy_from_slice(&tv_usec.to_le_bytes());
+        buf[DARWIN_KINFO_STAT_OFFSET] = stat;
+        buf[DARWIN_KINFO_PID_OFFSET..DARWIN_KINFO_PID_OFFSET + 4]
+            .copy_from_slice(&pid.to_le_bytes());
+        buf[DARWIN_KINFO_PPID_OFFSET..DARWIN_KINFO_PPID_OFFSET + 4]
+            .copy_from_slice(&ppid.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn a_darwin_kinfo_record_decodes_pid_ppid_start_and_zombie_state() {
+        let bytes = kinfo_bytes(4242, 77, 1_795_262_400, 4_021, 2);
+        let record = parse_darwin_kinfo_proc(&bytes, 4242).expect("valid kinfo_proc");
+        assert_eq!(
+            record,
+            DarwinKinfoRecord {
+                pid: 4242,
+                ppid: 77,
+                start_tv_sec: 1_795_262_400,
+                start_tv_usec: 4_021,
+                zombie: false,
+            }
+        );
+        assert_eq!(record.started_at_ms(), Some(1_795_262_400_000));
+        assert_eq!(record.libproc_start_string(), "1795262400.004021");
+
+        let zombie_bytes = kinfo_bytes(4242, 77, 1_795_262_400, 0, DARWIN_SZOMB);
+        assert!(
+            parse_darwin_kinfo_proc(&zombie_bytes, 4242)
+                .expect("zombie kinfo_proc")
+                .zombie
+        );
+    }
+
+    #[test]
+    fn a_darwin_kinfo_record_with_bad_length_pid_or_start_is_rejected() {
+        let valid = kinfo_bytes(42, 1, 1_795_262_400, 123, 2);
+        assert_eq!(parse_darwin_kinfo_proc(&valid[..647], 42), None);
+        let mut oversized = valid.clone();
+        oversized.push(0);
+        assert_eq!(parse_darwin_kinfo_proc(&oversized, 42), None);
+        assert_eq!(parse_darwin_kinfo_proc(&valid, 43), None);
+        assert_eq!(
+            parse_darwin_kinfo_proc(&kinfo_bytes(0, 1, 100, 0, 2), 0),
+            None
+        );
+        assert_eq!(
+            parse_darwin_kinfo_proc(&kinfo_bytes(42, 1, 0, 0, 2), 42),
+            None
+        );
+        assert_eq!(
+            parse_darwin_kinfo_proc(&kinfo_bytes(42, 1, -5, 0, 2), 42),
+            None
+        );
+        assert_eq!(
+            parse_darwin_kinfo_proc(
+                &kinfo_bytes(42, 1, (DARWIN_MAX_STARTTIME_SEC + 1) as i64, 0, 2),
+                42
+            ),
+            None
+        );
+        assert_eq!(
+            parse_darwin_kinfo_proc(&kinfo_bytes(42, 1, 100, -1, 2), 42),
+            None
+        );
+        assert_eq!(
+            parse_darwin_kinfo_proc(&kinfo_bytes(42, 1, 100, 1_000_000, 2), 42),
+            None
+        );
+        assert_eq!(
+            parse_darwin_kinfo_proc(&kinfo_bytes(42, -1, 100, 0, 2), 42),
+            None
+        );
+    }
+
+    #[test]
+    fn darwin_kinfo_self_check_requires_matching_live_self_record() {
+        let own = DarwinKinfoRecord {
+            pid: 500,
+            ppid: 100,
+            start_tv_sec: 1_795_262_400,
+            start_tv_usec: 10,
+            zombie: false,
+        };
+        assert!(darwin_kinfo_self_check(|_| Some(own), 500, 100));
+        assert!(!darwin_kinfo_self_check(|_| Some(own), 500, 101));
+        assert!(!darwin_kinfo_self_check(|_| Some(own), 501, 100));
+        assert!(!darwin_kinfo_self_check(
+            |_| Some(DarwinKinfoRecord {
+                zombie: true,
+                ..own
+            }),
+            500,
+            100
+        ));
+        assert!(!darwin_kinfo_self_check(|_| None, 500, 100));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_sysctl_identifies_this_process_and_its_child() {
+        let me = read_kernel_process_identity(std::process::id()).expect("own identity");
+        assert_eq!(me.ppid, std::os::unix::process::parent_id());
+        assert!(!me.zombie);
+        assert_eq!(me.boot_id, None);
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep starts");
+        let pid = child.id();
+        let identity = read_kernel_process_identity(pid).expect("child identity");
+        let _killed = child.kill();
+        let _waited = child.wait();
+        assert_eq!(identity.ppid, std::process::id());
+        assert!(identity.started_at_ms >= me.started_at_ms);
+        assert!(!identity.zombie);
+        assert_eq!(read_kernel_process_identity(pid), None);
     }
 }

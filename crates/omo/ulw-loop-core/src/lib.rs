@@ -24,6 +24,7 @@ pub mod driver_objective_ack;
 pub mod evidence;
 pub mod evidence_artifacts;
 pub mod evidence_ignore;
+pub mod evidence_retention;
 pub mod goal_status;
 pub mod ledger;
 pub mod paths;

@@ -12,7 +12,8 @@ use tokio::process::{Child, Command};
 use crate::channel::TOOL_CHILD_ROLE_ENV;
 use crate::entry::TOOL_CHILD_GENERATION_ENV;
 use crate::launch_env_names::{
-    ProcessEnv, TOOL_CHILD_LEDGER_ENV, TOOL_CHILD_REENTRY_ENV, TOOL_CHILD_REFS_ROOT_ENV,
+    ProcessEnv, TOOL_CHILD_JOB_ENV, TOOL_CHILD_LEDGER_ENV, TOOL_CHILD_REENTRY_ENV,
+    TOOL_CHILD_REFS_ROOT_ENV,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +42,8 @@ pub struct SpawnToolChildOptions {
     pub refs_root: String,
     /// This generation's ledger: the child sweeps the owned groups it names if its host disappears.
     pub ledger_path: String,
+    /// Windows: the name the server gives this generation's Job Object (the launch shim opens it by name).
+    pub job_name: Option<String>,
 }
 
 pub fn spawn_tool_child(options: SpawnToolChildOptions) -> std::io::Result<Child> {
@@ -64,6 +67,9 @@ fn spawn_tool_child_withholding(
     let reentry = serde_json::to_string(&options.command).map_err(std::io::Error::other)?;
     env.insert(TOOL_CHILD_REENTRY_ENV.to_string(), reentry);
     env.insert(TOOL_CHILD_LEDGER_ENV.to_string(), options.ledger_path);
+    if let Some(job_name) = options.job_name {
+        env.insert(TOOL_CHILD_JOB_ENV.to_string(), job_name);
+    }
     // senpi#7901: names the launch declared engine-only stay in the engine and its extensions; the tool child
     // runs the model's terminal jobs, so every child it starts inherits this view (senpi `tool-child/client.ts`).
     maho_process_env::env_scrub::withhold_names(&mut env, engine_only);
@@ -151,6 +157,7 @@ mod tests {
                 cwd: dir.path().to_path_buf(),
                 refs_root: "/refs".into(),
                 ledger_path: "/ledger".into(),
+                job_name: None,
             },
             &engine_only,
         )
@@ -186,6 +193,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             refs_root: "/refs".into(),
             ledger_path: "/ledger".into(),
+            job_name: None,
         })
         .expect("spawn");
         let output =

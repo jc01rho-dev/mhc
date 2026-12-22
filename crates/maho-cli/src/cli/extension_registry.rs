@@ -681,7 +681,7 @@ fn orca_prefill() -> Box<dyn Extension> {
 /// Linked user/omo extension ports (`crates/extensions/*`) whose crate publishes the constructor.
 /// `pi-comment-checker` uses the SUL `comment-checker-core` helpers with `omo` and the MIT
 /// `maho-comment-checker` crate without it.
-const USER_FACTORY_COUNT: usize = 20;
+const USER_FACTORY_COUNT: usize = 21;
 static USER_FACTORIES: [NativeExtension; USER_FACTORY_COUNT] = [
     NativeExtension {
         id: "pi-ast-grep",
@@ -762,6 +762,13 @@ static USER_FACTORIES: [NativeExtension; USER_FACTORY_COUNT] = [
     },
     NativeExtension {
         id: "omomeow-worker",
+        crate_name: "maho-ext-omomeow",
+        factory: omomeow,
+    },
+    // The gateway and the shipped worker pass `<home>/src/model-provider.ts` as `--extension`; after
+    // TypeScript entries stopped mapping by package name, its stem needs its own id to resolve.
+    NativeExtension {
+        id: "model-provider",
         crate_name: "maho-ext-omomeow",
         factory: omomeow,
     },

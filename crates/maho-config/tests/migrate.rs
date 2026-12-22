@@ -402,3 +402,35 @@ fn missing_home_is_an_error() {
     let result = run_startup_migration_with(&t.home, &t.env(), None, process());
     assert!(result.error.is_some());
 }
+
+#[test]
+fn codex_config_migration_uses_explicit_env_omo_home() {
+    let t = Tree::new();
+    let home_source = t.write(
+        "home/.omo/config.jsonc",
+        r#"{"[senpi]": {"categories": {"quick": {"model": "p/home"}}}}"#,
+    );
+    let env_source = t.write(
+        "custom-omo/config.jsonc",
+        r#"{"[senpi]": {"categories": {"quick": {"model": "p/env"}}}}"#,
+    );
+    let custom_omo = t.root.join("custom-omo");
+    let mut env = t.env();
+    env.insert("OMO_HOME".into(), custom_omo.to_string_lossy().into_owned());
+
+    let result = run_startup_migration_with(&t.home, &env, Some(&t.home), process());
+    assert_eq!(result.error, None, "{result:?}");
+
+    let value = read(&custom_omo.join("omo.jsonc"));
+    assert_eq!(
+        value["[native]"]["categories"]["quick"]["model"],
+        json!("p/env")
+    );
+    assert!(!env_source.exists());
+    assert_eq!(result.migrated_from, vec![env_source]);
+    let backup_dirs = backups(&custom_omo, "migration-backup-");
+    assert_eq!(backup_dirs.len(), 1);
+    assert!(backup_dirs[0].join("config.jsonc").exists());
+    assert!(home_source.exists(), "home/.omo must remain untouched");
+    assert!(!t.home.join(".omo/omo.jsonc").exists());
+}

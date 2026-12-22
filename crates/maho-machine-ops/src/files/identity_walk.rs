@@ -183,9 +183,8 @@ pub(crate) fn walked(start: &Path, root: &Path, full: &Path) -> PathBuf {
     resolve(start, relative)
 }
 
-/// Resolve the identity directories for a walk starting at `root`, refusing a root inside one
-/// (senpi `identityWalk`).
-pub async fn identity_walk(root: &Path) -> Result<IdentityWalk, MachineOpError> {
+/// The protected identity directories as written, canonical, and (on Linux) through every bind mount.
+pub async fn protected_directories() -> Result<Vec<PathBuf>, MachineOpError> {
     let originals = identity_directories();
     let mut canonical: Vec<PathBuf> = Vec::new();
     for dir in &originals {
@@ -211,6 +210,13 @@ pub async fn identity_walk(root: &Path) -> Result<IdentityWalk, MachineOpError> 
             }
         }
     }
+    Ok(dirs)
+}
+
+/// Resolve the identity directories for a walk starting at `root`, refusing a root inside one
+/// (senpi `identityWalk`).
+pub async fn identity_walk(root: &Path) -> Result<IdentityWalk, MachineOpError> {
+    let dirs = protected_directories().await?;
     let start = canonicalize_filesystem_path(root).await?;
     if let Some(denied) = dirs.iter().find(|dir| inside(dir, &start)) {
         return Err(refused(denied));

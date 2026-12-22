@@ -46,9 +46,10 @@ pub fn choose_base_dir(
         "t{}",
         &sha1_hex(&format!("{}{}", repo_root.to_string_lossy(), id))[..10]
     );
-    let home_base = home_dir.join(".omo").join("wt").join(&segment);
+    let omo_home = omo_home_from_env(home_dir, std::env::var("OMO_HOME").ok().as_deref());
+    let home_base = omo_home.join("wt").join(&segment);
     let repo_device = io.stat_dev(repo_root)?;
-    let mut home_parent = home_dir.join(".omo");
+    let mut home_parent = omo_home;
     let home_device = loop {
         match io.stat_dev(&home_parent) {
             Ok(device) => break device,
@@ -107,4 +108,23 @@ pub fn choose_base_dir(
         base_dir: home_base,
         cross_device: true,
     })
+}
+
+fn omo_home_from_env(home: &std::path::Path, configured: Option<&str>) -> std::path::PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return home.join(".omo");
+    };
+    let absolute = std::path::absolute(std::path::Path::new(raw))
+        .unwrap_or_else(|_| std::path::PathBuf::from(raw));
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }

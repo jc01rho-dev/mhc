@@ -4,6 +4,27 @@ use maho_ext_api::{
     ExtensionFailure, ExtensionHandlerOptions,
 };
 use std::sync::Arc;
+/// One background attach's outcome, published once it settles (`None` while still running).
+type AttachRx = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+/// The session_start lifecycle a re-entrant SessionStart or SessionShutdown shares with the attach task.
+/// One mutex serializes task spawns and handle stores with shutdown's closure (so a task spawned after
+/// shutdown cannot escape it), and `generation` lets a superseded attach stop before it takes the
+/// service instead of being aborted mid-attach (attach_session_with_options' cleanup is not
+/// cancellation-safe).
+#[derive(Default)]
+struct SessionTasks {
+    generation: u64,
+    closed: bool,
+    publisher: Option<tokio::task::AbortHandle>,
+    prompt_watcher: Option<tokio::task::AbortHandle>,
+}
+/// Whether `generation`'s attach is still the live session start (neither superseded nor shut down).
+fn session_attach_is_current(tasks: &std::sync::Mutex<SessionTasks>, generation: u64) -> bool {
+    let state = tasks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    !state.closed && state.generation == generation
+}
 pub fn register_mcp_lifecycle(
     api: &mut ExtensionApi,
     registry: Arc<HostMcpRegistry>,
@@ -17,6 +38,14 @@ pub fn register_mcp_lifecycle_with_tool_search(
     owner: u64,
     tool_search: Option<Arc<tokio::sync::Mutex<maho_ext_tool_search::service::ToolSearchService>>>,
 ) -> Arc<tokio::sync::Mutex<McpService>> {
+    api.register_flag(
+        MCP_CONFIG_FLAG,
+        maho_ext_api::FlagType::String { default: None },
+        Some(
+            "Attach MCP servers for this session only from a JSON file ({\"mcpServers\":{...}})"
+                .into(),
+        ),
+    );
     // The published registration snapshot the reveal hooks read: never the service mutex, so an input or a
     // `read` never queues behind an in-flight attach (upstream reads `binding.registration` synchronously).
     let mut mcp = McpService::new(registry, owner);
@@ -25,7 +54,10 @@ pub fn register_mcp_lifecycle_with_tool_search(
     if crate::config::role_restricted(&api.profile.session_context) {
         mcp.restrict_to_builtin_servers();
     }
+    mcp.set_session_kind(api.profile.session_kind);
     let skill_access = mcp.skill_reveal_access();
+    let mcp_instructions = mcp.mcp_instructions_handle();
+    let background_cancel = mcp.background_cancel();
     let service = Arc::new(tokio::sync::Mutex::new(mcp));
     let publish_events = api.events.clone();
     let inventory_service = service.clone();
@@ -40,6 +72,10 @@ pub fn register_mcp_lifecycle_with_tool_search(
     );
     let command_events = publish_events.clone();
     let pending_service = service.clone();
+    // upstream `registerMcpCommands(pi, service, () => attachPromise)`: the `/mcp` commands wait for
+    // the session_start attach, which runs in the background.
+    let latest_attach: Arc<std::sync::Mutex<Option<AttachRx>>> = Arc::default();
+    let pending_latest = latest_attach.clone();
     let entry_api = Arc::new(ExtensionApi::new(
         api.registered.clone(),
         api.profile.clone(),
@@ -56,7 +92,15 @@ pub fn register_mcp_lifecycle_with_tool_search(
             service: service.clone(),
             pending_attach: Arc::new(move || {
                 let service = pending_service.clone();
+                let attach = pending_latest
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 Box::pin(async move {
+                    if let Some(rx) = attach {
+                        // A failed attach is reported by session_start and the next turn.
+                        let _settled = wait_for_attach(rx).await;
+                    }
                     let (deferred, deferred_reg) = {
                         let service = service.lock().await;
                         (service.deferred_attach(), service.deferred_registration())
@@ -93,14 +137,14 @@ pub fn register_mcp_lifecycle_with_tool_search(
         api.events.clone(),
         api.runtime.clone(),
     )));
-    // The deferred attach publisher outlives `session_start`; shutdown (which precedes every reload
-    // or replacement invalidation) aborts it so the old runtime's work stops with the runtime.
-    let attach_publisher: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>> = Arc::default();
-    let start_publisher = attach_publisher.clone();
-    // The prompt re-registration watcher outlives `session_start` too; shutdown aborts it the same way.
-    let prompt_watcher: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>> = Arc::default();
-    let start_prompt_watcher = prompt_watcher.clone();
-    let shutdown_prompt_watcher = prompt_watcher.clone();
+    // The deferred attach publisher and the prompt re-registration watcher outlive `session_start`;
+    // shutdown (which precedes every reload or replacement invalidation) aborts them so the old
+    // runtime's work stops with the runtime. The detached session_start attach task is never aborted:
+    // a superseded or shut-down generation stops before it takes the service, so an attach already
+    // inside `attach_session_with_options` finishes and `dispose()` cleans up behind it.
+    let session_tasks: Arc<std::sync::Mutex<SessionTasks>> = Arc::default();
+    let start_tasks = session_tasks.clone();
+    let shutdown_tasks = session_tasks.clone();
     let start = service.clone();
     let start_registrar = registrar.clone();
     let start_search = tool_search.clone();
@@ -196,6 +240,8 @@ pub fn register_mcp_lifecycle_with_tool_search(
             ..Default::default()
         },
     );
+    let start_latest = latest_attach.clone();
+    let start_runtime = api.runtime.clone();
     api.on(
         EventKind::SessionStart,
         Arc::new(move |event, ctx| {
@@ -203,93 +249,114 @@ pub fn register_mcp_lifecycle_with_tool_search(
             if matches!(event, ExtensionEvent::SessionStart(start) if start.sizes_only) {
                 return Box::pin(async { Ok(EventResult::None) });
             }
+            // Read on every attach, so /new, a switch, fork or resume keep the session's servers.
+            let mcp_config = session_mcp_config(&start_runtime);
             let start_binding = binding.clone();
             let service_handle = start.clone();
             let registrar = start_registrar.clone();
             let tool_search = start_search.clone();
             let events = start_events.clone();
-            let attach_publisher = start_publisher.clone();
-            let prompt_watcher_handle = start_prompt_watcher.clone();
             // The async block below runs on every SessionStart, so the two prompt handles are cloned here rather
             // than moved out of the `Fn` closure (which could only be consumed once).
             let start_prompt_api = start_prompt_api.clone();
             let start_prompt_registered = start_prompt_registered.clone();
-            Box::pin(async move {
-                let env = std::env::vars().collect();
-                let mut service = service_handle.lock().await;
-                service.set_elicitation_ui(if ctx.has_ui {
-                    Some(ctx.ui.clone())
-                } else {
-                    None
-                });
-                service.set_session_mode(ctx.mode);
-                // Upstream `sessionManager: binding.context.sessionManager`: tools registered for
-                // this binding serve only calls from this session.
-                service
-                    .session_binding()
-                    .bind_session(ctx.session_manager.session_id());
-                // Bind the registration seam once; `attach_session` registers through it
-                // (upstream `attachSession`) and the deferred startup connects re-use it.
-                service.set_policy_notice_event(Arc::new({
-                    let events = events.clone();
-                    move |notice| {
-                        // Notices from a connect that outlived a reload are dropped with the runtime.
-                        let _stale = events.try_emit("security_notice", &notice);
-                    }
-                }));
-                service.bind_self(Arc::downgrade(&service_handle));
-                service.bind_registration(registrar, tool_search);
-                service
-                    .attach_session(
-                        &ctx.cwd,
-                        &ctx.agent_dir,
-                        &env,
-                        ctx.is_project_trusted(),
-                        &ctx.registered_mcp_servers,
-                    )
-                    .await
-                    .map_err(|error| ExtensionFailure::new(error.to_string()))?;
-                // Upstream `bindMcpMrtrPresentation(pi, ctx.ui)` after attach: the binding's MRTR presentation.
-                service.bind_mcp_mrtr_presentation(&ctx.ui);
-                *start_binding
+            let latest = start_latest.clone();
+            let tasks = start_tasks.clone();
+            let generation = {
+                let mut state = tasks
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(service.session_binding());
-                // Upstream `promptCommands.register()` after attach, then a re-register on every later catalog
-                // generation (`onMcpRegistrationChanged`): a prompt that arrives in a later generation still
-                // becomes a command (senpi#7249). The commands read the service's published prompt snapshot at
-                // invocation time, so they always use the prompt the server offers now.
-                let prompt_live = service.prompt_servers_access();
-                let mut prompt_changes = service.on_registration_changed();
-                let session_prompt_api = start_prompt_api.clone();
-                let session_prompt_registered = start_prompt_registered.clone();
-                drop(service);
-                if let Ok(mut prompt_api) = session_prompt_api.lock() {
-                    let mut registered = session_prompt_registered
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.closed = false;
+                state.generation = state.generation.wrapping_add(1);
+                state.generation
+            };
+            // index.ts `void work`: first paint does not wait for the attach; prompt preparation
+            // (BeforeAgentStart) and the `/mcp` commands wait for its outcome instead.
+            let (attach_tx, attach_rx) = tokio::sync::watch::channel(None);
+            *latest
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(attach_rx);
+            let task_ctx = ctx.clone();
+            let task_tasks = tasks.clone();
+            tokio::spawn(async move {
+                let ctx = task_ctx.clone();
+                // A superseded or shut-down attach publishes no outcome: its waiters see the channel
+                // close ("ended without a result"), as they did when shutdown aborted the task.
+                let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let cancelled_flag = cancelled.clone();
+                let outcome: Result<(), ExtensionFailure> = async move {
+                    let env = std::env::vars().collect();
+                    let mut service = service_handle.lock().await;
+                    // A newer SessionStart or SessionShutdown superseded this attach while it waited for
+                    // the service: stop before touching it. An attach already inside
+                    // attach_session_with_options is never aborted mid-await; it finishes here and the
+                    // shutdown dispose (or the next attach) then starts from a consistent service.
+                    if !session_attach_is_current(&task_tasks, generation) {
+                        cancelled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return Ok(());
+                    }
+                    service.set_elicitation_ui(if ctx.has_ui {
+                        Some(ctx.ui.clone())
+                    } else {
+                        None
+                    });
+                    service.set_session_mode(ctx.mode);
+                    // Upstream `sessionManager: binding.context.sessionManager`: tools registered for
+                    // this binding serve only calls from this session.
+                    service
+                        .session_binding()
+                        .bind_session(ctx.session_manager.session_id());
+                    // Bind the registration seam once; `attach_session` registers through it
+                    // (upstream `attachSession`) and the deferred startup connects re-use it.
+                    service.set_policy_notice_event(Arc::new({
+                        let events = events.clone();
+                        move |notice| {
+                            // Notices from a connect that outlived a reload are dropped with the runtime.
+                            let _stale = events.try_emit("security_notice", &notice);
+                        }
+                    }));
+                    service.bind_self(Arc::downgrade(&service_handle));
+                    service.bind_registration(registrar, tool_search);
+                    service
+                        .attach_session_with_options(crate::service::McpAttachOptions {
+                            cwd: &ctx.cwd,
+                            agent_dir: &ctx.agent_dir,
+                            env: &env,
+                            project_trusted: ctx.is_project_trusted(),
+                            declarations: &ctx.registered_mcp_servers,
+                            mcp_config: mcp_config.as_ref(),
+                        })
+                        .await
+                        .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                    // Upstream `bindMcpMrtrPresentation(pi, ctx.ui)` after attach: the binding's MRTR presentation.
+                    service.bind_mcp_mrtr_presentation(&ctx.ui);
+                    *start_binding
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let servers = prompt_live
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
-                    let _ = crate::prompts::register_mcp_prompt_commands(
-                        &mut prompt_api,
-                        &servers,
-                        &mut registered,
-                        &prompt_live,
-                    );
-                }
-                let prompt_watcher_task = tokio::spawn(async move {
-                    // `subscribe()` marks the generation this attach published as seen, so this fires only for a
-                    // catalog generation that completed later (startup race, list_changed).
-                    while prompt_changes.changed().await.is_ok() {
-                        // A reload invalidates this runtime while a registration may still fire: `register_command`
-                        // panics on a stale runtime, so a generation that arrives after invalidation is dropped.
-                        let Ok(mut prompt_api) = session_prompt_api.lock() else {
-                            return;
-                        };
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(service.session_binding());
+                    // index.ts `attach`: `refreshMcpInstructionsForSession(service)` once the attach settles.
+                    service
+                        .refresh_mcp_instructions(Some(ctx.session_manager.session_id()))
+                        .await;
+                    if !session_attach_is_current(&task_tasks, generation) {
+                        cancelled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return Ok(());
+                    }
+                    // Upstream `promptCommands.register()` after attach, then a re-register on every later catalog
+                    // generation (`onMcpRegistrationChanged`): a prompt that arrives in a later generation still
+                    // becomes a command (senpi#7249). The commands read the service's published prompt snapshot at
+                    // invocation time, so they always use the prompt the server offers now.
+                    let prompt_live = service.prompt_servers_access();
+                    let mut prompt_changes = service.on_registration_changed();
+                    let session_prompt_api = start_prompt_api.clone();
+                    let session_prompt_registered = start_prompt_registered.clone();
+                    drop(service);
+                    if let Ok(mut prompt_api) = session_prompt_api.lock() {
+                        // `register_command` panics on a stale runtime: a reload invalidated it while this
+                        // attach was in flight, so this generation publishes no prompt commands.
                         if prompt_api.runtime.assert_active().is_err() {
-                            return;
+                            cancelled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            return Ok(());
                         }
                         let mut registered = session_prompt_registered
                             .lock()
@@ -305,43 +372,94 @@ pub fn register_mcp_lifecycle_with_tool_search(
                             &prompt_live,
                         );
                     }
-                });
-                // Attach no longer completes inside session_start, so publish the session-owned snapshot on
-                // the bound runner bus once the deferred startup connect settles (pinned
-                // `onWireStatusChanged`); later changes publish via the reconnect/command paths.
-                let publish_service = service_handle.clone();
-                let publisher = tokio::spawn(async move {
-                    // PERF-DIVERGENCE(senpi mcp index.ts): upstream awaits attach settle without any lock; this port wrapped the wait in the service Mutex guard, blocking other lockers up to 5s. Now the guard is dropped before awaiting. Output is identical.
-                    let (deferred, deferred_reg) = {
+                    let prompt_watcher_task = tokio::spawn(async move {
+                        // `subscribe()` marks the generation this attach published as seen, so this fires only for a
+                        // catalog generation that completed later (startup race, list_changed).
+                        while prompt_changes.changed().await.is_ok() {
+                            // A reload invalidates this runtime while a registration may still fire: `register_command`
+                            // panics on a stale runtime, so a generation that arrives after invalidation is dropped.
+                            let Ok(mut prompt_api) = session_prompt_api.lock() else {
+                                return;
+                            };
+                            if prompt_api.runtime.assert_active().is_err() {
+                                return;
+                            }
+                            let mut registered = session_prompt_registered
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let servers = prompt_live
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone();
+                            let _ = crate::prompts::register_mcp_prompt_commands(
+                                &mut prompt_api,
+                                &servers,
+                                &mut registered,
+                                &prompt_live,
+                            );
+                        }
+                    });
+                    // Attach no longer completes inside session_start, so publish the session-owned snapshot on
+                    // the bound runner bus once the deferred startup connect settles (pinned
+                    // `onWireStatusChanged`); later changes publish via the reconnect/command paths.
+                    let publish_service = service_handle.clone();
+                    let publisher = tokio::spawn(async move {
+                        // PERF-DIVERGENCE(senpi mcp index.ts): upstream awaits attach settle without any lock; this port wrapped the wait in the service Mutex guard, blocking other lockers up to 5s. Now the guard is dropped before awaiting. Output is identical.
+                        let (deferred, deferred_reg) = {
+                            let service = publish_service.lock().await;
+                            (service.deferred_attach(), service.deferred_registration())
+                        };
+                        let timeout = std::time::Duration::from_millis(
+                            crate::startup_race::MCP_ATTACH_SETTLE_TIMEOUT_MS,
+                        );
+                        deferred.wait(timeout).await;
+                        deferred_reg.wait(timeout).await;
                         let service = publish_service.lock().await;
-                        (service.deferred_attach(), service.deferred_registration())
-                    };
-                    let timeout = std::time::Duration::from_millis(
-                        crate::startup_race::MCP_ATTACH_SETTLE_TIMEOUT_MS,
-                    );
-                    deferred.wait(timeout).await;
-                    deferred_reg.wait(timeout).await;
-                    let service = publish_service.lock().await;
-                    let snapshot = service.wire_status_snapshot().await;
-                    // Dropped by design when the runtime went stale before the attach settled.
-                    let _stale = publish_wire_status(&events, &snapshot);
-                });
-                if let Some(previous) = attach_publisher
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .replace(publisher.abort_handle())
-                {
-                    previous.abort();
+                        let snapshot = service.wire_status_snapshot().await;
+                        // Dropped by design when the runtime went stale before the attach settled.
+                        let _stale = publish_wire_status(&events, &snapshot);
+                    });
+                    // Storing the handles and shutdown's closure share one mutex: a task spawned after
+                    // shutdown took the lock is aborted here instead of escaping it.
+                    let mut state = task_tasks
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if state.closed || state.generation != generation {
+                        drop(state);
+                        publisher.abort();
+                        prompt_watcher_task.abort();
+                        cancelled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return Ok(());
+                    }
+                    if let Some(previous) = state.publisher.replace(publisher.abort_handle()) {
+                        previous.abort();
+                    }
+                    if let Some(previous) = state
+                        .prompt_watcher
+                        .replace(prompt_watcher_task.abort_handle())
+                    {
+                        previous.abort();
+                    }
+                    Ok(())
                 }
-                if let Some(previous) = prompt_watcher_handle
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .replace(prompt_watcher_task.abort_handle())
-                {
-                    previous.abort();
+                .await;
+                if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
                 }
-                Ok(EventResult::None)
-            })
+                let result = match outcome {
+                    Ok(()) => Ok(()),
+                    Err(failure) => {
+                        report_mcp_lifecycle_error(
+                            &task_ctx.agent_dir,
+                            "mcp.session_start",
+                            &failure.message,
+                        );
+                        Err(failure.message)
+                    }
+                };
+                attach_tx.send_replace(Some(result));
+            });
+            Box::pin(async { Ok(EventResult::None) })
         }),
     );
     let shutdown = service.clone();
@@ -356,20 +474,26 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
-            if let Some(publisher) = attach_publisher
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
+            // Close the generation under the tasks mutex the attach stores its spawns in: a newer
+            // attach stops before it takes the service, and an attach inside
+            // attach_session_with_options is never aborted mid-await — the dispose below waits for
+            // the service lock and cleans up after it.
             {
-                publisher.abort();
+                let mut state = shutdown_tasks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.closed = true;
+                state.generation = state.generation.wrapping_add(1);
+                if let Some(publisher) = state.publisher.take() {
+                    publisher.abort();
+                }
+                if let Some(watcher) = state.prompt_watcher.take() {
+                    watcher.abort();
+                }
             }
-            if let Some(watcher) = shutdown_prompt_watcher
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-            {
-                watcher.abort();
-            }
+            // A late connect's catalog refresh or registration holds the service lock across a
+            // server round trip; the dispose below would otherwise queue behind it.
+            background_cancel.cancel_all();
             let service = shutdown.clone();
             shutdown_reveal.forget_scope(ctx.session_manager.session_id());
             Box::pin(async move {
@@ -384,104 +508,195 @@ pub fn register_mcp_lifecycle_with_tool_search(
         }),
     );
     // Prompt preparation reuses the in-flight attach, then reads skill declarations on real
-    // turns (never previews) before composing the known MCP instructions.
+    // turns (never previews) before composing the known MCP instructions. Like upstream, it does
+    // not wait for connects the startup race backgrounded: their deferred registration publishes
+    // the tools for the next provider request and their instructions join the next turn's prompt.
     let before = service.clone();
     let before_events = publish_events.clone();
     let before_reveal = skill_reveal.clone();
+    let before_instructions = mcp_instructions;
+    let before_latest = latest_attach.clone();
     api.on(
         EventKind::BeforeAgentStart,
         Arc::new(move |event, ctx| {
             let service = before.clone();
             let events = before_events.clone();
             let reveal = before_reveal.clone();
+            let instructions = before_instructions.clone();
+            let latest = before_latest.clone();
             Box::pin(async move {
-                let ExtensionEvent::BeforeAgentStart(event) = event else {
-                    return Ok(EventResult::None);
-                };
-                // PERF-DIVERGENCE(senpi mcp index.ts): upstream awaits `whenAttachSettled` lock-free; this port held the service Mutex across the wait. Now the guard is dropped before awaiting. Output is identical.
-                let (deferred, deferred_reg) = {
-                    let service = service.lock().await;
-                    (service.deferred_attach(), service.deferred_registration())
-                };
-                let timeout = std::time::Duration::from_millis(
-                    crate::startup_race::MCP_ATTACH_SETTLE_TIMEOUT_MS,
-                );
-                deferred.wait(timeout).await;
-                deferred_reg.wait(timeout).await;
-                let mut service = service.lock().await;
-                if !event.preview && !event.system_prompt_options.skills.is_empty() {
-                    let skills = event
-                        .system_prompt_options
-                        .skills
-                        .iter()
-                        .map(|skill| crate::skills::SkillLike {
-                            name: skill.name.clone(),
-                            file_path: skill.file_path.clone().into(),
-                            base_dir: skill.base_dir.clone().into(),
-                            scope: Some(
-                                match skill.source_info.scope {
-                                    maho_ext_api::SourceScope::Project => "project",
-                                    _ => "user",
-                                }
-                                .into(),
+                // The error fallback logs after the attach/turn future consumes ctx; keep the log dir.
+                let agent_dir = ctx.agent_dir.clone();
+                // index.ts `onBeforeAgentStart`: an error (a failed attach or skill attach included)
+                // is reported to the MCP log and the turn goes on without the MCP block; a failed
+                // attach is not retried, every later turn re-awaits the same rejected outcome.
+                let prepared: Result<EventResult, ExtensionFailure> = async move {
+                    let ExtensionEvent::BeforeAgentStart(event) = event else {
+                        return Ok(EventResult::None);
+                    };
+                    // Like upstream, prompt preparation does not wait for connects the startup race
+                    // backgrounded: their deferred registration publishes the tools for the next provider
+                    // request and their instructions join the next turn's prompt.
+                    let session_id = ctx.session_manager.session_id().to_owned();
+                    // The session_start attach runs in the background; wait for its outcome. The wait is
+                    // bounded like the fork's deferred waits. A timeout or failure is propagated here; the
+                    // detached attach task keeps running, so a later turn awaits the same outcome instead of
+                    // re-attaching. Shutdown cancels a waiting attach without interrupting an in-flight attach.
+                    let attach_rx = latest
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if let Some(rx) = attach_rx {
+                        let outcome: Result<(), String> = match tokio::time::timeout(
+                            std::time::Duration::from_millis(
+                                crate::startup_race::MCP_ATTACH_SETTLE_TIMEOUT_MS,
                             ),
-                            provenance: skill.provenance.as_ref().map(|provenance| {
-                                crate::skills::SkillProvenance {
-                                    kind: provenance.kind.clone(),
-                                    selected_root: provenance.selected_root.clone().into(),
-                                    project_root: provenance.project_root.clone().map(Into::into),
-                                }
-                            }),
-                            allowed_set: skill.allowed_set.as_ref().map(|allowed| {
-                                crate::skills::SkillAllowedSet {
-                                    roots: allowed
-                                        .roots
-                                        .iter()
-                                        .map(|path| std::path::PathBuf::from(path.as_str()))
-                                        .collect(),
-                                    files: allowed
-                                        .files
-                                        .iter()
-                                        .map(|path| std::path::PathBuf::from(path.as_str()))
-                                        .collect(),
-                                    digest: allowed.digest.clone(),
-                                }
-                            }),
-                        })
-                        .collect::<Vec<_>>();
-                    // Upstream `skillReveal.startTurn(contextKey(ctx), skills)`: this scope's turn now lists
-                    // these skills, so a later read of one of their files can recognize it.
-                    let declarations = reveal.start_turn(ctx.session_manager.session_id(), &skills);
-                    let mut warnings = declarations.warnings.clone();
-                    if !declarations.servers.is_empty() {
-                        warnings.extend(
-                            service
-                                .attach_skill_mcp_servers(&declarations)
-                                .await
-                                .map_err(|error| ExtensionFailure::new(error.to_string()))?,
-                        );
+                            wait_for_attach(rx),
+                        )
+                        .await
+                        {
+                            Ok(inner) => inner,
+                            Err(_) => Err("MCP attach timed out".to_string()),
+                        };
+                        outcome.map_err(ExtensionFailure::new)?;
                     }
-                    publish_skill_warnings(&events, &warnings);
+                    if !event.preview && !event.system_prompt_options.skills.is_empty() {
+                        let skills = event
+                            .system_prompt_options
+                            .skills
+                            .iter()
+                            .map(|skill| crate::skills::SkillLike {
+                                name: skill.name.clone(),
+                                file_path: skill.file_path.clone().into(),
+                                base_dir: skill.base_dir.clone().into(),
+                                scope: Some(
+                                    match skill.source_info.scope {
+                                        maho_ext_api::SourceScope::Project => "project",
+                                        _ => "user",
+                                    }
+                                    .into(),
+                                ),
+                                provenance: skill.provenance.as_ref().map(|provenance| {
+                                    crate::skills::SkillProvenance {
+                                        kind: provenance.kind.clone(),
+                                        selected_root: provenance.selected_root.clone().into(),
+                                        project_root: provenance
+                                            .project_root
+                                            .clone()
+                                            .map(Into::into),
+                                    }
+                                }),
+                                allowed_set: skill.allowed_set.as_ref().map(|allowed| {
+                                    crate::skills::SkillAllowedSet {
+                                        roots: allowed
+                                            .roots
+                                            .iter()
+                                            .map(|path| std::path::PathBuf::from(path.as_str()))
+                                            .collect(),
+                                        files: allowed
+                                            .files
+                                            .iter()
+                                            .map(|path| std::path::PathBuf::from(path.as_str()))
+                                            .collect(),
+                                        digest: allowed.digest.clone(),
+                                    }
+                                }),
+                            })
+                            .collect::<Vec<_>>();
+                        // Upstream `skillReveal.startTurn(contextKey(ctx), skills)`: this scope's turn now lists
+                        // these skills, so a later read of one of their files can recognize it.
+                        let declarations =
+                            reveal.start_turn(ctx.session_manager.session_id(), &skills);
+                        let mut warnings = declarations.warnings.clone();
+                        if !declarations.servers.is_empty() {
+                            warnings.extend(
+                                service
+                                    .lock()
+                                    .await
+                                    .attach_skill_mcp_servers(&declarations)
+                                    .await
+                                    .map_err(|error| ExtensionFailure::new(error.to_string()))?,
+                            );
+                        }
+                        publish_skill_warnings(&events, &warnings);
+                    }
+                    // Upstream `injectMcpInstructions(service, event.systemPrompt, ctx.sessionManager?.getSessionId?.())`
+                    // (senpi#8251): only this session's servers contribute. Upstream composes the known instructions:
+                    // a registration or tools-changed refresh holding the service lock updates the block for the next
+                    // turn instead of gating this request.
+                    // PERF-DIVERGENCE(senpi mcp index.ts): upstream always injects the kept block; the port rebuilds it
+                    // per turn, so it still does when the lock is free and reads the kept block whenever anything else
+                    // holds the lock, once the first rebuild has set it. Before that rebuild the turn waits for the lock.
+                    let known = match service.try_lock() {
+                        Ok(service) => {
+                            Some(service.refresh_mcp_instructions(Some(&session_id)).await)
+                        }
+                        Err(_) => instructions
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .current(Some(&session_id)),
+                    };
+                    let block = match known {
+                        Some(block) => block,
+                        None => {
+                            service
+                                .lock()
+                                .await
+                                .refresh_mcp_instructions(Some(&session_id))
+                                .await
+                        }
+                    };
+                    Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
+                        system_prompt_parts: None,
+                        message: None,
+                        system_prompt: crate::instructions::inject_mcp_instructions(
+                            &block,
+                            &event.system_prompt,
+                        ),
+                    }))
                 }
-                // Upstream `injectMcpInstructions(service, event.systemPrompt, ctx.sessionManager?.getSessionId?.())`
-                // (senpi#8251): only this session's servers contribute. The block is rebuilt here every turn, so the
-                // upstream attach-time build has nothing to read it before this one replaces it.
-                let session_id = ctx.session_manager.session_id().to_owned();
-                let injected = crate::instructions::inject_mcp_instructions_for_session(
-                    &mut service,
-                    &event.system_prompt,
-                    Some(&session_id),
-                )
                 .await;
-                Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
-                    system_prompt_parts: None,
-                    message: None,
-                    system_prompt: injected,
+                Ok(prepared.unwrap_or_else(|error| {
+                    report_mcp_lifecycle_error(
+                        &agent_dir,
+                        "mcp.before_agent_start",
+                        &error.message,
+                    );
+                    EventResult::None
                 }))
             })
         }),
     );
     service
+}
+/// The outcome of one background attach, once it settles. A cancelled or superseded attach drops its
+/// sender and reports that it ended without a result.
+async fn wait_for_attach(mut attach: AttachRx) -> Result<(), String> {
+    loop {
+        if let Some(result) = attach.borrow().clone() {
+            return result;
+        }
+        if attach.changed().await.is_err() {
+            return Err("MCP attach task ended without a result".to_string());
+        }
+    }
+}
+/// upstream `wrapAsync("mcp.session_start", ...)` / `reportMcpAsyncError`: a lifecycle failure is
+/// written to the MCP service log and a diagnostic, never returned to fail the session dispatch.
+fn report_mcp_lifecycle_error(agent_dir: &std::path::Path, scope: &str, message: &str) {
+    let data = serde_json::json!({ "name": "Error", "message": message });
+    if let Ok(mut logger) = crate::log::McpLogger::new("service", agent_dir, None) {
+        let _ = logger.log("error", scope, Some(&data), None);
+    }
+    maho_ext_api::diagnostic(&format!("MCP {scope}: {message}"));
+}
+/// The launch flag naming the session's MCP config file (`--mcp-config <path>`).
+pub const MCP_CONFIG_FLAG: &str = "mcp-config";
+
+/// The session's `--mcp-config` value, read from the live runtime when an attach starts. A bare flag
+/// arrives as a boolean and is kept, so the attach reports it instead of skipping it.
+fn session_mcp_config(runtime: &maho_ext_api::ExtensionRuntime) -> Option<maho_ext_api::FlagValue> {
+    runtime.get_flag(MCP_CONFIG_FLAG)
 }
 fn publish_skill_warnings(events: &maho_ext_api::EventBus, warnings: &[String]) {
     for warning in warnings {

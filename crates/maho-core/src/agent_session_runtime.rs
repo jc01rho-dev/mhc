@@ -298,8 +298,8 @@ impl PartialEq for AgentSessionLaunchProfile {
     }
 }
 
-/// senpi `applyRetryFallbackProfile`: overlays `{ modelFallback, fallbackChains }` on the session's
-/// settings as an in-memory override that is never written to a settings file.
+/// senpi `applyRetryFallbackProfile`: overlays `{ modelFallback, fallbackChains, modelConfigFallback }` on the
+/// session's settings as an in-memory override that is never written to a settings file.
 pub fn apply_retry_fallback_profile(
     settings: &mut crate::settings_manager::SettingsManager,
     profile: &serde_json::Value,
@@ -310,6 +310,14 @@ pub fn apply_retry_fallback_profile(
     }
     if let Some(chains) = profile.get("fallbackChains") {
         retry.insert("fallbackChains".to_owned(), chains.clone());
+    }
+    // senpi#8557: a profile's own `modelConfigFallback` (omitted, `false` or `true`) decides this session's hop,
+    // so an explicit `false` overrides a host setting that enabled it.
+    if let Some(model_config_fallback) = profile.get("modelConfigFallback") {
+        retry.insert(
+            "modelConfigFallback".to_owned(),
+            model_config_fallback.clone(),
+        );
     }
     settings.apply_overrides(&serde_json::Map::from_iter([(
         "retry".to_owned(),
@@ -717,6 +725,8 @@ impl AgentSessionRuntime {
     }
 
     /// Installs the host check every switch target must pass, e.g. that it keeps the session role.
+    /// The guard sees the target's `custom` entries, in order: the session role and memory binding
+    /// it checks are recorded only there.
     pub fn set_switch_guard(&mut self, guard: Option<SwitchGuard>) {
         self.switch_guard = guard;
     }
@@ -725,9 +735,11 @@ impl AgentSessionRuntime {
         &self,
         manager: &crate::session_manager::SessionManager,
     ) -> Result<(), String> {
-        self.switch_guard
-            .as_ref()
-            .map_or(Ok(()), |guard| guard(&manager.entries()))
+        // PERF-DIVERGENCE(core/agent-session-runtime.ts): the guard used to get every entry of the target
+        // materialized; it reads only `custom` entries, so it is handed those, in the same order.
+        self.switch_guard.as_ref().map_or(Ok(()), |guard| {
+            guard(&manager.entries_of_types(&["custom"]))
+        })
     }
 
     /// Attachment transitions are ordered by the RPC entry's lifecycle owner.
@@ -773,12 +785,28 @@ impl AgentSessionRuntime {
         {
             return Ok(false);
         }
-        let manager = crate::session_manager::SessionManager::open(
-            session_path,
-            None,
-            options.cwd_override.as_deref(),
-            None,
-        )?;
+        // PERF-DIVERGENCE(core/agent-session-runtime.ts): upstream `SessionManager.open` reads and parses the
+        // whole target file inline; it runs on the blocking pool here, so the shared runtime keeps serving.
+        let open_path = session_path.to_owned();
+        let open_cwd_override = options.cwd_override.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            crate::session_manager::SessionManager::open(
+                &open_path,
+                None,
+                open_cwd_override.as_deref(),
+                None,
+            )
+        })
+        .await;
+        let manager = match opened {
+            Ok(opened) => opened?,
+            // The inline open would have panicked on this thread; keep that. A cancelled task only
+            // happens while the runtime shuts down.
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(error) => return Err(error.to_string().into()),
+            },
+        };
         self.check_switch_target(&manager)?;
         assert_session_cwd_exists(&manager, &self.services.cwd)?;
         if let Some(error) =
@@ -2256,6 +2284,57 @@ mod tests {
         );
     }
 
+    /// senpi#8557: `set_retry_fallback` keeps the profile's `modelConfigFallback` (omitted, `false` or `true`) in the
+    /// policy it applies and in the one a replacement keeps: a profile's `true` enables the hop, and its explicit
+    /// `false` overrides a host setting that enabled it.
+    #[tokio::test]
+    async fn a_set_retry_fallback_profile_keeps_model_config_fallback_over_the_host_setting() {
+        let (_dir, mut runtime) = runtime_fixture().await;
+        let host = serde_json::from_value::<crate::settings_manager::Settings>(
+            serde_json::json!({"retry": {"enabled": true, "modelConfigFallback": true}}),
+        )
+        .expect("host settings");
+        runtime
+            .session()
+            .with_settings_manager_mut(|settings| {
+                settings.set(crate::settings_manager::SettingsScope::Global, &host)
+            })
+            .expect("host settings");
+        let resolved = |runtime: &AgentSessionRuntime| {
+            runtime.session().with_settings_manager(|settings| {
+                crate::retry_fallback::settings::resolve_retry_fallback_settings(
+                    settings.get().get("retry"),
+                )
+                .model_config_fallback
+            })
+        };
+        for (model_config_fallback, expected) in
+            [(None, true), (Some(false), false), (Some(true), true)]
+        {
+            let mut profile = serde_json::json!({
+                "modelFallback": true,
+                "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+            });
+            if let Some(value) = model_config_fallback {
+                profile["modelConfigFallback"] = serde_json::json!(value);
+            }
+            runtime.set_retry_fallback(&profile);
+            assert_eq!(resolved(&runtime), expected, "{model_config_fallback:?}");
+        }
+        // A replacement starts on a fresh settings manager, where an explicit profile value still decides.
+        for (model_config_fallback, expected) in [(Some(false), false), (Some(true), true)] {
+            let profile = serde_json::json!({
+                "modelFallback": true,
+                "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+                "modelConfigFallback": model_config_fallback,
+            });
+            runtime.set_retry_fallback(&profile);
+            assert!(runtime.new_session(Default::default()).await.expect("new"));
+            assert_eq!(resolved(&runtime), expected, "{model_config_fallback:?}");
+        }
+        runtime.dispose().await;
+    }
+
     #[tokio::test]
     async fn with_session_runs_against_the_replacement_and_switch_cwd_errors_stay_typed() {
         let (dir, mut runtime) = runtime_fixture().await;
@@ -2365,6 +2444,75 @@ mod tests {
             Some(path.as_str())
         );
         assert_eq!(runtime.session().cwd(), cwd);
+    }
+
+    /// The switch target opened on the blocking pool fails like the inline `SessionManager::open`, and
+    /// the switch guard is handed exactly the `custom` entries of the target's `entries()`, in order.
+    #[tokio::test]
+    async fn switch_opens_off_thread_and_guards_the_custom_entries() {
+        type SeenEntries = std::sync::Arc<std::sync::Mutex<Vec<Vec<serde_json::Value>>>>;
+        let (dir, mut runtime) = runtime_fixture().await;
+        let corrupt = dir.path().join("corrupt.jsonl");
+        std::fs::write(&corrupt, "not json\n").expect("corrupt");
+        let corrupt = corrupt.to_string_lossy().into_owned();
+        let error = runtime
+            .switch_session(&corrupt, SwitchSessionOptions::default())
+            .await
+            .expect_err("corrupt target");
+        let expected = crate::session_manager::SessionManager::open(&corrupt, None, None, None)
+            .expect_err("inline open refuses");
+        assert_eq!(error, AgentSessionRuntimeError::Other(expected));
+
+        let cwd = runtime.cwd().to_owned();
+        let mut stored = crate::session_manager::SessionManager::create(
+            &cwd,
+            dir.path().join("guarded").to_str(),
+            None,
+        );
+        stored.append_message(serde_json::json!({"role":"user","content":"saved","timestamp":0}));
+        stored.append_message(
+            serde_json::to_value(maho_ai::providers::faux::faux_assistant_message(
+                "answer",
+                Default::default(),
+            ))
+            .expect("assistant"),
+        );
+        stored.append_custom(
+            "maho.session-policy",
+            Some(serde_json::json!({"memoryWrite": "deny", "toolsExclude": []})),
+        );
+        stored.append_custom("memory-binding", Some(serde_json::json!({"identity": "b"})));
+        stored.append_custom("other", None);
+        let path = stored.session_file().expect("file").to_owned();
+        let seen = SeenEntries::default();
+        let recorded = seen.clone();
+        runtime.set_switch_guard(Some(Box::new(move |entries: &[serde_json::Value]| {
+            recorded.lock().expect("seen").push(entries.to_vec());
+            Err("refused".to_owned())
+        })));
+        let before = runtime.session().session_file();
+        let error = runtime
+            .switch_session(&path, SwitchSessionOptions::default())
+            .await
+            .expect_err("guard refuses");
+        assert_eq!(error, AgentSessionRuntimeError::Other("refused".to_owned()));
+        assert_eq!(runtime.session().session_file(), before);
+
+        let mut reference = crate::session_manager::SessionManager::open(&path, None, None, None)
+            .expect("inline open");
+        let all = reference.entries();
+        reference.dispose();
+        let custom: Vec<serde_json::Value> = all
+            .iter()
+            .filter(|entry| entry.get("type").and_then(serde_json::Value::as_str) == Some("custom"))
+            .cloned()
+            .collect();
+        assert_eq!(custom.len(), 3);
+        assert!(
+            all.len() > custom.len(),
+            "the target holds other entries too"
+        );
+        assert_eq!(*seen.lock().expect("seen"), [custom]);
     }
 
     /// senpi test/suite/regressions/issue-3414-full-access-project-trust.test.ts, over the runtime

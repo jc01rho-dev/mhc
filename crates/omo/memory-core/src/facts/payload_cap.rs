@@ -115,8 +115,13 @@ pub struct CappedFactsBatch {
 fn redact_transcript_entry(entry: &TranscriptEntry) -> TranscriptEntry {
     match entry {
         TranscriptEntry::Text(text) => {
+            let cleaned = if text.kind == "user" {
+                crate::agreements::strip_gateway_envelope_boilerplate(&text.text)
+            } else {
+                std::borrow::Cow::Borrowed(text.text.as_str())
+            };
             TranscriptEntry::Text(crate::journal::entries::TextTranscriptEntry {
-                text: redact_secret_like_material(&text.text),
+                text: redact_secret_like_material(&cleaned),
                 ..text.clone()
             })
         }

@@ -25,8 +25,8 @@ use crate::api::devin_agent::r#gen::cascade_pb::{
     GetUserJwtResponse,
 };
 use crate::api::devin_agent::request::{
-    DevinChatRequestInput, DevinModelAssignment, build_devin_chat_request,
-    build_devin_router_prompt,
+    DevinChatRequestInput, DevinModelAssignment, apply_chat_request_payload,
+    build_devin_chat_request, build_devin_router_prompt, chat_request_payload,
 };
 use crate::api::devin_agent::stream_state::{
     DevinStreamState, apply_devin_response, create_devin_stream_state, finalize_blocks,
@@ -227,7 +227,7 @@ async fn drive(
         output.response_model = Some(assignment.model_uid.clone());
     }
 
-    let request = build_devin_chat_request(&DevinChatRequestInput {
+    let mut request = build_devin_chat_request(&DevinChatRequestInput {
         model,
         context,
         api_key: devin.api_key.as_deref(),
@@ -239,6 +239,15 @@ async fn drive(
         top_p: None,
         stop_sequences: None,
     });
+    // The request hook inspects and may rewrite the request before protobuf encoding, or refuse it.
+    if (options.request.on_payload.is_some() || options.request.async_on_payload.is_some())
+        && let Some(updated) = options
+            .request
+            .apply_payload_hook(&chat_request_payload(&request), model, None)
+            .await?
+    {
+        apply_chat_request_payload(&mut request, &updated);
+    }
     let mut http_request = client.post(format!(
         "{}{}",
         session.chat_base_url, DEVIN_CHAT_MESSAGE_PATH

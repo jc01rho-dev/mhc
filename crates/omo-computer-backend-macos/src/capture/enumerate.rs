@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use omo_computer_core::backend::{BackendResult, Refusal, WindowFilter, WindowList};
-use omo_computer_core::listing::{WindowIdentity, WindowInfo};
+use omo_computer_core::listing::{Placement, WindowIdentity, WindowInfo};
 use omo_computer_core::untrusted::UntrustedText;
 
 use super::seam::CaptureOs;
@@ -164,6 +164,13 @@ fn record(
         focused: ax.focused_in_app && scene.frontmost == Some(window.pid),
         is_on_screen: window.on_screen,
         space,
+        // `kCGWindowIsOnscreen` is set iff the window is ordered on screen on the active Space;
+        // off-screen windows may live on another Space or be minimized/hidden until row 45 reads Spaces.
+        placement: if window.on_screen {
+            Placement::Current
+        } else {
+            Placement::Unknown
+        },
         minimized: ax.minimized,
         elevated: false,
         z,
