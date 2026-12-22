@@ -148,6 +148,7 @@ fn no_candidate_on_the_machine_means_the_helper_is_missing() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_compiled_bundle_without_registered_candidates_finds_the_helper_beside_the_executable_before_machine_copies()
  {

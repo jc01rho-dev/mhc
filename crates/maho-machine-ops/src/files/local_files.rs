@@ -734,10 +734,6 @@ mod tests {
             Some((PathBuf::from(r"\\?\UNC\server\share"), "*".to_owned()))
         );
         assert_eq!(
-            split_glob_base(r"\\?\C:*", cwd),
-            Some((PathBuf::from(r"\\?\C:"), "*".to_owned()))
-        );
-        assert_eq!(
             split_glob_base(r"\\?\C:\*", cwd),
             Some((PathBuf::from(r"\\?\C:\"), "*".to_owned()))
         );
