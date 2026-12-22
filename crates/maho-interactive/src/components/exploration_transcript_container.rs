@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use maho_tui::tui::{Component, TuiMouseEvent, TuiMouseEventResult};
+use maho_tui::tui::{Component, RenderedFrame, TuiMouseEvent, TuiMouseEventResult};
 use serde_json::Value;
 
 use super::assistant_message::AssistantMessageComponent;
@@ -38,6 +38,14 @@ impl Clone for TranscriptChild {
 }
 
 impl TranscriptChild {
+    fn is_settled(&self) -> bool {
+        match self {
+            Self::Tool(component) => component.borrow().is_settled(),
+            Self::Assistant(component) => !component.borrow().is_streaming(),
+            Self::Entry(_) | Self::Other(_) => true,
+        }
+    }
+
     fn component(&self) -> Rc<RefCell<dyn Component>> {
         match self {
             Self::Tool(component) => Rc::clone(component) as Rc<RefCell<dyn Component>>,
@@ -214,36 +222,26 @@ impl ExplorationTranscriptContainer {
         groups.push((Rc::clone(card), Rc::clone(&group)));
         group
     }
-}
 
-type GroupCalls = Vec<(Rc<RefCell<ToolExecutionComponent>>, ExplorationCall)>;
-
-/// Hand the accumulated members to the open group. senpi calls `setMembers` after every added
-/// call or rule; only the last call is observable, so it runs once when the group closes.
-fn flush_group(
-    group: &mut Option<Rc<RefCell<ExplorationGroup>>>,
-    members: &mut Vec<Rc<RefCell<dyn Component>>>,
-    calls: &mut GroupCalls,
-    rules: &mut Vec<String>,
-    members_at_set: usize,
-) {
-    if let Some(group) = group.take() {
-        members.truncate(members_at_set);
-        group.borrow_mut().set_members(
-            std::mem::take(members),
-            std::mem::take(calls),
-            std::mem::take(rules),
-        );
+    /// Leading projected items whose children are all settled. A streaming answer or a running
+    /// tool changes with every frame, so the item holding the first of them ends the run.
+    fn settled_items(&self) -> usize {
+        match self.children.iter().position(|child| !child.is_settled()) {
+            Some(live) => self
+                .projection_starts
+                .partition_point(|&start| start <= live)
+                .saturating_sub(1),
+            None => self.projection_starts.len(),
+        }
     }
-}
 
-impl Component for ExplorationTranscriptContainer {
-    fn render(&mut self, width: usize) -> Vec<String> {
+    /// Bring the projected display children up to date with `children`.
+    fn project(&mut self) {
         let unchanged = self.unchanged_children();
         if unchanged == self.children.len() && unchanged == self.projection_ptrs.len() {
             // Child lines are painted by `display`. Skipping the walk does not skip those renders:
             // tool cards and Other children mutate in place with no container invalidation.
-            return self.display.render(width);
+            return;
         }
         // A projected item starts with no group open, so restart at the item holding the child
         // before the first changed one (the changed child may join it) and keep earlier items.
@@ -326,7 +324,39 @@ impl Component for ExplorationTranscriptContainer {
 
         self.remember_projection_from(from);
         *self.display.children_mut() = projected;
-        self.display.render(width)
+    }
+}
+
+type GroupCalls = Vec<(Rc<RefCell<ToolExecutionComponent>>, ExplorationCall)>;
+
+/// Hand the accumulated members to the open group. senpi calls `setMembers` after every added
+/// call or rule; only the last call is observable, so it runs once when the group closes.
+fn flush_group(
+    group: &mut Option<Rc<RefCell<ExplorationGroup>>>,
+    members: &mut Vec<Rc<RefCell<dyn Component>>>,
+    calls: &mut GroupCalls,
+    rules: &mut Vec<String>,
+    members_at_set: usize,
+) {
+    if let Some(group) = group.take() {
+        members.truncate(members_at_set);
+        group.borrow_mut().set_members(
+            std::mem::take(members),
+            std::mem::take(calls),
+            std::mem::take(rules),
+        );
+    }
+}
+
+impl Component for ExplorationTranscriptContainer {
+    fn render(&mut self, width: usize) -> Vec<String> {
+        self.render_frame(width).into_lines()
+    }
+
+    fn render_frame(&mut self, width: usize) -> RenderedFrame {
+        self.project();
+        let settled = self.settled_items();
+        self.display.render_settled_frame(width, settled)
     }
 
     fn handle_mouse(&mut self, event: &TuiMouseEvent) -> Option<TuiMouseEventResult> {

@@ -988,6 +988,90 @@ fn assistant_text_segments_remain_on_either_side_of_tool_card() {
     assert_eq!(lines.matches("after-tool").count(), 1);
 }
 
+/// senpi e07bfbad0e on the real screen: a key typed while only the streaming answer changed above
+/// the viewport must not replay the scrollback; the first key after the turn catches up.
+#[test]
+fn a_key_typed_while_an_answer_streams_does_not_replay_the_scrollback() {
+    use maho_agent::types::AgentEvent;
+    use maho_tui::tui::{Component, ScrollbackReplayHold, TuiBase};
+    use serde_json::json;
+    use std::{cell::RefCell, rc::Rc};
+    const REPLAY: &str = "\x1b[3J";
+    fn assistant(text: &str) -> maho_agent::types::AgentMessage {
+        serde_json::from_value(json!({"role":"assistant", "content":[{"type":"text", "text":text}], "api":"faux", "provider":"faux", "model":"faux-1", "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"stop","timestamp":0})).expect("message")
+    }
+    // The first row counts the others, so every update changes a row above the viewport.
+    fn answer(rows: usize) -> maho_agent::types::AgentMessage {
+        let mut paragraphs = vec![format!("patch: {rows} lines")];
+        paragraphs.extend((0..rows).map(|row| format!("row {row}")));
+        assistant(&paragraphs.join("\n\n"))
+    }
+    let (mut mode, _directory) = native_mode();
+    mode.handle_ui_request(
+        maho_interactive::interactive_extension_ui::UiRequest::SettingChanged(
+            "smoothStreaming".into(),
+            json!(false),
+        ),
+    );
+    for index in 0..30 {
+        mode.add_history_message(&assistant(&format!("history {index}")));
+    }
+    mode.handle_event(&AgentEvent::MessageStart {
+        message: answer(0),
+        streaming: None,
+    });
+    let mode = Rc::new(RefCell::new(mode));
+    let stream = |rows: usize| {
+        let message = answer(rows);
+        let partial = message.as_assistant().expect("assistant").clone();
+        mode.borrow_mut().handle_event(&AgentEvent::MessageUpdate {
+            message,
+            assistant_message_event: maho_ai::types::AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: String::new(),
+                partial,
+            },
+        });
+    };
+    let mut terminal = ScreenTerminal {
+        writes: String::new(),
+        screen: maho_test_support::vterm::VirtualTerminal::new(80, 20),
+        input: None,
+        stopped: false,
+    };
+    let mut base = TuiBase::new();
+    base.set_mux_detector(Box::new(|| false));
+    base.add_child(mode.clone() as Rc<RefCell<dyn Component>>);
+    base.prepare_start();
+    base.after_terminal_start(&mut terminal);
+    stream(20);
+    base.do_render(&mut terminal);
+    base.set_scrollback_replay_hold(ScrollbackReplayHold::On);
+
+    terminal.writes.clear();
+    for rows in 21..=23 {
+        stream(rows);
+        base.do_render(&mut terminal);
+        base.handle_terminal_input("x", false);
+        base.do_render(&mut terminal);
+    }
+    assert!(
+        !terminal.writes.contains(REPLAY),
+        "a key typed mid-stream replayed the scrollback"
+    );
+
+    mode.borrow_mut().handle_event(&AgentEvent::MessageEnd {
+        message: answer(23),
+    });
+    base.set_scrollback_replay_hold(ScrollbackReplayHold::UntilInput);
+    base.handle_terminal_input("x", false);
+    base.do_render(&mut terminal);
+    assert!(
+        terminal.writes.contains(REPLAY),
+        "the first key after the turn catches the stale rows up"
+    );
+}
+
 /// senpi 1064: each `message_update` of a stream that grows between tool cards draws every text
 /// segment once, on its side of the cards.
 #[test]

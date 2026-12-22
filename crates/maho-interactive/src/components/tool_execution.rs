@@ -213,6 +213,11 @@ impl ToolExecutionComponent {
         self.on_change = callback;
     }
 
+    /// Whether this card's rows are final: its result is complete and nothing on it animates.
+    pub fn is_settled(&self) -> bool {
+        !self.is_partial && !self.is_animating()
+    }
+
     /// Whether the next frame must repaint this card: a spinner or todo-strike animation is
     /// running, or a custom renderer asked for a repaint.
     pub fn is_animating(&self) -> bool {

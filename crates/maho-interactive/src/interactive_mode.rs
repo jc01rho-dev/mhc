@@ -16654,11 +16654,14 @@ impl Component for ProviderFailureNoticeSlot {
 
 impl Component for InteractiveMode {
     fn render(&mut self, width: usize) -> Vec<String> {
-        let (mut document, dock) = self.render_split(width);
+        self.render_frame(width).into_lines()
+    }
+    fn render_frame(&mut self, width: usize) -> maho_tui::tui::RenderedFrame {
+        let (mut document, dock) = self.render_split_frame(width);
         if let Some((top, _)) = &mut self.side_column_widget_bounds {
-            *top += document.len();
+            *top += document.lines().len();
         }
-        document.extend(dock);
+        document.append(maho_tui::tui::RenderedFrame::new(dock));
         document
     }
     fn handle_mouse(
@@ -16745,10 +16748,14 @@ impl InteractiveMode {
     /// document in a follow-end scroll view and pins the dock; the flat `render()` concatenation is
     /// only correct for the main-screen path, where the whole list scrolls together.
     pub fn render_split(&mut self, width: usize) -> (Vec<String>, Vec<String>) {
+        let (document, dock) = self.render_split_frame(width);
+        (document.into_lines(), dock)
+    }
+    fn render_split_frame(&mut self, width: usize) -> (maho_tui::tui::RenderedFrame, Vec<String>) {
         self.drain_events();
         self.tick(self.clock.elapsed().as_secs_f64() * 1000.0);
         self.reuse_cached_document = false;
-        let rendered = (self.render_document(width), self.render_dock(width));
+        let rendered = (self.render_document_frame(width), self.render_dock(width));
         self.finish_render_frame();
         rendered
     }
@@ -16793,15 +16800,20 @@ impl InteractiveMode {
         }
     }
     pub(crate) fn render_document(&mut self, width: usize) -> Vec<String> {
-        let mut lines = self.header_container.render(width);
-        lines.extend(self.loaded_resources_container.render(width));
-        lines.extend(self.chat.render(width));
+        self.render_document_frame(width).into_lines()
+    }
+    fn render_document_frame(&mut self, width: usize) -> maho_tui::tui::RenderedFrame {
+        let mut frame = maho_tui::tui::RenderedFrame::new(self.header_container.render(width));
+        frame.append(maho_tui::tui::RenderedFrame::new(
+            self.loaded_resources_container.render(width),
+        ));
+        frame.append(self.chat.render_frame(width));
         if self.ui_dialog.is_some() && self.agent_idle && self.chat.is_fully_hydrated() {
-            self.cached_document_meta = Some((width, lines.len()));
+            self.cached_document_meta = Some((width, frame.lines().len()));
         } else {
             self.cached_document_meta = None;
         }
-        lines
+        frame
     }
 
     /// Run after the TUI loop has successfully written the frame lines composed by the

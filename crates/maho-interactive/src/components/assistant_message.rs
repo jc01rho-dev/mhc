@@ -270,6 +270,10 @@ impl AssistantMessageComponent {
         self.refresh_content();
     }
 
+    pub fn is_streaming(&self) -> bool {
+        self.is_streaming
+    }
+
     pub fn update_content(&mut self, message: &Value, is_streaming: Option<bool>) {
         let is_streaming = is_streaming.unwrap_or(self.is_streaming);
         let streaming_changed = self.is_streaming != is_streaming;

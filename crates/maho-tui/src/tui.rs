@@ -701,6 +701,13 @@ impl Container {
     pub fn detach_all(&mut self) {
         self.children.clear();
     }
+
+    /// Rows the first `count` children took in the last render.
+    pub fn rendered_rows_before(&self, count: usize) -> usize {
+        self.mouse_layout.as_ref().map_or(0, |(_, children)| {
+            children.iter().take(count).map(|(_, height)| height).sum()
+        })
+    }
 }
 
 impl Component for Container {
@@ -1117,6 +1124,7 @@ struct HeldStableRows {
 
 /// A component's rendered lines and the settled rows published for those lines.
 /// Moving or discarding this value moves or discards its metadata as well.
+#[derive(Clone)]
 pub struct RenderedFrame {
     lines: Vec<String>,
     stable_rows: Vec<HeldStableRows>,
@@ -1134,20 +1142,52 @@ impl RenderedFrame {
         self.lines
     }
 
+    pub fn lines(&self) -> &[String] {
+        &self.lines
+    }
+
     /// Append a child frame, retaining its row offsets and component identity.
     pub fn append_child(&mut self, mut child_frame: Self, child: &Rc<RefCell<dyn Component>>) {
-        let offset = self.lines.len();
         for rows in &mut child_frame.stable_rows {
-            rows.component_start += offset;
-            rows.stable_start += offset;
-            rows.stable_end += offset;
-            rows.component_end += offset;
             if rows.component.is_none() {
                 rows.component = Some(Rc::downgrade(child));
             }
         }
-        self.lines.extend(child_frame.lines);
-        self.stable_rows.extend(child_frame.stable_rows);
+        self.append(child_frame);
+    }
+
+    /// Append the frame of a part this component owns: its settled rows keep their offsets and
+    /// take the identity of the component that renders the whole frame.
+    pub fn append(&mut self, mut part: Self) {
+        let offset = self.lines.len();
+        for rows in &mut part.stable_rows {
+            rows.component_start += offset;
+            rows.stable_start += offset;
+            rows.stable_end += offset;
+            rows.component_end += offset;
+        }
+        self.lines.extend(part.lines);
+        self.stable_rows.extend(part.stable_rows);
+    }
+
+    /// State that rows `[start, end)` are settled: they change only when the user changes them.
+    pub fn publish_settled_rows(&mut self, start: usize, end: usize) {
+        if start < end && end <= self.lines.len() {
+            self.stable_rows.push(HeldStableRows {
+                component_start: 0,
+                stable_start: start,
+                stable_end: end,
+                component_end: self.lines.len(),
+                component: None,
+            });
+        }
+    }
+
+    /// Replace the rows from `start` on, keeping the settled rows of parts that end above them.
+    pub fn replace_rows_from(&mut self, start: usize, rows: Vec<String>) {
+        self.lines.truncate(start);
+        self.stable_rows.retain(|held| held.component_end <= start);
+        self.lines.extend(rows);
     }
 
     pub(crate) fn line_count(&self) -> usize {
@@ -1181,13 +1221,7 @@ pub fn publish_stable_rows(output: Vec<String>, stable: &[String], start: usize)
         && let Some(end) = start.checked_add(stable.len())
         && frame.lines.get(start..end) == Some(stable)
     {
-        frame.stable_rows.push(HeldStableRows {
-            component_start: 0,
-            stable_start: start,
-            stable_end: end,
-            component_end: frame.lines.len(),
-            component: None,
-        });
+        frame.publish_settled_rows(start, end);
     }
     frame
 }

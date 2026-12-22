@@ -1,4 +1,8 @@
-use maho_tui::{components::editor::EditorTuiHost, terminal::Terminal, tui::Component};
+use maho_tui::{
+    components::editor::EditorTuiHost,
+    terminal::Terminal,
+    tui::{Component, RenderedFrame},
+};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -32,9 +36,12 @@ impl EditorTuiHost for EditorHost {
     }
 }
 
-struct RenderedMode(Vec<String>);
+struct RenderedMode(RenderedFrame);
 impl Component for RenderedMode {
     fn render(&mut self, _width: usize) -> Vec<String> {
+        self.0.lines().to_vec()
+    }
+    fn render_frame(&mut self, _width: usize) -> RenderedFrame {
         self.0.clone()
     }
     fn invalidate(&mut self) {}
@@ -322,7 +329,7 @@ pub async fn run(
         == Some("fullscreen");
     let document_lines = Rc::new(RefCell::new(Vec::<String>::new()));
     let dock_lines = Rc::new(RefCell::new(Vec::<String>::new()));
-    let rendered = Rc::new(RefCell::new(RenderedMode(Vec::new())));
+    let rendered = Rc::new(RefCell::new(RenderedMode(RenderedFrame::new(Vec::new()))));
     // senpi `onRightClickPaste`: the alternate screen flags the press; the loop reads the clipboard.
     let right_click_paste = Rc::new(Cell::new(false));
     let MountedScreen {
@@ -396,7 +403,7 @@ pub async fn run(
         *document_lines.borrow_mut() = document;
         *dock_lines.borrow_mut() = dock;
     } else {
-        rendered.borrow_mut().0 = mode.render(usize::from(terminal.columns()));
+        rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
     }
     screen.do_render(&mut terminal);
     mode.after_frame_written();
@@ -451,7 +458,7 @@ pub async fn run(
                 *document_lines.borrow_mut() = document;
                 *dock_lines.borrow_mut() = dock;
             } else {
-                rendered.borrow_mut().0 = mode.render(usize::from(terminal.columns()));
+                rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
             }
             if had_input {
                 screen.base_mut().request_render_from(false, "input", now);
@@ -563,7 +570,7 @@ pub async fn run(
         // brief chance to consume terminal query replies, then stop instead of running the loop.
         if startup_benchmark {
             maho_core::timings::time("interactiveMode.init", maho_core::timings::TimingLabel::Main);
-            rendered.borrow_mut().0 = mode.render(usize::from(terminal.columns()));
+            rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
             // senpi's `start()` requests an ordinary (unforced) first frame; paint it now.
             screen.do_render(&mut terminal);
             terminal.pump(150).map_err(|error| error.to_string())?;
@@ -796,11 +803,10 @@ pub async fn run(
                 if let Some((doc_len, dock)) = cached_dock {
                     if fullscreen && document_lines.borrow().len() == doc_len {
                         if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
-                    } else if !fullscreen && rendered.borrow().0.len() >= doc_len {
+                    } else if !fullscreen && rendered.borrow().0.lines().len() >= doc_len {
                         let mut rendered = rendered.borrow_mut();
-                        if rendered.0[doc_len..] != dock[..] {
-                            rendered.0.truncate(doc_len);
-                            rendered.0.extend(dock);
+                        if rendered.0.lines()[doc_len..] != dock[..] {
+                            rendered.0.replace_rows_from(doc_len, dock);
                             content_changed = true;
                         }
                     } else if fullscreen {
@@ -808,18 +814,20 @@ pub async fn run(
                         if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
                         if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
                     } else {
-                        let lines = mode.render(width);
+                        let frame = mode.render_frame(width);
                         let mut rendered = rendered.borrow_mut();
-                        if rendered.0 != lines { rendered.0 = lines; content_changed = true; }
+                        if rendered.0.lines() != frame.lines() { content_changed = true; }
+                        rendered.0 = frame;
                     }
                 } else if fullscreen {
                     let (document, dock) = mode.render_split(width);
                     if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
                     if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
                 } else {
-                    let lines = mode.render(width);
+                    let frame = mode.render_frame(width);
                     let mut rendered = rendered.borrow_mut();
-                    if rendered.0 != lines { rendered.0 = lines; content_changed = true; }
+                    if rendered.0.lines() != frame.lines() { content_changed = true; }
+                    rendered.0 = frame;
                 }
             }
             // senpi `applySmoothStreamingRenderFps` + `requestRender(false, "input")`: the frame
@@ -967,7 +975,7 @@ pub async fn run(
         screen = mount_screen(&session, TuiMode::Regular, mode.active_theme().clone(), show_hardware_cursor, &right_click_paste, &document_lines, &dock_lines, &rendered).screen;
         screen.base_mut().set_clear_on_shrink(clear_on_shrink);
         fullscreen = false;
-        rendered.borrow_mut().0 = mode.render(usize::from(terminal.columns()));
+        rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
         screen.do_render(&mut terminal);
     }
     // senpi `stopInteractiveTui` -> `TuiBase.stop({ preserveScreen: fullscreen })`: release mouse

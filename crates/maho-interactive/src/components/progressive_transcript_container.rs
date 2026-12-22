@@ -66,15 +66,26 @@ impl ProgressiveTranscriptContainer {
         self.hydration_halted = false;
     }
 
-    fn render_range(&mut self, from: usize, to: usize, width: usize) -> RenderedFrame {
+    fn render_range(
+        &mut self,
+        from: usize,
+        to: usize,
+        width: usize,
+        settled_children: usize,
+    ) -> RenderedFrame {
         let mut frame = RenderedFrame::new(Vec::new());
+        let mut settled_rows = 0;
         for index in from..to {
             let Some(child) = self.children.children.get(index) else {
                 continue;
             };
             let child_frame = child.borrow_mut().render_frame(width);
             frame.append_child(child_frame, child);
+            if index < settled_children {
+                settled_rows = frame.lines().len();
+            }
         }
+        frame.publish_settled_rows(0, settled_rows);
         frame
     }
 
@@ -96,7 +107,16 @@ impl ProgressiveTranscriptContainer {
         (self.hydrated_from, total)
     }
 
-    fn render_visible_frame(&mut self, width: usize) -> RenderedFrame {
+    /// Render with the leading `settled_children` published as settled rows (senpi
+    /// `publishStableRows` over the leading children that report a render revision).
+    pub fn render_settled_frame(&mut self, width: usize, settled_children: usize) -> RenderedFrame {
+        self.in_render = true;
+        let frame = self.render_visible_frame(width, settled_children);
+        self.in_render = false;
+        frame
+    }
+
+    fn render_visible_frame(&mut self, width: usize, settled_children: usize) -> RenderedFrame {
         self.last_render_width = Some(width);
         let total = self.children.children.len();
         let (from, to) = self.visible_bounds(total);
@@ -104,9 +124,11 @@ impl ProgressiveTranscriptContainer {
         // Every paint calls child `render_frame`: in-place tool, bash, and animation updates have no
         // container invalidation, so a line cache keyed on the child set would be stale.
         if from == 0 && to == total {
-            self.children.render_frame(width)
+            let mut frame = self.children.render_frame(width);
+            frame.publish_settled_rows(0, self.children.rendered_rows_before(settled_children));
+            frame
         } else {
-            self.render_range(from, to, width)
+            self.render_range(from, to, width, settled_children)
         }
     }
 }
@@ -117,10 +139,7 @@ impl Component for ProgressiveTranscriptContainer {
     }
 
     fn render_frame(&mut self, width: usize) -> RenderedFrame {
-        self.in_render = true;
-        let frame = self.render_visible_frame(width);
-        self.in_render = false;
-        frame
+        self.render_settled_frame(width, 0)
     }
 
     fn invalidate(&mut self) {
