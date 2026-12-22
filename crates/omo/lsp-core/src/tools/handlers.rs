@@ -31,6 +31,7 @@ use crate::lsp::formatters::format_location;
 use crate::lsp::formatters::format_prepare_rename_result;
 use crate::lsp::formatters::format_symbol_info;
 use crate::lsp::infer_extension::infer_extension_from_directory;
+use crate::lsp::manager::LspManager;
 use crate::lsp::manager::SharedClient;
 use crate::lsp::manager::get_lsp_manager;
 use crate::lsp::server_install_state::InstallDecision;
@@ -44,6 +45,7 @@ use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 use std::path::Path;
+use std::sync::Arc;
 
 fn details(value: Value) -> Map<String, Value> {
     match value {
@@ -76,6 +78,17 @@ pub async fn execute_lsp_diagnostics(
     params: &Map<String, Value>,
     signal: Option<&AbortSignal>,
 ) -> Result<ToolExecutionResult, LspError> {
+    execute_lsp_diagnostics_with_manager(params, signal, None).await
+}
+
+/// `execute_lsp_diagnostics` using an explicit `LspManager` when provided (falls back to the
+/// default process manager when `None`), matching `DirectoryDiagnosticsOptions::manager` and
+/// `WithLspClientOptions::manager`.
+pub async fn execute_lsp_diagnostics_with_manager(
+    params: &Map<String, Value>,
+    signal: Option<&AbortSignal>,
+    manager: Option<Arc<LspManager>>,
+) -> Result<ToolExecutionResult, LspError> {
     let file_path = require_string(params, "filePath")?;
     let severity = severity_filter(params);
     let severity_text = severity.as_str();
@@ -99,6 +112,7 @@ pub async fn execute_lsp_diagnostics(
                 Some(severity),
                 None,
                 DirectoryDiagnosticsOptions {
+                    manager: manager.clone(),
                     signal: signal.cloned(),
                     ..DirectoryDiagnosticsOptions::default()
                 },
@@ -109,33 +123,32 @@ pub async fn execute_lsp_diagnostics(
                 .iter()
                 .map(|failure| json!({ "file": failure.file, "error": failure.error }))
                 .collect();
-            let mut directory_details = details(json!({
+            let unconfirmed: Vec<Value> = output
+                .unconfirmed_files
+                .iter()
+                .map(|entry| {
+                    json!({ "file": entry.file, "kind": entry.kind, "message": entry.message })
+                })
+                .collect();
+            let mut detail_map = details(json!({
                 "filePath": file_path, "severity": severity_text, "mode": "directory",
                 "diagnostics": [], "totalDiagnostics": output.total_diagnostics,
                 "truncated": false, "fileFailures": failures,
             }));
-            if !output.unconfirmed_files.is_empty() {
-                let unconfirmed: Vec<Value> = output
-                    .unconfirmed_files
-                    .iter()
-                    .map(|unconfirmed| {
-                        json!({
-                            "file": unconfirmed.file,
-                            "kind": unconfirmed.kind,
-                            "message": unconfirmed.message,
-                        })
-                    })
-                    .collect();
-                directory_details.insert("unconfirmedFiles".to_string(), Value::Array(unconfirmed));
+            if !unconfirmed.is_empty() {
+                detail_map.insert("unconfirmedFiles".to_string(), Value::Array(unconfirmed));
             }
-            return Ok(ToolExecutionResult::text(output.output, directory_details));
+            return Ok(ToolExecutionResult::text(output.output, detail_map));
         }
 
         let result = with_lsp_client(
             &file_path,
             |client, _root, resolved| async move { client.diagnostics(&resolved, signal).await },
             "diagnostics",
-            client_options(signal),
+            WithLspClientOptions {
+                signal: signal.cloned(),
+                manager,
+            },
         )
         .await?;
         if let Some(transient) = result.transient_error {
@@ -169,7 +182,7 @@ pub async fn execute_lsp_diagnostics(
             lines.join("\n")
         };
         let unconfirmed_message = result.unconfirmed.map(|unconfirmed| unconfirmed.message);
-        let output = match unconfirmed_message.as_deref() {
+        let output = match &unconfirmed_message {
             Some(message) => format!("{message}\n{found}"),
             None => found,
         };
@@ -177,14 +190,14 @@ pub async fn execute_lsp_diagnostics(
             .iter()
             .map(|diagnostic| json!({ "file": abs_path, "diagnostic": diagnostic }))
             .collect();
-        let mut file_details = details(json!({
+        let mut detail_map = details(json!({
             "filePath": file_path, "severity": severity_text, "mode": "file",
             "diagnostics": entries, "totalDiagnostics": total, "truncated": truncated,
         }));
         if let Some(message) = unconfirmed_message {
-            file_details.insert("unconfirmed".to_string(), json!(message));
+            detail_map.insert("unconfirmed".to_string(), Value::String(message));
         }
-        Ok(ToolExecutionResult::text(output, file_details))
+        Ok(ToolExecutionResult::text(output, detail_map))
     }
     .await;
     outcome.or_else(|error| {

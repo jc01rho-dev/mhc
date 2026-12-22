@@ -1,4 +1,5 @@
 use crate::abort::AbortSignal;
+use crate::lsp::client::LspDiagnosticsResult;
 use crate::lsp::client_wrapper::format_server_lookup_error;
 use crate::lsp::constants::DEFAULT_MAX_DIAGNOSTICS;
 use crate::lsp::constants::DEFAULT_MAX_DIRECTORY_FILES;
@@ -51,12 +52,7 @@ pub struct DirectoryDiagnosticsResult {
 
 pub type ListFiles = Arc<dyn Fn(&str, &str, usize) -> Vec<String> + Send + Sync>;
 
-type FileOutcome = (String, CheckedFileDiagnostics);
-
-struct CheckedFileDiagnostics {
-    outcome: Result<Vec<Diagnostic>, String>,
-    unconfirmed: Option<DirectoryDiagnosticsUnconfirmedFile>,
-}
+type FileOutcome = (String, Result<LspDiagnosticsResult, String>);
 
 /// TS `DirectoryDiagnosticsOptions`.
 #[derive(Clone, Default)]
@@ -225,26 +221,14 @@ pub async fn aggregate_diagnostics_for_directory(
         let collected = Arc::clone(&collected);
         let check_signal = check_signal.clone();
         Box::pin(async move {
-            let checked = match client.diagnostics(&file, check_signal.as_ref()).await {
-                Ok(result) => CheckedFileDiagnostics {
-                    outcome: Ok(result.items),
-                    unconfirmed: result.unconfirmed.map(|unconfirmed| {
-                        DirectoryDiagnosticsUnconfirmedFile {
-                            file: file.clone(),
-                            kind: unconfirmed.kind,
-                            message: unconfirmed.message,
-                        }
-                    }),
-                },
-                Err(error) => CheckedFileDiagnostics {
-                    outcome: Err(error.to_string()),
-                    unconfirmed: None,
-                },
+            let outcome = match client.diagnostics(&file, check_signal.as_ref()).await {
+                Ok(result) => Ok(result),
+                Err(error) => Err(error.to_string()),
             };
             collected
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push((file, checked));
+                .push((file, outcome));
         }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
     });
     let unavailable_errors: Arc<Mutex<Vec<DirectoryDiagnosticsFileFailure>>> =
@@ -285,13 +269,17 @@ pub async fn aggregate_diagnostics_for_directory(
             .unwrap_or_else(PoisonError::into_inner),
     ));
     let checked = std::mem::take(&mut *outcomes.lock().unwrap_or_else(PoisonError::into_inner));
-    for (file, entry) in checked {
-        if let Some(unconfirmed) = entry.unconfirmed {
-            unconfirmed_files.push(unconfirmed);
-        }
-        match entry.outcome {
-            Ok(items) => {
-                let filtered = filter_diagnostics_by_severity(items, severity);
+    for (file, outcome) in checked {
+        match outcome {
+            Ok(result) => {
+                if let Some(unconfirmed) = result.unconfirmed {
+                    unconfirmed_files.push(DirectoryDiagnosticsUnconfirmedFile {
+                        file: file.clone(),
+                        kind: unconfirmed.kind,
+                        message: unconfirmed.message,
+                    });
+                }
+                let filtered = filter_diagnostics_by_severity(result.items, severity);
                 diagnostics.extend(
                     filtered
                         .into_iter()
@@ -320,7 +308,7 @@ pub async fn aggregate_diagnostics_for_directory(
         lines.extend(
             unconfirmed_files
                 .iter()
-                .map(|unconfirmed| format!("  {}", unconfirmed.message)),
+                .map(|entry| format!("  {}", entry.message)),
         );
     }
     if !errors.is_empty() {
