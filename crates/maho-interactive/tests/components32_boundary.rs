@@ -146,23 +146,24 @@ fn tool_renderer_boundary_builds_the_fallback_only_after_the_renderer_fails() {
         1,
         "the fallback is built once and kept"
     );
-}
 
-#[test]
-fn tool_renderer_boundary_asks_once_for_a_fallback_that_does_not_exist() {
-    let builds = Rc::new(RefCell::new(0usize));
-    let counter = Rc::clone(&builds);
-    let mut failing = ToolRendererBoundary::new(
+    let empty_builds = Rc::new(RefCell::new(0usize));
+    let empty_counter = Rc::clone(&empty_builds);
+    let mut empty = ToolRendererBoundary::new(
         Rc::new(RefCell::new(Throwing)),
         Box::new(move || {
-            *counter.borrow_mut() += 1;
+            *empty_counter.borrow_mut() += 1;
             no_fallback()
         }),
         Box::new(|| {}),
     );
-    assert!(failing.render(40).is_empty());
-    assert!(failing.render(40).is_empty());
-    assert_eq!(*builds.borrow(), 1);
+    assert!(empty.render(40).is_empty());
+    assert!(empty.render(40).is_empty());
+    assert_eq!(
+        *empty_builds.borrow(),
+        1,
+        "an empty fallback is built once too"
+    );
 }
 
 #[test]

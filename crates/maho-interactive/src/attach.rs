@@ -1368,23 +1368,6 @@ mod tests {
     }
 
     #[test]
-    fn closing_during_the_first_history_backoff_settles_the_load() {
-        let endpoint = Endpoint::start(EndpointOptions {
-            hold: vec!["get_entries".to_owned()],
-            ..Default::default()
-        });
-        let mut view = new_view().with_history_retry(Some(40), 60_000, 60_000);
-        view.connect(&endpoint.path, "durable", 80, None)
-            .expect("attachment stays open after a timed-out history read");
-        assert!(view.loading_history);
-        view.close().expect("release succeeds");
-        let settled =
-            std::iter::from_fn(|| view.incoming.recv_timeout(Duration::from_secs(5)).ok())
-                .any(|event| matches!(event, Incoming::HistoryFailed(_)));
-        assert!(settled, "a cancelled backoff reports the end of the load");
-    }
-
-    #[test]
     fn closing_cancels_an_in_flight_history_request() {
         let endpoint = Endpoint::start(EndpointOptions::default());
         let mut view = new_view().with_history_retry(Some(5_000), 20, 50);
@@ -1417,6 +1400,33 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn cancelling_the_first_backoff_reports_that_the_history_load_stopped() {
+        let endpoint = Endpoint::start(EndpointOptions::default());
+        *endpoint
+            .on_get_entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Arc::new(move |_, _respond| {}));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut view = new_view()
+            .with_history_retry(Some(30), 60_000, 60_000)
+            .with_cancel_signal(Arc::clone(&cancel));
+        view.connect(&endpoint.path, "durable", 80, None)
+            .expect("attachment stays open after a timed-out history read");
+        cancel.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = view
+                .incoming
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("the stopped load is reported");
+            if matches!(event, Incoming::HistoryFailed(_)) {
+                break;
+            }
+        }
     }
 
     #[test]
