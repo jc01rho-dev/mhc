@@ -32,6 +32,52 @@ pub fn bundle_candidates(module_file: &Path) -> Vec<PathBuf> {
     ]
 }
 
+/// The helper that sits beside the running executable: `<dir of exec_path>/omo-keychain` (upstream
+/// `executableCandidates`). Under Bun or Node that copy may simply be missing and is skipped; a
+/// compiled binary ships its helper next to it.
+///
+/// Rejects an absent path (`current_exe` failed, so the CWD is never searched), a nonabsolute path,
+/// an empty path, and a path with no nonempty parent: each names no `<dir>/omo-keychain` copy.
+#[must_use]
+pub fn executable_candidates(exec_path: Option<&Path>) -> Vec<PathBuf> {
+    let Some(exec_path) = exec_path else {
+        return Vec::new();
+    };
+    if !exec_path.is_absolute() {
+        return Vec::new();
+    }
+    let Some(dir) = exec_path.parent() else {
+        return Vec::new();
+    };
+    if dir.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    vec![dir.join("omo-keychain")]
+}
+
+/// The ordered helper copies one store search tries (upstream `storeCandidates`): what entry points
+/// registered first, then the bundle's own copies, then the helper beside the running executable, then
+/// machine-wide copies. The registered slice order is preserved and the fork's standalone runtime
+/// versions stay inside `machine_candidates`; no extra sort or dedupe happens here.
+#[must_use]
+pub fn store_candidates(
+    registered: &[PathBuf],
+    module_file: &Path,
+    exec_path: Option<&Path>,
+    home: &str,
+    arch: &str,
+) -> Vec<PathBuf> {
+    let mut candidates = registered.to_vec();
+    candidates.extend(bundle_candidates(module_file));
+    candidates.extend(executable_candidates(exec_path));
+    candidates.extend(
+        machine_candidates(home, arch)
+            .into_iter()
+            .map(PathBuf::from),
+    );
+    candidates
+}
+
 /// The architecture directory the desktop app's copies live under. Upstream reads `process.arch`, which
 /// spells Apple Silicon `arm64`; a Rust caller passing `std::env::consts::ARCH` spells it `aarch64` and
 /// Intel `x86_64`, so both spellings answer the same directory.

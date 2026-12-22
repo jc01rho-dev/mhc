@@ -191,7 +191,7 @@ impl Drop for TuiTurnPublisher {
         let should_stop = {
             let mut state = lock_state(&self.inner);
             state.generation = state.generation.wrapping_add(1);
-            state.timer.is_some()
+            state.timer.is_some() || state.published
         };
         if should_stop {
             self.stop();
@@ -989,6 +989,25 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(weak.strong_count(), 0);
+        assert!(log_messages(&logs).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_published_publisher_without_timer_removes_heartbeat() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = temp_socket(&dir);
+        let _listener = bind_socket(&socket);
+        write_secret(&socket, &secret_key());
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let publisher = publisher_with(&socket, Some("/sessions/current.jsonl"), &logs);
+        let turn = format!("{socket}.turn");
+
+        publisher.publish();
+        assert!(Path::new(&turn).exists());
+
+        drop(publisher);
+        assert!(!Path::new(&turn).exists());
         assert!(log_messages(&logs).is_empty());
     }
 }

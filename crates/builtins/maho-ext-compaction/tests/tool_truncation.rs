@@ -3,7 +3,9 @@ use maho_ext_compaction::tool_truncation::*;
 fn text(result: &ToolResult) -> &str {
     match &result.content[0] {
         ToolContent::Text { text, .. } => text,
-        ToolContent::Image { .. } => panic!("expected text"),
+        ToolContent::Image { .. } | ToolContent::Audio { .. } | ToolContent::Video { .. } => {
+            panic!("expected text")
+        }
     }
 }
 #[test]

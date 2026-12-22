@@ -1,10 +1,13 @@
 pub use maho_tools::read::detect_supported_image_mime_type;
-pub fn detect_supported_image_mime_type_from_file(
+
+pub async fn detect_supported_image_mime_type_from_file(
     path: &std::path::Path,
-) -> std::io::Result<Option<&'static str>> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
+) -> Result<Option<&'static str>, maho_machine_ops::MachineOpError> {
+    use tokio::io::AsyncReadExt;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    let mut file = maho_machine_ops::open_answered(path, &options, None).await?;
     let mut buffer = [0; 4100];
-    let count = file.read(&mut buffer)?;
+    let count = file.read(&mut buffer).await?;
     Ok(detect_supported_image_mime_type(&buffer[..count]))
 }

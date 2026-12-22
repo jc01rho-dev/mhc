@@ -1,12 +1,13 @@
 use maho_ai::types::{ModelThinkingLevel, ThinkingLevel};
 use maho_core::thinking_levels::ReasoningCapability;
-pub const EFFORT_LEVELS: [ThinkingLevel; 6] = [
+pub const EFFORT_LEVELS: [ThinkingLevel; 7] = [
     ThinkingLevel::Minimal,
     ThinkingLevel::Low,
     ThinkingLevel::Medium,
     ThinkingLevel::High,
     ThinkingLevel::Xhigh,
     ThinkingLevel::Max,
+    ThinkingLevel::Persistent,
 ];
 pub fn parse_single_argument(args: &str) -> Option<&str> {
     let args = args.trim();
@@ -172,12 +173,12 @@ impl Extension for Reasoning {
             let host = self.host.clone();
             let observed = current.clone();
             let completion_model = current.clone();
-            api.register_command_with_completions(name,Some(if name=="reasoning"{"Show or toggle reasoning for the current model"}else{"Show or set the reasoning effort for the current model"}.into()),Some(if name=="reasoning"{"[on|off]"}else{"[minimal|low|medium|high|xhigh|max]"}.into()),Arc::new(move|args,ctx|{let host=host.clone();let observed=observed.clone();Box::pin(async move{
+            api.register_command_with_completions(name,Some(if name=="reasoning"{"Show or toggle reasoning for the current model"}else{"Show or set the reasoning effort for the current model"}.into()),Some(if name=="reasoning"{"[on|off]"}else{"[minimal|low|medium|high|xhigh|max|persistent]"}.into()),Arc::new(move|args,ctx|{let host=host.clone();let observed=observed.clone();Box::pin(async move{
                 let Some(model)=ctx.model.as_ref()else{ctx.ui.notify("No model is active.",NotificationType::Error);return Ok(())};
                 *observed.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=Some(model.clone());
                 let argument=parse_single_argument(args);
                 let valid=argument.is_some_and(|argument|argument.is_empty()||if name=="reasoning"{matches!(argument,"on"|"off")}else{ModelThinkingLevel::parse(argument).is_some()});
-                if !valid{ctx.ui.notify(if name=="reasoning"{"Usage: /reasoning [on|off]"}else{"Usage: /efforts [minimal|low|medium|high|xhigh|max]"},NotificationType::Error);return Ok(());}
+                if !valid{ctx.ui.notify(if name=="reasoning"{"Usage: /reasoning [on|off]"}else{"Usage: /efforts [minimal|low|medium|high|xhigh|max|persistent]"},NotificationType::Error);return Ok(());}
                 let argument=argument.expect("validated argument");let capability=classify_reasoning_capability(model);let key=format!("{}/{}",model.provider,model.id);
                 let level=host.level(ctx)?;
                 if name=="reasoning"{

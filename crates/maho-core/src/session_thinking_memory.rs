@@ -18,7 +18,16 @@ pub enum ThinkingLevelSource {
     Clamped,
 }
 
-const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const THINKING_LEVELS: [&str; 8] = [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 
 pub fn is_thinking_level(value: &str) -> bool {
     THINKING_LEVELS.contains(&value)

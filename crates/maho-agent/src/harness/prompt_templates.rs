@@ -357,23 +357,19 @@ pub fn parse_command_args(args_string: &str) -> Vec<String> {
 }
 
 /// `substituteArgs(content, args)`.
+///
+/// One pass over the template: arguments are user text, so neither `$`-sequences nor placeholder names
+/// inside them may be expanded again (senpi#8542).
 pub fn substitute_args(content: &str, args: &[String]) -> String {
-    let positional = substitute_stage(content, args, false);
-    let sliced = substitute_stage(&positional, args, true);
     let all_args = args.join(" ");
-    sliced
-        .replace("$ARGUMENTS", &all_args)
-        .replace("$@", &all_args)
-}
-
-fn substitute_stage(content: &str, args: &[String], sliced: bool) -> String {
-    let mut result = String::new();
     let chars: Vec<char> = content.chars().collect();
+    let mut result = String::new();
     let mut index = 0;
 
     while index < chars.len() {
         if chars[index] == '$'
-            && let Some((replacement, consumed)) = match_dollar(&chars[index..], args, sliced)
+            && let Some((replacement, consumed)) =
+                match_placeholder(&chars[index..], args, &all_args)
         {
             result.push_str(&replacement);
             index += consumed;
@@ -385,12 +381,12 @@ fn substitute_stage(content: &str, args: &[String], sliced: bool) -> String {
     result
 }
 
-fn match_dollar(chars: &[char], args: &[String], sliced: bool) -> Option<(String, usize)> {
+fn match_placeholder(chars: &[char], args: &[String], all_args: &str) -> Option<(String, usize)> {
     if chars.len() < 2 {
         return None;
     }
     match chars[1] {
-        '{' if sliced => {
+        '{' => {
             let mut index = 2;
             let mut content = String::new();
             while index < chars.len() && chars[index] != '}' {
@@ -414,26 +410,25 @@ fn match_dollar(chars: &[char], args: &[String], sliced: bool) -> Option<(String
             {
                 return None;
             }
-            let start: usize = start_str.parse().ok()?;
-            let start = start.saturating_sub(1);
-            let start = start.min(args.len());
+            let start: usize = start_str.parse().unwrap_or(usize::MAX);
+            let start = start.saturating_sub(1).min(args.len());
             match length_str {
                 Some(length_str) => {
-                    let length: usize = length_str.parse().ok()?;
+                    let length: usize = length_str.parse().unwrap_or(usize::MAX);
                     let end = start.saturating_add(length).min(args.len());
                     Some((args[start..end].join(" "), consumed))
                 }
                 None => Some((args[start..].join(" "), consumed)),
             }
         }
-        digit if !sliced && digit.is_ascii_digit() => {
+        digit if digit.is_ascii_digit() => {
             let mut index = 1;
             let mut number = String::new();
             while index < chars.len() && chars[index].is_ascii_digit() {
                 number.push(chars[index]);
                 index += 1;
             }
-            let position: usize = number.parse().ok()?;
+            let position: usize = number.parse().unwrap_or(usize::MAX);
             let value = position
                 .checked_sub(1)
                 .and_then(|position| args.get(position))
@@ -441,7 +436,15 @@ fn match_dollar(chars: &[char], args: &[String], sliced: bool) -> Option<(String
                 .unwrap_or_default();
             Some((value, index))
         }
-        _ => None,
+        '@' => Some((all_args.to_owned(), 2)),
+        _ => {
+            const KEYWORD: [char; 9] = ['A', 'R', 'G', 'U', 'M', 'E', 'N', 'T', 'S'];
+            if chars.get(1..1 + KEYWORD.len()) == Some(&KEYWORD[..]) {
+                Some((all_args.to_owned(), 1 + KEYWORD.len()))
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -479,21 +482,21 @@ mod tests {
     }
 
     #[test]
-    fn substitutions_revisit_only_later_stages() {
-        // Given placeholders inside arguments inserted by an earlier stage.
+    fn substitutions_insert_arguments_literally_without_revisiting_them() {
+        // Given placeholders inside arguments that earlier sequential passes used to expand again.
         let cases = [
-            ("$1", vec!["${@:2:1}", "ok"], "ok"),
-            ("$1", vec!["$ARGUMENTS", "ok"], "$ARGUMENTS ok"),
+            ("$1", vec!["${@:2:1}", "ok"], "${@:2:1}"),
+            ("$1", vec!["$ARGUMENTS", "ok"], "$ARGUMENTS"),
             ("$1", vec!["$2", "ok"], "$2"),
-            ("${@:1:1}", vec!["$ARGUMENTS", "ok"], "$ARGUMENTS ok"),
+            ("${@:1:1}", vec!["$ARGUMENTS", "ok"], "$ARGUMENTS"),
             ("$ARGUMENTS", vec!["$@"], "$@"),
             ("${@:0:1}", vec!["ok", "tail"], "ok"),
         ];
         for (content, args, expected) in cases {
             let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
-            // When substituting all stages.
+            // When substituting every placeholder in one pass.
             let actual = substitute_args(content, &args);
-            // Then positional and sliced replacements are not recursive.
+            // Then an argument's text is never expanded again.
             assert_eq!(actual, expected);
         }
     }

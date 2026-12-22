@@ -20,6 +20,7 @@ use super::control::locate::{RemoteControlLocator, send_address_book};
 use super::engine::{GatewayDeliverRequest, GatewayEngine};
 use super::errors::{ThreadToolFailure, thread_tool_failure};
 use super::host_view::ThreadHost;
+use super::operation_errors::thread_operation_failure;
 use super::reply_permission::{ReplySender, consumed_senders_of};
 use super::reply_target::reply_target_mismatch;
 use super::send_book::{SendClass, deliver_through_book};
@@ -99,7 +100,7 @@ fn ok_result(value: Value) -> Value {
 }
 
 fn invalid_send_arg(message: impl Into<String>) -> Box<ThreadToolFailure> {
-    Box::new(thread_tool_failure(
+    Box::new(thread_operation_failure(
         "invalid_arguments",
         message,
         "Fix the arguments and call again.",

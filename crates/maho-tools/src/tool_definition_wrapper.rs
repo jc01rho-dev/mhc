@@ -1,6 +1,8 @@
 use crate::definition::*;
 use maho_agent::{AgentTool, AgentToolResult, ToolExecutionMode as AgentExecutionMode};
-use maho_ai::types::{ContentBlock, ImageContent, TextAudience, TextContent};
+use maho_ai::types::{
+    AudioContent, ContentBlock, ImageContent, TextAudience, TextContent, VideoContent,
+};
 use std::sync::Arc;
 pub type ContextFactory = Arc<
     dyn Fn(&str, Option<&maho_ai::utils::abort::AbortSignal>) -> Arc<dyn ToolContext> + Send + Sync,
@@ -21,6 +23,12 @@ fn into_agent_result(result: ToolResult) -> AgentToolResult {
                 }),
                 ToolContent::Image { data, mime_type } => {
                     ContentBlock::Image(ImageContent { data, mime_type })
+                }
+                ToolContent::Audio { data, mime_type } => {
+                    ContentBlock::Audio(AudioContent { data, mime_type })
+                }
+                ToolContent::Video { data, mime_type } => {
+                    ContentBlock::Video(VideoContent { data, mime_type })
                 }
             })
             .collect(),
@@ -48,6 +56,14 @@ fn from_agent_result(result: AgentToolResult) -> Result<ToolResult, ToolError> {
             ContentBlock::Image(image) => content.push(ToolContent::Image {
                 data: image.data,
                 mime_type: image.mime_type,
+            }),
+            ContentBlock::Audio(audio) => content.push(ToolContent::Audio {
+                data: audio.data,
+                mime_type: audio.mime_type,
+            }),
+            ContentBlock::Video(video) => content.push(ToolContent::Video {
+                data: video.data,
+                mime_type: video.mime_type,
             }),
             ContentBlock::Thinking(_)
             | ContentBlock::ToolCall(_)

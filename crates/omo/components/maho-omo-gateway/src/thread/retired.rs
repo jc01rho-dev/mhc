@@ -136,14 +136,20 @@ fn write_mark(
     durable_id: &str,
     mark: &RetiredMark,
 ) -> std::io::Result<()> {
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = mark_path(sessions_directory, durable_id);
     create_mark_directory(&sessions_directory.join(RETIRED_DIRECTORY))?;
+    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut temporary = path.as_os_str().to_os_string();
-    temporary.push(format!(".{}.tmp", std::process::id()));
+    temporary.push(format!(".{}.{seq}.tmp", std::process::id()));
     let temporary = PathBuf::from(temporary);
     let contents = serde_json::to_string(mark).map_err(std::io::Error::other)?;
-    write_mark_file(&temporary, &contents)?;
-    std::fs::rename(&temporary, &path)
+    let result =
+        write_mark_file(&temporary, &contents).and_then(|()| std::fs::rename(&temporary, &path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 /// Retires the thread: its mark replaces any earlier one, including an explicit reopen.

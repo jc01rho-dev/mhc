@@ -25,7 +25,9 @@ impl TaskCoordinator {
             .into_iter()
             .map(|part| match part {
                 maho_ext_api::ToolContent::Text { text, .. } => Ok(text),
-                maho_ext_api::ToolContent::Image { .. } => Err(HostError {
+                maho_ext_api::ToolContent::Image { .. }
+                | maho_ext_api::ToolContent::Audio { .. }
+                | maho_ext_api::ToolContent::Video { .. } => Err(HostError {
                     message: "team liveness must contain text".into(),
                 }),
             })

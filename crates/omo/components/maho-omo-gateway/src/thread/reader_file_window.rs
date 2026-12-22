@@ -144,6 +144,7 @@ pub fn read_file_window<T>(
         || opened.dev != snapshot.dev
         || opened.ino != snapshot.ino
         || opened.ctime_nanos != snapshot.ctime_nanos
+        || opened.mtime_nanos != snapshot.mtime_nanos
     {
         return WindowOutcome::Changed;
     }

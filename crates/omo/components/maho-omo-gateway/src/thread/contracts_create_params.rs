@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use super::contracts_permission_presets::{PERMISSION_PRESETS, is_permission_preset};
 use super::control_tools::THINKING_LEVELS;
 use super::errors::{ThreadToolFailure, thread_tool_failure};
+use super::operation_errors::thread_operation_failure;
 use super::worktree::thread_worktree::WorktreeRequest;
 
 pub const THREAD_MESSAGE_MAX_BYTES: usize = 32_768;
@@ -90,7 +91,7 @@ fn invalid_field(field: &str, message: &str) -> Box<ThreadToolFailure> {
 }
 
 pub fn oversized_message_failure(field: &str, bytes: usize) -> ThreadToolFailure {
-    thread_tool_failure(
+    thread_operation_failure(
         "message_too_large",
         format!("{field} exceeds {THREAD_MESSAGE_MAX_BYTES} UTF-8 bytes ({bytes})."),
         format!("Keep {field} within {THREAD_MESSAGE_MAX_BYTES} UTF-8 bytes."),

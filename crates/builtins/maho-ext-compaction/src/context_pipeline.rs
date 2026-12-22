@@ -82,7 +82,7 @@ fn realign_entry_ids(
 
 pub fn build_compaction_context(
     input: CompactionContextInput<'_>,
-) -> Result<CompactionContextOutput, serde_json::Error> {
+) -> Result<CompactionContextOutput, Box<dyn std::error::Error + Send + Sync>> {
     if input.lane_owns_compaction {
         return Ok(CompactionContextOutput {
             messages: repair_orphaned_tool_results(&typed_messages(input.messages)?, input.now),
@@ -187,7 +187,7 @@ pub fn build_compaction_context(
         input.model,
         input.branch_entries,
         input.tools,
-    );
+    )?;
     let reminded = if input.reminder.is_some_and(|reminder| !reminder.is_empty()) {
         inject_token_budget_reminder(&marked, input.reminder)
     } else {

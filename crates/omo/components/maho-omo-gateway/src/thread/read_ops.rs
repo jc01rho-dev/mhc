@@ -34,8 +34,9 @@ use super::operation_errors::thread_operation_failure;
 use super::paged_reader::{EntryPageOutcome, EntryRead, is_entry_cursor, stale_entry_cursor};
 use super::read_item::read_item;
 use super::reader::{
-    CursorDirection, ReadSource, THREAD_TAIL_MAX_ITEMS, TranscriptReadOptions, TranscriptSlice,
-    cursor_direction, invalid_read_cursor, is_read_cursor, read_transcript_window,
+    CursorDirection, ReadSource, THREAD_READ_MAX_BYTES, THREAD_TAIL_MAX_ITEMS,
+    TranscriptReadOptions, TranscriptSlice, cursor_direction, invalid_read_cursor, is_read_cursor,
+    read_transcript_window,
 };
 use super::retired::{create_retirement_reader, encode_durable_id, retirement_of};
 use super::retired_failure::retired_tool_failure;
@@ -241,6 +242,11 @@ pub fn list_threads(
         .iter()
         .map(|session| session.durable_id.as_str())
         .collect();
+    let view_disk_ids: BTreeSet<&str> = view
+        .disk
+        .iter()
+        .map(|session| session.durable_id.as_str())
+        .collect();
     let mut rows: Vec<(usize, ThreadResultSummary)> = Vec::new();
     let mut listed: BTreeSet<&str> = BTreeSet::new();
     for session in &view.sessions {
@@ -258,7 +264,9 @@ pub fn list_threads(
     for entry in &book {
         let id = entry.thread_id.as_str();
         if entry.status != ThreadStatus::Live
-            && (entry.error_note.is_some() || scanned_ids.contains(id))
+            && (entry.error_note.is_some()
+                || scanned_ids.contains(id)
+                || view_disk_ids.contains(id))
             && !listed.contains(id)
             && in_scope(id)
             && !is_retired(id)
@@ -701,6 +709,38 @@ pub async fn read_thread_with(
     if let Some(failure) = conflicting_window(options.limit, options.from_start, options.cursor) {
         return Ok(error_json(failure));
     }
+    if options.limit == Some(0) {
+        return Ok(error_json(thread_operation_failure(
+            "invalid_arguments",
+            "limit must be a positive whole number; received 0.",
+            format!(
+                "Retry with limit between 1 and {THREAD_TAIL_MAX_ITEMS}, or omit it to take the default."
+            ),
+            None,
+        )));
+    }
+    if let Some(bytes) = options.max_bytes {
+        if bytes == 0 {
+            return Ok(error_json(thread_operation_failure(
+                "invalid_arguments",
+                "max_bytes must be a positive whole number; received 0.",
+                format!(
+                    "Retry with max_bytes between 1 and {THREAD_READ_MAX_BYTES}, or omit it to take the default."
+                ),
+                None,
+            )));
+        }
+        if bytes > THREAD_READ_MAX_BYTES as u64 {
+            return Ok(error_json(thread_operation_failure(
+                "message_too_large",
+                format!("max_bytes {bytes} exceeds the {THREAD_READ_MAX_BYTES}-byte hard cap."),
+                format!(
+                    "Re-read with max_bytes at most {THREAD_READ_MAX_BYTES} and follow next_cursor for the rest of the transcript."
+                ),
+                None,
+            )));
+        }
+    }
     let window_opts = TranscriptReadOptions {
         mode: None,
         tail_items: options.limit.map(|limit| limit.min(THREAD_TAIL_MAX_ITEMS)),
@@ -711,6 +751,15 @@ pub async fn read_thread_with(
     let control = match locate_control(call, thread, all_scope).await {
         LocatedControl::Error(failure) => return Ok(error_json(failure)),
         LocatedControl::NotLive { thread_id, .. } => {
+            if let Some(retired) = call
+                .sessions_directory
+                .as_deref()
+                .and_then(|directory| retirement_of(directory, &thread_id, None))
+            {
+                let failure = retired_tool_failure(&thread_id, &retired, None);
+                emit_failure(options.on_read_failure, &thread_id, &failure);
+                return Ok(error_json(failure));
+            }
             return Ok(read_degraded(call, store, &thread_id, window_opts));
         }
         LocatedControl::Control(control) => control,
@@ -2024,5 +2073,103 @@ mod tests {
             *logs.lock().expect("logs"),
             vec!["[thread-read] thread=d-paged code=cursor_stale reason=cursor_stale".to_owned()]
         );
+    }
+
+    #[test]
+    fn read_thread_with_refuses_retired_inactive_thread_and_validates_window_bounds() {
+        use crate::thread::retired::retire_thread;
+        use crate::thread::retired_failure::Retirement;
+        use crate::thread::store::{GatewayStoreOptions, create_gateway_store};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
+        let store = create_gateway_store(GatewayStoreOptions::new(
+            dir.path().to_string_lossy().into_owned(),
+        ))
+        .expect("store");
+        let file = dir.path().join("inactive.jsonl");
+        write_jsonl_messages(&file, "d-retired-inactive", &[("user", "secret")]);
+
+        let mut entry = book_entry("d-retired-inactive", None, "Inactive");
+        entry.status = ThreadStatus::Resumable;
+        entry.liveness = ThreadStatus::Resumable;
+        entry.session_path = Some(file.to_string_lossy().into_owned());
+        let call = test_call(
+            ThreadHostView::default(),
+            vec![entry],
+            ScriptedPort::new(Vec::new()),
+            Some(sessions_dir.clone()),
+        );
+
+        retire_thread(
+            &sessions_dir,
+            "d-retired-inactive",
+            &Retirement {
+                retired_at: 1_000,
+                role: None,
+                successor: None,
+            },
+        )
+        .expect("retire inactive thread");
+
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&logs);
+        let record = move |line: &str| sink.lock().expect("logs").push(line.to_owned());
+
+        let answer = futures::executor::block_on(read_thread_with(
+            &call,
+            store.as_ref(),
+            "d-retired-inactive",
+            false,
+            ReadThreadOptions {
+                on_read_failure: Some(&record),
+                ..ReadThreadOptions::default()
+            },
+        ))
+        .expect("retired inactive refusal");
+        assert_eq!(answer["kind"], "error", "{answer}");
+        assert_eq!(answer["error"]["code"], "target_retired");
+        assert_eq!(logs.lock().expect("logs").len(), 1);
+        assert!(logs.lock().expect("logs")[0].contains("target_retired"));
+
+        let zero_limit = futures::executor::block_on(read_thread_with(
+            &call,
+            store.as_ref(),
+            "d-retired-inactive",
+            false,
+            ReadThreadOptions {
+                limit: Some(0),
+                ..ReadThreadOptions::default()
+            },
+        ))
+        .expect("zero limit");
+        assert_eq!(zero_limit["error"]["code"], "invalid_arguments");
+
+        let zero_bytes = futures::executor::block_on(read_thread_with(
+            &call,
+            store.as_ref(),
+            "d-retired-inactive",
+            false,
+            ReadThreadOptions {
+                max_bytes: Some(0),
+                ..ReadThreadOptions::default()
+            },
+        ))
+        .expect("zero bytes");
+        assert_eq!(zero_bytes["error"]["code"], "invalid_arguments");
+
+        let huge_bytes = futures::executor::block_on(read_thread_with(
+            &call,
+            store.as_ref(),
+            "d-retired-inactive",
+            false,
+            ReadThreadOptions {
+                max_bytes: Some(THREAD_READ_MAX_BYTES as u64 + 1),
+                ..ReadThreadOptions::default()
+            },
+        ))
+        .expect("huge bytes");
+        assert_eq!(huge_bytes["error"]["code"], "message_too_large");
     }
 }

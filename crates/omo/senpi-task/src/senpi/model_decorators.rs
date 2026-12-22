@@ -1,8 +1,16 @@
 //! `senpi/model-decorators.ts`: strip trailing `:` thinking-level and service-tier decorators from
 //! a model reference, right to left and at most two.
 
-pub const SENPI_THINKING_LEVELS: &[&str] =
-    &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const SENPI_THINKING_LEVELS: &[&str] = &[
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 
 pub const SENPI_SERVICE_TIERS: &[&str] = &["auto", "flex", "priority", "ultrafast"];
 
@@ -148,7 +156,16 @@ mod tests {
     fn vocabularies_are_upstreams() {
         assert_eq!(
             SENPI_THINKING_LEVELS,
-            &["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+            &[
+                "off",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "persistent"
+            ]
         );
         assert_eq!(
             SENPI_SERVICE_TIERS,

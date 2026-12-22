@@ -18,7 +18,7 @@ fn user_content(content: &Value) -> Vec<Value> {
     if let Some(text) = content.as_str() {
         return vec![json!({"type":"input_text","text":text})];
     }
-    content.as_array().into_iter().flatten().map(|b|if b.get("type").and_then(Value::as_str)==Some("text") {json!({"type":"input_text","text":b["text"]})} else {json!({"type":"input_image","detail":"auto","image_url":format!("data:{};base64,{}",b["mimeType"].as_str().unwrap_or_default(),b["data"].as_str().unwrap_or_default())})}).collect()
+    content.as_array().into_iter().flatten().map(|b|{let kind=b.get("type").and_then(Value::as_str).unwrap_or_default();if kind=="text" {json!({"type":"input_text","text":b["text"]})} else if kind=="image" {json!({"type":"input_image","detail":"auto","image_url":format!("data:{};base64,{}",b["mimeType"].as_str().unwrap_or_default(),b["data"].as_str().unwrap_or_default())})} else {json!({"type":"input_text","text":format!("({kind} omitted during compaction)")})}}).collect()
 }
 fn convert_message(message: &Value, index: usize, image_capable: bool) -> Vec<Value> {
     match message.get("role").and_then(Value::as_str) {

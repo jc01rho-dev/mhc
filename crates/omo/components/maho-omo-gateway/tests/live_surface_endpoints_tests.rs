@@ -266,6 +266,33 @@ fn a_dormant_host_row_is_listed_from_disk_not_as_a_live_session() {
         Some("2026-11-02T00:00:00.000Z")
     );
     assert_eq!(from_row.source_host.as_deref(), Some(LEGACY));
+
+    // `list_threads` must expose healthy dormant (parked) rows from `view.disk` as `inactive` even
+    // when the directory scan is empty (e.g. truncated by `LIST_DISK_LIMIT` or separate path).
+    let listed = maho_omo_gateway::thread::read_ops::list_threads(
+        &view,
+        "2026-11-12T10:02:00.000Z",
+        "/work",
+        &maho_omo_gateway::thread::read_ops::ScannedSessions {
+            sessions: Vec::new(),
+            unread: Vec::new(),
+        },
+        false,
+        None,
+        None,
+    );
+    for dormant_id in ["dur-parked", "dur-parked-times"] {
+        let row = listed
+            .threads
+            .iter()
+            .find(|row| row.thread == dormant_id)
+            .unwrap_or_else(|| panic!("dormant row {dormant_id} missing from list_threads"));
+        assert_eq!(
+            row.state,
+            maho_omo_gateway::thread::contracts_state::ThreadState::Inactive,
+            "{dormant_id} must be listed inactive"
+        );
+    }
 }
 
 #[test]

@@ -40,7 +40,16 @@ use super::store_ops::rfc3339;
 use super::tools::{ThreadTool, ThreadToolsOptions};
 
 /// The thinking levels `thread_set_reasoning` accepts.
-pub const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const THINKING_LEVELS: [&str; 8] = [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 
 const ADDRESS: &str = "Recipient thread: the thread value of a thread_list row (tool.thread_list() in an eval cell) or of any thread tool result, a unique name, or the first 8+ characters of a thread value when only one thread starts with them. A name or prefix shared by several threads returns ambiguous_target with candidates. self addresses the caller's own session.";
 const SELF_OR_THREAD: &str = "Thread to act on. Omit or pass self for this session. Accepts the thread value of a thread_list row (tool.thread_list() in an eval cell) or a unique name. A miss names the thread value to pass.";

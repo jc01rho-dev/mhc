@@ -68,7 +68,9 @@ pub fn get_text_output(result: Option<&ToolResult>, show_images: bool) -> String
             ToolContent::Text { text, .. } => {
                 sanitize_binary_output(&strip_terminal_sequences(text)).replace('\r', "")
             }
-            ToolContent::Image { .. } => String::new(),
+            ToolContent::Image { .. } | ToolContent::Audio { .. } | ToolContent::Video { .. } => {
+                String::new()
+            }
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -82,7 +84,9 @@ pub fn get_text_output(result: Option<&ToolResult>, show_images: bool) -> String
                     let dimensions = get_image_dimensions(data, mime_type);
                     image_fallback(mime_type, dimensions, None)
                 }
-                ToolContent::Text { .. } => String::new(),
+                ToolContent::Text { .. }
+                | ToolContent::Audio { .. }
+                | ToolContent::Video { .. } => String::new(),
             })
             .collect::<Vec<_>>()
             .join("\n");

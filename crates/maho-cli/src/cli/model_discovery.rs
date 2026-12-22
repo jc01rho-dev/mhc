@@ -7,7 +7,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const LEVELS: [&str; 8] = [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 type Efforts = (Vec<String>, Option<String>, Vec<String>);
 type ModelEfforts = (String, Vec<String>, Option<String>, Vec<String>);
 
