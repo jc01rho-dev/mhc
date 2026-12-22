@@ -2577,7 +2577,7 @@ impl TaskManager {
         );
         let collected = {
             let mut state = lock(&self.inner.state);
-            let can_remove = expected.map_or(true, |exp| {
+            let can_remove = expected.is_none_or(|exp| {
                 state
                     .live
                     .get(task_id)

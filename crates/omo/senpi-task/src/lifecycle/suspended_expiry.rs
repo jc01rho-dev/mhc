@@ -205,10 +205,10 @@ fn expire_once(
     let retries = stop_retry_ledger(context);
     let previous = retries.get(&observed.task_id);
     let retry = previous.filter(|r| holds_stop_retry(context, Some(observed), r));
-    if let Some(retry) = &retry {
-        if (context.now)() < retry.retry_at {
-            return Ok(());
-        }
+    if let Some(retry) = &retry
+        && (context.now)() < retry.retry_at
+    {
+        return Ok(());
     }
     let token = retry
         .as_ref()
@@ -366,7 +366,7 @@ fn attempt_stop(context: &LifecycleContext, record: &TaskRecord) -> Result<bool,
         return Ok(false);
     }
     if let Some(host) = record.host_session.as_ref() {
-        let cwd = super::destroy::spawn_spec_cwd(&record);
+        let cwd = super::destroy::spawn_spec_cwd(record);
         if super::host_session_close::close_host_session(
             context,
             &record.task_id,

@@ -117,7 +117,7 @@ impl ParkTree {
                         self.born,
                         &after,
                         read_process_start_time,
-                        &|| read_parent_pids(),
+                        || read_parent_pids(),
                         Some(bound),
                     );
                     for (pid, stamp) in late {
@@ -181,7 +181,7 @@ pub fn capture_park_tree(pid: u32) -> Option<ParkTree> {
         born,
         &before,
         read_process_start_time,
-        &|| read_parent_pids(),
+        || read_parent_pids(),
         None,
     );
     if read_process_start_time(pid) != Some(born) {
