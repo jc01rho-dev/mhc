@@ -257,8 +257,8 @@ async fn read_keeps_png_for_alpha_image_that_must_be_resized() {
 }
 
 async fn read_named_bytes(bytes: Vec<u8>, name: &str) -> ToolResult {
-    let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join(name), bytes).unwrap();
+    let directory = tempfile::tempdir().expect("media directory");
+    std::fs::write(directory.path().join(name), bytes).expect("media fixture");
     let tool = create_read_tool_definition(directory.path().into(), ReadToolOptions::default());
     (tool.execute)(ToolCall {
         id: "media",
@@ -268,7 +268,7 @@ async fn read_named_bytes(bytes: Vec<u8>, name: &str) -> ToolResult {
         context: None,
     })
     .await
-    .unwrap()
+    .expect("media read")
 }
 
 #[tokio::test]

@@ -78,7 +78,7 @@ pub fn edit_tool_swap_add(state: &mut Value, entry: &Value) {
 
 /// Registers the branch fold so the session's initial load restores the current branch's swap.
 pub fn register_history_load_folds() {
-    maho_ext_host::history_load_folds::fold_branch_at_load_json(
+    maho_core::session_history_reduce::fold_branch_at_load_json(
         edit_tool_swap_key(),
         edit_tool_swap_initial,
         edit_tool_swap_add,
