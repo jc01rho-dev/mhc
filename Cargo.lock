@@ -5677,6 +5677,8 @@ version = "0.0.0"
 dependencies = [
  "maho-omo-computer-core",
  "maho-omo-computer-safety",
+ "uiautomation",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -6374,6 +6376,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-tungstenite",
  "uuid",
  "windows-sys 0.61.2",
 ]
@@ -6773,6 +6776,7 @@ dependencies = [
 name = "maho-task"
 version = "0.0.0"
 dependencies = [
+ "maho-ai",
  "maho-config",
  "maho-ext-api",
  "maho-gateway",

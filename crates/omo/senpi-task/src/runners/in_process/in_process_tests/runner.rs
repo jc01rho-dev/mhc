@@ -43,6 +43,119 @@ fn started(
     handle
 }
 
+/// #11104: a refused session whose teardown also fails is its own failure kind, never a model
+/// refusal, so the Kibitzer ladder does not blame and skip an innocent model.
+#[test]
+fn given_a_mismatch_whose_session_teardown_also_fails_when_start_runs_then_the_failure_is_its_own_kind()
+ {
+    use crate::runners::in_process::child_options::HostHandle;
+    use crate::runners::pinned_model_equivalence::CatalogModelIdentity;
+    let dir = tmp();
+    let fake = FakeSession::new("child-session-1");
+    fake.set_model(
+        crate::runners::pinned_model_equivalence::ModelIdentity::new("vendor-a", "other")
+            .with_api("openai-completions"),
+    );
+    fake.fail_dispose();
+    let (runner, _captured) = fake_runner(&fake);
+    let mut spec = base_spec(&dir.path().to_string_lossy());
+    spec.model = Some(Arc::new(
+        CatalogModelIdentity::new("vendor-a", "luna").with_api("openai-completions"),
+    ) as HostHandle);
+    spec.resolved_model = Some(ResolvedModelRecord::new(
+        ResolvedModelSource::Explicit,
+        "vendor-a",
+        "luna",
+    ));
+    let error = match runner.start(&spec) {
+        Ok(_) => panic!("refused"),
+        Err(error) => error,
+    };
+    assert_eq!(error.failure.kind, RunnerFailureKind::SessionTeardownFailed);
+    assert!(
+        error
+            .failure
+            .message
+            .contains("shutting down its session failed"),
+        "{}",
+        error.failure.message
+    );
+}
+
+/// #11104: an opaque host model handle (like production `maho_ai::model::Model`) pairs with its
+/// `-fast` priority alias when the session registry proves matching API and shared upstream ID,
+/// and is refused when their APIs differ.
+#[test]
+fn given_a_shared_upstream_priority_alias_when_api_matches_then_start_succeeds_and_mismatched_api_is_refused()
+ {
+    use crate::runners::in_process::child_options::HostHandle;
+    use crate::runners::pinned_model_equivalence::{ModelIdentity, PriorityPairingRegistry};
+
+    struct StubPairing {
+        fast_api: &'static str,
+    }
+    impl PriorityPairingRegistry for StubPairing {
+        fn get_service_tier(&self, model: &ModelIdentity) -> Option<String> {
+            (model.provider == "vendor-a" && model.id == "luna-fast")
+                .then(|| "priority".to_string())
+        }
+        fn get_upstream_model_id(&self, model: &ModelIdentity) -> Option<String> {
+            (model.provider == "vendor-a" && matches!(model.id.as_str(), "luna" | "luna-fast"))
+                .then(|| "wire-luna".to_string())
+        }
+        fn get_api(&self, model: &ModelIdentity) -> Option<String> {
+            match (model.provider.as_str(), model.id.as_str()) {
+                ("vendor-a", "luna") => Some("openai-completions".to_string()),
+                ("vendor-a", "luna-fast") => Some(self.fast_api.to_string()),
+                _ => None,
+            }
+        }
+    }
+
+    let dir = tmp();
+    let fake_ok = FakeSession::new("child-session-ok");
+    fake_ok.set_model(ModelIdentity::new("vendor-a", "luna-fast"));
+    fake_ok.set_pairing(Arc::new(StubPairing {
+        fast_api: "openai-completions",
+    }));
+    let (runner_ok, _captured) = fake_runner(&fake_ok);
+    let mut spec = base_spec(&dir.path().to_string_lossy());
+    spec.model = Some(Arc::new(()) as HostHandle);
+    spec.resolved_model = Some(ResolvedModelRecord::new(
+        ResolvedModelSource::Explicit,
+        "vendor-a",
+        "luna",
+    ));
+    let handle = runner_ok
+        .start(&spec)
+        .expect("matching API + shared upstream -fast alias must succeed");
+    fake_ok.wait_prompt_calls(1);
+    fake_ok.set_last_text("done");
+    fake_ok.resolve_prompt();
+    assert_eq!(handle.wait_for_idle(), RunnerOutcome::completed("done"));
+
+    let dir2 = tmp();
+    let fake_bad = FakeSession::new("child-session-bad");
+    fake_bad.set_model(ModelIdentity::new("vendor-a", "luna-fast"));
+    fake_bad.set_pairing(Arc::new(StubPairing {
+        fast_api: "openai-responses",
+    }));
+    let (runner_bad, _captured2) = fake_runner(&fake_bad);
+    let mut spec_bad = base_spec(&dir2.path().to_string_lossy());
+    spec_bad.model = Some(Arc::new(()) as HostHandle);
+    spec_bad.resolved_model = Some(ResolvedModelRecord::new(
+        ResolvedModelSource::Explicit,
+        "vendor-a",
+        "luna",
+    ));
+    let error = match runner_bad.start(&spec_bad) {
+        Ok(_) => panic!("mismatched API -fast alias must be refused"),
+        Err(error) => error,
+    };
+    assert_eq!(error.failure.kind, RunnerFailureKind::ModelUnavailable);
+    assert_eq!(fake_bad.disposed(), 1);
+}
+
 #[test]
 fn given_a_running_child_when_steered_while_the_prompt_is_in_flight_then_the_fake_session_receives_it()
  {

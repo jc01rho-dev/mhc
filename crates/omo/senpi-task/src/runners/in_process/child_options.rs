@@ -61,6 +61,45 @@ pub struct ChildSessionOptions {
     pub exclude_tools: Option<Vec<String>>,
 }
 
+impl ChildSessionOptions {
+    pub fn before_provider_request_gate(
+        &self,
+    ) -> Option<&crate::runners::in_process::child_loader::ChildResourceLoaderConfig> {
+        self.session_manager.provider_request_gate()
+    }
+
+    pub fn check_before_provider_request(
+        &self,
+        model: Option<crate::provider_request_gate::ProviderRequestModel<'_>>,
+    ) -> Result<(), crate::provider_request_gate::ProviderRequestGateError> {
+        match self.session_manager.provider_request_gate() {
+            Some(gate) => gate.check_before_provider_request(model),
+            None => Ok(()),
+        }
+    }
+
+    pub fn check_before_provider_request_with_abort(
+        &self,
+        model: Option<crate::provider_request_gate::ProviderRequestModel<'_>>,
+        on_abort_turn: Option<&dyn Fn()>,
+    ) -> Result<(), crate::provider_request_gate::ProviderRequestGateError> {
+        match self.session_manager.provider_request_gate() {
+            Some(gate) => gate.check_before_provider_request_with_abort(model, on_abort_turn),
+            None => Ok(()),
+        }
+    }
+
+    pub fn check_session_before_compact(
+        &self,
+    ) -> Option<crate::provider_request_gate::CompactionCancellation> {
+        self.session_manager
+            .provider_request_gate()
+            .and_then(
+                crate::runners::in_process::child_loader::ChildResourceLoaderConfig::check_session_before_compact,
+            )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkpoolChildIdentity {
     pub task_id: String,

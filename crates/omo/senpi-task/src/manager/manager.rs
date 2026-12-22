@@ -291,6 +291,7 @@ struct Inner {
     cloud_runner: Option<Arc<dyn ManagedRunner>>,
     cloud_available: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     cloud_offload: CloudOffloadConfig,
+    resolve_route_gateway: Option<crate::manager::task_route::ResolveRouteGateway>,
     planner: crate::manager::types::ChildPlanner,
     model_catalog: Option<crate::manager::types::ModelCatalogResolver>,
     config: crate::manager::types::ManagerConfig,
@@ -539,6 +540,9 @@ pub fn public_start_failure_message(error: &ManagedRunnerError) -> &'static str 
         ManagedRunnerError::Runner(failure) => match failure.kind {
             RunnerFailureKind::DepthExceeded => "In-process child depth limit exceeded.",
             RunnerFailureKind::SessionCreateFailed => "In-process child session creation failed.",
+            RunnerFailureKind::SessionTeardownFailed => {
+                "The child session was refused, and shutting it down failed; inspect the engine before respawning."
+            }
             RunnerFailureKind::ChildPromptFailed => "Child prompt failed to start.",
             RunnerFailureKind::ToolsUnavailable => {
                 "Parent kernel tools are unavailable for this child."
@@ -669,6 +673,7 @@ impl TaskManager {
                 cloud_runner: options.cloud_runner,
                 cloud_available: options.cloud_available,
                 cloud_offload: options.cloud_offload,
+                resolve_route_gateway: options.resolve_route_gateway,
                 planner: options.planner,
                 model_catalog: options.model_catalog,
                 cwd: options.cwd,
@@ -1471,6 +1476,10 @@ impl TaskManager {
                 requested_fingerprint: owner.fingerprint.clone(),
             });
         }
+        let route = crate::manager::task_route::task_route(
+            record.resolved_model.as_ref(),
+            self.inner.resolve_route_gateway.as_ref(),
+        );
         Some(OwnedStartResult::Started {
             task: StartedTask {
                 name: record
@@ -1480,6 +1489,7 @@ impl TaskManager {
                 task_id: record.task_id,
                 status: record.status,
                 resolved_model: record.resolved_model,
+                route,
                 queue_position: None,
                 name_warning: None,
             },
@@ -3912,11 +3922,16 @@ impl Inner {
             record: final_record.clone(),
         };
         let started = |status: TaskStatus, queue_position: Option<usize>| {
+            let route = crate::manager::task_route::task_route(
+                plan.resolved_model.as_ref(),
+                self.resolve_route_gateway.as_ref(),
+            );
             StartResult::Started(StartedTask {
                 task_id: final_record.task_id.clone(),
                 status,
                 name: registration.name.clone(),
                 resolved_model: plan.resolved_model.clone(),
+                route,
                 queue_position,
                 name_warning: registration.warning.clone(),
             })

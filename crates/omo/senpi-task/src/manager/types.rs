@@ -221,6 +221,7 @@ pub struct StartedTask {
     pub status: TaskStatus,
     pub name: String,
     pub resolved_model: Option<ResolvedModelRecord>,
+    pub route: Option<crate::manager::task_route::TaskRoute>,
     pub queue_position: Option<usize>,
     pub name_warning: Option<String>,
 }
@@ -455,6 +456,7 @@ pub struct TaskManagerOptions {
     pub cloud_runner: Option<Arc<dyn ManagedRunner>>,
     pub cloud_available: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub cloud_offload: CloudOffloadConfig,
+    pub resolve_route_gateway: Option<crate::manager::task_route::ResolveRouteGateway>,
 }
 
 impl TaskManagerOptions {
@@ -495,6 +497,7 @@ impl TaskManagerOptions {
             cloud_runner: None,
             cloud_available: None,
             cloud_offload: CloudOffloadConfig::default(),
+            resolve_route_gateway: None,
         }
     }
 }

@@ -11,6 +11,7 @@ async fn queued_user_transform_preserves_images_and_extension_is_silent() {
         ExtensionRuntime::default(),
     );
     maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: None,
         read_status: Some(Arc::new(|_| {
             Box::pin(async {
                 maho_omo_ulw_loop::omo_command::CommandResult {
@@ -60,6 +61,7 @@ async fn rejected_command_and_malformed_status_pass_through() {
             ExtensionRuntime::default(),
         );
         maho_omo_ulw_loop::index::UlwLoopComponent {
+            evidence_env: None,
             read_status: Some(Arc::new(move |_| {
                 Box::pin(async move {
                     maho_omo_ulw_loop::omo_command::CommandResult {
@@ -101,7 +103,7 @@ async fn changing_status_is_capped_and_user_input_resets() -> Result<(), Box<dyn
         EventBus::default(),
         runtime,
     );
-    maho_omo_ulw_loop::index::UlwLoopComponent{read_status:Some(Arc::new(move |_|{let n=observed.fetch_add(1,Ordering::SeqCst);Box::pin(async move {maho_omo_ulw_loop::omo_command::CommandResult{code:0,stdout:serde_json::json!({"ok":true,"revision":n,"plan":{"goals":[{"status":"pending"}]}}).to_string()}})})),logger:None}.register(&mut api);
+    maho_omo_ulw_loop::index::UlwLoopComponent{ evidence_env: None,read_status:Some(Arc::new(move |_|{let n=observed.fetch_add(1,Ordering::SeqCst);Box::pin(async move {maho_omo_ulw_loop::omo_command::CommandResult{code:0,stdout:serde_json::json!({"ok":true,"revision":n,"plan":{"goals":[{"status":"pending"}]}}).to_string()}})})),logger:None}.register(&mut api);
     for _ in 0..10 {
         let mut event = ExtensionEvent::AgentEnd {
             messages: support::finished_turn(),
@@ -150,6 +152,7 @@ async fn native_status_failure_does_not_transform_or_inject() {
         ExtensionRuntime::default(),
     );
     maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: None,
         read_status: Some(Arc::new(|_| {
             Box::pin(async {
                 maho_omo_ulw_loop::omo_command::CommandResult {
@@ -314,6 +317,7 @@ fn register_status_in(
         runtime,
     );
     maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: None,
         logger: None,
         read_status: Some(Arc::new(move |cwd| {
             assert_eq!(cwd, expected_cwd);
@@ -474,6 +478,7 @@ async fn rejected_status_clears_previous_snapshot_guard() {
         runtime,
     );
     maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: None,
         logger: None,
         read_status: Some(Arc::new(move |_| {
             let call = captured.fetch_add(1, Ordering::SeqCst);
@@ -509,7 +514,7 @@ async fn completed_status_never_delivers_continuation() {
         EventBus::default(),
         runtime,
     );
-    maho_omo_ulw_loop::index::UlwLoopComponent { logger: None,
+    maho_omo_ulw_loop::index::UlwLoopComponent { evidence_env: None, logger: None,
         read_status: Some(Arc::new(|_| Box::pin(async {
             maho_omo_ulw_loop::omo_command::CommandResult { code: 0,
                 stdout: r#"{"ok":true,"plan":{"aggregateCompletion":{"status":"complete"},"goals":[{"status":"pending"}]}}"#.into() }
@@ -575,6 +580,7 @@ async fn active_boulder_owner_defers_loop_without_querying_status()
         ExtensionRuntime::default(),
     );
     maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: None,
         logger: None,
         read_status: Some(Arc::new(|_| {
             panic!("boulder precedence must bypass status")
@@ -671,6 +677,7 @@ fn coordinator_harness(
         runtime,
     );
     maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: None,
         logger: None,
         read_status: runner,
     }
@@ -844,6 +851,7 @@ async fn active_boulder_defers_without_enqueuing_a_continuation()
         runtime,
     );
     maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: None,
         logger: None,
         read_status: Some(Arc::new(|_| {
             panic!("boulder precedence must bypass status")
@@ -883,6 +891,7 @@ async fn inactive_registration_logs_through_the_component_logger() {
         ExtensionRuntime::default(),
     );
     maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: None,
         read_status: Some(Arc::new(|_| {
             Box::pin(async {
                 maho_omo_ulw_loop::omo_command::CommandResult {
@@ -916,6 +925,7 @@ async fn malformed_status_warns_through_the_context_logger() {
         ExtensionRuntime::default(),
     );
     maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: None,
         logger: None,
         read_status: Some(Arc::new(|_| {
             Box::pin(async {
@@ -963,6 +973,7 @@ async fn stale_status_logs_skipped_through_the_context_logger() {
         runtime,
     );
     maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: None,
         logger: None,
         read_status: Some(Arc::new(|_| {
             Box::pin(async {
@@ -1019,7 +1030,7 @@ async fn cap_reached_logs_skipped_through_the_context_logger() {
         EventBus::default(),
         runtime,
     );
-    maho_omo_ulw_loop::index::UlwLoopComponent { logger: None,
+    maho_omo_ulw_loop::index::UlwLoopComponent { evidence_env: None, logger: None,
         read_status: Some(Arc::new(move |_| { let n = observed.fetch_add(1, Ordering::SeqCst); Box::pin(async move {
             maho_omo_ulw_loop::omo_command::CommandResult { code: 0, stdout: serde_json::json!({"ok":true,"revision":n,"plan":{"goals":[{"status":"pending"}]}}).to_string() } }) })) }.register(&mut api);
     let ctx = support::context_with_logger(Arc::clone(&recorder));
@@ -1071,7 +1082,7 @@ async fn shell_tool_result_activates_the_footer_immediately()
         EventBus::default(),
         ExtensionRuntime::default(),
     );
-    maho_omo_ulw_loop::index::UlwLoopComponent { logger: None,
+    maho_omo_ulw_loop::index::UlwLoopComponent { evidence_env: None, logger: None,
         read_status: Some(Arc::new(move |_| { let n = observed.fetch_add(1, Ordering::SeqCst); Box::pin(async move {
             maho_omo_ulw_loop::omo_command::CommandResult { code: 0, stdout: if n == 0 {
                 r#"{"ok":true,"plan":{"aggregateCompletion":{"status":"complete"},"goals":[{"status":"pending"}]}}"#.into()
@@ -1176,6 +1187,7 @@ async fn bash_without_loop_dir_skips_status() {
         ExtensionRuntime::default(),
     );
     maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: None,
         logger: None,
         read_status: Some(Arc::new(move |_| {
             captured.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1218,6 +1230,7 @@ async fn status_calls_constant_over_300_unchanged_results() {
         ExtensionRuntime::default(),
     );
     maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: None,
         logger: None,
         read_status: Some(Arc::new(move |_| {
             captured.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

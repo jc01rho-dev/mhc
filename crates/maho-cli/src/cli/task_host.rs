@@ -254,6 +254,14 @@ impl HostAssembly {
         spec: &mut senpi_task::runners::types::RpcRunnerSpec,
     ) -> Result<(), senpi_task::runners::RunnerFailure> {
         let allowed = self.allowed_providers.as_ref().and_then(|getter| getter());
+        if allowed.is_some() {
+            spec.require_ancestry = true;
+        }
+        senpi_task::refuse_launch_outside_allowed_providers(
+            spec.model.as_deref(),
+            allowed.as_deref(),
+        )
+        .map_err(|error| error.failure)?;
         senpi_task::child_model_scope::scope_rpc_spec(spec, allowed.as_deref(), || {
             (self.parent)()
                 .map(|session| {
@@ -471,7 +479,16 @@ impl HostAssembly {
                     spec.model=Some(decorators.base);spec.reasoning=spec.reasoning.or(spec.variant.clone()).or(decorators.thinking_level);
                 }
                 let mut request=json!({"sessionPath":path,"cwd":spec.cwd,"kind":context.kind,"context":context.context,"retainOnDisconnect":true,"autoTitle":false});
-                session_client_opening::with_spawned_by(&mut request, &spec, info["data"]["engineVersion"].as_str(), &socket);
+                if let Err(refusal) = session_client_opening::require_spawned_by(&mut request, &spec, info["data"]["engineVersion"].as_str(), &socket) {
+                    bind_client(None);
+                    client.stop().await;
+                    return Err(HostSessionOpenError::Refused {
+                        code: "ancestry_unrecorded".into(),
+                        session_path: path,
+                        retry_after_ms: None,
+                        message: refusal.failure.message,
+                    });
+                }
                 if let Some(reference)=spec.model.as_deref() {
                     let (provider,id)=reference.split_once('/').ok_or_else(||error("model_unavailable: noncanonical host model pin"))?;
                     request["provider"]=provider.into();request["modelId"]=id.into();
@@ -1018,5 +1035,68 @@ mod blocking_tests {
             ManagedRunnerError::HostSessionOpen(HostSessionOpenError::HostUnavailable(_))
         ));
         assert_eq!(fallback.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn host_runner_refuses_unlisted_model_before_opening_session() {
+        use super::*;
+        use senpi_task::manager::types::{ManagedRunner, ManagedRunnerError, ManagedStartSpec};
+        use senpi_task::runners::RunnerFailureKind;
+        use senpi_task::runners::rpc_host::{
+            ConfiguredRpcHostRunner, OpenHostSession, RpcHostRunner, session_open,
+        };
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let assembly = HostAssembly {
+            session_context: Default::default(),
+            turns: Default::default(),
+            runtime: tokio::runtime::Handle::current(),
+            agent_dir: temp.path().to_path_buf(),
+            parent: Arc::new(|| None),
+            inherited_extensions: Vec::new(),
+            allowed_providers: Some(Arc::new(|| Some(vec!["opencodex".to_string()]))),
+        };
+        let admission = assembly.clone();
+        let open: OpenHostSession =
+            Arc::new(|_, _| panic!("unlisted model must be refused before opening a host session"));
+        let runner = ProductionHostRunner {
+            assembly: assembly.clone(),
+            configured: ConfiguredRpcHostRunner {
+                runner: RpcHostRunner {
+                    opener: session_open::create_host_session_opener(),
+                    settle_fallback: Arc::new(|| Ok(())),
+                },
+                admit: Arc::new(move |spec| admission.admit(spec.state_dir.clone())),
+                open,
+            },
+            fallback: None,
+        };
+        let spec = ManagedStartSpec {
+            task_id: "st_00000002".into(),
+            cwd: temp.path().to_string_lossy().into_owned(),
+            state_dir: temp.path().join("state").to_string_lossy().into_owned(),
+            prompt: "run the task".into(),
+            model: Some("opengateway/deepseek/v4".into()),
+            ..Default::default()
+        };
+        let error = runner
+            .start(&spec)
+            .err()
+            .expect("unlisted model must be refused");
+        match error {
+            ManagedRunnerError::Runner(failure) => {
+                assert_eq!(failure.kind, RunnerFailureKind::ModelUnavailable);
+                assert!(
+                    failure.message.contains("opengateway"),
+                    "unexpected message: {}",
+                    failure.message
+                );
+            }
+            other => panic!("expected RunnerFailure, got {other:?}"),
+        }
+        let mut rpc = senpi_task::manager::runner::to_rpc_spec(&spec);
+        assert!(assembly.scope_spec(&mut rpc).is_err());
+        assert!(rpc.require_ancestry);
     }
 }

@@ -639,6 +639,12 @@ impl RetirementAdmission {
         }))
     }
 
+    /// The durable id this admission locked (senpi `admitRetirement().id`), when one was derived from the
+    /// session path or the requested id. `None` for a fresh open with no identity yet.
+    pub fn id(&self) -> Option<String> {
+        self.lock.as_ref().map(|lock| lock.id.clone())
+    }
+
     /// The opened session is still the identity this admission locked.
     pub fn check(&self, actual_id: Option<&str>) -> Result<(), String> {
         let expected = self.lock.as_ref().and_then(|lock| valid_id(Some(&lock.id)));

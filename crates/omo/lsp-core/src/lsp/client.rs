@@ -61,10 +61,11 @@ pub struct DiagnosticsUnconfirmed {
 #[serde(rename_all = "camelCase")]
 pub struct LspDiagnosticsResult {
     pub items: Vec<Diagnostic>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub transient_error: Option<DiagnosticsTransientError>,
+    /// A push-only server's last publish for an earlier edit, never a confirmed result for this one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unconfirmed: Option<DiagnosticsUnconfirmed>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transient_error: Option<DiagnosticsTransientError>,
 }
 
 /// TS `LspClientOptions`.
@@ -355,6 +356,7 @@ impl LspClient {
     fn freshness_timeout(&self, abs_path: &str) -> LspDiagnosticsResult {
         LspDiagnosticsResult {
             items: Vec::new(),
+            unconfirmed: None,
             transient_error: Some(DiagnosticsTransientError {
                 kind: "freshness_timeout",
                 message: format!(
@@ -362,7 +364,6 @@ impl LspClient {
                     self.diagnostics_freshness_timeout_ms
                 ),
             }),
-            unconfirmed: None,
         }
     }
 
@@ -525,8 +526,8 @@ impl LspClient {
             if let PushDiagnosticsResolution::Ready(items) = push {
                 return Ok(LspDiagnosticsResult {
                     items,
-                    transient_error: None,
                     unconfirmed: None,
+                    transient_error: None,
                 });
             }
 
@@ -570,8 +571,8 @@ impl LspClient {
                                 );
                                 return Ok(LspDiagnosticsResult {
                                     items: diagnostics,
-                                    transient_error: None,
                                     unconfirmed: None,
+                                    transient_error: None,
                                 });
                             }
                             PullReport::Unchanged { result_id } => {
@@ -581,8 +582,8 @@ impl LspClient {
                                 }) {
                                     return Ok(LspDiagnosticsResult {
                                         items: cached.diagnostics,
-                                        transient_error: None,
                                         unconfirmed: None,
+                                        transient_error: None,
                                     });
                                 }
                             }
@@ -667,8 +668,8 @@ impl LspClient {
                 {
                     return Ok(LspDiagnosticsResult {
                         items: Vec::new(),
-                        transient_error: None,
                         unconfirmed: None,
+                        transient_error: None,
                     });
                 }
                 continue;
