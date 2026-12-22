@@ -12,75 +12,24 @@ use crate::utils::diagnostics::now_ms;
 const NON_VISION_USER_IMAGE_PLACEHOLDER: &str = "(image omitted: model does not support images)";
 const NON_VISION_TOOL_IMAGE_PLACEHOLDER: &str =
     "(tool image omitted: model does not support images)";
-const NO_VIDEO_USER_PLACEHOLDER: &str = "(video omitted: model does not support video input)";
-const NO_VIDEO_TOOL_PLACEHOLDER: &str = "(tool video omitted: model does not support video input)";
-
-fn replace_media_with_placeholder(
-    content: &[ContentBlock],
-    placeholder: &str,
-    matches: impl Fn(&crate::types::ImageContent) -> bool,
-) -> Vec<ContentBlock> {
-    let has_match = content
-        .iter()
-        .any(|block| matches!(block, ContentBlock::Image(image) if matches(image)));
-    if !has_match {
-        return content.to_vec();
-    }
-    let mut result: Vec<ContentBlock> = Vec::new();
-    let mut previous_was_placeholder = false;
-
-    for block in content {
-        if let ContentBlock::Image(image) = block
-            && matches(image)
-        {
-            if !previous_was_placeholder {
-                result.push(ContentBlock::Text(TextContent {
-                    text: placeholder.to_owned(),
-                    ..TextContent::default()
-                }));
-            }
-            previous_was_placeholder = true;
-            continue;
-        }
-
-        previous_was_placeholder =
-            matches!(block, ContentBlock::Text(text) if text.text == placeholder);
-        result.push(block.clone());
-    }
-
-    result
-}
-
-fn replace_images_with_placeholder(
-    content: &[ContentBlock],
-    placeholder: &str,
-) -> Vec<ContentBlock> {
-    let mut result: Vec<ContentBlock> = Vec::new();
-    let mut previous_was_placeholder = false;
-
-    for block in content {
-        if matches!(block, ContentBlock::Image(_)) {
-            if !previous_was_placeholder {
-                result.push(ContentBlock::Text(TextContent {
-                    text: placeholder.to_owned(),
-                    ..TextContent::default()
-                }));
-            }
-            previous_was_placeholder = true;
-            continue;
-        }
-
-        previous_was_placeholder =
-            matches!(block, ContentBlock::Text(text) if text.text == placeholder);
-        result.push(block.clone());
-    }
-
-    result
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImageDowngradeOptions {
     pub image_description_tool: Option<String>,
+}
+
+/// The media kind a block carries on the wire. Older transcripts stored video bytes in image
+/// blocks (`video/*` mime type), so those still count as video.
+fn media_kind(block: &ContentBlock) -> Option<&'static str> {
+    match block {
+        ContentBlock::Image(image) if crate::types::is_video_mime_type(&image.mime_type) => {
+            Some("video")
+        }
+        ContentBlock::Image(_) => Some("image"),
+        ContentBlock::Audio(_) => Some("audio"),
+        ContentBlock::Video(_) => Some("video"),
+        _ => None,
+    }
 }
 
 pub fn downgrade_unsupported_images(
@@ -89,12 +38,6 @@ pub fn downgrade_unsupported_images(
     options: &ImageDowngradeOptions,
 ) -> Vec<Message> {
     use crate::types::InputModality;
-
-    let supports_images = model.input.contains(&InputModality::Image);
-    let supports_video = model.input.contains(&InputModality::Video);
-    if supports_images && supports_video {
-        return messages.to_vec();
-    }
     let tool = options
         .image_description_tool
         .as_deref()
@@ -112,45 +55,96 @@ pub fn downgrade_unsupported_images(
         None => std::borrow::Cow::Borrowed(NON_VISION_TOOL_IMAGE_PLACEHOLDER),
     };
 
+    let downgrade = |content: &[ContentBlock], is_tool: bool| -> Vec<ContentBlock> {
+        let mut result: Vec<ContentBlock> = Vec::with_capacity(content.len());
+        for block in content {
+            let kind = media_kind(block);
+            let supported = match kind {
+                None => true,
+                Some("image") => model.input.contains(&InputModality::Image),
+                Some("audio") => model.input.contains(&InputModality::Audio),
+                Some("video") => model.input.contains(&InputModality::Video),
+                Some(_) => true,
+            };
+            if supported {
+                result.push(block.clone());
+                continue;
+            }
+            let placeholder = match kind {
+                Some("image") if is_tool => tool_image_placeholder.to_string(),
+                Some("image") => user_image_placeholder.to_string(),
+                Some(kind) => format!(
+                    "({}{kind} omitted: model does not support {kind} input)",
+                    if is_tool { "tool " } else { "" }
+                ),
+                None => unreachable!("unsupported media always has a kind"),
+            };
+            let is_duplicate =
+                matches!(result.last(), Some(ContentBlock::Text(text)) if text.text == placeholder);
+            if !is_duplicate {
+                result.push(ContentBlock::text(placeholder));
+            }
+        }
+        result
+    };
+
     messages
         .iter()
-        .map(|message| match message {
+        .map(|msg| match msg {
             Message::User(user) => {
                 let crate::types::UserContent::Blocks(blocks) = &user.content else {
-                    return message.clone();
+                    return msg.clone();
                 };
-                let mut content = blocks.clone();
-                if !supports_video {
-                    content = replace_media_with_placeholder(
-                        &content,
-                        NO_VIDEO_USER_PLACEHOLDER,
-                        |image| crate::types::is_video_mime_type(&image.mime_type),
-                    );
-                }
-                if !supports_images {
-                    content = replace_images_with_placeholder(&content, &user_image_placeholder);
-                }
-                let mut next = user.clone();
-                next.content = crate::types::UserContent::Blocks(content);
-                Message::User(next)
+                let mut user = user.clone();
+                user.content = crate::types::UserContent::Blocks(downgrade(blocks, false));
+                Message::User(user)
             }
             Message::ToolResult(result) => {
-                let mut content = result.content.clone();
-                if !supports_video {
-                    content = replace_media_with_placeholder(
-                        &content,
-                        NO_VIDEO_TOOL_PLACEHOLDER,
-                        |image| crate::types::is_video_mime_type(&image.mime_type),
-                    );
-                }
-                if !supports_images {
-                    content = replace_images_with_placeholder(&content, &tool_image_placeholder);
-                }
-                let mut next = result.clone();
-                next.content = content;
-                Message::ToolResult(next)
+                let mut result = result.clone();
+                result.content = downgrade(&result.content, true);
+                Message::ToolResult(result)
             }
-            _ => message.clone(),
+            other => other.clone(),
+        })
+        .collect()
+}
+
+/// Tool results can carry an already-prefixed `data:<mime>;base64,...` payload even though
+/// `ImageContent.data` is raw base64. Strip only the canonical prefix for the declared MIME
+/// type so serializers never add a second prefix; leave raw and arbitrary payloads untouched.
+/// Port of senpi `normalizeToolResultImageData` (a6309f70e8).
+fn normalize_tool_result_image_data(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .map(|message| {
+            let Message::ToolResult(result) = message else {
+                return message.clone();
+            };
+            let mut changed = false;
+            let content = result
+                .content
+                .iter()
+                .map(|block| {
+                    let ContentBlock::Image(image) = block else {
+                        return block.clone();
+                    };
+                    let prefix = format!("data:{};base64,", image.mime_type);
+                    let Some(data) = image.data.strip_prefix(&prefix) else {
+                        return block.clone();
+                    };
+                    changed = true;
+                    ContentBlock::Image(crate::types::ImageContent {
+                        data: data.to_owned(),
+                        ..image.clone()
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !changed {
+                return message.clone();
+            }
+            let mut result = result.clone();
+            result.content = content;
+            Message::ToolResult(result)
         })
         .collect()
 }
@@ -171,10 +165,14 @@ pub fn transform_messages(
     normalize_tool_call_id: Option<ToolCallIdNormalizer<'_>>,
     options: &TransformMessagesOptions,
 ) -> Vec<Message> {
+    let normalized_messages = normalize_tool_result_image_data(messages);
     let mut tool_call_id_map: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
-    let image_aware_messages =
-        downgrade_unsupported_images(messages, model, &ImageDowngradeOptions::default());
+    let image_aware_messages = downgrade_unsupported_images(
+        &normalized_messages,
+        model,
+        &ImageDowngradeOptions::default(),
+    );
     let preserve_thinking = options.preserve_thinking.unwrap_or(true);
     let preserve_text_signatures = options.preserve_text_signatures.unwrap_or(false);
     let preserve_unsigned_thinking = options.preserve_unsigned_thinking.unwrap_or(false);

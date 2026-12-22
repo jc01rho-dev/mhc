@@ -437,6 +437,8 @@ pub const MEDIA_COMPACTION_BUDGET_BYTES: usize = 24 * 1024 * 1024;
 fn content_block_media_bytes(block: &ContentBlock) -> usize {
     match block {
         ContentBlock::Image(image) => image.data.len(),
+        ContentBlock::Audio(audio) => audio.data.len(),
+        ContentBlock::Video(video) => video.data.len(),
         _ => 0,
     }
 }
@@ -859,6 +861,7 @@ pub async fn generate_summary_with_request(
         content: UserContent::Blocks(vec![ContentBlock::text(prompt_text)]),
         timestamp: now_ms(),
         client_message_id: None,
+        details: None,
     })];
 
     let mut completion_options = SimpleStreamOptions::default();
@@ -1322,6 +1325,7 @@ async fn generate_turn_prefix_summary(
         content: UserContent::Blocks(vec![ContentBlock::text(prompt_text)]),
         timestamp: now_ms(),
         client_message_id: None,
+        details: None,
     })];
 
     let mut completion_options = SimpleStreamOptions::default();

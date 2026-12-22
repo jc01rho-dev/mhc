@@ -49,6 +49,8 @@ pub mod github_copilot;
 pub mod github_copilot_models;
 pub mod google;
 pub mod google_models;
+pub mod google_per_user_quota;
+pub mod google_per_user_quota_models;
 pub mod google_shared;
 pub mod google_vertex;
 pub mod google_vertex_models;

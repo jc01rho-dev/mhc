@@ -252,3 +252,43 @@ fn peek_reads_the_plan_without_materializing_views() -> Result<(), Box<dyn std::
     assert!(goals.exists(), "read refreshes the materialized view");
     Ok(())
 }
+
+/// Upstream 7a6ae96a2b: even for a legacy aggregate plan that `read_ulw_loop_plan` migrates on
+/// read, `peek_ulw_loop_plan` stays strictly read-only (no view write, no commit, no lock).
+#[test]
+fn peek_skips_legacy_aggregate_objective_migration() -> Result<(), Box<dyn std::error::Error>> {
+    const LEGACY: &str = "Complete all ulw-loop stories in .omo/ulw-loop/goals.json: G001";
+    let mut legacy = plan(vec![goal(
+        "G001",
+        "in_progress",
+        None,
+        vec![criterion("pending")],
+    )]);
+    legacy.codex_objective = Some(LEGACY.into());
+    let tmp = setup(&legacy);
+    let goals = tmp.path().join(".omo/ulw-loop/goals.json");
+    let revisions = tmp.path().join(".omo/ulw-loop/revisions");
+    let _ = std::fs::remove_file(&goals);
+    let revisions_before = std::fs::read_dir(&revisions)?.count();
+
+    let peeked = ulw_loop_core::plan_io::peek_ulw_loop_plan(tmp.path(), None)?;
+    assert_eq!(peeked.codex_objective.as_deref(), Some(LEGACY));
+    assert!(!goals.exists(), "peek must not materialize goals.json");
+    assert_eq!(
+        std::fs::read_dir(&revisions)?.count(),
+        revisions_before,
+        "peek must not commit a migration revision"
+    );
+
+    let migrated = ulw_loop_core::plan_io::read_ulw_loop_plan(tmp.path(), None)?;
+    assert!(goals.exists(), "read materializes goals.json");
+    assert_ne!(migrated.codex_objective.as_deref(), Some(LEGACY));
+    assert!(
+        migrated
+            .codex_objective_aliases
+            .as_deref()
+            .is_some_and(|aliases| aliases.iter().any(|alias| alias == LEGACY)),
+        "read preserves the migrated legacy objective as an alias"
+    );
+    Ok(())
+}

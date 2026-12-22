@@ -1013,12 +1013,14 @@ impl Extension for Task {
                         .and_then(|value| value.as_str().map(str::to_owned))
                 };
                 let mut native = super::task_runners::with_inherited_permission_preset(native, explicit_preset);
-                let (config, live_config) = super::task_runners::live_omo_config(&ctx.cwd, &environment);
+                let (config, live_config, dispatch_policy) =
+                    super::task_runners::live_omo_config(&ctx.cwd, &environment);
                 // Hold every task launch to the stricter of the list the session started with and
                 // the live one (omo:544c3915b2): a reload that widens cannot widen the running
-                // session, a reload that narrows holds the next launch at once.
+                // session, a reload that narrows holds the next launch at once. The live list is read
+                // fresh at every dispatch, not from the planner's 250 ms cache.
                 let started_allowed = senpi_task::child_model_scope::allowed_providers_from_config(&config);
-                let allowed_config = live_config.clone();
+                let allowed_config = dispatch_policy;
                 let allowed_providers: senpi_task::child_model_scope::AllowedProvidersGetter = Arc::new(move || {
                     let live = senpi_task::child_model_scope::allowed_providers_from_config(&allowed_config());
                     senpi_task::child_model_scope::stricter_allowed_providers(started_allowed.clone(), live)
@@ -1584,21 +1586,24 @@ mod mcp_registry_tests {
 
     /// Attaches one connection that no runtime owns, so only a registry dispose removes it.
     fn connect(binding: &super::McpRegistryBinding, dir: &std::path::Path) {
-        binding.registry.attach(
-            "key",
-            u64::MAX,
-            || {
-                ServerConnection::new(
-                    "server",
-                    McpServerConfig::default(),
-                    None,
-                    Arc::new(Mutex::new(
-                        McpLogger::new("server", dir, None).expect("logger"),
-                    )),
-                )
-            },
-            false,
-        );
+        binding
+            .registry
+            .attach(
+                "key",
+                u64::MAX,
+                || {
+                    ServerConnection::new(
+                        "server",
+                        McpServerConfig::default(),
+                        None,
+                        Arc::new(Mutex::new(
+                            McpLogger::new("server", dir, None).expect("logger"),
+                        )),
+                    )
+                },
+                false,
+            )
+            .unwrap();
     }
 
     /// The reloading factory over `binding`, with the widget channel's receiver the caller keeps open.

@@ -30,10 +30,11 @@ pub enum ThinkingLevel {
     High,
     Xhigh,
     Max,
+    Persistent,
 }
 
 impl ThinkingLevel {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Off,
         Self::Minimal,
         Self::Low,
@@ -41,6 +42,7 @@ impl ThinkingLevel {
         Self::High,
         Self::Xhigh,
         Self::Max,
+        Self::Persistent,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -52,6 +54,7 @@ impl ThinkingLevel {
             Self::High => "high",
             Self::Xhigh => "xhigh",
             Self::Max => "max",
+            Self::Persistent => "persistent",
         }
     }
 
@@ -265,7 +268,7 @@ pub struct WarningSettings {
     pub off_recommended_model: Option<bool>,
 }
 
-const THINKING_DESCRIPTIONS: [(&str, &str); 7] = [
+const THINKING_DESCRIPTIONS: [(&str, &str); 8] = [
     ("off", "No reasoning"),
     ("minimal", "Very brief reasoning (~1k tokens)"),
     ("low", "Light reasoning (~2k tokens)"),
@@ -276,6 +279,10 @@ const THINKING_DESCRIPTIONS: [(&str, &str); 7] = [
         "Extended reasoning (~32k tokens or native xhigh effort)",
     ),
     ("max", "Maximum reasoning"),
+    (
+        "persistent",
+        "Persistent reasoning for long-running requests",
+    ),
 ];
 
 fn thinking_description(level: ThinkingLevel) -> &'static str {

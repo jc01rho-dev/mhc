@@ -17,7 +17,7 @@ use crate::runners::rpc::process::{RpcChildProcess, RpcSpawnDescriptor};
 use crate::runners::rpc::protocol_client::{
     MalformedLineHandler, RpcClientPort, RpcProtocolClient, RpcProtocolClientOptions,
 };
-use crate::runners::rpc::spawn::{RpcSpawnRuntime, build_rpc_spawn};
+use crate::runners::rpc::spawn::{RpcSpawnRuntime, try_build_rpc_spawn};
 use crate::runners::types::{ChildExitOutcome, RpcRunnerSpec, RpcSpawnSpec};
 use crate::runners::{RunnerFailure, RunnerFailureKind};
 
@@ -78,6 +78,8 @@ type StartRefusal = (
     String,
     Option<crate::manager::start_failure_cause::StartCause>,
 );
+type CheckedBuildSpawn =
+    Arc<dyn Fn(&RpcRunnerSpec) -> Result<RpcSpawnDescriptor, RunnerFailure> + Send + Sync>;
 
 pub struct RpcProcessRunner {
     fallback_chain_deadline_ms: u64,
@@ -86,7 +88,7 @@ pub struct RpcProcessRunner {
     exclude_models: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
     pending_teardowns: Mutex<Vec<JoinHandle<()>>>,
     spawn_child: SpawnChild,
-    build_spawn: BuildSpawn,
+    build_spawn: CheckedBuildSpawn,
     heartbeat_interval_ms: u64,
     on_malformed_line: Option<MalformedLineHandler>,
     now: Clock,
@@ -124,14 +126,33 @@ impl RpcProcessRunner {
             spawn_child: options.spawn_child.unwrap_or_else(|| {
                 Arc::new(|descriptor| Arc::new(RpcChildProcess::spawn(descriptor)))
             }),
-            build_spawn: options.build_spawn.unwrap_or_else(|| {
-                // Spawn diagnostics reach this runner's warning sink (07f062a8a2).
-                let runtime = RpcSpawnRuntime {
-                    on_warning: options.on_warning.clone(),
-                    ..Default::default()
-                };
-                Arc::new(move |spec| build_rpc_spawn(spec, &runtime))
-            }),
+            build_spawn: match options.build_spawn {
+                Some(build_spawn) => Arc::new(move |spec: &RpcRunnerSpec| {
+                    let descriptor = build_spawn(spec);
+                    if spec.require_ancestry
+                        && !descriptor.args.iter().any(|arg| arg == "--spawned-by")
+                    {
+                        return Err(crate::provider_request_gate::ancestry_unrecorded_refusal(
+                            descriptor
+                                .ancestry_refusal
+                                .as_deref()
+                                .unwrap_or("the child spawn command does not pass --spawned-by"),
+                        )
+                        .failure);
+                    }
+                    Ok(descriptor)
+                }),
+                None => {
+                    // Spawn diagnostics reach this runner's warning sink (07f062a8a2).
+                    let runtime = RpcSpawnRuntime {
+                        on_warning: options.on_warning.clone(),
+                        ..Default::default()
+                    };
+                    Arc::new(move |spec: &RpcRunnerSpec| {
+                        try_build_rpc_spawn(spec, &runtime).map_err(|error| error.failure)
+                    })
+                }
+            },
             heartbeat_interval_ms: options
                 .heartbeat_interval_ms
                 .unwrap_or(DEFAULT_HEARTBEAT_INTERVAL_MS),
@@ -209,17 +230,10 @@ impl RpcProcessRunner {
             spec.extensions = Some(self.inherited_extensions.clone());
         }
         (self.model_admission)(&spec)?;
-        let descriptor = (self.build_spawn)(&spec);
+        let descriptor = (self.build_spawn)(&spec)?;
         // The child's engine, not the parent's, decides whether it can hold task.allowedProviders
         // (omo#16617, c3c2ba7243): a launch whose readable target engine predates the provider
         // refusal release is refused before spawning.
-        if let Some(detail) = descriptor.ancestry_refusal.as_deref() {
-            let refusal = crate::provider_request_gate::ancestry_unrecorded_refusal(detail);
-            return Err(RunnerFailure::new(
-                refusal.failure.kind,
-                refusal.failure.message,
-            ));
-        }
         if spec.require_ancestry
             && !crate::runners::engine_spawned_by::engine_refuses_provider_requests_at(
                 descriptor.engine_version.as_deref(),

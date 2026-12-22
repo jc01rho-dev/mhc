@@ -70,6 +70,7 @@ fn to_params(value: &Value) -> SpawnParamsInput {
         apply: value.get("apply").and_then(Value::as_bool),
         merge: merge_field(value),
         run_in_background: value.get("run_in_background").and_then(Value::as_bool),
+        promote: value.get("promote").and_then(Value::as_bool),
         tasks: value
             .get("tasks")
             .and_then(Value::as_array)

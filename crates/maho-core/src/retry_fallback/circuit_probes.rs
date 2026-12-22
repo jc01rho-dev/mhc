@@ -35,6 +35,9 @@ static QUOTA_EXHAUSTION_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
     patterns.push(regex::escape(
         maho_ai::utils::retry::ANTHROPIC_THIRD_PARTY_BILLING_MARKER,
     ));
+    patterns.push(regex::escape(
+        maho_ai::utils::retry::GOOGLE_PLAN_ALLOWANCE_MARKER,
+    ));
     RegexBuilder::new(&patterns.join("|"))
         .case_insensitive(true)
         .build()
@@ -49,6 +52,9 @@ pub fn is_quota_exhaustion_message(error_message: Option<&str>) -> bool {
         return false;
     };
     let stripped = maho_ai::utils::retry::strip_provider_request_ids(error_message);
+    if stripped.contains(maho_ai::utils::retry::GOOGLE_PLAN_RATE_LIMIT_MARKER) {
+        return false;
+    }
     QUOTA_EXHAUSTION_PATTERN
         .as_ref()
         .is_some_and(|pattern| pattern.is_match(&stripped))
@@ -171,6 +177,23 @@ mod tests {
         assert!(!is_health_exhaustion_failure(Some("429 rate limit")));
         assert!(!is_health_exhaustion_failure(Some("401 unauthorized")));
         assert!(!is_health_exhaustion_failure(None));
+    }
+
+    #[test]
+    fn google_plan_allowance_exhausts_the_shared_account_but_refusal_does_not() {
+        assert!(is_quota_exhaustion_message(Some(
+            "429 Monthly Google AI Ultra plan allowance reached"
+        )));
+        assert!(!is_quota_exhaustion_message(Some(
+            "gemini is not available on the Google AI Ultra plan"
+        )));
+    }
+
+    #[test]
+    fn google_per_minute_quota_does_not_exhaust_the_account() {
+        assert!(!is_quota_exhaustion_message(Some(
+            "429 Quota exceeded for PerMinute; Per-minute limit on the Google AI Ultra plan"
+        )));
     }
 
     fn probes(now: Arc<Mutex<f64>>) -> CircuitProbes {

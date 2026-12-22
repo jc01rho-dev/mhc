@@ -2650,6 +2650,17 @@ fn gpt_6_astra_thinking_level_map() -> ThinkingLevelMap {
 }
 
 pub fn infer_openai_thinking_level_map(model: &Model) -> Option<ThinkingLevelMap> {
+    if model.api == "openai-responses"
+        && (model.id == "gpt-6.3-astra" || model.id == "gpt-6.3-astra-fast")
+    {
+        let mut map = model
+            .thinking_level_map
+            .clone()
+            .unwrap_or_else(gpt_6_astra_thinking_level_map);
+        map.entry(ModelThinkingLevel::Persistent)
+            .or_insert_with(|| Some("disabled".to_owned()));
+        return Some(map);
+    }
     if let Some(map) = &model.thinking_level_map {
         return Some(map.clone());
     }
@@ -2687,7 +2698,12 @@ pub fn get_supported_thinking_levels(model: &Model) -> Vec<ModelThinkingLevel> {
     ModelThinkingLevel::ALL
         .into_iter()
         .filter(|level| {
-            if matches!(mapped_level(model, *level), Some(None)) {
+            let mapped = mapped_level(model, *level);
+            if *level == ModelThinkingLevel::Persistent {
+                return model.api == "openai-responses"
+                    && matches!(&mapped, Some(Some(value)) if value == "disabled");
+            }
+            if matches!(mapped, Some(None)) {
                 return false;
             }
             match level {

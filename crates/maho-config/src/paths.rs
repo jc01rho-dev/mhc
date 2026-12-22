@@ -30,9 +30,7 @@ pub struct Candidate {
     pub scope: Scope,
 }
 
-/// The user candidate inside `<home>/.omo` (read even when it is a symlink).
-pub fn user_candidate(home: &Path, fs: &dyn ConfigFs) -> PathBuf {
-    let dir = home.join(".omo");
+fn user_candidate_in_dir(dir: &Path, fs: &dyn ConfigFs) -> PathBuf {
     let jsonc = dir.join("omo.jsonc");
     let json = dir.join("omo.json");
     if !fs.exists(&jsonc) && fs.exists(&json) {
@@ -40,6 +38,18 @@ pub fn user_candidate(home: &Path, fs: &dyn ConfigFs) -> PathBuf {
     } else {
         jsonc
     }
+}
+
+/// The user candidate inside `<omo home>` resolved from `env` (read even when it is a symlink).
+pub fn user_candidate_in(home: &Path, env: &Env, fs: &dyn ConfigFs) -> PathBuf {
+    let dir = crate::env::omo_home_dir_in(home, env);
+    user_candidate_in_dir(&dir, fs)
+}
+
+/// The user candidate inside `<omo home>` resolved from the process environment (read even when it is a symlink).
+pub fn user_candidate(home: &Path, fs: &dyn ConfigFs) -> PathBuf {
+    let dir = crate::env::omo_home_dir_from_home(home);
+    user_candidate_in_dir(&dir, fs)
 }
 
 fn paths_equal(a: &Path, b: &Path) -> bool {
@@ -129,8 +139,10 @@ pub fn resolve_paths(
     account_home: Option<&Path>,
 ) -> Vec<Candidate> {
     let home = home_dir_with(env, cwd);
+    let omo_dir =
+        crate::env::omo_home_from_env_with_cwd(&home, env.get("OMO_HOME").map(String::as_str), cwd);
     let mut out = vec![Candidate {
-        path: user_candidate(&home, fs),
+        path: user_candidate_in_dir(&omo_dir, fs),
         scope: Scope::User,
     }];
     out.extend(

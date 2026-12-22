@@ -40,6 +40,9 @@ pub fn strip_provider_request_ids(text: &str) -> String {
 pub const ANTHROPIC_THIRD_PARTY_BILLING_MARKER: &str =
     "Third-party apps now draw from your extra usage";
 
+pub const GOOGLE_PLAN_ALLOWANCE_MARKER: &str = "Monthly Google AI Ultra plan allowance reached";
+pub const GOOGLE_PLAN_RATE_LIMIT_MARKER: &str = "Per-minute limit on the Google AI Ultra plan";
+
 pub fn is_anthropic_third_party_billing_message(error_message: Option<&str>) -> bool {
     error_message.is_some_and(|message| {
         message
@@ -88,7 +91,10 @@ static NON_RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| 
     ]);
     patterns.extend(owned(USAGE_LIMIT_EXHAUSTION.markers));
     patterns.push(regex::escape(ANTHROPIC_THIRD_PARTY_BILLING_MARKER));
+    patterns.push(regex::escape(GOOGLE_PLAN_ALLOWANCE_MARKER));
     patterns.extend(owned(&[
+        r"(?:is not|are not) (?:supported|available) on the Google AI Ultra plan",
+        r"\b401\b[^\n]*run /login to sign in again",
         r"invalid request: tools\.",
         r"invalid request: functions\.",
         r"tools\.[^ ]*function\.parameters",
@@ -405,7 +411,7 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
 }
 
 static PROVIDER_STREAM_STALL_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    RegexBuilder::new(r"^(?:Idle timeout waiting for provider stream after [0-9]+ms|Provider stream start timed out after [0-9]+ms(?: \([^)]*\))?|Provider transport went silent and timed out after [0-9]+ms(?: \([^)]*\))?|WebSocket liveness timeout after [0-9]+ms \([0-9]+ pings unanswered\)|Provider stream stalled after the last output item: response\.completed timed out after [0-9]+ms)$")
+    RegexBuilder::new(r"^(?:Idle timeout waiting for provider stream after [0-9]+ms|Provider stream start timed out after [0-9]+ms(?: \([^)]*\))?|Provider stream sent only keep-alives and timed out after [0-9]+ms(?: \([^)]*\))?|Provider transport went silent and timed out after [0-9]+ms(?: \([^)]*\))?|WebSocket liveness timeout after [0-9]+ms \([0-9]+ pings unanswered\)|Provider stream stalled after the last output item: response\.completed timed out after [0-9]+ms)$")
         .case_insensitive(true)
         .build()
         .unwrap_or_else(|e| panic!("stall pattern: {e}"))
@@ -449,6 +455,11 @@ static PROVIDER_STALL_PHASES: LazyLock<Vec<StallPhase>> = LazyLock::new(|| {
             r"^Provider stream start timed out after (\d+)ms",
             "accepted the request but never started sending a response",
             Some("retry.provider.streamStartTimeoutMs"),
+        ),
+        phase(
+            r"^Provider stream sent only keep-alives and timed out after (\d+)ms",
+            "kept the connection alive but sent no response",
+            Some("retry.provider.keepAliveTimeoutMs"),
         ),
         phase(
             r"^Idle timeout waiting for provider stream after (\d+)ms",
@@ -597,6 +608,8 @@ pub fn classify_error_message(error_message: &str) -> ErrorMessageClass {
     let text = strip_provider_request_ids(error_message);
     if error_message.is_empty() {
         ErrorMessageClass::Unknown
+    } else if text.contains(GOOGLE_PLAN_RATE_LIMIT_MARKER) {
+        ErrorMessageClass::Retryable
     } else if NON_RETRYABLE_PROVIDER_ERROR_PATTERN.is_match(&text) {
         ErrorMessageClass::NonRetryable
     } else if RETRYABLE_PROVIDER_ERROR_PATTERN.is_match(&text) {
@@ -684,6 +697,7 @@ mod tests {
         assert!(is_retryable_assistant_error(&message));
         message.error_cause = Some(crate::types::AssistantErrorCause::ModelConfig {
             model: "faux/faux-1".into(),
+            pool_empty: None,
         });
         assert!(!is_retryable_assistant_error(&message));
     }
@@ -1853,6 +1867,31 @@ mod tests {
     }
 
     #[test]
+    fn google_plan_allowance_and_refusals_are_not_retryable() {
+        for message in [
+            "429 Monthly Google AI Ultra plan allowance reached",
+            "gemini is not available on the Google AI Ultra plan",
+            "Features are not supported on the Google AI Ultra plan",
+        ] {
+            assert_eq!(
+                classify_error_message(message),
+                ErrorMessageClass::NonRetryable,
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn google_per_minute_quota_exceeded_is_retryable() {
+        assert_eq!(
+            classify_error_message(
+                "429 Quota exceeded for PerMinute; Per-minute limit on the Google AI Ultra plan"
+            ),
+            ErrorMessageClass::Retryable
+        );
+    }
+
+    #[test]
     fn stall_descriptions_and_timeouts() {
         let options = ProviderStallDescriptionOptions {
             attempts: Some(2),
@@ -1879,5 +1918,36 @@ mod tests {
             "Request timed out."
         )));
         assert!(!is_provider_timeout_error(&error_message("boom")));
+    }
+
+    /// retry.test.ts "classifies ... as a provider stream stall" and provider-failure-description.test.ts
+    /// "describes a request held only by keep-alives" / "describes a request that received no bytes at all".
+    #[test]
+    fn keep_alive_and_transport_silence_timeouts_are_retryable_stalls() {
+        let keep_alive = "Provider stream sent only keep-alives and timed out after 900000ms (raise streamKeepAliveTimeoutMs: retry.provider.keepAliveTimeoutMs in senpi settings; 0 disables)";
+        let silence = "Provider transport went silent and timed out after 60000ms (raise transportSilenceTimeoutMs: retry.provider.transportSilenceTimeoutMs in senpi settings; 0 disables)";
+        for message in [keep_alive, silence] {
+            assert!(
+                is_provider_stream_stall_error(&error_message(message)),
+                "{message}"
+            );
+            assert!(
+                is_retryable_assistant_error(&error_message(message)),
+                "{message}"
+            );
+        }
+        let options = ProviderStallDescriptionOptions::default();
+        assert_eq!(
+            describe_provider_stall_for_user(Some(keep_alive), &options).as_deref(),
+            Some(
+                "The provider kept the connection alive but sent no response within 15m, so the request was cancelled."
+            )
+        );
+        assert_eq!(
+            describe_provider_stall_for_user(Some(silence), &options).as_deref(),
+            Some(
+                "The provider sent no bytes at all (not even keep-alives) within 60s, so the request was cancelled."
+            )
+        );
     }
 }

@@ -288,11 +288,6 @@ async fn run_loop(
 
     // Check for steering messages at start (user may have typed while waiting)
     let mut pending_messages: Vec<AgentMessage> = get_messages(&config.get_steering_messages).await;
-    // Follow-ups an error-ended run parked are taken here, so this run writes them even if its request fails.
-    if pending_messages.is_empty() && config.take_follow_ups_at_start {
-        pending_source = PendingQueue::FollowUp;
-        pending_messages = get_messages(&config.get_follow_up_messages).await;
-    }
 
     // Outer loop: continues when queued follow-up messages arrive after agent would stop
     loop {
@@ -391,6 +386,9 @@ async fn run_loop(
                                 }
                                 maho_ai::types::ThinkingLevel::Max => {
                                     maho_ai::types::ModelThinkingLevel::Max
+                                }
+                                maho_ai::types::ThinkingLevel::Persistent => {
+                                    maho_ai::types::ModelThinkingLevel::Persistent
                                 }
                             },
                         ),
@@ -822,9 +820,27 @@ pub(crate) async fn emit_run_failure(
     local: bool,
     emit: &AgentEventSink,
 ) {
+    emit_run_terminal(config, StopReason::Error, error, local, emit).await;
+}
+
+pub(crate) async fn emit_abandoned_run(
+    config: &AgentLoopConfig,
+    error: String,
+    emit: &AgentEventSink,
+) {
+    emit_run_terminal(config, StopReason::Aborted, error, false, emit).await;
+}
+
+async fn emit_run_terminal(
+    config: &AgentLoopConfig,
+    stop_reason: StopReason,
+    error: String,
+    local: bool,
+    emit: &AgentEventSink,
+) {
     let mut failure_message = create_terminal_failure_assistant_message(
         &config.model,
-        StopReason::Error,
+        stop_reason,
         &AgentStreamError::Other { message: error },
         None,
     );
@@ -3212,6 +3228,7 @@ mod provider_context_tests {
             content: UserContent::Text("input".into()),
             timestamp: 0,
             client_message_id: None,
+            details: None,
         })
         .into();
         // When: a new prompt starts the loop.
@@ -3399,6 +3416,7 @@ mod audit_gap_tests {
             content: maho_ai::types::UserContent::Text("input".into()),
             timestamp: 0,
             client_message_id: None,
+            details: None,
         })
         .into()
     }

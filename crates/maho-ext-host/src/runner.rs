@@ -1549,13 +1549,18 @@ impl ExtensionRunner {
         let header_runner = self.clone();
         Ok(ProviderRequestPreparation {
             messages,
-            transform_payload: Arc::new(move |payload| {
+            transform_payload: Arc::new(move |payload, model| {
                 let mut runner = payload_runner.clone();
                 let exclude = exclude_path.clone();
                 Box::pin(async move {
                     runner.runtime.assert_active()?;
                     runner
-                        .emit_before_provider_request(payload, exclude.as_deref())
+                        .emit_before_provider_request_with_metadata(
+                            payload,
+                            model,
+                            None,
+                            exclude.as_deref(),
+                        )
                         .await
                 })
             }),
@@ -3358,9 +3363,6 @@ impl ExtensionRunner {
             .await
     }
 
-    /// senpi's `ProviderRequestRefusedError` (senpi#8465): a `before_provider_request` handler
-    /// refuses the request, and the throw is the engine's stop signal, not a reportable failure.
-    const PROVIDER_REQUEST_REFUSED_ERROR: &str = "ProviderRequestRefusedError";
     pub async fn emit_before_provider_request_with_metadata(
         &mut self,
         payload: JsonValue,
@@ -3386,15 +3388,16 @@ impl ExtensionRunner {
                     }
                 }
                 Ok(_) => {}
-                Err(error) => {
-                    // senpi#8465 `isProviderRequestRefusal`: an allowlist refusal from a
-                    // `before_provider_request` handler must stop the request instead of being
-                    // reported while the engine sends it anyway (omo#10378).
-                    if error.class.as_deref() == Some(Self::PROVIDER_REQUEST_REFUSED_ERROR) {
-                        return Err(error);
-                    }
-                    self.report(&path, EventKind::BeforeProviderRequest, error);
+                // senpi#8465: a handler that refuses the request stops it; any other failure is reported and the
+                // request goes out as if the handler had returned nothing.
+                Err(error)
+                    if is_provider_request_refusal(&error)
+                        || error.class.as_deref()
+                            == Some("DelegationRefusedEngineCannotEnforce") =>
+                {
+                    return Err(error);
                 }
+                Err(error) => self.report(&path, EventKind::BeforeProviderRequest, error),
             }
             self.runtime.assert_active()?;
         }

@@ -662,6 +662,110 @@ async fn a_queued_run_a_reload_left_without_a_scope_fails_before_its_child_start
     );
 }
 
+/// omo #16403 / #16712: a reload that unlists a queued run's model fails it before launch even
+/// when another listed provider still has available models (so the child scope is non-empty).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_run_whose_model_a_reload_unlisted_fails_before_its_child_starts() {
+    let mut fx = Fixture::with_concurrency(1);
+    let blocker = fx
+        .manager
+        .start(request(
+            &fx.root,
+            "Blocker",
+            "hold the slot",
+            ModelChoice::default(),
+        ))
+        .expect("start");
+    assert_eq!(fx.next_start().await.prompt, "hold the slot");
+    let choice = category_choice(&["a/one", "b/two"], &["a/one", "b/two"], None);
+    assert_eq!(choice.model.as_deref(), Some("a/one"));
+    let queued = fx
+        .manager
+        .start(request(&fx.root, "Job", "do it", choice))
+        .expect("launched before the reload");
+    assert_eq!(
+        fx.manager.get(&queued.id).expect("record").status,
+        TaskStatus::Queued
+    );
+    // Narrow the list to ["b"] while "b/two" IS available: scope is non-empty, yet "a/one" is now unlisted.
+    fx.manager
+        .set_allowed_providers_source("P", Arc::new(|| Some(vec!["b".to_owned()])));
+    fx.manager.set_available_models_source(
+        "P",
+        Arc::new(|| vec!["a/one".to_owned(), "b/two".to_owned()]),
+    );
+    fx.runner.release.add_permits(1);
+    fx.settle(&blocker.id).await;
+    let settled = fx.settle(&queued.id).await;
+    assert_eq!(settled.status, TaskStatus::Failed);
+    let expected =
+        maho_config::allowed_providers::allowed_providers_refusal("a/one", &["b".to_owned()]);
+    assert!(
+        settled
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains(&expected)),
+        "{settled:?}"
+    );
+    assert!(
+        fx.started.try_recv().is_err(),
+        "the queued child with an unlisted model never started"
+    );
+}
+
+/// omo #16403: rerouting after a model failure honors a narrowed live `task.allowedProviders`
+/// list instead of walking into an unlisted fallback from the start-time plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reroute_skips_fallbacks_a_reload_unlisted_after_start() {
+    let mut fx = Fixture::with_concurrency(1);
+    fx.runner.fail("a", signed_out("a"));
+    let blocker = fx
+        .manager
+        .start(request(
+            &fx.root,
+            "Blocker",
+            "hold the slot",
+            ModelChoice::default(),
+        ))
+        .expect("start");
+    assert_eq!(fx.next_start().await.prompt, "hold the slot");
+    fx.manager.set_allowed_providers_source(
+        "P",
+        Arc::new(|| Some(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()])),
+    );
+    fx.manager.set_available_models_source(
+        "P",
+        Arc::new(|| vec!["a/one".to_owned(), "b/two".to_owned(), "c/three".to_owned()]),
+    );
+    let choice = category_choice(
+        &["a/one", "b/two", "c/three"],
+        &["a/one", "b/two", "c/three"],
+        None,
+    );
+    let queued = fx
+        .manager
+        .start(request(&fx.root, "Job", "do it", choice))
+        .expect("start");
+    // Reload drops provider "b" while keeping "a" and "c": a/one runs, fails, and reroutes past b/two.
+    fx.manager
+        .set_allowed_providers_source("P", Arc::new(|| Some(vec!["a".to_owned(), "c".to_owned()])));
+    fx.runner.release.add_permits(1);
+    fx.settle(&blocker.id).await;
+    let failed = fx.next_start().await;
+    let retried = fx.next_start().await;
+    assert_eq!(failed.model.as_deref(), Some("a/one"));
+    assert_eq!(
+        retried.model.as_deref(),
+        Some("c/three"),
+        "reroute must skip b/two after reload removed provider b"
+    );
+    assert_eq!(
+        retried.scoped_models,
+        Some(vec!["a/one".to_owned(), "c/three".to_owned()])
+    );
+    assert_eq!(fx.settle(&queued.id).await.status, TaskStatus::Completed);
+}
+
 /// omo #16712: a session with no source of available models cannot be given a child scope, and the
 /// refusal says so instead of blaming the list for matching nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

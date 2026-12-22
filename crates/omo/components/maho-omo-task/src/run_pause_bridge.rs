@@ -257,7 +257,17 @@ impl EngineRunPauseBridge {
                         resume_id: format!("parent-resume:{stop}"),
                     };
                 }
-                self.resume_locked(parent_session_id, &request)
+                let outcome = self.resume_locked(parent_session_id, &request);
+                if matches!(outcome, BridgeOutcome::Ignored | BridgeOutcome::Failed(_))
+                    && let Some(native) = &self.native
+                {
+                    deliver_pending_resume_failures(
+                        &self.engine.registry,
+                        native.as_ref(),
+                        parent_session_id,
+                    );
+                }
+                outcome
             }
         }
     }
@@ -348,18 +358,23 @@ impl EngineRunPauseBridge {
                 let released =
                     self.engine
                         .release(parent_session_id, request.pause_seq, &request.resume_id);
-                if released
-                    && !failures.is_empty()
-                    && let Some(native) = &self.native
-                {
-                    notify_resume_failures(
-                        &self.engine.registry,
-                        native.as_ref(),
-                        parent_session_id,
-                        request.pause_seq,
-                        &request.resume_id,
-                        &failures,
-                    );
+                if released && let Some(native) = &self.native {
+                    if !failures.is_empty() {
+                        notify_resume_failures(
+                            &self.engine.registry,
+                            native.as_ref(),
+                            parent_session_id,
+                            request.pause_seq,
+                            &request.resume_id,
+                            &failures,
+                        );
+                    } else {
+                        deliver_pending_resume_failures(
+                            &self.engine.registry,
+                            native.as_ref(),
+                            parent_session_id,
+                        );
+                    }
                 }
                 // A Resume that installed but never released admission is retried as lost.
                 let mut failed_keys: Vec<String> =
@@ -1052,6 +1067,172 @@ mod tests {
         assert_eq!(
             is_run_hold_change(&json!({"type": "other", "change": "paused"})),
             None
+        );
+    }
+
+    struct StubNotifier {
+        present: std::sync::atomic::AtomicBool,
+        stopped: std::sync::atomic::AtomicBool,
+        notices: Mutex<Vec<String>>,
+    }
+
+    impl StubNotifier {
+        fn away() -> Arc<Self> {
+            Arc::new(Self {
+                present: std::sync::atomic::AtomicBool::new(false),
+                stopped: std::sync::atomic::AtomicBool::new(false),
+                notices: Mutex::default(),
+            })
+        }
+        fn set_present(&self, value: bool) {
+            self.present
+                .store(value, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn taken(&self) -> Vec<String> {
+            self.notices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl crate::engine_run_pause::ResumeFailureNotifier for StubNotifier {
+        fn pause_state(&self) -> Option<EngineHoldState> {
+            Some(hold(
+                0,
+                self.stopped.load(std::sync::atomic::Ordering::SeqCst),
+            ))
+        }
+        fn notify_resume_failure(&self, _parent_session_id: &str, text: &str) -> bool {
+            if !self.present.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
+            self.notices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(text.to_owned());
+            true
+        }
+    }
+
+    /// omo 225dc01053 + 529c5d5f48: a partial Resume failure while the parent is away stays
+    /// queued on custody and is delivered once when the parent returns (including on a clean
+    /// Resume replay or clean later Resume).
+    #[test]
+    fn partial_resume_failure_defers_while_parent_is_away_then_delivers_once_on_return() {
+        let notifier = StubNotifier::away();
+        let (_dir, engine, bridge, _) = bridge_over(
+            Arc::new(|| Err(restore_failure())),
+            LostParticipantRecovery {
+                delays: Vec::new(),
+                sleep: Arc::new(|_| {}),
+            },
+        );
+        let bridge = bridge.with_native(notifier.clone());
+
+        let outcome = stop_then_resume(&bridge, 7, 7);
+        bridge.lost_recovery_settled(PARENT);
+        assert!(matches!(
+            outcome,
+            BridgeOutcome::Resumed {
+                installed: true,
+                failures: 1,
+                ..
+            }
+        ));
+        assert!(
+            notifier.taken().is_empty(),
+            "parent is away; notice must stay queued"
+        );
+        let record = engine.restore(PARENT).expect("custody");
+        assert_eq!(record.pending_resume_failure_notices.len(), 1);
+        assert!(
+            record.pending_resume_failure_notices[0]
+                .text
+                .contains("respawn_failed")
+        );
+
+        // Parent returns and a non-stopped Resumed replay arrives -> delivers once and clears.
+        notifier.set_present(true);
+        assert_eq!(
+            bridge.apply(
+                PARENT,
+                &RunHoldChangeEvent {
+                    state: hold(7, false),
+                    change: RunHoldChange::Resumed,
+                },
+            ),
+            BridgeOutcome::Ignored
+        );
+        assert_eq!(notifier.taken().len(), 1);
+        assert!(notifier.taken()[0].contains("respawn_failed"));
+        let after = engine.restore(PARENT).expect("custody");
+        assert!(after.pending_resume_failure_notices.is_empty());
+
+        // A second return/restore does not re-deliver the already-noticed warning.
+        let _ = bridge.restore(PARENT);
+        assert_eq!(notifier.taken().len(), 1);
+    }
+
+    /// omo 4460da03ef: two partial Resume failures across consecutive Stop/Resume cycles while
+    /// the parent is away are both retained and delivered in order once the parent returns.
+    #[test]
+    fn multiple_partial_resume_failures_across_stops_are_retained_and_delivered_in_order() {
+        let notifier = StubNotifier::away();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = attempts.clone();
+        let (_dir, engine, bridge, _) = bridge_over(
+            Arc::new(move || {
+                let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    Err("paused child st_b restore failed (respawn_failed): first".into())
+                } else if n == 1 {
+                    Err("paused child st_b restore failed (paused_child_lost): second".into())
+                } else {
+                    Ok(ResumeParticipantResult::Resumed { turn_id: None })
+                }
+            }),
+            LostParticipantRecovery {
+                delays: Vec::new(),
+                sleep: Arc::new(|_| {}),
+            },
+        );
+        let bridge = bridge.with_native(notifier.clone());
+
+        let _ = stop_then_resume(&bridge, 7, 7);
+        bridge.lost_recovery_settled(PARENT);
+        let _ = stop_then_resume(&bridge, 8, 8);
+        bridge.lost_recovery_settled(PARENT);
+        assert!(notifier.taken().is_empty());
+        let queued = engine
+            .restore(PARENT)
+            .expect("custody")
+            .pending_resume_failure_notices;
+        assert_eq!(queued.len(), 2);
+        assert!(queued[0].text.contains("respawn_failed"));
+        assert!(queued[1].text.contains("paused_child_lost"));
+
+        // A clean Stop/Resume at seq 9 (0 failures) after the parent returns flushes both queued notices.
+        notifier.set_present(true);
+        let clean = stop_then_resume(&bridge, 9, 9);
+        assert_eq!(
+            clean,
+            BridgeOutcome::Resumed {
+                installed: true,
+                failures: 0,
+                failed_keys: Vec::new(),
+            }
+        );
+        let delivered = notifier.taken();
+        assert_eq!(delivered.len(), 2);
+        assert!(delivered[0].contains("respawn_failed"));
+        assert!(delivered[1].contains("paused_child_lost"));
+        assert!(
+            engine
+                .restore(PARENT)
+                .expect("custody")
+                .pending_resume_failure_notices
+                .is_empty()
         );
     }
 }

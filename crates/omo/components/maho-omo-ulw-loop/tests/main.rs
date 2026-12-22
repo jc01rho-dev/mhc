@@ -9,6 +9,8 @@ pub mod containment;
 pub mod default_runtime;
 #[path = "directives.rs"]
 pub mod directives;
+#[path = "evidence_retention.rs"]
+pub mod evidence_retention;
 #[path = "faux_session.rs"]
 pub mod faux_session;
 #[path = "footer.rs"]

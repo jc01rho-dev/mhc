@@ -112,6 +112,7 @@ pub(crate) fn fixture_context() -> Context {
             content: UserContent::Text("fixture".into()),
             timestamp: 1,
             client_message_id: None,
+            details: None,
         })],
         ..Context::default()
     }

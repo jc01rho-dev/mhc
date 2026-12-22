@@ -3,8 +3,16 @@
 use serde_json::{Map, Value};
 
 /// Known reasoning levels, in increasing order, followed by `auto`.
-pub const REASONING_LEVELS: [&str; 8] = [
-    "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto",
+pub const REASONING_LEVELS: [&str; 9] = [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+    "auto",
 ];
 
 /// Legacy model-object fields folded into the canonical ones on read.

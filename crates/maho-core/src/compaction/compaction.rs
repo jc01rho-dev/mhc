@@ -540,7 +540,7 @@ fn estimate_text_and_image_content_chars(content: &Value) -> usize {
                     .and_then(Value::as_str)
                     .map(weighted_chars)
                     .unwrap_or(0),
-                Some("image") => ESTIMATED_IMAGE_CHARS,
+                Some(kind) if kind != "text" => ESTIMATED_IMAGE_CHARS,
                 _ => 0,
             })
             .sum(),
@@ -551,7 +551,10 @@ fn estimate_text_and_image_content_chars(content: &Value) -> usize {
 /// Payload bytes of one content block: an image's base64 `data`, or the `source.data` of an
 /// Anthropic-shaped image block. Any other block contributes nothing.
 fn content_block_media_bytes(block: &Value) -> usize {
-    if block.get("type").and_then(Value::as_str) != Some("image") {
+    if !matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("image" | "audio" | "video")
+    ) {
         return 0;
     }
     block
@@ -1245,7 +1248,7 @@ async fn transform_summary_source(
         .filter(|message| !is_summary(message))
         .collect();
     let previous_summary = (!transformed_summary.is_empty()).then(|| {
-        super::utils::serialize_conversation(&crate::messages::convert_to_llm(&transformed_summary))
+        super::utils::serialize_conversation(&crate::messages::convert_to_llm(transformed_summary))
     });
     Ok((messages, previous_summary))
 }
@@ -1281,6 +1284,7 @@ pub fn build_summarization_context(prompt_text: &str, source_context: Option<&Co
         })]),
         timestamp: chrono::Utc::now().timestamp_millis(),
         client_message_id: None,
+        details: None,
     });
     match source_context {
         Some(source_context) => {
@@ -1389,7 +1393,7 @@ pub async fn generate_summary_with_usage(
     ));
     let mut summarized = transformed.0.clone();
     let serialized =
-        super::utils::serialize_conversation(&crate::messages::convert_to_llm(&summarized));
+        super::utils::serialize_conversation(&crate::messages::convert_to_llm(summarized.clone()));
     if bounds_history
         && estimate_serialized_tokens(&serialized) + prompt_tokens + max_tokens
             > model.context_window
@@ -1627,7 +1631,7 @@ pub async fn generate_turn_prefix_summary(
     };
     let mut summarized = provider_messages.clone();
     let serialized =
-        super::utils::serialize_conversation(&crate::messages::convert_to_llm(&summarized));
+        super::utils::serialize_conversation(&crate::messages::convert_to_llm(summarized.clone()));
     if bounds_turn
         && estimate_serialized_tokens(&serialized) + prompt_tokens + max_tokens
             > model.context_window

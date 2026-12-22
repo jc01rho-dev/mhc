@@ -845,3 +845,39 @@ fn a_dropped_spawned_by_without_a_sink_reaches_the_debug_log() {
         "{logged:?}"
     );
 }
+
+#[test]
+fn try_build_rpc_spawn_refuses_when_ancestry_is_required_and_cannot_be_recorded() {
+    use crate::runners::rpc::spawn::try_build_rpc_spawn_for_engine;
+    let runtime = no_executable(runtime(env(&[("PATH", "")])));
+    let mut spec = ancestry_spec();
+    spec.require_ancestry = true;
+
+    let ok = try_build_rpc_spawn_for_engine(&spec, &runtime, Some("2026.10.25-1"))
+        .expect("accepting engine with ancestry");
+    assert!(ok.args.iter().any(|arg| arg == "--spawned-by"));
+
+    let old_err = try_build_rpc_spawn_for_engine(&spec, &runtime, Some("2026.10.24-3"))
+        .expect_err("older engine must be refused when require_ancestry is set");
+    assert!(
+        old_err
+            .failure
+            .message
+            .contains("does not accept --spawned-by"),
+        "{}",
+        old_err.failure.message
+    );
+
+    spec.parent_session_id = None;
+    spec.root_session_id = None;
+    let missing_err = try_build_rpc_spawn_for_engine(&spec, &runtime, Some("2026.10.25-1"))
+        .expect_err("missing ancestry must be refused when require_ancestry is set");
+    assert!(
+        missing_err
+            .failure
+            .message
+            .contains("no parent or root session ID"),
+        "{}",
+        missing_err.failure.message
+    );
+}

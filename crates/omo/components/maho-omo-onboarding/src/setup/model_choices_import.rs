@@ -58,8 +58,10 @@ fn read_target(path: PathBuf) -> ChoiceTarget {
 
 // omo-config-core's user layer: omo.jsonc, else omo.json; a new file is omo.jsonc.
 fn omo_target_path(home: &Path) -> PathBuf {
-    let jsonc = home.join(".omo").join("omo.jsonc");
-    let json = home.join(".omo").join("omo.json");
+    let omo_home =
+        crate::setup::agent_dir::omo_home_from_env(home, std::env::var("OMO_HOME").ok().as_deref());
+    let jsonc = omo_home.join("omo.jsonc");
+    let json = omo_home.join("omo.json");
     if jsonc.exists() || !json.exists() {
         jsonc
     } else {

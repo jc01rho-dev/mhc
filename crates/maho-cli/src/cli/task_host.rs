@@ -23,6 +23,55 @@ fn error(error: impl std::fmt::Display) -> HostError {
     }
 }
 
+/// Why a task host endpoint could not be ensured: a plain host error, or a host refusal that says whether the child
+/// may run as its own isolated process instead (senpi `HostUnavailableError`, omo#8975).
+#[derive(Debug)]
+pub enum HostEnsureError {
+    Host(HostError),
+    Unavailable(HostUnavailableError),
+}
+impl std::fmt::Display for HostEnsureError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Host(error) => write!(formatter, "{}", error.message),
+            Self::Unavailable(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+impl From<HostError> for HostEnsureError {
+    fn from(error: HostError) -> Self {
+        Self::Host(error)
+    }
+}
+impl From<HostEnsureError> for HostSessionOpenError {
+    fn from(error: HostEnsureError) -> Self {
+        match error {
+            HostEnsureError::Host(error) => Self::Host {
+                message: error.message,
+            },
+            HostEnsureError::Unavailable(error) => Self::HostUnavailable(error),
+        }
+    }
+}
+/// omo#8975: a nested child never attaches to a host that discovers extensions; it is refused `profile_isolation_unmet`
+/// (senpi `ensureChildEndpoint`) and may run as its own isolated process unless the endpoint is a recorded host
+/// session, which is never replaced.
+#[cfg(unix)]
+fn own_host_isolation_refusal(
+    socket: &str,
+    protocol_info: &serde_json::Value,
+    recorded: bool,
+) -> Option<HostUnavailableError> {
+    if own_endpoint::runs_isolated(protocol_info) {
+        return None;
+    }
+    Some(HostUnavailableError::new(
+        HostUnavailableReason::ProfileIsolationUnmet,
+        !recorded,
+        format!("{socket} discovers extensions"),
+    ))
+}
+
 pub fn open_error_from_rpc_cause(
     cause: maho_rpc::rpc_client::RpcClientError,
     session_path: &str,
@@ -84,20 +133,26 @@ impl HostAssembly {
             .clone()
             .unwrap_or_else(|| self.inherited_extensions.clone())
     }
-    fn recorded_socket(
+    fn recorded_host_socket(
         &self,
         spec: &senpi_task::runners::types::RpcRunnerSpec,
-    ) -> Result<String, HostError> {
+    ) -> Result<Option<String>, HostError> {
         let store = senpi_task::store::TaskRecordStore::new(&senpi_task::store::StateDirConfig {
             project_dir: spec.cwd.clone().into(),
             task_state_dir: Some(spec.state_dir.clone().into()),
         });
-        match store
+        Ok(store
             .load(&spec.task_id)
             .map_err(error)?
             .and_then(|record| record.host_session)
-        {
-            Some(identity) => Ok(identity.socket),
+            .map(|identity| identity.socket))
+    }
+    fn recorded_socket(
+        &self,
+        spec: &senpi_task::runners::types::RpcRunnerSpec,
+    ) -> Result<String, HostError> {
+        match self.recorded_host_socket(spec)? {
+            Some(socket) => Ok(socket),
             None => self.socket(),
         }
     }
@@ -204,6 +259,11 @@ impl HostAssembly {
             // (omo#10378): opening refuses a host that cannot record or enforce it.
             spec.require_ancestry = true;
         }
+        senpi_task::refuse_launch_outside_allowed_providers(
+            spec.model.as_deref(),
+            allowed.as_deref(),
+        )
+        .map_err(|error| error.failure)?;
         senpi_task::child_model_scope::scope_rpc_spec(spec, allowed.as_deref(), || {
             (self.parent)()
                 .map(|session| {
@@ -256,7 +316,23 @@ impl HostAssembly {
         .to_string_lossy()
         .into_owned())
     }
-    pub fn ensure(&self, socket: String, extensions: Vec<String>) -> Result<String, HostError> {
+    pub fn ensure(
+        &self,
+        socket: String,
+        extensions: Vec<String>,
+    ) -> Result<String, HostEnsureError> {
+        self.ensure_endpoint(socket, extensions, false)
+    }
+    /// `ensure` for one endpoint: `recorded` says the socket is a host session a task record already names, which a
+    /// nested child never replaces with a new process (omo#8975).
+    fn ensure_endpoint(
+        &self,
+        socket: String,
+        extensions: Vec<String>,
+        recorded: bool,
+    ) -> Result<String, HostEnsureError> {
+        #[cfg(not(unix))]
+        let _ = recorded;
         let agent_dir = self.agent_dir.clone();
         let attach_only = self.session_context.contains_key("shard_key");
         self.block(async move {
@@ -270,9 +346,22 @@ impl HostAssembly {
                         Some(&agent_dir),
                     )
                     .await
-                    .map_err(error)?;
-                    if reply.is_none() {
-                        return Err(error("own_host_unreachable"));
+                    .map_err(|cause| HostEnsureError::Host(error(cause)))?;
+                    let Some(reply) = reply else {
+                        return Err(HostEnsureError::Host(error("own_host_unreachable")));
+                    };
+                    // A response that carried no protocol info (not `success` with a data object) is an unreachable
+                    // host, never a discovering one.
+                    if reply["success"] != true || !reply["data"].is_object() {
+                        return Err(HostEnsureError::Host(error("own_host_unreachable")));
+                    }
+                    // omo#8975: a nested child is never attached to a host that discovers extensions: it would load
+                    // the extensions the task host excludes. It runs as its own isolated process instead, the same
+                    // verdict the ensure path reaches through `profile_isolation_unmet`.
+                    if let Some(refusal) =
+                        own_host_isolation_refusal(&socket, &reply["data"], recorded)
+                    {
+                        return Err(HostEnsureError::Unavailable(refusal));
                     }
                     return Ok(socket);
                 }
@@ -290,6 +379,8 @@ impl HostAssembly {
                         socket,
                         agent_dir: Some(agent_dir),
                         extensions,
+                        // senpi#8586: a task host serves task children only, so it runs without extension discovery.
+                        no_extensions: true,
                         owner,
                         ..Default::default()
                     })
@@ -305,7 +396,7 @@ impl HostAssembly {
                     ensure_with(false)
                         .await
                         .map(|host| host.socket)
-                        .map_err(error)
+                        .map_err(|cause| HostEnsureError::Host(error(cause)))
                 }
             }
         })
@@ -396,14 +487,18 @@ impl HostAssembly {
                             == Some(maho_rpc::custom_capability::TASK_PROVIDER_REFUSAL_CAPABILITY)
                     })
                 });
-                let spawned_by_sent=session_client_opening::with_spawned_by(&mut request, &spec, info["data"]["engineVersion"].as_str(), native_provider_refusal, &socket);
                 if spec.require_ancestry {
                     request["requireSpawnedBy"]=true.into();
-                    if let Some(message)=session_client_opening::require_spawned_by_refusal(&spec, info["data"]["engineVersion"].as_str(), spawned_by_sent, native_provider_refusal) {
-                        bind_client(None);
-                        client.stop().await;
-                        return Err(HostSessionOpenError::Refused { code: "capability".into(), session_path: path, retry_after_ms: None, message });
-                    }
+                }
+                if let Err(refusal) = session_client_opening::require_spawned_by(&mut request, &spec, info["data"]["engineVersion"].as_str(), native_provider_refusal, &socket) {
+                    bind_client(None);
+                    client.stop().await;
+                    return Err(HostSessionOpenError::Refused {
+                        code: "capability".into(),
+                        session_path: path,
+                        retry_after_ms: None,
+                        message: refusal.failure.message,
+                    });
                 }
                 if let Some(reference)=spec.model.as_deref() {
                     let (provider,id)=reference.split_once('/').ok_or_else(||error("model_unavailable: noncanonical host model pin"))?;
@@ -490,6 +585,9 @@ impl maho_omo_task::host_prewarm::HostPrewarmHost for PrewarmHost {
 pub struct ProductionHostRunner {
     assembly: HostAssembly,
     configured: ConfiguredRpcHostRunner,
+    /// The isolated process runner a child falls back to when the host it would attach to is refused with
+    /// `fallback_allowed` (senpi `RpcHostRunner.delegate`, omo#8975).
+    fallback: Option<Arc<dyn ManagedRunner>>,
 }
 impl ProductionHostRunner {
     fn start_rpc(&self, rpc: senpi_task::runners::types::RpcRunnerSpec) -> ManagedRunnerResult {
@@ -548,10 +646,30 @@ impl ManagedRunner for ProductionHostRunner {
     fn resume(&self, spec: &ManagedStartSpec, path: &str) -> Option<ManagedRunnerResult> {
         let mut rpc = senpi_task::manager::runner::to_rpc_spec(spec);
         rpc.resume_session_path = Some(path.into());
-        Some(self.start_rpc(rpc))
+        let result = self.start_rpc(rpc);
+        Some(match self.fallback.as_ref() {
+            Some(fallback) => match result {
+                Err(error) if allows_isolation_fallback(&error) => {
+                    warn_isolation_fallback(&error);
+                    fallback.resume(spec, path).unwrap_or(Err(error))
+                }
+                result => result,
+            },
+            None => result,
+        })
     }
     fn start(&self, spec: &ManagedStartSpec) -> ManagedRunnerResult {
-        self.start_rpc(senpi_task::manager::runner::to_rpc_spec(spec))
+        let result = self.start_rpc(senpi_task::manager::runner::to_rpc_spec(spec));
+        match self.fallback.as_ref() {
+            Some(fallback) => match result {
+                Err(error) if allows_isolation_fallback(&error) => {
+                    warn_isolation_fallback(&error);
+                    fallback.start(spec)
+                }
+                result => result,
+            },
+            None => result,
+        }
     }
     fn settle_teardowns(&self) -> Result<(), ManagedRunnerError> {
         use senpi_task::manager::runner::RpcRunnerLike;
@@ -576,15 +694,24 @@ impl RpcRespawnRunner for HostRespawn {
         {
             return self.fallback.start(spec);
         }
-        self.runner
+        let result = self
+            .runner
             .get_or_init(|| {
                 build_host_runner(
                     self.assembly.clone(),
                     Arc::new(|| Ok(())),
                     designated_chain_only(&self.settings),
+                    None,
                 )
             })
-            .start_rpc(spec.clone())
+            .start_rpc(spec.clone());
+        match result {
+            Err(error) if allows_isolation_fallback(&error) => {
+                warn_isolation_fallback(&error);
+                self.fallback.start(spec)
+            }
+            result => result,
+        }
     }
 }
 /// omo.json `task.parent_model_fallback: false` (fork policy gate for omo #12010/#12761).
@@ -595,6 +722,7 @@ fn build_host_runner(
     assembly: HostAssembly,
     settle: Arc<dyn Fn() -> Result<(), HostError> + Send + Sync>,
     designated_chain_only: bool,
+    fallback: Option<Arc<dyn ManagedRunner>>,
 ) -> ProductionHostRunner {
     let open_assembly = assembly.clone();
     let admission = assembly.clone();
@@ -605,12 +733,18 @@ fn build_host_runner(
         },
         admit: Arc::new(move |spec| admission.admit(spec.state_dir.clone())),
         open: Arc::new(move |spec, context| {
+            let recorded = open_assembly
+                .recorded_host_socket(spec)
+                .map_err(HostSessionOpenError::from)?;
+            let target = match &recorded {
+                Some(socket) => socket.clone(),
+                None => open_assembly.socket().map_err(HostSessionOpenError::from)?,
+            };
             let socket = open_assembly
-                .ensure(
-                    open_assembly
-                        .recorded_socket(spec)
-                        .map_err(HostSessionOpenError::from)?,
+                .ensure_endpoint(
+                    target,
                     open_assembly.launch_extensions(spec),
+                    recorded.is_some(),
                 )
                 .map_err(HostSessionOpenError::from)?;
             let path = spec.resume_session_path.clone().unwrap_or_else(|| {
@@ -629,6 +763,7 @@ fn build_host_runner(
     ProductionHostRunner {
         assembly,
         configured,
+        fallback,
     }
 }
 pub fn select_runner(
@@ -649,6 +784,7 @@ pub fn select_runner(
         assembly,
         Arc::new(move || cleanup.settle_teardowns().map_err(error)),
         designated_chain_only(settings),
+        Some(fallback),
     ))
 }
 
@@ -764,5 +900,214 @@ mod blocking_tests {
             open_error,
             super::HostSessionOpenError::Host { .. }
         ));
+    }
+
+    // senpi#8586 / omo#8975: a nested child never attaches to a host that discovers extensions; it is refused
+    // `profile_isolation_unmet` and may start as its own isolated process, unless the endpoint is recorded.
+    #[cfg(unix)]
+    #[test]
+    fn a_discovering_own_host_refuses_attachment_and_allows_its_own_process() {
+        let discovering = serde_json::json!({
+            "launch_profile": {
+                "profile_id": "p",
+                "core": {"extensions": [], "multi_session": true, "session_runtime": "in-process"}
+            }
+        });
+        let refusal =
+            super::own_host_isolation_refusal("/rpc/shards/p-1.sock", &discovering, false)
+                .expect("a discovering host is refused");
+        assert_eq!(refusal.reason.as_str(), "profile_isolation_unmet");
+        assert!(refusal.fallback_allowed);
+        assert_eq!(refusal.detail, "/rpc/shards/p-1.sock discovers extensions");
+        let recorded =
+            super::own_host_isolation_refusal("/rpc/shards/p-1.sock", &discovering, true)
+                .expect("a recorded discovering host is refused");
+        assert!(!recorded.fallback_allowed);
+        let isolated = serde_json::json!({
+            "launch_profile": {
+                "profile_id": "p",
+                "core": {"extensions": [], "multi_session": true, "session_runtime": "in-process", "no_extensions": true}
+            }
+        });
+        assert!(
+            super::own_host_isolation_refusal("/rpc/shards/p-1.sock", &isolated, false).is_none()
+        );
+        assert!(
+            super::own_host_isolation_refusal(
+                "/rpc/shards/p-1.sock",
+                &serde_json::json!({}),
+                false
+            )
+            .is_some()
+        );
+        let open: super::HostSessionOpenError = super::HostEnsureError::Unavailable(refusal).into();
+        assert!(matches!(
+            open,
+            super::HostSessionOpenError::HostUnavailable(_)
+        ));
+    }
+
+    // omo#8975 / `RpcHostRunner.delegate`: a host refusal that allows fallback runs the child as its own isolated
+    // process, while a refusal that does not (a recorded host session) leaves the start failed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_host_refusal_that_allows_fallback_runs_the_child_as_its_own_process() {
+        use super::*;
+        use senpi_task::manager::types::{
+            ManagedRunner, ManagedRunnerError, ManagedRunnerResult, ManagedStartSpec,
+        };
+        use senpi_task::runners::rpc_host::{
+            ConfiguredRpcHostRunner, HostSessionOpenError, HostUnavailableError,
+            HostUnavailableReason, OpenHostSession, RpcHostRunner, session_open,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingFallback(AtomicUsize);
+        impl ManagedRunner for CountingFallback {
+            fn start(&self, _: &ManagedStartSpec) -> ManagedRunnerResult {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(ManagedRunnerError::Other("isolated process child".into()))
+            }
+        }
+
+        fn host_runner(
+            agent_dir: &std::path::Path,
+            open: OpenHostSession,
+            fallback: Option<Arc<dyn ManagedRunner>>,
+        ) -> ProductionHostRunner {
+            let assembly = HostAssembly {
+                session_context: Default::default(),
+                turns: Default::default(),
+                runtime: tokio::runtime::Handle::current(),
+                agent_dir: agent_dir.to_path_buf(),
+                parent: Arc::new(|| None),
+                inherited_extensions: Vec::new(),
+                allowed_providers: None,
+            };
+            let admission = assembly.clone();
+            ProductionHostRunner {
+                assembly,
+                configured: ConfiguredRpcHostRunner {
+                    runner: RpcHostRunner {
+                        opener: session_open::create_host_session_opener(),
+                        settle_fallback: Arc::new(|| Ok(())),
+                    },
+                    admit: Arc::new(move |spec| admission.admit(spec.state_dir.clone())),
+                    open,
+                },
+                fallback,
+            }
+        }
+
+        fn refusal(fallback_allowed: bool) -> HostSessionOpenError {
+            HostSessionOpenError::HostUnavailable(HostUnavailableError::new(
+                HostUnavailableReason::ProfileIsolationUnmet,
+                fallback_allowed,
+                "/rpc/shards/p-1.sock discovers extensions",
+            ))
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let spec = ManagedStartSpec {
+            task_id: "st_00000001".into(),
+            cwd: temp.path().to_string_lossy().into_owned(),
+            state_dir: temp.path().join("state").to_string_lossy().into_owned(),
+            prompt: "run the task".into(),
+            ..Default::default()
+        };
+
+        let fallback = Arc::new(CountingFallback(AtomicUsize::new(0)));
+        let allowed: OpenHostSession = Arc::new({
+            let refusal = refusal(true);
+            move |_, _| Err(refusal.clone())
+        });
+        let isolated: Arc<dyn ManagedRunner> = fallback.clone();
+        let runner = host_runner(temp.path(), allowed, Some(isolated));
+        let error = runner
+            .start(&spec)
+            .err()
+            .expect("the isolated process fallback reports its own failure");
+        assert_eq!(error.to_string(), "isolated process child");
+        assert_eq!(fallback.0.load(Ordering::SeqCst), 1);
+
+        let fallback = Arc::new(CountingFallback(AtomicUsize::new(0)));
+        let recorded: OpenHostSession = Arc::new({
+            let refusal = refusal(false);
+            move |_, _| Err(refusal.clone())
+        });
+        let isolated: Arc<dyn ManagedRunner> = fallback.clone();
+        let runner = host_runner(temp.path(), recorded, Some(isolated));
+        let error = runner
+            .start(&spec)
+            .err()
+            .expect("a recorded host session is never replaced by a process");
+        assert!(matches!(
+            error,
+            ManagedRunnerError::HostSessionOpen(HostSessionOpenError::HostUnavailable(_))
+        ));
+        assert_eq!(fallback.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn host_runner_refuses_unlisted_model_before_opening_session() {
+        use super::*;
+        use senpi_task::manager::types::{ManagedRunner, ManagedRunnerError, ManagedStartSpec};
+        use senpi_task::runners::RunnerFailureKind;
+        use senpi_task::runners::rpc_host::{
+            ConfiguredRpcHostRunner, OpenHostSession, RpcHostRunner, session_open,
+        };
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let assembly = HostAssembly {
+            session_context: Default::default(),
+            turns: Default::default(),
+            runtime: tokio::runtime::Handle::current(),
+            agent_dir: temp.path().to_path_buf(),
+            parent: Arc::new(|| None),
+            inherited_extensions: Vec::new(),
+            allowed_providers: Some(Arc::new(|| Some(vec!["opencodex".to_string()]))),
+        };
+        let admission = assembly.clone();
+        let open: OpenHostSession =
+            Arc::new(|_, _| panic!("unlisted model must be refused before opening a host session"));
+        let runner = ProductionHostRunner {
+            assembly: assembly.clone(),
+            configured: ConfiguredRpcHostRunner {
+                runner: RpcHostRunner {
+                    opener: session_open::create_host_session_opener(),
+                    settle_fallback: Arc::new(|| Ok(())),
+                },
+                admit: Arc::new(move |spec| admission.admit(spec.state_dir.clone())),
+                open,
+            },
+            fallback: None,
+        };
+        let spec = ManagedStartSpec {
+            task_id: "st_00000002".into(),
+            cwd: temp.path().to_string_lossy().into_owned(),
+            state_dir: temp.path().join("state").to_string_lossy().into_owned(),
+            prompt: "run the task".into(),
+            model: Some("opengateway/deepseek/v4".into()),
+            ..Default::default()
+        };
+        let error = runner
+            .start(&spec)
+            .err()
+            .expect("unlisted model must be refused");
+        match error {
+            ManagedRunnerError::Runner(failure) => {
+                assert_eq!(failure.kind, RunnerFailureKind::ModelUnavailable);
+                assert!(
+                    failure.message.contains("opengateway"),
+                    "unexpected message: {}",
+                    failure.message
+                );
+            }
+            other => panic!("expected RunnerFailure, got {other:?}"),
+        }
+        let mut rpc = senpi_task::manager::runner::to_rpc_spec(&spec);
+        assert!(assembly.scope_spec(&mut rpc).is_err());
+        assert!(rpc.require_ancestry);
     }
 }

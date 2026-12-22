@@ -4,30 +4,34 @@ use std::sync::{Arc, Mutex};
 async fn sharing_preserves_the_connection_until_the_last_owner_detaches() {
     let root = tempfile::tempdir().unwrap();
     let registry = HostMcpRegistry::default();
-    let first = registry.attach(
-        "key",
-        1,
-        || {
-            ServerConnection::new(
-                "server",
-                McpServerConfig {
-                    enabled: Some(true),
-                    ..Default::default()
-                },
-                None,
-                Arc::new(Mutex::new(
-                    McpLogger::new("server", root.path(), None).unwrap(),
-                )),
-            )
-        },
-        true,
-    );
-    let second = registry.attach(
-        "key",
-        2,
-        || panic!("shared entry should avoid factory"),
-        true,
-    );
+    let first = registry
+        .attach(
+            "key",
+            1,
+            || {
+                ServerConnection::new(
+                    "server",
+                    McpServerConfig {
+                        enabled: Some(true),
+                        ..Default::default()
+                    },
+                    None,
+                    Arc::new(Mutex::new(
+                        McpLogger::new("server", root.path(), None).unwrap(),
+                    )),
+                )
+            },
+            true,
+        )
+        .unwrap();
+    let second = registry
+        .attach(
+            "key",
+            2,
+            || panic!("shared entry should avoid factory"),
+            true,
+        )
+        .unwrap();
     assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(registry.size(), 1);
     registry.detach("key", 1).await.unwrap();
@@ -40,27 +44,31 @@ async fn sharing_preserves_the_connection_until_the_last_owner_detaches() {
 async fn duplicate_owner_attach_is_reference_counted() {
     let root = tempfile::tempdir().unwrap();
     let registry = HostMcpRegistry::default();
-    registry.attach(
-        "key",
-        1,
-        || {
-            ServerConnection::new(
-                "server",
-                McpServerConfig::default(),
-                None,
-                Arc::new(Mutex::new(
-                    McpLogger::new("server", root.path(), None).unwrap(),
-                )),
-            )
-        },
-        false,
-    );
-    registry.attach(
-        "key",
-        1,
-        || panic!("owned entry should avoid factory"),
-        false,
-    );
+    registry
+        .attach(
+            "key",
+            1,
+            || {
+                ServerConnection::new(
+                    "server",
+                    McpServerConfig::default(),
+                    None,
+                    Arc::new(Mutex::new(
+                        McpLogger::new("server", root.path(), None).unwrap(),
+                    )),
+                )
+            },
+            false,
+        )
+        .unwrap();
+    registry
+        .attach(
+            "key",
+            1,
+            || panic!("owned entry should avoid factory"),
+            false,
+        )
+        .unwrap();
     registry.detach("key", 1).await.unwrap();
     assert_eq!(registry.size(), 1);
     assert_eq!(registry.for_each_owner("key"), vec![1]);
@@ -120,34 +128,40 @@ async fn invalidate_identity_bumps_only_connections_of_that_identity() {
             McpLogger::new("probe", first_root.path(), None).unwrap(),
         ))
     };
-    let first = registry.attach(
-        "first",
-        1,
-        || ServerConnection::new("probe", first_config.clone(), None, logger()),
-        false,
-    );
-    let other = registry.attach(
-        "other",
-        1,
-        || ServerConnection::new("probe", other_config.clone(), None, logger()),
-        false,
-    );
-    let plain = registry.attach(
-        "plain",
-        1,
-        || {
-            ServerConnection::new(
-                "probe",
-                McpServerConfig {
-                    enabled: Some(true),
-                    ..Default::default()
-                },
-                None,
-                logger(),
-            )
-        },
-        false,
-    );
+    let first = registry
+        .attach(
+            "first",
+            1,
+            || ServerConnection::new("probe", first_config.clone(), None, logger()),
+            false,
+        )
+        .unwrap();
+    let other = registry
+        .attach(
+            "other",
+            1,
+            || ServerConnection::new("probe", other_config.clone(), None, logger()),
+            false,
+        )
+        .unwrap();
+    let plain = registry
+        .attach(
+            "plain",
+            1,
+            || {
+                ServerConnection::new(
+                    "probe",
+                    McpServerConfig {
+                        enabled: Some(true),
+                        ..Default::default()
+                    },
+                    None,
+                    logger(),
+                )
+            },
+            false,
+        )
+        .unwrap();
     assert_eq!(
         first.declaration_identity().as_deref(),
         Some(identity.as_str())
@@ -261,12 +275,14 @@ async fn dispose_closes_owned_and_shared_connections_together() {
     let (url, release, stop, server) = http_fixture().await;
     let root = tempfile::tempdir().unwrap();
     let registry = HostMcpRegistry::default();
-    let owned = registry.attach(
-        "owned",
-        1,
-        || connected_fixture(&url, "owned", root.path()),
-        false,
-    );
+    let owned = registry
+        .attach(
+            "owned",
+            1,
+            || connected_fixture(&url, "owned", root.path()),
+            false,
+        )
+        .unwrap();
     let physical = connected_fixture(&url, "shared", root.path());
     let shared = maho_ext_mcp::shared_connection::SharedMcpConnection::with_idle_timeout(
         physical.clone(),

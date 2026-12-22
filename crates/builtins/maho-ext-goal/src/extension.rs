@@ -135,6 +135,16 @@ impl GoalExtension {
                                             maho_ai::types::ImageContent { data, mime_type },
                                         )
                                     }
+                                    maho_ext_api::ToolContent::Audio { data, mime_type } => {
+                                        maho_ext_api::ContentBlock::Audio(
+                                            maho_ai::types::AudioContent { data, mime_type },
+                                        )
+                                    }
+                                    maho_ext_api::ToolContent::Video { data, mime_type } => {
+                                        maho_ext_api::ContentBlock::Video(
+                                            maho_ai::types::VideoContent { data, mime_type },
+                                        )
+                                    }
                                 })
                                 .collect(),
                             details: result.details.unwrap_or(serde_json::Value::Null),

@@ -119,3 +119,42 @@ fn given_ordinary_child_with_list_or_dag_child_without_list_when_it_starts_then_
         assert_eq!(spawned.load(Ordering::SeqCst), 0, "{label}");
     }
 }
+
+#[test]
+fn given_the_list_set_when_spawn_cannot_record_ancestry_then_start_fails_before_spawning() {
+    let (_dir, spec) = child_spec("session");
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let spawned_count = Arc::clone(&spawned);
+    let runner = RpcProcessRunner::new(RpcProcessRunnerOptions {
+        allowed_providers: Some(Arc::new(|| Some(vec!["opencodex".to_string()]))),
+        model_scope_source: Some(Arc::new(|| {
+            vec![json!({ "provider": "opencodex", "id": "gpt-6" })]
+        })),
+        model_admission: Some(Arc::new(|_| Ok(()))),
+        build_spawn: Some(Arc::new(|spec| {
+            crate::runners::rpc::process::RpcSpawnDescriptor {
+                command: "senpi".to_string(),
+                args: vec!["--mode".to_string(), "rpc".to_string()],
+                cwd: spec.cwd.clone(),
+                env: Default::default(),
+                ..Default::default()
+            }
+        })),
+        spawn_child: Some(Arc::new(move |_| {
+            spawned_count.fetch_add(1, Ordering::SeqCst);
+            panic!("must not spawn without --spawned-by when require_ancestry is set")
+        })),
+        ..RpcProcessRunnerOptions::default()
+    });
+    let failure = runner
+        .start(&spec)
+        .err()
+        .expect("unrecorded ancestry refused");
+    assert_eq!(failure.kind, RunnerFailureKind::ModelUnavailable);
+    assert!(
+        failure.message.contains("--spawned-by"),
+        "{}",
+        failure.message
+    );
+    assert_eq!(spawned.load(Ordering::SeqCst), 0);
+}

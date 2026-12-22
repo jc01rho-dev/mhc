@@ -57,6 +57,7 @@ fn run(
         signal,
         ctx: &ctx,
         run_in_background,
+        promote: true,
         start_item,
         skill_summary_for: None,
         options: ForegroundWaitOptions::default(),

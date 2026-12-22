@@ -14,6 +14,7 @@ pub struct TaskRuntimeContext {
     idle: bool,
     transition: Option<TransitionReason>,
     ui: Option<Arc<dyn ExtensionUi>>,
+    has_ui: bool,
     session_id: Option<String>,
     session_file: Option<PathBuf>,
     mode: Option<ExtensionMode>,
@@ -29,6 +30,7 @@ impl TaskRuntimeContext {
             idle: true,
             transition: None,
             ui: None,
+            has_ui: false,
             session_id: None,
             session_file: None,
             mode: None,
@@ -56,16 +58,11 @@ impl TaskRuntimeContext {
             self.cwd = ctx.cwd.clone();
         }
         self.model_registry = Some(ctx.model_registry.clone());
-        // A context of another session must not keep the previous session's UI and mode: the
-        // warning of a Resume reaches only the session that owns it (omo 225dc01053).
         let session_id = ctx.session_manager.session_id();
-        if self.session_id.as_deref() != Some(session_id) {
-            self.ui = None;
-            self.mode = None;
-        }
         self.session_id = Some(session_id.into());
         self.session_file = ctx.session_manager.session_file().map(ToOwned::to_owned);
         self.ui = Some(ctx.ui.clone());
+        self.has_ui = ctx.has_ui;
         self.mode = Some(ctx.mode);
         self.idle = (ctx.is_idle_fn)();
     }
@@ -103,6 +100,7 @@ impl TaskRuntimeContext {
     }
     pub fn clear_ui(&mut self) {
         self.ui = None;
+        self.has_ui = false;
     }
     pub fn set_transition(&mut self, transition: Option<TransitionReason>) {
         self.transition = transition;
@@ -138,7 +136,9 @@ impl TaskRuntimeContext {
         }
         if matches!(self.mode, Some(ExtensionMode::Print | ExtensionMode::Json)) {
             maho_ext_api::diagnostic(text);
-        } else if let Some(ui) = &self.ui {
+        } else if self.has_ui
+            && let Some(ui) = &self.ui
+        {
             ui.notify(text, NotificationType::Warning);
         } else {
             return false;

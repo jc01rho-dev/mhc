@@ -205,9 +205,9 @@ pub fn checkpoint_ulw_loop(
             let final_candidate = is_final_run_completion_candidate(&plan, &plan.goals[goal_idx]);
             let closes_batch = batch_closed_by(&plan, &plan.goals[goal_idx].id).is_some();
 
-            // An unparsable driver snapshot is an argument error: it is reported before the batch
-            // and criteria preconditions, so one round trip fixes it. Only a quality-gate defect
-            // (the gate validation below) is reported together with it (upstream 69025cd1ba).
+            // A driver snapshot validation error (`CODEX_GOAL_SNAPSHOT_ERROR`) is reported before
+            // the batch and criteria preconditions, so one round trip fixes it. Only a quality-gate
+            // defect (the gate validation below) is reported together with it (upstream 69025cd1ba).
             let codex_validation = validate_checkpoint_codex_goal(
                 root,
                 &plan,
@@ -240,8 +240,12 @@ pub fn checkpoint_ulw_loop(
 
             let mut codex_validation_error = None;
             match (codex_validation, preconditions) {
-                (Err(codex_error), Err(_)) => return Err(codex_error),
-                (Ok(_), Err(precondition_error)) => return Err(precondition_error),
+                (Err(codex_error), Err(_)) if codex_error.code == "CODEX_GOAL_SNAPSHOT_ERROR" => {
+                    return Err(codex_error);
+                }
+                (Err(_), Err(precondition_error)) | (Ok(_), Err(precondition_error)) => {
+                    return Err(precondition_error);
+                }
                 (Err(codex_error), Ok(())) => codex_validation_error = Some(codex_error),
                 (Ok(v), Ok(())) => {
                     codex_goal = v.raw;

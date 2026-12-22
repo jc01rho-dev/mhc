@@ -3708,6 +3708,7 @@ dependencies = [
  "maho-isolation",
  "maho-lsp",
  "maho-lsp-daemon",
+ "maho-machine-ops",
  "maho-mcp-builtins",
  "maho-memory",
  "maho-memory-core",
@@ -3885,6 +3886,8 @@ dependencies = [
  "ignore",
  "indexmap",
  "jiff",
+ "libc",
+ "libproc",
  "maho-agent",
  "maho-ai",
  "maho-ext-api",
@@ -3940,6 +3943,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "winapi-util",
 ]
 
 [[package]]
@@ -5190,6 +5194,7 @@ dependencies = [
  "memchr",
  "rayon",
  "regex-syntax",
+ "same-file",
  "tempfile",
 ]
 
@@ -6265,8 +6270,10 @@ dependencies = [
 name = "maho-omo-ulw-loop"
 version = "0.0.0"
 dependencies = [
+ "filetime",
  "maho-ext-api",
  "maho-ext-host",
+ "maho-omo-config-core",
  "maho-omo-idle-injection",
  "maho-omo-start-work-continuation",
  "maho-test-support",
@@ -6367,6 +6374,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-tungstenite",
  "uuid",
  "windows-sys 0.61.2",
 ]
@@ -6917,6 +6925,7 @@ dependencies = [
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "tokio",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 
@@ -6930,6 +6939,7 @@ dependencies = [
  "maho-agent",
  "maho-ai",
  "maho-grep",
+ "maho-machine-ops",
  "maho-process-env",
  "nix 0.28.0",
  "percent-encoding",

@@ -121,6 +121,7 @@ async fn tool_exec_error_text_redacts_resolved_values() {
         resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
+        list_cache_hints: None,
     };
     let runtime = Arc::new(maho_ext_mcp::catalog::McpCatalogRuntime {
         connection: connection.clone(),

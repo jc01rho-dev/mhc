@@ -260,11 +260,20 @@ impl Extension for UlwLoopComponent {
                 let lifecycle = start_lifecycle.clone();
                 let mtime_cache = Arc::clone(&start_mtime_cache);
                 Box::pin(async move {
+                    let resolved_logger = ctx.logger.clone().or(logger);
+                    let sweep_cwd = ctx.cwd.clone();
+                    let sweep_logger = resolved_logger.clone();
+                    drop(tokio::task::spawn_blocking(move || {
+                        crate::evidence_retention::sweep_project(
+                            &sweep_cwd,
+                            sweep_logger.as_deref(),
+                        );
+                    }));
                     let active = status(
                         &ctx.cwd,
                         ctx.session_manager.session_id(),
                         reader.as_ref(),
-                        &ctx.logger.clone().or(logger),
+                        &resolved_logger,
                         &completion,
                         lifecycle.as_ref(),
                     )

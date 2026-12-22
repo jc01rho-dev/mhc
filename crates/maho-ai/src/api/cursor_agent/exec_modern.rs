@@ -38,6 +38,8 @@ pub fn pi_output_text(tool_result: &ToolResultMessage) -> String {
         .map(|item| match item {
             ContentBlock::Text(text) => text.text.clone(),
             ContentBlock::Image(image) => format!("[{} image]", image.mime_type),
+            ContentBlock::Audio(audio) => format!("[{} image]", audio.mime_type),
+            ContentBlock::Video(video) => format!("[{} image]", video.mime_type),
             ContentBlock::Thinking(_)
             | ContentBlock::ToolCall(_)
             | ContentBlock::ProviderNative(_) => "[undefined image]".to_owned(),

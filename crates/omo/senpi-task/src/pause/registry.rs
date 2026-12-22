@@ -154,7 +154,20 @@ impl PauseRegistry {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let record: PauseRegistryRecord = serde_json::from_str(&text)?;
+        let mut raw: serde_json::Value = serde_json::from_str(&text)?;
+        let legacy_notice = raw
+            .as_object_mut()
+            .and_then(|object| object.remove("pendingResumeFailureNotice"))
+            .filter(|value| !value.is_null())
+            .and_then(|value| serde_json::from_value::<ResumeFailureNotice>(value).ok());
+        let mut record: PauseRegistryRecord = serde_json::from_value(raw)?;
+        if let Some(legacy) = legacy_notice
+            && !record.pending_resume_failure_notices.iter().any(|entry| {
+                entry.pause_seq == legacy.pause_seq && entry.resume_id == legacy.resume_id
+            })
+        {
+            record.pending_resume_failure_notices.insert(0, legacy);
+        }
         if record.parent_session_id != id
             || record.pause_seq == 0
             || record.pause_seq > 9_007_199_254_740_991

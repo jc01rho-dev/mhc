@@ -186,4 +186,64 @@ mod tests {
             "openai/gpt-5-fast"
         );
     }
+
+    struct StubRegistry(Vec<Value>);
+    impl SenpiModelRegistry for StubRegistry {
+        fn get_available(&self) -> Result<Value, senpi_task::host::HostError> {
+            Ok(Value::Array(self.0.clone()))
+        }
+        fn find(&self, provider: &str, model_id: &str) -> Option<Value> {
+            self.0
+                .iter()
+                .find(|entry| {
+                    text(entry, "provider") == Some(provider) && text(entry, "id") == Some(model_id)
+                })
+                .cloned()
+        }
+    }
+
+    #[test]
+    fn inherit_parent_fast_mode_requires_matching_api_and_shared_upstream_in_registry() {
+        let base_plan = || ResolvedChildPlan {
+            model: "openai/luna".into(),
+            resolved_model: Some(ResolvedModelRecord::new(
+                ResolvedModelSource::Explicit,
+                "openai",
+                "luna",
+            )),
+            ..ResolvedChildPlan::default()
+        };
+
+        let matching = StubRegistry(vec![
+            json!({"provider":"openai","id":"luna","api":API,"upstreamModelId":"wire-luna"}),
+            json!({"provider":"openai","id":"luna-fast","api":API,"serviceTier":"priority","upstreamModelId":"wire-luna"}),
+        ]);
+        let inherited = inherit_parent_fast_mode(base_plan(), Some(&matching), Some("priority"));
+        assert_eq!(inherited.model, "openai/luna-fast");
+        assert_eq!(
+            inherited
+                .resolved_model
+                .as_ref()
+                .map(|r| r.model_id.as_str()),
+            Some("luna-fast")
+        );
+
+        let mismatched_api = StubRegistry(vec![
+            json!({"provider":"openai","id":"luna","api":API,"upstreamModelId":"wire-luna"}),
+            json!({"provider":"openai","id":"luna-fast","api":"openai-completions","serviceTier":"priority","upstreamModelId":"wire-luna"}),
+        ]);
+        assert_eq!(
+            inherit_parent_fast_mode(base_plan(), Some(&mismatched_api), Some("priority")).model,
+            "openai/luna"
+        );
+
+        let missing_api = StubRegistry(vec![
+            json!({"provider":"openai","id":"luna","upstreamModelId":"wire-luna"}),
+            json!({"provider":"openai","id":"luna-fast","serviceTier":"priority","upstreamModelId":"wire-luna"}),
+        ]);
+        assert_eq!(
+            inherit_parent_fast_mode(base_plan(), Some(&missing_api), Some("priority")).model,
+            "openai/luna"
+        );
+    }
 }

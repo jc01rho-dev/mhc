@@ -61,6 +61,21 @@ pub struct Subscribed {
     pub seq: u64,
 }
 
+#[derive(Clone, Default)]
+struct WorktreeSlot {
+    cwd: String,
+    fields: crate::session_worktree::SessionWorktree,
+    revision: u64,
+}
+
+/// Monotonic worktree observation plan split so async callers can resolve `cwds` off-thread without holding locks.
+#[derive(Clone, Debug)]
+pub struct WorktreeObservationPlan {
+    revision: u64,
+    slot_keys: Vec<Option<String>>,
+    pub cwds: Vec<String>,
+}
+
 pub struct SessionStatusStream {
     subscriptions: BTreeMap<String, Subscription>,
     terminals: BTreeMap<String, SessionStatusTerminal>,
@@ -69,6 +84,8 @@ pub struct SessionStatusStream {
     next_subscription: u64,
     now: Box<dyn Fn() -> String + Send + Sync>,
     last_effect: Option<SessionLastEffectProvider>,
+    worktrees: BTreeMap<String, WorktreeSlot>,
+    worktree_revision: u64,
 }
 
 impl Default for SessionStatusStream {
@@ -87,6 +104,8 @@ impl SessionStatusStream {
             next_subscription: 0,
             now,
             last_effect: None,
+            worktrees: BTreeMap::new(),
+            worktree_revision: 0,
         }
     }
 
@@ -107,6 +126,197 @@ impl SessionStatusStream {
             .values()
             .filter(|subscription| subscription.connection_id == connection_id)
             .count()
+    }
+
+    /// Resolve before taking a snapshot. The actual snapshot, sequence and FIFO are still one synchronous cut.
+    /// (senpi `prepareSnapshot`)
+    pub fn prepare_snapshot(
+        &mut self,
+        source: &dyn SessionStatusSource,
+        options: &crate::session_status_subscriptions::SubscriptionOptions,
+    ) {
+        if let Some((rows, plan)) = self.plan_prepare_snapshot(source, options) {
+            let locations = crate::session_worktree::session_worktrees_sync(&plan.cwds);
+            let _ = self.finish_observe_worktrees(&rows, plan, &locations);
+        }
+    }
+
+    /// Lock-free half of [`Self::prepare_snapshot`]: collects matching rows and reserves a monotonic revision
+    /// without touching the filesystem, so async callers resolve `plan.cwds` via `session_worktrees().await`
+    /// after releasing mutex locks.
+    pub fn plan_prepare_snapshot(
+        &mut self,
+        source: &dyn SessionStatusSource,
+        options: &crate::session_status_subscriptions::SubscriptionOptions,
+    ) -> Option<(Vec<serde_json::Value>, WorktreeObservationPlan)> {
+        let mut rows = Vec::new();
+        for session_id in source.session_ids() {
+            let Some(view) = source.view(&session_id) else {
+                continue;
+            };
+            if crate::session_status_subscriptions::subscription_matches(
+                options,
+                &session_id,
+                &view.entry,
+            ) {
+                rows.push(serde_json::json!({"sessionId": session_id, "cwd": view.entry.cwd}));
+            }
+        }
+        if rows.is_empty() {
+            return None;
+        }
+        let plan = self.begin_observe_worktrees(&rows, true);
+        Some((rows, plan))
+    }
+
+    /// Resolve before publishing an open (senpi `prepareOpen`).
+    pub fn prepare_open(&mut self, source: &dyn SessionStatusSource, session_id: &str) {
+        if let Some((rows, plan)) = self.plan_prepare_open(source, session_id) {
+            let locations = crate::session_worktree::session_worktrees_sync(&plan.cwds);
+            let _ = self.finish_observe_worktrees(&rows, plan, &locations);
+        }
+    }
+
+    /// Lock-free half of [`Self::prepare_open`]: collects the opened session's cwd under lock so async callers
+    /// can run `session_worktrees(&plan.cwds).await` without holding status/fanout mutexes.
+    pub fn plan_prepare_open(
+        &mut self,
+        source: &dyn SessionStatusSource,
+        session_id: &str,
+    ) -> Option<(Vec<serde_json::Value>, WorktreeObservationPlan)> {
+        if self.subscriptions.is_empty() {
+            return None;
+        }
+        let view = source.view(session_id)?;
+        let entry = &view.entry;
+        let matches = self.subscriptions.values().any(|subscription| {
+            crate::session_status_subscriptions::subscription_matches(
+                &subscription.options,
+                session_id,
+                entry,
+            )
+        });
+        if !matches {
+            return None;
+        }
+        let rows = vec![serde_json::json!({"sessionId": session_id, "cwd": entry.cwd.clone()})];
+        let plan = self.begin_observe_worktrees(&rows, true);
+        Some((rows, plan))
+    }
+
+    /// Phase 1 of worktree observation (memory-only, safe under lock): allocates a monotonic revision,
+    /// initializes slots, and returns the `cwds` to resolve off-thread.
+    pub fn begin_observe_worktrees(
+        &mut self,
+        rows: &[serde_json::Value],
+        remember: bool,
+    ) -> WorktreeObservationPlan {
+        if rows.is_empty() {
+            return WorktreeObservationPlan {
+                revision: self.worktree_revision,
+                slot_keys: Vec::new(),
+                cwds: Vec::new(),
+            };
+        }
+        let revision = self.worktree_revision.wrapping_add(1);
+        self.worktree_revision = revision;
+        let mut slot_keys: Vec<Option<String>> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let session_id = row
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let cwd = row
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let previous = self.worktrees.get(&session_id).cloned();
+            let same = previous.as_ref().map(|p| p.cwd == cwd).unwrap_or(false);
+            let has_previous = previous.is_some();
+            if !same && (has_previous || remember) {
+                self.worktrees.insert(
+                    session_id.clone(),
+                    WorktreeSlot {
+                        cwd: cwd.clone(),
+                        fields: crate::session_worktree::SessionWorktree::default(),
+                        revision: revision.saturating_sub(1),
+                    },
+                );
+            }
+            let key = if has_previous || remember {
+                Some(session_id)
+            } else {
+                None
+            };
+            slot_keys.push(key);
+        }
+        let cwds: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r.get("cwd").and_then(|v| v.as_str()).map(str::to_owned))
+            .collect();
+        WorktreeObservationPlan {
+            revision,
+            slot_keys,
+            cwds,
+        }
+    }
+
+    /// Phase 2 of worktree observation (memory-only, safe under lock): commits resolved worktree metadata
+    /// respecting the monotonic revision guard and strips/applies `worktree`/`branch` on `rows`.
+    pub fn finish_observe_worktrees(
+        &mut self,
+        rows: &[serde_json::Value],
+        plan: WorktreeObservationPlan,
+        locations: &std::collections::BTreeMap<String, crate::session_worktree::SessionWorktree>,
+    ) -> Vec<serde_json::Value> {
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let mut result = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            let cwd = row
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let mut obj = row.as_object().cloned().unwrap_or_default();
+            obj.remove("worktree");
+            obj.remove("branch");
+            let fields = locations.get(&cwd).cloned().unwrap_or_default();
+            if let Some(Some(key)) = plan.slot_keys.get(index)
+                && let Some(slot) = self.worktrees.get_mut(key)
+                && slot.cwd == cwd
+                && slot.revision < plan.revision
+            {
+                slot.revision = plan.revision;
+                slot.fields = fields.clone();
+            }
+            if let Some(w) = &fields.worktree {
+                obj.insert("worktree".into(), serde_json::Value::String(w.clone()));
+            }
+            if let Some(b) = &fields.branch {
+                obj.insert("branch".into(), serde_json::Value::String(b.clone()));
+            }
+            result.push(serde_json::Value::Object(obj));
+        }
+        result
+    }
+
+    /// Only observed sessions retain their last sample. No filesystem work on event delivery.
+    /// `remember`: whether to retain the sample for deltas. (senpi `observeWorktrees`)
+    pub fn observe_worktrees(
+        &mut self,
+        rows: &[serde_json::Value],
+        remember: bool,
+    ) -> Vec<serde_json::Value> {
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let plan = self.begin_observe_worktrees(rows, remember);
+        let locations = crate::session_worktree::session_worktrees_sync(&plan.cwds);
+        self.finish_observe_worktrees(rows, plan, &locations)
     }
 
     pub fn subscribe(
@@ -308,6 +518,7 @@ impl SessionStatusStream {
     }
 
     pub fn forget(&mut self, session_id: &str) {
+        self.worktrees.remove(session_id);
         self.terminals.remove(session_id);
         self.last_views.remove(session_id);
         self.last_changes.remove(session_id);
@@ -470,6 +681,17 @@ impl SessionStatusStream {
             .and_then(|provider| provider(session_id))
         {
             record.insert("lastEffect".into(), last_effect);
+        }
+        // senpi#8879: status deltas carry the last observation for that session and cwd.
+        if let Some(observed) = self.worktrees.get(session_id)
+            && observed.cwd == view.entry.cwd
+        {
+            if let Some(w) = &observed.fields.worktree {
+                record.insert("worktree".into(), w.clone().into());
+            }
+            if let Some(b) = &observed.fields.branch {
+                record.insert("branch".into(), b.clone().into());
+            }
         }
         record.insert("lastChange".into(), change);
         Value::Object(record)
@@ -733,5 +955,177 @@ mod tests {
         assert!(stream.dialog_targets(&source, "other").is_empty());
         stream.drop_connection("observer");
         assert!(stream.dialog_targets(&source, "s1").is_empty());
+    }
+
+    struct FixedSource {
+        id: String,
+        cwd: String,
+    }
+    impl SessionStatusSource for FixedSource {
+        fn session_ids(&self) -> Vec<String> {
+            vec![self.id.clone()]
+        }
+        fn view(&self, session_id: &str) -> Option<SessionView> {
+            (session_id == self.id.as_str()).then(|| SessionView {
+                entry: SessionStatusEntryView {
+                    state: RpcSessionState::Open,
+                    kind: "interactive",
+                    cwd: self.cwd.clone(),
+                    attachments: 1,
+                    last_activity_at: None,
+                    durable_session_id: None,
+                    session_path: None,
+                    name: None,
+                    context: serde_json::Map::new(),
+                    open_context: None,
+                },
+                runtime: Some(Default::default()),
+            })
+        }
+    }
+
+    // senpi#8879 scenario 4: a listing row that still carries stale worktree/branch for a checkout which has
+    // since disappeared is replaced by the live read (empty); the stale fields are stripped, not echoed.
+    #[test]
+    fn observe_worktrees_clears_stale_fields_when_the_checkout_disappeared() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().to_string_lossy().to_string();
+        drop(directory); // mkdtemp then rm: the checkout directory no longer exists.
+        let mut stream = SessionStatusStream::default();
+        let rows = stream.observe_worktrees(
+            &[json!({"sessionId": "s", "cwd": cwd.clone(), "worktree": cwd.clone(), "branch": "gone"})],
+            false,
+        );
+        assert_eq!(rows, vec![json!({"sessionId": "s", "cwd": cwd})]);
+    }
+
+    // senpi#8879 scenario 3 (forget half): a retained observation feeds snapshots, but forgetting the session
+    // detaches its slot so a later record carries no cached worktree/branch. The upstream concurrent
+    // out-of-order read race uses deferred mocked reader promises; the synchronous port has no injectable
+    // async reader seam, so that interleaving is not reproduced here (revision ordering is enforced by the
+    // monotonic revision guard in observe_worktrees).
+    #[test]
+    fn forget_drops_the_cached_worktree_observation() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git").join("HEAD"), "ref: refs/heads/feat/x\n").unwrap();
+        let cwd = root.to_string_lossy().to_string();
+
+        let mut stream = SessionStatusStream::default();
+        let observed =
+            stream.observe_worktrees(&[json!({"sessionId": "s", "cwd": cwd.clone()})], true);
+        assert_eq!(observed[0]["branch"], "feat/x");
+        assert!(observed[0]["worktree"].is_string());
+
+        let source = FixedSource {
+            id: "s".to_owned(),
+            cwd,
+        };
+        let delivery = Sent::default();
+        let subscribed = stream.subscribe(
+            &source,
+            &delivery,
+            "c",
+            parse_subscription(&json!({})).unwrap(),
+        );
+        assert_eq!(subscribed.snapshot[0]["branch"], "feat/x");
+
+        stream.forget("s");
+
+        let after = stream.subscribe(
+            &source,
+            &delivery,
+            "c2",
+            parse_subscription(&json!({})).unwrap(),
+        );
+        assert!(after.snapshot[0].get("worktree").is_none());
+        assert!(after.snapshot[0].get("branch").is_none());
+    }
+
+    #[test]
+    fn finish_observe_worktrees_ignores_stale_completion_after_cwd_change() {
+        let mut stream = SessionStatusStream::default();
+        let old_rows = vec![json!({"sessionId": "s", "cwd": "/old"})];
+        let new_rows = vec![json!({"sessionId": "s", "cwd": "/new"})];
+        let back_rows = vec![json!({"sessionId": "s", "cwd": "/old"})];
+
+        let plan_old = stream.begin_observe_worktrees(&old_rows, true);
+        let plan_new = stream.begin_observe_worktrees(&new_rows, true);
+
+        let old_locations = std::collections::BTreeMap::from([(
+            "/old".to_owned(),
+            crate::session_worktree::SessionWorktree {
+                worktree: Some("/old".to_owned()),
+                branch: Some("old-branch".to_owned()),
+            },
+        )]);
+        let new_locations = std::collections::BTreeMap::from([(
+            "/new".to_owned(),
+            crate::session_worktree::SessionWorktree {
+                worktree: Some("/new".to_owned()),
+                branch: Some("new-branch".to_owned()),
+            },
+        )]);
+
+        // Old cwd observation finishes out of order after the session moved to /new.
+        stream.finish_observe_worktrees(&old_rows, plan_old, &old_locations);
+        let delivery = Sent::default();
+        let new_source = FixedSource {
+            id: "s".to_owned(),
+            cwd: "/new".to_owned(),
+        };
+        let mid = stream.subscribe(
+            &new_source,
+            &delivery,
+            "c-mid",
+            parse_subscription(&json!({})).unwrap(),
+        );
+        assert!(mid.snapshot[0].get("worktree").is_none());
+        assert!(mid.snapshot[0].get("branch").is_none());
+
+        // Finishing /new populates the /new slot.
+        stream.finish_observe_worktrees(&new_rows, plan_new, &new_locations);
+        let settled = stream.subscribe(
+            &new_source,
+            &delivery,
+            "c-new",
+            parse_subscription(&json!({})).unwrap(),
+        );
+        assert_eq!(settled.snapshot[0]["worktree"], "/new");
+        assert_eq!(settled.snapshot[0]["branch"], "new-branch");
+
+        // A-B-A: moving back to /old while an earlier /old observation arrives late must not
+        // commit the stale observation over the newer plan.
+        let plan_old_early = stream.begin_observe_worktrees(&back_rows, true);
+        let _plan_mid = stream.begin_observe_worktrees(&new_rows, true);
+        let plan_old_latest = stream.begin_observe_worktrees(&back_rows, true);
+        let stale_old_locations = std::collections::BTreeMap::from([(
+            "/old".to_owned(),
+            crate::session_worktree::SessionWorktree {
+                worktree: Some("/old".to_owned()),
+                branch: Some("stale-branch".to_owned()),
+            },
+        )]);
+        stream.finish_observe_worktrees(&back_rows, plan_old_early, &stale_old_locations);
+        let old_source = FixedSource {
+            id: "s".to_owned(),
+            cwd: "/old".to_owned(),
+        };
+        let before_latest = stream.subscribe(
+            &old_source,
+            &delivery,
+            "c-aba-1",
+            parse_subscription(&json!({})).unwrap(),
+        );
+        assert!(before_latest.snapshot[0].get("branch").is_none());
+        stream.finish_observe_worktrees(&back_rows, plan_old_latest, &old_locations);
+        let after_latest = stream.subscribe(
+            &old_source,
+            &delivery,
+            "c-aba-2",
+            parse_subscription(&json!({})).unwrap(),
+        );
+        assert_eq!(after_latest.snapshot[0]["branch"], "old-branch");
     }
 }

@@ -5,12 +5,21 @@ use maho_config::allowed_providers::{
     allowed_providers, allowed_providers_refusal, is_provider_allowed,
 };
 use maho_model_select::{
-    DelegateChoice, DelegateInput, normalize_reasoning, resolve_delegate_model,
+    DelegateChoice, DelegateInput, normalize_reasoning, parse_variant, resolve_delegate_model,
 };
 use serde_json::Value;
 
 /// Thinking levels the child CLI accepts (`--thinking`).
-pub const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const THINKING_LEVELS: &[&str] = &[
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 
 /// What the caller asked for.
 #[derive(Clone, Debug, Default)]
@@ -96,9 +105,29 @@ pub fn resolve_without(
     dropped_models: &[String],
     with_parent: bool,
 ) -> Option<(String, Option<String>)> {
+    resolve_without_allowed(plan, dropped_providers, dropped_models, with_parent, None)
+}
+
+/// Like [`resolve_without`], additionally holding every candidate (and the parent fallback) to a
+/// live `task.allowedProviders` list when `allowed` is `Some` (omo #16403). Variant suffixes on
+/// configured rungs (e.g. `a/one:high`) are stripped when comparing against `dropped_models` so
+/// refusing the resolved base model advances past that rung.
+pub fn resolve_without_allowed(
+    plan: &FallbackPlan,
+    dropped_providers: &[String],
+    dropped_models: &[String],
+    with_parent: bool,
+    allowed: Option<&[String]>,
+) -> Option<(String, Option<String>)> {
+    let normalized_dropped: Vec<String> = dropped_models
+        .iter()
+        .map(|model| parse_variant(model).0)
+        .collect();
     let keep = |model: &String| {
-        provider_part(model).is_none_or(|p| !dropped_providers.iter().any(|d| d == p))
-            && !dropped_models.contains(model)
+        let base = parse_variant(model).0;
+        provider_part(&base).is_none_or(|p| !dropped_providers.iter().any(|d| d == p))
+            && !normalized_dropped.contains(&base)
+            && allowed.is_none_or(|list| is_provider_allowed(&base, Some(list)))
     };
     let mut models: Vec<String> = plan.models.iter().filter(|m| keep(m)).cloned().collect();
     let parent = plan.parent_model.clone().filter(|m| with_parent && keep(m));
@@ -352,11 +381,20 @@ fn choose_within(
             "parent".into()
         };
     }
-    // The agent's own level outranks the category's default and every entry's own level: the gate
+    // The agent's own level outranks the category's default and every entry's own level
+    // (including `:variant` suffixes on non-explicit category/agent rungs): the gate
     // reviewer runs at high (omo e08804d330 gate-reviewer `variant`).
     if agent.thinking_level.is_some() {
         reasoning.clone_from(&agent.thinking_level);
         rung_reasoning.clear();
+        if choice.source != "explicit" {
+            input.user_model = input.user_model.map(|model| parse_variant(&model).0);
+            input.user_fallbacks = input
+                .user_fallbacks
+                .into_iter()
+                .map(|model| parse_variant(&model).0)
+                .collect();
+        }
     }
     let rerouted = choice.source != "explicit" && input.user_model.is_some();
     if rerouted {
@@ -393,14 +431,27 @@ fn choose_within(
             choice.model = Some(resolved.model);
         }
         DelegateChoice::Deferred | DelegateChoice::None => {
-            choice.model = parent.map(str::to_owned);
-            if choice.model.is_none() && allowed.is_some() {
-                // Never fall back to an unlisted parent: the first remaining candidate runs.
-                choice.model = input.user_model.clone();
+            if let Some(parent) = parent {
+                choice.model = Some(parent.to_owned());
+                choice.thinking = thinking_of(reasoning.as_deref());
+                choice.source = "parent".into();
+                choice.fallback = None;
+            } else if allowed.is_some()
+                && let Some(model) = input.user_model.clone()
+            {
+                // Never fall back to an unlisted parent: the first remaining candidate runs,
+                // preserving its configured source, fallback plan, and rung reasoning.
+                let (base, variant) = parse_variant(&model);
+                choice.thinking = thinking_of(reasoning_in(&rung_reasoning, &base))
+                    .or(thinking_of(variant.as_deref()))
+                    .or(thinking_of(reasoning.as_deref()));
+                choice.model = Some(base);
+            } else {
+                choice.model = None;
+                choice.thinking = thinking_of(reasoning.as_deref());
+                choice.source = "parent".into();
+                choice.fallback = None;
             }
-            choice.thinking = thinking_of(reasoning.as_deref());
-            choice.source = "parent".into();
-            choice.fallback = None;
         }
     }
     Ok(choice)
@@ -782,5 +833,135 @@ mod tests {
         )
         .expect_err("an empty list allows none");
         assert!(error.contains("no provider"), "{error}");
+    }
+
+    #[test]
+    fn resolve_without_skips_dropped_model_even_when_rung_carries_variant() {
+        let plan = FallbackPlan {
+            models: vec!["a/one:high".into(), "b/two".into()],
+            parent_model: None,
+            available: vec!["a/one".into(), "b/two".into()],
+            reasoning: None,
+            rung_reasoning: Vec::new(),
+        };
+        assert_eq!(
+            resolve_without(&plan, &[], &["a/one".into()], false),
+            Some(("b/two".into(), None))
+        );
+    }
+
+    #[test]
+    fn resolve_without_allowed_skips_unlisted_providers_and_unlisted_parent() {
+        let plan = FallbackPlan {
+            models: vec!["a/one".into(), "b/two".into(), "c/three".into()],
+            parent_model: Some("p/main".into()),
+            available: vec![
+                "a/one".into(),
+                "b/two".into(),
+                "c/three".into(),
+                "p/main".into(),
+            ],
+            reasoning: None,
+            rung_reasoning: Vec::new(),
+        };
+        assert_eq!(
+            resolve_without_allowed(&plan, &["a".into()], &[], true, Some(&["c".into()])),
+            Some(("c/three".into(), None))
+        );
+        assert_eq!(
+            resolve_without_allowed(
+                &plan,
+                &["a".into(), "c".into()],
+                &[],
+                true,
+                Some(&["c".into()]),
+            ),
+            None,
+            "unlisted parent must not be chosen as fallback"
+        );
+    }
+
+    #[test]
+    fn deferred_allowed_candidate_keeps_source_fallback_and_rung_reasoning() {
+        let view = json!({
+            "categories": {
+                "c": {
+                    "models": [
+                        {"model": "y/b", "reasoning": "high"},
+                        "z/c"
+                    ]
+                }
+            },
+            "task": {"allowedProviders": ["y", "z"]}
+        });
+        // Cache is non-empty but contains neither listed candidate -> Deferred branch.
+        let available = vec!["x/a".to_owned()];
+        let choice = choose_model(
+            &task_agent(),
+            &category_request(),
+            &by_category(&view, &available, Some("p/main")),
+        )
+        .expect("choice");
+        assert_eq!(choice.model.as_deref(), Some("y/b"));
+        assert_eq!(choice.source, "category:c");
+        assert_eq!(choice.thinking.as_deref(), Some("high"));
+        assert!(
+            choice.fallback.is_some(),
+            "fallback plan should be preserved for the remaining listed candidate"
+        );
+    }
+
+    #[test]
+    fn agent_thinking_level_outranks_category_variant_suffix_on_initial_and_fallback_but_not_explicit()
+     {
+        let mut agent = task_agent();
+        agent.thinking_level = Some("high".into());
+        let view = json!({
+            "categories": {
+                "c": {"models": ["a/one:low", "b/two:minimal"]}
+            }
+        });
+        let available = vec!["a/one".to_owned(), "b/two".to_owned()];
+        let choice = choose_model(
+            &agent,
+            &ModelRequest {
+                category: Some("c"),
+                ..ModelRequest::default()
+            },
+            &ModelContext {
+                view: Some(&view),
+                available: &available,
+                parent_model: Some("p/main"),
+            },
+        )
+        .expect("category choice");
+        assert_eq!(choice.model.as_deref(), Some("a/one"));
+        assert_eq!(choice.thinking.as_deref(), Some("high"));
+        let plan = choice.fallback.as_ref().expect("fallback plan");
+        assert_eq!(
+            resolve_without(plan, &["a".into()], &[], false),
+            Some(("b/two".into(), Some("high".into()))),
+            "fallback reroute must keep the agent's thinking level over a rung's :variant suffix"
+        );
+
+        let explicit = choose_model(
+            &agent,
+            &ModelRequest {
+                explicit_model: Some("a/one:low"),
+                ..ModelRequest::default()
+            },
+            &ModelContext {
+                view: Some(&view),
+                available: &available,
+                parent_model: Some("p/main"),
+            },
+        )
+        .expect("explicit choice");
+        assert_eq!(explicit.model.as_deref(), Some("a/one"));
+        assert_eq!(
+            explicit.thinking.as_deref(),
+            Some("low"),
+            "an explicit model's :variant suffix stays honored"
+        );
     }
 }

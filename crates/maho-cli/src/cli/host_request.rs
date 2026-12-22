@@ -15,7 +15,10 @@ use maho_rpc::host_daemon_state::HostDaemonSettings;
 use maho_rpc::host_decision::{
     HOST_PROTOCOL_VERSION, HostDecisionClient, HostDecisionPolicy, REQUIRED_HOST_CAPABILITIES,
 };
-use maho_rpc::host_ensure::{HostStartOptions, ensure_supervisor_args, host_child_argv, host_env};
+use maho_rpc::host_ensure::{
+    HostStartOptions, ensure_supervisor_args, host_child_argv, host_env,
+    host_runs_without_extensions,
+};
 use maho_rpc::host_handoff::HandoffOptions;
 use maho_rpc::host_launch::{PINNED_HOST_CLIENT_CAPABILITIES, default_host_launch};
 use maho_rpc::host_launch_spec::{
@@ -152,6 +155,9 @@ fn ensure_request(
             .collect(),
         identity: build,
         launch_profile: launch_profile.clone(),
+        // senpi#8586: a launch spec with `core.no_extensions` runs its host without extension discovery, so a
+        // discovering host on this socket is refused `profile_isolation_unmet` instead of attached to.
+        requires_no_extensions: host_runs_without_extensions(&spec.host_args),
         started_by_us: false,
         platform: platform().into(),
     };

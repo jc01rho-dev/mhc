@@ -197,7 +197,9 @@ impl IsolationRuntime for CoreIsolationRuntime {
         // createIsolationRuntime's `sweepRoots: [join(homeDir, ".omo", "wt")]`. A cross-device
         // sandbox lives at a volume root's `.omo-wt/<segment>`; those roots come from a record's
         // base_dir via sweep_roots_for, never from this fixed root.
-        vec![self.home_dir.join(".omo").join("wt")]
+        vec![
+            omo_home_from_env(&self.home_dir, std::env::var("OMO_HOME").ok().as_deref()).join("wt"),
+        ]
     }
 }
 
@@ -212,4 +214,23 @@ fn os_home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map_or_else(PathBuf::new, PathBuf::from)
+}
+
+fn omo_home_from_env(home: &std::path::Path, configured: Option<&str>) -> std::path::PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return home.join(".omo");
+    };
+    let absolute = std::path::absolute(std::path::Path::new(raw))
+        .unwrap_or_else(|_| std::path::PathBuf::from(raw));
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }

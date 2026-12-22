@@ -637,7 +637,7 @@ impl HostCore {
         let (rows, busy_lock) = match &self.workers {
             Some(workers) => (workers.list_sessions(true), false),
             None => match self.registry.try_lock() {
-                Ok(registry) => (registry.list_sessions(true), false),
+                Ok(mut registry) => (registry.list_sessions(true), false),
                 Err(_) => (Vec::new(), true),
             },
         };
@@ -1236,6 +1236,7 @@ impl HostCore {
             crate::rpc_types::QUEUED_MESSAGE_REVISION_CAPABILITY,
             crate::rpc_types::USER_ACTIVITY_CAPABILITY,
             crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
+            crate::rpc_types::SESSION_MODEL_APPLY_CAPABILITY,
             SESSION_HELD_CAPABILITY,
             // `admit_external_message { deliverAs: "notice" }`: a delivery that never starts or adds a turn (senpi#7964).
             DELIVERY_NOTICE_CAPABILITY,
@@ -1436,9 +1437,97 @@ impl HostCore {
         hub.stream
             .publish(&hub.source, &*fanout, session_id, cause, by, context_only);
     }
+    /// Resolves worktree metadata for an opened session off-thread (without holding fanout/status locks)
+    /// before `publish_status(..., "open", ...)` runs (senpi#8879).
+    async fn prepare_open_worktree(&self, session_id: &str) {
+        let planned = {
+            let fanout = self
+                .fanout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut hub = fanout
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let hub = &mut *hub;
+            hub.stream.plan_prepare_open(&hub.source, session_id)
+        };
+        if let Some((rows, plan)) = planned {
+            let locations = crate::session_worktree::session_worktrees(&plan.cwds).await;
+            let fanout = self
+                .fanout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut hub = fanout
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = hub.stream.finish_observe_worktrees(&rows, plan, &locations);
+        }
+    }
+    /// Attachments held by the asking connection (or another connection of its declared client).
+    fn own_attachments(&self, connection: Option<&str>, session_id: &str) -> u64 {
+        let Some(connection) = connection else {
+            return 0;
+        };
+        let client_ids = self
+            .client_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let fanout = self
+            .fanout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        u64::try_from(
+            fanout
+                .targets
+                .attached_connections(session_id)
+                .iter()
+                .filter(|id| is_own_client_connection(&client_ids, Some(connection), id))
+                .count(),
+        )
+        .unwrap_or(u64::MAX)
+    }
     /// `subscribe_sessions` (senpi `answerSubscribeSessions` + the router's two-hop activation): the answer carrying
     /// the `seq 0` snapshot is on the connection's FIFO before the subscription goes live.
-    fn subscribe_sessions(&self, connection: Option<&str>, request: &serde_json::Value) {
+    async fn subscribe_sessions(&self, connection: Option<&str>, request: &serde_json::Value) {
+        if let Some(conn) = connection
+            && let Ok(options) = crate::session_status_subscriptions::parse_subscription(request)
+        {
+            let planned = {
+                let fanout = self
+                    .fanout
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let status = std::sync::Arc::clone(&fanout.status);
+                let mut guard = status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let hub = &mut *guard;
+                if hub.stream.connection_size(conn)
+                    >= crate::session_status_stream::MAX_SUBSCRIPTIONS_PER_CONNECTION
+                {
+                    None
+                } else {
+                    hub.stream.plan_prepare_snapshot(&hub.source, &options)
+                }
+            };
+            if let Some((rows, plan)) = planned {
+                let locations = crate::session_worktree::session_worktrees(&plan.cwds).await;
+                let fanout = self
+                    .fanout
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let status = std::sync::Arc::clone(&fanout.status);
+                let mut guard = status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = guard
+                    .stream
+                    .finish_observe_worktrees(&rows, plan, &locations);
+            }
+        }
         let fanout = self
             .fanout
             .lock()
@@ -1448,7 +1537,7 @@ impl HostCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let hub = &mut *guard;
-        let answered = crate::session_status_commands::answer_subscribe_sessions(
+        let answered = crate::session_status_commands::answer_subscribe_sessions_prepared(
             request,
             connection,
             &mut hub.stream,
@@ -2322,11 +2411,35 @@ impl HostCore {
         // is advertised (`move_session` capability) and implemented in `session_move_commands`, and is not an
         // `RpcCommand` variant, so it is answered here before the typed parse that would call it unknown.
         if value["type"] == "move_session" {
+            let release = HostReleasePort {
+                core: self.as_ref(),
+                connection,
+            };
             let hosted = self
                 .list_rows(true)
                 .await
                 .iter()
-                .filter_map(|row| row["sessionPath"].as_str().map(str::to_owned))
+                .filter_map(|row| {
+                    let path = row["sessionPath"].as_str()?.to_owned();
+                    let session_id = row["sessionId"].as_str()?.to_owned();
+                    let attachments = row["attachments"].as_i64().unwrap_or(0).max(0) as u64;
+                    // Count the caller's own fanout attachments directly so unattributed/Opening holds
+                    // always land in `other_count` and never look safe for self-release.
+                    let self_count = self.own_attachments(connection, &session_id);
+                    // `SessionReleasePort::other_attachments` is a trait method; the trait is not imported at this
+                    // scope, so name it fully qualified (same form as the `HostUnloadPort` forwarding impl).
+                    let other = crate::session_release::SessionReleasePort::other_attachments(
+                        &release,
+                        &session_id,
+                    );
+                    let other_count = other.max(attachments.saturating_sub(self_count));
+                    Some(crate::session_move_commands::HostedOpenSession {
+                        path,
+                        session_id,
+                        self_count,
+                        other_count,
+                    })
+                })
                 .collect::<Vec<_>>();
             let agent_dir = std::path::absolute(&self.options.agent_dir)
                 .unwrap_or_else(|_| self.options.agent_dir.clone());
@@ -2635,6 +2748,16 @@ impl HostCore {
                     .into();
                 data["capabilities"] = serde_json::json!(self.advertised_capabilities());
                 data["mode"] = "multi".into();
+                // A successor taking over inherited sessions says so with `true` alone; settled replies leave the
+                // field out (senpi 45b39cb9e5, ef5aed6b07).
+                if self
+                    .inherited_handover
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some()
+                {
+                    data["restoring"] = true.into();
+                }
                 // The asking connection's own id, the value `raisedBy` and effect receipts name it by (senpi#7307);
                 // a caller without a connection (stdio) gets none.
                 if let Some(connection) = connection {
@@ -2887,6 +3010,35 @@ impl HostCore {
                     })
                 };
                 sessions.extend(dormant);
+                // senpi#8879: include checkout roots and branches in the listed rows (off-thread, never under lock).
+                let worktree_plan = {
+                    let fanout = self
+                        .fanout
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut hub = fanout
+                        .status
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    hub.stream.begin_observe_worktrees(&sessions, false)
+                };
+                let worktree_locations =
+                    crate::session_worktree::session_worktrees(&worktree_plan.cwds).await;
+                sessions = {
+                    let fanout = self
+                        .fanout
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut hub = fanout
+                        .status
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    hub.stream.finish_observe_worktrees(
+                        &sessions,
+                        worktree_plan,
+                        &worktree_locations,
+                    )
+                };
                 // senpi#8657: one snapshot for the whole listing; a heap walk per row would block every session on
                 // the host loop and could report two sizes for the same heap in one reply.
                 let memory =
@@ -3229,7 +3381,7 @@ impl HostCore {
                 self.respond_value(connection, &session_id, response);
             }
             crate::rpc_types::RpcCommandBody::SubscribeSessions => {
-                self.subscribe_sessions(connection, &value);
+                self.subscribe_sessions(connection, &value).await;
             }
             crate::rpc_types::RpcCommandBody::UnsubscribeSessions => {
                 self.unsubscribe_sessions(connection, &value);
@@ -3680,7 +3832,9 @@ impl HostCore {
                         // senpi `createEntrySwitchSession` -> `syncRuntimeMetadata`: a replacement in place moves
                         // the entry's file, durable id and path claim with it.
                         if replaces_session(&value) {
-                            self.registry.lock().await.sync_runtime_metadata();
+                            self.registry.lock().await.sync_runtime_metadata(
+                                crate::session_registry_claims::SessionFileKeyResolution::Fresh,
+                            );
                         }
                     }
                     None => self.error(
@@ -4222,6 +4376,7 @@ impl HostCore {
             }
             _ => None,
         };
+        let admitted_session_id = retirement.as_ref().and_then(|admission| admission.id());
         let opened_path = profile.session_path.clone();
         let mut opened = self
             .open_admitted(
@@ -4231,6 +4386,7 @@ impl HostCore {
                 overlay,
                 attach_only,
                 reserved_handle,
+                admitted_session_id.clone(),
             )
             .await;
         // senpi `open`: the bound handle served exactly this one open (senpi `openUnderDormantHandle`'s finally),
@@ -4694,6 +4850,10 @@ impl HostCore {
                     body: crate::rpc_types::RpcCommandBody::SetModel {
                         provider: prov.to_owned(),
                         model_id: mid.to_owned(),
+                        scope: None,
+                        effect_id: None,
+                        settings_revision: None,
+                        expected_durable_session_id: None,
                     },
                 };
                 if let Some(resp) =
@@ -4759,6 +4919,8 @@ impl HostCore {
             self.attach_connection(connection, &handle)
                 .await
                 .map_err(|error| OpenRefusal::plain(error.to_string()))?;
+            self.sync_status(&handle).await;
+            self.prepare_open_worktree(&handle).await;
             self.publish_status(&handle, "open", "client", false).await;
             success = true;
             Ok(serde_json::json!({
@@ -4801,7 +4963,7 @@ impl HostCore {
                 })
                 .flatten();
         }
-        let registry = self.registry.lock().await;
+        let mut registry = self.registry.lock().await;
         let rows = registry.list_sessions(true);
         let row = rows.iter().find(|row| {
             row["durableSessionId"].as_str() == Some(parent_session_id)
@@ -4813,6 +4975,7 @@ impl HostCore {
             .then(|| entry.profile.session_env.clone())
             .flatten()
     }
+    #[allow(clippy::too_many_arguments)]
     async fn open_admitted(
         &self,
         connection: Option<&str>,
@@ -4821,10 +4984,19 @@ impl HostCore {
         overlay: Option<&serde_json::Value>,
         attach_only: bool,
         reserved_handle: Option<String>,
+        admitted_session_id: Option<String>,
     ) -> Result<serde_json::Value, OpenRefusal> {
         if let Some(workers) = self.workers.clone() {
             return self
-                .open_worker_session(&workers, connection, profile, retain, overlay, attach_only)
+                .open_worker_session(
+                    &workers,
+                    connection,
+                    profile,
+                    retain,
+                    overlay,
+                    attach_only,
+                    admitted_session_id,
+                )
                 .await;
         }
         let designated_answerer = profile.designated_answerer;
@@ -4842,6 +5014,7 @@ impl HostCore {
                     crate::connection_handler::now_ms(),
                     attach_only,
                     reserved_handle.take(),
+                    admitted_session_id.clone(),
                 )
             };
             match admitted {
@@ -5002,6 +5175,8 @@ impl HostCore {
                     self.answerers.discard_minted(&handle);
                     return Err(OpenRefusal::plain(error.to_string()));
                 }
+                self.sync_status(&handle).await;
+                self.prepare_open_worktree(&handle).await;
                 self.publish_status(&handle, "open", "client", false).await;
                 let mut reply = serde_json::json!({"sessionId":handle,"state":state});
                 self.extend_answerer_reply(&mut reply, &handle, connection, None);
@@ -5252,6 +5427,7 @@ impl HostCore {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
     async fn open_worker_session(
         &self,
         workers: &std::sync::Arc<crate::worker_session_registry::WorkerSessionRegistry>,
@@ -5260,6 +5436,7 @@ impl HostCore {
         retain: bool,
         overlay: Option<&serde_json::Value>,
         attach_only: bool,
+        admitted_session_id: Option<String>,
     ) -> Result<serde_json::Value, OpenRefusal> {
         let requested = profile.clone();
         let designated_answerer = profile.designated_answerer;
@@ -5269,6 +5446,7 @@ impl HostCore {
                 retain,
                 crate::connection_handler::now_ms(),
                 attach_only,
+                admitted_session_id,
                 |handle| self.worker_routes(workers, handle),
             )
             .await;
@@ -5438,6 +5616,10 @@ impl HostCore {
             data["attached"] = true.into();
         }
         self.extend_answerer_reply(&mut data, &handle, connection, None);
+        if !attached {
+            self.sync_status(&handle).await;
+            self.prepare_open_worktree(&handle).await;
+        }
         self.publish_status(
             &handle,
             if attached { "attach" } else { "open" },
@@ -5678,7 +5860,7 @@ impl HostCore {
         connection: Option<&str>,
         session_id: &str,
     ) -> Result<(), maho_core::structured_session_lane::StructuredLaneUnavailableError> {
-        let (runtime, kind, lane, scope) = {
+        let (runtime, kind, lane, scope, memory_only) = {
             let registry = self.registry.lock().await;
             match registry.get(session_id) {
                 Some(entry) => (
@@ -5686,6 +5868,7 @@ impl HostCore {
                     entry.identity.kind,
                     entry.acceptance.clone(),
                     entry.scope.clone(),
+                    entry.profile.memory_only,
                 ),
                 None => return Ok(()),
             }
@@ -5831,8 +6014,13 @@ impl HostCore {
                 sink,
                 capabilities,
                 Some(std::sync::Arc::clone(&self.connection_roles)),
-                crate::host_session_control::profile_host_socket(&runtime)
-                    .or_else(|| self.public_socket.get().cloned()),
+                // A memory-only session never acquires a control inbox, even on a socket host (senpi 655206c938).
+                if memory_only {
+                    None
+                } else {
+                    crate::host_session_control::profile_host_socket(&runtime)
+                        .or_else(|| self.public_socket.get().cloned())
+                },
             )
             .await
             .with_answerers(std::sync::Arc::clone(&self.answerers), {
@@ -6289,7 +6477,7 @@ impl HostCore {
                     let(mut sessions,size)=if let Some(workers)=&self.workers{
                         let sessions=workers.list_sessions(true).iter().filter_map(|row|{let id=row["sessionId"].as_str()?;workers.with_entry(id,|entry|crate::session_command_router::IdleSession{session_id:id.to_owned(),open:entry.close.state==crate::session_registry::RpcSessionState::Open,busy:entry.worker.busy(),last_command_at:entry.last_command_at})}).collect::<Vec<_>>();
                         (sessions,workers.size())
-                    }else{let registry=self.registry.lock().await;
+                    }else{let mut registry=self.registry.lock().await;
                         let sessions=registry.list_sessions(true).iter().filter_map(|row|{let id=row["sessionId"].as_str()?;let entry=registry.get(id)?;Some(crate::session_command_router::IdleSession{session_id:id.to_owned(),open:entry.close.state==crate::session_registry::RpcSessionState::Open,busy:entry.runtime.as_ref().is_some_and(|runtime|runtime.session().is_session_busy()),last_command_at:entry.last_command_at})}).collect::<Vec<_>>();
                         (sessions,registry.size())};
                     let sweep=idle.sweep(now,&mut sessions,size,can_exit());
@@ -6557,7 +6745,7 @@ impl HostCore {
             ));
             return None;
         }
-        let registry = self.registry.lock().await;
+        let mut registry = self.registry.lock().await;
         registry
             .list_sessions(true)
             .iter()
@@ -8398,6 +8586,139 @@ mod handoff_tests {
         assert_eq!(named(&core, "c1").as_deref(), Some("app"));
         assert_eq!(others(&core, "c1", "s1"), (1, 1));
     }
+
+    // senpi#8900 (f53c692dc0) second holders case through the real host wiring. conn-a opens and holds the hosted
+    // session; conn-b is a different connection that never attached and asks to export it. The refusal counts
+    // conn-b's own attachments as `self: 0` and conn-a's hold as `other: 1`, and names the hosted session id
+    // (95b9b33831). The hold is seeded with the real registry admission (one non-speculative attachment, path
+    // reserved) and the real fanout attach; the move_session message then runs list_rows -> other_attachments ->
+    // HostedOpenSession -> move_session and is answered on conn-b's own lines.
+    #[tokio::test]
+    async fn another_connections_hold_counts_as_other_in_the_move_session_open_here_refusal() {
+        let temp = tempfile::tempdir().unwrap();
+        // Admission and the export arm both canonicalize the session path, so the held file must really exist.
+        let session_file = temp.path().join("held-session.jsonl");
+        std::fs::write(
+            &session_file,
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "session", "id": "held-sid", "cwd": temp.path().to_string_lossy()})
+            ),
+        )
+        .unwrap();
+        let session_path = std::fs::canonicalize(&session_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let core = idle_core_in(temp.path().to_owned());
+        // conn-a opens/holds the session; conn-b is the asking connection and never attaches.
+        let _lines_a = connect(&core, "conn-a");
+        let mut lines_b = connect(&core, "conn-b");
+
+        let handle = {
+            let mut registry = core.registry.lock().await;
+            let mut profile = crate::session_registry::RpcSessionLaunchProfile::default();
+            profile.runtime.cwd = temp.path().to_string_lossy().into_owned();
+            profile.session_path = Some(session_path.clone());
+            let admission = registry
+                .admit_open(profile, true, 0.)
+                .expect("admit_open creates a hosted row");
+            let crate::session_registry::OpenAdmission::Create(handle) = admission else {
+                panic!(
+                    "admit_open attached to an in-flight or existing row instead of creating one"
+                );
+            };
+            handle
+        };
+        // conn-a's fanout attachment is what `other_attachments` counts. Admission already recorded the row's single
+        // registry attachment, so the low-level fanout attach keeps fanout and the attachment total consistent rather
+        // than incrementing the registry count a second time.
+        attach(&core, "conn-a", handle.as_str());
+
+        let command = serde_json::json!({
+            "type": "move_session",
+            "id": "mv-other-hold",
+            "op": "export",
+            "sessionPath": session_path,
+            "moveId": "m-1",
+            "target": "device-b",
+        });
+        core.handle(Some("conn-b"), &command.to_string())
+            .await
+            .expect("move_session is handled");
+
+        let line = line_containing(&mut lines_b, "session_open_here").await;
+        let response: serde_json::Value =
+            serde_json::from_str(&line).expect("the move_session answer is JSON");
+
+        assert_eq!(response["id"], "mv-other-hold");
+        assert_eq!(response["command"], "move_session");
+        assert_eq!(response["success"], false);
+        assert_eq!(response["error"], "session_open_here");
+        assert_eq!(response["errorData"]["holders"]["self"], 0);
+        assert_eq!(response["errorData"]["holders"]["other"], 1);
+        assert_eq!(response["errorData"]["sessionId"], handle.as_str());
+    }
+
+    // An in-flight Opening session has attachments=1 in the registry before any fanout attach lands;
+    // another connection asking to export it must see self=0, other=1 rather than claiming ownership.
+    #[tokio::test]
+    async fn an_opening_session_without_fanout_attach_counts_as_other_in_move_session_export() {
+        let temp = tempfile::tempdir().unwrap();
+        let session_file = temp.path().join("opening-session.jsonl");
+        std::fs::write(
+            &session_file,
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "session", "id": "opening-sid", "cwd": temp.path().to_string_lossy()})
+            ),
+        )
+        .unwrap();
+        let session_path = std::fs::canonicalize(&session_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let core = idle_core_in(temp.path().to_owned());
+        let mut lines_b = connect(&core, "conn-b");
+
+        let handle = {
+            let mut registry = core.registry.lock().await;
+            let mut profile = crate::session_registry::RpcSessionLaunchProfile::default();
+            profile.runtime.cwd = temp.path().to_string_lossy().into_owned();
+            profile.session_path = Some(session_path.clone());
+            let crate::session_registry::OpenAdmission::Create(handle) = registry
+                .admit_open(profile, true, 0.)
+                .expect("admit_open creates an Opening row")
+            else {
+                panic!("expected Opening row");
+            };
+            handle
+        };
+
+        let command = serde_json::json!({
+            "type": "move_session",
+            "id": "mv-opening-hold",
+            "op": "export",
+            "sessionPath": session_path,
+            "moveId": "m-open",
+            "target": "device-b",
+        });
+        core.handle(Some("conn-b"), &command.to_string())
+            .await
+            .expect("move_session is handled");
+
+        let line = line_containing(&mut lines_b, "session_open_here").await;
+        let response: serde_json::Value =
+            serde_json::from_str(&line).expect("the move_session answer is JSON");
+        assert_eq!(response["success"], false);
+        assert_eq!(response["error"], "session_open_here");
+        assert_eq!(response["errorData"]["holders"]["self"], 0);
+        assert_eq!(response["errorData"]["holders"]["other"], 1);
+        assert_eq!(response["errorData"]["sessionId"], handle.as_str());
+    }
+
     #[tokio::test]
     async fn a_declaration_the_host_refused_names_no_client() {
         let core = idle_core();
@@ -9429,6 +9750,213 @@ mod handoff_tests {
         assert_eq!(data["durableSessionId"], data["state"]["sessionId"]);
         assert_ne!(data["durableSessionId"], data["sessionId"]);
     }
+
+    // senpi#8879 (port of test/suite/regressions/8879-worktree-rows.test.ts scenario 1): list_sessions rows,
+    // subscribe snapshots and the first open status event carry the linked worktree root and branch; a branch
+    // change is re-read on the next snapshot/listing, a detached HEAD reports the root with no branch, and
+    // removing the checkout marker drops both fields. The fork's faux runtime pins the session cwd to the host
+    // temp dir, so the upstream nested `root/src` open is represented by a root checkout here; nested checkout
+    // traversal is covered by the `resolves_shared_checkout_and_nested` unit test.
+    #[tokio::test]
+    async fn list_and_status_rows_carry_the_linked_worktree_root_and_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let root_str = root.to_string_lossy().to_string();
+
+        // A linked-worktree checkout: `.git` is a file pointing at the admin dir that holds HEAD.
+        let admin = root.join("worktrees").join("linked");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(root.join(".git"), "gitdir: worktrees/linked\n").unwrap();
+        let head = admin.join("HEAD");
+        std::fs::write(&head, "ref: refs/heads/feat/x\n").unwrap();
+        let canonical_root =
+            maho_core::paths::strip_verbatim_prefix(std::fs::canonicalize(&root).unwrap())
+                .to_string_lossy()
+                .to_string();
+
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut observer = peer(&core, "observer");
+        let mut owner = peer(&core, "owner");
+
+        // The observer subscribes before the owner opens, so the first pushed status is the open delta.
+        core.handle(
+            Some("observer"),
+            &serde_json::json!({"id": "sub1", "type": "subscribe_sessions"}).to_string(),
+        )
+        .await
+        .unwrap();
+        let first_sub = reply_to(&mut observer, "sub1").await;
+        assert_eq!(first_sub["success"], true, "initial subscribe: {first_sub}");
+        let subscription_id = first_sub["data"]["subscriptionId"]
+            .as_str()
+            .expect("a subscriptionId")
+            .to_owned();
+
+        // The owner opens a session at the checkout root.
+        core.handle(
+            Some("owner"),
+            &serde_json::json!({"id": "o", "type": "open_session", "cwd": root_str}).to_string(),
+        )
+        .await
+        .unwrap();
+        let opened = reply_to(&mut owner, "o").await;
+        assert_eq!(opened["success"], true, "open reply: {opened}");
+        let session_id = opened["data"]["sessionId"]
+            .as_str()
+            .expect("an opened sessionId")
+            .to_owned();
+
+        // The first open status event carrying the observed worktree and branch.
+        let event = wait_for_open_worktree(
+            &mut observer,
+            &subscription_id,
+            &session_id,
+            &canonical_root,
+            "feat/x",
+        )
+        .await;
+        assert_eq!(event["worktree"], canonical_root);
+        assert_eq!(event["branch"], "feat/x");
+
+        // list_sessions rows carry the same location.
+        core.handle(
+            Some("observer"),
+            &serde_json::json!({"id": "list1", "type": "list_sessions"}).to_string(),
+        )
+        .await
+        .unwrap();
+        let list1 = reply_to(&mut observer, "list1").await;
+        let row1 = find_session_row(&list1, &session_id);
+        assert_eq!(row1["worktree"], canonical_root);
+        assert_eq!(row1["branch"], "feat/x");
+
+        // A fresh subscribe snapshot carries it too.
+        let snap2 = request_snapshot(&core, "observer", &mut observer, "sub2").await;
+        let snap_row2 = snap2
+            .as_array()
+            .expect("snapshot is an array")
+            .iter()
+            .find(|r| r["sessionId"] == session_id)
+            .expect("a snapshot row for the opened session");
+        assert_eq!(snap_row2["worktree"], canonical_root);
+        assert_eq!(snap_row2["branch"], "feat/x");
+
+        // A branch change is re-read on the next snapshot and listing.
+        std::fs::write(&head, "ref: refs/heads/next\n").unwrap();
+        let snap3 = request_snapshot(&core, "observer", &mut observer, "sub3").await;
+        let snap_row3 = snap3
+            .as_array()
+            .expect("snapshot is an array")
+            .iter()
+            .find(|r| r["sessionId"] == session_id)
+            .expect("a snapshot row");
+        assert_eq!(snap_row3["branch"], "next");
+        core.handle(
+            Some("observer"),
+            &serde_json::json!({"id": "list2", "type": "list_sessions"}).to_string(),
+        )
+        .await
+        .unwrap();
+        let list2 = reply_to(&mut observer, "list2").await;
+        let row2 = find_session_row(&list2, &session_id);
+        assert_eq!(row2["branch"], "next");
+
+        // A detached HEAD reports the worktree root but no branch.
+        std::fs::write(&head, format!("{}\n", "a".repeat(40))).unwrap();
+        core.handle(
+            Some("observer"),
+            &serde_json::json!({"id": "list3", "type": "list_sessions"}).to_string(),
+        )
+        .await
+        .unwrap();
+        let list3 = reply_to(&mut observer, "list3").await;
+        let row3 = find_session_row(&list3, &session_id);
+        assert_eq!(row3["worktree"], canonical_root);
+        assert!(row3.get("branch").is_none(), "detached list row: {row3}");
+        let snap4 = request_snapshot(&core, "observer", &mut observer, "sub4").await;
+        let snap_row4 = snap4
+            .as_array()
+            .expect("snapshot is an array")
+            .iter()
+            .find(|r| r["sessionId"] == session_id)
+            .expect("a snapshot row");
+        assert_eq!(snap_row4["worktree"], canonical_root);
+        assert!(
+            snap_row4.get("branch").is_none(),
+            "detached snapshot row: {snap_row4}"
+        );
+
+        // Removing the checkout marker drops the worktree fields from the next listing.
+        std::fs::remove_file(root.join(".git")).unwrap();
+        core.handle(
+            Some("observer"),
+            &serde_json::json!({"id": "list4", "type": "list_sessions"}).to_string(),
+        )
+        .await
+        .unwrap();
+        let list4 = reply_to(&mut observer, "list4").await;
+        let row4 = find_session_row(&list4, &session_id);
+        assert!(
+            row4.get("worktree").is_none(),
+            "removed checkout row: {row4}"
+        );
+        assert!(row4.get("branch").is_none());
+    }
+
+    async fn wait_for_open_worktree(
+        reader: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+        subscription_id: &str,
+        session_id: &str,
+        worktree: &str,
+        branch: &str,
+    ) -> serde_json::Value {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let record = tokio::time::timeout_at(deadline, next(reader))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("no session_status for {session_id} with worktree {worktree} and branch {branch}")
+                });
+            if record["type"] == "session_status"
+                && record["subscriptionId"] == subscription_id
+                && record["sessionId"] == session_id
+                && record["worktree"] == worktree
+                && record["branch"] == branch
+            {
+                return record;
+            }
+        }
+    }
+
+    fn find_session_row<'a>(
+        listed: &'a serde_json::Value,
+        session_id: &str,
+    ) -> &'a serde_json::Value {
+        listed["data"]["sessions"]
+            .as_array()
+            .expect("list_sessions data.sessions is an array")
+            .iter()
+            .find(|row| row["sessionId"] == session_id)
+            .expect("a listed row for the opened session")
+    }
+
+    async fn request_snapshot(
+        core: &std::sync::Arc<HostCore>,
+        connection: &str,
+        reader: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+        id: &str,
+    ) -> serde_json::Value {
+        core.handle(
+            Some(connection),
+            &serde_json::json!({"id": id, "type": "subscribe_sessions"}).to_string(),
+        )
+        .await
+        .unwrap();
+        let answer = reply_to(reader, id).await;
+        assert_eq!(answer["success"], true, "subscribe {id} failed: {answer}");
+        answer["data"]["snapshot"].clone()
+    }
+
     // Review LOW 6: a claim naming a persona never takes a speculative park; a claim without one does.
     #[tokio::test]
     async fn a_claim_naming_a_persona_misses_a_parked_session() {
@@ -9858,6 +10386,80 @@ mod handoff_tests {
             crate::session_persistence::RPC_ERROR_SESSION_NOT_PERSISTED,
             "{answer}"
         );
+    }
+    // senpi 655206c938: a memory-only session declines a control endpoint `unsupported_mode` even on a socket host and
+    // creates no inbox, while a persistent session on the same host registers one.
+    #[tokio::test]
+    async fn a_memory_only_session_declines_a_control_endpoint_on_a_socket_host() {
+        use maho_core::extensions::session_control_types::{
+            ControlEndpointUnsupported, RegisterControlEndpointOptions, SessionControlActions as _,
+            SessionControlRegistration,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let _ = core
+            .public_socket
+            .set(temp.path().join("host.sock").to_string_lossy().into_owned());
+        let mut client = peer(&core, "c");
+        let persisted = open_at(&core, &mut client, temp.path(), "persisted").await;
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"m","type":"open_session","cwd":temp.path().to_string_lossy(),"persistence":"none"})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let memory_only = reply_to(&mut client, "m").await["data"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let inboxes = temp.path().join("inboxes");
+        let mut registered = Vec::new();
+        for handle in [&memory_only, &persisted] {
+            let session = runtime_of(&core, handle).await.session().clone();
+            // A first extension generation (`pi.session`) comes with an extension runner, as the sdk binds one.
+            let ui = std::sync::Arc::new(crate::connection_handler::RpcExtensionUi::new(
+                std::sync::Arc::new(|_| {}),
+                Default::default(),
+                Default::default(),
+                Vec::new(),
+            ));
+            let runner = maho_ext_host::ExtensionRunner::new(
+                Vec::new(),
+                Default::default(),
+                Default::default(),
+                session.extension_context(ui),
+            );
+            session.set_extension_runner(runner).await;
+            let registration = session
+                .session_control()
+                .expect("the session's first extension generation")
+                .register_control_endpoint(RegisterControlEndpointOptions {
+                    inbox_dir: inboxes.join(handle).to_string_lossy().into_owned(),
+                    drain: std::sync::Arc::new(|_: serde_json::Value| {
+                        Box::pin(async { Ok(None) })
+                            as futures::future::BoxFuture<
+                                'static,
+                                Result<Option<serde_json::Value>, String>,
+                            >
+                    }),
+                    is_session_referenced: None,
+                })
+                .await;
+            if let SessionControlRegistration::Unsupported { reason } = &registration {
+                assert_eq!(*reason, ControlEndpointUnsupported::UnsupportedMode);
+            }
+            registered.push(matches!(
+                registration,
+                SessionControlRegistration::Registered { .. }
+            ));
+        }
+        assert_eq!(registered, [false, true]);
+        let created: Vec<String> = std::fs::read_dir(&inboxes)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(created, std::slice::from_ref(&persisted));
     }
     // senpi session-router-routing.ts `find_session` (senpi#6429): the router answers a durable-id lookup from its own
     // agent directory, with no session involved, refuses a request without the id, and advertises the capability.
@@ -11180,6 +11782,8 @@ async fn run_multi_session_host_inner(
     signals: HostShutdownSignals,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> std::io::Result<()> {
+    // senpi#8515: a supervised host child prefixes its shared stderr.log lines.
+    crate::host_supervisor_log::install_supervised_host_log_prefix();
     #[cfg(not(any(unix, windows)))]
     {
         let _ = signals;
@@ -12863,6 +13467,38 @@ mod tests {
             "no second answer for s: {after:?}"
         );
         assert_eq!(after.last().expect("the sentinel answer")["success"], true);
+    }
+
+    /// senpi ef5aed6b07: `get_protocol_info` carries `restoring: true` only while a successor takes over
+    /// inherited sessions; a settled reply leaves the field absent, never `false`.
+    #[tokio::test]
+    async fn protocol_info_carries_restoring_only_during_a_takeover() {
+        let (core, client_read, _directory) = test_core();
+        let mut client_read = tokio::io::BufReader::new(client_read);
+        core.handle(Some("c"), r#"{"id":"settled","type":"get_protocol_info"}"#)
+            .await
+            .unwrap();
+        let settled = reply_to(&mut client_read, "settled").await;
+        assert_eq!(settled["data"]["mode"], "multi");
+        assert!(settled["data"].get("restoring").is_none(), "{settled}");
+        core.set_inherited_handover(Some(crate::host_handover_reopen::InheritedHandover {
+            pending: 1,
+            predecessor_draining: false,
+        }));
+        core.handle(
+            Some("c"),
+            r#"{"id":"restoring","type":"get_protocol_info"}"#,
+        )
+        .await
+        .unwrap();
+        let restoring = reply_to(&mut client_read, "restoring").await;
+        assert_eq!(restoring["data"]["restoring"], true);
+        core.set_inherited_handover(None);
+        core.handle(Some("c"), r#"{"id":"done","type":"get_protocol_info"}"#)
+            .await
+            .unwrap();
+        let done = reply_to(&mut client_read, "done").await;
+        assert!(done["data"].get("restoring").is_none(), "{done}");
     }
 
     #[tokio::test]

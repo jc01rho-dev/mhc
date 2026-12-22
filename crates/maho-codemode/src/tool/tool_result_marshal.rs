@@ -23,6 +23,8 @@ pub fn marshal_tool_result(result: &AgentToolResult) -> Value {
             }
             ContentBlock::Text(_)
             | ContentBlock::Thinking(_)
+            | ContentBlock::Audio(_)
+            | ContentBlock::Video(_)
             | ContentBlock::ToolCall(_)
             | ContentBlock::ProviderNative(_) => {}
         }

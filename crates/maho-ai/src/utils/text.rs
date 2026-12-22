@@ -1,6 +1,32 @@
 //! Port of senpi packages/ai/src/utils/text.ts.
 
-use crate::types::{ContentBlock, UserContent};
+use crate::types::{ContentBlock, ImageContent, UserContent};
+
+/// For transports whose wire format only has text and image blocks.
+pub fn text_or_image(block: &ContentBlock) -> ContentBlock {
+    if matches!(block, ContentBlock::Text(_) | ContentBlock::Image(_)) {
+        return block.clone();
+    }
+    ContentBlock::text(format!(
+        "({} omitted: model does not support {} input)",
+        block.type_name(),
+        block.type_name()
+    ))
+}
+
+/// Plain text of a block for transports that flatten mixed content: text keeps its text, media
+/// becomes a "[<type>:<mimeType>:<data length>]" tag, anything else keeps its type name.
+pub fn block_to_log_text(block: &ContentBlock) -> String {
+    match block {
+        ContentBlock::Text(text) => text.text.clone(),
+        ContentBlock::Image(ImageContent { mime_type, data })
+        | ContentBlock::Audio(crate::types::AudioContent { mime_type, data })
+        | ContentBlock::Video(crate::types::VideoContent { mime_type, data }) => {
+            format!("[{}:{mime_type}:{}]", block.type_name(), data.len())
+        }
+        other => other.type_name().to_owned(),
+    }
+}
 
 /// Extract and join text from message content.
 pub fn content_text(content: &[ContentBlock], separator: &str) -> String {

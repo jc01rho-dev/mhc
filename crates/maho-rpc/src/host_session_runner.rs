@@ -446,9 +446,12 @@ async fn act(
             )
         }
         HostSessionAction::Steer { text, .. } => {
-            // An idle steer is parked until the next prompt; it does not start a run.
+            // A steer joins the running or starting turn, and otherwise starts its own: parked, it waited for a turn
+            // nothing would start, for as long as the session's background work lived (senpi#8771).
             let streaming = client.get_state().await?["isStreaming"] == true;
-            let disposition = client.steer_with_disposition(text, None, None).await?;
+            let disposition = client
+                .steer_with_disposition(text, None, None, Some("start"))
+                .await?;
             ok(
                 json!({"action": "steer", "sessionId": sid, "disposition": disposition.as_str(), "streaming": streaming}),
             )
@@ -993,10 +996,23 @@ mod tests {
                 }
                 "steer" => {
                     let session = &mut self.sessions[session.expect("session index")];
-                    session
-                        .steering
-                        .push(command["message"].as_str().expect("message text").into());
-                    vec![ok(json!({"disposition": "queued"}))]
+                    if command.get("whenIdle").and_then(Value::as_str) == Some("start") {
+                        if session.streaming {
+                            session
+                                .steering
+                                .push(command["message"].as_str().expect("message text").into());
+                            vec![ok(json!({"disposition": "queued"}))]
+                        } else {
+                            // The turn an idle steer starts consumes the steering queued behind the ended one.
+                            session.steering.clear();
+                            vec![ok(json!({"disposition": "started"}))]
+                        }
+                    } else {
+                        session
+                            .steering
+                            .push(command["message"].as_str().expect("message text").into());
+                        vec![ok(json!({"disposition": "queued"}))]
+                    }
                 }
                 "abort" => {
                     if self.refuse_abort {
@@ -1449,7 +1465,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reports_busy_prompts_queued_steering_and_idle_steering_without_starting_a_turn() {
+    async fn reports_busy_prompts_queued_steering_and_an_idle_steer_that_starts_its_own_turn() {
         let rig = Rig::new(|fake| fake.seed("rpc-1", None, 0));
         let prompt = |text: &str| {
             rig.run(HostSessionAction::Prompt {
@@ -1474,33 +1490,21 @@ mod tests {
         assert_eq!(queued.payload["disposition"], "queued");
         assert_eq!(queued.payload["streaming"], true);
         rig.with(|fake| fake.sessions[0].streaming = false);
-        let parked = steer("parked").await;
-        assert_eq!(parked.payload["disposition"], "queued");
-        assert_eq!(parked.payload["streaming"], false);
+        let idle_steer = steer("idle steer").await;
+        assert_eq!(idle_steer.exit_code, 0);
+        assert_eq!(idle_steer.payload["disposition"], "started");
+        assert_eq!(idle_steer.payload["streaming"], false);
         assert!(!rig.with(|fake| fake.sessions[0].streaming));
-        // A parked steer is not idle: `idle` keeps waiting while `done` sees no running turn.
         let idle = rig
             .run(HostSessionAction::Wait {
                 reference: reference("rpc-1"),
                 wait: HostSessionWait {
                     until: WaitUntil::Idle,
-                    timeout_ms: 100,
-                },
-            })
-            .await;
-        assert_eq!(idle.exit_code, 1);
-        assert_eq!(idle.payload["reason"], "wait_timeout");
-        let done = rig
-            .run(HostSessionAction::Wait {
-                reference: reference("rpc-1"),
-                wait: HostSessionWait {
-                    until: WaitUntil::Done,
                     timeout_ms: 20_000,
                 },
             })
             .await;
-        assert_eq!(done.exit_code, 0);
-        assert_eq!(done.payload["outcome"], "already_idle");
+        assert_eq!(idle.exit_code, 0);
     }
 
     #[tokio::test]

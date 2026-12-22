@@ -2143,6 +2143,124 @@ async fn provider_payload_excluded_extension_does_not_run() {
     );
 }
 #[tokio::test]
+async fn provider_payload_refusal_stops_the_request_and_is_not_reported() {
+    let refusal: ExtensionHandler = Arc::new(|_, _| {
+        Box::pin(async {
+            Err(maho_ext_api::ExtensionFailure::from(
+                maho_ext_api::ProviderRequestRefusedError::new("provider not allowed"),
+            ))
+        })
+    });
+    let later: ExtensionHandler = Arc::new(|_, _| {
+        Box::pin(async { panic!("a refused request must not reach later handlers") })
+    });
+    let mut runner = runner(vec![
+        extension("policy", EventKind::BeforeProviderRequest, refusal),
+        extension("later", EventKind::BeforeProviderRequest, later),
+    ]);
+    let error = runner
+        .emit_before_provider_request(JsonValue::Null, None)
+        .await
+        .expect_err("a refusal propagates");
+    assert_eq!(error.message, "provider not allowed");
+    assert!(maho_ext_api::is_provider_request_refusal(&error));
+    assert!(
+        runner.errors.is_empty(),
+        "a refusal is not reported as an extension error"
+    );
+}
+#[tokio::test]
+async fn ordinary_provider_payload_failures_are_reported_and_the_request_continues() {
+    let later: ExtensionHandler = Arc::new(|event, _| {
+        Box::pin(async move {
+            let ExtensionEvent::BeforeProviderRequest { payload, .. } = event else {
+                panic!("payload event")
+            };
+            Ok(EventResult::ProviderPayload(JsonValue::String(format!(
+                "{}:next",
+                payload.as_str().unwrap()
+            ))))
+        })
+    });
+    let mut runner = runner(vec![
+        extension("broken", EventKind::BeforeProviderRequest, failure()),
+        extension("later", EventKind::BeforeProviderRequest, later),
+    ]);
+    assert_eq!(
+        runner
+            .emit_before_provider_request(JsonValue::String("base".into()), None)
+            .await
+            .unwrap(),
+        JsonValue::String("base:next".into())
+    );
+    assert_eq!(runner.errors.len(), 1);
+}
+#[tokio::test]
+async fn prepared_provider_request_passes_the_request_model_and_propagates_refusal() {
+    let model: Model = serde_json::from_value(serde_json::json!({
+        "id": "primary", "name": "primary", "provider": "faux", "api": "faux",
+        "baseUrl": "https://example.invalid", "reasoning": false, "input": ["text"],
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+        "contextWindow": 1000, "maxTokens": 100
+    }))
+    .expect("model");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let recorder: ExtensionHandler = Arc::new(move |event, _| {
+        let recorded = recorded.clone();
+        Box::pin(async move {
+            let ExtensionEvent::BeforeProviderRequest { model, .. } = event else {
+                panic!("payload event")
+            };
+            recorded.lock().expect("models").push(
+                model
+                    .as_ref()
+                    .map(|model| format!("{}/{}", model.provider, model.id)),
+            );
+            Ok(EventResult::None)
+        })
+    });
+    let preparation = runner(vec![extension(
+        "model-recorder",
+        EventKind::BeforeProviderRequest,
+        recorder,
+    )])
+    .prepare_provider_request(Vec::new(), None)
+    .await
+    .unwrap();
+    (preparation.transform_payload)(JsonValue::Null, Some(model.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        seen.lock().expect("models").as_slice(),
+        [Some("faux/primary".to_owned())]
+    );
+    (preparation.transform_payload)(JsonValue::Null, None)
+        .await
+        .unwrap();
+    assert_eq!(seen.lock().expect("models")[1], None);
+
+    let refusing: ExtensionHandler = Arc::new(|_, _| {
+        Box::pin(async {
+            Err(maho_ext_api::ExtensionFailure::from(
+                maho_ext_api::ProviderRequestRefusedError::new("blocked"),
+            ))
+        })
+    });
+    let preparation = runner(vec![extension(
+        "refusing",
+        EventKind::BeforeProviderRequest,
+        refusing,
+    )])
+    .prepare_provider_request(Vec::new(), None)
+    .await
+    .unwrap();
+    let error = (preparation.transform_payload)(JsonValue::Null, Some(model))
+        .await
+        .expect_err("refusal propagates through the prepared transform");
+    assert_eq!(error.message, "blocked");
+}
+#[tokio::test]
 async fn server_search_markers_reach_all_hooks_but_not_the_transport() {
     let handler: ExtensionHandler = Arc::new(|event, _| {
         Box::pin(async move {
@@ -2176,6 +2294,72 @@ async fn server_search_markers_reach_all_hooks_but_not_the_transport() {
     );
 }
 #[tokio::test]
+async fn before_provider_request_propagates_refusal_classes_and_reports_ordinary_errors() {
+    let second_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_second = second_ran.clone();
+    let refuse: ExtensionHandler = Arc::new(|_, _| {
+        Box::pin(async {
+            Err(ExtensionFailure::classified(
+                "provider not allowed",
+                Some("ProviderRequestRefusedError".into()),
+                None,
+            ))
+        })
+    });
+    let after: ExtensionHandler = Arc::new(move |_, _| {
+        let seen_second = seen_second.clone();
+        Box::pin(async move {
+            seen_second.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(EventResult::None)
+        })
+    });
+    let mut refused_runner = runner(vec![
+        extension("gate", EventKind::BeforeProviderRequest, refuse),
+        extension("later", EventKind::BeforeProviderRequest, after),
+    ]);
+    let err = refused_runner
+        .emit_before_provider_request(JsonValue::String("payload".into()), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.class.as_deref(), Some("ProviderRequestRefusedError"));
+    assert_eq!(err.message, "provider not allowed");
+    assert!(!second_ran.load(std::sync::atomic::Ordering::SeqCst));
+
+    let cannot_enforce: ExtensionHandler = Arc::new(|_, _| {
+        Box::pin(async {
+            Err(ExtensionFailure::classified(
+                "engine cannot enforce",
+                Some("DelegationRefusedEngineCannotEnforce".into()),
+                None,
+            ))
+        })
+    });
+    let err = runner(vec![extension(
+        "gate",
+        EventKind::BeforeProviderRequest,
+        cannot_enforce,
+    )])
+    .emit_before_provider_request(JsonValue::String("payload".into()), None)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.class.as_deref(),
+        Some("DelegationRefusedEngineCannotEnforce")
+    );
+
+    let mut ordinary_runner = runner(vec![extension(
+        "ordinary",
+        EventKind::BeforeProviderRequest,
+        failure(),
+    )]);
+    let ok = ordinary_runner
+        .emit_before_provider_request(JsonValue::String("kept".into()), None)
+        .await
+        .unwrap();
+    assert_eq!(ok, JsonValue::String("kept".into()));
+    assert_eq!(ordinary_runner.errors.len(), 1);
+}
+#[tokio::test]
 async fn context_clones_and_isolates_original_messages() {
     let handler: ExtensionHandler = Arc::new(|event, _| {
         Box::pin(async move {
@@ -2190,6 +2374,7 @@ async fn context_clones_and_isolates_original_messages() {
         content: UserContent::Text("original".into()),
         timestamp: 1,
         client_message_id: None,
+        details: None,
     }))];
     assert!(
         runner(vec![extension("a", EventKind::Context, handler)])
@@ -2205,6 +2390,7 @@ fn user(text: &str) -> AgentMessage {
         content: UserContent::Text(text.into()),
         timestamp: 1,
         client_message_id: None,
+        details: None,
     }))
 }
 fn context_with_mutation_option(
@@ -2320,6 +2506,7 @@ async fn context_entry_ids_drop_for_replaced_messages() {
             content: UserContent::Text(text.into()),
             timestamp: 1,
             client_message_id: None,
+            details: None,
         }))
     };
     let replace: ExtensionHandler = Arc::new(move |event, _| {
@@ -2331,6 +2518,7 @@ async fn context_entry_ids_drop_for_replaced_messages() {
                 content: UserContent::Text("changed".into()),
                 timestamp: 1,
                 client_message_id: None,
+                details: None,
             })),
             messages[1].clone(),
         ];
@@ -2376,6 +2564,7 @@ async fn lazy_context_entry_ids_match_eager_stamps_and_run_only_when_read() {
             content: UserContent::Text(text.into()),
             timestamp,
             client_message_id: None,
+            details: None,
         }))
     };
     let original = vec![user("one", 1), user("two", 2), user("three", 3)];
@@ -2472,6 +2661,7 @@ async fn lazy_context_entry_ids_ignore_in_place_edits_like_the_eager_stamp() {
             content: UserContent::Text(text.into()),
             timestamp,
             client_message_id: None,
+            details: None,
         }))
     };
     let original = vec![user("one", 1), user("two", 2), user("three", 3)];
@@ -3455,6 +3645,7 @@ async fn message_end_chains_same_role_replacements() {
                         content: UserContent::Text(text.into()),
                         timestamp: 1,
                         client_message_id: None,
+                        details: None,
                     }))),
                 })
             })
@@ -3464,6 +3655,7 @@ async fn message_end_chains_same_role_replacements() {
         content: UserContent::Text("original".into()),
         timestamp: 1,
         client_message_id: None,
+        details: None,
     }));
     let result = runner(vec![
         extension("a", EventKind::MessageEnd, handler("one")),
@@ -3479,6 +3671,7 @@ async fn message_end_chains_same_role_replacements() {
             content: UserContent::Text("two".into()),
             timestamp: 1,
             client_message_id: None,
+            details: None,
         }))
     );
 }
@@ -3488,6 +3681,7 @@ async fn message_end_no_replacement_returns_none() {
         content: UserContent::Text("original".into()),
         timestamp: 1,
         client_message_id: None,
+        details: None,
     }));
     assert!(
         runner(vec![extension("a", EventKind::MessageEnd, none())])
@@ -3503,6 +3697,7 @@ async fn message_end_event_replacement_does_not_change_later_handler_input() {
         content: UserContent::Text("original".into()),
         timestamp: 1,
         client_message_id: None,
+        details: None,
     }));
     let mutation: ExtensionHandler = Arc::new(|event, _| {
         Box::pin(async move {
@@ -5431,7 +5626,7 @@ impl ExtensionContextActions for ContextActions {
         Box::pin(async move {
             Ok(ProviderRequestPreparation {
                 messages,
-                transform_payload: Arc::new(|payload| Box::pin(async move { Ok(payload) })),
+                transform_payload: Arc::new(|payload, _model| Box::pin(async move { Ok(payload) })),
                 transform_headers: Arc::new(|headers| Box::pin(async move { Ok(headers) })),
             })
         })
@@ -6255,7 +6450,7 @@ async fn prepared_provider_request_chains_local_transforms_and_rejects_stale_cal
         .unwrap();
     assert!(preparation.messages.is_empty());
     assert_eq!(
-        (preparation.transform_payload)(JsonValue::String("base".into()))
+        (preparation.transform_payload)(JsonValue::String("base".into()), None)
             .await
             .unwrap(),
         JsonValue::String("base:next".into())
@@ -6269,7 +6464,7 @@ async fn prepared_provider_request_chains_local_transforms_and_rejects_stale_cal
     );
     runner.invalidate("reloaded");
     assert_eq!(
-        (preparation.transform_payload)(JsonValue::Null)
+        (preparation.transform_payload)(JsonValue::Null, None)
             .await
             .unwrap_err()
             .message,
@@ -6289,7 +6484,8 @@ async fn handler_provider_preparation_excludes_its_owner_without_reentering_sess
     let outer: ExtensionHandler = Arc::new(|_, ctx| {
         Box::pin(async move {
             let request = ctx.prepare_provider_request(Vec::new()).await?;
-            let payload = (request.transform_payload)(JsonValue::String("base".into())).await?;
+            let payload =
+                (request.transform_payload)(JsonValue::String("base".into()), None).await?;
             assert_eq!(payload, JsonValue::String("base:other".into()));
             Ok(EventResult::None)
         })

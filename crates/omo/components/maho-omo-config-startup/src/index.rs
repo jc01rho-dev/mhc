@@ -109,11 +109,23 @@ pub fn run_senpi_startup_migration_with_options<'a>(
             };
             let mut plans = plans;
             // Native-only: what it reports is what the native harness ignores.
+            let omo_home = environment
+                .get("OMO_HOME")
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+                .map(|configured| {
+                    if path_operations.is_absolute(configured) {
+                        configured.to_owned()
+                    } else {
+                        path_operations.join(&[cwd, configured])
+                    }
+                })
+                .unwrap_or_else(|| path_operations.join(&[home_dir, ".omo"]));
             plans.push(create_open_code_routing_notice_plan(
                 &RoutingNoticePlanOptions {
                     environment,
                     home_dir,
-                    target_path: path_operations.join(&[home_dir, ".omo", "omo.jsonc"]),
+                    target_path: path_operations.join(&[&omo_home, "omo.jsonc"]),
                 },
             ));
             plans

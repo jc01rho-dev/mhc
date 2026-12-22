@@ -265,6 +265,7 @@ impl XServer for FakeX {
                 pid: None,
                 focused: false,
                 desktop: None,
+                current_desktop: None,
                 placement: WindowPlacement {
                     rect: w.rect,
                     border: 0,

@@ -24,6 +24,13 @@ static MODEL_CONFIG_ERROR: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap_or_else(|error| panic!("MODEL_CONFIG_ERROR is a valid pattern: {error}"))
 });
 
+// CLIProxyAPI's answer when no credential in its pool can serve a model it still lists: the pool
+// refills on its own, so the session may retry the same model once before the hop (omo#17080).
+static PROXY_POOL_EMPTY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?-u:\b)unknown provider for model(?-u:\b)")
+        .unwrap_or_else(|error| panic!("PROXY_POOL_EMPTY is a valid pattern: {error}"))
+});
+
 /// True when provider text says the route does not serve the configured model id (senpi#4282).
 pub fn is_model_config_error(error_message: Option<&str>) -> bool {
     error_message.is_some_and(|message| MODEL_CONFIG_ERROR.is_match(message))
@@ -49,6 +56,7 @@ pub fn sanitize_provider_error_message(message: &mut AssistantMessage) {
     {
         message.error_cause = Some(AssistantErrorCause::ModelConfig {
             model: format!("{}/{}", message.provider, message.model),
+            pool_empty: PROXY_POOL_EMPTY.is_match(raw).then_some(true),
         });
     }
     let redacted = redact_secrets(raw);

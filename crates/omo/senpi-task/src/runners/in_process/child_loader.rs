@@ -28,6 +28,12 @@ pub struct ChildResourceLoaderConfig {
 }
 
 impl ChildResourceLoaderConfig {
+    #[must_use]
+    pub fn with_stop_compaction(mut self, stop_compaction: StopCompaction) -> Self {
+        self.stop_compaction = Some(stop_compaction);
+        self
+    }
+
     pub fn has_before_provider_request_gate(&self) -> bool {
         self.allowed_providers.is_some() || self.on_provider_request.is_some()
     }

@@ -285,7 +285,7 @@ pub fn thinking_options(
         let effort = mapped.unwrap_or_else(|| match reasoning {
             "minimal" | "low" => "low",
             "medium" => "medium",
-            "high" => "high",
+            "high" | "persistent" => "high",
             "xhigh"
                 if includes(&[
                     "opus-4-7", "opus-4-8", "opus-5", "sonnet-5", "fable-5", "mythos-5",
@@ -297,7 +297,7 @@ pub fn thinking_options(
         });
         result.insert("effort".into(), json!(effort));
     } else {
-        let level = if reasoning == "xhigh" {
+        let level = if reasoning == "xhigh" || reasoning == "persistent" {
             "high"
         } else {
             reasoning

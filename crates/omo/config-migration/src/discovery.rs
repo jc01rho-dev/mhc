@@ -120,12 +120,29 @@ fn discover_open_code_sources(
     Ok(collector.sources)
 }
 
+/// The user omo home in `options.path_operations` coordinates: `OMO_HOME` from `options.environment`
+/// when set and non-blank, else `<home_dir>/.omo` (omo#17049).
+pub(crate) fn user_omo_home(options: &ConfigMigrationDiscoveryOptions<'_>) -> String {
+    if let Some(configured) = options
+        .environment
+        .get("OMO_HOME")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        return if options.path_operations.is_absolute(configured) {
+            configured.to_owned()
+        } else {
+            options.path_operations.join(&[options.cwd, configured])
+        };
+    }
+    options.path_operations.join(&[options.home_dir, ".omo"])
+}
+
 fn discover_config_jsonc_sources(
     options: &ConfigMigrationDiscoveryOptions<'_>,
 ) -> Result<Vec<DiscoveredLegacyConfigSource>, DiscoveryFsError> {
-    let config_path = options
-        .path_operations
-        .join(&[options.home_dir, ".omo", "config.jsonc"]);
+    let omo_home = user_omo_home(options);
+    let config_path = options.path_operations.join(&[&omo_home, "config.jsonc"]);
     let file_system = discovery_file_system(options);
     let source = |kind, path| DiscoveredLegacyConfigSource {
         base_root: None,

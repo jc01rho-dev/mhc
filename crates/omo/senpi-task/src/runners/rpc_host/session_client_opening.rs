@@ -52,35 +52,48 @@ pub fn with_spawned_by(
     true
 }
 
-/// Refuses an ancestry-demanding open unless the host proves it records ancestry and enforces
-/// provider refusals, either by engine version or by its native capability (omo#10378, #16617).
-pub fn require_spawned_by_refusal(
+/// Like [`with_spawned_by`], failing closed when `spec.require_ancestry` is set and the host cannot record
+/// ancestry (omo#16403), or cannot prove by engine version or native capability that it enforces provider
+/// refusals (omo#10378, #16617).
+pub fn require_spawned_by(
+    request: &mut Value,
     spec: &RpcRunnerSpec,
     host_engine_version: Option<&str>,
-    spawned_by_sent: bool,
     native_provider_refusal: bool,
-) -> Option<String> {
+    socket: &str,
+) -> Result<bool, crate::runners::in_process::runner_error::RunnerError> {
+    let sent = with_spawned_by(
+        request,
+        spec,
+        host_engine_version,
+        native_provider_refusal,
+        socket,
+    );
     if !spec.require_ancestry {
-        return None;
+        return Ok(sent);
     }
-    if rpc_child_ancestry(spec).is_none() {
-        return Some(
-            "task.allowedProviders is set and the child has no parent session whose ancestry the host could record".to_string(),
-        );
-    }
-    if !spawned_by_sent {
-        return Some(format!(
-            "task.allowedProviders is set and this host's engine ({}) does not accept spawnedBy, so the child's provider gate could not tell it is a delegated task",
-            host_engine_version.unwrap_or("unknown")
+    if !sent {
+        let detail = if rpc_child_ancestry(spec).is_none() {
+            "this launch has no parent or root session ID to record as spawnedBy".to_string()
+        } else {
+            format!(
+                "the task host engine ({}) does not accept spawnedBy",
+                host_engine_version.unwrap_or("unknown")
+            )
+        };
+        return Err(crate::provider_request_gate::ancestry_unrecorded_refusal(
+            &detail,
         ));
     }
     if !native_provider_refusal && !engine_refuses_provider_requests_at(host_engine_version) {
-        return Some(format!(
-            "task.allowedProviders is set and this host's engine ({}) cannot prove support for senpi {PROVIDER_REFUSAL_MIN_ENGINE_VERSION}, so the child could not refuse a provider request outside the list",
-            host_engine_version.unwrap_or("unknown")
+        return Err(crate::provider_request_gate::engine_cannot_enforce_refusal(
+            &format!(
+                "the task host engine ({}) cannot prove support for senpi {PROVIDER_REFUSAL_MIN_ENGINE_VERSION}",
+                host_engine_version.unwrap_or("unknown")
+            ),
         ));
     }
-    None
+    Ok(sent)
 }
 
 /// `assertHostUsable(info, retryFallback)` (omo #12759): under the designated-chain-only policy a host
@@ -172,47 +185,45 @@ mod tests {
         ));
     }
 
-    // open-session.ts requireSpawnedBy (omo#10378, #16617).
+    // open-session.ts requireSpawnedBy (omo#10378, #16403, #16617).
     #[test]
-    fn an_open_demanding_ancestry_refuses_a_host_that_cannot_record_or_enforce_it() {
-        let spec = RpcRunnerSpec {
+    fn require_spawned_by_refuses_a_host_that_cannot_record_or_enforce_ancestry() {
+        let mut spec = RpcRunnerSpec {
             task_id: "worker-task".into(),
-            parent_session_id: Some("parent".into()),
-            root_session_id: Some("root".into()),
+            parent_session_id: Some("nested-parent".into()),
+            root_session_id: Some("tree-root".into()),
             require_ancestry: true,
             ..RpcRunnerSpec::default()
         };
-        assert_eq!(
-            require_spawned_by_refusal(&spec, Some("2026.12.16-9"), true, false),
-            None
-        );
-        assert!(require_spawned_by_refusal(&spec, Some("2026.12.16-8"), true, false).is_some());
-        assert!(require_spawned_by_refusal(&spec, Some("2026.10.24-3"), false, false).is_some());
-        assert!(require_spawned_by_refusal(&spec, Some("2026.12.16-9"), false, false).is_some());
-        for version in [None, Some("dev-build"), Some("2026.12.17-omomeow2")] {
-            assert!(require_spawned_by_refusal(&spec, version, false, false).is_some());
-            assert!(require_spawned_by_refusal(&spec, version, true, false).is_some());
-            let mut request = json!({});
-            assert!(with_spawned_by(&mut request, &spec, version, true, "sock"));
-            assert_eq!(
-                request["spawnedBy"],
-                json!({"parentSessionId":"parent","rootSessionId":"root","taskId":"worker-task"})
-            );
-            assert_eq!(require_spawned_by_refusal(&spec, version, true, true), None);
-        }
-        let orphanned = RpcRunnerSpec {
-            parent_session_id: None,
-            root_session_id: None,
-            ..spec
+        let open = |spec: &RpcRunnerSpec, version: Option<&str>, native: bool| {
+            let mut request = json!({"sessionPath": "p", "cwd": "/w"});
+            require_spawned_by(&mut request, spec, version, native, "sock")
+                .map(|sent| (sent, request))
+                .map_err(|error| error.failure.message)
         };
-        assert!(
-            require_spawned_by_refusal(&orphanned, Some("2026.12.16-9"), true, false).is_some()
-        );
-        let mut relaxed = orphanned;
-        relaxed.require_ancestry = false;
-        assert_eq!(
-            require_spawned_by_refusal(&relaxed, None, false, false),
-            None
-        );
+        let ancestry = json!({"parentSessionId": "nested-parent", "rootSessionId": "tree-root", "taskId": "worker-task"});
+
+        let (sent, request) = open(&spec, Some("2026.12.16-9"), false).expect("accepted");
+        assert!(sent);
+        assert_eq!(request["spawnedBy"], ancestry);
+        for version in [Some("2026.10.24-3"), Some("dev-build"), None] {
+            let message = open(&spec, version, false).expect_err("cannot record ancestry");
+            assert!(message.contains("does not accept spawnedBy"), "{message}");
+        }
+        let message = open(&spec, Some("2026.12.16-8"), false).expect_err("cannot enforce");
+        assert!(message.contains("cannot prove support"), "{message}");
+        // The native capability proves both, whatever version string the host reports.
+        for version in [None, Some("dev-build"), Some("2026.12.17-omomeow2")] {
+            let (sent, request) = open(&spec, version, true).expect("native host");
+            assert!(sent);
+            assert_eq!(request["spawnedBy"], ancestry);
+        }
+
+        spec.parent_session_id = None;
+        spec.root_session_id = None;
+        let message = open(&spec, Some("2026.12.16-9"), true).expect_err("no ancestry");
+        assert!(message.contains("no parent or root session ID"), "{message}");
+        spec.require_ancestry = false;
+        assert!(!open(&spec, None, false).expect("not demanded").0);
     }
 }
