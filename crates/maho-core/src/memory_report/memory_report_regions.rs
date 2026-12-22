@@ -68,6 +68,8 @@ pub async fn read_footprint_regions(pid: u32) -> FootprintRegionsReading {
         std::time::Duration::from_millis(VMMAP_TIMEOUT_MS),
         tokio::process::Command::new("vmmap")
             .args(["-summary", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await;
@@ -163,8 +165,10 @@ pub fn parse_vmmap_summary(text: &str) -> FootprintRegions {
             region_count: value("REGION"),
         });
     }
-    regions.retain(|region| region.dirty_bytes + region.swapped_bytes > 0);
-    regions.sort_by_key(|region| std::cmp::Reverse(region.dirty_bytes + region.swapped_bytes));
+    regions.retain(|region| region.dirty_bytes.saturating_add(region.swapped_bytes) > 0);
+    regions.sort_by_key(|region| {
+        std::cmp::Reverse(region.dirty_bytes.saturating_add(region.swapped_bytes))
+    });
     regions.truncate(TOP_REGIONS);
     FootprintRegions {
         footprint_bytes,

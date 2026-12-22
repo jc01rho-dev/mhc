@@ -5523,6 +5523,39 @@ mod new_session_tests {
         assert!(other.get("abortedBy").is_none());
         ClientAdmissions::forget(route);
     }
+    // senpi#8804: the deadline that stopped a turn and whether it had to be force-settled ride only on
+    // `agent_end`; a session that never hit a deadline carries neither key.
+    #[tokio::test]
+    async fn routed_records_carry_the_deadline_only_on_agent_end() {
+        let session = session();
+        let last: LastAbortSource = Default::default();
+        let end = rpc_session_event_record_routed(
+            &session,
+            &maho_ext_api::AgentSessionEvent::AgentEnd {
+                messages: vec![],
+                aborted: true,
+                will_retry: false,
+                abort_source: Some(maho_ext_api::AbortSource::System),
+            },
+            &last,
+            None,
+        )
+        .unwrap();
+        assert!(end.get("deadline").is_none());
+        assert!(end.get("deadlineUnsettled").is_none());
+        let other = rpc_session_event_record_routed(
+            &session,
+            &maho_ext_api::AgentSessionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            },
+            &last,
+            None,
+        )
+        .unwrap();
+        assert!(other.get("deadline").is_none());
+        assert!(other.get("deadlineUnsettled").is_none());
+    }
     #[tokio::test]
     async fn agent_end_records_abort_source_for_get_state_and_omits_aborted_when_false() {
         let session = session();

@@ -59,8 +59,9 @@ pub fn discard_unchanged_transcript(
     let disposable = match matches(&staged, &expected) {
         Ok(same) => same && still_owned(),
         Err(error) => {
-            let _ = std::fs::hard_link(&staged, path);
-            let _ = std::fs::remove_file(&staged);
+            if std::fs::hard_link(&staged, path).is_ok() {
+                let _ = std::fs::remove_file(&staged);
+            }
             return Err(error);
         }
     };

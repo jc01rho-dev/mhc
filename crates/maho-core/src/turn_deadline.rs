@@ -400,6 +400,11 @@ impl AgentDeadlineTracker {
             self.session
                 .warn_deadline(TurnDeadlineWarning::RecordFailed, &error);
         }
+        // A turn admitted since the stop began (the stopped run settled and the next turn started
+        // while the stop was recorded) is not this stop's to end (senpi#8804).
+        if self.superseded(turn) {
+            return Ok(());
+        }
         let abort_started_at = (self.now)();
         let mut aborting = tokio::spawn(self.session.abort_turn_for_deadline());
         let grace = Duration::from_millis(TURN_DEADLINE_GRACE_MS);
@@ -590,6 +595,7 @@ mod tests {
         held: AtomicBool,
         abandoned: tokio::sync::Notify,
         abandons: AtomicUsize,
+        aborts: AtomicUsize,
     }
 
     impl DeadlineSessionOwner for FakeSession {
@@ -599,6 +605,7 @@ mod tests {
             Ok(())
         }
         fn abort_turn_for_deadline(&self) -> DeadlineAbort {
+            self.aborts.fetch_add(1, Ordering::SeqCst);
             if self.held.load(Ordering::SeqCst) {
                 return Box::pin(std::future::pending());
             }
@@ -634,6 +641,7 @@ mod tests {
             held: AtomicBool::new(false),
             abandoned: tokio::sync::Notify::new(),
             abandons: AtomicUsize::new(0),
+            aborts: AtomicUsize::new(0),
         })
     }
 
@@ -701,6 +709,7 @@ mod tests {
         // The graces are the behavior under test; the paused clock runs them out without waiting.
         tokio::time::sleep(Duration::from_millis(3 * TURN_DEADLINE_GRACE_MS)).await;
         assert_eq!(session.abandons.load(Ordering::SeqCst), 0);
+        assert_eq!(session.aborts.load(Ordering::SeqCst), 0);
         assert!(!tracker.unsettled());
         assert_eq!(tracker.current(), None);
     }

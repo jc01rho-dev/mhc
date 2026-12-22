@@ -5279,8 +5279,9 @@ impl crate::turn_deadline::DeadlineSessionOwner for AgentSession {
 
     fn abort_turn_for_deadline(&self) -> crate::turn_deadline::DeadlineAbort {
         let session = self.clone();
+        let turn = self.handler_turn_scope.load(Ordering::SeqCst);
         Box::pin(async move {
-            session.abort_for_deadline().await;
+            session.abort_for_deadline_turn(turn).await;
             Ok(())
         })
     }
@@ -11912,6 +11913,16 @@ impl AgentSession {
     async fn abort_for_deadline(&self) {
         use maho_ext_api::AbortSource;
         let turn = self.handler_turn_scope.load(Ordering::SeqCst);
+        self.abort_for_deadline_turn(turn).await;
+    }
+
+    /// The deadline stop's abort for the turn whose handler scope is `turn`. A turn admitted
+    /// since then (its scope moved on) is not this stop's to end.
+    async fn abort_for_deadline_turn(&self, turn: u64) {
+        use maho_ext_api::AbortSource;
+        if self.handler_turn_scope.load(Ordering::SeqCst) != turn {
+            return;
+        }
         self.state().abort_source = Some(AbortSource::System);
         // senpi `_abortActiveAgentAndRetry("system")`.
         self.abort_retry();
@@ -12226,7 +12237,21 @@ impl AgentSession {
         }
     }
 
+    /// Cancel the running compaction because the state it was computed against changed (active
+    /// tools, model), keeping the mark `note_compaction_invalidated` set so a required compaction
+    /// reruns against the new state.
+    fn invalidate_compaction(&self) {
+        self.note_compaction_invalidated();
+        self.abort_compaction_now();
+    }
+
+    /// The user's or the host's explicit stop: ends any rerun an internal state change asked for.
     pub fn abort_compaction(&self) {
+        self.state().compaction_invalidated = false;
+        self.abort_compaction_now();
+    }
+
+    fn abort_compaction_now(&self) {
         if let Some(pending) = self.state().pending_compaction_admission.as_ref() {
             pending.controller.abort();
         }
@@ -12380,10 +12405,18 @@ impl AgentSession {
         let mut invalidated_reruns: usize = 0;
         loop {
             self.state().compaction_invalidated = false;
+            // A rerun after an internal state change (a model switch among them) compacts against
+            // the session's current model, not the one the first attempt was admitted under.
+            let rerun_model = self.model();
+            let attempt_model = if invalidated_reruns == 0 {
+                budget_model
+            } else {
+                &rerun_model
+            };
             let result = heap_future(|| {
                 self.compact_for_model_attempt(
                     instructions,
-                    budget_model,
+                    attempt_model,
                     reason,
                     will_retry,
                     allow_summary_only,
@@ -16107,8 +16140,7 @@ impl AgentSession {
             return Ok(None);
         }
         if context_changed {
-            self.note_compaction_invalidated();
-            self.abort_compaction();
+            self.invalidate_compaction();
             self.abort_branch_summary();
             self.state().delegated_compaction_key = None;
             self.state().message_revision += 1;
@@ -21480,8 +21512,7 @@ impl AgentSession {
         drop(state);
         self.rebuild_system_prompt();
         if changed && lock(&self.binding_readiness).is_none() {
-            self.note_compaction_invalidated();
-            self.abort_compaction();
+            self.invalidate_compaction();
             self.state().message_revision += 1;
         }
     }

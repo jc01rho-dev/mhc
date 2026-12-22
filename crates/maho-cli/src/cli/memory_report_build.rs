@@ -5,7 +5,11 @@ use serde_json::{Value, json};
 #[path = "memory_report_windows.rs"]
 mod windows;
 
-pub fn build_memory_report(session: &AgentSession, stamp: &str) -> Result<Value, String> {
+pub fn build_memory_report(
+    session: &AgentSession,
+    stamp: &str,
+    regions: Option<&maho_core::memory_report::memory_report_regions::FootprintRegionsReading>,
+) -> Result<Value, String> {
     let (resident, index) = session
         .with_session_manager(|manager| (manager.resident_store().size(), manager.index_figures()));
     let messages = session.runtime_message_figures();
@@ -16,6 +20,9 @@ pub fn build_memory_report(session: &AgentSession, stamp: &str) -> Result<Value,
         "runtimeMessages":{"count":messages.count,"utf16Units":messages.utf16_units,"representationBytes":messages.representation_bytes},
         "sessionIndex":{"fileEntries":index.file_entries,"indexedEntries":index.indexed_entries}
     });
+    if let Some(regions) = regions {
+        report["regions"] = regions.to_json();
+    }
     append_reporter_sections(&mut report, session.extension_memory_reporters());
     if let Some(totals) =
         maho_interactive::components::tool_execution_cache::tui_render_cache_totals()

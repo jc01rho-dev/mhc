@@ -1910,6 +1910,7 @@ impl SessionManager {
                 self.sync_session_file_ownership();
                 self.check_session_hold()?;
                 self.rewrite_file();
+                self.deferred_migration = None;
                 self.flushed = true;
                 return Ok(());
             }
@@ -1940,9 +1941,15 @@ impl SessionManager {
             if migrate_to_current_version(&mut self.file_entries) {
                 // Readers can use the migrated view, but its generated IDs may not exist on disk yet: a
                 // directory that refuses the rewrite's temp file defers the migration (senpi#8483).
-                if self.rewrite_file() == RewriteOutcome::StagingRefused {
-                    self.deferred_migration = Some(current.clone());
-                    self.last_write_error = None;
+                match self.rewrite_file() {
+                    RewriteOutcome::Written => {}
+                    RewriteOutcome::StagingRefused => {
+                        self.deferred_migration = Some(current.clone());
+                        self.last_write_error = None;
+                    }
+                    RewriteOutcome::Failed => {
+                        self.deferred_migration = Some(current.clone());
+                    }
                 }
                 // The migration rewrote the mirror as the whole history, so trimming below is free to
                 // fold it again; nothing is missing from the mirror while `mirror_trimmed` is false.
@@ -8423,6 +8430,28 @@ mod tests {
         assert_eq!(resident, whole[whole.len() - 2..].to_vec());
         assert_eq!(across_trim, whole[whole.len() - 5..].to_vec());
         assert_eq!(beyond_history, whole);
+    }
+
+    /// senpi#8483: a rewrite may only write the whole history. A trimmed mirror holds the tail only, and an
+    /// entry set without its header would write a file that reads as a session and is not.
+    #[test]
+    fn a_rewrite_refuses_a_trimmed_mirror_or_a_headerless_transcript() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::in_memory(&dir, None, None);
+        assert_eq!(manager.assert_complete_transcript(), Ok(()));
+        manager.file_entries = vec![json!({"type":"message","id":"m1"})];
+        assert_eq!(
+            manager.assert_complete_transcript(),
+            Err("Cannot rewrite a session from an incomplete transcript".to_owned())
+        );
+        manager.file_entries = vec![json!({"type":"session","id":"s1"})];
+        assert_eq!(manager.assert_complete_transcript(), Ok(()));
+        manager.mirror_trimmed = true;
+        assert_eq!(
+            manager.assert_complete_transcript(),
+            Err("Cannot rewrite a session from an incomplete transcript".to_owned())
+        );
     }
 
     #[test]
