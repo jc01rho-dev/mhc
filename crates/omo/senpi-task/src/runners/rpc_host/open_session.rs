@@ -282,4 +282,108 @@ mod tests {
             assert_eq!(port.closes.load(Ordering::SeqCst), 1);
         }
     }
+
+    struct PriorityAliasPort {
+        reported_api: Option<&'static str>,
+        catalog: Vec<CatalogModelIdentity>,
+        closes: AtomicUsize,
+    }
+
+    impl HostSessionPort for PriorityAliasPort {
+        fn get_available_models(&self) -> Result<Vec<CatalogModelIdentity>, HostError> {
+            Ok(self.catalog.clone())
+        }
+        fn send(&self, _: serde_json::Value) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn get_state(&self) -> Result<serde_json::Value, HostError> {
+            let mut model = serde_json::json!({
+                "provider": "openai",
+                "id": "gpt-5.4-fast"
+            });
+            if let Some(api) = self.reported_api {
+                model["api"] = serde_json::Value::String(api.to_owned());
+            }
+            Ok(serde_json::json!({
+                "sessionId": "sess-alias",
+                "model": model,
+                "serviceTier": "priority"
+            }))
+        }
+        fn on_event(&self, _: ManagedChildListener) -> Unsubscribe {
+            Box::new(|| {})
+        }
+        fn close(&self) -> Result<(), HostError> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn detach(&self) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    fn alias_catalog(started_api: &str, pinned_api: &str) -> Vec<CatalogModelIdentity> {
+        vec![
+            CatalogModelIdentity {
+                provider: "openai".into(),
+                id: "gpt-5.4".into(),
+                api: Some(pinned_api.into()),
+                service_tier: None,
+                upstream_model_id: Some("gpt-5.4".into()),
+            },
+            CatalogModelIdentity {
+                provider: "openai".into(),
+                id: "gpt-5.4-fast".into(),
+                api: Some(started_api.into()),
+                service_tier: Some("priority".into()),
+                upstream_model_id: Some("gpt-5.4".into()),
+            },
+        ]
+    }
+
+    #[test]
+    fn priority_alias_open_requires_matching_api_and_closes_on_mismatch() {
+        let pinned = CatalogModelIdentity::new("openai", "gpt-5.4");
+        let spec = RpcRunnerSpec {
+            task_id: "st_alias".into(),
+            ..RpcRunnerSpec::default()
+        };
+        // Shared upstreamModelId and matching API across state and catalog passes.
+        let ok_port = Arc::new(PriorityAliasPort {
+            reported_api: Some("openai-responses"),
+            catalog: alias_catalog("openai-responses", "openai-responses"),
+            closes: AtomicUsize::new(0),
+        });
+        let accepted = open_task_host_session(ok_port.clone(), opened(false), Some(&pinned), &spec)
+            .expect("matching priority alias passes");
+        assert_eq!(ok_port.closes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            accepted.reported_model.as_ref().map(|m| m.id.as_str()),
+            Some("gpt-5.4-fast")
+        );
+
+        // Session-reported model.api mismatching catalog started entry is refused and closed.
+        let bad_reported = Arc::new(PriorityAliasPort {
+            reported_api: Some("openai-completions"),
+            catalog: alias_catalog("openai-responses", "openai-responses"),
+            closes: AtomicUsize::new(0),
+        });
+        let err = open_task_host_session(bad_reported.clone(), opened(false), Some(&pinned), &spec)
+            .err()
+            .expect("reported api mismatch refused");
+        assert!(err.message.starts_with("model_unavailable:"));
+        assert_eq!(bad_reported.closes.load(Ordering::SeqCst), 1);
+
+        // Catalog started entry API mismatching catalog pinned entry API is refused and closed.
+        let bad_catalog = Arc::new(PriorityAliasPort {
+            reported_api: Some("openai-completions"),
+            catalog: alias_catalog("openai-completions", "openai-responses"),
+            closes: AtomicUsize::new(0),
+        });
+        let err = open_task_host_session(bad_catalog.clone(), opened(false), Some(&pinned), &spec)
+            .err()
+            .expect("catalog api mismatch refused");
+        assert!(err.message.starts_with("model_unavailable:"));
+        assert_eq!(bad_catalog.closes.load(Ordering::SeqCst), 1);
+    }
 }

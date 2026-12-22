@@ -381,11 +381,20 @@ fn choose_within(
             "parent".into()
         };
     }
-    // The agent's own level outranks the category's default and every entry's own level: the gate
+    // The agent's own level outranks the category's default and every entry's own level
+    // (including `:variant` suffixes on non-explicit category/agent rungs): the gate
     // reviewer runs at high (omo e08804d330 gate-reviewer `variant`).
     if agent.thinking_level.is_some() {
         reasoning.clone_from(&agent.thinking_level);
         rung_reasoning.clear();
+        if choice.source != "explicit" {
+            input.user_model = input.user_model.map(|model| parse_variant(&model).0);
+            input.user_fallbacks = input
+                .user_fallbacks
+                .into_iter()
+                .map(|model| parse_variant(&model).0)
+                .collect();
+        }
     }
     let rerouted = choice.source != "explicit" && input.user_model.is_some();
     if rerouted {
@@ -899,6 +908,60 @@ mod tests {
         assert!(
             choice.fallback.is_some(),
             "fallback plan should be preserved for the remaining listed candidate"
+        );
+    }
+
+    #[test]
+    fn agent_thinking_level_outranks_category_variant_suffix_on_initial_and_fallback_but_not_explicit()
+     {
+        let mut agent = task_agent();
+        agent.thinking_level = Some("high".into());
+        let view = json!({
+            "categories": {
+                "c": {"models": ["a/one:low", "b/two:minimal"]}
+            }
+        });
+        let available = vec!["a/one".to_owned(), "b/two".to_owned()];
+        let choice = choose_model(
+            &agent,
+            &ModelRequest {
+                category: Some("c"),
+                ..ModelRequest::default()
+            },
+            &ModelContext {
+                view: Some(&view),
+                available: &available,
+                parent_model: Some("p/main"),
+            },
+        )
+        .expect("category choice");
+        assert_eq!(choice.model.as_deref(), Some("a/one"));
+        assert_eq!(choice.thinking.as_deref(), Some("high"));
+        let plan = choice.fallback.as_ref().expect("fallback plan");
+        assert_eq!(
+            resolve_without(plan, &["a".into()], &[], false),
+            Some(("b/two".into(), Some("high".into()))),
+            "fallback reroute must keep the agent's thinking level over a rung's :variant suffix"
+        );
+
+        let explicit = choose_model(
+            &agent,
+            &ModelRequest {
+                explicit_model: Some("a/one:low"),
+                ..ModelRequest::default()
+            },
+            &ModelContext {
+                view: Some(&view),
+                available: &available,
+                parent_model: Some("p/main"),
+            },
+        )
+        .expect("explicit choice");
+        assert_eq!(explicit.model.as_deref(), Some("a/one"));
+        assert_eq!(
+            explicit.thinking.as_deref(),
+            Some("low"),
+            "an explicit model's :variant suffix stays honored"
         );
     }
 }

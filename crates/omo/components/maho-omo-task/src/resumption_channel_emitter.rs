@@ -375,7 +375,7 @@ impl QueuedResumptionChannelEmitter {
         self: &Arc<Self>,
         mut state: std::sync::MutexGuard<'_, QueuedState>,
         emission: Emission,
-    ) -> EmissionFuture {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         state.next_id = state.next_id.wrapping_add(1);
         let id = state.next_id;
         match emission {

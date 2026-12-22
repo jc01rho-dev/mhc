@@ -1085,7 +1085,8 @@ mod tests {
             })
         }
         fn set_present(&self, value: bool) {
-            self.present.store(value, Ordering::SeqCst);
+            self.present
+                .store(value, std::sync::atomic::Ordering::SeqCst);
         }
         fn taken(&self) -> Vec<String> {
             self.notices
@@ -1097,10 +1098,13 @@ mod tests {
 
     impl crate::engine_run_pause::ResumeFailureNotifier for StubNotifier {
         fn pause_state(&self) -> Option<EngineHoldState> {
-            Some(hold(0, self.stopped.load(Ordering::SeqCst)))
+            Some(hold(
+                0,
+                self.stopped.load(std::sync::atomic::Ordering::SeqCst),
+            ))
         }
         fn notify_resume_failure(&self, _parent_session_id: &str, text: &str) -> bool {
-            if !self.present.load(Ordering::SeqCst) {
+            if !self.present.load(std::sync::atomic::Ordering::SeqCst) {
                 return false;
             }
             self.notices
@@ -1175,11 +1179,11 @@ mod tests {
     #[test]
     fn multiple_partial_resume_failures_across_stops_are_retained_and_delivered_in_order() {
         let notifier = StubNotifier::away();
-        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = attempts.clone();
         let (_dir, engine, bridge, _) = bridge_over(
             Arc::new(move || {
-                let n = seen.fetch_add(1, Ordering::SeqCst);
+                let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if n == 0 {
                     Err("paused child st_b restore failed (respawn_failed): first".into())
                 } else if n == 1 {
