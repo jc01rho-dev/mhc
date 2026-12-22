@@ -44,8 +44,8 @@ pub use isolation::{IsolationRuntime, create_isolation_runtime, isolation_backen
 pub use agents::resolve_task_agents;
 pub use child_model_scope::{
     AvailableModels, ChildModelScopeEmptyError, ChildModelScopeNotAppliedError,
-    ChildModelScopePort, ChildModelScopeRegistry, ChildScopedModel, allowed_providers_from_config,
-    apply_child_model_scope, child_model_scope,
+    ChildModelScopePort, ChildModelScopeRegistry, ChildModelScopeUnknownError, ChildScopedModel,
+    allowed_providers_from_config, apply_child_model_scope, child_model_scope,
 };
 pub use completion::{
     ParentModelFallback, ParentModelFallbackPhase, ParentModelFallbackReason,

@@ -8,6 +8,7 @@ pub mod mutate;
 pub mod notice_watermark;
 pub mod record;
 pub mod render;
+pub mod source_filter;
 pub mod types;
 
 #[cfg(test)]
@@ -41,6 +42,7 @@ pub use record::{
     parse_agreement_record, parse_agreement_records_jsonl, validate_agreement_source,
 };
 pub use render::render_agreements_section;
+pub use source_filter::{is_agreement_eligible_user_text, strip_gateway_envelope_boilerplate};
 pub use types::{
     AGREEMENT_TEXT_MAX_CHARS, AGREEMENTS_DESCRIPTION, AGREEMENTS_PATH, AgreementAuthor,
     AgreementExtractionRecord, AgreementItem, AgreementScope, AgreementSourceEvent,

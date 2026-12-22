@@ -288,10 +288,10 @@ impl TaskStatusUi {
     }
     pub fn schedule_sync(self: &Arc<Self>) {
         if !self.refresh_cached_records() {
-            self.state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .records_stale = true;
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !state.disposed {
+                state.records_stale = true;
+            }
         }
         self.schedule_paint(true);
     }
@@ -317,6 +317,9 @@ impl TaskStatusUi {
                     let stale = {
                         let mut state = ui.state.lock().unwrap_or_else(PoisonError::into_inner);
                         state.pending = None;
+                        if state.disposed {
+                            return;
+                        }
                         state.records_stale
                     };
                     if stale {

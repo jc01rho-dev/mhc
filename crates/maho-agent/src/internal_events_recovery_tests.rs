@@ -415,6 +415,7 @@ async fn a_claude_id_behind_both_recovery_wrappers_receives_its_records_at_the_i
             claude_turn_with_invoke_in_prose(last),
             &claude(),
             &[bash_schema()],
+            None,
         )
     });
     let records = channel_records(
@@ -492,7 +493,12 @@ async fn a_claude_id_behind_both_recovery_wrappers_receives_its_records_at_the_i
 // internal-events-recovery-rewrite.test.ts
 async fn assistant_end(ending: Ending) -> (AssistantMessage, Option<AssistantCapture>) {
     let stream_fn: StreamFn = Arc::new(move |_, _, _| {
-        wrap_stream_with_model_recovery(native_call_then_text(ending), &claude(), &[bash_schema()])
+        wrap_stream_with_model_recovery(
+            native_call_then_text(ending),
+            &claude(),
+            &[bash_schema()],
+            None,
+        )
     });
     let records = channel_records(
         PartialAgentState {

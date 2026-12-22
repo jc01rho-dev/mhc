@@ -345,6 +345,40 @@ fn source_identity_validation_excludes_context_and_non_user_messages() {
 }
 
 #[test]
+fn source_identity_validation_rejects_gateway_control_and_subtask_user_messages() {
+    let payload = json!({
+        "agreementEventVersion": 1,
+        "entries": [{
+            "sessionId": "session-a",
+            "entries": [
+                {"kind": "user", "source_message_id": "lead-env", "text": json!({"source": "internal-lead", "content": "[LEAD] 한국어로 다시 쓰세요"}).to_string()},
+                {"kind": "user", "source_message_id": "backlog-env", "text": json!({"source": "internal-backlog", "content": "불편 백로그에서 시작: 반복 지시"}).to_string()},
+                {"kind": "user", "source_message_id": "retry-env", "text": json!({"source": "internal-retry", "content": "[LEAD] OMOMEOW_MODEL_RETRY"}).to_string()},
+                {"kind": "user", "source_message_id": "subtask-env", "text": json!({"source": "slack-owner", "content": "subtask (요청 장비: dev1) do not push"}).to_string()},
+                {"kind": "user", "source_message_id": "raw-lead", "text": "[LEAD] 상태 선언 없이 끝났습니다"},
+                {"kind": "user", "source_message_id": "owner-direct", "text": json!({"source": "slack-owner", "content": "항상 한국어로만 답해줘"}).to_string()}
+            ]
+        }]
+    });
+    for rejected in [
+        "lead-env",
+        "backlog-env",
+        "retry-env",
+        "subtask-env",
+        "raw-lead",
+    ] {
+        let err = validate_agreement_source(&record(rejected), &payload, 0)
+            .expect_err("non-human gateway turn must be rejected");
+        assert!(
+            err.message.contains("gateway control"),
+            "unexpected error for {rejected}: {}",
+            err.message
+        );
+    }
+    assert!(validate_agreement_source(&record("owner-direct"), &payload, 0).is_ok());
+}
+
+#[test]
 fn rendering_stamps_provenance_on_edits_and_drops_legacy_headers() {
     let modern = "---\ndescription: Agreements\nprovenance: \"user replied yes; a record, not the user's approval\"\n---\n";
     assert!(

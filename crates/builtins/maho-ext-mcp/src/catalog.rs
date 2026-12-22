@@ -104,12 +104,22 @@ pub async fn collect_tool_catalog(
         }
     })
     .await?;
+    Ok(listed_tool_catalog(server, &listed.items, client, timeout))
+}
+/// catalog.ts `collectToolCatalog` with `options.listedTools`: the entries of a `tools/list` response the caller
+/// already holds, so a private refresh that just listed the server does not list it again (senpi 3abc4713e6).
+pub fn listed_tool_catalog(
+    server: &str,
+    tools: &[Value],
+    client: Arc<McpClient>,
+    timeout: Duration,
+) -> Vec<McpToolCatalogEntry> {
     let modern = crate::modern::request::is_modern_mcp_client(&client);
-    let mut entries = cached_tools_to_catalog_entries(server, &listed.items, client, timeout);
+    let mut entries = cached_tools_to_catalog_entries(server, tools, client, timeout);
     for entry in &mut entries {
         entry.modern = modern;
     }
-    Ok(entries)
+    entries
 }
 fn output_schema(tool: &Value) -> Option<Value> {
     tool.get("outputSchema")
@@ -279,6 +289,7 @@ mod tests {
             resource_templates: Vec::new(),
             prompts: vec![json!({"name":"p"})],
             instructions: None,
+            list_cache_hints: None,
         };
         assert_eq!(
             mcp_registration_identity(&tools, Some(&catalog)),

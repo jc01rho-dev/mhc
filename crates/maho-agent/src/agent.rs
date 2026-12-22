@@ -336,6 +336,21 @@ impl PendingMessageQueue {
     }
 }
 
+/// One claim's drain from `queue`, with the clear generation that drain observed, so the batch can
+/// still be given back while its consumption is not committed.
+struct ClaimedBatch {
+    queue: PendingQueue,
+    messages: Vec<AgentMessage>,
+    generation: u64,
+}
+
+/// The input a commit of claimed batches took, and whether a refused commit gave the rest back to
+/// its queue.
+struct CommittedInput {
+    messages: Vec<AgentMessage>,
+    gave_back: bool,
+}
+
 fn is_background_notice(message: &AgentMessage) -> bool {
     !matches!(
         message.role(),
@@ -454,8 +469,6 @@ struct AgentInner {
     next_transport_activity_id: AtomicU64,
     steering_queue: Mutex<PendingMessageQueue>,
     follow_up_queue: Mutex<PendingMessageQueue>,
-    /// The last run ended in a provider error with follow-ups queued: the next run takes them at its first turn.
-    follow_ups_parked: AtomicBool,
     active_run: Mutex<Option<ActiveRun>>,
     settings: Mutex<AgentSettings>,
 }
@@ -584,7 +597,6 @@ impl Agent {
                 follow_up_queue: Mutex::new(PendingMessageQueue::new(
                     options.follow_up_mode.unwrap_or(QueueMode::OneAtATime),
                 )),
-                follow_ups_parked: AtomicBool::new(false),
                 active_run: Mutex::new(None),
                 settings: Mutex::new(settings),
             }),
@@ -1072,10 +1084,10 @@ impl Agent {
         }
         self.clear_follow_up_queue();
         self.clear_steering_queue();
-        self.inner.follow_ups_parked.store(false, Ordering::SeqCst);
     }
 
-    /// Start a new prompt from text, a single message, or a batch of messages.
+    /// Start a new prompt from text, a single message, or a batch of messages. Input still queued
+    /// when the run starts reaches the model ahead of this prompt (senpi#6308).
     pub async fn prompt(&self, input: AgentPromptInput) {
         if lock(&self.inner.active_run).is_some() {
             panic!(
@@ -1219,6 +1231,7 @@ impl Agent {
                     content: UserContent::Blocks(content),
                     timestamp: now_ms(),
                     client_message_id: None,
+                    details: None,
                 }))]
             }
         }
@@ -1228,16 +1241,40 @@ impl Agent {
         self.run_with_lifecycle(|signal| {
             let messages = messages.clone();
             async move {
+                // Input queued before this prompt (a stopped or error-ended run left it) goes
+                // first, in submit order: steering, then follow-ups (senpi#6308).
+                let queued = match self.take_every_queued_message().await {
+                    Ok(queued) => queued,
+                    Err(error) => {
+                        let config = self.create_loop_config(options);
+                        crate::agent_loop::emit_run_failure(
+                            &config,
+                            error.0,
+                            true,
+                            &run_event_sink(self.clone(), signal.clone()),
+                        )
+                        .await;
+                        return;
+                    }
+                };
+                // A refused commit gave input submitted before this prompt back to the follow-up
+                // queue: the prompt queues behind it, so the run's own follow-up polls deliver both
+                // in submit order, and a second refusal leaves the prompt queued rather than lost.
+                let prompts = if queued.gave_back {
+                    for message in messages {
+                        self.follow_up(message);
+                    }
+                    queued.messages
+                } else {
+                    let mut prompts = queued.messages;
+                    prompts.extend(messages);
+                    prompts
+                };
                 let context = self.create_context_snapshot();
-                let mut config = self.create_loop_config(options);
-                // A run started from new input takes follow-ups an error-ended run parked; a retry
-                // or other continuation leaves them for that run (omo#14428).
-                if self.inner.follow_ups_parked.swap(false, Ordering::SeqCst) {
-                    config.take_follow_ups_at_start = true;
-                }
+                let config = self.create_loop_config(options);
                 crate::heap_future::heap_future(|| {
                     run_agent_loop(
-                        messages,
+                        prompts,
                         context,
                         config,
                         run_event_sink(self.clone(), signal.clone()),
@@ -1269,8 +1306,6 @@ impl Agent {
         options: PromptRunOptions,
         signal: Option<AbortSignal>,
     ) {
-        // This run starts from the queue itself, so it takes the parked input in the queue's own drain order.
-        self.inner.follow_ups_parked.store(false, Ordering::SeqCst);
         let config = self.create_loop_config(options);
         let messages = match self.take_queued_messages(queue).await {
             Ok(messages) => messages,
@@ -1352,6 +1387,7 @@ impl Agent {
             crate::internal_events::internal_loop_sink(self.inner.internal_channel.as_ref());
         if config.internal_progress_sink.is_some() {
             let agent = self.clone();
+            let run_signal = run_signal.clone();
             config.captured_event_sink = Some(Arc::new(move |event| {
                 let agent = agent.clone();
                 let run_signal = run_signal.clone();
@@ -1580,16 +1616,27 @@ impl Agent {
         }
     }
 
-    async fn take_queued_messages(
-        &self,
-        queue: PendingQueue,
-    ) -> Result<Vec<AgentMessage>, crate::local_failure::LocalFailure> {
-        let port = lock(&self.inner.settings)
+    /// The owner's queued-input port, with every error it reports tagged local.
+    fn local_queued_input_port(&self) -> Option<Arc<crate::local_failure::LocalFailurePort>> {
+        lock(&self.inner.settings)
             .queued_input_port
             .clone()
-            .map(crate::local_failure::local_failure_port);
+            .map(crate::local_failure::local_failure_port)
+    }
+
+    /// One drain of `queue`, claimed through the owner's port when there is one.
+    async fn claim_queued_batch(
+        &self,
+        port: Option<&crate::local_failure::LocalFailurePort>,
+        queue: PendingQueue,
+    ) -> ClaimedBatch {
         let Some(port) = port else {
-            return Ok(lock(self.pending_queue(queue)).drain());
+            let mut pending = lock(self.pending_queue(queue));
+            return ClaimedBatch {
+                queue,
+                messages: pending.drain(),
+                generation: pending.clear_generation(),
+            };
         };
         let generation = Arc::new(Mutex::new(
             lock(self.pending_queue(queue)).clear_generation(),
@@ -1606,19 +1653,102 @@ impl Agent {
                 }),
             )
             .await;
-        if !messages.is_empty()
-            && let Err(error) = port.commit_local(queue, messages.clone()).await
-        {
-            let claimed_generation = *lock(&generation);
-            port.release(
-                queue,
-                messages.clone(),
-                self.give_back(queue, messages, claimed_generation),
-            )
-            .await;
-            return Err(error);
+        let generation = *lock(&generation);
+        ClaimedBatch {
+            queue,
+            messages,
+            generation,
         }
-        Ok(messages)
+    }
+
+    /// Commits claimed batches as one consumption per queue, steering first. The owner records
+    /// committed input as consumed and never hands it out again, so a refused commit gives back
+    /// only the batches not yet committed, newest first so each prepend keeps submit order. With
+    /// nothing committed the refusal fails the take; once a queue is committed its input is taken,
+    /// and the refused rest waits in its queue for the run's own polls, which commit it again and
+    /// fail the run if the owner still refuses.
+    async fn commit_claimed_batches(
+        &self,
+        port: Option<&crate::local_failure::LocalFailurePort>,
+        batches: Vec<ClaimedBatch>,
+    ) -> Result<CommittedInput, crate::local_failure::LocalFailure> {
+        let Some(port) = port else {
+            return Ok(CommittedInput {
+                messages: batches
+                    .into_iter()
+                    .flat_map(|batch| batch.messages)
+                    .collect(),
+                gave_back: false,
+            });
+        };
+        let mut taken = Vec::new();
+        let mut committed = Vec::new();
+        for queue in [PendingQueue::Steering, PendingQueue::FollowUp] {
+            let messages: Vec<AgentMessage> = batches
+                .iter()
+                .filter(|batch| batch.queue == queue)
+                .flat_map(|batch| batch.messages.iter().cloned())
+                .collect();
+            if messages.is_empty() {
+                continue;
+            }
+            if let Err(error) = port.commit_local(queue, messages.clone()).await {
+                let uncommitted = batches
+                    .into_iter()
+                    .filter(|batch| !committed.contains(&batch.queue));
+                for batch in uncommitted.rev() {
+                    let give_back =
+                        self.give_back(batch.queue, batch.messages.clone(), batch.generation);
+                    port.release(batch.queue, batch.messages, give_back).await;
+                }
+                return if committed.is_empty() {
+                    Err(error)
+                } else {
+                    Ok(CommittedInput {
+                        messages: taken,
+                        gave_back: true,
+                    })
+                };
+            }
+            committed.push(queue);
+            taken.extend(messages);
+        }
+        Ok(CommittedInput {
+            messages: taken,
+            gave_back: false,
+        })
+    }
+
+    async fn take_queued_messages(
+        &self,
+        queue: PendingQueue,
+    ) -> Result<Vec<AgentMessage>, crate::local_failure::LocalFailure> {
+        let port = self.local_queued_input_port();
+        let batch = self.claim_queued_batch(port.as_deref(), queue).await;
+        self.commit_claimed_batches(port.as_deref(), vec![batch])
+            .await
+            .map(|committed| committed.messages)
+    }
+
+    /// Every message still queued when new input starts a run, steering first: it was submitted
+    /// before that input, so the model reads it first (senpi#6308). Each queue drains whole,
+    /// whatever its mode, so none of it lands behind the prompt. Every drain is claimed before any
+    /// commit, so a refused commit never strands input an earlier commit already consumed.
+    async fn take_every_queued_message(
+        &self,
+    ) -> Result<CommittedInput, crate::local_failure::LocalFailure> {
+        let port = self.local_queued_input_port();
+        let mut batches = Vec::new();
+        for queue in [PendingQueue::Steering, PendingQueue::FollowUp] {
+            while lock(self.pending_queue(queue)).has_items() {
+                let batch = self.claim_queued_batch(port.as_deref(), queue).await;
+                if batch.messages.is_empty() {
+                    break;
+                }
+                batches.push(batch);
+            }
+        }
+        self.commit_claimed_batches(port.as_deref(), batches).await
     }
 
     pub fn set_finish_turn(&self, callback: Option<crate::types::FinishTurn>) {
@@ -1688,7 +1818,7 @@ impl Agent {
 
         // A provider-returned terminal error/abort has no safe implicit owner for
         // queued work. Park it until an external retry/compaction owner continues,
-        // or until a later admitted prompt drains it through the normal queue poll.
+        // or until a later admitted prompt takes it ahead of its own input.
         loop {
             let run_continues = {
                 let active_run = lock(&self.inner.active_run);
@@ -1716,28 +1846,6 @@ impl Agent {
             self.emit_listener_failure(listener_failure_slot.as_ref(), &run_signal)
                 .await;
         }
-
-        if !self.is_active_run(&run_signal) {
-            guard.finished = true;
-            return Ok(());
-        }
-
-        // Follow-ups an error-ended run parked join the next run's first turn boundary, so their
-        // entries are written even when that run's provider request fails too (omo#14428). A
-        // suppressed drain only hands this run's post-run decision to its owner (a retry, a
-        // compaction, agent_before_settle); the mark affects only the next run, so it holds either way.
-        let follow_ups_parked = !run_signal.aborted()
-            && lock(&self.inner.follow_up_queue).has_items()
-            && lock(&self.inner.state)
-                .messages()
-                .last()
-                .and_then(|last| last.as_assistant())
-                .is_some_and(|assistant| {
-                    assistant.stop_reason == maho_ai::types::StopReason::Error
-                });
-        self.inner
-            .follow_ups_parked
-            .store(follow_ups_parked, Ordering::SeqCst);
 
         guard.finished = true;
         Ok(())

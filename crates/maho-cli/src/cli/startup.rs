@@ -172,6 +172,7 @@ pub fn session_model_entries(
                 M::High => Some(T::High),
                 M::Xhigh => Some(T::Xhigh),
                 M::Max => Some(T::Max),
+                M::Persistent => Some(T::Persistent),
             });
             let service_tier = match entry.service_tier.as_deref() {
                 None => None,

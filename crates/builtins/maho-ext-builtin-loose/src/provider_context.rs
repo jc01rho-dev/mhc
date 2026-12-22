@@ -48,6 +48,7 @@ mod tests {
             content: UserContent::Text(text.into()),
             timestamp: 1,
             client_message_id: None,
+            details: None,
         })
     }
 

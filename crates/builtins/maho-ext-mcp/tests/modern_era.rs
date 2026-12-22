@@ -362,6 +362,30 @@ async fn consumes_a_per_request_sse_discovery_response() {
     assert_eq!(requests.lock().unwrap().len(), 1);
 }
 
+/// era.test.ts "ignores an SSE error addressed to a different request before the discovery result" (senpi#7826).
+#[tokio::test]
+async fn ignores_an_sse_error_addressed_to_a_different_request_before_the_discovery_result() {
+    let error = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "error": {"code": -32601, "message": "Method not found"},
+    });
+    let body = format!("data: {error}\n\ndata: {}\n\n", discovery());
+    let (_, fetch) = scripted(vec![Ok(ProbeHttpResponse {
+        status: 200,
+        content_type: Some("text/event-stream".into()),
+        body,
+    })]);
+    assert!(matches!(
+        probe_http_era(&url(), fetch, &options()).await.unwrap(),
+        EraOutcome::Modern {
+            retry: false,
+            discovery: Some(_),
+            ..
+        }
+    ));
+}
+
 #[tokio::test]
 async fn sends_discover_with_only_metadata_under_a_string_id() {
     let seen = Arc::new(Mutex::new(Vec::new()));

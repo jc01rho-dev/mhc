@@ -146,6 +146,17 @@ fn notify_resume_failure_respects_owner_transition_mode_and_ui_presence() {
     assert!(!runtime.notify_resume_failure("session", "warning"));
     assert!(ui.notifications.lock().expect("notifications").is_empty());
 
+    // Non-print/json modes with `has_ui == false` (e.g. RPC or detached TUI) -> deferred.
+    for mode in [ExtensionMode::Rpc, ExtensionMode::Tui] {
+        let mut headless = crate::support::context();
+        headless.ui = ui.clone();
+        headless.mode = mode;
+        headless.has_ui = false;
+        runtime.capture_from(&headless);
+        assert!(!runtime.notify_resume_failure("session", "warning"));
+    }
+    assert!(ui.notifications.lock().expect("notifications").is_empty());
+
     // TUI with bound UI -> delivered once as a warning notification.
     runtime.capture_from(&ctx);
     assert!(runtime.notify_resume_failure("session", "Resume warning"));

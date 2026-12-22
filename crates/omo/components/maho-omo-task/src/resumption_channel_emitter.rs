@@ -46,7 +46,7 @@ enum Emission {
 struct QueueEntry {
     id: u64,
     wake: Option<tokio::sync::oneshot::Sender<()>>,
-    waiters: Vec<tokio::sync::oneshot::Sender<()>>,
+    waiters: Vec<tokio::sync::oneshot::Sender<bool>>,
 }
 struct QueuedState {
     last_ids: String,
@@ -70,6 +70,7 @@ pub struct QueuedResumptionChannelEmitter {
 struct QueueGuard {
     emitter: Arc<QueuedResumptionChannelEmitter>,
     id: u64,
+    completed: bool,
 }
 impl Drop for QueueGuard {
     fn drop(&mut self) {
@@ -92,7 +93,7 @@ impl Drop for QueueGuard {
         };
         if let Some(entry) = removed {
             for waiter in entry.waiters {
-                let _ = waiter.send(());
+                let _ = waiter.send(self.completed);
             }
         }
         if let Some(wake) = next_wake {
@@ -311,11 +312,39 @@ impl QueuedResumptionChannelEmitter {
         if let Some(queued_id) = state.refresh_queued
             && let Some(entry) = state.queue.iter_mut().find(|entry| entry.id == queued_id)
         {
-            let (sender, receiver) = tokio::sync::oneshot::channel();
+            let (sender, mut receiver) = tokio::sync::oneshot::channel();
             entry.waiters.push(sender);
             drop(state);
+            let emitter = self.clone();
             return Box::pin(async move {
-                let _ = receiver.await;
+                loop {
+                    if matches!(receiver.await, Ok(true)) {
+                        return;
+                    }
+                    let next = {
+                        let mut state = emitter
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(queued_id) = state.refresh_queued
+                            && let Some(entry) =
+                                state.queue.iter_mut().find(|entry| entry.id == queued_id)
+                        {
+                            let (sender, rx) = tokio::sync::oneshot::channel();
+                            entry.waiters.push(sender);
+                            Err(rx)
+                        } else {
+                            Ok(emitter.enqueue_locked(state, Emission::Changed))
+                        }
+                    };
+                    match next {
+                        Ok(future) => {
+                            future.await;
+                            return;
+                        }
+                        Err(rx) => receiver = rx,
+                    }
+                }
             });
         }
         self.enqueue_locked(state, Emission::Changed)
@@ -374,10 +403,11 @@ impl QueuedResumptionChannelEmitter {
         let guard = QueueGuard {
             emitter: self.clone(),
             id,
+            completed: false,
         };
         let emitter = self.clone();
         Box::pin(async move {
-            let _guard = guard;
+            let mut guard = guard;
             if let Some(turn_rx) = turn_rx {
                 let _ = turn_rx.await;
             }
@@ -393,6 +423,7 @@ impl QueuedResumptionChannelEmitter {
             if matches!(emission, Emission::Changed | Emission::Snapshot)
                 && !emitter.active.load(std::sync::atomic::Ordering::SeqCst)
             {
+                guard.completed = true;
                 return;
             }
             let mut channels = Vec::new();
@@ -457,11 +488,13 @@ impl QueuedResumptionChannelEmitter {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if matches!(emission, Emission::Changed) && ids == state.last_ids {
+                    guard.completed = true;
                     return;
                 }
                 state.last_ids = ids;
             }
             emitter.events.emit(RESUMPTION_CHANNEL_STATE_EVENT, &json!({"source":"senpi-task","kind":"children","activeCount":channels.len(),"items":channels,"channels":channels}));
+            guard.completed = true;
         })
     }
 }
