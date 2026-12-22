@@ -80,6 +80,7 @@ pub enum StaleLockReapAction {
     LockTorn,
     TerminalRecorded,
     ReleaseSettled,
+    ReleaseShadowed,
 }
 
 impl StaleLockReapAction {
@@ -91,6 +92,7 @@ impl StaleLockReapAction {
             Self::LockTorn => "lock-torn",
             Self::TerminalRecorded => "terminal-recorded",
             Self::ReleaseSettled => "release-settled",
+            Self::ReleaseShadowed => "release-shadowed",
         }
     }
 }
@@ -346,13 +348,13 @@ fn settled_sentinel(
     None
 }
 
-/// The session's first reconcile check (DESIGN.r3 13b c.14): the active reservation's launcher is dead
-/// on this host and its run already has a sentinel for this generation, so only the release is missing.
+/// The session rechecks this under the finalize lock. Neither an already settled reservation nor a
+/// dead attempt shadowed by historical evidence (omo #16844) should publish a second terminal artifact.
 pub fn is_settled_under_dead_launcher(reflection_dir: &Path, probe: &StaleLockProbe<'_>) -> bool {
     matches!(
         decide_stale_reflection_lock(reflection_dir, probe).1,
         StaleLockDecision::Reap {
-            action: StaleLockReapAction::ReleaseSettled,
+            action: StaleLockReapAction::ReleaseSettled | StaleLockReapAction::ReleaseShadowed,
             ..
         }
     )
@@ -690,6 +692,110 @@ fn decide_stuck(
     )
 }
 
+/// A JSON object read as evidence; anything missing, unreadable or not an object reads as `Null`.
+fn evidence_fields(path: &Path, probe: &StaleLockProbe<'_>) -> Value {
+    match read_text(path, probe) {
+        TextRead::Text(text) => parse_json(&text)
+            .filter(Value::is_object)
+            .unwrap_or(Value::Null),
+        TextRead::Missing | TextRead::Unreadable => Value::Null,
+    }
+}
+
+/// JavaScript truthiness of an optional JSON field.
+fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
+        Some(Value::Array(_) | Value::Object(_)) => true,
+    }
+}
+
+/// Legacy run ids could recur across reservations, including another attempt 1. An earlier final of
+/// any outcome (failed, timed_out, merged, ...) can therefore hide an unfinished ledger from the
+/// session scan, which skips every run dir holding a terminal record. Never adopt that final as the
+/// new attempt's result. Only release after the holder, publisher, supervisor and child are all gone
+/// (omo #16844).
+fn shadowed_by_earlier_final(
+    reflection_dir: &Path,
+    run_id: &str,
+    probe: &StaleLockProbe<'_>,
+) -> bool {
+    let dir = reflection_dir.join("runs").join(run_id);
+    let final_record = evidence_fields(&dir.join("final.json"), probe);
+    if final_record.get("runId").and_then(Value::as_str) != Some(run_id)
+        || !final_record.get("outcome").is_some_and(Value::is_string)
+    {
+        return false;
+    }
+    let Some(finished) = iso_millis(final_record.get("finishedAt")) else {
+        return false;
+    };
+    let active = evidence_fields(&reflection_dir.join("active.lock"), probe);
+    if !is_reserved_run(&active) || active.get("runId").and_then(Value::as_str) != Some(run_id) {
+        return false;
+    }
+    let Some(reserved) = iso_millis(active.get("reservedAt")) else {
+        return false;
+    };
+    let current = evidence_fields(&dir.join("ledger.json"), probe);
+    if !valid_ledger(&current, run_id) {
+        return false;
+    }
+    let Some(started) = iso_millis(current.get("startedAt")) else {
+        return false;
+    };
+    if reserved > started || finished >= started {
+        return false;
+    }
+    if ["queued", "finalizePhase", "finalizedAt", "finalizeOutcome"]
+        .iter()
+        .any(|key| truthy(current.get(*key)))
+    {
+        return false;
+    }
+    let Some(deadline_at) = current.get("deadlineAt").and_then(Value::as_f64) else {
+        return false;
+    };
+    if probe.now() <= (reserved + REFLECTION_LAUNCH_WINDOW_MS).max(deadline_at) {
+        return false;
+    }
+    match final_record.get("generation") {
+        None => {}
+        Some(Value::String(generation))
+            if parse_rfc3339(generation).is_some_and(|at| (at as f64) < started) => {}
+        Some(_) => return false,
+    }
+
+    let outcome = evidence_fields(&dir.join("outcome.json"), probe);
+    if outcome.get("runId").and_then(Value::as_str) != Some(run_id) {
+        return false;
+    }
+    let Some(exited) = iso_millis(outcome.get("finishedAt")) else {
+        return false;
+    };
+    if exited > finished {
+        return false;
+    }
+    // Within a single reservation the attempt number, not just the timestamps, must prove a retry.
+    if finished >= reserved {
+        let prior = outcome.get("attempt").and_then(Value::as_f64);
+        let latest = current.get("attempt").and_then(Value::as_f64);
+        let (Some(prior), Some(latest)) = (prior, latest) else {
+            return false;
+        };
+        if prior >= latest {
+            return false;
+        }
+    }
+    matches!(
+        recorded_processes(&current, probe, classify_recorded_process),
+        RecordedProcesses::NotLive
+    )
+}
+
 pub fn decide_stale_reflection_lock(
     reflection_dir: &Path,
     probe: &StaleLockProbe<'_>,
@@ -697,6 +803,16 @@ pub fn decide_stale_reflection_lock(
     let verdict = classify_reflection_lock_holder(reflection_dir, &probe.base);
     let decision = match &verdict {
         ReflectionLockVerdict::None | ReflectionLockVerdict::Live { .. } => StaleLockDecision::None,
+        // rule:shadowed-failure
+        ReflectionLockVerdict::Dead { run_id }
+            if shadowed_by_earlier_final(reflection_dir, run_id, probe) =>
+        {
+            reap_decision(
+                StaleLockReapAction::ReleaseShadowed,
+                run_id,
+                "an earlier run's final record shadows an expired attempt with no live processes",
+            )
+        }
         // rule:finalize
         ReflectionLockVerdict::Dead { run_id } => StaleLockDecision::Finalize {
             run_id: run_id.clone(),
@@ -1200,7 +1316,9 @@ fn settle_under_finalize_lock(
         }
         // An earlier settle wrote the sentinel and stopped before releasing (REVIEW-2 N2): only release,
         // inside this finalize lock and after the re-decide above (DESIGN.r4 c.20).
-        StaleLockReapAction::TerminalRecorded | StaleLockReapAction::ReleaseSettled => {
+        StaleLockReapAction::TerminalRecorded
+        | StaleLockReapAction::ReleaseSettled
+        | StaleLockReapAction::ReleaseShadowed => {
             let released = release_reservation(context, run_id)?;
             return if released.released {
                 Ok(MinimalSettle::Settled {

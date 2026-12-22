@@ -88,6 +88,8 @@ impl WatchQueueState {
                         }
                     }
                 }
+                // A queued resync is replaced, not kept: one forced read covers every discarded batch, and the
+                // caller still reads once a queued snapshot or attach end already asked for it.
                 WatchItem::Resync => {}
                 other => kept.push_back(other),
             }

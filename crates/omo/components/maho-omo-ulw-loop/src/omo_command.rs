@@ -23,7 +23,7 @@ pub async fn run_omo_status(cwd: &Path, session_id: Option<&str>) -> CommandResu
         };
     };
     let scope = ulw_loop_core::paths::UlwLoopScope::new(session_id);
-    match ulw_loop_core::plan_io::read_ulw_loop_plan(cwd, Some(&scope)) {
+    match ulw_loop_core::plan_io::peek_ulw_loop_plan(cwd, Some(&scope)) {
         Ok(plan) => {
             let summary = ulw_loop_core::plan_crud::summarize_ulw_loop_plan(&plan);
             let val = serde_json::json!({

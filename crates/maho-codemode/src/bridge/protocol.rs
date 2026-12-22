@@ -272,6 +272,7 @@ fn valid_host_message(value: &Value) -> bool {
             nonempty(value, "cellId")
                 && string(value, "code")
                 && optional(value, "timeoutMs", |v| integer(v, 1))
+                && optional(value, "modelEnv", map_strings)
                 && optional(value, "envRoot", Value::is_string)
                 && optional(value, "sourceFile", |v| {
                     v.as_str().is_some_and(|s| !s.is_empty())

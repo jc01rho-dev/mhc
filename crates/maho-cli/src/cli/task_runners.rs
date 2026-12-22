@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use senpi_task::runners::rpc::{
     model_admission::{RpcModelAdmissionOptions, create_rpc_model_admission},
     process::RpcSpawnDescriptor,
-    spawn::{RpcSpawnRuntime, build_rpc_model_catalog_spawn, build_rpc_spawn},
+    spawn::{RpcSpawnRuntime, build_rpc_model_catalog_spawn, build_rpc_spawn_for_engine},
 };
 use senpi_task::runners::rpc_process::RpcProcessRunnerOptions;
 
@@ -221,6 +221,12 @@ pub fn live_parent_registry(
 pub fn native_child_session_manager(
     child: &senpi_task::runners::in_process::child_options::ChildSessionOptions,
 ) -> Result<maho_core::session_manager::SessionManager, senpi_task::host::HostError> {
+    // An ephemeral child keeps no transcript (senpi#8850): it runs on an in-memory session.
+    if !child.session_manager.is_persisted() {
+        return Ok(maho_core::session_manager::SessionManager::in_memory(
+            &child.cwd, None, None,
+        ));
+    }
     super::default_extensions::register_history_load_folds();
     maho_core::session_manager::SessionManager::open(
         &child.session_manager.session_file().to_string_lossy(),
@@ -688,9 +694,21 @@ pub fn native_rpc_options(
         on_warning: None,
     };
     let catalog = runtime.clone();
+    let native_engine_version = {
+        let current = maho_core::engine_build_identity::engine_version();
+        if senpi_task::runners::engine_spawned_by::engine_accepts_spawned_by(Some(current)) {
+            current
+        } else {
+            senpi_task::runners::engine_spawned_by::SPAWNED_BY_MIN_ENGINE_VERSION
+        }
+    };
     RpcProcessRunnerOptions {
         build_spawn: Some(Arc::new(move |spec| {
-            native_profile(build_rpc_spawn(spec, &runtime))
+            native_profile(build_rpc_spawn_for_engine(
+                spec,
+                &runtime,
+                Some(native_engine_version),
+            ))
         })),
         model_admission: Some(create_rpc_model_admission(RpcModelAdmissionOptions {
             build_spawn: Some(Arc::new(move |spec| {

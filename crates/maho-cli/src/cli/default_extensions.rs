@@ -864,6 +864,60 @@ impl senpi_task::host::SenpiModelRegistry for Registry {
             .find(provider, model)
             .map(|model| serde_json::to_value(model).expect("model serialization"))
     }
+    // omo #16731/#16732: the task manager's spawn-plan recheck refreshes the live extension
+    // catalog through the host registry. The manager is synchronous and runs off the async tool
+    // runtime, so drive the async refresh on a short-lived current-thread worker, the same bridge
+    // the memory facts/reflection launchers use.
+    fn catalog_refresh_supported(&self) -> bool {
+        self.0.catalog_refresh_supported()
+    }
+    fn refresh_catalog_blocking(
+        &self,
+        options: senpi_task::host::CatalogRefreshOptions,
+    ) -> Result<senpi_task::host::CatalogRefreshReport, senpi_task::host::HostError> {
+        let registry = self.0.clone();
+        let joined = std::thread::scope(|scope| {
+            scope
+                .spawn(
+                    move || -> Result<maho_ai::models::ModelsRefreshResult, String> {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|error| error.to_string())?;
+                        runtime.block_on(async move {
+                            let result = tokio::time::timeout(
+                                std::time::Duration::from_millis(15_000),
+                                registry.refresh(maho_ai::models::ModelsRefreshOptions {
+                                    allow_network: Some(options.allow_network),
+                                    force: Some(options.force),
+                                    ..Default::default()
+                                }),
+                            )
+                            .await
+                            .map_err(|_| {
+                                "model catalog refresh timed out after 15000ms".to_string()
+                            })?
+                            .map_err(|failure| failure.message)?;
+                            Ok(result)
+                        })
+                    },
+                )
+                .join()
+        });
+        match joined {
+            Ok(Ok(result)) => Ok(senpi_task::host::CatalogRefreshReport {
+                errors: result
+                    .errors
+                    .into_iter()
+                    .map(|(provider, error)| (provider, error.message))
+                    .collect(),
+            }),
+            Ok(Err(message)) => Err(senpi_task::host::HostError { message }),
+            Err(_) => Err(senpi_task::host::HostError {
+                message: "catalog refresh worker panicked".to_string(),
+            }),
+        }
+    }
 }
 /// What one child task's cancel adds to the Task owner's `session_stop` answer (senpi#7084): a cancelled task is
 /// stopped; one that is gone, already finished or on another run epoch is no failure; a cancel that waits on the

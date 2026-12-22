@@ -435,3 +435,63 @@ fn three_pass_reference_validator_and_scaffolder_crlf_and_junk_detector_contract
         .collect();
     assert_eq!(rules, vec!["prose-pin", "self-compare", "fixed-sleep"]);
 }
+
+#[test]
+fn project_local_declaration_exempts_only_the_named_skill() {
+    let Some(bun) = find_bun() else {
+        return;
+    };
+    let repo = repo_root();
+
+    // Each sentence sits on its own line; only `git_master` may be reported, once per line.
+    let sentences = [
+        "If the environment provides a `project-check` skill (some repositories define one project-locally), use it alongside the `git_master` skill.",
+        "When the project-local `project-check` skill is available, use the `git_master` skill.",
+        "When the project-local skill `project-check` is available, use the `git_master` skill.",
+        "If the `project-check` skill is project-local and is available, use the `git_master` skill.",
+        "When the session lists the `git_master` skill, use project-local configuration.",
+        "When the project-local `/project-check` skill is available, use the `git_master` skill.",
+        "If the skill `project-check` is project-local and is available, use the `git_master` skill.",
+        "If the environment provides the `git_master` skill (with project-local configuration), use it.",
+    ];
+    let first_sentence_line = 6;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let local_skill = temp.path().join("local-name");
+    std::fs::create_dir_all(&local_skill).expect("mkdir local-name");
+    std::fs::write(
+        local_skill.join("SKILL.md"),
+        format!(
+            "---\nname: local-name\ndescription: Local name fixture\n---\n\n{}\n",
+            sentences.join("\n")
+        ),
+    )
+    .expect("write local-name SKILL.md");
+
+    let audit = Command::new(&bun)
+        .arg(repo.join("tools/check-skill-refs.mjs"))
+        .arg("--repo-root")
+        .arg(&repo)
+        .arg(&local_skill)
+        .current_dir(&repo)
+        .output()
+        .expect("run check-skill-refs on local-name fixture");
+    assert!(!audit.status.success());
+    let stdout = String::from_utf8_lossy(&audit.stdout);
+    let findings: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.contains("[skill-name] unresolved "))
+        .collect();
+    assert_eq!(findings.len(), sentences.len(), "findings:\n{stdout}");
+    for offset in 0..sentences.len() {
+        let expected = format!(
+            ":{}: [skill-name] unresolved \"git_master\" (did you mean \"git-master\"?)",
+            first_sentence_line + offset
+        );
+        assert!(
+            findings.iter().any(|line| line.ends_with(&expected)),
+            "missing {expected} in:\n{stdout}"
+        );
+    }
+    assert!(!stdout.contains("unresolved \"project-check\""));
+}

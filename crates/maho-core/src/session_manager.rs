@@ -3197,6 +3197,15 @@ impl SessionManager {
             entry.insert("details".to_owned(), details);
         }
         let entry = Value::Object(entry);
+        // Ticket consumption can append at message_start, before message_end sees the existing entry.
+        let _persist = (custom_type
+            == crate::extensions::session_control_types::SESSION_CONTROL_DELIVERY_TYPE)
+            .then(|| {
+                crate::delivery_timing::begin_delivery_phase(
+                    crate::delivery_timing::DeliveryPhase::Persist,
+                )
+            })
+            .flatten();
         self.append_entry_owned_by(entry.clone(), recovery_owner);
         entry
     }

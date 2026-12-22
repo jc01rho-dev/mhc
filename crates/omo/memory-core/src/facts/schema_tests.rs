@@ -20,6 +20,7 @@ fn test_identity_paths(root: PathBuf) -> MemoryIdentityPaths {
         facts_queue: runtime.join("facts-queue"),
         memory_usage: runtime.join("memory-usage"),
         memory_maintenance: runtime.join("memory-maintenance"),
+        child_work: runtime.join("child-work"),
         facts: runtime.join("facts"),
         notices: runtime.join("notices"),
         tool_receipts: runtime.join("tool-receipts"),

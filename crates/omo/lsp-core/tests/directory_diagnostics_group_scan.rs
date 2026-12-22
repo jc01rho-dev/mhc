@@ -152,8 +152,8 @@ impl ManagedLspClient for FakeGroupClient {
             tokio::task::yield_now().await;
             outcome.map(|items| LspDiagnosticsResult {
                 items,
-                transient_error: None,
                 unconfirmed: None,
+                transient_error: None,
             })
         })
     }

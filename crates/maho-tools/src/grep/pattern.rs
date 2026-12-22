@@ -64,7 +64,7 @@ async fn search(
     request: GrepEngineRequest,
     signal: &AbortSignal,
 ) -> Result<GrepEngineResult, GrepEngineError> {
-    if std::env::var("SENPI_GREP_ENGINE").as_deref() == Ok("rg") {
+    if super::select_engine::rg_forced() {
         return super::rg_engine::search(request, signal).await;
     }
     match super::native_engine::search(request.clone(), signal).await {

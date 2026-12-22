@@ -40,13 +40,13 @@ pub fn with_ulw_loop_mutation_lock<T>(
     with_state_lock(&lock_path, options, |_token| f())
 }
 
-pub fn read_ulw_loop_plan_sync(
+fn read_ulw_loop_plan_readonly(
     repo_root: impl AsRef<Path>,
     scope: Option<&UlwLoopScope>,
 ) -> Result<UlwLoopPlan, UlwLoopError> {
     let path = ulw_loop_goals_path(&repo_root, scope);
     let dir = ulw_loop_dir(&repo_root, scope);
-    let mut parsed = match reconcile_plan(&dir) {
+    let parsed = match reconcile_plan(&dir) {
         Some(p) => p,
         None => {
             let rel = repo_relative(
@@ -76,6 +76,15 @@ pub fn read_ulw_loop_plan_sync(
             "ULW_LOOP_PLAN_INVALID",
         ));
     }
+
+    Ok(parsed)
+}
+
+pub fn read_ulw_loop_plan_sync(
+    repo_root: impl AsRef<Path>,
+    scope: Option<&UlwLoopScope>,
+) -> Result<UlwLoopPlan, UlwLoopError> {
+    let mut parsed = read_ulw_loop_plan_readonly(&repo_root, scope)?;
 
     let is_aggregate = parsed.codex_goal_mode.as_deref().unwrap_or("per_story") == "aggregate";
     if is_aggregate {
@@ -125,6 +134,17 @@ pub fn read_ulw_loop_plan(
     let dir = ulw_loop_dir(&repo_root, scope);
     let _ = materialize_sync(&dir);
     read_ulw_loop_plan_sync(repo_root, scope)
+}
+
+/// The plan [`read_ulw_loop_plan`] would read, without refreshing the materialized views,
+/// running legacy objective migrations, or taking the mutation lock: read-only observers (session
+/// hooks, status peeks) never write.
+/// Upstream 7a6ae96a2b `peekPlan`.
+pub fn peek_ulw_loop_plan(
+    repo_root: impl AsRef<Path>,
+    scope: Option<&UlwLoopScope>,
+) -> Result<UlwLoopPlan, UlwLoopError> {
+    read_ulw_loop_plan_readonly(repo_root, scope)
 }
 
 pub fn list_ulw_loop_session_ids(repo_root: impl AsRef<Path>) -> Vec<String> {

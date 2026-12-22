@@ -1,11 +1,23 @@
-pub const NATIVE_GREP_ABI_VERSION: &str = "2";
-pub fn verify_native_abi() -> Result<(), crate::definition::ToolError> {
-    if maho_grep::senpi_grep_abi_sentinel() == NATIVE_GREP_ABI_VERSION {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeGrepSentinelMismatch {
+    pub actual: String,
+}
+impl std::fmt::Display for NativeGrepSentinelMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Native grep ABI mismatch in maho-grep: expected __senpiGrepAbi2() === \"{}\" and a grep function, got __senpiGrepAbi2() === \"{}\"",
+            maho_grep::NATIVE_GREP_ABI_VERSION,
+            self.actual
+        )
+    }
+}
+pub fn verify_native_abi(actual: &str) -> Result<(), NativeGrepSentinelMismatch> {
+    if actual == maho_grep::NATIVE_GREP_ABI_VERSION {
         Ok(())
     } else {
-        Err(crate::definition::ToolError::Message(
-            "Native grep ABI mismatch: expected __senpiGrepAbi2() === \"2\" and a grep function"
-                .into(),
-        ))
+        Err(NativeGrepSentinelMismatch {
+            actual: actual.to_string(),
+        })
     }
 }

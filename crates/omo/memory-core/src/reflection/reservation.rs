@@ -18,7 +18,7 @@ use crate::locks::lock_record::{CreateLockRecordOptions, create_lock_record};
 use crate::locks::process_identity::get_process_start_identity;
 use crate::support::host::hostname;
 use crate::support::random::random_uuid;
-use crate::support::time::{format_rfc3339_millis, now_iso};
+use crate::support::time::{format_rfc3339_millis, now_iso, now_millis, parse_rfc3339};
 
 use super::machine::{
     CapturedConversation, CompleteOptions, EvaluationAction, JournalSnapshot, MachineState,
@@ -33,6 +33,7 @@ use super::park::{
 use super::park_file::{
     PARK_FILENAME, ReflectionParkFile, ReflectionParkTransition, unlink_if_present,
 };
+use super::run_id_high_water::{record_reflection_run_id_mark, reflection_run_number};
 
 /// Resolves the transcript journal for a session id.
 pub type GetJournal =
@@ -354,6 +355,17 @@ impl ReflectionReservationStore {
         options: CompleteOptions,
         failure: Option<&ReflectionFailureSignal>,
     ) -> Result<CompletionWithPark, ReservationError> {
+        self.complete_with_park_options(run_id, outcome, options, failure, false)
+    }
+
+    pub fn complete_with_park_options(
+        &self,
+        run_id: &str,
+        outcome: ReflectionOutcome,
+        options: CompleteOptions,
+        failure: Option<&ReflectionFailureSignal>,
+        all_entries_dropped: bool,
+    ) -> Result<CompletionWithPark, ReservationError> {
         self.locked(Some(run_id), None, || {
             let current = self.read_state_unlocked()?;
             let park_file = ReflectionParkFile::new(&self.identity.paths.reflection);
@@ -436,11 +448,12 @@ impl ReflectionReservationStore {
                 write_dream_state(&self.identity.paths.runtime, &(self.now_iso)(), run_id)?;
             }
 
-            let park = park_file.transition(
+            let park = park_file.transition_with_drop(
                 active_run.as_ref(),
                 run_id,
                 outcome,
                 failure,
+                all_entries_dropped,
                 &(self.now_iso)(),
             )?;
             let mut next_state = transition.state;
@@ -492,6 +505,25 @@ impl ReflectionReservationStore {
                     state,
                 },
             })
+        })
+    }
+
+    /// No worker took ownership. Leave the journal and pending request for a healthy launcher
+    /// (omo #16886). Only the exact reservation generation that failed is released.
+    pub fn release_failed_launch(&self, run: &ReservedRun) -> Result<(), ReservationError> {
+        self.locked(Some(&run.run_id), None, || {
+            // A late rejection may refer to a prior generation of the same legacy run ID.
+            if let Some(active) = read_run(&self.active_path)?
+                && active.run_id == run.run_id
+                && active.reserved_at == run.reserved_at
+                && active.launcher_pid == run.launcher_pid
+                && active.launcher_hostname == run.launcher_hostname
+                && active.launcher_machine_id == run.launcher_machine_id
+                && active.launcher_process_start == run.launcher_process_start
+            {
+                write_optional_run(&self.active_path, None)?;
+            }
+            Ok(())
         })
     }
 
@@ -556,6 +588,41 @@ impl ReflectionReservationStore {
             };
             self.write_state_unlocked(&next_state)?;
             Ok(promoted)
+        })
+    }
+
+    /// Moves `pending.json` aside as `pending.json.stale-<time>` (bytes unchanged) when `is_stale` decides the
+    /// queued run must never launch late (omo #15917): nothing promotes it afterwards, and its run id stays
+    /// minted. `is_stale` sees the state and when `pending.json` was last written (epoch millis), under the
+    /// scheduler lock. Returns the run set aside. `wait_timeout_ms` of zero reports contention without blocking.
+    pub fn set_aside_pending(
+        &self,
+        is_stale: &dyn Fn(&ReservationState, Option<i64>) -> bool,
+        wait_timeout_ms: Option<u64>,
+    ) -> Result<Option<ReservedRun>, ReservationError> {
+        self.locked_with_wait(None, wait_timeout_ms, None, || {
+            let state = self.read_state_unlocked()?;
+            let Some(pending) = state.pending.clone() else {
+                return Ok(None);
+            };
+            let written_at = std::fs::metadata(&self.pending_path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok());
+            if !is_stale(&state, written_at) {
+                return Ok(None);
+            }
+            let reflection_dir = &self.identity.paths.reflection;
+            let run_number = reflection_run_number(&pending.run_id);
+            if run_number > 0 {
+                record_reflection_run_id_mark(reflection_dir, run_number)?;
+            }
+            let bytes = std::fs::read_to_string(&self.pending_path)?;
+            let at = parse_rfc3339(&(self.now_iso)()).unwrap_or_else(now_millis);
+            let moved =
+                move_reservation_file_aside(reflection_dir, "pending.json", "stale", &bytes, at)?;
+            Ok(moved.map(|_| pending))
         })
     }
 
@@ -760,16 +827,29 @@ fn write_optional_run(path: &Path, run: Option<&ReservedRun>) -> std::io::Result
     }
 }
 
-/// Moves a torn `active.lock` aside as `active.lock.torn-<time>`, bytes unchanged, never deleting it
-/// (omo #11976 case E). The caller holds the scheduler lock and has proven no run is live. Returns the
-/// new name, or `None` when the lock is gone or no longer the bytes the caller decided on.
+/// Moves a torn `active.lock` aside as `active.lock.torn-<time>` (omo #11976 case E); see
+/// [`move_reservation_file_aside`].
 pub fn move_torn_reservation_aside(
     reflection_dir: &Path,
     expected: &str,
     at_millis: i64,
 ) -> std::io::Result<Option<String>> {
-    let active_path = reflection_dir.join("active.lock");
-    let current = match std::fs::read_to_string(&active_path) {
+    move_reservation_file_aside(reflection_dir, "active.lock", "torn", expected, at_millis)
+}
+
+/// Moves a reservation file aside as `<file>.<label>-<time>`, bytes unchanged, never deleting it: a torn
+/// `active.lock` (omo #11976 case E, label `torn`) or a `pending.json` queued behind a stale holder (omo
+/// #15917, label `stale`). The caller holds the scheduler lock and has decided the file must never run.
+/// Returns the new name, or `None` when the file is gone or no longer the bytes the caller decided on.
+pub fn move_reservation_file_aside(
+    reflection_dir: &Path,
+    file: &str,
+    label: &str,
+    expected: &str,
+    at_millis: i64,
+) -> std::io::Result<Option<String>> {
+    let path = reflection_dir.join(file);
+    let current = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -778,8 +858,8 @@ pub fn move_torn_reservation_aside(
         return Ok(None);
     }
     let stamp = format_rfc3339_millis(at_millis).replace([':', '.'], "-");
-    let name = format!("active.lock.torn-{stamp}");
-    std::fs::rename(&active_path, reflection_dir.join(&name))?;
+    let name = format!("{file}.{label}-{stamp}");
+    std::fs::rename(&path, reflection_dir.join(&name))?;
     Ok(Some(name))
 }
 

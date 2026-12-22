@@ -19,6 +19,8 @@ mod schema_5101;
 mod schema_5179;
 #[path = "schema_5183.rs"]
 mod schema_5183;
+#[path = "schema_evidence.rs"]
+mod schema_evidence;
 #[path = "schema_json.rs"]
 mod schema_json;
 #[path = "telemetry_switch.rs"]

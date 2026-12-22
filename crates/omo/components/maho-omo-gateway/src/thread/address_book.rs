@@ -144,6 +144,8 @@ pub struct AddressEntry {
     pub updated_at: Option<String>,
     pub thread_id: String,
     pub error_note: Option<String>,
+    /// A disk fallback whose host failed with something other than a dead endpoint: that host may still hold a session.
+    pub host_unanswered: bool,
     pub endpoint: Option<AddressEndpoint>,
     pub surface: Option<ThreadSurface>,
     pub alive: bool,
@@ -224,6 +226,8 @@ fn from_disk(
         updated_at: session.updated_at.clone(),
         thread_id: session.durable_id.clone(),
         error_note: failure.map(str::to_owned),
+        host_unanswered: failure.is_some()
+            && host.is_some_and(|host| host.reason.as_deref() != Some("dead")),
         surface: endpoint
             .as_ref()
             .map(|endpoint| derive_surface(Some(endpoint.kind), None, &endpoint.socket)),
@@ -338,6 +342,7 @@ pub fn assemble_address_book(
                     updated_at,
                     thread_id: durable_id.clone(),
                     error_note: None,
+                    host_unanswered: false,
                     endpoint: Some(AddressEndpoint {
                         kind,
                         socket: host.socket.clone(),

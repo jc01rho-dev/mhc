@@ -14,6 +14,7 @@ use crate::manager::execution_mode::ExecutionMode;
 use crate::manager::isolation_wiring::IsolationSettings;
 use crate::runners::RunnerFailure;
 use crate::runners::in_process::shared_tool_filter::ChildToolRef;
+use crate::senpi::catalog_refresh::RefreshableModelCatalog;
 use crate::state::{IsolationMergeMode, ResolvedModelRecord, TaskRecord, TaskStatus};
 use crate::steering::DestructionPort;
 
@@ -207,6 +208,12 @@ pub type ChildPlanner = Arc<
     dyn Fn(&ManagerStartSpec) -> Result<ResolvedChildPlan, Box<PlanResolutionError>> + Send + Sync,
 >;
 
+/// The live registry's refreshable catalog, read per spawn. A plan refused as `model_unavailable`
+/// is re-planned once after one forced catalog refresh, so a stale extension catalog never refuses
+/// a model its provider already serves (omo #16731). `None` disables the recheck.
+pub type ModelCatalogResolver =
+    Arc<dyn Fn() -> Option<Arc<dyn RefreshableModelCatalog>> + Send + Sync>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartedTask {
     pub task_id: String,
@@ -214,6 +221,7 @@ pub struct StartedTask {
     pub status: TaskStatus,
     pub name: String,
     pub resolved_model: Option<ResolvedModelRecord>,
+    pub route: Option<crate::manager::task_route::TaskRoute>,
     pub queue_position: Option<usize>,
     pub name_warning: Option<String>,
 }
@@ -424,6 +432,8 @@ pub struct TaskManagerOptions {
     pub store: crate::store::TaskRecordStore,
     pub runners: ManagedRunners,
     pub planner: ChildPlanner,
+    /// Optional live-catalog refresh seam for the `model_unavailable` one-refresh recheck.
+    pub model_catalog: Option<ModelCatalogResolver>,
     pub config: ManagerConfig,
     pub cwd: String,
     pub now: Option<Clock>,
@@ -446,6 +456,7 @@ pub struct TaskManagerOptions {
     pub cloud_runner: Option<Arc<dyn ManagedRunner>>,
     pub cloud_available: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub cloud_offload: CloudOffloadConfig,
+    pub resolve_route_gateway: Option<crate::manager::task_route::ResolveRouteGateway>,
 }
 
 impl TaskManagerOptions {
@@ -469,6 +480,7 @@ impl TaskManagerOptions {
             store,
             runners,
             planner,
+            model_catalog: None,
             config: ManagerConfig::default(),
             cwd: cwd.into(),
             now: None,
@@ -485,6 +497,7 @@ impl TaskManagerOptions {
             cloud_runner: None,
             cloud_available: None,
             cloud_offload: CloudOffloadConfig::default(),
+            resolve_route_gateway: None,
         }
     }
 }

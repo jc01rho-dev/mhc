@@ -260,7 +260,222 @@ async fn qa(executable: &Path) -> Result<i32, String> {
             println!("PASS supervisor {platform}/{mode}; resources cleaned");
         }
     }
+    for observer in ["both", "bootstrap", "supervisor"] {
+        qa_supervisor_deadline_evidence(executable, observer).await?;
+    }
+    qa_supervisor_early_group_term(executable).await?;
+    qa_supervisor_bootstrap_grace_without_supervisor_clock(executable).await?;
     Ok(0)
+}
+
+/// Upstream `memory-run-supervisor.integration.test.ts`:
+/// "#given the deadline fired (<observer>) #when the clock steps back before the child closes
+/// #then both records retain timedOut". The deadline is recorded by whichever enforcer
+/// observes it, so a clock that steps back before the model closes cannot erase the timeout.
+async fn qa_supervisor_deadline_evidence(executable: &Path, observer: &str) -> Result<(), String> {
+    let mut harness = memory_run_supervisor_ic8_harness::Ic8Harness::new(executable.into(), vec![]);
+    let result = async {
+        let mut run = harness.make_run("stubborn").await?;
+        // given: in the split cases only one observer ever sees 2000.
+        if observer != "both" {
+            harness.split_bootstrap_clock(&mut run, 1000.0)?;
+        }
+        let mut supervisor = harness.launch_supervisor(&run, "posix")?;
+        harness
+            .wait_for_path(&run.root.join("child-started.json"))
+            .await?;
+        let child_pid = harness.wait_for_ledger_child(&run).await?;
+        harness.track_process_group(child_pid);
+        match observer {
+            "bootstrap" => harness.advance_bootstrap_clock(&run, 2000.0)?,
+            _ => harness.advance_clock(&run, 2000.0)?,
+        }
+        // The deadline TERM receipt: each enforcer records the signal under its own pid, so the
+        // bootstrap's own TERM is `posix-SIGTERM-<childPid>.json` while the supervisor's group
+        // TERM is a different `posix-SIGTERM-*` file.
+        let bootstrap_term = format!("posix-SIGTERM-{child_pid}.json");
+        if observer == "supervisor" {
+            maho_omo_memory::worker::supervisor_test_signals::wait_for_filesystem_state(
+                &run.root,
+                || async {
+                    let entries = std::fs::read_dir(&run.root)
+                        .map_err(|error| error.to_string())?
+                        .filter_map(Result::ok)
+                        .filter_map(|entry| entry.file_name().into_string().ok())
+                        .collect::<Vec<_>>();
+                    let supervisor_term = entries
+                        .iter()
+                        .any(|name| name.starts_with("posix-SIGTERM-") && *name != bootstrap_term);
+                    Ok(supervisor_term.then_some(()))
+                },
+                memory_run_supervisor_ic8_harness::IC8_WAIT_MS,
+                "supervisor's group TERM",
+            )
+            .await?;
+        } else {
+            harness
+                .wait_for_path(&run.root.join(&bootstrap_term))
+                .await?;
+        }
+        harness
+            .wait_for_path(&run.root.join("child-terminated.json"))
+            .await?;
+        // when: a clock that steps back before the child closes.
+        harness.advance_clock(&run, 1500.0)?;
+        if run.bootstrap_clock.is_some() {
+            harness.advance_bootstrap_clock(&run, 1500.0)?;
+        }
+        harness.wait_for_exit(&mut supervisor).await?;
+        harness.untrack_process_group(child_pid);
+        // then: both durable records retain the timeout.
+        let outcome: run_artifacts::RunOutcome =
+            run_artifacts::read_run_json(&run.root.join("outcome.json"))
+                .map_err(|error| error.to_string())?;
+        if !outcome.timed_out {
+            return Err(format!(
+                "{observer}: outcome lost timedOut after the clock step"
+            ));
+        }
+        // The stubborn fixture never exits, so the bootstrap writes child-exit only when the
+        // model closes on its own; when it is present it must retain the timeout too.
+        if run.root.join("child-exit.json").exists() {
+            let child: serde_json::Value =
+                run_artifacts::read_run_json(&run.root.join("child-exit.json"))
+                    .map_err(|error| error.to_string())?;
+            if child["timedOut"] != serde_json::json!(true) {
+                return Err(format!("{observer}: child-exit lost timedOut: {child}"));
+            }
+        }
+        Ok::<_, String>(())
+    }
+    .await;
+    let cleanup = harness.cleanup().await;
+    result?;
+    cleanup?;
+    println!("PASS supervisor deadline evidence {observer}; resources cleaned");
+    Ok(())
+}
+
+/// Upstream `memory-run-supervisor.integration.test.ts`: "#given a group TERM before the
+/// deadline #when the model closes #then neither record reports timeout". A plain TERM is not
+/// a timeout, so it must not arm the bootstrap's grace bound or record evidence.
+#[cfg(unix)]
+async fn qa_supervisor_early_group_term(executable: &Path) -> Result<(), String> {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+    let mut harness = memory_run_supervisor_ic8_harness::Ic8Harness::new(executable.into(), vec![]);
+    let result = async {
+        let run = harness.make_run("graceful").await?;
+        let mut supervisor = harness.launch_supervisor(&run, "posix")?;
+        harness
+            .wait_for_path(&run.root.join("child-started.json"))
+            .await?;
+        let child_pid = harness.wait_for_ledger_child(&run).await?;
+        harness.track_process_group(child_pid);
+        kill(
+            Pid::from_raw(-i32::try_from(child_pid).map_err(|error| error.to_string())?),
+            Signal::SIGTERM,
+        )
+        .map_err(|error| error.to_string())?;
+        let status = harness.wait_for_exit(&mut supervisor).await?;
+        harness.untrack_process_group(child_pid);
+        if !status.success() {
+            return Err(format!("supervisor exited {status}"));
+        }
+        let outcome: run_artifacts::RunOutcome =
+            run_artifacts::read_run_json(&run.root.join("outcome.json"))
+                .map_err(|error| error.to_string())?;
+        if outcome.timed_out
+            || outcome.child_exit.code != Some(0)
+            || outcome.child_exit.signal.is_some()
+        {
+            return Err(format!("early TERM reported a timeout: {outcome:?}"));
+        }
+        let child: serde_json::Value =
+            run_artifacts::read_run_json(&run.root.join("child-exit.json"))
+                .map_err(|error| error.to_string())?;
+        if child["timedOut"] != serde_json::json!(false) {
+            return Err(format!("early TERM recorded timedOut: {child}"));
+        }
+        Ok::<_, String>(())
+    }
+    .await;
+    let cleanup = harness.cleanup().await;
+    result?;
+    cleanup?;
+    println!("PASS supervisor early group TERM does not report timeout; resources cleaned");
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn qa_supervisor_early_group_term(_executable: &Path) -> Result<(), String> {
+    // A group TERM is a POSIX concept; the win32 deadline path tree-kills instead.
+    Ok(())
+}
+
+/// Upstream `memory-run-supervisor.ic8.test.ts`: "#given only the supervisor clock fired #when
+/// it dies after TERM #then the bootstrap still enforces grace". The supervisor records the
+/// deadline before TERM, so the bootstrap's own handler keeps the grace bound even though its
+/// clock never crossed the deadline and the supervisor is gone.
+#[cfg(unix)]
+async fn qa_supervisor_bootstrap_grace_without_supervisor_clock(
+    executable: &Path,
+) -> Result<(), String> {
+    let mut harness = memory_run_supervisor_ic8_harness::Ic8Harness::new(executable.into(), vec![]);
+    let result = async {
+        let mut run = harness.make_run("stubborn").await?;
+        harness.split_bootstrap_clock(&mut run, 1000.0)?;
+        let mut supervisor = harness.launch_supervisor(&run, "posix")?;
+        harness
+            .wait_for_path(&run.root.join("child-started.json"))
+            .await?;
+        let child_pid = harness.wait_for_ledger_child(&run).await?;
+        harness.track_process_group(child_pid);
+        harness.advance_clock(&run, 2000.0)?;
+        harness
+            .wait_for_path(&run.root.join("child-terminated.json"))
+            .await?;
+        // when: the supervisor dies (SIGKILL) after TERM while the bootstrap's clock is behind.
+        let supervisor_pid = supervisor.id().ok_or("supervisor pid missing")?;
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(
+                i32::try_from(supervisor_pid).map_err(|error| error.to_string())?,
+            ),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .map_err(|error| error.to_string())?;
+        harness.wait_for_exit(&mut supervisor).await?;
+        // The bootstrap's own group SIGKILL proves the grace bound held without the supervisor
+        // and with its clock still behind; the exit socket then sees the model group close.
+        harness
+            .wait_for_path(&run.root.join(format!("posix-SIGKILL-{child_pid}.json")))
+            .await?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            &mut run.exit.child_exited,
+        )
+        .await
+        .map_err(|_| "bootstrap did not contain the model with its clock still behind".to_owned())?
+        .map_err(|error| error.to_string())??;
+        harness.untrack_process_group(child_pid);
+        if run.root.join("outcome.json").exists() {
+            return Err("a killed supervisor still published an outcome".into());
+        }
+        Ok::<_, String>(())
+    }
+    .await;
+    let cleanup = harness.cleanup().await;
+    result?;
+    cleanup?;
+    println!("PASS supervisor loss keeps the bootstrap grace bound; resources cleaned");
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn qa_supervisor_bootstrap_grace_without_supervisor_clock(
+    _executable: &Path,
+) -> Result<(), String> {
+    Ok(())
 }
 
 async fn qa_outcome_authority(executable: &Path) -> Result<(), String> {
@@ -523,6 +738,7 @@ async fn qa_facts(executable: &Path) -> Result<(), String> {
                 },
             )
         }),
+        catalog: None,
         env: BTreeMap::from([
             ("HOME".into(), home.to_string_lossy().into_owned()),
             (
@@ -1089,6 +1305,7 @@ async fn qa_reflection(executable: &Path, dream: bool) -> Result<(), String> {
                 env: &env,
                 sources: &[],
                 launcher: &launcher,
+                catalog: None,
                 parent_session_file: None,
                 parent_cwd: None,
                 route: None,
