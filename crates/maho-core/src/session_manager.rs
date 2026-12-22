@@ -2252,6 +2252,12 @@ impl SessionManager {
         true
     }
 
+    /// Whether the current session file still waits for its version migration (senpi#8483). A session branched off it
+    /// writes its own file and is not held back.
+    fn migration_deferred(&self) -> bool {
+        self.deferred_migration.is_some() && self.deferred_migration == self.session_file
+    }
+
     /// senpi `_assertCompleteTranscript` (senpi#8483): a rewrite may only write the whole history. A trimmed
     /// mirror holds the tail only, and an entry set without its header would write a file that reads as a
     /// session and is not.
@@ -2392,7 +2398,7 @@ impl SessionManager {
         let Some(session_file) = self.session_file.clone() else {
             return Ok(());
         };
-        if self.deferred_migration.as_deref() == Some(session_file.as_str()) {
+        if self.migration_deferred() {
             return Err(std::io::Error::other(
                 "Session migration deferred. Restore directory write access and reopen before appending.",
             ));
@@ -3086,7 +3092,7 @@ impl SessionManager {
     fn trim_mirror_to(&mut self, first_kept_entry_id: Option<&str>, compaction_id: Option<&str>) {
         // The file of a deferred migration still holds the old version: whole-history reads must keep coming from
         // the migrated mirror (senpi#8483).
-        if self.deferred_migration.is_some() {
+        if self.migration_deferred() {
             return;
         }
         let position = |id: Option<&str>| {
