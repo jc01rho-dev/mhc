@@ -3,7 +3,7 @@
 //! back through one channel that `poll` drains once per frame, so the TUI loop never blocks on the
 //! endpoint; only `connect` and `close` block.
 use crate::{
-    attach_client::{AttachClient, AttachRequestOptions, RequestError},
+    attach_client::{AttachClient, AttachRequestOptions, CancelSignal, RequestError},
     attach_dialogs::{AttachDialogs, AttachEditorHost},
     chat_viewport::{ChatViewportOptions, create_chat_viewport},
     components::{
@@ -24,11 +24,7 @@ use std::{
     collections::VecDeque,
     path::Path,
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, atomic::AtomicBool, mpsc},
     time::{Duration, Instant},
 };
 
@@ -40,10 +36,10 @@ pub const ATTACH_CLIENT_CAPABILITIES: [&str; 3] = ["interactive_user", "question
 const HISTORY_RETRY_BASE_MS: u64 = 1_000;
 const HISTORY_RETRY_MAX_MS: u64 = 5_000;
 
-fn sleep_with_cancel(ms: u64, signal: &AtomicBool, client: &AttachClient) -> bool {
+fn sleep_with_cancel(ms: u64, signal: &CancelSignal, client: &AttachClient) -> bool {
     let deadline = Instant::now() + Duration::from_millis(ms);
     loop {
-        if signal.load(Ordering::SeqCst) || !client.is_connected() {
+        if signal.is_cancelled() || !client.is_connected() {
             return false;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -63,24 +59,24 @@ fn history_with_retry(
     deadline_ms: Option<u64>,
     retry_base_ms: u64,
     retry_max_ms: u64,
-    signal: &Arc<AtomicBool>,
+    signal: &CancelSignal,
     mut on_timeout: impl FnMut(u32),
 ) -> Result<Value, String> {
     let mut attempt: u32 = 1;
     loop {
-        if signal.load(Ordering::SeqCst) {
+        if signal.is_cancelled() {
             return Err("History load interrupted".to_owned());
         }
         match client.request_with_options(
             command.clone(),
             AttachRequestOptions {
                 deadline_ms,
-                signal: Some(Arc::clone(signal)),
+                signal: Some(signal.clone()),
             },
         ) {
             Ok(response) => return Ok(response),
             Err(RequestError::TimedOut { .. }) => {
-                if signal.load(Ordering::SeqCst) {
+                if signal.is_cancelled() {
                     return Err("History load interrupted".to_owned());
                 }
                 on_timeout(attempt);
@@ -92,7 +88,7 @@ fn history_with_retry(
                 attempt = attempt.saturating_add(1);
             }
             Err(error) => {
-                return Err(if signal.load(Ordering::SeqCst) {
+                return Err(if signal.is_cancelled() {
                     "History load interrupted".to_owned()
                 } else {
                     error.to_string()
@@ -185,7 +181,7 @@ pub struct AttachedTui {
     history_request_deadline_ms: Option<u64>,
     history_retry_base_ms: u64,
     history_retry_max_ms: u64,
-    cancel: Arc<AtomicBool>,
+    cancel: CancelSignal,
 }
 
 impl AttachedTui {
@@ -308,7 +304,7 @@ impl AttachedTui {
             history_request_deadline_ms: None,
             history_retry_base_ms: HISTORY_RETRY_BASE_MS,
             history_retry_max_ms: HISTORY_RETRY_MAX_MS,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: CancelSignal::default(),
         }
     }
 
@@ -325,9 +321,10 @@ impl AttachedTui {
         self
     }
 
-    /// A flag another thread sets to abort a retrying history load (the TUI's interrupt signal).
+    /// A flag another thread sets to abort a retrying history load (the TUI's interrupt signal). The view only
+    /// reads it: `close` cancels through the view's own flag.
     pub fn with_cancel_signal(mut self, signal: Arc<AtomicBool>) -> Self {
-        self.cancel = signal;
+        self.cancel = CancelSignal::following(signal);
         self
     }
 
@@ -549,11 +546,11 @@ impl AttachedTui {
             self.history_command(&session_id),
             AttachRequestOptions {
                 deadline_ms: self.history_request_deadline_ms,
-                signal: Some(Arc::clone(&self.cancel)),
+                signal: Some(self.cancel.clone()),
             },
         ) {
             Ok(response) => response,
-            Err(RequestError::TimedOut { .. }) if !self.cancel.load(Ordering::SeqCst) => {
+            Err(RequestError::TimedOut { .. }) if !self.cancel.is_cancelled() => {
                 self.history_buffer = Some(Vec::new());
                 self.load_history(&session_id, true);
                 return Ok(());
@@ -844,7 +841,7 @@ impl AttachedTui {
         let deadline = self.history_request_deadline_ms;
         let base = self.history_retry_base_ms;
         let max = self.history_retry_max_ms;
-        let signal = Arc::clone(&self.cancel);
+        let signal = self.cancel.clone();
         std::thread::spawn(move || {
             if after_timeout && !sleep_with_cancel(base.min(max), &signal, &client) {
                 // Connect left the view buffering live records until history settles.
@@ -904,7 +901,7 @@ impl AttachedTui {
             return Ok(());
         }
         self.closing = true;
-        self.cancel.store(true, Ordering::SeqCst);
+        self.cancel.cancel();
         self.dialogs.borrow_mut().dispose();
         let (client, session_id) = {
             let link = self.link.borrow();
@@ -965,7 +962,10 @@ mod tests {
         attach_test_endpoint::{AnswerBehavior, Endpoint, EndpointOptions},
         theme::ColorMode,
     };
-    use std::time::{Duration, Instant};
+    use std::{
+        sync::atomic::Ordering,
+        time::{Duration, Instant},
+    };
 
     fn new_view() -> AttachedTui {
         let directory = tempfile::tempdir().expect("temp dir");
@@ -1400,6 +1400,26 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn closing_stops_the_history_load_without_setting_the_callers_flag() {
+        let endpoint = Endpoint::start(EndpointOptions {
+            hold: vec!["get_entries".to_owned()],
+            ..Default::default()
+        });
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let mut view = new_view()
+            .with_history_retry(Some(30), 60_000, 60_000)
+            .with_cancel_signal(Arc::clone(&interrupted));
+        view.connect(&endpoint.path, "durable", 80, None)
+            .expect("attachment stays open after a timed-out history read");
+        view.close().expect("release succeeds");
+        let stopped =
+            std::iter::from_fn(|| view.incoming.recv_timeout(Duration::from_secs(5)).ok())
+                .any(|event| matches!(event, Incoming::HistoryFailed(_)));
+        assert!(stopped, "closing ends the retrying load");
+        assert!(!interrupted.load(Ordering::SeqCst));
     }
 
     #[test]
