@@ -72,9 +72,9 @@ pub async fn read_footprint_regions(pid: u32) -> FootprintRegionsReading {
     )
     .await;
     match output {
-        Ok(Ok(output)) if output.status.success() => {
-            parse_vmmap_summary(&String::from_utf8_lossy(&output.stdout))
-        }
+        Ok(Ok(output)) if output.status.success() => FootprintRegionsReading::Regions(
+            parse_vmmap_summary(&String::from_utf8_lossy(&output.stdout)),
+        ),
         Ok(Ok(output)) => {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
             FootprintRegionsReading::Error(if stderr.is_empty() {
@@ -232,7 +232,7 @@ TOTAL             2G        1.2G       1.2G       12M          25K
 
     #[test]
     fn a_reading_serializes_to_the_report_shape() {
-        let json = parse_vmmap_summary(SUMMARY).to_json();
+        let json = FootprintRegionsReading::Regions(parse_vmmap_summary(SUMMARY)).to_json();
         assert_eq!(json["footprintBytes"], 4 * 1024 * 1024 * 1024u64);
         assert_eq!(json["top"][0]["name"], "MALLOC_NANO");
         assert_eq!(json["top"][0]["dirtyBytes"], 900 * 1024 * 1024);

@@ -6140,6 +6140,8 @@ mod tests {
             "\n",
         );
         std::fs::write(&path, original).expect("write");
+        // Opened before the directory lost write access: without its holder directory the open itself is refused.
+        std::fs::create_dir_all(tmp.path().join("session-holders").join("sess")).expect("holders");
         let mode = |mode| {
             std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode))
                 .expect("chmod");
