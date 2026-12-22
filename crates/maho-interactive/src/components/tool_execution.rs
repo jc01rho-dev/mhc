@@ -110,8 +110,6 @@ pub struct ToolExecutionComponent {
     /// The card's result with model-only text parts removed, built once per result update so a
     /// render never rebuilds it.
     render_result: Option<Rc<ToolExecutionResult>>,
-    cached_lines: Option<Vec<String>>,
-    cached_width: Option<usize>,
     last_display_signature: Option<String>,
     /// senpi `displayReleased`: the renderer's content was released and is rebuilt on the next render.
     display_released: bool,
@@ -169,8 +167,6 @@ impl ToolExecutionComponent {
             todo_strike_frames_left: None,
             result: None,
             render_result: None,
-            cached_lines: None,
-            cached_width: None,
             last_display_signature: None,
             display_released: false,
             theme,
@@ -582,8 +578,6 @@ impl ToolExecutionComponent {
 
     fn invalidate_render_cache(&mut self) {
         self.cache_memory.drop_lines();
-        self.cached_lines = None;
-        self.cached_width = None;
         self.exploration_cache.replace(None);
     }
 }
@@ -606,10 +600,8 @@ impl Component for ToolExecutionComponent {
 
         // Every state change reaches `update_display` (or `stop_animation`), which drops this cache,
         // so a cached frame for this width is current.
-        if let Some(cached) = &self.cached_lines
-            && self.cached_width == Some(width)
-        {
-            return cached.clone();
+        if let Some(cached) = self.cache_memory.read_lines(width) {
+            return cached;
         }
 
         let mut lines: Vec<String> = Vec::new();
@@ -637,9 +629,7 @@ impl Component for ToolExecutionComponent {
             lines.extend(images.render(width));
         }
 
-        self.cached_width = Some(width);
-        self.cache_memory.store_lines(&lines);
-        self.cached_lines = Some(lines.clone());
+        self.cache_memory.store_lines(width, &lines);
         lines
     }
 
