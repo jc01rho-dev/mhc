@@ -9,6 +9,51 @@ use maho_tui::autocomplete::{
 };
 use maho_tui::dollar_invocation_autocomplete::find_dollar_skill_mentions;
 
+#[test]
+fn mention_names_are_owned_by_each_provider() {
+    use maho_tui::autocomplete::MentionRange;
+    let debugging = CombinedAutocompleteProvider::new(
+        vec![CommandSpec::command("skill:debugging")],
+        "/tmp",
+        None,
+    );
+    let frontend = CombinedAutocompleteProvider::new(
+        vec![CommandSpec::command("skill:frontend")],
+        "/tmp",
+        None,
+    );
+    assert_eq!(
+        debugging.get_mention_ranges("$debugging $frontend"),
+        [MentionRange { start: 0, end: 10 }]
+    );
+    assert_eq!(
+        frontend.get_mention_ranges("$debugging $frontend"),
+        [MentionRange { start: 11, end: 20 }]
+    );
+    assert_eq!(
+        debugging.get_mention_ranges("$debugging $frontend"),
+        [MentionRange { start: 0, end: 10 }]
+    );
+}
+
+#[test]
+fn mention_ranges_stay_in_step_with_suggestions_after_caller_list_changes() {
+    let mut commands = vec![CommandSpec::command("skill:debugging")];
+    // The constructor takes ownership; cloning is the Rust equivalent of keeping the caller's array.
+    let mut provider = CombinedAutocompleteProvider::new(commands.clone(), "/tmp", None);
+    assert!(provider.get_mention_ranges("$later").is_empty());
+    commands.push(CommandSpec::command("skill:later"));
+    let suggests_later = values(&mut provider, "$lat")
+        .iter()
+        .any(|value| value == "$later");
+    assert_eq!(
+        !provider.get_mention_ranges("$later").is_empty(),
+        suggests_later
+    );
+    assert!(!suggests_later);
+    assert_eq!(commands.len(), 2);
+}
+
 fn commands() -> Vec<CommandSpec> {
     vec![
         CommandSpec::with_description("model", "Select a model"),

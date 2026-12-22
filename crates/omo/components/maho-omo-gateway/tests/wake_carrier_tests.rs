@@ -692,7 +692,7 @@ fn given_carrier_a_carrying_an_open_session_whose_last_row_was_settled_when_carr
     s.h.path("s1");
     assert!(is_open(&wake(&s.carrier, "s1")));
     let before = s.h.store.woken().list().expect("list");
-    for row in s.h.store.list(Some("s1"), None).expect("rows") {
+    for row in s.h.store.list(Some("s1"), None, None).expect("rows") {
         s.h.store
             .refuse_queued(
                 s.h.store.now(),
@@ -1061,4 +1061,73 @@ fn given_a_woken_session_when_the_wake_arms_the_timer_then_one_renewal_tick_is_s
     assert_eq!(evaluate(&s.carrier, "s1"), CarrierEvaluation::Released);
     assert_eq!(s.schedule.run_queued(), 1);
     assert!(s.schedule.delays().is_empty());
+}
+
+#[test]
+fn given_many_distinct_sessions_woken_sequentially_when_they_settle_then_serial_chains_are_evicted()
+{
+    let s = setup(Knobs::default());
+    for index in 0..100 {
+        let id = format!("missing-{index}");
+        assert_eq!(wake(&s.carrier, &id), CarrierWakeOutcome::Gone);
+    }
+    assert_eq!(s.carrier.serial_chain_count(), 0);
+}
+
+#[test]
+fn given_two_threads_waking_the_same_session_concurrently_when_both_finish_then_serial_chain_is_evicted()
+ {
+    let s = setup(Knobs::default());
+    s.h.path("shared");
+    std::thread::scope(|scope| {
+        let t1 = scope.spawn(|| wake(&s.carrier, "shared"));
+        let t2 = scope.spawn(|| wake(&s.carrier, "shared"));
+        assert!(is_open(&t1.join().expect("thread 1")));
+        assert!(is_open(&t2.join().expect("thread 2")));
+    });
+    assert_eq!(s.carrier.serial_chain_count(), 0);
+}
+
+#[test]
+fn given_stop_racing_arm_while_schedule_runs_when_arm_finishes_then_returned_cancel_is_invoked() {
+    let h = WakeHarness::new();
+    let fake = FakeEngineHost::new(FakeEngineOptions::default());
+    let path = h.path("s1");
+    fake.set_snapshot(&path, streaming());
+
+    let slot: Arc<std::sync::OnceLock<Carrier>> = Arc::default();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let immediate: Arc<Mutex<Vec<maho_omo_gateway::thread::wake::carrier::ScheduledRun>>> =
+        Arc::default();
+    let slot_in = slot.clone();
+    let cancelled_in = cancelled.clone();
+    let immediate_in = immediate.clone();
+    let schedule: Schedule = Arc::new(move |run, delay_ms| {
+        if delay_ms == 0 {
+            immediate_in.lock().expect("immediate").push(run);
+            return Box::new(|| {});
+        }
+        // Simulate `carrier.stop()` landing while `arm()` is inside `(self.options.schedule)(...)`.
+        if let Some(carrier) = slot_in.get() {
+            carrier.stop();
+        }
+        let flag = cancelled_in.clone();
+        Box::new(move || flag.store(true, Ordering::SeqCst))
+    });
+
+    let carrier = carrier_over(
+        &h,
+        h.store.clone(),
+        &fake,
+        &Knobs::default(),
+        schedule,
+        None,
+    );
+    let _ = slot.set(carrier);
+    for run in std::mem::take(&mut *immediate.lock().expect("immediate")) {
+        run();
+    }
+    let carrier = slot.get().expect("carrier");
+    assert!(is_open(&wake(carrier, "s1")));
+    assert!(cancelled.load(Ordering::SeqCst));
 }

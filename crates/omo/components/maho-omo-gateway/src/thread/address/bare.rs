@@ -14,7 +14,7 @@ use maho_thread_address_core::{
 
 use crate::thread::addressing::ThreadAddressEntry;
 use crate::thread::contracts_results::ThreadStatus;
-use crate::thread::errors::thread_tool_failure;
+use crate::thread::operation_errors::thread_operation_failure;
 use crate::thread::remote::address_book::relay_address_entry;
 use crate::thread::remote::ports::{RemoteSessionRow, RemoteThreadSurface};
 
@@ -170,7 +170,7 @@ pub async fn resolve_bare(
 ) -> BareResolved {
     if opts.fuzzy && !opts.all_scope && ctx.caller_workspace_root.trim().is_empty() {
         return BareResolved {
-            result: Err(Box::new(thread_tool_failure(
+            result: Err(Box::new(thread_operation_failure(
                 "caller_context_missing",
                 "Scoping a fuzzy handoff needs the caller's workspace root, which this call did not provide.",
                 "Set all_scope to search every workspace, or hand off from a session that knows its workspace.",

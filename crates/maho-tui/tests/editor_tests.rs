@@ -1007,6 +1007,39 @@ fn restores_the_owners_attachment_payloads_when_undoing_a_marker_delete() {
 }
 
 #[test]
+fn undo_restores_attachment_payload_before_owner_mutation() {
+    use maho_tui::components::editor::AttachmentState;
+    use std::collections::BTreeMap;
+    let (mut editor, _host) = create_editor(30);
+    let payloads = Rc::new(RefCell::new(Rc::new(BTreeMap::<u64, String>::new())));
+    let restored = Rc::new(RefCell::new(None));
+    let source = payloads.clone();
+    editor.snapshot_attachment_state = Some(Box::new(move || {
+        let snapshot: AttachmentState = source.borrow().clone();
+        Some(snapshot)
+    }));
+    let sink = restored.clone();
+    editor.restore_attachment_state = Some(Box::new(move |state: &AttachmentState| {
+        *sink.borrow_mut() = Some(
+            state
+                .downcast_ref::<BTreeMap<u64, String>>()
+                .expect("payload map")
+                .clone(),
+        );
+    }));
+    editor.insert_image_marker();
+    Rc::make_mut(&mut *payloads.borrow_mut()).insert(1, "A".into());
+    type_text(&mut editor, " ");
+    // The real owner uses Rc::make_mut too: snapshots share immutable payload maps.
+    *Rc::make_mut(&mut *payloads.borrow_mut())
+        .get_mut(&1)
+        .expect("image") = "mutated".into();
+    editor.handle_editor_input(UNDO);
+    assert_eq!(editor.get_text(), "[Image #1]");
+    assert_eq!(*restored.borrow(), Some(BTreeMap::from([(1, "A".into())])));
+}
+
+#[test]
 fn renumbers_the_survivor_when_a_later_marker_is_backspaced() {
     let (mut editor, _host) = create_editor(30);
     editor.insert_image_marker();
@@ -4255,6 +4288,61 @@ mod remaining_cases {
         }
     }
 
+    // Re-querying after the space found an empty token and listed the working directory instead.
+    #[test]
+    fn closes_an_at_or_tab_path_picker_when_a_space_ends_the_path() {
+        for (typed, open_with_tab) in [("@src/", false), ("src/", true)] {
+            let mut editor = editor();
+            let requests = recorder(&mut editor, &[], None, |text, _| {
+                if text.ends_with(' ') {
+                    reply(vec![item("cwd-entry/", "cwd-entry/")], "")
+                } else {
+                    reply(
+                        vec![
+                            item(&format!("{text}a.ts"), "a.ts"),
+                            item(&format!("{text}b.ts"), "b.ts"),
+                        ],
+                        text,
+                    )
+                }
+            });
+            type_text(&mut editor, typed);
+            if open_with_tab {
+                editor.handle_editor_input("\t");
+            }
+            editor.poll_autocomplete_at(elapsed());
+            assert!(editor.is_showing_autocomplete(), "{typed}");
+
+            editor.handle_editor_input(" ");
+            editor.poll_autocomplete_at(elapsed());
+
+            assert_eq!(editor.get_text(), format!("{typed} "), "{typed}");
+            assert!(!editor.is_showing_autocomplete(), "{typed}");
+            assert!(
+                !texts(&requests).iter().any(|text| text.ends_with(' ')),
+                "{typed}"
+            );
+        }
+    }
+
+    // A quoted @ path may contain spaces (`@"My Docs/`), so its picker keeps narrowing across one.
+    #[test]
+    fn keeps_a_quoted_at_path_picker_open_across_a_space() {
+        let mut editor = editor();
+        let requests = recorder(&mut editor, &[], None, |text, _| {
+            reply(vec![item("@\"My Docs/\"", "My Docs/")], text)
+        });
+        type_text(&mut editor, "@\"My");
+        editor.poll_autocomplete_at(elapsed());
+        assert!(editor.is_showing_autocomplete());
+
+        editor.handle_editor_input(" ");
+        editor.poll_autocomplete_at(elapsed());
+
+        assert!(editor.is_showing_autocomplete());
+        assert_eq!(texts(&requests).last().map(String::as_str), Some("@\"My "));
+    }
+
     #[test]
     fn ends_unquoted_trigger_and_debounce_contexts_at_whitespace_or_cjk_punctuation() {
         for separator in [" ", "\u{3000}", "，", "。"] {
@@ -4275,12 +4363,17 @@ mod remaining_cases {
                 assert!(editor.is_showing_autocomplete(), "{separator:?} {trigger}");
                 editor.handle_editor_input(separator);
                 editor.poll_autocomplete_at(elapsed());
-                let both = vec![prefix.clone(), format!("{prefix}{separator}")];
-                assert_eq!(texts(&requests), both);
+                // Whitespace closes an @ picker outright; re-querying would list the working directory.
+                let expected = if trigger == "@" && maho_tui::utils::is_whitespace_char(separator) {
+                    vec![prefix.clone()]
+                } else {
+                    vec![prefix.clone(), format!("{prefix}{separator}")]
+                };
+                assert_eq!(texts(&requests), expected);
                 assert!(!editor.is_showing_autocomplete());
                 editor.handle_editor_input("文");
                 editor.poll_autocomplete_at(elapsed());
-                assert_eq!(texts(&requests), both);
+                assert_eq!(texts(&requests), expected);
             }
         }
     }

@@ -96,6 +96,7 @@ fn row_of(device: &str, session: &Value) -> Option<RemoteSessionRow> {
             .get("updated_ms")
             .and_then(Value::as_i64)
             .unwrap_or_default(),
+        created_ms: None,
         source,
         session_file: text("session_file"),
         as_of: session.get("as_of").and_then(Value::as_i64),
@@ -1279,6 +1280,8 @@ pub fn opened_summary(
         status: Some(HostSessionStatus::Open),
         kind: None,
         archived: false,
+        dormant: false,
+        busy_turn: false,
         activity: None,
         error_code: None,
         turn_id: None,

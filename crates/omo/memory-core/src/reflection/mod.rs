@@ -96,7 +96,7 @@ pub use reservation::{
     CompletionResult, CompletionWithPark, ReflectionLauncherIdentity, ReflectionReservationStore,
     ReflectionReservationStoreOptions, ReservationDecision, ReservationError, ReservationResult,
 };
-pub use reservation::{is_reserved_run, move_torn_reservation_aside};
+pub use reservation::{is_reserved_run, move_reservation_file_aside, move_torn_reservation_aside};
 pub use run_id_high_water::{
     REFLECTION_RUN_ID_PREFIX, RunIdHighWaterPaths, read_reflection_run_id_mark,
     record_reflection_run_id_mark, reflection_run_number, scan_reflection_run_high_water,

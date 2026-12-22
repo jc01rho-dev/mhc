@@ -1,3 +1,5 @@
+pub mod child_credential_env;
+pub mod child_edits_commit;
 pub mod completion;
 pub mod completion_contracts;
 pub mod completion_delivery;
@@ -28,6 +30,7 @@ pub mod memory_run_supervisor_ic8_process_groups;
 pub mod model_cost;
 pub mod model_miss;
 pub mod model_preflight;
+pub mod model_resolution_recheck;
 pub mod reflection_spawn_input;
 pub mod registry_fallback;
 pub mod remediation;
@@ -45,6 +48,7 @@ pub mod run_receipt_backfill;
 #[cfg(test)]
 mod run_receipts_tests;
 pub mod run_reconciliation;
+pub mod run_reconciliation_stale_queue;
 pub mod run_reconciliation_sweep;
 pub mod run_sentinel;
 pub mod run_temporaries;
@@ -55,6 +59,8 @@ pub mod runner;
 pub mod runner_completion_publication;
 pub mod runner_execution;
 pub mod runner_finalization_result;
+#[cfg(test)]
+mod runner_launch_failure_tests;
 pub mod runner_results;
 pub mod runner_types;
 pub mod senpi_command;
@@ -65,6 +71,7 @@ pub mod spawn_supervisor;
 pub mod spawn_supervisor_support;
 pub mod spawn_types;
 pub mod supervisor_admission;
+pub mod supervisor_deadline;
 pub mod supervisor_group_guard;
 pub mod supervisor_process_identity;
 pub mod supervisor_test_signals;

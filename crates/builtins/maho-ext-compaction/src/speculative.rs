@@ -514,7 +514,7 @@ async fn run_extension_compaction_with_body(
             },
             Some(&crate::summarization_retry::DEFAULT_SUMMARIZATION_RETRY_POLICY),
             signal,
-            None,
+            maho_core::delivery_timing::observe_summary_retries(None).as_ref(),
         )
         .await;
         if signal.is_some_and(maho_ai::utils::abort::AbortSignal::aborted) {

@@ -196,13 +196,18 @@ impl MemoryReflectionLiveWiring {
                             runs.settle(&context.identity, &record.run_id);
                         }
                     }
+                    let observed_run_ids: Vec<String> = consumed
+                        .iter()
+                        .map(|record| record.run_id.clone())
+                        .collect();
                     let once = &mut self.health_once;
-                    crate::worker::health_alert::emit_reflection_health_alert(
+                    crate::worker::health_alert::emit_reflection_health_alert_observed(
                         &dir,
                         &context.identity,
                         Some(live.health()),
                         &mut |key: &str| once.insert(key.to_owned()),
                         now,
+                        Some(&observed_run_ids),
                     );
                     drained = true;
                 }
@@ -489,6 +494,7 @@ mod tests {
     struct Live {
         initial: usize,
         entries: Vec<String>,
+        warnings: Vec<String>,
     }
     impl crate::worker::completion_delivery::ReflectionLiveSession for Live {
         fn session_id(&self) -> &str {
@@ -519,7 +525,11 @@ mod tests {
         ) {
             self.entries.push(name.into());
         }
-        fn notify(&mut self, _: &str, _: &str) {}
+        fn notify(&mut self, message: &str, level: &str) {
+            if level == "warning" {
+                self.warnings.push(message.to_owned());
+            }
+        }
     }
     impl ReflectionBindLive for Live {
         fn refresh_initial_status(&mut self, _: &MemoryIdentityContext) {
@@ -561,6 +571,8 @@ mod tests {
                 duration_ms: None,
                 merged_commit_sha: None,
                 files_changed: None,
+                dropped_count: None,
+                drop_reason: None,
                 consecutive_failures: None,
                 delivery: CompletionDelivery {
                     status: DeliveryStatus::Pending,
@@ -668,6 +680,8 @@ mod tests {
                 duration_ms: None,
                 merged_commit_sha: None,
                 files_changed: None,
+                dropped_count: None,
+                drop_reason: None,
                 consecutive_failures: None,
                 delivery: CompletionDelivery {
                     status: DeliveryStatus::Pending,
@@ -964,5 +978,97 @@ mod tests {
             .unwrap();
         assert!(wiring.footer.animating_sessions().is_empty());
         assert!(!idle.0.iter().any(|line| line.ends_with("reflecting")));
+    }
+    #[test]
+    fn session_bind_warns_once_for_three_all_dropped_completions_that_happened_offline() {
+        use crate::worker::completion_contracts::{
+            CompletionDelivery, DeliveryStatus, ReflectionCompletionRecord,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let paths = memory_core::identity::layout::build_identity_paths(root.path(), "agent");
+        crate::engine_session::prepare_memory_engine_session("agent", &paths, Default::default())
+            .unwrap();
+        let context = MemoryIdentityContext::new(
+            "agent".into(),
+            paths.clone(),
+            crate::binding::MemorySessionBinding {
+                identity: "agent".into(),
+                repo_path_hash: "hash".into(),
+                bound_at: 0.0,
+            },
+        );
+        let now = chrono::DateTime::parse_from_rfc3339("2026-09-09T12:00:00.000Z")
+            .unwrap()
+            .timestamp_millis();
+        let completions = paths.reflection.join("completions");
+        for index in [1i64, 2, 3] {
+            let at = chrono::DateTime::from_timestamp_millis(now - index * 1000)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            crate::worker::completion_records::write_completion_record(
+                &completions,
+                &ReflectionCompletionRecord {
+                    schema_version: 1,
+                    run_id: format!("offline-{index}"),
+                    identity: "agent".into(),
+                    category: "quick".into(),
+                    model: None,
+                    thinking: None,
+                    conversation_ids: vec![],
+                    trigger: memory_core::reflection::machine::ReflectionTrigger::Manual,
+                    origin: None,
+                    outcome: "no_changes".into(),
+                    reason: None,
+                    detail: None,
+                    started_at: at.clone(),
+                    finished_at: at,
+                    duration_ms: None,
+                    merged_commit_sha: None,
+                    files_changed: None,
+                    dropped_count: Some(1),
+                    drop_reason: Some("frontmatter".into()),
+                    consecutive_failures: None,
+                    delivery: CompletionDelivery {
+                        status: DeliveryStatus::Pending,
+                        session_id: None,
+                        consumed_at: None,
+                    },
+                },
+            )
+            .unwrap();
+        }
+        let api = maho_ext_api::ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new("memory", Default::default(), Default::default()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let mut wiring = MemoryReflectionLiveWiring::default();
+        let mut live = Live::default();
+        wiring.attach("reflection-recipient");
+        wiring
+            .bind(
+                "reflection-recipient",
+                context.clone(),
+                &api,
+                now,
+                None,
+                Some(&mut live),
+            )
+            .unwrap();
+        wiring
+            .bind(
+                "reflection-recipient",
+                context,
+                &api,
+                now,
+                None,
+                Some(&mut live),
+            )
+            .unwrap();
+        assert_eq!(
+            live.warnings,
+            vec!["Memory reflection dropped every entry in 3 runs in a row."]
+        );
     }
 }

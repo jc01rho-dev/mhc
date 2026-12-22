@@ -431,6 +431,7 @@ impl WorkflowScheduler {
             error: None,
             amendments: 0,
             user_paused: false,
+            held: false,
             guidance: Vec::new(),
             diagnostics: diagnostics.clone(),
             warnings: warnings.clone(),
@@ -935,6 +936,13 @@ impl WorkflowScheduler {
                 ));
             }
             let run_id = run.run_id.clone();
+            // A session hold belongs to the process that ended; this one starts unheld.
+            if run.held {
+                run.held = false;
+                if run.status == RunStatus::Paused && !run.user_paused {
+                    run.status = RunStatus::Running;
+                }
+            }
             let paused = run.user_paused;
             self.journal(
                 &run_id,

@@ -330,6 +330,7 @@ mod tests {
             "child-prompt-failed",
             "child-turn-failed",
             "session-create-failed",
+            "session-teardown-failed",
             "depth-exceeded",
             "model_unavailable",
             "tools_unavailable",

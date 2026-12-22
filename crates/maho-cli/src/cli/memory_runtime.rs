@@ -341,7 +341,9 @@ impl MemoryRuntime {
                                             .enable_all()
                                             .build()
                                             .map_err(|error| error.to_string())?
-                                            .block_on(runtime.reconcile_worker(&recovery_worker))
+                                            .block_on(
+                                                runtime.reconcile_worker(&recovery_worker, true),
+                                            )
                                     },
                                 )
                             })
@@ -640,8 +642,12 @@ impl MemoryRuntime {
         let settings = self.settings()?;
         let people = &settings["people"];
         let this = self.clone();
-        let registry =
-            maho_omo_memory::model_registry_resolver::resolve_native_memory_model_registry(context);
+        let registry: Arc<dyn senpi_task::host::SenpiModelRegistry> = Arc::new(
+            maho_omo_memory::model_registry_resolver::resolve_native_memory_model_registry(context),
+        );
+        let facts_catalog = senpi_task::senpi::refreshable_model_catalog(&registry);
+        let facts_warn = self.host.warn.clone();
+        let facts_env = self.child_env();
         let sandbox_host = self.clone();
         let sandbox_identity = identity.identity.clone();
         let facts_identity = identity.identity.clone();
@@ -656,14 +662,26 @@ impl MemoryRuntime {
                 });
         let attempt = NativeFactsAttemptOptions {
             resolve_model: Arc::new(move || {
-                maho_omo_memory::facts_model::resolve_facts_model(
-                    &(this.host.load_config)()?,
-                    Some(&registry),
-                    facts_session.as_ref(),
-                    &facts_identity,
+                let config = (this.host.load_config)()?;
+                let warn = |message: &str, detail: &str| {
+                    (facts_warn)(&format!("{message}: {detail}"));
+                };
+                worker::model_resolution_recheck::resolve_memory_model_after_refresh(
+                    || {
+                        maho_omo_memory::facts_model::resolve_facts_model(
+                            &config,
+                            Some(registry.as_ref()),
+                            facts_session.as_ref(),
+                            &facts_identity,
+                        )
+                    },
+                    &registry,
+                    Some(&facts_env),
+                    Some(&warn),
                 )
                 .map_err(|error| error.to_string())
             }),
+            catalog: facts_catalog,
             env: self.child_env(),
             config_sources: (self.host.config_sources)(),
             launch: self.host.launcher.clone(),
@@ -746,7 +764,7 @@ impl MemoryRuntime {
                 // native recovery on a blocking worker with its own Tokio driver.
                 tokio::task::spawn_blocking(move || {
                     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| error.to_string())?;
-                    runtime.block_on(this.reconcile_worker(&worker))
+                    runtime.block_on(this.reconcile_worker(&worker, false))
                 }).await.map_err(|error| error.to_string())?
             })
         });
@@ -1182,10 +1200,12 @@ impl MemoryRuntime {
                     Some(&settings),
                     &worker.identity.identity,
                 )?;
-            let registry =
+            let registry: Arc<dyn senpi_task::host::SenpiModelRegistry> = Arc::new(
                 maho_omo_memory::model_registry_resolver::resolve_native_memory_model_registry(
                     &context,
-                );
+                ),
+            );
+            let catalog = senpi_task::senpi::refreshable_model_catalog(&registry);
             let session_model =
                 context
                     .model
@@ -1198,18 +1218,40 @@ impl MemoryRuntime {
             let category = reflection["category"]
                 .as_str()
                 .ok_or("reflection.category missing")?;
-            let resolution = worker::resolve_model::resolve_reflection_model(
-                category,
-                &config,
-                Some(&registry),
-                session_model.as_ref(),
-            )
-            .map_err(|error| error.to_string())?;
+            let resolution = {
+                let category = category.to_owned();
+                let config = config.clone();
+                let registry = registry.clone();
+                let session_model = session_model.clone();
+                let env = self.child_env();
+                let warn = self.host.warn.clone();
+                tokio::task::spawn_blocking(move || {
+                    let warn_cb = |message: &str, detail: &str| {
+                        (warn)(&format!("{message}: {detail}"));
+                    };
+                    worker::model_resolution_recheck::resolve_memory_model_after_refresh(
+                        || {
+                            worker::resolve_model::resolve_reflection_model(
+                                &category,
+                                &config,
+                                Some(registry.as_ref()),
+                                session_model.as_ref(),
+                            )
+                        },
+                        &registry,
+                        Some(&env),
+                        Some(&warn_cb),
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .await
+                .map_err(|error| format!("reflection model resolution task failed: {error}"))??
+            };
             let route = if matches!(
                 resolution,
                 worker::resolve_model::ReflectionModelResolution::Resolved { .. }
             ) {
-                Some(worker::runner::SenpiSubprocessRunner::choose_launch_route(&run, &resolution, Some(&registry), session_model.as_ref(),
+                Some(worker::runner::SenpiSubprocessRunner::choose_launch_route(&run, &resolution, Some(registry.as_ref()), session_model.as_ref(),
                     maho_omo_memory::session_context_resolver::resolve_native_parent_context_tokens(&context).map_err(|error| error.to_string())?, (self.host.parent_cache_reusable)(&context))?)
             } else {
                 None
@@ -1305,6 +1347,7 @@ impl MemoryRuntime {
                         env: &env,
                         sources: &sources,
                         launcher: &self.host.launcher,
+                        catalog,
                         parent_session_file: context.session_manager.session_file(),
                         parent_cwd: Some(&self.host.cwd),
                         route: route.as_ref(),
@@ -1341,6 +1384,7 @@ impl MemoryRuntime {
     async fn reconcile_worker(
         self: &Arc<Self>,
         worker: &Arc<IdentityWorker>,
+        defer_on_scheduler_contention: bool,
     ) -> Result<(), String> {
         let identity = maho_omo_memory::identity_runtime::as_memory_identity(&worker.identity);
         let launch = |run: &ReservedRun| {
@@ -1374,7 +1418,7 @@ impl MemoryRuntime {
             &context,
             &recovery,
             Some(&sweep_logger),
-            true,
+            defer_on_scheduler_contention,
         )
         .await
         .map(|_| ())
@@ -2513,5 +2557,48 @@ mod tests {
                 "{session}: only a write-enabled session establishes or advances the shared watermark"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn detached_session_reconcile_waits_for_the_scheduler_lock_while_deferred_worker_skips() {
+        let root = tempfile::tempdir().unwrap();
+        let mut memory = maho_omo_memory::reflection_settings::resolve_memory_settings(None)
+            .expect("memory schema defaults");
+        memory["enabled"] = Value::Bool(true);
+        let runtime = runtime(serde_json::json!({ "memory": memory }));
+        let paths = memory_core::identity::layout::build_identity_paths(root.path(), "agent");
+        std::fs::create_dir_all(&paths.locks).unwrap();
+        let identity = MemoryIdentityContext::new(
+            "agent".into(),
+            paths.clone(),
+            maho_omo_memory::binding::MemorySessionBinding {
+                identity: "agent".into(),
+                repo_path_hash: "hash".into(),
+                bound_at: 0.0,
+            },
+        );
+        let worker = runtime.worker(&identity).unwrap();
+        let lock_path = memory_core::locks::reflection_scheduler_lock_path(&paths.locks);
+        let reader =
+            memory_core::locks::create_lock_record("reflection-scheduler", Default::default())
+                .unwrap();
+        memory_core::locks::acquire_lock(
+            &lock_path,
+            &reader,
+            &memory_core::locks::AcquireLockOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(runtime.reconcile_worker(&worker, true).await, Ok(()));
+        let error = (runtime.options().wiring_options.reconcile)(identity.clone())
+            .await
+            .expect_err("detached session reconcile waits rather than deferring");
+        assert!(error.contains("Lock is held"), "{error}");
+
+        memory_core::locks::release_lock(&lock_path, &reader).unwrap();
+        assert_eq!(
+            (runtime.options().wiring_options.reconcile)(identity).await,
+            Ok(())
+        );
     }
 }

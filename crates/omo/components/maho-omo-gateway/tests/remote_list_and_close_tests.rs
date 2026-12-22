@@ -1261,7 +1261,7 @@ fn a_remote_live_read_does_not_consult_the_local_queue_for_the_same_durable_id()
         "{enqueued:?}"
     );
     let leftover = local_store
-        .list(Some(B_ID), None)
+        .list(Some(B_ID), None, None)
         .expect("list")
         .into_iter()
         .find(|row| row.delivery_id == "d-local-leftover")

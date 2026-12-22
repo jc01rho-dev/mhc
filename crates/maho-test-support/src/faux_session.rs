@@ -24,6 +24,7 @@ pub struct FauxSession {
     settings: Option<Value>,
     faux_models: Vec<maho_ai::providers::faux::FauxModelDefinition>,
     native_response_factory: Option<maho_ai::providers::faux::FauxResponseFactory>,
+    extension_mode: Option<maho_ext_api::ExtensionMode>,
     session_context: std::collections::BTreeMap<String, String>,
     seed_entries: Option<Vec<Value>>,
     project_trusted: bool,
@@ -40,6 +41,7 @@ impl FauxSession {
             settings: None,
             faux_models: Vec::new(),
             native_response_factory: None,
+            extension_mode: None,
             session_context: Default::default(),
             seed_entries: None,
             project_trusted: false,
@@ -79,6 +81,12 @@ impl FauxSession {
         context: std::collections::BTreeMap<String, String>,
     ) -> Self {
         self.session_context = context;
+        self
+    }
+
+    /// The engine mode native extensions see as `ctx.mode`; defaults to `ExtensionMode::Print`.
+    pub fn with_extension_mode(mut self, mode: maho_ext_api::ExtensionMode) -> Self {
+        self.extension_mode = Some(mode);
         self
     }
 
@@ -356,6 +364,9 @@ impl FauxSession {
         }
         let session = self.new_agent_session(&provider, model, &cwd, temp.path())?;
         let extensions = self.load_native_extensions(temp.path());
+        let extension_mode = self
+            .extension_mode
+            .unwrap_or(maho_ext_api::ExtensionMode::Print);
         let runner = if extensions.extensions.is_empty() {
             maho_ext_host::ExtensionRunner::new(
                 Vec::new(),
@@ -364,7 +375,7 @@ impl FauxSession {
                 context::create(&session),
             )
         } else {
-            bind_native_extensions(&session, extensions).await
+            bind_native_extensions(&session, extensions, extension_mode).await
         };
         Ok(NativeSession {
             session,
@@ -382,6 +393,7 @@ impl FauxSession {
 async fn bind_native_extensions(
     session: &maho_core::agent_session::AgentSession,
     extensions: maho_ext_host::loader::LoadExtensionsResult,
+    mode: maho_ext_api::ExtensionMode,
 ) -> maho_ext_host::ExtensionRunner {
     let runner = maho_ext_host::ExtensionRunner::new(
         extensions.extensions,
@@ -413,7 +425,7 @@ async fn bind_native_extensions(
     session.set_active_tools_by_name(names);
     session
         .bind_extensions(maho_core::agent_session::ExtensionBindings {
-            mode: Some(maho_ext_api::ExtensionMode::Print),
+            mode: Some(mode),
             ..Default::default()
         })
         .await;

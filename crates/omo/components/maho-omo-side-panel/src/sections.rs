@@ -190,9 +190,11 @@ pub fn build_snapshot_sections(
             action: Some(PanelAction::Goal),
         });
         if goal.tokens_used > 0.0 {
-            input
-                .goal
-                .push(field("tokens", tokens(goal.tokens_used), PanelColor::Muted));
+            input.goal.push(field(
+                "tokens",
+                format!("{} excl. cache", tokens(goal.tokens_used)),
+                PanelColor::Muted,
+            ));
         }
         if let Some(budget) = goal.token_budget.filter(|b| *b > 0.0) {
             let percent = goal.tokens_used / budget * 100.0;
@@ -442,5 +444,34 @@ mod tests {
         };
         let rows = build_snapshot_sections(&snapshot, 80, None).agents;
         assert!(rows[1].text.starts_with("- explore"));
+    }
+
+    #[test]
+    fn goal_token_subtotal_identifies_its_exclusion_of_cache_tokens() {
+        let snapshot = PanelSnapshot {
+            settings: Default::default(),
+            facts: Default::default(),
+            state: crate::store::PanelState::default(),
+            cwd: "/repo".into(),
+            branch: None,
+            started_at: 0,
+            now: 1000,
+            git: None,
+            goal: Some(PanelGoal {
+                objective: "ship the panel".into(),
+                status: PanelGoalStatus::Active,
+                tokens_used: 148.0,
+                time_used_seconds: 0.0,
+                consecutive_continuations: 0,
+                unattended_continuations: 0,
+                token_budget: None,
+            }),
+            memory: None,
+        };
+        let rows = build_snapshot_sections(&snapshot, 40, None).goal;
+        assert!(
+            rows.iter()
+                .any(|row| row.text.contains("148") && row.text.contains("excl. cache"))
+        );
     }
 }

@@ -237,6 +237,75 @@ fn tool_calls_bypass_smooth_reveal() {
     assert_eq!(controller.begin(target.clone(), 0.), target);
     assert!(!controller.is_pacing_head(&target));
 }
+/// A provider stream writing into one content array, thinking and then a text block: each entry
+/// appends its text to the `key` field of block `index`, pushing that block when it is new.
+const PROVIDER_DELTAS: [(usize, &str, &str); 10] = [
+    (0, "thinking", "Plan: 한글 "),
+    (0, "thinking", "漢字 check "),
+    (
+        0,
+        "thinking",
+        "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} done.",
+    ),
+    (1, "text", "Answer "),
+    (1, "text", "日本語 "),
+    (1, "text", "\u{1F44D}\u{1F3FD} "),
+    (1, "text", "e\u{301} "),
+    (1, "text", "\u{1F1F0}\u{1F1F7} "),
+    (1, "text", "xxxxxxxxxxxxxxxxxxxx"),
+    (1, "text", " end."),
+];
+
+fn reveal_head(content: &[Value]) -> Value {
+    json!({"role": "assistant", "content": content})
+}
+
+/// Units visible after each 20 ms frame while the stream above arrives, one delta per two frames,
+/// every head a copy of the content. Thinking starts hidden and shows from the seventh delta on,
+/// read by that `set_target` without a resync. Recorded from senpi's controller.
+#[test]
+fn copied_heads_reveal_the_recorded_units_each_frame_as_the_stream_grows() {
+    let mut controller = StreamingRevealController::new(true, 50., true);
+    let mut content = vec![json!({"type": "thinking", "thinking": ""})];
+    let mut now = 0.;
+    let mut hidden = true;
+    let mut latest = controller.begin(reveal_head(&content), now);
+    let mut units = Vec::new();
+    let mut renders = 0;
+    for frame in 1..=60_usize {
+        if frame % 2 == 1
+            && let Some(&(index, key, delta)) = PROVIDER_DELTAS.get((frame - 1) / 2)
+        {
+            match content.get_mut(index).and_then(|block| block.get_mut(key)) {
+                Some(Value::String(text)) => text.push_str(delta),
+                _ => content.push(json!({"type": key, key: delta})),
+            }
+            if frame == 13 {
+                hidden = false;
+                controller.hide_thinking = false;
+            }
+            latest = controller.set_target(reveal_head(&content), now);
+        }
+        now += 20.;
+        if let Some(display) = controller.tick(now) {
+            latest = display;
+            renders += 1;
+        }
+        units.push(visible_units(&latest, hidden));
+    }
+    controller.stop();
+
+    assert_eq!(
+        units,
+        [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 4, 8, 12, 16, 19, 24, 29, 33, 38, 42, 45, 49, 52, 55,
+            58, 60, 62, 65, 66, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67,
+            67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67,
+        ]
+    );
+    assert_eq!(renders, 22);
+}
+
 #[test]
 fn tool_args_flush_exact_and_replace_component_identity() {
     let mut controller = ToolArgsRevealController::new(true, 60.);

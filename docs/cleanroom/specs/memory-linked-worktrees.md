@@ -27,6 +27,11 @@ filesystem probe; tests supply an in-memory map.
 Returned paths:
 
 - `hash_source` = main working tree joined with the subdirectory the caller started in.
+- `legacy_hash_source` = the same with a plain `Path::join`, which leaves a trailing separator at
+  the worktree root. Upstream hashes this when `memory.auto_identity` is unset so linked worktrees
+  keep the identity their stores were created under, and hashes `hash_source` under explicit
+  `auto_identity: "git"` (note: this fork exposes `legacy_hash_source` on `LinkedWorktreeSource`,
+  with the `auto_identity` caller wiring deferred until `maho-memory` adds `auto_identity`).
 - `slug_source` = the main directory's name, or the subdirectory's name when the caller started below the root.
 
 So a session in `linked/src` of a linked worktree returns `hash_source = <main>/src`, `slug_source = "src"`.

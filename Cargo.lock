@@ -5924,6 +5924,7 @@ dependencies = [
  "maho-omo-call-budget",
  "maho-omo-config-core",
  "maho-omo-config-resolution",
+ "maho-omo-sdk-contract",
  "maho-rpc",
  "maho-test-support",
  "maho-thread-address-core",
@@ -6782,6 +6783,7 @@ dependencies = [
 name = "maho-task"
 version = "0.0.0"
 dependencies = [
+ "maho-ai",
  "maho-config",
  "maho-ext-api",
  "maho-gateway",
