@@ -10945,6 +10945,96 @@ async fn a_delivery_queued_behind_a_deadline_stopped_run_starts_its_own_turn() {
     session.dispose().await;
 }
 
+/// senpi#8804: the stop waits out its graces for the turn it stopped only. A handler the next turn holds longer than
+/// that, such as an approval, is not released by it.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_stop_does_not_release_the_handlers_of_the_turn_queued_behind_it() {
+    let session = retry_session(
+        vec![
+            maho_ai::providers::faux::faux_assistant_message("first", Default::default()),
+            maho_ai::providers::faux::faux_assistant_message("second", Default::default()),
+        ],
+        0,
+    );
+    handler_budget_settings(&session, 0, 0);
+    let max_runtime = |session: &AgentSession, ms: u64| {
+        session.with_settings_manager_mut(|manager| {
+            manager.apply_overrides(&Map::from_iter([
+                ("turn_inactivity_ms".to_owned(), json!(0)),
+                ("turn_max_runtime_ms".to_owned(), json!(ms)),
+            ]))
+        });
+    };
+    max_runtime(&session, 1_000);
+    let errors = collect_extension_errors(&session);
+    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (count, done) = (turns.clone(), finished.clone());
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:held>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::TurnStart,
+        vec![Arc::new(move |_, _| {
+            let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+            let done = done.clone();
+            Box::pin(async move {
+                if first {
+                    std::future::pending::<()>().await;
+                }
+                // Longer than both graces of the first turn's stop; the paused clock runs it out without waiting.
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    4 * crate::turn_deadline::TURN_DEADLINE_GRACE_MS,
+                ))
+                .await;
+                done.store(true, Ordering::SeqCst);
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let weak = session.weak_accessor();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::TurnDeadlineStop { .. }) {
+            let session = weak().expect("live session");
+            // Only the first turn has a deadline.
+            max_runtime(&session, 0);
+            session
+                .agent
+                .follow_up(make_user_message("next", None, None, None));
+        }
+    }));
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(300),
+        session.prompt("start", Default::default()),
+    )
+    .await
+    .expect("both turns settle")
+    .ok();
+
+    assert_eq!(turns.load(Ordering::SeqCst), 2);
+    assert!(
+        finished.load(Ordering::SeqCst),
+        "the second turn's handler ran to its end"
+    );
+    let errors: Vec<String> = lock(&errors)
+        .iter()
+        .map(|error| error.error.clone())
+        .collect();
+    assert_eq!(errors, ["handler released by the turn deadline"]);
+    session.dispose().await;
+}
+
 /// Runs a required compaction whose first `session_before_compact` runs `interrupt` on the session, and returns its
 /// outcome with how often the hook ran and the `aborted` flag of every `compaction_end`.
 async fn required_compaction_interrupted_by(

@@ -11489,6 +11489,7 @@ impl AgentSession {
             .prompt_prep_done
             .as_ref()
             .map(tokio::sync::watch::Sender::subscribe);
+        let turn = self.handler_turn_scope.load(Ordering::SeqCst);
         async move {
             if let Some(mut prep_done) = prep_done {
                 let _ = prep_done.wait_for(|done| *done).await;
@@ -11505,7 +11506,10 @@ impl AgentSession {
             let grace =
                 std::time::Duration::from_millis(crate::turn_deadline::TURN_DEADLINE_GRACE_MS);
             if tokio::time::timeout(grace, &mut settled).await.is_err() {
-                if let Some(inner) = session.upgrade() {
+                // A turn admitted since the abort keeps its handlers: they are not what held the stopped one.
+                if let Some(inner) = session.upgrade()
+                    && inner.handler_turn_scope.load(Ordering::SeqCst) == turn
+                {
                     AgentSession { inner }.release_held_extension_handlers_now();
                 }
                 if tokio::time::timeout(grace, &mut settled).await.is_err() {
@@ -11678,6 +11682,7 @@ impl AgentSession {
     /// grace, releasing the turn's held extension handlers when the run does not settle in it.
     async fn abort_for_deadline(&self) {
         use maho_ext_api::AbortSource;
+        let turn = self.handler_turn_scope.load(Ordering::SeqCst);
         self.state().abort_source = Some(AbortSource::System);
         // senpi `_abortActiveAgentAndRetry("system")`.
         self.abort_retry();
@@ -11727,8 +11732,10 @@ impl AgentSession {
             }
         }
         // An abort that joined an open agent_end boundary returns at once; the run is still held until it
-        // settles.
-        if self.agent_run_active.load(Ordering::SeqCst) {
+        // settles. Input queued behind the stopped run may already run as the next turn, which this stop does not own.
+        if self.agent_run_active.load(Ordering::SeqCst)
+            && self.handler_turn_scope.load(Ordering::SeqCst) == turn
+        {
             self.wait_for_idle_after_abort().await;
         }
     }
@@ -14060,9 +14067,10 @@ impl AgentSession {
                 self.clear_tool_barrier();
                 return Ok(());
             }
-            // The queued input is a new turn with its own deadline: the stop it waited behind must neither end it nor
-            // be reported on its agent_end.
+            // The queued input is a new turn with its own deadline and handler waits: the stop it waited behind must
+            // neither end it, release its handlers, nor be reported on its agent_end.
             if deadline_stop_releases_queue && let Some(tracker) = self.deadline_tracker.get() {
+                self.handler_turn_scope.fetch_add(1, Ordering::SeqCst);
                 tracker.arm();
             }
             self.flush_model_switch_markers();
