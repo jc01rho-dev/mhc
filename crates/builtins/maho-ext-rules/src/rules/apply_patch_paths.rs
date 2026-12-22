@@ -30,19 +30,18 @@ fn read_result_paths(details: Option<&Value>) -> Option<Vec<String>> {
         let Some(path) = preview.get("filePath").and_then(Value::as_str) else {
             continue;
         };
-        match preview.get("operation").and_then(Value::as_str) {
-            Some("delete") => {
-                if !deleted.contains(&path) {
-                    deleted.push(path);
-                }
+        let Some(operation) = preview.get("operation").and_then(Value::as_str) else {
+            continue;
+        };
+        if operation == "delete" {
+            if !deleted.contains(&path) {
+                deleted.push(path);
             }
-            Some(_) => {
-                deleted.retain(|gone| *gone != path);
-                if let Some(moved) = preview.get("movePath").and_then(Value::as_str) {
-                    deleted.retain(|gone| *gone != moved);
-                }
+        } else {
+            deleted.retain(|gone| *gone != path);
+            if let Some(moved) = preview.get("movePath").and_then(Value::as_str) {
+                deleted.retain(|gone| *gone != moved);
             }
-            None => {}
         }
     }
     Some(
