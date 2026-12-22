@@ -99,6 +99,9 @@ pub async fn search_with_options(
             |canonical, metadata| guard.hides(canonical, metadata),
         )
         .await?;
+        // Identities are dropped while the candidates are collected (senpi#7528): before the ordinals, the binary scan
+        // and the search name any file, so rg is only ever handed files that survive. The `--files` listing still
+        // walks identity directories, reading directory entries and ignore files but no file contents.
         walked = true;
         skipped = request
             .resume_after

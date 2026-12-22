@@ -35,7 +35,7 @@ pub const OMITTED_LEGACY_OPENCODE_KEYS: [&str; 2] = ["agents", "categories"];
 /// equivalent and is reported as `not imported: <key>` so no value is dropped silently (#10957).
 /// The fork's `[opencode]` block is `record(any())`, so the upstream key list is carried verbatim
 /// as the import contract.
-pub const IMPORTABLE_OPENCODE_KEYS: [&str; 43] = [
+pub const IMPORTABLE_OPENCODE_KEYS: [&str; 44] = [
     "agent_definitions",
     "agent_order",
     "auto_update",
@@ -73,6 +73,7 @@ pub const IMPORTABLE_OPENCODE_KEYS: [&str; 43] = [
     "sisyphus_agent",
     "skills",
     "start_work",
+    "task",
     "team_mode",
     "telemetry",
     "tmux",
@@ -113,6 +114,44 @@ fn replace_disabled_hooks(value: &Value) -> Value {
             })
             .collect(),
     )
+}
+
+/// `task` imports only `allowedProviders` (omo#10378), the one `task` key the `[opencode]` view
+/// reads, so a delegation allowlist set in a legacy file is never dropped by the move to omo.json;
+/// every other `task.*` key is reported. Fail closed like the loader: a value that is not a list of
+/// provider ids carries as `[]`, which allows no provider.
+fn import_task(entry: &Value) -> (Map<String, Value>, Vec<String>) {
+    let Value::Object(task) = entry else {
+        return (Map::new(), vec!["task".to_string()]);
+    };
+    let not_imported: Vec<String> = task
+        .keys()
+        .filter(|key| key.as_str() != "allowedProviders")
+        .map(|key| format!("task.{key}"))
+        .collect();
+    let Some(value) = task.get("allowedProviders") else {
+        return (Map::new(), not_imported);
+    };
+    let allowed_providers: Option<Vec<Value>> = match value {
+        Value::Array(names) => names
+            .iter()
+            .map(|name| {
+                name.as_str()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(|name| Value::String(name.to_string()))
+            })
+            .collect(),
+        _ => None,
+    };
+    let mut task_entry = Map::new();
+    task_entry.insert(
+        "allowedProviders".into(),
+        Value::Array(allowed_providers.unwrap_or_default()),
+    );
+    let mut imported = Map::new();
+    imported.insert("task".into(), Value::Object(task_entry));
+    (imported, not_imported)
 }
 
 fn transform_legacy_keys(
@@ -164,7 +203,15 @@ fn transform_legacy_keys(
     let mut imported = Map::new();
     let mut not_imported: Vec<String> = Vec::new();
     for (key, entry) in config {
-        if IMPORTABLE_OPENCODE_KEYS.contains(&key.as_str())
+        if key.as_str() == "task" {
+            let (task_imported, task_not_imported) = import_task(&entry);
+            imported.extend(task_imported);
+            for dropped in task_not_imported {
+                if !not_imported.contains(&dropped) {
+                    not_imported.push(dropped);
+                }
+            }
+        } else if IMPORTABLE_OPENCODE_KEYS.contains(&key.as_str())
             || OMITTED_LEGACY_OPENCODE_KEYS.contains(&key.as_str())
         {
             imported.insert(key, entry);

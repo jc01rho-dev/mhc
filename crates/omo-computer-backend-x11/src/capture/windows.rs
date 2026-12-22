@@ -117,6 +117,7 @@ fn info(
         is_on_screen: client.placement.viewable && !client.placement.minimized && on_screen,
         space: client.desktop.map(|desktop| desktop.to_string()),
         placement: placement_of(client),
+        in_use: false,
         minimized: client.placement.minimized,
         elevated: process.elevated,
         z: u32::try_from(z).unwrap_or(u32::MAX),

@@ -115,7 +115,10 @@ impl DesktopService {
         let last_stop_path = Arc::new(std::sync::Mutex::new(None));
         let lsp_clone = Arc::clone(&last_stop_path);
         hub.on_stop_path_change(move |status| {
-            if let Ok(mut g) = lsp_clone.lock() {
+            if let Ok(mut g) = lsp_clone.lock()
+                && (status.suspended
+                    || !g.as_ref().is_some_and(|old: &StopPathStatus| old.suspended))
+            {
                 *g = Some(status);
             }
         });
@@ -270,6 +273,16 @@ impl DesktopService {
         let token = conn.resume_token.lock().await.clone();
         self.call_stop_path(&conn, "stopPath.resume", json!({ "token": token }))
             .await
+    }
+
+    /// Whether the last stop-path status the engine reported is suspended. Reads host memory only,
+    /// so it never starts an engine; the latch outlives `close` and engine death.
+    pub fn latched_stop(&self) -> bool {
+        self.last_stop_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|status| status.suspended)
     }
 
     pub async fn close(&self) -> Result<(), DesktopError> {
@@ -449,16 +462,20 @@ impl DesktopService {
 
         let caps = self.open_session(conn, &desired.params).await?;
 
+        // Read before `stopPath.start`: a fresh engine answers unsuspended, which would clobber it.
+        let relatch = self.latched_stop();
         if let Some(ref chord) = desired.chord {
-            self.call_stop_path(conn, "stopPath.start", json!({ "chord": chord }))
-                .await?;
+            self.call_stop_path_with_tracking(
+                conn,
+                "stopPath.start",
+                json!({ "chord": chord }),
+                !relatch,
+            )
+            .await?;
             *conn.armed_chord.lock().await = Some(chord.clone());
         }
 
-        let last_status = self.last_stop_path.lock().unwrap().clone();
-        if let Some(ref status) = last_status
-            && status.suspended
-        {
+        if relatch {
             self.call_stop_path(conn, "stopPath.stop", json!({ "source": "host-relay" }))
                 .await?;
         }
@@ -491,6 +508,17 @@ impl DesktopService {
         method: &str,
         params: Value,
     ) -> Result<StopPathStatus, DesktopError> {
+        self.call_stop_path_with_tracking(conn, method, params, true)
+            .await
+    }
+
+    async fn call_stop_path_with_tracking(
+        &self,
+        conn: &Connection,
+        method: &str,
+        params: Value,
+        track: bool,
+    ) -> Result<StopPathStatus, DesktopError> {
         let val = conn
             .rpc
             .request(method, params, CallOptions::default())
@@ -500,7 +528,7 @@ impl DesktopService {
                 "desktop engine sent a malformed {method} result"
             ))
         })?;
-        if let Ok(mut g) = self.last_stop_path.lock() {
+        if track && let Ok(mut g) = self.last_stop_path.lock() {
             *g = Some(status.clone());
         }
         Ok(status)
