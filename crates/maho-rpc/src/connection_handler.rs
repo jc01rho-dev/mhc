@@ -5610,6 +5610,7 @@ mod new_session_tests {
             })
         }));
         let (records_tx, mut records_rx) = tokio::sync::mpsc::unbounded_channel();
+        let record_tx = records_tx.clone();
         let rpc = RpcConnectionHandler::create(
             session.clone(),
             Arc::new(move |record| {
@@ -5622,7 +5623,6 @@ mod new_session_tests {
         // records into the same sink (session_binding.rs), so this test wires that stream itself.
         let record_session = session.weak_accessor();
         let record_abort_source = rpc.last_abort_source.clone();
-        let record_tx = records_tx.clone();
         let _records = session.subscribe(Arc::new(move |event| {
             let record = match record_session() {
                 Some(session) => rpc_session_event_record(&session, event, &record_abort_source),
