@@ -7042,13 +7042,25 @@ mod tests {
         let dir = tmp.path().to_string_lossy().into_owned();
         let empty = tmp.path().join("empty.jsonl");
         std::fs::write(&empty, "").expect("write");
+        // The holder directory is made while the root is writable, as in the migration test above.
+        std::fs::create_dir_all(tmp.path().join("session-holders").join("kept-id"))
+            .expect("holders");
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o500))
             .expect("read-only dir");
-        let mut manager =
-            SessionManager::open(&empty.to_string_lossy(), Some(&dir), None, None).expect("open");
+        let mut manager = SessionManager::open(
+            &empty.to_string_lossy(),
+            Some(&dir),
+            None,
+            Some(NewSessionOptions {
+                id: Some("kept-id".to_owned()),
+                ..Default::default()
+            }),
+        )
+        .expect("open");
         manager.append_message(json!({"role": "user", "content": "hi"}));
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700))
             .expect("restore");
+        assert!(!manager.is_flushed());
         assert_eq!(std::fs::read_to_string(&empty).expect("unchanged"), "");
     }
 
