@@ -6629,6 +6629,9 @@ impl HostCore {
         let deferred = self.release_connection_attachments(connection).await;
         // senpi `releaseConnection`: the release settles only after the connection's opens did.
         self.opens_settled(connection).await;
+        if let Some(admissions) = self.admission.get() {
+            admissions.release(connection);
+        }
         deferred
     }
     async fn release_connection_attachments(
