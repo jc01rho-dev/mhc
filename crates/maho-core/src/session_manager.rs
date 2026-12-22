@@ -1166,6 +1166,9 @@ pub struct SessionManager {
     flushed: bool,
     /// The file `persist_header_now` created in this process; only it may be discarded on close (senpi#3263).
     owned_header_file: Option<String>,
+    /// A session file whose version migration could not be staged because its directory takes no new entries
+    /// (senpi#8483): readers use the migrated view, appends refuse until it is reopened with write access.
+    deferred_migration: Option<String>,
     file_entries: Vec<Value>,
     entries_cache: EntriesCache,
     by_id: HashMap<String, usize>,
@@ -1218,6 +1221,17 @@ impl std::fmt::Debug for RecoveryListener {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RecoveryListener")
     }
+}
+
+/// What one whole-file rewrite did: the load path defers a migration its directory refuses to stage (senpi#8483).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RewriteOutcome {
+    Written,
+    /// The directory refused the temp file a rewrite needs (senpi `SessionStagingError`); `last_write_error`
+    /// names the reason.
+    StagingRefused,
+    /// Any other refusal, including an incomplete transcript; `last_write_error` names the reason.
+    Failed,
 }
 
 /// senpi `isDisposableEntry`: setup entries, startup bookkeeping and engine lifecycle bookkeeping.
@@ -1295,6 +1309,7 @@ impl SessionManager {
             persist,
             flushed: false,
             owned_header_file: None,
+            deferred_migration: None,
             file_entries: Vec::new(),
             entries_cache: EntriesCache::default(),
             by_id: HashMap::new(),
@@ -1845,11 +1860,6 @@ impl SessionManager {
     ) -> Result<(), String> {
         let current = current.to_owned();
         if Path::new(&current).exists() {
-            // This process opens the session for append; a final line torn by an interrupted write is set aside
-            // now (senpi#4295: every open path, `-c` included), never from read-only load_entries_from_file callers.
-            if self.persist {
-                self.settle_final_line(&current, recovery_cause)?;
-            }
             // PERF-DIVERGENCE(senpi session-manager.ts): upstream parses every entry, then externalizes the
             // list. Here each entry's large strings move into a staging store as its line is parsed and are
             // handed to the resident store once this session's blob directory is settled, so loading never
@@ -1893,7 +1903,7 @@ impl SessionManager {
                     .unwrap_or(0);
                 if size > 0 {
                     return Err(format!(
-                        "Session file is not a valid {} session: {current}",
+                        "Session file is not a valid {} session: {current}. Missing or invalid header; restore a backup or fork the remaining entries.",
                         app_name()
                     ));
                 }
@@ -1904,6 +1914,12 @@ impl SessionManager {
                 self.rewrite_file();
                 self.flushed = true;
                 return Ok(());
+            }
+            // Repair a torn tail only after the loader accepted the header (senpi#8483): even adding a newline
+            // would change a rejected file the caller may still be able to recover. Every append-open path
+            // settles its final line here, `-c` included (senpi#4295), never a read-only load caller.
+            if self.persist {
+                self.settle_final_line(&current, recovery_cause)?;
             }
             self.file_entries = entries;
             self.invalidate_entries_cache();
@@ -1922,8 +1938,14 @@ impl SessionManager {
             // is the authority for every entry, so clearing them bounds the directory to one process lifetime.
             self.release_blobs_dir_unless_shared();
             self.resident_store.absorb(&staging);
+            self.deferred_migration = None;
             if migrate_to_current_version(&mut self.file_entries) {
-                self.rewrite_file();
+                // Readers can use the migrated view, but its generated IDs may not exist on disk yet: a
+                // directory that refuses the rewrite's temp file defers the migration (senpi#8483).
+                if self.rewrite_file() == RewriteOutcome::StagingRefused {
+                    self.deferred_migration = Some(current.clone());
+                    self.last_write_error = None;
+                }
                 // The migration rewrote the mirror as the whole history, so trimming below is free to
                 // fold it again; nothing is missing from the mirror while `mirror_trimmed` is false.
             }
@@ -2019,6 +2041,7 @@ impl SessionManager {
             header.insert("spawnedBy".to_owned(), val);
         }
         self.file_entries = vec![Value::Object(header)];
+        self.deferred_migration = None;
         self.transcript_file.reset();
         self.history_generation += 1;
         self.verbatim_from_count = 0;
@@ -2192,12 +2215,27 @@ impl SessionManager {
         {
             return false;
         }
-        if !self.file_entries.iter().all(is_disposable_entry) {
+        if self.mirror_trimmed || !self.file_entries.iter().all(is_disposable_entry) {
             return false;
         }
-        if let Err(error) = std::fs::remove_file(&session_file)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
+        let owner = self.writer_owner();
+        if crate::session_write_reservation::has_other_live_session_writer(&session_file, &owner) {
+            return false;
+        }
+        // senpi#8483: the mirror cannot tell whether another process has started a conversation; only a
+        // file still holding exactly these lines is discarded, and a competing append survives.
+        let discarded = crate::session_discard::discard_unchanged_transcript(
+            &session_file,
+            &self.file_entries,
+            || {
+                !crate::session_write_reservation::has_other_live_session_writer(
+                    &session_file,
+                    &owner,
+                )
+            },
+        )
+        .unwrap_or(false);
+        if !discarded || self.session_file.as_deref() != Some(session_file.as_str()) {
             return false;
         }
         self.owned_header_file = None;
@@ -2206,20 +2244,41 @@ impl SessionManager {
         true
     }
 
-    fn rewrite_file(&mut self) {
+    /// senpi `_assertCompleteTranscript` (senpi#8483): a rewrite may only write the whole history. A trimmed
+    /// mirror holds the tail only, and an entry set without its header would write a file that reads as a
+    /// session and is not.
+    fn assert_complete_transcript(&self) -> Result<(), String> {
+        if self.mirror_trimmed || self.file_entries.first().map(entry_type) != Some("session") {
+            return Err("Cannot rewrite a session from an incomplete transcript".to_owned());
+        }
+        Ok(())
+    }
+
+    fn record_rewrite_failure(&mut self, session_file: &str, message: &str) {
+        self.last_write_error = Some(message.to_owned());
+        crate::hidden_stdout_log::append_debug_note(&format!(
+            "cannot rewrite session {session_file}: {message}"
+        ));
+    }
+
+    fn rewrite_file(&mut self) -> RewriteOutcome {
         if let Err(error) = self.check_session_hold() {
             eprintln!("cannot rewrite session: {error}");
-            return;
+            return RewriteOutcome::Failed;
         }
         if !self.persist {
-            return;
+            return RewriteOutcome::Written;
         }
         let Some(session_file) = self.session_file.clone() else {
-            return;
+            return RewriteOutcome::Written;
         };
+        if let Err(error) = self.assert_complete_transcript() {
+            self.record_rewrite_failure(&session_file, &error);
+            return RewriteOutcome::Failed;
+        }
         if let Err(error) = self.write_fence.assert_owned(&session_file) {
             eprintln!("cannot rewrite session: {error}");
-            return;
+            return RewriteOutcome::Failed;
         }
         crate::session_write_reservation::reserve_session_write(&session_file);
         let mut content = String::new();
@@ -2245,11 +2304,15 @@ impl SessionManager {
             self.capture_written_base(identity);
         }
         if let Err(error) = written {
-            self.last_write_error = Some(error.to_string());
-            crate::hidden_stdout_log::append_debug_note(&format!(
-                "cannot rewrite session {session_file}: {error}"
-            ));
+            let staging = crate::session_file_replace::is_staging_error(&error);
+            self.record_rewrite_failure(&session_file, &error.to_string());
+            return if staging {
+                RewriteOutcome::StagingRefused
+            } else {
+                RewriteOutcome::Failed
+            };
         }
+        RewriteOutcome::Written
     }
 
     /// The flushed session file is gone (an outside process removed it, or the directory around it) and an entry is
@@ -2321,6 +2384,11 @@ impl SessionManager {
         let Some(session_file) = self.session_file.clone() else {
             return Ok(());
         };
+        if self.deferred_migration.as_deref() == Some(session_file.as_str()) {
+            return Err(std::io::Error::other(
+                "Session migration deferred. Restore directory write access and reopen before appending.",
+            ));
+        }
         self.write_fence
             .assert_owned(&session_file)
             .map_err(std::io::Error::other)?;
@@ -3308,6 +3376,17 @@ impl SessionManager {
 
     pub fn resident_store_stats(&self) -> crate::session_resident_store::ResidentStoreStats {
         self.resident_store.stats()
+    }
+
+    /// The mirror's size for the memory report: entries it holds and ids its index maps to them (senpi
+    /// `getIndexFigures`).
+    pub fn index_figures(
+        &self,
+    ) -> crate::memory_report::memory_report_registry::SessionIndexFigures {
+        crate::memory_report::memory_report_registry::SessionIndexFigures {
+            file_entries: self.file_entries.len(),
+            indexed_entries: self.by_id.len(),
+        }
     }
 
     fn load_full_history_entries(&self) -> Vec<Value> {
@@ -6041,6 +6120,50 @@ mod tests {
         assert_eq!(manager.cwd(), expected_cwd);
     }
 
+    // senpi#8483: a directory that takes no temp file defers the migration; the ids it generated are not on disk,
+    // so an append would leave a file whose parents do not exist.
+    #[cfg(unix)]
+    #[test]
+    fn a_migration_the_directory_refuses_is_deferred_and_blocks_appends() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("2026-09-24T01-00-00-000Z_sess.jsonl");
+        let original = concat!(
+            r#"{"type":"session","version":2,"id":"sess","timestamp":"2026-09-24T01:00:00.000Z","cwd":"/w"}"#,
+            "\n",
+            r#"{"type":"message","id":"a","parentId":null,"timestamp":"2026-09-24T01:00:01.000Z","message":{"role":"hookMessage","content":"x"}}"#,
+            "\n",
+        );
+        std::fs::write(&path, original).expect("write");
+        let mode = |mode| {
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode))
+                .expect("chmod");
+        };
+        mode(0o555);
+        let opened = SessionManager::open(
+            &path.to_string_lossy(),
+            Some(&tmp.path().to_string_lossy()),
+            None,
+            None,
+        )
+        .map(|mut manager| {
+            let version = manager.header().expect("header")["version"].clone();
+            manager.append_message(json!({"role": "user", "content": "next", "timestamp": 1}));
+            let refused = manager.last_persistence_error().map(str::to_owned);
+            (version, refused)
+        });
+        mode(0o755);
+        let (version, refused) = opened.expect("readers get the migrated view");
+        assert_eq!(version, 3);
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|error| error.starts_with("Session migration deferred.")),
+            "{refused:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), original);
+    }
+
     #[test]
     fn build_session_context_follows_the_leaf_path_and_the_latest_compaction() {
         let entries = vec![
@@ -6713,7 +6836,7 @@ mod tests {
         assert_eq!(
             error,
             format!(
-                "Session file is not a valid {} session: {}",
+                "Session file is not a valid {} session: {}. Missing or invalid header; restore a backup or fork the remaining entries.",
                 app_name(),
                 corrupt.to_string_lossy()
             )
@@ -8648,6 +8771,71 @@ mod discard_header_only_file_tests {
         assert!(manager.discard_header_only_file());
         assert!(!exists(&file));
         assert!(!manager.is_flushed());
+    }
+
+    // senpi#8483: the TUI that created the header can close with an older view than the writer.
+    #[test]
+    fn keeps_the_conversation_a_live_second_manager_wrote_on_cleanup() {
+        let (dir, mut owner, file) = started();
+        owner.persist_header_now().expect("header");
+        let path = dir.path().to_string_lossy().into_owned();
+        let mut writer = SessionManager::open(&file, Some(&path), None, None).expect("writer");
+        for i in 0..64 {
+            writer.append_message(
+                json!({"role": "user", "content": format!("turn {i}"), "timestamp": i}),
+            );
+            writer.append_custom("session-lifecycle", Some(json!({"seq": i})));
+            writer.append_custom("work-custody", Some(json!({"id": format!("delivery-{i}")})));
+        }
+        let before = std::fs::read(&file).expect("read");
+        assert!(!owner.discard_header_only_file());
+        let after = std::fs::read(&file).expect("read");
+        assert!(
+            after.starts_with(&before),
+            "the live writer's conversation stays"
+        );
+        let reopened = SessionManager::open(&file, Some(&path), None, None).expect("reopen");
+        assert_eq!(reopened.header().expect("header")["id"], owner.session_id());
+        assert_eq!(
+            reopened
+                .entries()
+                .iter()
+                .filter(|entry| entry_type(entry) == "message")
+                .count(),
+            64
+        );
+    }
+
+    #[test]
+    fn keeps_a_transcript_a_closed_manager_grew_before_cleanup() {
+        let (dir, mut owner, file) = started();
+        owner.persist_header_now().expect("header");
+        let path = dir.path().to_string_lossy().into_owned();
+        let mut writer = SessionManager::open(&file, Some(&path), None, None).expect("writer");
+        writer.append_message(json!({"role": "user", "content": "turn", "timestamp": 1}));
+        writer.append_message(json!({"role": "assistant", "content": [], "timestamp": 2}));
+        let before = std::fs::read(&file).expect("read");
+        writer.dispose();
+        assert!(!owner.discard_header_only_file());
+        assert_eq!(std::fs::read(&file).expect("read"), before);
+    }
+
+    // senpi#8483: a rejected headerless file stays byte-identical; a newline alone would change it.
+    #[test]
+    fn opening_a_headerless_transcript_fails_without_touching_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("tail.jsonl");
+        let tail = r#"{"type":"custom","id":"one","parentId":null,"customType":"work-custody"}"#;
+        std::fs::write(&path, tail).expect("write");
+        let error = SessionManager::open(
+            &path.to_string_lossy(),
+            Some(&dir.path().to_string_lossy()),
+            None,
+            None,
+        )
+        .expect_err("headerless refused");
+        assert!(error.contains("Missing or invalid header"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).expect("unchanged"), tail);
     }
 
     #[test]

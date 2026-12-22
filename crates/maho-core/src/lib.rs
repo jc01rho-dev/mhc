@@ -190,6 +190,7 @@ pub mod session_activity;
 pub mod session_archived;
 pub mod session_control_actions;
 pub mod session_cwd;
+pub mod session_discard;
 pub mod session_discovery;
 pub mod session_entry_file;
 pub mod session_entry_materializer;

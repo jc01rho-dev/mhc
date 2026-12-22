@@ -457,6 +457,14 @@ pub fn session_event_record(
         } => {
             json!({"type":"session_recovered","cause":cause,"backupPath":backup_path,"droppedBytes":dropped_bytes,"notice":notice})
         }
+        // senpi `turn_deadline_stop` (senpi#8804): the deadline that stopped the run, while it settles.
+        E::TurnDeadlineStop {
+            kind,
+            limit_ms,
+            elapsed_ms,
+        } => {
+            json!({"type":"turn_deadline_stop","deadline":{"kind":kind,"limitMs":limit_ms,"elapsedMs":elapsed_ms}})
+        }
         E::BashExecutionUpdate { id, delta } => {
             let mut record = json!({"type":"bash_execution_update","delta":delta});
             optional!(record, "id", id);

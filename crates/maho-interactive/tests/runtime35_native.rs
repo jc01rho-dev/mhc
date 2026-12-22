@@ -1795,6 +1795,30 @@ async fn compaction_and_retry_events_mount_status_indicators() {
     );
 }
 
+/// senpi#8804: a deadline-stopped run can take two abort graces to settle; it stops reading as working at the stop,
+/// and the next run shows its own working status again.
+#[tokio::test]
+async fn a_deadline_stop_replaces_the_working_status_until_the_next_run() {
+    use maho_ext_api::AgentSessionEvent;
+    use maho_tui::{tui::Component, utils::strip_terminal_sequences};
+    let (mut mode, _directory) = native_mode();
+    mode.handle_event(&maho_agent::types::AgentEvent::AgentStart);
+    assert!(strip_terminal_sequences(&mode.render(160).join("\n")).contains("Working ("));
+    mode.handle_session_event(&AgentSessionEvent::TurnDeadlineStop {
+        kind: "inactivity".into(),
+        limit_ms: 3_600_000,
+        elapsed_ms: 3_600_000,
+    });
+    let stopped = strip_terminal_sequences(&mode.render(160).join("\n"));
+    assert!(!stopped.contains("Working ("), "{stopped}");
+    assert!(
+        stopped.contains("Stopped: no tool progress for 60 min"),
+        "{stopped}"
+    );
+    mode.handle_event(&maho_agent::types::AgentEvent::AgentStart);
+    assert!(strip_terminal_sequences(&mode.render(160).join("\n")).contains("Working ("));
+}
+
 /// senpi#4295 (a37de3fcb3): `session_recovered` is shown as `showWarning(sanitizeTerminalLabel(notice))`.
 #[tokio::test]
 async fn session_recovered_shows_the_sanitized_notice_as_a_warning() {

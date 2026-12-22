@@ -691,6 +691,9 @@ pub struct CompactionExecutionError {
 
 /// senpi `OVERFLOW_RECOVERY_RUNGS`: compact-and-retry attempts per overflow episode; the second keeps no recent tail.
 const OVERFLOW_RECOVERY_RUNGS: u8 = 2;
+/// senpi `MAX_INVALIDATED_COMPACTION_RERUNS` (senpi#8804): bounds how often a required compaction reruns after
+/// state changes cancel it, so a flapping tool set cannot loop.
+const MAX_INVALIDATED_COMPACTION_RERUNS: usize = 2;
 /// senpi `OVERFLOW_RECOVERY_EXHAUSTED_MESSAGE`: terminal message after both compact-and-retry rungs still overflow.
 pub const OVERFLOW_RECOVERY_FAILED_MESSAGE: &str = "Context overflow recovery failed after two compact-and-retry attempts. Try reducing context or switching to a larger-context model.";
 
@@ -998,6 +1001,9 @@ struct AgentSessionState {
     last_compaction_rejection_cause: Option<maho_ext_api::CompactionRejectionCause>,
     /// senpi `_compactionSkippedTooSmall`: the last overflow compaction found nothing to compact.
     compaction_skipped_too_small: bool,
+    /// senpi `_compactionInvalidated` (senpi#8804): the running compaction was cancelled by an internal state change
+    /// (the active tools, the model), not a request to stop, so a required compaction reruns against the new state.
+    compaction_invalidated: bool,
     /// A compaction handoff is still running its `on_complete` callback: the transcript is already
     /// compacted, but the extension has not sent its resume yet. Reported by the extension-facing
     /// `is_compacting` so the config-reload gate cannot replace the runtime under that send.
@@ -5103,6 +5109,31 @@ impl crate::turn_deadline::DeadlineSessionOwner for WeakDeadlineOwner {
 }
 
 impl AgentSession {
+    /// The runtime messages' figures for the memory report (senpi `runtimeMessages` source).
+    pub fn runtime_message_figures(
+        &self,
+    ) -> crate::memory_report::memory_report_registry::RuntimeMessageFigures {
+        self.agent.with_messages(|messages| {
+            let mut figures = crate::session_resident_store_size::StringFigures::default();
+            for message in messages {
+                // PERF-DIVERGENCE(senpi agent-session.ts): upstream walks the live message objects; the native
+                // transcript is typed, so each message's strings are measured through its JSON form, one message
+                // at a time. A resident token counts as the token, as it does upstream.
+                let Ok(value) = serde_json::to_value(message) else {
+                    continue;
+                };
+                let measured = crate::session_resident_store_size::measure_strings(&value);
+                figures.utf16_units += measured.utf16_units;
+                figures.representation_bytes += measured.representation_bytes;
+            }
+            crate::memory_report::memory_report_registry::RuntimeMessageFigures {
+                count: messages.len(),
+                utf16_units: figures.utf16_units,
+                representation_bytes: figures.representation_bytes,
+            }
+        })
+    }
+
     /// senpi `currentDeadline`: the deadline that stopped the current turn, when the lease fired (senpi#3227).
     pub fn current_deadline(&self) -> Option<crate::turn_deadline::TurnDeadline> {
         self.deadline_tracker
@@ -5153,6 +5184,13 @@ impl crate::turn_deadline::DeadlineSessionOwner for AgentSession {
         let at = chrono::Utc::now().timestamp_millis();
         // The lifecycle stop is captured before the write, so a refused write keeps it for this run (senpi#3864).
         self.lifecycle_deadline_stopped(deadline.kind, at);
+        // senpi `_lifecycleBinding.deadlineStopped` publishes `turn_deadline_stop`, so a client stops showing the run
+        // as working (senpi#8804).
+        self.emit(AgentSessionEvent::TurnDeadlineStop {
+            kind: deadline.kind.as_str().to_owned(),
+            limit_ms: deadline.limit_ms,
+            elapsed_ms: deadline.elapsed_ms,
+        });
         let data = json!({
             "kind": deadline.kind,
             "limitMs": deadline.limit_ms,
@@ -5353,12 +5391,24 @@ impl crate::memory_report::memory_report_registry::MemoryReportSessionSource
         self.0
             .upgrade()
             .map(|inner| {
-                let stats = AgentSession { inner }
-                    .with_session_manager(|manager| manager.resident_store_stats());
-                crate::session_resident_store_size::ResidentStoreSize {
-                    entries: stats.blob_count,
-                    approx_bytes: stats.blob_bytes,
-                }
+                AgentSession { inner }
+                    .with_session_manager(|manager| manager.resident_store().size())
+            })
+            .unwrap_or_default()
+    }
+    fn runtime_messages(
+        &self,
+    ) -> crate::memory_report::memory_report_registry::RuntimeMessageFigures {
+        self.0
+            .upgrade()
+            .map(|inner| AgentSession { inner }.runtime_message_figures())
+            .unwrap_or_default()
+    }
+    fn session_index(&self) -> crate::memory_report::memory_report_registry::SessionIndexFigures {
+        self.0
+            .upgrade()
+            .map(|inner| {
+                AgentSession { inner }.with_session_manager(|manager| manager.index_figures())
             })
             .unwrap_or_default()
     }
@@ -5740,6 +5790,7 @@ impl AgentSession {
             overflow_recovery_rungs: 0,
             last_compaction_rejection_cause: None,
             compaction_skipped_too_small: false,
+            compaction_invalidated: false,
             compaction_handoff_pending: false,
             messages_awaiting_persistence: Vec::new(),
             steering_messages: Vec::new(),
@@ -11899,6 +11950,16 @@ impl AgentSession {
         self.state().compaction_lifecycle.state().clone()
     }
 
+    /// senpi `_noteCompactionInvalidated` (senpi#8804): the running compaction is about to be cancelled because the
+    /// state it was computed against changed (the active tools, the model), not because anyone asked to stop it, so
+    /// a required compaction reruns against the new state. Only marks it; the caller cancels it through
+    /// `abort_compaction()`.
+    fn note_compaction_invalidated(&self) {
+        if self.is_compacting() {
+            self.state().compaction_invalidated = true;
+        }
+    }
+
     pub fn abort_compaction(&self) {
         if let Some(pending) = self.state().pending_compaction_admission.as_ref() {
             pending.controller.abort();
@@ -12038,7 +12099,51 @@ impl AgentSession {
         .await
     }
 
+    /// senpi `_runPrePromptCompaction` (senpi#8804): an attempt an internal state change cancelled runs again against
+    /// the new state, as a manual `/compact` would; only a cancel someone asked for (or a real failure) ends the
+    /// required compaction. Manual and extension compactions never rerun.
     async fn compact_for_model_with_retry(
+        &self,
+        instructions: Option<&str>,
+        budget_model: &Model,
+        reason: &str,
+        will_retry: bool,
+        allow_summary_only: bool,
+        keep_recent_tokens_override: Option<i64>,
+    ) -> Result<crate::compaction::compaction::CompactionResult, String> {
+        let mut invalidated_reruns: usize = 0;
+        loop {
+            self.state().compaction_invalidated = false;
+            let result = heap_future(|| {
+                self.compact_for_model_attempt(
+                    instructions,
+                    budget_model,
+                    reason,
+                    will_retry,
+                    allow_summary_only,
+                    keep_recent_tokens_override,
+                )
+            })
+            .await;
+            let invalidated = std::mem::take(&mut self.state().compaction_invalidated);
+            let required = !matches!(reason, "manual" | "extension");
+            if result.is_ok()
+                || !required
+                || !invalidated
+                || invalidated_reruns >= MAX_INVALIDATED_COMPACTION_RERUNS
+            {
+                return result;
+            }
+            let mut data = Map::new();
+            data.insert("reason".to_owned(), Value::from(reason));
+            data.insert("rerun".to_owned(), Value::from(invalidated_reruns + 1));
+            self.session_logger
+                .info("compaction_rerun_after_invalidation", Some(&data));
+            invalidated_reruns += 1;
+        }
+    }
+
+    async fn compact_for_model_attempt(
         &self,
         instructions: Option<&str>,
         budget_model: &Model,
@@ -13928,11 +14033,17 @@ impl AgentSession {
                 .rev()
                 .find_map(AgentMessage::as_assistant)
                 .cloned();
+            // senpi `deadlineStopReleasesQueue` (senpi#8804): a deadline-stopped run, settled or force-settled, never
+            // runs the input queued behind it on its own, whatever its transcript ends on: a delivery that arrived
+            // while it was stopping starts the next turn here instead of waiting forever.
+            let deadline_stop_releases_queue = self.current_deadline().is_some();
             let allows_queued_continuation = !self.state().user_aborted
-                && tail.as_ref().is_some_and(|tail| {
-                    matches!(tail.stop_reason, StopReason::Error | StopReason::Aborted)
-                        && !(tail.stop_reason == StopReason::Error && Self::is_local_failure(tail))
-                })
+                && (deadline_stop_releases_queue
+                    || tail.as_ref().is_some_and(|tail| {
+                        matches!(tail.stop_reason, StopReason::Error | StopReason::Aborted)
+                            && !(tail.stop_reason == StopReason::Error
+                                && Self::is_local_failure(tail))
+                    }))
                 && self.agent.has_queued_messages();
             // A concurrent prompt already owns the agent: a benign takeover (senpi "taken-over").
             if !allows_queued_continuation || self.agent.signal().is_some() {
@@ -13948,6 +14059,11 @@ impl AgentSession {
                 self.reject_queued_inputs_for_usage_hold(&refusal).await;
                 self.clear_tool_barrier();
                 return Ok(());
+            }
+            // The queued input is a new turn with its own deadline: the stop it waited behind must neither end it nor
+            // be reported on its agent_end.
+            if deadline_stop_releases_queue && let Some(tracker) = self.deadline_tracker.get() {
+                tracker.arm();
             }
             self.flush_model_switch_markers();
             if let Err(error) =
@@ -15720,6 +15836,7 @@ impl AgentSession {
             return Ok(None);
         }
         if context_changed {
+            self.note_compaction_invalidated();
             self.abort_compaction();
             self.abort_branch_summary();
             self.state().delegated_compaction_key = None;
@@ -21033,6 +21150,7 @@ impl AgentSession {
         drop(state);
         self.rebuild_system_prompt();
         if changed && lock(&self.binding_readiness).is_none() {
+            self.note_compaction_invalidated();
             self.abort_compaction();
             self.state().message_revision += 1;
         }

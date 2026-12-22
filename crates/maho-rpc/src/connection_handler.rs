@@ -284,9 +284,10 @@ pub fn rpc_session_event_record(
     rpc_session_event_record_routed(session, event, last_abort_source, None)
 }
 /// [`rpc_session_event_record`] for a session the host routes as `route`: the turn facts senpi reads off the
-/// session (`ClientAdmissions.forSession(session).abortedBy`) come from the client-admission ledger published
-/// under that route. Only a ledger that already exists is read; none is built here (that would restore queued
-/// input). `deadline` stays empty: maho-core arms no turn deadline on a live session, so no turn ends on one.
+/// session (`ClientAdmissions.forSession(session).abortedBy`, `currentDeadline`) come from the client-admission
+/// ledger published under that route. Only a ledger that already exists is read; none is built here (that would
+/// restore queued input). The deadline that stopped a turn and whether the run had to be force-settled
+/// (senpi#8804) ride only on `agent_end`.
 pub fn rpc_session_event_record_routed(
     session: &AgentSession,
     event: &maho_ext_api::AgentSessionEvent,
@@ -294,11 +295,23 @@ pub fn rpc_session_event_record_routed(
     route: Option<&str>,
 ) -> Result<serde_json::Value, serde_json::Error> {
     let record = rpc_session_event_projection(session, event, last_abort_source)?;
+    let agent_end = matches!(event, maho_ext_api::AgentSessionEvent::AgentEnd { .. });
+    let deadline = agent_end
+        .then(|| session.current_deadline())
+        .flatten()
+        .map(|deadline| {
+            serde_json::json!({
+                "kind": deadline.kind.as_str(),
+                "limitMs": deadline.limit_ms,
+                "elapsedMs": deadline.elapsed_ms,
+            })
+        });
     let facts = crate::session_record_stream::TurnFacts {
         aborted_by: route
             .and_then(crate::client_admissions::ClientAdmissions::existing)
             .and_then(|admissions| admissions.aborted_by()),
-        deadline: None,
+        deadline,
+        deadline_unsettled: agent_end && session.current_deadline_unsettled(),
     };
     Ok(crate::session_record_stream::session_record_with(
         record, &facts,

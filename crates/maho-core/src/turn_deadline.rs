@@ -33,6 +33,24 @@ pub enum TurnDeadlineKind {
     MaxRuntime,
 }
 
+impl TurnDeadlineKind {
+    /// The kind as senpi's wire records name it (`TurnDeadline.kind`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inactivity => "inactivity",
+            Self::MaxRuntime => "max_runtime",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "inactivity" => Some(Self::Inactivity),
+            "max_runtime" => Some(Self::MaxRuntime),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TurnDeadline {
     pub kind: TurnDeadlineKind,
@@ -167,6 +185,8 @@ struct TrackerState {
     deadline: Option<TurnDeadline>,
     /// The stopped run did not settle after both graces and was force-settled (senpi#8804).
     unsettled: bool,
+    /// Bumped by `arm`: a stop that still waits out its graces when the next turn is admitted must not end that turn.
+    turn: u64,
     started_at_ms: u64,
     inactivity_generation: u64,
     max_runtime_generation: u64,
@@ -262,6 +282,7 @@ impl AgentDeadlineTracker {
         state.clear_timers();
         state.deadline = None;
         state.unsettled = false;
+        state.turn += 1;
         state.started_at_ms = (self.now)().max(1);
         if settings.inactivity_ms > 0 {
             self.schedule(
@@ -327,8 +348,13 @@ impl AgentDeadlineTracker {
         }
     }
 
+    /// Whether a turn was admitted since the stop of `turn` began.
+    fn superseded(&self, turn: u64) -> bool {
+        self.state.lock().is_ok_and(|state| state.turn != turn)
+    }
+
     async fn expire(&self, kind: TurnDeadlineKind, generation: u64) -> Result<(), String> {
-        let deadline = {
+        let (deadline, turn) = {
             let mut state = self.state.lock().map_err(|error| error.to_string())?;
             let current_generation = match kind {
                 TurnDeadlineKind::Inactivity => state.inactivity_generation,
@@ -367,7 +393,7 @@ impl AgentDeadlineTracker {
                 elapsed_ms: (self.now)().saturating_sub(state.started_at_ms),
             };
             state.deadline = Some(deadline);
-            deadline
+            (deadline, state.turn)
         };
         if let Err(error) = self.session.record_deadline_stop(&deadline) {
             // The stop still happens; only its durable hold entry is missing.
@@ -378,7 +404,7 @@ impl AgentDeadlineTracker {
         let mut aborting = tokio::spawn(self.session.abort_turn_for_deadline());
         let grace = Duration::from_millis(TURN_DEADLINE_GRACE_MS);
         let mut outcome = tokio::time::timeout(grace, &mut aborting).await.ok();
-        if outcome.is_none() {
+        if outcome.is_none() && !self.superseded(turn) {
             // A turn held by something no abort can end: stop waiting on held handlers, one more grace.
             self.session.release_held_extension_handlers();
             outcome = tokio::time::timeout(grace, &mut aborting).await.ok();
@@ -400,6 +426,10 @@ impl AgentDeadlineTracker {
             return Ok(());
         }
         if self.session.is_idle() {
+            return Ok(());
+        }
+        // The stopped run ended and the input queued behind it already runs as the next turn (senpi#8804).
+        if self.superseded(turn) {
             return Ok(());
         }
         // Something the run awaits ignores the abort. Left alone, the session stays streaming
@@ -424,18 +454,27 @@ impl AgentDeadlineTracker {
     }
 }
 
-pub fn build_deadline_stop_notice(deadline: &TurnDeadline) -> String {
-    let limit = if deadline.limit_ms < 60_000 {
-        format!(
-            "{} s",
-            ((deadline.limit_ms as f64 / 1000.0).round() as u64).max(1)
-        )
+fn format_deadline_limit(limit_ms: u64) -> String {
+    if limit_ms < 60_000 {
+        format!("{} s", ((limit_ms as f64 / 1000.0).round() as u64).max(1))
     } else {
-        format!(
-            "{} min",
-            (deadline.limit_ms as f64 / 60_000.0).round() as u64
-        )
+        format!("{} min", (limit_ms as f64 / 60_000.0).round() as u64)
+    }
+}
+
+/// The one-line state a client shows in place of a running indicator once a deadline stopped the turn
+/// (senpi#8804, senpi `buildDeadlineStoppedStatus`).
+pub fn build_deadline_stopped_status(deadline: &TurnDeadline) -> String {
+    let limit = format_deadline_limit(deadline.limit_ms);
+    let reason = match deadline.kind {
+        TurnDeadlineKind::Inactivity => format!("no tool progress for {limit}"),
+        TurnDeadlineKind::MaxRuntime => format!("turn hit its maximum runtime of {limit}"),
     };
+    format!("Stopped: {reason} - send a message to continue")
+}
+
+pub fn build_deadline_stop_notice(deadline: &TurnDeadline) -> String {
+    let limit = format_deadline_limit(deadline.limit_ms);
     let reason = match deadline.kind {
         TurnDeadlineKind::Inactivity => {
             format!("no tool progress for {limit} (turn_inactivity_ms)")
@@ -495,6 +534,32 @@ mod tests {
         let malformed =
             json!({"type":"custom","customType":"deadline-stop","data":{"kind":"other"}});
         assert!(deadline_stop_pending_since_last_turn(&[malformed]).is_none());
+    }
+
+    #[test]
+    fn stopped_status_names_the_limit_and_how_to_continue() {
+        assert_eq!(
+            build_deadline_stopped_status(&TurnDeadline {
+                kind: TurnDeadlineKind::Inactivity,
+                limit_ms: 3_600_000,
+                elapsed_ms: 5_043_630
+            }),
+            "Stopped: no tool progress for 60 min - send a message to continue"
+        );
+        assert_eq!(
+            build_deadline_stopped_status(&TurnDeadline {
+                kind: TurnDeadlineKind::MaxRuntime,
+                limit_ms: 400,
+                elapsed_ms: 0
+            }),
+            "Stopped: turn hit its maximum runtime of 1 s - send a message to continue"
+        );
+        assert_eq!(
+            TurnDeadlineKind::parse("max_runtime"),
+            Some(TurnDeadlineKind::MaxRuntime)
+        );
+        assert_eq!(TurnDeadlineKind::parse("other"), None);
+        assert_eq!(TurnDeadlineKind::Inactivity.as_str(), "inactivity");
     }
 
     #[test]
@@ -608,6 +673,36 @@ mod tests {
                 .ok(),
             Some(vec!["turn_deadline_unsettled"])
         );
+    }
+
+    // senpi#8804: the input queued behind a stopped run starts the next turn at once; the stop still waiting out
+    // its graces must not end that turn.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_leaves_the_turn_admitted_during_its_graces_alone() {
+        let session = fake();
+        session.held.store(true, Ordering::SeqCst);
+        let max_runtime_ms = Arc::new(std::sync::atomic::AtomicU64::new(50));
+        let limit = max_runtime_ms.clone();
+        let tracker = AgentDeadlineTracker::new(
+            session.clone(),
+            Arc::new(move || TurnDeadlineSettings {
+                inactivity_ms: 0,
+                max_runtime_ms: limit.load(Ordering::SeqCst),
+            }),
+            None,
+        );
+        let recorded = session.recorded.notified();
+        tracker.arm();
+        tokio::time::timeout(Duration::from_secs(60), recorded)
+            .await
+            .expect("the max-runtime stop is recorded");
+        max_runtime_ms.store(0, Ordering::SeqCst);
+        tracker.arm();
+        // The graces are the behavior under test; the paused clock runs them out without waiting.
+        tokio::time::sleep(Duration::from_millis(3 * TURN_DEADLINE_GRACE_MS)).await;
+        assert_eq!(session.abandons.load(Ordering::SeqCst), 0);
+        assert!(!tracker.unsettled());
+        assert_eq!(tracker.current(), None);
     }
 
     #[tokio::test]
