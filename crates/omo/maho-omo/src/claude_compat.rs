@@ -130,32 +130,45 @@ impl NativeClaudeResources {
                             {
                                 controller.abort(None);
                             }
-                            let execution = sender.execute_tool(
-                                "task",
-                                params,
-                                maho_ext_api::ExecuteToolOptions {
-                                    signal: context.signal.as_ref().map(|_| controller.signal()),
-                                    ..Default::default()
-                                },
-                            );
-                            tokio::pin!(execution);
                             let mut aborted = context
                                 .signal
                                 .as_ref()
                                 .is_some_and(|signal| signal.is_aborted());
-                            let result = if let Some(signal) = &context.signal {
-                                tokio::select! {
-                                    biased;
-                                    () = signal.cancelled() => {
-                                        controller.abort(None);
-                                        aborted = true;
-                                        execution.await
-                                    }
-                                    result = &mut execution => result,
-                                }
-                            } else {
-                                execution.await
-                            };
+                            // The abort watcher has to run while the task is in flight: a command future that is
+                            // not polled cannot observe the context signal, so the watcher drives the controller
+                            // independently and the execution is only awaited once.
+                            let signal = context.signal.clone();
+                            let watcher_controller = controller.clone();
+                            let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
+                            let watcher = signal.map(|signal| {
+                                tokio::spawn(async move {
+                                    signal.cancelled().await;
+                                    watcher_controller.abort(None);
+                                    let _ = abort_tx.send(());
+                                })
+                            });
+                            let result = sender
+                                .execute_tool(
+                                    "task",
+                                    params,
+                                    maho_ext_api::ExecuteToolOptions {
+                                        signal: Some(controller.signal()),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await;
+                            if let Some(watcher) = watcher {
+                                watcher.abort();
+                            }
+                            // A signal that aborted while the execution was finishing still counts as an abort.
+                            if abort_rx.try_recv().is_ok()
+                                || context
+                                    .signal
+                                    .as_ref()
+                                    .is_some_and(|signal| signal.is_aborted())
+                            {
+                                aborted = true;
+                            }
                             // An aborted command posts no result: the task's own settlement is not the
                             // command's answer.
                             if aborted {
