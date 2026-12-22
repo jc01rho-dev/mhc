@@ -6,7 +6,7 @@ use maho_ext_api::{
     EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent,
     ExtensionFailure, ExtensionMode, ExtensionWidgetAction, ExtensionWidgetOptions,
     InputEventResult, InputSource, Model, NewSessionOptions, NotificationType, SendMessageOptions,
-    SessionEntry, SessionKind, ToolContent, WidgetContent, WidgetPlacement,
+    SessionKind, ToolContent, WidgetContent, WidgetPlacement,
 };
 use maho_ext_goal::types::{Goal, GoalStatus};
 use serde_json::{Value, json};
@@ -636,6 +636,7 @@ impl Extension for HandoffHint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maho_ext_api::SessionEntry;
 
     fn entry(data: Value) -> SessionEntry {
         SessionEntry {
