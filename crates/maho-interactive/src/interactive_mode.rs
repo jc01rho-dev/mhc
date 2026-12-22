@@ -1139,6 +1139,8 @@ pub struct InteractiveMode {
     assistant_segment_seen: BTreeMap<usize, AssistantSegmentSeen>,
     widgets: Vec<(String, Box<dyn Component>, maho_ext_api::WidgetPlacement)>,
     pub terminal_title: Option<String>,
+    /// senpi `setProgramStatus`: the latest extension report the host has not written yet.
+    pending_program_status: Option<Option<maho_ext_api::ProgramStatus>>,
     /// senpi `ui.terminal.write("\x07")` on ask-user question arrival, written by the host on the next frame.
     pending_bell: bool,
     /// senpi `activeToolExecutions` (insertion-ordered) and `activeToolExecutionTerminalTitle`.
@@ -2959,6 +2961,22 @@ impl InteractiveMode {
             .unwrap_or_else(|| self.get_normal_terminal_title())
     }
 
+    /// senpi `setProgramStatus`: hand an extension's OSC 7501 report to the mounted renderer, which
+    /// owns the terminal. A no-op while nothing changed.
+    pub fn write_program_status(
+        &mut self,
+        screen: &mut crate::tui_renderer::InteractiveTui,
+        terminal: &mut dyn maho_tui::terminal::Terminal,
+    ) {
+        if let Some(status) = self.pending_program_status.take() {
+            screen.set_program_status(
+                status.as_ref(),
+                Some(&maho_core::config::app_command()),
+                terminal,
+            );
+        }
+    }
+
     /// senpi `handleToolExecutionStart` / `handleToolExecutionEnd` / `clearActiveToolExecutionStatus`:
     /// the first still-running execution's label titles the terminal.
     fn refresh_active_tool_execution_terminal_title(&mut self) {
@@ -3407,6 +3425,7 @@ impl InteractiveMode {
             working_shimmer: RefCell::default(),
             widgets: Vec::new(),
             terminal_title: None,
+            pending_program_status: None,
             pending_bell: false,
             markdown_transformers: built_in_markdown_transformers.clone(),
             built_in_markdown_transformers,
@@ -7943,7 +7962,38 @@ impl InteractiveMode {
         self.frame_dirty = true;
     }
 
+    /// Prompts typed while the last turn settled belong to the session on screen: before a session
+    /// replacement or an abort they go back to the editor instead of starting a turn afterwards.
+    fn take_pending_user_inputs(&mut self) -> Vec<String> {
+        self.pending_user_inputs
+            .drain(..)
+            .map(|(text, _)| text)
+            .collect()
+    }
+
+    fn restore_texts_to_editor(&mut self, texts: &[String]) {
+        if texts.is_empty() {
+            return;
+        }
+        let text = texts.join("\n\n");
+        let current = self.editor.editor.get_text();
+        self.editor.editor.set_text(
+            &[text.as_str(), current.as_str()]
+                .into_iter()
+                .filter(|text| !text.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        );
+        self.frame_dirty = true;
+    }
+
+    fn restore_pending_user_inputs(&mut self) {
+        let texts = self.take_pending_user_inputs();
+        self.restore_texts_to_editor(&texts);
+    }
+
     fn park_new_session(&mut self) {
+        self.restore_pending_user_inputs();
         // Stale queued prompts for the old turn must neither block `/new` in the ordered park
         // chain nor execute against the replacement session.
         self.parked_actions
@@ -8030,6 +8080,7 @@ impl InteractiveMode {
         cwd_override: Option<String>,
         resumed_in_cwd: bool,
     ) {
+        self.restore_pending_user_inputs();
         let host = self.session_host.clone();
         let session = self.session.clone();
         let fallback_cwd = self.host_cwd();
@@ -8149,6 +8200,7 @@ impl InteractiveMode {
     }
 
     fn park_import(&mut self, path: String, cwd_override: Option<String>) {
+        self.restore_pending_user_inputs();
         let host = self.session_host.clone();
         let session = self.session.clone();
         let fallback_cwd = self.host_cwd();
@@ -8239,6 +8291,7 @@ impl InteractiveMode {
     }
 
     fn park_fork(&mut self, entry_id: String, include_entry: bool, cloned: bool) {
+        self.restore_pending_user_inputs();
         let host = self.session_host.clone();
         let session = self.session.clone();
         self.park_action(
@@ -9738,24 +9791,16 @@ impl InteractiveMode {
         }
         self.parked_actions = remaining;
         self.request_abort();
-        let restored_count = queued.len() + parked_enqueues.len();
-        if restored_count > 0 {
-            let text = queued
-                .iter()
-                .map(|message| message.text.as_str())
-                .chain(parked_enqueues.iter().map(String::as_str))
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            let current = self.editor.editor.get_text();
-            self.editor.editor.set_text(
-                &[text.as_str(), current.as_str()]
-                    .into_iter()
-                    .filter(|text| !text.trim().is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-            );
-        }
-        restored_count
+        // Not on `SessionAbort`: that event trails this request, so it would also pull back a prompt
+        // the user sent after interrupting.
+        let restored = queued
+            .into_iter()
+            .map(|message| message.text)
+            .chain(parked_enqueues)
+            .chain(self.take_pending_user_inputs())
+            .collect::<Vec<_>>();
+        self.restore_texts_to_editor(&restored);
+        restored.len()
     }
 
     /// Queue the abort request for `poll_turn` to drive. No `tokio::spawn`, so the mode keeps its
@@ -14409,6 +14454,7 @@ impl InteractiveMode {
                 NotificationStyle::Info => self.show_status(text),
             },
             UiRequest::Title(title) => self.terminal_title = Some(title),
+            UiRequest::ProgramStatus(status) => self.pending_program_status = Some(status),
             // senpi `themeController.setThemeInstance`: auto-sync stops and the instance is applied.
             UiRequest::ThemeInstance(theme) => {
                 match crate::interactive_extension_ui::theme_from_extension(
@@ -16729,7 +16775,13 @@ impl InteractiveMode {
         self.finish_render_frame();
         rendered
     }
-    pub fn render_dialog_dock_if_cached(&mut self, width: usize) -> Option<(usize, Vec<String>)> {
+    /// `dock_follows_document` is true for the regular renderer, whose one frame puts the dock below
+    /// the document; the fullscreen dock is its own region, so its rows start at zero.
+    pub fn render_dialog_dock_if_cached(
+        &mut self,
+        width: usize,
+        dock_follows_document: bool,
+    ) -> Option<(usize, Vec<String>)> {
         let reuse = std::mem::take(&mut self.reuse_cached_document);
         let (cached_width, doc_len) = self.cached_document_meta?;
         if !reuse
@@ -16751,7 +16803,7 @@ impl InteractiveMode {
             return None;
         }
         let dock = self.render_dock(width);
-        if let Some((top, _)) = &mut self.side_column_widget_bounds {
+        if dock_follows_document && let Some((top, _)) = &mut self.side_column_widget_bounds {
             *top += doc_len;
         }
         self.finish_render_frame();

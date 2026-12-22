@@ -150,6 +150,9 @@ impl InteractiveTerminal {
             .base_mut()
             .set_title(terminal, &title, now);
         self.renderer.borrow_mut().do_render(terminal);
+        self.mode
+            .borrow_mut()
+            .write_program_status(&mut self.renderer.borrow_mut(), terminal);
         // The frame is written: pended after-first-render effects (credential notices
         // seen-recording, senpi#3499) may now run.
         self.mode.borrow_mut().after_frame_written();
@@ -167,6 +170,11 @@ impl InteractiveTerminal {
             .borrow_mut()
             .base_mut()
             .settle_title_for_stop(terminal);
+        self.renderer.borrow_mut().set_program_status(
+            None,
+            Some(&maho_core::config::app_command()),
+            terminal,
+        );
         self.mode
             .borrow_mut()
             .pause_question_mouse_capture(&mut self.renderer.borrow_mut(), terminal);

@@ -847,6 +847,10 @@ impl AttachedTui {
         let signal = Arc::clone(&self.cancel);
         std::thread::spawn(move || {
             if after_timeout && !sleep_with_cancel(base.min(max), &signal, &client) {
+                // Connect left the view buffering live records until history settles.
+                let _ = tx.send(Incoming::HistoryFailed(
+                    "History load interrupted".to_owned(),
+                ));
                 return;
             }
             let retry_base = if after_timeout {
@@ -1361,6 +1365,23 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn closing_during_the_first_history_backoff_settles_the_load() {
+        let endpoint = Endpoint::start(EndpointOptions {
+            hold: vec!["get_entries".to_owned()],
+            ..Default::default()
+        });
+        let mut view = new_view().with_history_retry(Some(40), 60_000, 60_000);
+        view.connect(&endpoint.path, "durable", 80, None)
+            .expect("attachment stays open after a timed-out history read");
+        assert!(view.loading_history);
+        view.close().expect("release succeeds");
+        let settled =
+            std::iter::from_fn(|| view.incoming.recv_timeout(Duration::from_secs(5)).ok())
+                .any(|event| matches!(event, Incoming::HistoryFailed(_)));
+        assert!(settled, "a cancelled backoff reports the end of the load");
     }
 
     #[test]

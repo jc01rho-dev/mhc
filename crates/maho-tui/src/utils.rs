@@ -232,6 +232,10 @@ impl WidthCache {
     }
 
     fn set(&mut self, s: &str, width: usize) {
+        if let Some(slot) = self.current.get_mut(s) {
+            *slot = width;
+            return;
+        }
         let bytes = utf16_bytes(s) + CACHE_ENTRY_OVERHEAD_BYTES;
         if !self
             .budget

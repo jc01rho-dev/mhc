@@ -1852,9 +1852,17 @@ async fn reload_reports_the_upstream_resource_message() {
     );
 }
 
+struct RestoreKeybindings(maho_tui::keybindings::KeybindingsManager);
+impl Drop for RestoreKeybindings {
+    fn drop(&mut self) {
+        maho_tui::keybindings::set_keybindings(self.0.clone());
+    }
+}
+
 #[tokio::test]
 async fn reload_installs_the_keybindings_file_read_off_the_ui_thread() {
     let (mut mode, directory) = native_mode();
+    let _restore = RestoreKeybindings((*maho_tui::keybindings::get_keybindings()).clone());
     std::fs::write(
         directory.path().join("keybindings.json"),
         r#"{"app.interrupt":"ctrl+j"}"#,
@@ -2133,6 +2141,41 @@ async fn replayed_oauth_refresh_failure_keeps_details_expandable() {
         1,
         "{expanded}"
     );
+}
+
+/// A replayed user message starts a new turn, so the next turn's outcome leaves the earlier failure's
+/// notice in place.
+#[tokio::test]
+async fn replayed_turns_keep_their_own_provider_failure_notice() {
+    use maho_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
+    use maho_ai::types::Message;
+    use maho_tui::{tui::Component, utils::strip_terminal_sequences};
+    let (mut mode, _directory) = native_mode();
+    let user: maho_agent::types::AgentMessage = serde_json::from_value(
+        serde_json::json!({"role": "user", "content": "next", "timestamp": 1}),
+    )
+    .expect("message");
+    let answer = maho_agent::types::AgentMessage::Llm(Message::Assistant(std::sync::Arc::new(
+        faux_assistant_message(
+            "answered",
+            FauxAssistantMessageOptions {
+                timestamp: Some(2),
+                ..Default::default()
+            },
+        ),
+    )));
+    let mut notices = |message: &maho_agent::types::AgentMessage| {
+        mode.add_history_message(message);
+        strip_terminal_sequences(&mode.render(200).join("\n"))
+            .matches("could not complete the request")
+            .count()
+    };
+    let failure = oauth_refresh_failure_message(true);
+    assert_eq!(notices(&failure), 1);
+    assert_eq!(notices(&user), 1);
+    assert_eq!(notices(&answer), 1);
+    assert_eq!(notices(&user), 1);
+    assert_eq!(notices(&failure), 2);
 }
 
 /// senpi#2897: a retry episode whose wording no classifier calls transient closes with the one
@@ -2451,7 +2494,7 @@ async fn bare_model_selector_cancels_and_releases_native_composer() {
     let before = mode.render(80);
     assert!(!mode.take_frame_rebuild(1.0));
     mode.handle_input_at("\x1b[B", 1);
-    let cached = mode.render_dialog_dock_if_cached(80);
+    let cached = mode.render_dialog_dock_if_cached(80, true);
     assert!(
         cached.is_some(),
         "arrow navigation inside static /model should reuse the cached document"
@@ -2461,11 +2504,90 @@ async fn bare_model_selector_cancels_and_releases_native_composer() {
     assert!(!dock.is_empty());
     mode.handle_input_at("\x1b", 2);
     assert!(
-        mode.render_dialog_dock_if_cached(80).is_none(),
+        mode.render_dialog_dock_if_cached(80, true).is_none(),
         "closing the selector must invalidate cached document reuse"
     );
     mode.handle_input_at("draft", 3);
     assert_eq!(mode.editor.editor.get_text(), "draft");
+}
+
+struct SideRow(std::sync::Arc<std::sync::atomic::AtomicI64>);
+impl maho_tui::tui::Component for SideRow {
+    fn render(&mut self, _: usize) -> Vec<String> {
+        vec!["side-row".into()]
+    }
+    fn invalidate(&mut self) {}
+    fn handle_mouse(
+        &mut self,
+        event: &maho_tui::tui::TuiMouseEvent,
+    ) -> Option<maho_tui::tui::TuiMouseEventResult> {
+        self.0.store(event.y, std::sync::atomic::Ordering::SeqCst);
+        Some(Default::default())
+    }
+}
+
+/// The fullscreen dock is its own region, so a reused dock keeps its side-panel rows dock-local; the
+/// regular frame puts the dock below the document.
+#[tokio::test]
+async fn a_cached_dialog_dock_places_the_side_panel_in_its_own_region() {
+    use maho_tui::tui::{Component, TuiMouseButton, TuiMouseEvent, TuiMouseEventType};
+    let (mut mode, _directory) = native_mode();
+    let hit = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(-1));
+    let row = hit.clone();
+    mode.handle_ui_request(
+        maho_interactive::interactive_extension_ui::UiRequest::WidgetFactory(
+            "omo-side-panel-native-fallback".into(),
+            Some(std::sync::Arc::new(move |_, _| {
+                Box::new(SideRow(row.clone()))
+            })),
+            Default::default(),
+        ),
+    );
+    mode.add_history_message(
+        &serde_json::from_value(
+            serde_json::json!({"role": "user", "content": "hello", "timestamp": 1}),
+        )
+        .expect("message"),
+    );
+    mode.submit("/model", Default::default())
+        .await
+        .expect("selector");
+    for dock_follows_document in [true, false] {
+        mode.take_frame_rebuild(0.0);
+        mode.render(80);
+        mode.handle_input_at("\x1b[B", 1);
+        let (doc_len, dock) = mode
+            .render_dialog_dock_if_cached(80, dock_follows_document)
+            .expect("cached dock");
+        assert!(doc_len > 0);
+        let dock_row = dock
+            .iter()
+            .position(|line| line.contains("side-row"))
+            .expect("side panel row");
+        let y =
+            i64::try_from(dock_row + if dock_follows_document { doc_len } else { 0 }).expect("row");
+        hit.store(-1, std::sync::atomic::Ordering::SeqCst);
+        mode.handle_mouse(&TuiMouseEvent {
+            event_type: TuiMouseEventType::Click,
+            button: TuiMouseButton::Left,
+            x: 0,
+            y,
+            screen_x: 0,
+            screen_y: y,
+            width: 80,
+            height: 36,
+            shift: false,
+            alt: false,
+            ctrl: false,
+            wheel_delta: None,
+            click_count: Some(1),
+        });
+        assert_eq!(
+            hit.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "dock_follows_document={dock_follows_document}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -4159,6 +4281,79 @@ async fn mounted_terminal_renders_native_turn_and_restores_terminal_on_stop() {
         assert!(!terminal.screen.bracketed_paste());
         assert!(!terminal.screen.cursor_hidden());
     }
+}
+
+/// An extension's program status reaches the terminal once, returns after a transcript frame whose
+/// prompt marker clears it, and survives a renderer switch.
+#[tokio::test]
+async fn extension_program_status_reaches_the_terminal_and_survives_frames_and_switches() {
+    use maho_ext_api::{ExtensionUi, ProgramStatus, ProgramStatusState};
+    use maho_interactive::tui_renderer::{InteractiveTuiOptions, TuiMode, create_interactive_tui};
+    use maho_tui::program_status::encode_program_status;
+    let renderer = |tui_mode| {
+        create_interactive_tui(
+            InteractiveTuiOptions {
+                tui_mode,
+                show_hardware_cursor: false,
+                bottom_shortcut: String::new(),
+            },
+            maho_interactive::theme::Theme::builtin(
+                "dark",
+                maho_interactive::theme::ColorMode::Truecolor,
+            )
+            .expect("theme"),
+        )
+    };
+    let app = maho_core::config::app_command();
+    let working = ProgramStatus {
+        state: ProgramStatusState::Working,
+        kind: None,
+        message: Some("1 subagent running".into()),
+    };
+    let report = encode_program_status(Some(&working), Some(&app));
+    let (mode, _directory) = native_mode();
+    let ui = mode.extension_ui.clone();
+    let mut mounted = maho_interactive::interactive_terminal::InteractiveTerminal::new(
+        mode,
+        renderer(TuiMode::Regular),
+    );
+    let mut terminal = ScreenTerminal {
+        writes: String::new(),
+        screen: maho_test_support::vterm::VirtualTerminal::new(80, 36),
+        input: None,
+        stopped: false,
+    };
+    mounted.start(&mut terminal, false, false);
+    mounted.render(&mut terminal);
+    assert!(!terminal.writes.contains("\x1b]7501;"));
+    ui.set_program_status(Some(working.clone()));
+    mounted.render(&mut terminal);
+    ui.set_program_status(Some(working));
+    mounted.render(&mut terminal);
+    assert_eq!(terminal.writes.matches(&report).count(), 1);
+
+    let user: maho_agent::types::AgentMessage = serde_json::from_value(
+        serde_json::json!({"role": "user", "content": "hello", "timestamp": 1}),
+    )
+    .expect("message");
+    mounted.mode.borrow_mut().add_history_message(&user);
+    mounted.render(&mut terminal);
+    let prompt = terminal.writes.rfind("\x1b]133;A").expect("prompt marker");
+    assert!(terminal.writes.rfind(&report).expect("report") > prompt);
+
+    let mut next = renderer(TuiMode::Fullscreen);
+    next.take_program_status_from(&mut mounted.renderer.borrow_mut());
+    let reports = terminal.writes.matches("\x1b]7501;").count();
+    ui.set_program_status(None);
+    let mut mode = mounted.mode.borrow_mut();
+    mode.drain_events();
+    mode.write_program_status(&mut next, &mut terminal);
+    assert!(
+        terminal
+            .writes
+            .ends_with(&encode_program_status(None, Some(&app)))
+    );
+    assert_eq!(terminal.writes.matches("\x1b]7501;").count(), reports + 1);
 }
 
 #[tokio::test]
@@ -8472,6 +8667,146 @@ async fn send_during_settle_is_queued_as_pending_then_runs_as_its_own_turn() {
     assert!(!final_pending.contains("Follow-up: third"));
     assert!(has_line(&final_doc, "second"));
     assert!(has_line(&final_doc, "third"));
+}
+
+/// A mode whose first turn is over on screen but still held in `agent_settled`, with "second" typed
+/// into that window.
+async fn mode_with_a_prompt_typed_while_settling() -> (
+    maho_interactive::interactive_mode::InteractiveMode,
+    tempfile::TempDir,
+    std::sync::Arc<maho_core::agent_session::AgentSession>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    use maho_tui::utils::strip_terminal_sequences;
+    use std::sync::{Arc, Mutex};
+    let (mut mode, directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let gate = Arc::new(Mutex::new(Some((entered.clone(), release_rx))));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:held-agent-settled>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::AgentSettled,
+        vec![Arc::new(move |_event, _| {
+            let slot = gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            Box::pin(async move {
+                if let Some((entered, release_rx)) = slot {
+                    entered.notify_one();
+                    release_rx.await.expect("settle release");
+                }
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    let mut runner = maho_ext_host::ExtensionRunner::new(
+        vec![extension],
+        Default::default(),
+        Default::default(),
+        session.extension_context(mode.extension_ui.clone()),
+    );
+    runner.set_runtime_factory(Arc::new(move |context| {
+        Box::pin(async move {
+            Ok(maho_ext_host::ExtensionRunner::new(
+                Vec::new(),
+                Default::default(),
+                Default::default(),
+                context,
+            ))
+        })
+    }));
+    session.set_extension_runner(runner).await;
+
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    mode.enqueue_submission("first", None);
+    mode.pump_turn().await;
+    let waker = std::task::Waker::noop();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut settled_entered = false;
+        loop {
+            mode.poll_after_paint(waker);
+            mode.drain_events();
+            settled_entered |= futures::poll!(entered_wait.as_mut()).is_ready();
+            if settled_entered && mode.agent_idle {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first turn reached agent_settled and agent_idle");
+    mode.enqueue_submission("second", None);
+    mode.pump_turn().await;
+    let (_, dock) = mode.render_split(80);
+    assert!(strip_terminal_sequences(&dock.join("\n")).contains("Follow-up: second"));
+    (mode, directory, session, release_tx)
+}
+
+#[tokio::test]
+async fn escape_returns_a_prompt_typed_while_settling_to_the_editor() {
+    let (mut mode, _directory, session, release) = mode_with_a_prompt_typed_while_settling().await;
+    mode.handle_input_at("\x1b", 1);
+    assert_eq!(mode.editor.editor.get_text(), "second");
+    release.send(()).expect("release settle");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while mode.has_pending_turn() {
+            mode.pump_turn().await;
+            mode.poll_after_paint(std::task::Waker::noop());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the interrupted turn ends");
+    mode.pump_turn().await;
+    assert!(
+        !mode.has_pending_turn(),
+        "the interrupted prompt does not start a turn"
+    );
+    assert_eq!(
+        session
+            .messages()
+            .iter()
+            .filter(|message| message.role() == "user")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn new_session_does_not_run_a_prompt_typed_while_the_old_one_settled() {
+    let (mut mode, _directory, session, release) = mode_with_a_prompt_typed_while_settling().await;
+    let before_id = session.session_id();
+    mode.enqueue_submission("/new", None);
+    mode.pump_turn().await;
+    release.send(()).expect("release settle");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while session.session_id() == before_id
+            || mode.has_pending_turn()
+            || mode.has_parked_action_for_test()
+        {
+            mode.pump_turn().await;
+            mode.poll_after_paint(std::task::Waker::noop());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the session is replaced");
+    mode.pump_turn().await;
+    assert!(!mode.has_pending_turn());
+    assert!(session.messages().is_empty());
+    assert_eq!(mode.editor.editor.get_text(), "second");
 }
 
 #[tokio::test]

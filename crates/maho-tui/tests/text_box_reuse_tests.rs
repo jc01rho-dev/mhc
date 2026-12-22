@@ -140,6 +140,22 @@ fn box_pads_again_only_the_rows_whose_line_changed() {
     assert_eq!(padded.get(), 2);
 }
 
+#[test]
+fn box_pads_content_that_arrives_after_an_empty_render() {
+    let body = Rc::new(RefCell::new(Text::with_padding("", 0, 0)));
+    let mut reused = Box::with_padding(1, 1);
+    reused.add_child(body.clone());
+    assert!(reused.render(20).is_empty());
+    body.borrow_mut().set_text("content");
+    let mut fresh = Box::with_padding(1, 1);
+    fresh.add_child(Rc::new(RefCell::new(Text::with_padding("content", 0, 0))));
+    assert_eq!(reused.render(20), fresh.render(20));
+    body.borrow_mut().set_text("");
+    assert!(reused.render(20).is_empty());
+    body.borrow_mut().set_text("content");
+    assert_eq!(reused.render(20), fresh.render(20));
+}
+
 const TEXT_PIECES: [&str; 25] = [
     "alpha",
     "beta gamma",

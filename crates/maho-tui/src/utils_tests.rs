@@ -620,6 +620,21 @@ mod width_cache {
     }
 
     #[test]
+    fn setting_a_current_key_again_charges_its_entry_once() {
+        let budget = CacheBudget::isolated(
+            "width-test",
+            WIDTH_CACHE_GENERATION_BYTES,
+            WIDTH_CACHE_GENERATION_BYTES,
+        );
+        let mut cache = WidthCache::new(budget);
+        cache.set("key", 3);
+        let charged = cache.current_bytes;
+        cache.set("key", 4);
+        assert_eq!(cache.current_bytes, charged);
+        assert_eq!(cache.current.get("key"), Some(&4));
+    }
+
+    #[test]
     fn keeps_rotated_keys_retrievable_from_the_previous_generation() {
         let keys: Vec<String> = (0..2049).map(|i| styled_key("generation", i)).collect();
         for key in &keys {

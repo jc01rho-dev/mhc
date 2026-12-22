@@ -202,8 +202,14 @@ impl ModelRegistry for Registry {
         Box::pin(async { Ok(None) })
     }
 }
-struct Ui;
+#[derive(Default)]
+struct Ui {
+    program_statuses: Mutex<Vec<Option<ProgramStatus>>>,
+}
 impl ExtensionUi for Ui {
+    fn set_program_status(&self, status: Option<ProgramStatus>) {
+        self.program_statuses.lock().expect("statuses").push(status);
+    }
     fn select<'a>(
         &'a self,
         _: &'a str,
@@ -254,7 +260,7 @@ fn context_in(
     loaded: Vec<String>,
 ) -> ExtensionContext {
     ExtensionContext {
-        ui: Arc::new(Ui),
+        ui: Arc::new(Ui::default()),
         mode,
         has_ui: mode == ExtensionMode::Tui,
         cwd: cwd.into(),
@@ -1139,6 +1145,89 @@ async fn defers_to_user_reporter_and_ignores_non_tui_or_missing_env() {
     assert!(f.recorded.lock().expect("recorded").is_empty());
 
     f.finish().await;
+}
+
+/// senpi#5321: program status needs no HERDR_* variables, and only a quit clears it.
+#[tokio::test]
+async fn program_status_follows_the_session_without_a_herdr_socket() {
+    let status = |state, kind, message: Option<&str>| {
+        Some(ProgramStatus {
+            state,
+            kind,
+            message: message.map(str::to_owned),
+        })
+    };
+    for (reason, cleared) in [(SessionReason::Quit, true), (SessionReason::Reload, false)] {
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("herdr", "/tmp".into(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            ExtensionRuntime::default(),
+        );
+        HerdrExtension {
+            deps: HerdrDependencies {
+                env: Arc::new(|_| None),
+                now: Arc::new(|| 0),
+                debug: Arc::new(|_| {}),
+            },
+        }
+        .register(&mut api);
+        let directory = tempfile::tempdir().expect("dir");
+        let ui = Arc::new(Ui::default());
+        let mut ctx = context_in(
+            directory.path(),
+            make_session("root-session", None, Arc::new(Mutex::new(None))),
+            Arc::new(AtomicBool::new(true)),
+            ExtensionMode::Tui,
+            Vec::new(),
+        );
+        ctx.ui = ui.clone();
+
+        dispatch(&api, EventKind::SessionStart, &mut start_event(), &ctx).await;
+        dispatch(
+            &api,
+            EventKind::AgentStart,
+            &mut ExtensionEvent::AgentStart,
+            &ctx,
+        )
+        .await;
+        api.events.emit(
+            "herdr:blocked",
+            &json!({ "active": true, "id": "q", "label": "Pick one", "kind": "question" }),
+        );
+        api.events
+            .emit("herdr:blocked", &json!({ "active": false, "id": "q" }));
+        dispatch(
+            &api,
+            EventKind::AgentSettled,
+            &mut ExtensionEvent::AgentSettled,
+            &ctx,
+        )
+        .await;
+        dispatch(
+            &api,
+            EventKind::SessionShutdown,
+            &mut shutdown_event(reason),
+            &ctx,
+        )
+        .await;
+
+        let mut expected = vec![
+            status(ProgramStatusState::Idle, None, None),
+            status(ProgramStatusState::Working, None, None),
+            status(
+                ProgramStatusState::Blocked,
+                Some(ProgramStatusKind::Question),
+                Some("Pick one"),
+            ),
+            status(ProgramStatusState::Working, None, None),
+            status(ProgramStatusState::Idle, None, None),
+        ];
+        if cleared {
+            expected.push(None);
+        }
+        assert_eq!(*ui.program_statuses.lock().expect("statuses"), expected);
+    }
 }
 
 #[tokio::test]

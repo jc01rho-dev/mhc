@@ -294,6 +294,15 @@ mod tests {
         assert!(state.error.is_none());
     }
     #[test]
+    fn a_restarted_stream_counts_the_replacement_from_its_start() {
+        let mut state = StreamingRenderState::default();
+        state.update("*** Begin Patch\n*** Add File: a\n+a\n+bb\n");
+        state.format_hunks();
+        // The old scan stopped at byte 5, inside the second character of this content.
+        state.update("*** Begin Patch\n*** Add File: a\n+가나다\n+라\n+마\n");
+        assert!(state.format_hunks().starts_with("• Added a (+3 -0)"));
+    }
+    #[test]
     fn error_retains_previous_input_and_hunks() {
         let mut state = StreamingRenderState::default();
         let input = "*** Begin Patch\n*** Add File: a\n";

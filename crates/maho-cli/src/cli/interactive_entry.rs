@@ -563,6 +563,7 @@ pub async fn run(
             reporter.sync(target.as_ref(), refresh || changed);
         };
     let mut progress_active = false;
+    let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
     let mut signal_exit = false;
     let result = async {
         if let Some(error) = binding_error { return Err(error); }
@@ -796,7 +797,7 @@ pub async fn run(
                 last_rebuild_ms = now;
                 let width = usize::from(terminal.columns());
                 let cached_dock = if had_input && !resized && !host_requested && !mode_requested && !backstop {
-                    mode.render_dialog_dock_if_cached(width)
+                    mode.render_dialog_dock_if_cached(width, !fullscreen)
                 } else {
                     None
                 };
@@ -842,6 +843,8 @@ pub async fn run(
                 screen.do_render(&mut terminal);
                 host.full_redraws.set(screen.base_mut().full_redraws());
             }
+            // After the frame, whose render drains the extension requests that carry the report.
+            if stdout_is_tty { mode.write_program_status(&mut screen, &mut terminal); }
             // First poll of a turn started this iteration, and any action parked so this frame
             // could paint, run only after paint. Input is read next (`terminal.pump`).
             parked_wake.woken.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -960,6 +963,8 @@ pub async fn run(
     if progress_active {
         terminal.set_progress(false);
     }
+    // senpi `stop()`: clear the program status before handing the terminal back.
+    screen.set_program_status(None, Some(&maho_core::config::app_command()), &mut terminal);
     // senpi `stopInteractiveTui`: the "transcript" exit output switches fullscreen to the regular
     // renderer (without starting it) and renders once, so the transcript lands in scrollback.
     if fullscreen && (mode.fatal_runtime_error || mode.fullscreen_exit_output() == maho_interactive::components::settings_selector::FullscreenExitOutput::Transcript) {

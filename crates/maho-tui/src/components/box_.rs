@@ -152,7 +152,10 @@ impl Component for Box {
             .as_ref()
             .filter(|cache| cache.width == width && cache.bg_sample == bg_sample);
         let blank_row = if self.padding_y > 0 {
-            previous.map_or_else(|| self.apply_bg("", width), |cache| cache.lines[0].clone())
+            previous
+                .and_then(|cache| cache.lines.first())
+                .cloned()
+                .unwrap_or_else(|| self.apply_bg("", width))
         } else {
             String::new()
         };

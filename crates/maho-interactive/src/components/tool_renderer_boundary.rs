@@ -12,6 +12,7 @@ pub struct ToolRendererBoundary {
     component_disposed: bool,
     create_fallback: CreateFallback,
     fallback: Option<Rc<RefCell<dyn Component>>>,
+    fallback_built: bool,
     failed: bool,
     on_failure: Box<dyn FnMut()>,
 }
@@ -29,6 +30,7 @@ impl ToolRendererBoundary {
             component_disposed: false,
             create_fallback,
             fallback: None,
+            fallback_built: false,
             failed: false,
             on_failure,
         }
@@ -52,9 +54,9 @@ impl ToolRendererBoundary {
     }
 
     fn render_fallback(&mut self, width: usize) -> Vec<String> {
-        if self.fallback.is_none() {
-            let created = (self.create_fallback)();
-            self.fallback = created;
+        if !self.fallback_built {
+            self.fallback_built = true;
+            self.fallback = (self.create_fallback)();
         }
         match &self.fallback {
             Some(fallback) => fallback.borrow_mut().render(width),

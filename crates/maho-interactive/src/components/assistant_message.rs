@@ -382,6 +382,9 @@ impl AssistantMessageComponent {
                         DescriptorKind::TextMarkdown | DescriptorKind::ThinkingMarkdown,
                         Some(Some(slot)),
                     ) => {
+                        // senpi `child.setText(next.text, true)`: text changing in place is a stream even
+                        // when the paced reveal reports `is_streaming == false`; the message end
+                        // rebuilds the child, which then uses the shared caches.
                         slot.borrow_mut().set_raw(&next.text, true);
                         true
                     }

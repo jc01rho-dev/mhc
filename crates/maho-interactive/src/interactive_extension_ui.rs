@@ -106,6 +106,8 @@ pub enum UiRequest {
         tokio::sync::oneshot::Sender<Result<serde_json::Value, ExtensionFailure>>,
     ),
     Title(String),
+    /// senpi `setProgramStatus`: the OSC 7501 report, or `None` to clear it.
+    ProgramStatus(Option<maho_ext_api::ProgramStatus>),
     /// senpi `setThemeInstance`: apply an in-memory theme handed over by an extension.
     ThemeInstance(maho_ext_api::Theme),
     /// senpi `setTheme(name)`: `themeController.setThemeName`, then persist the global `theme` setting.
@@ -274,10 +276,12 @@ impl InteractiveExtensionUi {
             std::process::id(),
             NEXT_BLOCKED_DIALOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
-        emit(
-            "herdr:blocked",
-            &serde_json::json!({"active": true, "label": label, "id": id}),
-        );
+        let mut blocked = serde_json::json!({"active": true, "label": label, "id": id});
+        // A dialog about a tool call is a permission request.
+        if opts.tool_call_id.is_some() {
+            blocked["kind"] = "permission".into();
+        }
+        emit("herdr:blocked", &blocked);
         Some(BlockedHostDialog { emit, id })
     }
     /// senpi `showExtensionConfirm(title, message)` called by the host itself (not through the
@@ -676,6 +680,9 @@ impl ExtensionUi for InteractiveExtensionUi {
     fn set_title(&self, title: &str) {
         self.send(UiRequest::Title(title.into()));
     }
+    fn set_program_status(&self, status: Option<maho_ext_api::ProgramStatus>) {
+        self.send(UiRequest::ProgramStatus(status));
+    }
     fn paste_to_editor(&self, text: &str) {
         self.send(UiRequest::Paste(text.into()));
     }
@@ -948,10 +955,34 @@ mod tests {
         assert_eq!(events[0].0, "herdr:blocked");
         assert_eq!(events[0].1["active"], true);
         assert_eq!(events[0].1["label"], "Pick");
+        assert_eq!(events[0].1.get("kind"), None);
         assert_eq!(
             events[1].1,
             serde_json::json!({"active": false, "id": events[0].1["id"]})
         );
+    }
+
+    #[tokio::test]
+    async fn a_dialog_about_a_tool_call_is_blocked_on_permission() {
+        let (ui, mut requests) = InteractiveExtensionUi::channel(Theme::default());
+        let events: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let sink = events.clone();
+        *ui.blocked_emitter.lock().expect("emitter slot") =
+            Some(Arc::new(move |_: &str, data: &serde_json::Value| {
+                sink.lock().expect("events").push(data.clone());
+            }));
+        let options = vec!["Allow".to_owned()];
+        let selected = ui.select(
+            "Run it?",
+            &options,
+            ExtensionUiDialogOptions {
+                tool_call_id: Some("call-1".into()),
+                ..Default::default()
+            },
+        );
+        drop(requests.try_recv().expect("select request"));
+        assert_eq!(selected.await, None);
+        assert_eq!(events.lock().expect("events")[0]["kind"], "permission");
     }
 
     fn recording_emitter(ui: &InteractiveExtensionUi) -> Arc<Mutex<Vec<String>>> {

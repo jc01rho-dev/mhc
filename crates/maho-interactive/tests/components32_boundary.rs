@@ -149,6 +149,23 @@ fn tool_renderer_boundary_builds_the_fallback_only_after_the_renderer_fails() {
 }
 
 #[test]
+fn tool_renderer_boundary_asks_once_for_a_fallback_that_does_not_exist() {
+    let builds = Rc::new(RefCell::new(0usize));
+    let counter = Rc::clone(&builds);
+    let mut failing = ToolRendererBoundary::new(
+        Rc::new(RefCell::new(Throwing)),
+        Box::new(move || {
+            *counter.borrow_mut() += 1;
+            no_fallback()
+        }),
+        Box::new(|| {}),
+    );
+    assert!(failing.render(40).is_empty());
+    assert!(failing.render(40).is_empty());
+    assert_eq!(*builds.borrow(), 1);
+}
+
+#[test]
 fn progressive_transcript_paints_only_the_tail_and_hydrates_on_demand() {
     for case in fixtures()["progressive"].as_array().expect("progressive") {
         let count = case["count"].as_u64().expect("count") as usize;

@@ -290,6 +290,12 @@ impl ExtensionUi for LifecycleUi {
         }
         self.inner.set_title(title);
     }
+    fn set_program_status(&self, status: Option<maho_ext_api::ProgramStatus>) {
+        if !self.live() {
+            return;
+        }
+        self.inner.set_program_status(status);
+    }
     fn paste_to_editor(&self, text: &str) {
         if !self.live() {
             return;
