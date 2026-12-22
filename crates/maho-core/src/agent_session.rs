@@ -348,6 +348,13 @@ pub enum PromptDisposition {
     Started,
 }
 
+/// The two boundaries whose continuation is gated on the session's own runnable context (senpi#8783).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContinuationBoundary {
+    TurnEnd,
+    AgentBeforeSettle,
+}
+
 /// senpi#7985 `StopKeptPersonInput` pending state: the kept input runs once the stopped run ended AND the
 /// caller's Stop work released it.
 pub struct KeptPersonPending {
@@ -6093,7 +6100,14 @@ impl AgentSession {
                         tool_results: turn.tool_results,
                     };
                     match session.emit_boundary(event).await {
-                        Ok(true) => Some(maho_agent::types::AgentTurnDecision::Continue),
+                        Ok(true) => {
+                            if session.session_can_continue(ContinuationBoundary::TurnEnd) {
+                                Some(maho_agent::types::AgentTurnDecision::Continue)
+                            } else {
+                                session.report_invalid_boundary_continuation("turn_end");
+                                None
+                            }
+                        }
                         Ok(false) => None,
                         Err(error_message) => {
                             session.emit(AgentSessionEvent::ContinuationError { error_message });
@@ -13878,6 +13892,58 @@ impl AgentSession {
         }
     }
 
+    /// senpi `_sessionCanContinue` (senpi#3968, senpi#8783): whether the session's own context can continue
+    /// at a boundary. It reads only the roles of the context's messages through `llm_context_roles`, so the
+    /// check after a boundary's commit projects the branch without a content read and never hands that
+    /// content-free structure to a body converter.
+    fn session_can_continue(&self, boundary: ContinuationBoundary) -> bool {
+        let messages = self.with_session_manager(|manager| {
+            manager
+                .current_context_messages_unmaterialized()
+                .unwrap_or_else(|| manager.current_context().messages)
+        });
+        self.boundary_can_continue(
+            &crate::llm_context_roles::llm_context_roles(messages),
+            boundary,
+        )
+    }
+
+    /// senpi `_boundaryCanContinue`: the roles `convert_to_llm` would send decide whether another request
+    /// can run, plus the pending custom context and queued input at the boundary.
+    fn boundary_can_continue(&self, llm_roles: &[&str], boundary: ContinuationBoundary) -> bool {
+        let final_role = llm_roles.last().copied();
+        let has_non_system_context = llm_roles.iter().any(|role| *role != "system");
+        let context_can_continue = has_non_system_context && final_role != Some("assistant");
+        let pending_custom_context = !self.state().pending_custom_messages.is_empty();
+        context_can_continue
+            || pending_custom_context
+            || if boundary == ContinuationBoundary::TurnEnd {
+                self.agent.has_queued_messages()
+            } else {
+                final_role == Some("assistant") && self.agent.has_queued_messages()
+            }
+    }
+
+    /// senpi `_reportInvalidBoundaryContinuation`: a boundary handler asked to continue where the session's
+    /// own context cannot continue (senpi#8783).
+    fn report_invalid_boundary_continuation(&self, event: &str) {
+        let error = maho_ext_api::ExtensionError {
+            extension_path: "<boundary>".to_owned(),
+            event: event.to_owned(),
+            error: format!("{event} requested continuation without runnable model context"),
+            stack: None,
+            user_facing: None,
+        };
+        // A bound runner forwards to the session error listener through its `on_error` hook.
+        let emitted = self.extension_runner_snapshot().is_some_and(|mut runner| {
+            runner.emit_error(error.clone());
+            true
+        });
+        if !emitted && let Some(listener) = self.state().extension_error_listener.clone() {
+            listener(&error);
+        }
+    }
+
     async fn finish_provider_turn(&self) -> Result<(), String> {
         loop {
             let outcome = heap_future(|| self.finish_provider_turn_retrying()).await;
@@ -13931,7 +13997,8 @@ impl AgentSession {
                 } else {
                     "completed"
                 };
-                let can_continue = outcome == "completed";
+                let can_continue =
+                    self.session_can_continue(ContinuationBoundary::AgentBeforeSettle);
                 // PERF-DIVERGENCE(senpi agent-session.ts): upstream builds the whole settle payload
                 // before emitting; the branch copy and the JSON tree are only read by a handler, so
                 // they are built when a runner receives the event.
@@ -13951,6 +14018,9 @@ impl AgentSession {
                         }
                     })
                     .await?;
+                if should_continue && !can_continue && !self.state().user_aborted {
+                    self.report_invalid_boundary_continuation("agent_before_settle");
+                }
                 if should_continue && can_continue && !self.state().user_aborted {
                     self.flush_model_switch_markers();
                     if let Err(error) = heap_future(|| self.agent.continue_boundary()).await {

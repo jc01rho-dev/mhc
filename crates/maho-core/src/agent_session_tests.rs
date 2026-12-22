@@ -30812,3 +30812,114 @@ mod fallback_recovery_on_wakes {
         session.dispose().await;
     }
 }
+
+// senpi#8783: the synchronous boundary continuation check reads only the roles of the session's context.
+mod boundary_context_roles {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_turn_end_continuation_without_runnable_context_is_refused_and_reported() {
+        let session = retry_session(
+            vec![
+                maho_ai::providers::faux::faux_assistant_message("first", Default::default()),
+                maho_ai::providers::faux::faux_assistant_message("second", Default::default()),
+            ],
+            0,
+        );
+        let mut extension = maho_ext_api::LoadedExtension::new(
+            "<inline:turn-end-continue>",
+            session.cwd().into(),
+            Default::default(),
+        );
+        extension.handlers.insert(
+            maho_ext_api::EventKind::TurnEnd,
+            vec![Arc::new(|_, _| {
+                Box::pin(async {
+                    Ok(maho_ext_api::EventResult::Boundary(
+                        maho_ext_api::BoundaryResult {
+                            entries: None,
+                            should_continue: Some(true),
+                        },
+                    ))
+                })
+            })],
+        );
+        session
+            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                test_extension_context(&session),
+            ))
+            .await;
+        let errors: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let observed = errors.clone();
+        session.state().extension_error_listener = Some(Arc::new(move |error| {
+            lock(&observed).push((error.extension_path.clone(), error.event.clone()));
+        }));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("hi", PromptOptions::default()),
+        )
+        .await
+        .expect("bounded prompt")
+        .expect("prompt");
+        // The context ends on the assistant response with nothing queued: the handler's continue is refused
+        // and reported, and the run settles without a second request.
+        assert_eq!(
+            *lock(&errors),
+            [("<boundary>".to_owned(), "turn_end".to_owned())]
+        );
+        assert_eq!(
+            session
+                .messages()
+                .iter()
+                .filter(|message| message.as_assistant().is_some())
+                .count(),
+            1
+        );
+        session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn the_boundary_check_reads_roles_and_queued_input_of_the_session_context() {
+        let session = test_session();
+        assert!(!session.session_can_continue(ContinuationBoundary::TurnEnd));
+        assert!(!session.session_can_continue(ContinuationBoundary::AgentBeforeSettle));
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({"role":"system","content":"sys","timestamp":0}));
+        });
+        assert!(!session.session_can_continue(ContinuationBoundary::TurnEnd));
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({"role":"user","content":"question","timestamp":0}));
+        });
+        assert!(session.session_can_continue(ContinuationBoundary::TurnEnd));
+        assert!(session.session_can_continue(ContinuationBoundary::AgentBeforeSettle));
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({
+                "role":"assistant","content":[{"type":"text","text":"answer"}],
+                "api":"faux","provider":"faux","model":"faux-1",
+                "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,
+                    "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},
+                "stopReason":"stop","timestamp":0
+            }));
+        });
+        assert!(!session.session_can_continue(ContinuationBoundary::TurnEnd));
+        assert!(!session.session_can_continue(ContinuationBoundary::AgentBeforeSettle));
+        session
+            .follow_up("next", None, QueuedInputOptions::default())
+            .await
+            .expect("follow up");
+        assert!(session.session_can_continue(ContinuationBoundary::TurnEnd));
+        assert!(session.session_can_continue(ContinuationBoundary::AgentBeforeSettle));
+        // Only a system message plus queued input: the turn boundary continues on the queue, the settle
+        // boundary does not (it needs the context to end on an assistant).
+        session.with_session_manager_mut(|manager| manager.reset_leaf());
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({"role":"system","content":"sys","timestamp":0}));
+        });
+        assert!(session.session_can_continue(ContinuationBoundary::TurnEnd));
+        assert!(!session.session_can_continue(ContinuationBoundary::AgentBeforeSettle));
+        session.dispose().await;
+    }
+}

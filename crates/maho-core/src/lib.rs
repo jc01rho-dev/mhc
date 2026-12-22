@@ -52,6 +52,7 @@ pub mod high_reasoning_warning;
 pub mod keybindings;
 pub mod kill_guard;
 pub mod linked_sign_in;
+pub mod llm_context_roles;
 pub mod lockfile_policy;
 pub mod messages;
 pub mod model_config;
