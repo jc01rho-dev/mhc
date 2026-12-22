@@ -46,7 +46,7 @@ pub fn settle_graceful_close(
 ) -> Result<(), StoreError> {
     let ids: BTreeSet<&str> = returned.iter().map(String::as_str).collect();
     let now = store.now();
-    for row in store.list(Some(durable_id), None)? {
+    for row in store.list(Some(durable_id), None, None)? {
         if ids.contains(row.delivery_id.as_str()) {
             store.refuse_returned(now, &row.delivery_id, RefusalReason::TargetClosed)?;
         }
@@ -155,6 +155,7 @@ mod tests {
                 .claim(&ClaimRequest {
                     now: 1_000,
                     delivery_id: id.into(),
+                    incarnation: None,
                     self_identity: me.clone(),
                     lane: EffectiveLane::FollowUp,
                 })
@@ -202,7 +203,7 @@ mod tests {
         .expect("settle");
 
         let states: Vec<(String, DeliveryState, Option<String>)> = store
-            .list(Some("t-closing"), None)
+            .list(Some("t-closing"), None, None)
             .expect("list")
             .into_iter()
             .map(|row| (row.delivery_id, row.state, row.reason))

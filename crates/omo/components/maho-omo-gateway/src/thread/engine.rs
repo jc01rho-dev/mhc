@@ -792,6 +792,7 @@ mod tests {
             .claim(&crate::thread::types::ClaimRequest {
                 now: 1_000_000,
                 delivery_id: first.clone(),
+                incarnation: None,
                 self_identity: store.identity().expect("identity"),
                 lane: crate::thread::types::EffectiveLane::FollowUp,
             })
@@ -805,7 +806,7 @@ mod tests {
         assert_eq!(absorbed, (first.clone(), true, true));
         let retried = delivered(block_on(engine.deliver(keyed_send("alert", "k-2"))));
         assert_eq!(retried, (first, true, true));
-        assert_eq!(store.list(Some("lead"), None).expect("list").len(), 1);
+        assert_eq!(store.list(Some("lead"), None, None).expect("list").len(), 1);
     }
 
     #[test]

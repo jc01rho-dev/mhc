@@ -13,6 +13,7 @@ use crate::thread::control::relay_session_host::displayed_thread;
 use crate::thread::thread_state::listed_states;
 
 use super::address_book::remote_not_set_up;
+use super::parked_times::parked_times;
 use super::ports::{
     RemoteDevice, RemoteSessionRow, RemoteThreadSurface, escape_for_display, iso_from_ms, keyed,
     row_state,
@@ -207,11 +208,14 @@ pub async fn list_across(
         .collect();
     let merged = merge_rows(&local_items, &remote_items, Some(&here));
     let shown = listed_states(states);
+    let rows: Vec<RemoteSessionRow> = merged
+        .into_iter()
+        .skip(local_items.len())
+        .filter_map(|entry| entry.row)
+        .collect();
+    let rows = parked_times(remote.sessions.as_ref(), rows).await;
     let mut aliased = Vec::new();
-    for entry in merged.into_iter().skip(local_items.len()) {
-        let Some(row) = entry.row else {
-            continue;
-        };
+    for row in rows {
         if !shown.contains(&row_state(&row)) {
             continue;
         }

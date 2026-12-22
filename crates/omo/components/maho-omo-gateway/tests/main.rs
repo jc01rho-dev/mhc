@@ -126,8 +126,14 @@ mod gateway_schema_tests;
 mod gateway_store_tests;
 #[path = "intake_tests.rs"]
 mod intake_tests;
+#[path = "ledger_change_tests.rs"]
+mod ledger_change_tests;
 #[path = "live_surface_endpoints_tests.rs"]
 mod live_surface_endpoints_tests;
+#[path = "live_surface_tui_tests.rs"]
+mod live_surface_tui_tests;
+#[path = "local_entry_page_tests.rs"]
+mod local_entry_page_tests;
 #[path = "native_thread_host_tests.rs"]
 mod native_thread_host_tests;
 #[path = "prompt_tests.rs"]
@@ -138,6 +144,8 @@ mod remote_consumers_tests;
 mod remote_list_and_close_tests;
 #[path = "remote_thread_tests.rs"]
 mod remote_thread_tests;
+#[path = "reopen_locate_refusals_tests.rs"]
+mod reopen_locate_refusals_tests;
 #[path = "reply_scope_tests.rs"]
 mod reply_scope_tests;
 #[path = "rules_block_tests.rs"]
@@ -154,12 +162,18 @@ mod subsession_notice_tests;
 mod thread_control_tests;
 #[path = "thread_create_tests.rs"]
 mod thread_create_tests;
+#[path = "thread_message_size_limit_tests.rs"]
+mod thread_message_size_limit_tests;
+#[path = "thread_operation_errors_tests.rs"]
+mod thread_operation_errors_tests;
 #[path = "thread_send_book_tests.rs"]
 mod thread_send_book_tests;
 #[path = "tool_receipts_tests.rs"]
 mod tool_receipts_tests;
 #[path = "wake_carrier_tests.rs"]
 mod wake_carrier_tests;
+#[path = "wake_expired_opening_tests.rs"]
+mod wake_expired_opening_tests;
 #[path = "wake_pending_sweep_tests.rs"]
 mod wake_pending_sweep_tests;
 #[path = "wake_runtime_tests.rs"]

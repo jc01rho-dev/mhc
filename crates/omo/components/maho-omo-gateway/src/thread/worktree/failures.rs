@@ -6,7 +6,8 @@
 
 use serde_json::{Map, Value};
 
-use crate::thread::errors::{ThreadToolFailure, thread_tool_failure};
+use crate::thread::errors::ThreadToolFailure;
+use crate::thread::operation_errors::thread_operation_failure;
 
 /// `FolderFailureReason`, in upstream order.
 pub const FOLDER_FAILURE_REASONS: [&str; 15] = [
@@ -105,7 +106,7 @@ pub fn folder_failure(
     if let Some(Value::Object(extra)) = details {
         merged.extend(extra);
     }
-    thread_tool_failure(code, message, next_action, Some(Value::Object(merged)))
+    thread_operation_failure(code, message, next_action, Some(Value::Object(merged)))
 }
 
 pub fn git_failure_reason(stderr: &str) -> &'static str {
@@ -160,6 +161,12 @@ mod tests {
             let details = failure.details.expect("details");
             assert_eq!(details["reason"], reason);
             assert!(!failure.next_action.is_empty(), "{reason}");
+            assert!(
+                crate::thread::operation_errors::is_thread_operation_error_code(
+                    failure.code.as_str()
+                ),
+                "{reason}"
+            );
         }
     }
 

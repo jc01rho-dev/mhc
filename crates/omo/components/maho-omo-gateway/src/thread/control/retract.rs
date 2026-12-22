@@ -45,7 +45,7 @@ pub fn retract_queued_turn(
     turn_id: &str,
     sender: &str,
 ) -> Result<Value, crate::thread::store_ops::StoreError> {
-    let rows = store.list(Some(thread), None)?;
+    let rows = store.list(Some(thread), None, None)?;
     let row = rows.iter().find(|candidate| {
         candidate
             .reserved_turn_epoch
@@ -214,6 +214,7 @@ mod tests {
             .claim(&crate::thread::types::ClaimRequest {
                 now: 1_001,
                 delivery_id: "d-1".into(),
+                incarnation: None,
                 self_identity: store.identity().expect("identity"),
                 lane: crate::thread::types::EffectiveLane::Start,
             })
@@ -236,6 +237,7 @@ mod tests {
             .claim(&crate::thread::types::ClaimRequest {
                 now: 1_001,
                 delivery_id: "d-1".into(),
+                incarnation: None,
                 self_identity: store.identity().expect("identity"),
                 lane: crate::thread::types::EffectiveLane::Steer,
             })

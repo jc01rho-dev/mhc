@@ -56,11 +56,14 @@ pub struct WokenSessionRow {
     pub next_attempt_at: Option<i64>,
 }
 
-/// A write that names the generation it was judged on.
+/// A write that names the generation it was judged on. Only a caller acting on a queued request may defer or end a
+/// row without a lease, naming it with `requested: true`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WokenSessionFence {
     pub durable_id: String,
     pub generation: i64,
+    #[serde(default)]
+    pub requested: bool,
 }
 
 impl WokenSessionFence {
@@ -68,6 +71,15 @@ impl WokenSessionFence {
         Self {
             durable_id: durable_id.into(),
             generation,
+            requested: false,
+        }
+    }
+
+    pub fn queued(durable_id: impl Into<String>, generation: i64) -> Self {
+        Self {
+            durable_id: durable_id.into(),
+            generation,
+            requested: true,
         }
     }
 }

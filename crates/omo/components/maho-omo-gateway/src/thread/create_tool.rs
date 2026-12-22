@@ -318,6 +318,15 @@ pub(crate) async fn create_body(
         Ok(input) => input,
         Err(failure) => return error_json(*failure),
     };
+    create_body_parsed(options, call_id, input, retrying).await
+}
+
+pub(crate) async fn create_body_parsed(
+    options: Arc<ThreadToolsOptions>,
+    call_id: String,
+    input: ThreadCreateInput,
+    retrying: Option<Retrying>,
+) -> Value {
     let call = match thread_call(&options).await {
         Ok(call) => call,
         Err(result) => return result,
