@@ -2234,7 +2234,12 @@ impl SessionManager {
                 )
             },
         )
-        .unwrap_or(false);
+        .unwrap_or_else(|error| {
+            crate::hidden_stdout_log::append_debug_note(&format!(
+                "cannot discard session {session_file}: {error}"
+            ));
+            false
+        });
         if !discarded || self.session_file.as_deref() != Some(session_file.as_str()) {
             return false;
         }
