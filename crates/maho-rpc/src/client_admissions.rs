@@ -1128,12 +1128,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_prompt_reusing_a_written_deliverys_id_answers_as_that_delivery() {
-        let (fake, session) = session("ca-book-written");
+        let (fake, effect_session) = session("ca-book-written");
         fake.entries
             .lock()
             .unwrap()
             .push(delivery_entry("rpc:local/X", "hello delivery"));
-        let ledger = ClientAdmissions::for_session(&session).await;
+        let ledger = ClientAdmissions::for_session(&effect_session).await;
         let same = ledger
             .admit(
                 &json!({"type":"prompt","message":"hello delivery","clientMessageId":"X"}),
@@ -1159,8 +1159,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_prompt_retry_after_a_same_id_delivery_replays_the_prompt() {
-        let (fake, session) = session("ca-book-prompt-first");
-        let ledger = ClientAdmissions::for_session(&session).await;
+        let (fake, effect_session) = session("ca-book-prompt-first");
+        let ledger = ClientAdmissions::for_session(&effect_session).await;
         let first = ledger
             .admit(
                 &json!({"type":"prompt","message":"prompt text","clientMessageId":"PX"}),
@@ -1201,12 +1201,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_prompt_reusing_a_held_notice_deliverys_id_answers_queued() {
-        let (fake, session) = session("ca-book-held");
+        let (fake, effect_session) = session("ca-book-held");
         fake.entries
             .lock()
             .unwrap()
             .push(held_notice("device:phone/D1", "held text"));
-        let ledger = ClientAdmissions::for_session(&session).await;
+        let ledger = ClientAdmissions::for_session(&effect_session).await;
         let same = ledger
             .admit(
                 &json!({"type":"prompt","message":"held text","clientMessageId":"D1"}),
@@ -1223,12 +1223,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_prompt_reusing_the_id_of_a_delivery_the_engine_holds_unwritten_answers_as_it() {
-        let (fake, session) = session("ca-book-noted");
+        let (fake, effect_session) = session("ca-book-noted");
         fake.admitted
             .lock()
             .unwrap()
             .insert("N1".into(), noted("in flight", false));
-        let ledger = ClientAdmissions::for_session(&session).await;
+        let ledger = ClientAdmissions::for_session(&effect_session).await;
         let same = ledger
             .admit(
                 &json!({"type":"prompt","message":"in flight","clientMessageId":"N1"}),
@@ -1265,12 +1265,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_prompt_under_an_id_no_delivery_holds_is_admitted_normally() {
-        let (fake, session) = session("ca-book-free");
+        let (fake, effect_session) = session("ca-book-free");
         fake.admitted
             .lock()
             .unwrap()
             .insert("N1".into(), noted("in flight", true));
-        let ledger = ClientAdmissions::for_session(&session).await;
+        let ledger = ClientAdmissions::for_session(&effect_session).await;
         let admitted = ledger
             .admit(
                 &json!({"type":"prompt","message":"fresh","clientMessageId":"N2"}),
@@ -1286,7 +1286,7 @@ mod tests {
 
     #[test]
     fn the_transcript_start_of_a_noted_queued_delivery_outranks_the_note() {
-        let (fake, session) = session("ca-book-merge");
+        let (fake, effect_session) = session("ca-book-merge");
         let queued_then_written = HashMap::from([("X".to_owned(), noted("t", true))]);
         let queued_note = noted("t", false);
         fake.admitted
@@ -1294,12 +1294,12 @@ mod tests {
             .unwrap()
             .insert("X".into(), queued_note.clone());
         assert_eq!(
-            delivery_under(session.as_ref(), "X", &queued_then_written),
+            delivery_under(effect_session.as_ref(), "X", &queued_then_written),
             Some(noted("t", true)),
             "written started beats a stale queued note"
         );
         assert_eq!(
-            delivery_under(session.as_ref(), "X", &HashMap::new()),
+            delivery_under(effect_session.as_ref(), "X", &HashMap::new()),
             Some(queued_note),
             "a note alone answers"
         );
@@ -1309,12 +1309,12 @@ mod tests {
             .unwrap()
             .insert("X".into(), noted("t", true));
         assert_eq!(
-            delivery_under(session.as_ref(), "X", &waiting),
+            delivery_under(effect_session.as_ref(), "X", &waiting),
             Some(noted("t", true)),
             "a started note is not downgraded by a queued transcript entry"
         );
         assert_eq!(
-            delivery_under(session.as_ref(), "Y", &waiting),
+            delivery_under(effect_session.as_ref(), "Y", &waiting),
             None,
             "an id nobody admitted has no delivery"
         );
@@ -1357,8 +1357,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_same_id_retry_replays_and_a_changed_payload_conflicts() {
-        let (fake, session) = session("ca-replay");
-        let ledger = ClientAdmissions::for_session(&session).await;
+        let (fake, effect_session) = session("ca-replay");
+        let ledger = ClientAdmissions::for_session(&effect_session).await;
         let command = json!({"type":"prompt","message":"hi","clientMessageId":"m1"});
         let first = ledger.admit(&command, start, None).await.unwrap().unwrap();
         assert_eq!(first["state"], "running");
@@ -1385,8 +1385,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_idle_seals_running_inputs_with_the_turn_outcome() {
-        let (fake, session) = session("ca-idle");
-        let ledger = ClientAdmissions::for_session(&session).await;
+        let (fake, effect_session) = session("ca-idle");
+        let ledger = ClientAdmissions::for_session(&effect_session).await;
         ledger
             .admit(
                 &json!({"type":"prompt","message":"hi","clientMessageId":"m1"}),
@@ -1409,8 +1409,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_reopen_seals_running_records_and_restores_queued_input_in_order() {
-        let (fake, session) = session("ca-reopen");
-        let durable = session.durable_session_id();
+        let (fake, effect_session) = session("ca-reopen");
+        let durable = effect_session.durable_session_id();
         let prepared =
             |text: &str, order: f64| json!({"text":text,"mode":"followUp","enqueueOrder":order});
         for data in [
@@ -1419,9 +1419,9 @@ mod tests {
             json!({"clientMessageId":"q1","durableSessionId":durable,"fingerprint":"f","disposition":"queued","state":"queued","prepared":prepared("first",1.0)}),
             json!({"note":"not an admission"}),
         ] {
-            session.append_custom_entry(CLIENT_ADMISSION_ENTRY, data);
+            effect_session.append_custom_entry(CLIENT_ADMISSION_ENTRY, data);
         }
-        let ledger = ClientAdmissions::for_session(&session).await;
+        let ledger = ClientAdmissions::for_session(&effect_session).await;
         let sealed = ledger.record("r").unwrap();
         assert!(matches!(
             sealed.state,
@@ -1442,8 +1442,8 @@ mod tests {
 
     #[tokio::test]
     async fn queued_inputs_get_cleared_or_running_receipts_as_they_leave_the_queue() {
-        let (fake, session) = session("ca-queue");
-        let ledger = ClientAdmissions::for_session(&session).await;
+        let (fake, effect_session) = session("ca-queue");
+        let ledger = ClientAdmissions::for_session(&effect_session).await;
         for id in ["a", "b", "c"] {
             ledger
                 .admit(
@@ -1486,8 +1486,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_id_less_steer_is_durable_under_a_host_minted_id_that_is_never_answered() {
-        let (fake, session) = session("ca-minted");
-        let ledger = ClientAdmissions::for_session(&session).await;
+        let (fake, effect_session) = session("ca-minted");
+        let ledger = ClientAdmissions::for_session(&effect_session).await;
         let answer = ledger
             .admit(&json!({"type":"steer","message":"x"}), start, None)
             .await
@@ -1507,8 +1507,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_abort_is_forgotten_only_by_its_own_token() {
-        let (_fake, session) = session("ca-abort");
-        let ledger = ClientAdmissions::for_session(&session).await;
+        let (_fake, effect_session) = session("ca-abort");
+        let ledger = ClientAdmissions::for_session(&effect_session).await;
         let by = EffectActor {
             connection_id: "c1".into(),
         };
@@ -1525,9 +1525,9 @@ mod tests {
     /// restoration stalls answers a failure and never starts a header write.
     #[tokio::test]
     async fn an_abandoned_admission_never_starts_a_header_write() {
-        let (fake, session) = session("ca-abandon-stall");
-        let durable = session.durable_session_id();
-        session.append_custom_entry(
+        let (fake, effect_session) = session("ca-abandon-stall");
+        let durable = effect_session.durable_session_id();
+        effect_session.append_custom_entry(
             CLIENT_ADMISSION_ENTRY,
             json!({
                 "clientMessageId":"q1",
@@ -1542,7 +1542,7 @@ mod tests {
         *fake.restore_gate.lock().unwrap() = Some(restore_gate);
         let (entered, restoring) = tokio::sync::oneshot::channel();
         *fake.restore_entered.lock().unwrap() = Some(entered);
-        let ledger = Arc::new(ClientAdmissions::new(session));
+        let ledger = Arc::new(ClientAdmissions::new(effect_session));
         let controller = maho_ai::utils::abort::AbortController::new();
         let signal = controller.signal();
         let command = json!({"type":"prompt","message":"stalled","clientMessageId":"stalled-8061"});
@@ -1679,8 +1679,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_cancelled_owner_frees_its_id_and_fails_its_joiners() {
-        let (_fake, session) = session("ca-cancel");
-        let ledger = ClientAdmissions::for_session(&session).await;
+        let (_fake, effect_session) = session("ca-cancel");
+        let ledger = ClientAdmissions::for_session(&effect_session).await;
         let command = json!({"type":"prompt","message":"hi","clientMessageId":"m1"});
         let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (_never, held_owner) = tokio::sync::oneshot::channel();
