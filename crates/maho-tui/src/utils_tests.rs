@@ -540,6 +540,37 @@ mod width_cache {
     }
 
     #[test]
+    fn skips_keys_over_the_utf16_length_limit_without_changing_width() {
+        let long = "😀".repeat(2049);
+        let before = stats();
+        assert_eq!(visible_width(&long), 4098);
+        assert_eq!(visible_width(&long), 4098);
+        assert_eq!(stats(), before);
+    }
+
+    #[test]
+    fn rotates_by_bytes_and_releases_both_generations_on_drop() {
+        let budget = CacheBudget::isolated(
+            "width-test",
+            2 * WIDTH_CACHE_GENERATION_BYTES,
+            2 * WIDTH_CACHE_GENERATION_BYTES,
+        );
+        {
+            let mut cache = WidthCache::new(budget.clone());
+            let suffix = "汉".repeat(4000);
+            for index in 0..300 {
+                cache.set(&format!("{index}-{suffix}"), 8000);
+            }
+            assert_eq!(cache.previous.len(), 129);
+            assert_eq!(cache.current.len(), 41);
+            assert!(!cache.previous.contains_key(&format!("0-{suffix}")));
+            assert!(cache.previous.contains_key(&format!("130-{suffix}")));
+        }
+        assert!(budget.try_charge(2 * WIDTH_CACHE_GENERATION_BYTES, 1));
+        budget.release(2 * WIDTH_CACHE_GENERATION_BYTES, 1);
+    }
+
+    #[test]
     fn keeps_rotated_keys_retrievable_from_the_previous_generation() {
         let keys: Vec<String> = (0..2049).map(|i| styled_key("generation", i)).collect();
         for key in &keys {

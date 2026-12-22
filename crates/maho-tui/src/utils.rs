@@ -15,6 +15,7 @@ use icu_segmenter::{WordSegmenter, WordSegmenterBorrowed};
 use regex::Regex;
 use unicode_segmentation::{Graphemes as UnicodeGraphemes, UnicodeSegmentation};
 
+use crate::bounded_cache::{CACHE_ENTRY_OVERHEAD_BYTES, CacheBudget, utf16_bytes};
 use crate::process_env;
 use crate::unicode_tables::{CC, CF, CJK, CODEPOINT_FLAGS, CS, DI, MARK, MC, RGI_EMOJI, WIDE, WS};
 
@@ -187,21 +188,79 @@ fn is_terminal_spacing_mark(c: char) -> bool {
 }
 
 const WIDTH_CACHE_GENERATION_SIZE: usize = 2048;
+const WIDTH_CACHE_GENERATION_BYTES: usize = 1024 * 1024;
+const WIDTH_CACHE_MAX_KEY_LENGTH: usize = 4096;
 
-#[derive(Default)]
+static WIDTH_CACHE_BUDGET: LazyLock<CacheBudget> =
+    LazyLock::new(|| CacheBudget::new("utils.visible-width", 2 * WIDTH_CACHE_GENERATION_BYTES));
+
 struct WidthCache {
+    budget: CacheBudget,
     current: HashMap<String, usize>,
     previous: HashMap<String, usize>,
+    current_bytes: usize,
+    previous_bytes: usize,
     hits: usize,
     misses: usize,
 }
 
+impl Default for WidthCache {
+    fn default() -> Self {
+        Self::new(WIDTH_CACHE_BUDGET.clone())
+    }
+}
+
 impl WidthCache {
-    fn set(&mut self, s: &str, width: usize) {
-        self.current.insert(s.to_string(), width);
-        if self.current.len() >= WIDTH_CACHE_GENERATION_SIZE {
-            self.previous = std::mem::take(&mut self.current);
+    fn new(budget: CacheBudget) -> Self {
+        Self {
+            budget,
+            current: HashMap::new(),
+            previous: HashMap::new(),
+            current_bytes: 0,
+            previous_bytes: 0,
+            hits: 0,
+            misses: 0,
         }
+    }
+
+    fn rotate(&mut self) {
+        self.budget
+            .release(self.previous_bytes, self.previous.len());
+        self.previous = std::mem::take(&mut self.current);
+        self.previous_bytes = self.current_bytes;
+        self.current_bytes = 0;
+    }
+
+    fn set(&mut self, s: &str, width: usize) {
+        let bytes = utf16_bytes(s) + CACHE_ENTRY_OVERHEAD_BYTES;
+        if !self
+            .budget
+            .can_fit_after_releasing(bytes, self.current_bytes + self.previous_bytes)
+        {
+            return;
+        }
+        while !self.budget.try_charge(bytes, 1) {
+            if self.previous.is_empty() && self.current.is_empty() {
+                return;
+            }
+            self.rotate();
+        }
+        self.current.insert(s.to_string(), width);
+        self.current_bytes += bytes;
+        if self.current.len() >= WIDTH_CACHE_GENERATION_SIZE
+            || self.current_bytes >= WIDTH_CACHE_GENERATION_BYTES
+        {
+            self.rotate();
+        }
+    }
+}
+
+impl Drop for WidthCache {
+    fn drop(&mut self) {
+        self.budget.release(
+            self.current_bytes + self.previous_bytes,
+            self.current.len() + self.previous.len(),
+        );
     }
 }
 
@@ -330,20 +389,29 @@ pub fn visible_width(s: &str) -> usize {
     if is_printable_ascii(s) {
         return s.len();
     }
-    let cached = WIDTH_CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if let Some(&w) = c.current.get(s) {
-            c.hits += 1;
-            return Some(w);
-        }
-        if let Some(&w) = c.previous.get(s) {
-            c.hits += 1;
-            c.set(s, w);
-            return Some(w);
-        }
-        c.misses += 1;
+    let cacheable = s
+        .encode_utf16()
+        .take(WIDTH_CACHE_MAX_KEY_LENGTH + 1)
+        .count()
+        <= WIDTH_CACHE_MAX_KEY_LENGTH;
+    let cached = if cacheable {
+        WIDTH_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if let Some(&w) = c.current.get(s) {
+                c.hits += 1;
+                return Some(w);
+            }
+            if let Some(&w) = c.previous.get(s) {
+                c.hits += 1;
+                c.set(s, w);
+                return Some(w);
+            }
+            c.misses += 1;
+            None
+        })
+    } else {
         None
-    });
+    };
     if let Some(w) = cached {
         return w;
     }
@@ -357,7 +425,9 @@ pub fn visible_width(s: &str) -> usize {
         clean = strip_terminal_sequences(&clean);
     }
     let width = graphemes(&clean).map(grapheme_width).sum();
-    WIDTH_CACHE.with(|c| c.borrow_mut().set(s, width));
+    if cacheable {
+        WIDTH_CACHE.with(|c| c.borrow_mut().set(s, width));
+    }
     width
 }
 
