@@ -566,6 +566,7 @@ fn nested_spans(
                     // the same string is still masked.
                     None => 2,
                 };
+                width
             } else {
                 let Some(next) = text[i + 1..end].chars().next() else {
                     break;
