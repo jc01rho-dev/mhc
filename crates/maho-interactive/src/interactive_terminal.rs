@@ -145,7 +145,10 @@ impl InteractiveTerminal {
         if self.mode.borrow_mut().take_pending_bell() {
             terminal.write("\x07");
         }
-        terminal.set_title(&title);
+        self.renderer
+            .borrow_mut()
+            .base_mut()
+            .set_title(terminal, &title, now);
         self.renderer.borrow_mut().do_render(terminal);
         // The frame is written: pended after-first-render effects (credential notices
         // seen-recording, senpi#3499) may now run.
@@ -160,6 +163,10 @@ impl InteractiveTerminal {
         if !self.started {
             return Ok(());
         }
+        self.renderer
+            .borrow_mut()
+            .base_mut()
+            .settle_title_for_stop(terminal);
         self.mode
             .borrow_mut()
             .pause_question_mouse_capture(&mut self.renderer.borrow_mut(), terminal);

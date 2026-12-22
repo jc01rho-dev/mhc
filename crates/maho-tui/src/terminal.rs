@@ -73,6 +73,13 @@ static JS_DECIMAL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$").expect("valid regex")
 });
 
+/// senpi `terminalTitleSequence`: OSC 0 that sets the terminal window title. Control characters are stripped so a
+/// title cannot terminate the OSC early and leak the rest onto the screen.
+pub fn terminal_title_sequence(title: &str) -> String {
+    let sanitized = TITLE_CONTROL_PATTERN.replace_all(title, "");
+    format!("\x1b]0;{sanitized}\x07")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CursorPosition {
     pub row: u64,
@@ -1748,9 +1755,7 @@ impl Terminal for ProcessTerminal {
     }
 
     fn set_title(&mut self, title: &str) {
-        // Control characters are stripped so a title cannot terminate the OSC early.
-        let sanitized = TITLE_CONTROL_PATTERN.replace_all(title, "");
-        self.raw_write(&format!("\x1b]0;{sanitized}\x07"));
+        self.raw_write(&terminal_title_sequence(title));
     }
 
     fn set_progress(&mut self, active: bool) {

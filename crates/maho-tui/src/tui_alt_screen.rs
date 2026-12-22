@@ -606,10 +606,16 @@ impl TuiAltScreen {
         None
     }
 
+    /// senpi `#render`: one render, the frame, then a pending window title the frame did not carry.
+    pub fn do_render(&mut self, terminal: &mut dyn Terminal) {
+        self.render_frame(terminal);
+        self.base.write_pending_title(terminal);
+    }
+
     /// senpi's `TuiAltScreen.doRender`, which fully replaces `TuiBase.doRender` rather than
     /// calling `super.doRender()`: the alt screen always paints a whole viewport into the
     /// alternate buffer and diffs it against the previous frame.
-    pub fn do_render(&mut self, terminal: &mut dyn Terminal) {
+    fn render_frame(&mut self, terminal: &mut dyn Terminal) {
         if self.base.state.borrow().stopped || !self.alt_screen_active {
             return;
         }
@@ -749,6 +755,8 @@ impl TuiAltScreen {
         if !buffer.is_empty() {
             let reports = self.base.frame_reports(&buffer);
             buffer.push_str(&reports);
+            // A written frame also carries a pending window title.
+            buffer.push_str(&self.base.take_pending_title());
             buffer.push_str(END_SYNCHRONIZED_OUTPUT);
             terminal.write(&format!("{BEGIN_SYNCHRONIZED_OUTPUT}{buffer}"));
         }
