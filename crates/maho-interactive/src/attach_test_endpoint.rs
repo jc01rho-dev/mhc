@@ -187,30 +187,30 @@ fn serve(
     get_entries_attempts: &AtomicU64,
 ) {
     let kind = command["type"].as_str().unwrap_or_default();
-    if kind == "get_entries" {
-        if let Some(handler) = on_get_entries {
-            let attempt = get_entries_attempts.fetch_add(1, Ordering::SeqCst) + 1;
-            let respond_peer = peer.clone();
-            let respond_command = command.clone();
-            let respond: Box<dyn FnOnce(Value) + Send> = Box::new(move |outcome: Value| {
-                let mut frame = json!({
-                    "type": "response",
-                    "id": respond_command["id"],
-                    "command": respond_command["type"],
-                });
-                if let (Some(target), Some(fields)) = (frame.as_object_mut(), outcome.as_object()) {
-                    if fields.contains_key("success") {
-                        target.extend(fields.clone());
-                    } else {
-                        target.insert("success".to_owned(), json!(true));
-                        target.insert("data".to_owned(), outcome);
-                    }
-                }
-                write_line(&respond_peer, &frame.to_string());
+    if kind == "get_entries"
+        && let Some(handler) = on_get_entries
+    {
+        let attempt = get_entries_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        let respond_peer = peer.clone();
+        let respond_command = command.clone();
+        let respond: Box<dyn FnOnce(Value) + Send> = Box::new(move |outcome: Value| {
+            let mut frame = json!({
+                "type": "response",
+                "id": respond_command["id"],
+                "command": respond_command["type"],
             });
-            handler(attempt, respond);
-            return;
-        }
+            if let (Some(target), Some(fields)) = (frame.as_object_mut(), outcome.as_object()) {
+                if fields.contains_key("success") {
+                    target.extend(fields.clone());
+                } else {
+                    target.insert("success".to_owned(), json!(true));
+                    target.insert("data".to_owned(), outcome);
+                }
+            }
+            write_line(&respond_peer, &frame.to_string());
+        });
+        handler(attempt, respond);
+        return;
     }
     let data = match kind {
         "list_sessions" => json!({"sessions": [{
