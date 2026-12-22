@@ -75,7 +75,7 @@ pub fn narrow(event: &AgentSessionEvent) -> Option<EffectSessionEvent> {
                 .map(|assistant| assistant.error_message.clone()),
         },
         AgentSessionEvent::AgentIdle => EffectSessionEvent::AgentIdle,
-        AgentSessionEvent::SessionAbort => EffectSessionEvent::SessionAbort,
+        AgentSessionEvent::SessionAbort { .. } => EffectSessionEvent::SessionAbort,
         AgentSessionEvent::QueueUpdate { ordered, .. } => EffectSessionEvent::QueueUpdate {
             queued_ids: ordered
                 .iter()
@@ -488,7 +488,10 @@ mod tests {
             })
         );
         assert_eq!(
-            narrow(&AgentSessionEvent::SessionAbort),
+            narrow(&AgentSessionEvent::SessionAbort {
+                abort_source: None,
+                abort_cause: None,
+            }),
             Some(EffectSessionEvent::SessionAbort)
         );
     }
