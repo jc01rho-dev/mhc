@@ -24,10 +24,16 @@ pub struct OAuthDeviceCodeInfo {
 }
 
 enum Slot {
-    Text(Text),
+    Text(Box<Text>),
     /// senpi's `new Spacer(1)`: one blank line, no padding.
     Blank,
     Input,
+}
+
+impl Slot {
+    fn text(text: Text) -> Self {
+        Self::Text(Box::new(text))
+    }
 }
 
 /// senpi's `onComplete(success, message?)`.
@@ -65,7 +71,7 @@ impl LoginDialogComponent {
         let title = theme.fg(ThemeColor::Accent, &theme.bold(&title));
         Self {
             theme: theme.clone(),
-            content: vec![Slot::Text(Text::with_padding(title, 1, 0))],
+            content: vec![Slot::text(Text::with_padding(title, 1, 0))],
             input: Input::new(InputOptions::default()),
             live_hint: None,
             focused: false,
@@ -103,7 +109,7 @@ impl LoginDialogComponent {
     fn replace_input_with_submitted_text(&mut self, value: &str) {
         for slot in &mut self.content {
             if matches!(slot, Slot::Input) {
-                *slot = Slot::Text(Text::with_padding(format!("> {value}"), 0, 0));
+                *slot = Slot::text(Text::with_padding(format!("> {value}"), 0, 0));
             }
         }
     }
@@ -114,7 +120,7 @@ impl LoginDialogComponent {
         self.live_hint = None;
         self.content.push(Slot::Input);
         let index = self.content.len();
-        self.content.push(Slot::Text(hint));
+        self.content.push(Slot::text(hint));
         self.live_hint = Some(index);
     }
 
@@ -125,7 +131,7 @@ impl LoginDialogComponent {
         {
             self.content.remove(index);
         }
-        self.content.push(Slot::Text(hint));
+        self.content.push(Slot::text(hint));
         self.live_hint = Some(self.content.len() - 1);
     }
 
@@ -146,7 +152,7 @@ impl LoginDialogComponent {
         self.reset_content();
         self.content.push(Slot::Blank);
         let linked_url = format!("\u{1b}]8;;{url}\u{7}{url}\u{1b}]8;;\u{7}");
-        self.content.push(Slot::Text(Text::with_padding(
+        self.content.push(Slot::text(Text::with_padding(
             self.theme.fg(ThemeColor::Accent, &linked_url),
             1,
             0,
@@ -158,7 +164,7 @@ impl LoginDialogComponent {
             "Ctrl+click to open"
         };
         let hyperlink = format!("\u{1b}]8;;{url}\u{7}{click_hint}\u{1b}]8;;\u{7}");
-        self.content.push(Slot::Text(Text::with_padding(
+        self.content.push(Slot::text(Text::with_padding(
             self.theme.fg(ThemeColor::Dim, &hyperlink),
             1,
             0,
@@ -166,7 +172,7 @@ impl LoginDialogComponent {
 
         if let Some(instructions) = instructions {
             self.content.push(Slot::Blank);
-            self.content.push(Slot::Text(Text::with_padding(
+            self.content.push(Slot::text(Text::with_padding(
                 self.theme.fg(ThemeColor::Warning, instructions),
                 1,
                 0,
@@ -187,7 +193,7 @@ impl LoginDialogComponent {
             "\u{1b}]8;;{}\u{7}{}\u{1b}]8;;\u{7}",
             info.verification_uri, info.verification_uri
         );
-        self.content.push(Slot::Text(Text::with_padding(
+        self.content.push(Slot::text(Text::with_padding(
             self.theme.fg(ThemeColor::Accent, &linked_url),
             1,
             0,
@@ -202,13 +208,13 @@ impl LoginDialogComponent {
             "\u{1b}]8;;{}\u{7}{click_hint}\u{1b}]8;;\u{7}",
             info.verification_uri
         );
-        self.content.push(Slot::Text(Text::with_padding(
+        self.content.push(Slot::text(Text::with_padding(
             self.theme.fg(ThemeColor::Dim, &hyperlink),
             1,
             0,
         )));
         self.content.push(Slot::Blank);
-        self.content.push(Slot::Text(Text::with_padding(
+        self.content.push(Slot::text(Text::with_padding(
             self.theme.fg(
                 ThemeColor::Warning,
                 &format!("Enter code: {}", info.user_code),
@@ -224,7 +230,7 @@ impl LoginDialogComponent {
     pub fn show_manual_input(&mut self, prompt: &str) -> oneshot::Receiver<String> {
         self.input.set_value("");
         self.content.push(Slot::Blank);
-        self.content.push(Slot::Text(Text::with_padding(
+        self.content.push(Slot::text(Text::with_padding(
             self.theme.fg(ThemeColor::Dim, prompt),
             1,
             0,
@@ -249,13 +255,13 @@ impl LoginDialogComponent {
         placeholder: Option<&str>,
     ) -> oneshot::Receiver<String> {
         self.content.push(Slot::Blank);
-        self.content.push(Slot::Text(Text::with_padding(
+        self.content.push(Slot::text(Text::with_padding(
             self.theme.fg(ThemeColor::Text, message),
             1,
             0,
         )));
         if let Some(placeholder) = placeholder {
-            self.content.push(Slot::Text(Text::with_padding(
+            self.content.push(Slot::text(Text::with_padding(
                 self.theme
                     .fg(ThemeColor::Dim, &format!("e.g., {placeholder}")),
                 1,
@@ -289,7 +295,7 @@ impl LoginDialogComponent {
         self.content.push(Slot::Blank);
         for line in lines {
             self.content
-                .push(Slot::Text(Text::with_padding(line.clone(), 1, 0)));
+                .push(Slot::text(Text::with_padding(line.clone(), 1, 0)));
         }
         self.request_render();
     }
@@ -297,7 +303,7 @@ impl LoginDialogComponent {
     /// Show provider-owned information and links without starting an auth callback flow.
     pub fn show_info(&mut self, message: &str, links: &[AuthInfoLink], show_close_hint: bool) {
         self.content.push(Slot::Blank);
-        self.content.push(Slot::Text(Text::with_padding(
+        self.content.push(Slot::text(Text::with_padding(
             self.theme.fg(ThemeColor::Text, message),
             1,
             0,
@@ -308,7 +314,7 @@ impl LoginDialogComponent {
                 None => link.url.clone(),
             };
             let hyperlink = format!("\u{1b}]8;;{}\u{7}{text}\u{1b}]8;;\u{7}", link.url);
-            self.content.push(Slot::Text(Text::with_padding(
+            self.content.push(Slot::text(Text::with_padding(
                 self.theme.fg(ThemeColor::Accent, &hyperlink),
                 1,
                 0,
@@ -332,7 +338,7 @@ impl LoginDialogComponent {
     /// Show waiting message (for polling flows like GitHub Copilot).
     pub fn show_waiting(&mut self, message: &str) {
         self.content.push(Slot::Blank);
-        self.content.push(Slot::Text(Text::with_padding(
+        self.content.push(Slot::text(Text::with_padding(
             self.theme.fg(ThemeColor::Dim, message),
             1,
             0,
@@ -351,7 +357,7 @@ impl LoginDialogComponent {
 
     /// Called by the onProgress callback.
     pub fn show_progress(&mut self, message: &str) {
-        self.content.push(Slot::Text(Text::with_padding(
+        self.content.push(Slot::text(Text::with_padding(
             self.theme.fg(ThemeColor::Dim, message),
             1,
             0,

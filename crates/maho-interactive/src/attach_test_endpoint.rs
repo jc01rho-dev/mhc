@@ -7,7 +7,10 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::Path,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -37,11 +40,15 @@ pub struct EndpointOptions {
 
 type Commands = Arc<(Mutex<Vec<Value>>, Condvar)>;
 
+/// A custom `get_entries` handler: receives the attempt number and a one-shot respond callback.
+pub type GetEntriesHandler = Arc<dyn Fn(u64, Box<dyn FnOnce(Value) + Send>) + Send + Sync>;
+
 pub struct Endpoint {
     pub path: String,
     _directory: tempfile::TempDir,
     peer: Arc<Mutex<Option<UnixStream>>>,
     commands: Commands,
+    pub on_get_entries: Arc<Mutex<Option<GetEntriesHandler>>>,
 }
 
 impl Endpoint {
@@ -57,12 +64,19 @@ impl Endpoint {
         let listener = UnixListener::bind(&path).expect("bind test endpoint");
         let peer: Arc<Mutex<Option<UnixStream>>> = Arc::default();
         let commands: Commands = Arc::default();
-        let serving = (peer.clone(), commands.clone());
+        let on_get_entries: Arc<Mutex<Option<GetEntriesHandler>>> = Arc::default();
+        let get_entries_attempts = Arc::new(AtomicU64::new(0));
+        let serving = (
+            peer.clone(),
+            commands.clone(),
+            on_get_entries.clone(),
+            get_entries_attempts.clone(),
+        );
         std::thread::spawn(move || {
             let Ok((mut stream, _)) = listener.accept() else {
                 return;
             };
-            let (peer, commands) = serving;
+            let (peer, commands, on_get_entries, get_entries_attempts) = serving;
             let mut presented = [0u8; 32];
             if stream.read_exact(&mut presented).is_err() || presented != secret {
                 return;
@@ -79,7 +93,14 @@ impl Endpoint {
                 let (list, signal) = &*commands;
                 lock(list).push(command.clone());
                 signal.notify_all();
-                serve(&options, &peer, &command);
+                let handler = lock(&on_get_entries).clone();
+                serve(
+                    &options,
+                    peer.clone(),
+                    &command,
+                    handler,
+                    &get_entries_attempts,
+                );
             }
         });
         Self {
@@ -87,6 +108,7 @@ impl Endpoint {
             _directory: directory,
             peer,
             commands,
+            on_get_entries,
         }
     }
 
@@ -157,8 +179,39 @@ fn reply(peer: &Mutex<Option<UnixStream>>, command: &Value, outcome: Value) {
     write_line(peer, &frame.to_string());
 }
 
-fn serve(options: &EndpointOptions, peer: &Mutex<Option<UnixStream>>, command: &Value) {
+fn serve(
+    options: &EndpointOptions,
+    peer: Arc<Mutex<Option<UnixStream>>>,
+    command: &Value,
+    on_get_entries: Option<GetEntriesHandler>,
+    get_entries_attempts: &AtomicU64,
+) {
     let kind = command["type"].as_str().unwrap_or_default();
+    if kind == "get_entries"
+        && let Some(handler) = on_get_entries
+    {
+        let attempt = get_entries_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        let respond_peer = peer.clone();
+        let respond_command = command.clone();
+        let respond: Box<dyn FnOnce(Value) + Send> = Box::new(move |outcome: Value| {
+            let mut frame = json!({
+                "type": "response",
+                "id": respond_command["id"],
+                "command": respond_command["type"],
+            });
+            if let (Some(target), Some(fields)) = (frame.as_object_mut(), outcome.as_object()) {
+                if fields.contains_key("success") {
+                    target.extend(fields.clone());
+                } else {
+                    target.insert("success".to_owned(), json!(true));
+                    target.insert("data".to_owned(), outcome);
+                }
+            }
+            write_line(&respond_peer, &frame.to_string());
+        });
+        handler(attempt, respond);
+        return;
+    }
     let data = match kind {
         "list_sessions" => json!({"sessions": [{
             "sessionId": "live",
@@ -199,9 +252,9 @@ fn serve(options: &EndpointOptions, peer: &Mutex<Option<UnixStream>>, command: &
         "release_attachment" => json!({"deferred": false}),
         "extension_ui_response" => {
             match &options.answer {
-                AnswerBehavior::Accept => reply(peer, command, json!({"success": true})),
+                AnswerBehavior::Accept => reply(&peer, command, json!({"success": true})),
                 AnswerBehavior::Refuse(error) => {
-                    reply(peer, command, json!({"success": false, "error": error}));
+                    reply(&peer, command, json!({"success": false, "error": error}));
                 }
                 AnswerBehavior::Silent => {}
             }
@@ -213,7 +266,7 @@ fn serve(options: &EndpointOptions, peer: &Mutex<Option<UnixStream>>, command: &
         return;
     }
     match options.refuse.get(kind) {
-        Some(error) => reply(peer, command, json!({"success": false, "error": error})),
-        None => reply(peer, command, json!({"success": true, "data": data})),
+        Some(error) => reply(&peer, command, json!({"success": false, "error": error})),
+        None => reply(&peer, command, json!({"success": true, "data": data})),
     }
 }

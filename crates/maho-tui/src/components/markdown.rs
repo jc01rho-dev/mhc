@@ -1,15 +1,19 @@
 //! Port of senpi `packages/tui/src/components/markdown.ts`.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use indexmap::IndexMap;
+use regex::Regex;
 
+use crate::bounded_cache::{BoundedCache, BoundedCacheOptions, utf16_bytes};
 use crate::components::latex::latex_to_unicode;
 use crate::components::markdown_lexer::Lexer;
 use crate::components::markdown_token::Token;
 use crate::terminal_image::{get_capabilities, hyperlink, is_image_line};
-use crate::utils::{apply_background_to_line, visible_width, wrap_text_with_ansi};
+use crate::utils::{
+    apply_background_to_line, split_lines_with_ansi, visible_width, wrap_text_with_ansi,
+};
 
 pub type ThemeFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
 pub type HighlightFn = Arc<dyn Fn(&str, Option<&str>) -> Vec<String> + Send + Sync>;
@@ -69,24 +73,242 @@ pub struct MarkdownOptions {
     pub render_latex: Option<bool>,
 }
 
-const RENDER_CACHE_MAX: usize = 256;
-const PARSE_CACHE_MAX: usize = 128;
-const HIGHLIGHT_CACHE_MAX: usize = 512;
+const MIB: usize = 1024 * 1024;
 const MAX_HIGHLIGHT_BYTES: usize = 200_000;
 const MAX_HIGHLIGHT_LINES: usize = 2000;
 
-type LruCache<T> = LazyLock<Mutex<IndexMap<String, CacheEntry<T>>>>;
+type LruCache<T> = LazyLock<Mutex<BoundedCache<String, CacheEntry<T>>>>;
 
 static NEXT_STYLE_ID: AtomicU64 = AtomicU64::new(0);
-static RENDER_CACHE: LruCache<Arc<Vec<String>>> = LazyLock::new(|| Mutex::new(IndexMap::new()));
-static PARSE_CACHE: LruCache<Arc<Vec<Token>>> = LazyLock::new(|| Mutex::new(IndexMap::new()));
-static HIGHLIGHT_CACHE: LazyLock<Mutex<IndexMap<String, Arc<Vec<String>>>>> =
-    LazyLock::new(|| Mutex::new(IndexMap::new()));
+static RENDER_CACHE: LruCache<Arc<Vec<String>>> = LazyLock::new(|| {
+    Mutex::new(BoundedCache::new(BoundedCacheOptions {
+        name: "markdown.render".into(),
+        max_entries: 256,
+        max_bytes: 12 * MIB,
+        max_entry_bytes: None,
+        ttl: None,
+        size_of: |key, entry: &CacheEntry<Arc<Vec<String>>>| {
+            utf16_bytes(key) + entry.source_bytes() + lines_bytes(&entry.value)
+        },
+        same_value: |_, _| false,
+        on_evict: None,
+    }))
+});
+static PARSE_CACHE: LruCache<Arc<Vec<Token>>> = LazyLock::new(|| {
+    Mutex::new(BoundedCache::new(BoundedCacheOptions {
+        name: "markdown.parse".into(),
+        max_entries: 128,
+        max_bytes: 12 * MIB,
+        max_entry_bytes: None,
+        ttl: None,
+        size_of: |key, entry: &CacheEntry<Arc<Vec<Token>>>| {
+            utf16_bytes(key) + utf16_bytes(&entry.source) + token_tree_bytes(&entry.value)
+        },
+        same_value: |_, _| false,
+        on_evict: None,
+    }))
+});
+static CONTENT_KEY_CACHE: LazyLock<Mutex<BoundedCache<String, String>>> = LazyLock::new(|| {
+    Mutex::new(BoundedCache::new(BoundedCacheOptions {
+        name: "markdown.content-key".into(),
+        max_entries: 128,
+        max_bytes: MIB,
+        max_entry_bytes: None,
+        ttl: None,
+        size_of: |key, value| utf16_bytes(key) + utf16_bytes(value),
+        same_value: |_, _| false,
+        on_evict: None,
+    }))
+});
+static HIGHLIGHT_CACHE: LazyLock<Mutex<BoundedCache<String, Arc<Vec<String>>>>> =
+    LazyLock::new(|| {
+        Mutex::new(BoundedCache::new(BoundedCacheOptions {
+            name: "markdown.highlight".into(),
+            max_entries: 512,
+            max_bytes: 8 * MIB,
+            max_entry_bytes: Some(8 * MIB),
+            ttl: None,
+            size_of: |key, lines| utf16_bytes(key) + lines_bytes(lines),
+            same_value: |_, _| false,
+            on_evict: None,
+        }))
+    });
+/// One block's finished lines (rendered, wrapped and padded), so a streamed message renders only
+/// the blocks that changed. Keyed by `block_key_prefix` plus the block's type, the next block's
+/// type and the block's raw source.
+static BLOCK_RENDER_CACHE: LazyLock<Mutex<BoundedCache<String, Arc<Vec<String>>>>> =
+    LazyLock::new(|| {
+        Mutex::new(BoundedCache::new(BoundedCacheOptions {
+            name: "markdown.block".into(),
+            max_entries: 2048,
+            max_bytes: 8 * MIB,
+            max_entry_bytes: None,
+            ttl: None,
+            size_of: |key, lines| utf16_bytes(key) + lines_bytes(lines),
+            same_value: |_, _| false,
+            on_evict: None,
+        }))
+    });
 static HIGHLIGHT_CALL_COUNT: LazyLock<Mutex<usize>> = LazyLock::new(|| Mutex::new(0));
+
+fn lines_bytes(lines: &[String]) -> usize {
+    lines.iter().map(|line| utf16_bytes(line)).sum()
+}
+
+/// Inline tags that switch Marked's `inLink` (`<a `) or `inRawBlock` (`<pre`, `<code`, `<kbd`,
+/// `<script`) state on. The lexer keeps that state from one block's inline content into the next
+/// block's, where `inLink` stops bare URLs from becoming links. A tab counts as the space because
+/// the text is lexed with tabs expanded.
+static LEXER_STATE_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<(?:a[ \t]|(?:pre|code|kbd|script)[\s>])").expect("valid regex")
+});
+
+/// Whether a token tree holds an inline tag that left Marked's link or raw-block state on. A tag
+/// that switches it on records the new state in the `html` token it adds; a link whose text it sat
+/// in is either kept with that token or dropped with the state restored.
+fn holds_lexer_state_tag(token: &Token) -> bool {
+    match token {
+        Token::Html {
+            in_link,
+            in_raw_block,
+            ..
+        } => *in_link || *in_raw_block,
+        Token::Heading { tokens, .. }
+        | Token::Paragraph { tokens, .. }
+        | Token::Strong { tokens, .. }
+        | Token::Em { tokens, .. }
+        | Token::Del { tokens, .. }
+        | Token::Link { tokens, .. }
+        | Token::Image { tokens, .. } => tokens.tokens().iter().any(holds_lexer_state_tag),
+        Token::Text { tokens, .. } => tokens
+            .as_ref()
+            .is_some_and(|inline| inline.tokens().iter().any(holds_lexer_state_tag)),
+        Token::Blockquote { tokens, .. } | Token::ListItem { tokens, .. } => {
+            tokens.iter().any(holds_lexer_state_tag)
+        }
+        Token::List { items, .. } => items.iter().any(holds_lexer_state_tag),
+        Token::Table { header, rows, .. } => header
+            .iter()
+            .chain(rows.iter().flatten())
+            .any(|cell| cell.tokens.tokens().iter().any(holds_lexer_state_tag)),
+        _ => false,
+    }
+}
+
+/// Whether any block holds a link definition (`Def`) token, which the lexer emits only for a
+/// label it added to its link table. The fork returns tokens without that table. The source
+/// prefilter in `block_key_prefix` also covers definitions merged into preceding paragraphs.
+fn holds_link_definition(tokens: &[Token]) -> bool {
+    tokens.iter().any(|token| match token {
+        Token::Def { .. } => true,
+        Token::Blockquote { tokens, .. } | Token::ListItem { tokens, .. } => {
+            holds_link_definition(tokens)
+        }
+        Token::List { items, .. } => holds_link_definition(items),
+        _ => false,
+    })
+}
+
+/// The prefix of this render's block cache keys, or `None` when a block's lines may depend on more
+/// than its raw source, its type, the next block's type and `parameters`: when the text defines a
+/// link reference (definitions resolve in every block, and a block holds a definition only when no
+/// earlier block defined its label) or an inline tag left Marked's lexer state on.
+fn block_key_prefix(text: &str, tokens: &[Token], parameters: &str) -> Option<String> {
+    if text.contains("]:") || holds_link_definition(tokens) {
+        return None;
+    }
+    if LEXER_STATE_TAG.is_match(text) && tokens.iter().any(holds_lexer_state_tag) {
+        return None;
+    }
+    Some(format!("{parameters}\u{0}"))
+}
+
+/// A setext underline line: ends in `=` or `-` before trailing whitespace. Every setext underline
+/// is such a line at any nesting depth (container prefixes are stripped only from line starts, and
+/// the tab and `\r` normalization before lexing never moves a line's last visible character).
+static SETEXT_UNDERLINE_CANDIDATE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[=-][^\S\r\n]*(?:[\r\n]|$)").expect("valid regex"));
+
+fn token_tree_bytes(tokens: &[Token]) -> usize {
+    tokens
+        .iter()
+        .map(|token| {
+            let contents = match token {
+                Token::Space { .. }
+                | Token::Hr { .. }
+                | Token::Checkbox { .. }
+                | Token::Br { .. } => 0,
+                Token::Code { lang, text, .. } => {
+                    utf16_bytes(text) + lang.as_deref().map_or(0, utf16_bytes)
+                }
+                Token::Heading { text, tokens, .. }
+                | Token::Paragraph { text, tokens, .. }
+                | Token::Strong { text, tokens, .. }
+                | Token::Em { text, tokens, .. }
+                | Token::Del { text, tokens, .. } => {
+                    utf16_bytes(text) + token_tree_bytes(tokens.tokens())
+                }
+                Token::Link {
+                    href,
+                    title,
+                    text,
+                    tokens,
+                    ..
+                }
+                | Token::Image {
+                    href,
+                    title,
+                    text,
+                    tokens,
+                    ..
+                } => {
+                    utf16_bytes(href)
+                        + title.as_deref().map_or(0, utf16_bytes)
+                        + utf16_bytes(text)
+                        + token_tree_bytes(tokens.tokens())
+                }
+                Token::Blockquote { text, tokens, .. } | Token::ListItem { text, tokens, .. } => {
+                    utf16_bytes(text) + token_tree_bytes(tokens)
+                }
+                Token::List { items, .. } => token_tree_bytes(items),
+                Token::Html { text, .. }
+                | Token::Escape { text, .. }
+                | Token::Codespan { text, .. }
+                | Token::LatexBlock { text, .. }
+                | Token::LatexInline { text, .. }
+                | Token::LatexLiteral { text, .. } => utf16_bytes(text),
+                Token::Def {
+                    tag, href, title, ..
+                } => utf16_bytes(tag) + utf16_bytes(href) + title.as_deref().map_or(0, utf16_bytes),
+                Token::Table { header, rows, .. } => header
+                    .iter()
+                    .chain(rows.iter().flatten())
+                    .map(|cell| utf16_bytes(&cell.text) + token_tree_bytes(cell.tokens.tokens()))
+                    .sum(),
+                Token::Text { text, tokens, .. } => {
+                    utf16_bytes(text)
+                        + tokens
+                            .as_ref()
+                            .map_or(0, |inline| token_tree_bytes(inline.tokens()))
+                }
+            };
+            utf16_bytes(token.raw()) + contents
+        })
+        .sum()
+}
 
 struct CacheEntry<T> {
     source: Arc<str>,
+    /// Rendered text when it differs from `source`; senpi counts it only then, so an identical
+    /// transformed text is not counted twice.
+    transformed: Option<Arc<str>>,
     value: T,
+}
+
+impl<T> CacheEntry<T> {
+    fn source_bytes(&self) -> usize {
+        utf16_bytes(&self.source) + self.transformed.as_deref().map_or(0, utf16_bytes)
+    }
 }
 
 /// Shared-cache keys for one non-streaming render, plus the source both entries hold.
@@ -94,12 +316,28 @@ struct CacheKeys {
     content_key: String,
     render_key: String,
     source: Arc<str>,
+    transformed: Option<Arc<str>>,
 }
 
 fn lex_markdown(source: &str) -> Vec<Token> {
-    let mut tokens = Lexer::new().lex(source);
+    lex_markdown_tokens(source, SETEXT_UNDERLINE_CANDIDATE.is_match(source))
+}
+
+/// Lex `text` as [`Markdown`] renders it, skipping the setext-heading rule when no line can be an
+/// underline (`setext_underline_possible` false). senpi `lexMarkdownTokens`.
+fn lex_markdown_tokens(source: &str, setext_underline_possible: bool) -> Vec<Token> {
+    let mut tokens = Lexer::new().lex_with_options(source, setext_underline_possible);
     trim_partial_closing_fences(&mut tokens);
     tokens
+}
+
+/// [`lex_markdown_tokens`] for the setext-prefilter differential test: `prefilter` true applies the
+/// [`SETEXT_UNDERLINE_CANDIDATE`] prefilter, false keeps the setext rule for every source.
+pub fn lex_markdown_tokens_for_test(source: &str, prefilter: bool) -> Vec<Token> {
+    lex_markdown_tokens(
+        source,
+        !prefilter || SETEXT_UNDERLINE_CANDIDATE.is_match(source),
+    )
 }
 
 /// Compiles the lexer's rules on a background thread. They compile on first use, and the first
@@ -119,21 +357,26 @@ pub fn warm_lexer() {
     drop(warm);
 }
 
-fn cache_set<T>(cache: &mut IndexMap<String, T>, key: String, value: T, max_size: usize) {
-    cache.shift_remove(&key);
-    cache.insert(key, value);
-    if cache.len() > max_size {
-        cache.shift_remove_index(0);
-    }
-}
-
 fn content_key(text: &str) -> String {
+    let owned = text.to_owned();
+    if let Some(key) = CONTENT_KEY_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&owned)
+    {
+        return key.clone();
+    }
     let mut hash: u32 = 2_166_136_261;
     for unit in text.encode_utf16() {
         hash ^= u32::from(unit);
         hash = hash.wrapping_mul(16_777_619);
     }
-    format!("{}:{}", text.encode_utf16().count(), radix36(hash))
+    let key = format!("{}:{}", text.encode_utf16().count(), radix36(hash));
+    CONTENT_KEY_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .set(owned, key.clone());
+    key
 }
 
 fn radix36(mut value: u32) -> String {
@@ -163,6 +406,14 @@ pub fn clear_render_cache() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
+    CONTENT_KEY_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    BLOCK_RENDER_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 
 pub fn get_markdown_highlight_call_count() -> usize {
@@ -183,6 +434,21 @@ struct InlineStyleContext {
     style_prefix: String,
 }
 
+/// The last block's lines as one render finished them, under the key of every other input a
+/// finished line depends on. senpi `FinishedRows`.
+struct FinishedRows {
+    key: String,
+    lines: HashMap<String, Vec<String>>,
+}
+
+struct BlockRenderContext<'a> {
+    width: usize,
+    content_width: usize,
+    margin: String,
+    background: Option<ThemeFn>,
+    growing_code: Option<&'a Token>,
+}
+
 pub struct Markdown {
     text: String,
     padding_x: usize,
@@ -196,6 +462,11 @@ pub struct Markdown {
     cached_width: Option<usize>,
     cached_lines: Option<Vec<String>>,
     streaming: bool,
+    /// The last render's last block, the one a stream grows and the block cache never holds: each
+    /// line the wrap took on its own (after the ANSI codes still active before it) mapped to its
+    /// finished lines. A new text keeps them, since each is keyed by its own text; `invalidate`
+    /// drops them.
+    finished_rows: Option<FinishedRows>,
 }
 
 impl Markdown {
@@ -220,24 +491,36 @@ impl Markdown {
             cached_width: None,
             cached_lines: None,
             streaming: false,
+            finished_rows: None,
         }
     }
 
     /// Marks the text as a streaming intermediate state: renders skip the shared parse and
     /// render caches, whose entries would never be hit again once the next delta arrives.
     pub fn set_streaming(&mut self, streaming: bool) {
-        self.streaming = streaming;
+        if self.streaming != streaming {
+            let finished_rows = self.finished_rows.take();
+            self.streaming = streaming;
+            self.invalidate();
+            // A finished row depends on its own text, never on the rest of the message.
+            self.finished_rows = finished_rows;
+        }
     }
 
     pub fn set_text(&mut self, text: &str) {
+        let finished_rows = self.finished_rows.take();
         self.text = text.to_string();
         self.invalidate();
+        // A finished row depends on its own text, never on the rest of the message.
+        self.finished_rows = finished_rows;
     }
 
     pub fn invalidate(&mut self) {
         self.cached_text = None;
         self.cached_width = None;
         self.cached_lines = None;
+        // A theme switch can change what the same background function draws.
+        self.finished_rows = None;
     }
 
     fn theme_id(&self) -> u64 {
@@ -288,7 +571,7 @@ impl Markdown {
             None => Arc::new(lex_markdown(&normalized_text)),
             Some(keys) => {
                 let cached = {
-                    let cache = PARSE_CACHE
+                    let mut cache = PARSE_CACHE
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     cache
@@ -303,14 +586,13 @@ impl Markdown {
                         let mut cache = PARSE_CACHE
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        cache_set(
-                            &mut cache,
+                        cache.set(
                             keys.content_key.clone(),
                             CacheEntry {
                                 source: Arc::clone(&keys.source),
+                                transformed: None,
                                 value: Arc::clone(&tokens),
                             },
-                            PARSE_CACHE_MAX,
                         );
                         tokens
                     }
@@ -318,49 +600,115 @@ impl Markdown {
             }
         };
 
-        let mut rendered_lines: Vec<String> = Vec::new();
-        for index in 0..tokens.len() {
-            let next_type = tokens.get(index + 1).map(Token::type_name);
-            let token_lines = self.render_token(&tokens[index], content_width, next_type, None);
-            rendered_lines.extend(token_lines);
-        }
+        let growing_code = self
+            .streaming
+            .then(|| trailing_code_block(&tokens))
+            .flatten();
 
-        let mut wrapped_lines: Vec<String> = Vec::new();
-        for line in &rendered_lines {
-            if is_image_line(line) {
-                wrapped_lines.push(line.clone());
-            } else {
-                wrapped_lines.extend(wrap_text_with_ansi(line, content_width));
-            }
-        }
-
-        let left_margin = " ".repeat(self.padding_x);
-        let right_margin = " ".repeat(self.padding_x);
         let bg_fn = self
             .default_text_style
             .as_ref()
             .and_then(|style| style.bg_color.clone());
-        let mut content_lines: Vec<String> = Vec::new();
 
-        for line in &wrapped_lines {
-            if is_image_line(line) {
-                content_lines.push(line.clone());
+        // Everything a finished block's lines depend on besides its raw source, its type and the
+        // next block's type. The code block's indentation reaches the block itself, the flags the
+        // inline render, and the capabilities images and links.
+        let capabilities = get_capabilities();
+        let images_key = match capabilities.images {
+            Some(crate::terminal_capabilities::ImageProtocol::Kitty) => "kitty",
+            Some(crate::terminal_capabilities::ImageProtocol::Iterm2) => "iterm2",
+            None => "",
+        };
+        let flags = u8::from(self.options.preserve_ordered_list_markers)
+            | (u8::from(self.options.preserve_backslash_escapes) << 1)
+            | (u8::from(self.options.render_latex == Some(false)) << 2);
+        let parameters = [
+            width.to_string(),
+            content_width.to_string(),
+            self.padding_x.to_string(),
+            self.theme
+                .code_block_indent
+                .clone()
+                .unwrap_or_else(|| "  ".to_string()),
+            flags.to_string(),
+            self.theme_id().to_string(),
+            self.style_id().to_string(),
+            images_key.to_string(),
+            u8::from(capabilities.hyperlinks).to_string(),
+        ]
+        .join("\u{0}");
+        let key_prefix = block_key_prefix(&normalized_text, &tokens, &parameters);
+        let block_context = BlockRenderContext {
+            width,
+            content_width,
+            margin: " ".repeat(self.padding_x),
+            background: bg_fn.clone(),
+            growing_code,
+        };
+
+        // Every input of the last block's finished lines besides each line itself. A themed
+        // background function is folded in by `style_id`, which a background change replaces.
+        let rows_key = format!(
+            "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
+            width,
+            content_width,
+            self.padding_x,
+            self.theme_id(),
+            self.style_id(),
+            bg_fn.is_some()
+        );
+
+        // The block a stream still grows: the last one. It is the only block rendered with the
+        // finished-row reuse and the only one never stored in the block cache, which would hold a
+        // miss for every prefix of it.
+        let growing_index = tokens.len().saturating_sub(1);
+        let mut content_lines: Vec<String> = Vec::new();
+        for (index, token) in tokens.iter().enumerate() {
+            let next_type = tokens.get(index + 1).map(Token::type_name);
+            if index == growing_index {
+                content_lines.extend(self.render_block(
+                    token,
+                    next_type,
+                    &block_context,
+                    Some(&rows_key),
+                ));
                 continue;
             }
-            let line_with_margins = format!("{left_margin}{line}{right_margin}");
-            match &bg_fn {
-                Some(bg_fn) => content_lines.push(apply_background_to_line(
-                    &line_with_margins,
-                    width,
-                    &|text: &str| bg_fn(text),
-                )),
-                None => {
-                    let visible_len = visible_width(&line_with_margins);
-                    let padding_needed = width.saturating_sub(visible_len);
-                    content_lines
-                        .push(format!("{line_with_margins}{}", " ".repeat(padding_needed)));
-                }
+            // A block whose raw source holds an inline tag that may leave the lexer's link or
+            // raw-block state on is never cached nor served from the cache: it could render
+            // differently on its own than in the whole message. (`block_key_prefix` already
+            // dropped every block key of a text whose tokens hold such a state.)
+            let block_key = key_prefix
+                .as_ref()
+                .filter(|_| !LEXER_STATE_TAG.is_match(token.raw()))
+                .map(|prefix| {
+                    format!(
+                        "{prefix}{}\u{0}{}\u{0}{}",
+                        token.type_name(),
+                        next_type.unwrap_or(""),
+                        token.raw()
+                    )
+                });
+            let mut cached = None;
+            if let Some(key) = &block_key {
+                cached = BLOCK_RENDER_CACHE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(key)
+                    .map(|entry| entry.to_vec());
             }
+            if let Some(lines) = cached {
+                content_lines.extend(lines);
+                continue;
+            }
+            let lines = self.render_block(token, next_type, &block_context, None);
+            if let Some(key) = block_key {
+                BLOCK_RENDER_CACHE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set(key, Arc::new(lines.clone()));
+            }
+            content_lines.extend(lines);
         }
 
         let empty_line = " ".repeat(width);
@@ -386,14 +734,13 @@ impl Markdown {
             let mut cache = RENDER_CACHE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache_set(
-                &mut cache,
+            cache.set(
                 keys.render_key,
                 CacheEntry {
                     source: keys.source,
+                    transformed: keys.transformed,
                     value: Arc::new(result.clone()),
                 },
-                RENDER_CACHE_MAX,
             );
         }
 
@@ -401,6 +748,100 @@ impl Markdown {
             vec![String::new()]
         } else {
             result
+        }
+    }
+
+    /// Render, wrap and pad one block. Only the last block retains finished rows for the next delta.
+    fn render_block(
+        &mut self,
+        token: &Token,
+        next_type: Option<&str>,
+        context: &BlockRenderContext<'_>,
+        rows_key: Option<&str>,
+    ) -> Vec<String> {
+        let content_width = context.content_width;
+        let rendered_lines =
+            self.render_token(token, content_width, next_type, None, context.growing_code);
+        let finish = |line: &str| {
+            Self::finish_line(
+                line,
+                context.width,
+                &context.margin,
+                &context.margin,
+                context
+                    .background
+                    .as_ref()
+                    .map(|f| &**f as &dyn Fn(&str) -> String),
+            )
+        };
+        let mut content_lines: Vec<String> = Vec::new();
+
+        if let Some(key) = rows_key {
+            let previous_rows = self.finished_rows.take().filter(|rows| rows.key == key);
+            let mut finished_rows = HashMap::new();
+            for row in &rendered_lines {
+                if is_image_line(row) {
+                    content_lines.push(row.clone());
+                    continue;
+                }
+                for line in split_lines_with_ansi(row) {
+                    let finished = match previous_rows
+                        .as_ref()
+                        .and_then(|rows| rows.lines.get(&line))
+                    {
+                        Some(finished) => finished.clone(),
+                        None => wrap_text_with_ansi(&line, content_width)
+                            .iter()
+                            .map(|wrapped| finish(wrapped))
+                            .collect(),
+                    };
+                    finished_rows.insert(line, finished.clone());
+                    content_lines.extend(finished);
+                }
+            }
+            self.finished_rows = Some(FinishedRows {
+                key: key.to_owned(),
+                lines: finished_rows,
+            });
+            return content_lines;
+        }
+
+        // Wrap lines (NO padding, NO background yet)
+        let mut wrapped_lines: Vec<String> = Vec::new();
+        for line in &rendered_lines {
+            if is_image_line(line) {
+                wrapped_lines.push(line.clone());
+            } else {
+                wrapped_lines.extend(wrap_text_with_ansi(line, content_width));
+            }
+        }
+        for line in &wrapped_lines {
+            content_lines.push(finish(line));
+        }
+        content_lines
+    }
+
+    /// One wrapped line with the block's margins, background and right padding.
+    fn finish_line(
+        line: &str,
+        width: usize,
+        left_margin: &str,
+        right_margin: &str,
+        bg_fn: Option<&dyn Fn(&str) -> String>,
+    ) -> String {
+        if is_image_line(line) {
+            return line.to_string();
+        }
+        let line_with_margins = format!("{left_margin}{line}{right_margin}");
+        match bg_fn {
+            Some(bg_fn) => {
+                apply_background_to_line(&line_with_margins, width, &|text: &str| bg_fn(text))
+            }
+            None => {
+                let visible_len = visible_width(&line_with_margins);
+                let padding_needed = width.saturating_sub(visible_len);
+                format!("{line_with_margins}{}", " ".repeat(padding_needed))
+            }
         }
     }
 
@@ -441,7 +882,7 @@ impl Markdown {
         .join("\u{0}");
 
         {
-            let cache = RENDER_CACHE
+            let mut cache = RENDER_CACHE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = cache.get(&render_key)
@@ -460,6 +901,7 @@ impl Markdown {
             content_key: normalized_content_key,
             render_key,
             source: Arc::from(normalized_text),
+            transformed: (normalized_text != self.text).then(|| Arc::from(self.text.as_str())),
         })
     }
 
@@ -604,20 +1046,29 @@ impl Markdown {
         code.len() > MAX_HIGHLIGHT_BYTES
     }
 
-    fn highlight_code_block(&self, code: &str, lang: Option<&str>) -> Option<Arc<Vec<String>>> {
+    fn highlight_code_block(
+        &self,
+        code: &str,
+        lang: Option<&str>,
+        cacheable: bool,
+    ) -> Option<Arc<Vec<String>>> {
         let highlight = self.theme.highlight_code.clone()?;
         if self.exceeds_highlight_cap(code) {
             return None;
+        }
+        if !cacheable {
+            *HIGHLIGHT_CALL_COUNT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+            return Some(Arc::new(highlight(code, lang)));
         }
         let key = format!("{}\u{0}{}\u{0}{code}", self.theme_id(), lang.unwrap_or(""));
         {
             let mut cache = HIGHLIGHT_CACHE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(index) = cache.get_index_of(&key) {
-                let last = cache.len() - 1;
-                cache.move_index(index, last);
-                return cache.get_index(last).map(|(_, cached)| Arc::clone(cached));
+            if let Some(cached) = cache.get(&key) {
+                return Some(Arc::clone(cached));
             }
         }
         *HIGHLIGHT_CALL_COUNT
@@ -627,12 +1078,7 @@ impl Markdown {
         let mut cache = HIGHLIGHT_CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache_set(
-            &mut cache,
-            key,
-            Arc::clone(&highlighted),
-            HIGHLIGHT_CACHE_MAX,
-        );
+        cache.set(key, Arc::clone(&highlighted));
         Some(highlighted)
     }
 
@@ -642,12 +1088,13 @@ impl Markdown {
         code: &str,
         lang: Option<&str>,
         indent: &str,
+        cacheable: bool,
     ) {
         lines.push((self.theme.code_block_border)(&format!(
             "```{}",
             lang.unwrap_or("")
         )));
-        match self.highlight_code_block(code, lang) {
+        match self.highlight_code_block(code, lang, cacheable) {
             Some(highlighted) => {
                 for line in highlighted.iter() {
                     lines.push(format!("{indent}{line}"));
@@ -676,6 +1123,7 @@ impl Markdown {
         width: usize,
         next_token_type: Option<&str>,
         style_context: Option<InlineStyleContext>,
+        growing_code: Option<&Token>,
     ) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
 
@@ -751,14 +1199,16 @@ impl Markdown {
                     .code_block_indent
                     .clone()
                     .unwrap_or_else(|| "  ".to_string());
-                self.render_code_block(&mut lines, text, lang.as_deref(), &indent);
+                let cacheable = !growing_code.is_some_and(|growing| std::ptr::eq(growing, token));
+                self.render_code_block(&mut lines, text, lang.as_deref(), &indent, cacheable);
                 if next_token_type.is_some_and(|value| value != "space") {
                     lines.push(String::new());
                 }
             }
 
             Token::List { .. } => {
-                let list_lines = self.render_list(token, 0, width, style_context.as_ref());
+                let list_lines =
+                    self.render_list(token, 0, width, style_context.as_ref(), growing_code);
                 lines.extend(list_lines);
             }
 
@@ -801,6 +1251,7 @@ impl Markdown {
                             apply_text: quote_inline_style_context.apply_text.clone(),
                             style_prefix: quote_inline_style_context.style_prefix.clone(),
                         }),
+                        growing_code,
                     ));
                 }
 
@@ -1004,6 +1455,7 @@ impl Markdown {
         depth: usize,
         width: usize,
         style_context: Option<&InlineStyleContext>,
+        growing_code: Option<&Token>,
     ) -> Vec<String> {
         let Token::List {
             items,
@@ -1056,12 +1508,23 @@ impl Markdown {
 
             for item_token in item_tokens {
                 if let Token::List { .. } = item_token {
-                    lines.extend(self.render_list(item_token, depth + 1, width, style_context));
+                    lines.extend(self.render_list(
+                        item_token,
+                        depth + 1,
+                        width,
+                        style_context,
+                        growing_code,
+                    ));
                     rendered_any_line = true;
                     continue;
                 }
-                let item_lines =
-                    self.render_token(item_token, item_width, None, style_context.cloned());
+                let item_lines = self.render_token(
+                    item_token,
+                    item_width,
+                    None,
+                    style_context.cloned(),
+                    growing_code,
+                );
                 for line in item_lines {
                     for wrapped_line in wrap_text_with_ansi(&line, item_width) {
                         let line_prefix = if rendered_any_line {
@@ -1373,6 +1836,18 @@ static UNORDERED_LIST_MARKER: LazyLock<crate::components::markdown_helpers::Rule
         )
     });
 
+fn trailing_code_block(tokens: &[Token]) -> Option<&Token> {
+    match tokens.last()? {
+        Token::List { items, .. } => match items.last()? {
+            Token::ListItem { tokens, .. } => trailing_code_block(tokens),
+            _ => None,
+        },
+        Token::Blockquote { tokens, .. } => trailing_code_block(tokens),
+        token @ Token::Code { .. } => Some(token),
+        _ => None,
+    }
+}
+
 fn trim_partial_closing_fences(tokens: &mut [Token]) {
     let Some(last) = tokens.last_mut() else {
         return;
@@ -1418,3 +1893,43 @@ fn trim_partial_closing_fences(tokens: &mut [Token]) {
 
 static FENCE_MARKER: LazyLock<crate::components::markdown_helpers::Rule> =
     LazyLock::new(|| crate::components::markdown_helpers::Rule::new(r"^(`{3,}|~{3,})", ""));
+
+#[cfg(test)]
+mod cache_tests {
+    use super::token_tree_bytes;
+    use crate::components::markdown_token::{Align, Inline, TableCell, Token};
+
+    #[test]
+    fn counts_nested_table_and_link_strings_in_utf16_bytes() {
+        let link = Token::Link {
+            raw: "R".into(),
+            href: "ab".into(),
+            title: Some("t".into()),
+            text: "x".into(),
+            tokens: Inline::Resolved(vec![Token::Text {
+                raw: "界".into(),
+                text: "z".into(),
+                tokens: None,
+                escaped: false,
+            }]),
+            autolink: false,
+        };
+        let table = Token::Table {
+            raw: "table".into(),
+            header: vec![TableCell {
+                text: "😀".into(),
+                tokens: Inline::Resolved(vec![link]),
+                header: true,
+                align: Align::None,
+            }],
+            align: vec![Align::None],
+            rows: vec![vec![TableCell {
+                text: "q".into(),
+                tokens: Inline::Resolved(Vec::new()),
+                header: false,
+                align: Align::None,
+            }]],
+        };
+        assert_eq!(token_tree_bytes(&[table]), 30);
+    }
+}

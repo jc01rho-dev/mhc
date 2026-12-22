@@ -12664,9 +12664,16 @@ impl AgentSession {
             .cloned()
             .unwrap_or(Value::Null);
         let simulated_id = format!("simulated-{}", uuid::Uuid::new_v4());
-        branch.push(serde_json::json!({"type":"compaction","id":simulated_id,"parentId":parent,
+        let mut simulated = serde_json::json!({"type":"compaction","id":simulated_id,"parentId":parent,
             "timestamp":"1970-01-01T00:00:00.000Z","summary":result.summary,
-            "firstKeptEntryId":result.first_kept_entry_id,"tokensBefore":result.tokens_before,"details":result.details}));
+            "firstKeptEntryId":result.first_kept_entry_id,"tokensBefore":result.tokens_before,"details":result.details});
+        // The appended entry pins the session's first user message (oh-my-openagent#9570), so the overflow check counts it.
+        if let Some(pin) = self.with_session_manager(|manager| {
+            manager.brief_before_kept_window(&result.first_kept_entry_id)
+        }) {
+            simulated["firstUserMessage"] = pin;
+        }
+        branch.push(simulated);
         let context = crate::session_manager::build_session_context(&branch, Some(&simulated_id));
         let tokens = context
             .messages

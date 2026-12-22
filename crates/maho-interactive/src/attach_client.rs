@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
@@ -24,6 +24,8 @@ type Stream = std::net::TcpStream;
 
 const ANSWER_DEADLINE_MS: u64 = 30_000;
 const DISCONNECTED_PENDING: &str = "Disconnected; pending command outcome is unknown";
+/// How often a cancellable request re-checks its signal while waiting for the endpoint.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The endpoint refused an attachment the presentation asked for; `code` is machine-readable.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +48,10 @@ impl std::error::Error for AttachRefusedError {}
 pub enum RequestError {
     AnswerRefused(String),
     Failed(String),
+    TimedOut {
+        command_type: String,
+        message: String,
+    },
 }
 
 impl std::fmt::Display for RequestError {
@@ -53,11 +59,19 @@ impl std::fmt::Display for RequestError {
         match self {
             Self::AnswerRefused(code) => write!(formatter, "Answer refused: {code}"),
             Self::Failed(message) => formatter.write_str(message),
+            Self::TimedOut { message, .. } => formatter.write_str(message),
         }
     }
 }
 
 impl std::error::Error for RequestError {}
+
+/// Options for a single request: an overriding deadline and a cancellation signal.
+#[derive(Clone, Default)]
+pub struct AttachRequestOptions {
+    pub deadline_ms: Option<u64>,
+    pub signal: Option<Arc<AtomicBool>>,
+}
 
 type Pending = HashMap<String, mpsc::Sender<Result<Value, RequestError>>>;
 
@@ -248,6 +262,31 @@ impl AttachClient {
             deadline,
             &format!("No acknowledgement for {kind}; its outcome is unknown"),
             &command,
+            None,
+            Some(&kind),
+        )
+    }
+
+    /// Like `request`, but honors an overriding deadline and a cancellation signal.
+    pub fn request_with_options(
+        &self,
+        mut command: Value,
+        options: AttachRequestOptions,
+    ) -> Result<Value, RequestError> {
+        let id = uuid::Uuid::new_v4().to_string();
+        command["id"] = Value::String(id.clone());
+        let kind = command["type"].as_str().unwrap_or_default().to_owned();
+        let deadline = options
+            .deadline_ms
+            .unwrap_or_else(|| request_deadline_ms(&command));
+        let unanswered = format!("No acknowledgement for {kind}; its outcome is unknown");
+        self.track(
+            &id,
+            deadline,
+            &unanswered,
+            &command,
+            options.signal,
+            Some(&kind),
         )
     }
 
@@ -262,8 +301,15 @@ impl AttachClient {
             self.answer_deadline_ms,
             "No acknowledgement for the answer",
             &record,
+            None,
+            None,
         )
         .map(|_| ())
+    }
+
+    /// Whether the endpoint socket is still available for requests.
+    pub fn is_connected(&self) -> bool {
+        !self.shared.closed.load(Ordering::SeqCst) && lock(&self.shared.socket).is_some()
     }
 
     pub fn close(&self) {
@@ -280,7 +326,15 @@ impl AttachClient {
         deadline_ms: u64,
         unanswered: &str,
         record: &Value,
+        signal: Option<Arc<AtomicBool>>,
+        command_type: Option<&str>,
     ) -> Result<Value, RequestError> {
+        if signal
+            .as_ref()
+            .is_some_and(|signal| signal.load(Ordering::SeqCst))
+        {
+            return Err(RequestError::Failed("Request aborted".to_owned()));
+        }
         let (sender, receiver) = mpsc::channel();
         lock(&self.shared.pending).insert(id.to_owned(), sender);
         let written = match (
@@ -294,14 +348,40 @@ impl AttachClient {
             lock(&self.shared.pending).remove(id);
             return Err(RequestError::Failed("Disconnected".to_owned()));
         }
-        match receiver.recv_timeout(Duration::from_millis(deadline_ms)) {
-            Ok(outcome) => outcome,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+        let deadline = Instant::now() + Duration::from_millis(deadline_ms);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 lock(&self.shared.pending).remove(id);
-                Err(RequestError::Failed(unanswered.to_owned()))
+                return Err(match command_type {
+                    Some(command_type) => RequestError::TimedOut {
+                        command_type: command_type.to_owned(),
+                        message: unanswered.to_owned(),
+                    },
+                    None => RequestError::Failed(unanswered.to_owned()),
+                });
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(RequestError::Failed(DISCONNECTED_PENDING.to_owned()))
+            // A cancellable request re-checks its signal while it waits; without one it waits
+            // for the whole deadline at once.
+            let wait = match &signal {
+                Some(_) => remaining.min(CANCEL_POLL_INTERVAL),
+                None => remaining,
+            };
+            match receiver.recv_timeout(wait) {
+                Ok(outcome) => return outcome,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if signal
+                        .as_ref()
+                        .is_some_and(|signal| signal.load(Ordering::SeqCst))
+                    {
+                        lock(&self.shared.pending).remove(id);
+                        return Err(RequestError::Failed("Request aborted".to_owned()));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    lock(&self.shared.pending).remove(id);
+                    return Err(RequestError::Failed(DISCONNECTED_PENDING.to_owned()));
+                }
             }
         }
     }
@@ -416,6 +496,43 @@ mod tests {
         );
         let after = client.request(json!({"type": "get_state"}));
         assert!(after.is_err());
+    }
+
+    #[test]
+    fn a_cancelled_request_aborts_promptly_and_leaves_nothing_pending() {
+        let endpoint = Arc::new(Endpoint::start(EndpointOptions {
+            hold: vec!["get_state".to_owned()],
+            ..Default::default()
+        }));
+        let (client, _, _) = client_for(&endpoint);
+        let signal = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&signal);
+        let waiting = Arc::clone(&endpoint);
+        let canceller = std::thread::spawn(move || {
+            waiting.command("get_state");
+            trigger.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let outcome = client.request_with_options(
+            json!({"type": "get_state", "observe": true}),
+            AttachRequestOptions {
+                deadline_ms: Some(5_000),
+                signal: Some(signal),
+            },
+        );
+        assert_eq!(
+            outcome,
+            Err(RequestError::Failed("Request aborted".to_owned()))
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        canceller.join().expect("canceller");
+        assert!(lock(&client.shared.pending).is_empty());
+        let listing = client.request(json!({"type": "list_sessions"})).unwrap();
+        assert_eq!(
+            listing["data"]["sessions"][0]["durableSessionId"],
+            "durable"
+        );
+        client.close();
     }
 
     #[test]

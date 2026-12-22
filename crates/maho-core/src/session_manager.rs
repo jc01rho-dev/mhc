@@ -619,10 +619,8 @@ pub fn session_entry_to_context_messages(entry: &Value) -> Vec<Value> {
                 m["timestamp"] = Value::from(parse_entry_timestamp(entry));
                 m
             });
-            let pinned = entry
-                .get("firstUserMessage")
-                .and_then(|pin| pin.get("message"))
-                .cloned();
+            let pinned = crate::session_brief::compaction_pins_brief(entry)
+                .then(|| entry["firstUserMessage"]["message"].clone());
             [
                 system.into_iter().collect::<Vec<_>>(),
                 pinned.into_iter().collect::<Vec<_>>(),
@@ -2909,7 +2907,7 @@ impl SessionManager {
         entry
     }
 
-    fn brief_before_kept_window(&self, first_kept_entry_id: &str) -> Option<Value> {
+    pub(crate) fn brief_before_kept_window(&self, first_kept_entry_id: &str) -> Option<Value> {
         let path = self.current_branch();
         let located = crate::session_brief::find_session_brief_in_entries(&path)?;
         if located.holder.get("type").and_then(Value::as_str) == Some("message")
@@ -3231,6 +3229,15 @@ impl SessionManager {
     /// materializing history.
     pub fn get_entry_count(&self) -> usize {
         self.full_entry_count
+    }
+
+    /// Returns the last appended resident entry's timestamp without loading history.
+    pub fn last_entry_timestamp(&self) -> Option<&Value> {
+        let last = self.file_entries.last()?;
+        if entry_type(last) == "session" {
+            return None;
+        }
+        last.get("timestamp")
     }
 
     pub fn session_dir(&self) -> &str {
@@ -7225,6 +7232,67 @@ mod tests {
         std::fs::remove_file(&session_file).ok();
         assert!(!std::path::Path::new(&session_file).exists());
         assert!(crate::session_holders::was_flushed(&manager));
+    }
+
+    #[test]
+    fn last_entry_timestamp_uses_resident_tail_after_history_is_trimmed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.persist_header_now().expect("persist header");
+        assert_eq!(manager.last_entry_timestamp(), None);
+        manager.append_message(json!({ "role": "user", "content": "old", "timestamp": 1 }));
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        assert!(manager.mirror_trimmed);
+        let leaf = manager.leaf_id().expect("leaf").to_owned();
+        manager.append_entry_raw(json!({
+            "type": "custom",
+            "customType": "marker",
+            "id": "aaaaaaaa",
+            "parentId": leaf,
+            "timestamp": "2025-12-31T23:59:00.000Z"
+        }));
+        let session_file = manager.session_file().expect("file backed").to_owned();
+        std::fs::remove_file(session_file).expect("remove persisted history");
+        assert_eq!(
+            manager.last_entry_timestamp(),
+            Some(&json!("2025-12-31T23:59:00.000Z"))
+        );
+    }
+
+    #[test]
+    fn last_entry_timestamp_follows_reload_branch_and_new_session() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.persist_header_now().expect("persist header");
+        let original = manager.append_message(json!({ "role": "user", "content": "original" }));
+        let original_id = original["id"].as_str().expect("original id").to_owned();
+        let original_time = original["timestamp"].clone();
+        manager.append_entry_raw(json!({
+            "type": "custom",
+            "customType": "marker",
+            "id": "aaaaaaaa",
+            "parentId": original_id,
+            "timestamp": "2025-12-31T23:59:00.000Z"
+        }));
+        let session_file = manager.session_file().expect("file backed").to_owned();
+        manager
+            .set_session_file(&session_file, None)
+            .expect("reload");
+        assert_eq!(
+            manager.last_entry_timestamp(),
+            Some(&json!("2025-12-31T23:59:00.000Z"))
+        );
+        manager
+            .create_branched_session(&original_id)
+            .expect("create branch");
+        assert_eq!(manager.last_entry_timestamp(), Some(&original_time));
+        assert!(manager.new_session(None).is_some());
+        assert_eq!(manager.last_entry_timestamp(), None);
     }
 
     #[test]
