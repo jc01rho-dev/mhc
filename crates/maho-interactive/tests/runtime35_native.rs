@@ -988,6 +988,89 @@ fn assistant_text_segments_remain_on_either_side_of_tool_card() {
     assert_eq!(lines.matches("after-tool").count(), 1);
 }
 
+/// senpi 1064: each `message_update` of a stream that grows between tool cards draws every text
+/// segment once, on its side of the cards.
+#[test]
+fn streamed_updates_draw_each_text_segment_once_on_its_side_of_the_tool_cards() {
+    use maho_agent::types::AgentEvent;
+    use maho_tui::tui::Component;
+    use serde_json::{Value, json};
+    fn append_to_last_text(content: &mut [Value], delta: &str) {
+        if let Some(Value::String(text)) =
+            content.last_mut().and_then(|block| block.get_mut("text"))
+        {
+            text.push_str(delta);
+        }
+    }
+    fn assistant(content: &[Value]) -> maho_agent::types::AgentMessage {
+        serde_json::from_value(json!({"role":"assistant", "content":content, "api":"faux", "provider":"faux", "model":"faux-1", "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"stop","timestamp":0})).expect("message")
+    }
+    let deltas: [fn(&mut Vec<Value>); 8] = [
+        |content| content.push(json!({"type": "text", "text": "ALPHA 한글"})),
+        |content| append_to_last_text(content, " \u{1F44D}\u{1F3FD}"),
+        |content| {
+            content.push(json!({"type": "toolCall", "id": "t1", "name": "custom", "arguments": {"marker": "TOOL-t1"}}))
+        },
+        |content| content.push(json!({"type": "text", "text": "BRAVO"})),
+        |content| append_to_last_text(content, " 漢字"),
+        |content| {
+            content.push(json!({"type": "toolCall", "id": "t2", "name": "custom", "arguments": {"marker": "TOOL-t2"}}))
+        },
+        |content| content.push(json!({"type": "text", "text": "CHARLIE"})),
+        |content| append_to_last_text(content, " \u{1F1F0}\u{1F1F7} end"),
+    ];
+    let (mut mode, _directory) = native_mode();
+    mode.handle_ui_request(
+        maho_interactive::interactive_extension_ui::UiRequest::SettingChanged(
+            "smoothStreaming".into(),
+            json!(false),
+        ),
+    );
+    let mut content: Vec<Value> = Vec::new();
+    mode.handle_event(&AgentEvent::MessageStart {
+        message: assistant(&content),
+        streaming: None,
+    });
+
+    for (update, delta) in deltas.iter().enumerate() {
+        delta(&mut content);
+        let message = assistant(&content);
+        let partial = message.as_assistant().expect("assistant").clone();
+        mode.handle_event(&AgentEvent::MessageUpdate {
+            message,
+            assistant_message_event: maho_ai::types::AssistantMessageEvent::TextDelta {
+                content_index: content.len() - 1,
+                delta: String::new(),
+                partial,
+            },
+        });
+
+        let lines = mode.render(80).join("\n");
+        let positions: Vec<usize> = content
+            .iter()
+            .map(|block| match block["text"].as_str() {
+                Some(text) => {
+                    let marker = text.split_once(' ').map_or(text, |(first, _)| first);
+                    assert_eq!(
+                        lines.matches(marker).count(),
+                        1,
+                        "update {update}: {marker} drawn once"
+                    );
+                    lines.find(marker).expect("text segment drawn")
+                }
+                None => {
+                    let marker = format!("TOOL-{}", block["id"].as_str().unwrap_or_default());
+                    lines.find(&marker).expect("tool card drawn")
+                }
+            })
+            .collect();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "update {update}: {positions:?}"
+        );
+    }
+}
+
 #[test]
 fn streamed_tool_arguments_finish_with_exact_parsed_arguments() {
     use maho_agent::types::AgentEvent;

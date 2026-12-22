@@ -52,6 +52,130 @@ fn repeated_render_inputs_with_new_usage_reuse_the_rendered_children() {
 }
 
 #[test]
+fn the_drawn_message_edited_and_updated_again_rebuilds_to_the_fresh_render() {
+    type Edit = (&'static str, Value, fn(&mut Value));
+    let cases: Vec<Edit> = vec![
+        (
+            "its text grown",
+            json!({"content": [{"type": "text", "text": "partial 한글"}], "stopReason": "pending"}),
+            |message| {
+                message["content"][0]["text"] = json!("partial 한글 \u{1F44D}\u{1F3FD} answer")
+            },
+        ),
+        (
+            "a block pushed",
+            json!({"content": [{"type": "text", "text": "partial"}], "stopReason": "pending"}),
+            |message| {
+                if let Some(content) = message["content"].as_array_mut() {
+                    content.push(json!({"type": "thinking", "thinking": "漢字 plan"}));
+                }
+            },
+        ),
+        (
+            "an error stop",
+            json!({"content": [{"type": "text", "text": "partial"}], "stopReason": "pending"}),
+            |message| {
+                message["stopReason"] = json!("error");
+                message["errorMessage"] = json!("network disconnected");
+            },
+        ),
+        (
+            "its text grown beside a tool call",
+            json!({"content": [
+                {"type": "text", "text": "reading"},
+                {"type": "toolCall", "id": "call-1", "name": "read", "arguments": {"path": "a.ts"}}
+            ], "stopReason": "pending"}),
+            |message| message["content"][0]["text"] = json!("reading the file"),
+        ),
+    ];
+    let theme = theme();
+    for (name, mut message, edit) in cases {
+        let mut incremental = component(message.clone(), false, &theme);
+        let before = incremental.render(80);
+
+        edit(&mut message);
+        incremental.update_content(&message, None);
+        let after = incremental.render(80);
+
+        assert_ne!(after, before, "{name}");
+        assert_eq!(
+            after,
+            component(message, false, &theme).render(80),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_message_edited_only_where_nothing_renders_keeps_the_built_render() {
+    let cases = [
+        (
+            "a text-only message",
+            json!([{"type": "text", "text": "partial"}]),
+        ),
+        (
+            "a message with a tool call",
+            json!([
+                {"type": "text", "text": "partial"},
+                {"type": "toolCall", "id": "call-1", "name": "read", "arguments": {"path": "a.ts"}}
+            ]),
+        ),
+    ];
+    let theme = theme();
+    for (name, content) in cases {
+        let mut message = json!({
+            "content": content,
+            "stopReason": "pending",
+            "timestamp": 0,
+            "usage": {"output": 0, "totalTokens": 0}
+        });
+        let mut component = component(message.clone(), false, &theme);
+        let before = component.render(80);
+        let children = component
+            .as_container()
+            .expect("container")
+            .children
+            .clone();
+
+        message["timestamp"] = json!(42);
+        message["responseId"] = json!("resp-2");
+        message["usage"] = json!({"output": 7, "totalTokens": 7});
+        component.update_content(&message, None);
+
+        let current = &component.as_container().expect("container").children;
+        assert_eq!(children.len(), current.len(), "{name}");
+        assert!(
+            children.iter().zip(current).all(|(a, b)| Rc::ptr_eq(a, b)),
+            "{name}"
+        );
+        assert_eq!(component.render(80), before, "{name}");
+    }
+}
+
+#[test]
+fn a_drawn_message_drawn_again_at_the_same_width_returns_its_lines_marked_once() {
+    let theme = theme();
+    let mut component = component(
+        json!({"content": [{"type": "text", "text": "answer"}], "stopReason": "stop"}),
+        false,
+        &theme,
+    );
+
+    let first = component.render(80);
+    let second = component.render(80);
+
+    assert_eq!(second, first);
+    assert_eq!(
+        second
+            .first()
+            .expect("a drawn line")
+            .split("\x1b]133;A\x07")
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn changed_deltas_match_a_fresh_component() {
     type Delta = (&'static str, Value, bool, fn(&mut Value));
     let cases: Vec<Delta> = vec![
