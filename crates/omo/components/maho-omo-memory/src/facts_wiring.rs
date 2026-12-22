@@ -838,6 +838,68 @@ mod tests {
         let resolved = resolve_boundary_to_canonical(&entries, &prov);
         assert_eq!(resolved, Some(("m2".to_string(), 2)));
     }
+    /// The fired (detached) native drain is stopped by the shutdown `cancel_active` between
+    /// batches, and the cancel resolves only after that drain has settled (#13319).
+    #[tokio::test]
+    async fn cancel_active_stops_a_fired_native_drain_between_batches() {
+        use crate::facts_runner::{FactsExtractorRunner, NativeFactsExtractorPort};
+        use crate::facts_runner_types::FactsLaunchResult;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let (mut wiring, _) = fixture(root.path(), true, Rc::new(Cell::new(4)));
+        let runner = Arc::new(FactsExtractorRunner::new(
+            memory_core::identity::resolve::MemoryIdentity {
+                id: "agent".into(),
+                safe_slug: "agent".into(),
+                paths: wiring.options.identity_paths.clone(),
+            },
+            Arc::new(|| 0),
+        ));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
+        let (started, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started = Arc::new(std::sync::Mutex::new(Some(started)));
+        let (seen, done) = (attempts.clone(), finished.clone());
+        wiring.options.extractor = Some(Box::new(NativeFactsExtractorPort {
+            runner,
+            attempt: Arc::new(move |_, signal| {
+                let call = seen.fetch_add(1, Ordering::SeqCst);
+                let started = started.clone();
+                let done = done.clone();
+                Box::pin(async move {
+                    let signal = signal.ok_or("the drain attempt carries no signal")?;
+                    if call == 0 {
+                        if let Some(started) = started.lock().unwrap().take() {
+                            started.send(()).unwrap();
+                        }
+                        // The first batch commits only after the cancel has landed.
+                        signal.aborted().await;
+                        done.store(true, Ordering::SeqCst);
+                    }
+                    Ok(FactsLaunchResult::Committed {
+                        run_id: format!("facts-{call}"),
+                        sha: "aaa".into(),
+                    })
+                })
+            }),
+            people: memory_core::facts::person_routing::FactsPeopleRouting {
+                enabled: true,
+                max_entries: 40,
+                max_entry_chars: 200,
+            },
+            warn: Arc::new(|error| panic!("{error}")),
+        }));
+        wiring.launch_extractor();
+        tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), wiring.cancel_active())
+            .await
+            .unwrap();
+        assert!(finished.load(Ordering::SeqCst));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
     #[tokio::test]
     async fn an_aborted_settle_is_not_marked_settled_or_launched() {
         let root = tempfile::tempdir().unwrap();

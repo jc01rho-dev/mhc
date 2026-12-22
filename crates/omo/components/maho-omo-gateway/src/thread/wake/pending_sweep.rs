@@ -62,7 +62,11 @@ pub fn run_pending_sweep(options: &PendingSweepOptions) -> Result<(), PendingSwe
                 continue;
             }
             let prefix = format!("device:{device}/");
-            for row in store.list(Some(session.durable_id.as_str()), None)? {
+            for row in store.list(
+                Some(session.durable_id.as_str()),
+                None,
+                Some(&[DeliveryState::Queued]),
+            )? {
                 if row.state == DeliveryState::Queued
                     && row
                         .ledger_id

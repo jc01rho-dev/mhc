@@ -14,6 +14,8 @@ maho-lsp = { path = "../maho-lsp" }
 maho-ext-api = { path = "../maho-ext-api" }
 # Steering channel and delegated-run inbox (task-control.md §1.1).
 maho-gateway = { path = "../maho-gateway" }
+# Model-configuration error classifier for the designated-chain walk (omo #11355).
+maho-ai = { path = "../maho-ai" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde_yaml.workspace = true

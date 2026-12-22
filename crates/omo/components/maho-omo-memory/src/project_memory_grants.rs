@@ -185,6 +185,41 @@ mod tests {
                 .join("x.md")
                 .join("..")
         ));
+        // omo a683abc783: a dot-dot in an existing prefix still allows a plain missing suffix.
+        assert!(is_granted_project_memory_read(
+            &own,
+            &foreign_repo
+                .join("reference")
+                .join("..")
+                .join("reference")
+                .join("new")
+                .join("note.md")
+        ));
+        revoke_project_memory_reads(&own);
+    }
+
+    // omo a38ccd62ad: a link out of a granted repo + unresolvable segment + `..` is not granted.
+    #[cfg(unix)]
+    #[test]
+    fn given_a_link_out_of_a_granted_repo_an_unresolvable_segment_and_dot_dot_when_read_then_not_granted()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let own = fixture_context(root.path(), "agent-own");
+        let foreign_repo = root.path().join("foreign").join("repo");
+        let outside = root.path().join("agents").join("third").join("subdir");
+        std::fs::create_dir_all(&foreign_repo).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, foreign_repo.join("link-to-other")).unwrap();
+        grant_project_memory_read(&own, &foreign_repo);
+
+        assert!(!is_granted_project_memory_read(
+            &own,
+            &foreign_repo
+                .join("link-to-other")
+                .join("missing")
+                .join("..")
+                .join("secret.md")
+        ));
         revoke_project_memory_reads(&own);
     }
 }

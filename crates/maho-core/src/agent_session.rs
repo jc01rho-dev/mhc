@@ -1787,6 +1787,7 @@ pub struct AgentSessionInner {
     last_usage_limit_refusal:
         Mutex<Option<crate::retry_fallback::usage_limit::AccountUsageLimitRefusal>>,
     retry_wait: Mutex<Option<crate::retry_wait::RetryWait>>,
+    provider_wait_timing: Mutex<crate::delivery_timing::ProviderWait>,
     lifecycle_goal: Mutex<Option<Value>>,
     lifecycle_turn_facts: Mutex<Option<Value>>,
     /// senpi `RunStopFacts` of the run whose agent_end was bound, and the run restored from disk, which keeps exactly
@@ -2432,6 +2433,9 @@ impl maho_ext_api::ModelRegistry for ExtensionModelRegistryView {
             self.accounts_changed(provider);
             Ok(())
         })
+    }
+    fn catalog_refresh_supported(&self) -> bool {
+        true
     }
     fn refresh<'a>(
         &'a self,
@@ -5905,6 +5909,7 @@ impl AgentSession {
                 last_provider_failure: Mutex::new(None),
                 last_usage_limit_refusal: Mutex::new(None),
                 retry_wait: Mutex::new(None),
+                provider_wait_timing: Default::default(),
                 lifecycle_goal: Mutex::new(None),
                 lifecycle_turn_facts: Mutex::new(None),
                 lifecycle_stop_facts: Mutex::new((None, restored_run_id)),
@@ -12326,6 +12331,9 @@ impl AgentSession {
             reason: compact_reason,
             request_id: Some(request_id.clone()),
         });
+        let _compact = crate::delivery_timing::begin_delivery_operation(
+            crate::delivery_timing::DeliveryOperation::Compact,
+        );
         let revision = self.message_revision();
         let request_id = self.state().compaction_lifecycle.begin(
             crate::compaction::lifecycle::BeginCompactionOperation {
@@ -25540,12 +25548,25 @@ impl AgentSession {
         user_abort_generation: u64,
         released: Option<ReleasedWakeAdmit>,
     ) -> Result<bool, String> {
+        use crate::delivery_timing::{
+            DeliveryGate, DeliveryPhase, begin_delivery_phase, delivery_gate,
+        };
         let (held_messages, held_ids) = Box::pin(self.take_held_input_messages()).await?;
         let _held_reservation = HeldInputReservation {
             session: self.clone(),
             ids: held_ids.clone(),
         };
-        let _admission = self.prompt_admission.lock().await;
+        // senpi deliveryIdOf: only validated session-control metadata proves delivery.
+        let delivery = message.role == "custom" && custom_delivery_id(&message).is_some();
+        let _admission = match self.prompt_admission.try_lock() {
+            Ok(admission) => admission,
+            Err(_) => {
+                let _settled = delivery
+                    .then(|| begin_delivery_phase(DeliveryPhase::ExistingWork))
+                    .flatten();
+                self.prompt_admission.lock().await
+            }
+        };
         let _work = self.work_barrier.begin();
         let app_message = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
             message.clone(),
@@ -25607,7 +25628,12 @@ impl AgentSession {
                     return Ok(false);
                 }
             }
-            self.revalidate_continuation_admission(false).await?;
+            delivery_gate(
+                delivery,
+                DeliveryGate::PrePrompt,
+                Box::pin(self.revalidate_continuation_admission(false)),
+            )
+            .await?;
             let prompt = match &message.content {
                 maho_agent::harness::messages::CustomMessageContent::Text(text) => text.clone(),
                 maho_agent::harness::messages::CustomMessageContent::Blocks(blocks) => blocks
@@ -25620,7 +25646,7 @@ impl AgentSession {
             };
             let base_system_prompt = self.state().base_system_prompt.clone();
             self.prompt_cache_prefix_builds.cancel_all();
-            let before = {
+            let before_agent_start = Box::pin(async {
                 let mut runner = self.extension_runner.lock().await.clone();
                 match runner.as_mut() {
                     Some(runner) => runner
@@ -25628,36 +25654,27 @@ impl AgentSession {
                             prompt,
                             images: None,
                             system_prompt: base_system_prompt,
-                            // senpi deliveryIdOf: only validated session-control metadata proves delivery.
-                            trigger: if message.role == "custom"
-                                && message.custom_type == "session_control_delivery"
-                                && message.details.as_ref().is_some_and(|details| {
-                                    details.get("delivery_id").is_some_and(Value::is_string)
-                                        && details.get("source").and_then(Value::as_str)
-                                            == Some("session_control")
-                                        && matches!(
-                                            details.get("deliverAs").and_then(Value::as_str),
-                                            Some("steer" | "followUp")
-                                        )
-                                }) {
-                                "delivery"
-                            } else {
-                                "extension"
-                            }
-                            .into(),
+                            trigger: if delivery { "delivery" } else { "extension" }.into(),
                             preview: false,
                             system_prompt_options: self.extension_system_prompt_options(),
                         })
                         .await
-                        .map_err(|error| error.to_string())?,
-                    None => None,
+                        .map_err(|error| error.to_string()),
+                    None => Ok(None),
                 }
-            };
+            });
+            let before =
+                delivery_gate(delivery, DeliveryGate::BeforeAgentStart, before_agent_start).await?;
             if user_abort_generation != self.user_abort_generation.load(Ordering::SeqCst) {
                 return Ok(false);
             }
             self.apply_before_agent_start_result(&mut messages, before, prompt_index)?;
-            self.enforce_final_provider_admission(&messages).await?;
+            delivery_gate(
+                delivery,
+                DeliveryGate::Final,
+                Box::pin(self.enforce_final_provider_admission(&messages)),
+            )
+            .await?;
             Ok::<bool, String>(
                 user_abort_generation == self.user_abort_generation.load(Ordering::SeqCst),
             )
@@ -25793,6 +25810,7 @@ impl AgentSession {
                 maho_ai::utils::diagnostics::now_ms(),
             );
         }
+        lock(&self.inner.provider_wait_timing).observe(&event);
         let carrier = match &event {
             AgentSessionEvent::Agent(event) => self.observe_recovery(event),
             _ => None,

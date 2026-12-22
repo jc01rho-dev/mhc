@@ -113,6 +113,11 @@ impl ThreadSdk {
         mode: Option<GatewayDeliveryMode>,
         idempotency_key: Option<&str>,
     ) -> BoxFuture<GatewayDeliveryResult> {
+        let bytes = text.len();
+        if bytes > super::contracts_create_params::THREAD_MESSAGE_MAX_BYTES {
+            let error = super::contracts_create_params::oversized_message_failure("message", bytes);
+            return Box::pin(async move { GatewayDeliveryResult::Error { error } });
+        }
         let provenance = sdk_provenance(
             &self.options.cwd,
             &self.options.env,
@@ -187,7 +192,7 @@ impl ThreadSdk {
     /// Without a thread surface (`control: None`) the change is this device's store's alone. The SDK acts for the
     /// account, not for a session, so it hands over from whoever this store records as the opener; a thread this
     /// store records no opener for gets `to` as its opener, exactly as a device answering `omo.thread.ledger`
-    /// does (`ledger_change.rs`, the `None` branch).
+    /// does (both apply the change as a replica through `hand_over_thread`).
     pub fn hand_over(
         &self,
         thread: &str,

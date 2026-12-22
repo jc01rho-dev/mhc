@@ -980,3 +980,135 @@ async fn overlapping_repeated_reads_never_settle_or_poison_unsettled() {
         "overlapping re-running reads must never call settle"
     );
 }
+
+#[derive(Clone, Default)]
+enum ScriptedReadState {
+    #[default]
+    ReplayOk,
+    ReplayLegacyRefusal,
+    InProgress,
+    Accepted,
+}
+
+struct ScriptedReadStore {
+    state: Mutex<ScriptedReadState>,
+    writes: Mutex<Vec<&'static str>>,
+}
+
+impl ScriptedReadStore {
+    fn new(initial: ScriptedReadState) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(initial),
+            writes: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl ToolReceiptStore for ScriptedReadStore {
+    fn receipt_now(&self) -> i64 {
+        1_800_000_000_000
+    }
+
+    fn begin(&self, _request: &ToolReceiptBeginRequest) -> Result<ToolReceiptBegin, StoreError> {
+        let state = self.state.lock().expect("state").clone();
+        Ok(match state {
+            ScriptedReadState::ReplayOk => ToolReceiptBegin::Replay {
+                result: json!({ "kind": "ok" }),
+            },
+            ScriptedReadState::ReplayLegacyRefusal => ToolReceiptBegin::Replay {
+                result: json!({
+                    "kind": "error",
+                    "error": {
+                        "code": "not_found",
+                        "message": "legacy pre-structured refusal",
+                        "next_action": "Call thread_list.",
+                    },
+                }),
+            },
+            ScriptedReadState::InProgress => ToolReceiptBegin::InProgress { recovery: None },
+            ScriptedReadState::Accepted => ToolReceiptBegin::Accepted,
+        })
+    }
+
+    fn settle(&self, _request: &ToolReceiptSettleRequest) -> Result<bool, StoreError> {
+        self.writes.lock().expect("writes").push("settle");
+        Ok(true)
+    }
+
+    fn release(&self, _scope: &ToolReceiptScope) -> Result<bool, StoreError> {
+        self.writes.lock().expect("writes").push("release");
+        Ok(false)
+    }
+}
+
+#[test]
+fn a_legacy_read_refusal_with_a_message_reruns_on_repeat() {
+    let scripted = ScriptedReadStore::new(ScriptedReadState::ReplayLegacyRefusal);
+    let receipts = ToolReceipts::new(scripted.clone() as Arc<dyn ToolReceiptStore>);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let args = json!({ "thread": "peer", "idempotency_key": "read-legacy-refusal" });
+    let answer = run_read(
+        &receipts,
+        &runs,
+        args,
+        json!({ "kind": "ok", "thread": "peer", "items": [42] }),
+    );
+    assert_eq!(answer["kind"], "ok", "{answer}");
+    assert_eq!(answer["items"], json!([42]));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert!(scripted.writes.lock().expect("writes").is_empty());
+}
+
+#[tokio::test]
+async fn completed_read_repeats_that_fail_or_cancel_never_touch_the_row_or_reserve_recovery() {
+    for operation in ["thread_list", "thread_read"] {
+        let scripted = ScriptedReadStore::new(ScriptedReadState::ReplayOk);
+        let receipts = ToolReceipts::new(scripted.clone() as Arc<dyn ToolReceiptStore>);
+        let args = json!({ "idempotency_key": "read" });
+
+        // Drop a re-running read mid-flight (cancelled) before it settles.
+        {
+            let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let cancelled = receipts.execute(operation, "c-cancel", CALLER, args.clone(), |_| {
+                Box::pin(async move {
+                    let _ = rx.await;
+                    json!({ "kind": "ok" })
+                })
+            });
+            tokio::pin!(cancelled);
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(std::future::Future::poll(cancelled.as_mut(), &mut cx).is_pending());
+        }
+
+        // A thrown transport failure on a re-running read must also neither settle nor release.
+        let failed = receipts
+            .execute(operation, "c-fail", CALLER, args.clone(), |_| {
+                Box::pin(async { transport_failure("device_unavailable:/secret", None) })
+            })
+            .await;
+        assert_eq!(failed["error"]["code"], "device_unavailable", "{failed}");
+        assert!(scripted.writes.lock().expect("writes").is_empty());
+
+        // Neither cancelled nor failed repeat may have leaked a recovery slot.
+        *scripted.state.lock().expect("state") = ScriptedReadState::InProgress;
+        let in_progress = receipts
+            .execute(operation, "c-next", CALLER, args.clone(), |_| {
+                Box::pin(async { panic!("must not resume") })
+            })
+            .await;
+        assert_eq!(
+            in_progress["error"]["code"], "idempotency_in_progress",
+            "{in_progress}"
+        );
+
+        *scripted.state.lock().expect("state") = ScriptedReadState::Accepted;
+        let settled = receipts
+            .execute(operation, "c-accepted", CALLER, args, |_| {
+                Box::pin(async { json!({ "kind": "ok", "threads": [] }) })
+            })
+            .await;
+        assert_eq!(settled["kind"], "ok", "{settled}");
+        assert_eq!(*scripted.writes.lock().expect("writes"), vec!["settle"]);
+    }
+}

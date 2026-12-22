@@ -488,7 +488,7 @@ impl SeatHarness {
     fn deliveries_to(&self, target: &str) -> Vec<(String, String)> {
         let mut rows = self
             .store
-            .list(Some(target), None)
+            .list(Some(target), None, None)
             .expect("list deliveries");
         rows.sort_by_key(|row| row.seq);
         rows.into_iter().map(|row| (row.sender, row.body)).collect()

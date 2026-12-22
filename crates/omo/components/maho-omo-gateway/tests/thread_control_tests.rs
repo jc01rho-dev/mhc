@@ -280,7 +280,7 @@ fn enqueue_promised_follow_up(
         "{enqueued:?}"
     );
     gw_store
-        .list(Some(target), None)
+        .list(Some(target), None, None)
         .expect("list")
         .iter()
         .find(|row| row.delivery_id == delivery_id)
@@ -1383,6 +1383,7 @@ fn sdk(
             caller_reply_targets: Arc::new(Vec::new),
             caller_reply_senders: Arc::new(Vec::new),
             installed_engine_version: None,
+            on_read_failure: None,
             on_unexpected: None,
         })
     });
@@ -1725,6 +1726,7 @@ fn the_sdks_port_receives_host_failures_through_hand_over_and_set_metadata() {
         caller_reply_targets: Arc::new(Vec::new),
         caller_reply_senders: Arc::new(Vec::new),
         installed_engine_version: None,
+        on_read_failure: None,
         on_unexpected: Some(Arc::new(move |error: &str| {
             control_sink.lock().expect("lock").push(error.to_owned());
             maho_omo_gateway::thread::errors::UnexpectedLogged::Nothing

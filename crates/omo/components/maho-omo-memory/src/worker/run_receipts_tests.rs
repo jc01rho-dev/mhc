@@ -139,6 +139,8 @@ fn given_a_merged_settlement_when_final_json_lands_then_one_merged_receipt_with_
             reason: None,
             detail: None,
             integration_sha: Some("abc123".into()),
+            dropped_count: None,
+            drop_reason: None,
             recovered_from_worktree: false,
         },
     )
@@ -181,6 +183,8 @@ fn given_no_change_and_failed_settlements_when_settled_then_no_changes_and_faile
             reason: None,
             detail: None,
             integration_sha: None,
+            dropped_count: None,
+            drop_reason: None,
             recovered_from_worktree: false,
         },
     )
@@ -195,6 +199,8 @@ fn given_no_change_and_failed_settlements_when_settled_then_no_changes_and_faile
             reason: Some("validation_failed".into()),
             detail: Some("secret token=abc123456 leaked".into()),
             integration_sha: None,
+            dropped_count: None,
+            drop_reason: None,
             recovered_from_worktree: false,
         },
     )
@@ -297,6 +303,8 @@ fn given_a_merged_run_whose_receipt_write_failed_when_reconciled_twice_then_exac
             reason: None,
             detail: None,
             integration_sha: Some("abc123".into()),
+            dropped_count: None,
+            drop_reason: None,
             recovered_from_worktree: false,
         },
     )
@@ -355,6 +363,8 @@ fn given_a_normally_receipted_run_when_reconciled_after_a_restart_then_no_second
             reason: None,
             detail: None,
             integration_sha: Some("abc123".into()),
+            dropped_count: None,
+            drop_reason: None,
             recovered_from_worktree: false,
         },
     )
@@ -531,4 +541,32 @@ fn given_quarantined_json_beside_an_unreadable_ledger_when_reconciled_then_one_q
         matches!(&list[0].input, MemoryReceiptInput::Run { generation, .. } if generation == "2026-08-11T09:58:00.000Z")
     );
     assert_eq!(list[0].input.reason(), Some("ledger_unreadable"));
+}
+
+// omo #16844 (`wiring-reflection-attempt.test.ts`): a legacy run id recurred, so an earlier failed
+// final without a generation sits beside a later, unfinished ledger.
+#[test]
+fn backfill_never_attributes_a_failed_final_without_a_generation_to_a_later_ledger() {
+    let root = tempfile::tempdir().unwrap();
+    let (identity, run_dir) = identity_with_run(root.path(), "run-1", true);
+    write_run_json_atomic(
+        &run_dir.join("final.json"),
+        &serde_json::json!({
+            "version": 1,
+            "runId": "run-1",
+            "outcome": "failed",
+            "finishedAt": "2026-08-10T10:00:00.000Z",
+        }),
+        0o600,
+    )
+    .unwrap();
+
+    crate::worker::run_receipt_backfill::backfill_run_receipt_sync(
+        &identity.paths.runtime,
+        &run_dir,
+        None,
+        None,
+    );
+
+    assert!(read_receipts(&identity.paths.runtime).is_empty());
 }

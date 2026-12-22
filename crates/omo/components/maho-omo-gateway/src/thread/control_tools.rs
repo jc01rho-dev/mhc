@@ -30,7 +30,8 @@ use super::devices_tool::omo_devices;
 use super::errors::{ThrownWording, UnexpectedPort, thread_tool_failure, thrown_failure};
 use super::harnesses::harnesses_result;
 use super::read_ops::{
-    ScannedSessions, list_threads, read_thread, scan_listed_sessions, with_backlog,
+    ReadThreadOptions, ScannedSessions, list_threads, read_thread_with, scan_listed_sessions,
+    with_backlog,
 };
 use super::reader::THREAD_READ_MAX_BYTES;
 use super::remote::cross_device::list_across;
@@ -227,6 +228,7 @@ fn list_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value> 
             &scanned,
             all_scope,
             states.as_deref(),
+            call.sessions_directory.as_deref(),
         );
         // This device's rows only: another device's listing names no installed version here (#15901).
         let listed = ThreadListOk {
@@ -277,6 +279,18 @@ fn read_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value> 
                 }
             },
         };
+        let limit = match args.get("limit") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_u64() {
+                Some(count) if count >= 1 => Some(usize::try_from(count).unwrap_or(usize::MAX)),
+                _ => return invalid("limit must be a whole number of at least 1."),
+            },
+        };
+        let from_start = match args.get("from_start") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return invalid("from_start must be a boolean."),
+        };
         match args.get("delivery_id") {
             None | Some(Value::Null) => {}
             Some(Value::String(id))
@@ -301,13 +315,18 @@ fn read_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value> 
         };
         let answer = finish_in(
             &options,
-            read_thread(
+            read_thread_with(
                 &call,
                 options.store.as_ref(),
                 thread,
                 flag(&args, "all_scope").unwrap_or(false),
-                max_bytes,
-                text(&args, "cursor"),
+                ReadThreadOptions {
+                    max_bytes,
+                    cursor: text(&args, "cursor"),
+                    limit,
+                    from_start,
+                    on_read_failure: options.on_read_failure.as_deref(),
+                },
             )
             .await,
         );
@@ -702,6 +721,8 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
                     "delivery_id": { "type": "string", "minLength": 1, "maxLength": DELIVERY_ID_MAX_CHARS, "description": "Query only the outcome of your original delivery to this exact thread ID. Reads no conversation, sends no message and wakes no session; after evidence expires answers outcome_unavailable." },
                     "cursor": { "type": "string", "description": "Opaque cursor from an earlier thread_read (tool.thread_read() in an eval cell) to page the older messages of a truncated read; a transcript that moved past it returns cursor_stale." },
                     "max_bytes": { "type": "integer", "minimum": 1, "maximum": THREAD_READ_MAX_BYTES, "description": "Byte budget for the returned transcript slice, default 131072 and capped at 1048576; a longer transcript returns truncated with next_cursor." },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of newest entries to read from the tail (default 60, capped at 200)." },
+                    "from_start": { "type": "boolean", "description": "Read forward from the earliest entry instead of the newest tail; follow next_cursor after the first read." },
                     "all_scope": { "type": "boolean", "description": ALL_SCOPE },
                     "idempotency_key": { "type": "string", "description": IDEMPOTENCY_KEY },
                 }),

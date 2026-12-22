@@ -523,6 +523,7 @@ mod tests {
                     },
                 )
             }),
+            catalog: None,
             env: Default::default(),
             config_sources: vec![],
             launch: crate::worker::model_preflight::Launcher {

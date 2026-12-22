@@ -30,6 +30,7 @@ uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 maho-ext-host = { path = "../../../maho-ext-host" }
+maho-omo-sdk-contract = { path = "../../omo-sdk-contract" }
 maho-test-support = { path = "../../../maho-test-support", features = ["sdk"] }
 tempfile = "=3.27.0"
 

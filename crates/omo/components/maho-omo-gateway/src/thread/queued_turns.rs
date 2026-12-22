@@ -40,7 +40,11 @@ pub fn with_queued_turns(store: &dyn GatewayStoreApi, read: Value) -> Value {
     else {
         return read;
     };
-    match store.list(Some(&thread), None) {
+    match store.list(
+        Some(&thread),
+        None,
+        Some(&[DeliveryState::Queued, DeliveryState::Admitting]),
+    ) {
         Ok(rows) => {
             let queued = queued_turns_of(&rows);
             if queued.is_empty() {

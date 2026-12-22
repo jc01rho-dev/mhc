@@ -8,6 +8,7 @@
 //! The one port of the file: the scheduler both the terminal endpoint and the host's `HostSessionControl` run, the
 //! inbox watch (`watchInbox`) and the SIGCONT edge (`onProcessContinue`).
 use futures::future::BoxFuture;
+use maho_core::delivery_timing::{DeliveryPhase, DeliveryTimer, begin_delivery_phase};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -38,6 +39,8 @@ pub type WakeError = Arc<dyn Fn(String) + Send + Sync>;
 
 #[derive(Default)]
 struct WakeBatch {
+    /// The wait of the batch's emitted edge for its pass (senpi#8704).
+    reconcile_wait: Option<DeliveryTimer>,
     reasons: BTreeSet<&'static str>,
     delivery_ids: Vec<String>,
     waiters: Vec<oneshot::Sender<DrainResult>>,
@@ -108,7 +111,10 @@ impl WakeScheduler {
             }
             let batch = state.next.get_or_insert_with(WakeBatch::default);
             if let Some(reason) = REASON_PRIORITY.into_iter().find(|known| *known == reason) {
-                batch.reasons.insert(reason);
+                let first = batch.reasons.insert(reason);
+                if first && reason == "emitted" {
+                    batch.reconcile_wait = begin_delivery_phase(DeliveryPhase::ReconcileWait);
+                }
             }
             for id in delivery_ids {
                 if !batch.delivery_ids.contains(id) {
@@ -138,7 +144,7 @@ impl WakeScheduler {
 
     async fn run(self) {
         loop {
-            let batch = {
+            let mut batch = {
                 let mut state = lock(&self.state);
                 match state.next.take().filter(|_| !state.disposed) {
                     Some(batch) => batch,
@@ -148,6 +154,11 @@ impl WakeScheduler {
                     }
                 }
             };
+            // An emitted edge can be coalesced under another wake's higher priority.
+            let waited = batch.reconcile_wait.take().is_some();
+            let reconcile_pass = waited
+                .then(|| begin_delivery_phase(DeliveryPhase::ReconcilePass))
+                .flatten();
             let result = match (self.pass)(wake_event(&batch)).await {
                 Ok(result) => result,
                 Err(error) => {
@@ -155,6 +166,7 @@ impl WakeScheduler {
                     empty_result()
                 }
             };
+            drop(reconcile_pass);
             for waiter in batch.waiters {
                 let _ = waiter.send(result.clone());
             }
@@ -414,6 +426,87 @@ mod tests {
         assert_eq!(events[1]["reason"], "idle");
         assert_eq!(events[1]["reasons"], json!(["idle", "command"]));
         assert_eq!(events[1]["delivery_ids"], json!(["d1"]));
+    }
+
+    const TIMING_SCENARIO: &str = "MAHO_TEST_WAKE_TIMING_SCENARIO";
+
+    /// The busy drain, then an emitted edge an `idle` wake outranks; ends once the parent closes stdin.
+    async fn emitted_edge_behind_a_busy_drain() {
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let released = Arc::new(Mutex::new(Some(released)));
+        let scheduler = WakeScheduler::new(
+            Arc::new(move |_event: Value| {
+                let gate = lock(&released).take();
+                Box::pin(async move {
+                    if let Some(gate) = gate {
+                        gate.await.expect("the busy drain is released");
+                    }
+                    Ok(empty_result())
+                })
+            }),
+            Arc::new(|error| assert_eq!(error, "", "the drain never fails")),
+        );
+        let busy = scheduler.request("inbox", &[]);
+        tokio::task::yield_now().await;
+        let emitted = scheduler.request("emitted", &["private-id".into()]);
+        let idle = scheduler.request("idle", &[]);
+        release.send(()).expect("the busy drain runs");
+        futures::future::join3(busy, emitted, idle).await;
+        std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).expect("parent closes stdin");
+    }
+
+    /// senpi issue-8704-delivery-timing.test.ts "measures an emitted edge behind a busy drain even when a higher
+    /// priority wake coalesces". The records go to the process stderr, so the drain runs in a child of this binary.
+    #[tokio::test]
+    async fn an_emitted_edge_is_timed_behind_a_busy_drain_when_a_higher_wake_coalesces() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        if std::env::var_os(TIMING_SCENARIO).is_some() {
+            return emitted_edge_behind_a_busy_drain().await;
+        }
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "session_control_wake::tests::an_emitted_edge_is_timed_behind_a_busy_drain_when_a_higher_wake_coalesces",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(TIMING_SCENARIO, "1")
+            .env("SENPI_DELIVERY_TIMING", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+        let mut output = Vec::new();
+        let status = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while let Some(line) = stderr.next_line().await.unwrap() {
+                if line.contains("reconcile_pass finish") {
+                    drop(stdin.take());
+                }
+                output.push(line);
+            }
+            child.wait().await.unwrap()
+        })
+        .await
+        .expect("the timed drain ends");
+        assert!(status.success(), "{output:#?}");
+        let waits = output
+            .iter()
+            .filter_map(|line| line.strip_prefix("senpi delivery-timing "))
+            .map(|record| record.split(' ').take(2).collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            waits,
+            [
+                "reconcile_wait start",
+                "reconcile_wait finish",
+                "reconcile_pass start",
+                "reconcile_pass finish",
+            ]
+        );
     }
 
     #[tokio::test]

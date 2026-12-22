@@ -107,6 +107,7 @@ mod tests {
                 transcript: root.join("transcript"),
                 persona: root.join("persona"),
                 prompt: root.join("prompt"),
+                commit_message: root.join("commit-message.txt"),
                 skills_usage: None,
                 memory_usage: None,
                 dream_state: None,

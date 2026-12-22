@@ -121,15 +121,19 @@ pub fn consume_pending_reflection_completions(
         .filter(|record| parsed_time(&record.finished_at).is_some_and(|time| time < cutoff))
         .collect();
     let mut consumed = Vec::new();
-    for record in fresh.iter().take(5) {
-        consumed.push(deliver_reflection_completion(
-            dir, record, live, false, now_ms,
-        )?);
+    let mut collapsed = Vec::new();
+    for (index, record) in fresh.iter().enumerate() {
+        if index < 5 || record.dropped_count.unwrap_or(0) > 0 {
+            consumed.push(deliver_reflection_completion(
+                dir, record, live, false, now_ms,
+            )?);
+        } else {
+            collapsed.push(*record);
+        }
     }
-    let collapsed = fresh.get(5..).unwrap_or_default();
     if !collapsed.is_empty() {
         let mut fingerprints = BTreeMap::new();
-        for record in collapsed {
+        for record in &collapsed {
             let detail = String::from_utf16_lossy(
                 &record
                     .detail
@@ -176,7 +180,7 @@ pub fn consume_pending_reflection_completions(
             REFLECTION_SUMMARY_ENTRY_TYPE,
             serde_json::to_value(summary).map_err(ArtifactError::Json)?,
         );
-        for record in collapsed {
+        for record in &collapsed {
             consumed.push(mark_delivered(dir, record, live.session_id(), now_ms)?);
         }
     }
@@ -423,5 +427,102 @@ mod tests {
         assert_eq!(live.entries.len(), 6);
         assert_eq!(live.entries.last().unwrap().1["count"], 1);
         assert_eq!(live.notifications, 1);
+    }
+    #[test]
+    fn renders_one_redacted_notice_for_offline_drop_beyond_drain_limit_and_none_for_empty_runs() {
+        use super::super::completion_renderers::render_reflection_completion_spec;
+        use super::super::entry_renderers::{EntryRenderTheme, NoticeComponent};
+        struct PlainTheme;
+        impl EntryRenderTheme for PlainTheme {
+            fn fg(&self, _: &str, text: &str) -> String {
+                text.into()
+            }
+            fn italic(&self, text: &str) -> String {
+                text.into()
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut dropped = record("older-dropped", "agent-test", "2026-08-16T11:58:00.000Z");
+        dropped.outcome = "no_changes".into();
+        dropped.dropped_count = Some(2);
+        dropped.drop_reason = Some("frontmatter".into());
+        dropped.detail = Some("error: raw provider/model text; private-path.md".into());
+        write_completion_record(root.path(), &dropped).unwrap();
+        for index in 1..=6 {
+            let mut empty = record(
+                &format!("empty-{index}"),
+                "agent-test",
+                "2026-08-16T11:59:00.000Z",
+            );
+            empty.outcome = "no_changes".into();
+            write_completion_record(root.path(), &empty).unwrap();
+        }
+        let mut live = Live::default();
+        let now = parsed_time("2026-08-16T12:00:00.000Z").unwrap();
+        consume_pending_reflection_completions(root.path(), "agent-test", &mut live, now).unwrap();
+        consume_pending_reflection_completions(root.path(), "agent-test", &mut live, now).unwrap();
+        let theme: std::sync::Arc<dyn EntryRenderTheme> = std::sync::Arc::new(PlainTheme);
+        let notices: Vec<String> = live
+            .entries
+            .iter()
+            .filter(|(kind, _)| kind == REFLECTION_COMPLETION_ENTRY_TYPE)
+            .filter_map(|(_, data)| {
+                let parsed: ReflectionCompletionRecord =
+                    serde_json::from_value(data.clone()).ok()?;
+                let spec = render_reflection_completion_spec(&parsed)?;
+                let mut component = NoticeComponent {
+                    spec,
+                    expanded: true,
+                    theme: theme.clone(),
+                };
+                Some(maho_ext_api::Component::render(&mut component, 120).join("\n"))
+            })
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("Reflection dropped 2 memory entries"));
+        assert!(notices[0].contains("invalid frontmatter"));
+        assert!(!notices[0].contains("raw provider"));
+        assert!(!notices[0].contains("private-path"));
+    }
+
+    #[test]
+    fn non_merged_failure_outcomes_still_render_with_and_without_dropped_count() {
+        use super::super::completion_renderers::render_reflection_completion_spec;
+
+        for outcome in ["failed", "timed_out", "merge_conflict"] {
+            let mut plain = record("run-plain", "agent-test", "2026-08-16T12:00:00.000Z");
+            plain.outcome = outcome.into();
+            let spec = render_reflection_completion_spec(&plain)
+                .unwrap_or_else(|| panic!("outcome {outcome} must render a notice"));
+            assert!(
+                !spec.title.starts_with("Reflection dropped"),
+                "{outcome}: {}",
+                spec.title
+            );
+            assert!(spec.extra.is_empty(), "{outcome}: {:?}", spec.extra);
+
+            let mut with_drop = record("run-drop", "agent-test", "2026-08-16T12:00:00.000Z");
+            with_drop.outcome = outcome.into();
+            with_drop.dropped_count = Some(2);
+            with_drop.drop_reason = Some("frontmatter".into());
+            let spec = render_reflection_completion_spec(&with_drop)
+                .unwrap_or_else(|| panic!("outcome {outcome} with drop must render a notice"));
+            assert!(
+                !spec.title.starts_with("Reflection dropped"),
+                "{outcome}: {}",
+                spec.title
+            );
+            assert!(
+                spec.extra
+                    .iter()
+                    .any(|line| line.text.contains("Reflection dropped 2 memory entries")),
+                "{outcome}: {:?}",
+                spec.extra
+            );
+        }
+
+        let mut empty = record("run-empty", "agent-test", "2026-08-16T12:00:00.000Z");
+        empty.outcome = "no_changes".into();
+        assert!(render_reflection_completion_spec(&empty).is_none());
     }
 }

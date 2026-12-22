@@ -1,6 +1,7 @@
 //! In-process child sessions driven through the host session seam.
 
 pub mod child_handle;
+pub mod child_loader;
 pub mod child_options;
 pub mod curated_readonly_bash;
 pub mod native_run_pause;

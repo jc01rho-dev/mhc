@@ -2204,6 +2204,38 @@ fn allowed_providers_malformed_or_empty_allows_nothing_and_reports_the_path() {
     }));
 }
 
+#[test]
+fn allowed_providers_stays_unset_when_absent_and_applies_project_only_and_profile_narrowing() {
+    let (_root, home, cwd) = exclude_models_fixture(r#"{}"#, r#"{}"#);
+    let unset = load_senpi(&home, &cwd, None);
+    assert_eq!(unset.diagnostics, vec![]);
+    assert_eq!(allowed_providers_of(&unset.config), None);
+
+    let (_root, home, cwd) = exclude_models_fixture(
+        r#"{}"#,
+        r#"{ "task": { "allowedProviders": ["anthropic"] } }"#,
+    );
+    let project_only = load_senpi(&home, &cwd, None);
+    assert_eq!(
+        allowed_providers_of(&project_only.config),
+        Some(vec!["anthropic".to_string()])
+    );
+
+    let (_root, home, cwd) = exclude_models_fixture(
+        r#"{
+            "task": { "allowedProviders": ["opencodex", "anthropic"] },
+            "profiles": { "work": { "task": { "allowedProviders": ["opencodex", "anthropic", "openai"] } } }
+        }"#,
+        r#"{ "task": { "allowedProviders": ["opencodex", "opengateway"] } }"#,
+    );
+    let narrowed = load_senpi(&home, &cwd, Some("work"));
+    assert_eq!(narrowed.diagnostics, vec![]);
+    assert_eq!(
+        allowed_providers_of(&narrowed.config),
+        Some(vec!["opencodex".to_string()])
+    );
+}
+
 /// Fixture keys for the retired sections; the digest test pins them to the loader's constants.
 const RETIRED_SECTIONS: [&str; 2] = ["dori", "gateway"];
 
