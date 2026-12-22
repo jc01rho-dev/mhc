@@ -3,7 +3,14 @@
 //! growing last block's finished rows must never change a rendered line, and the setext-heading
 //! prefilter must lex every source exactly as the unfiltered lexer does.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+fn cache_test_guard() -> MutexGuard<'static, ()> {
+    CACHE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 use maho_tui::components::markdown::{
     DefaultTextStyle, Markdown, MarkdownOptions, MarkdownTheme, ThemeFn, clear_render_cache,
@@ -43,6 +50,7 @@ fn default_theme() -> MarkdownTheme {
 
 fn highlighted_theme() -> MarkdownTheme {
     MarkdownTheme {
+        id: 9_101,
         highlight_code: Some(Arc::new(|code: &str, lang: Option<&str>| {
             code.split('\n')
                 .map(|line| format!("\u{1b}[35m{}: {line}\u{1b}[39m", lang.unwrap_or("-")))
@@ -243,8 +251,7 @@ fn fresh_lines(text: &str, width: usize, setup: &Setup) -> Vec<String> {
 /// The UTF-8 byte offsets of every code-point prefix end of `text`, from the first character.
 fn code_point_ends(text: &str) -> Vec<usize> {
     text.char_indices()
-        .map(|(index, _)| index)
-        .skip(1)
+        .map(|(index, character)| index + character.len_utf8())
         .collect()
 }
 
@@ -315,6 +322,7 @@ fn with_hyperlinks<R>(f: impl FnOnce() -> R) -> R {
 
 #[test]
 fn streams_every_prefix_of_mixed_blocks_exactly_as_fresh_renders() {
+    let _guard = cache_test_guard();
     for width in [20, 80, 120] {
         assert_stream_renders_fresh(MIXED_BLOCKS, width, &plain(), false);
     }
@@ -322,6 +330,7 @@ fn streams_every_prefix_of_mixed_blocks_exactly_as_fresh_renders() {
 
 #[test]
 fn streams_link_references_and_state_setting_inline_tags_exactly_as_fresh_renders() {
+    let _guard = cache_test_guard();
     for width in [20, 80, 120] {
         assert_stream_renders_fresh(REFERENCE_BLOCKS, width, &plain(), false);
         assert_stream_renders_fresh(INLINE_TAG_BLOCKS, width, &plain(), false);
@@ -330,6 +339,7 @@ fn streams_link_references_and_state_setting_inline_tags_exactly_as_fresh_render
 
 #[test]
 fn renders_highlighted_stream_states_and_their_settled_message_exactly_as_fresh_renders() {
+    let _guard = cache_test_guard();
     for width in [20, 80, 120] {
         // The definition turns the block cache off, so closed fences are reused through the
         // highlight cache alone.
@@ -350,6 +360,7 @@ fn renders_highlighted_stream_states_and_their_settled_message_exactly_as_fresh_
 #[test]
 fn streams_a_growing_paragraph_list_and_fence_on_a_background_and_with_hyperlinks_exactly_as_fresh_renders()
  {
+    let _guard = cache_test_guard();
     let long = long_paragraph();
     for width in [20, 80, 120] {
         assert_stream_renders_fresh(&long, width, &plain(), true);
@@ -363,6 +374,7 @@ fn streams_a_growing_paragraph_list_and_fence_on_a_background_and_with_hyperlink
 #[test]
 fn reuses_the_growing_blocks_finished_lines_only_under_the_width_background_and_theme_they_were_finished_with()
  {
+    let _guard = cache_test_guard();
     let long = long_paragraph();
     let mut fence_lines = vec!["```ts".to_string()];
     for n in 0..12 {
@@ -402,6 +414,8 @@ fn reuses_the_growing_blocks_finished_lines_only_under_the_width_background_and_
                 *color
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = background;
+                // The Rust style is owned; captured theme changes require invalidation.
+                streamed.invalidate();
             }
             if index % 11 == 5 {
                 // A theme switch keeps the background function and changes what it draws.
@@ -431,6 +445,7 @@ fn reuses_the_growing_blocks_finished_lines_only_under_the_width_background_and_
 #[test]
 fn keeps_stream_states_out_of_the_whole_message_and_growing_fence_caches_and_stores_the_settled_message()
  {
+    let _guard = cache_test_guard();
     let entries = || -> Vec<usize> {
         let rows = maho_tui::bounded_cache::bounded_cache_totals();
         [
@@ -476,6 +491,7 @@ fn keeps_stream_states_out_of_the_whole_message_and_growing_fence_caches_and_sto
 #[test]
 fn renders_a_block_cached_before_another_block_type_definition_or_inline_tag_exactly_as_fresh_renders()
  {
+    let _guard = cache_test_guard();
     let mut documents: Vec<String> = Vec::new();
     for first in BLOCK_KINDS {
         for second in BLOCK_KINDS {
@@ -499,6 +515,7 @@ fn renders_a_block_cached_before_another_block_type_definition_or_inline_tag_exa
 
 #[test]
 fn keys_cached_blocks_by_every_parameter_their_lines_depend_on() {
+    let _guard = cache_test_guard();
     let document = [
         "# Heading with a [link](https://example.com)",
         "3) ordered from three, \\*escaped\\* and $x^2$",
@@ -545,6 +562,7 @@ fn keys_cached_blocks_by_every_parameter_their_lines_depend_on() {
             80,
             Setup {
                 theme: MarkdownTheme {
+                    id: 9_102,
                     heading: wrap("31", "39"),
                     ..base.clone()
                 },
@@ -781,6 +799,7 @@ fn lexes_every_prefix_of_underline_first_sources_exactly_as_the_unfiltered_lexer
 /// component with every cache cleared.
 #[test]
 fn reuses_the_growing_blocks_finished_lines_across_width_and_background_changes() {
+    let _guard = cache_test_guard();
     let long = long_paragraph();
     let mut fence_lines = vec!["```ts".to_string()];
     for n in 0..12 {
@@ -820,6 +839,8 @@ fn reuses_the_growing_blocks_finished_lines_across_width_and_background_changes(
                 *color
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = background;
+                // The Rust style is owned; captured theme changes require invalidation.
+                streamed.invalidate();
             }
             if index % 11 == 5 {
                 // A theme switch keeps the background function and changes what it draws.

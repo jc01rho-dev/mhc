@@ -1010,13 +1010,16 @@ pub(crate) fn split_lines_with_ansi(text: &str) -> Vec<String> {
         return lines;
     }
     let mut tracker = AnsiCodeTracker::default();
-    for index in 0..lines.len() {
-        if index > 0 {
-            let line = format!("{}{}", tracker.get_active_codes(), lines[index]);
-            lines[index] = line;
+    for (index, line) in lines.iter_mut().enumerate() {
+        let prefix = if index == 0 {
+            String::new()
+        } else {
+            tracker.get_active_codes()
+        };
+        update_tracker_from_text(line, &mut tracker);
+        if !prefix.is_empty() {
+            line.insert_str(0, &prefix);
         }
-        let line = lines[index].clone();
-        update_tracker_from_text(&line, &mut tracker);
     }
     lines
 }

@@ -196,8 +196,8 @@ fn holds_lexer_state_tag(token: &Token) -> bool {
 }
 
 /// Whether any block holds a link definition (`Def`) token, which the lexer emits only for a
-/// label it added to its link table. senpi `blockKeyPrefix` reads that table; the fork's lexer
-/// keeps it private to `Lexer`, so the token stands in for it.
+/// label it added to its link table. The fork returns tokens without that table. The source
+/// prefilter in `block_key_prefix` also covers definitions merged into preceding paragraphs.
 fn holds_link_definition(tokens: &[Token]) -> bool {
     tokens.iter().any(|token| match token {
         Token::Def { .. } => true,
@@ -214,7 +214,7 @@ fn holds_link_definition(tokens: &[Token]) -> bool {
 /// link reference (definitions resolve in every block, and a block holds a definition only when no
 /// earlier block defined its label) or an inline tag left Marked's lexer state on.
 fn block_key_prefix(text: &str, tokens: &[Token], parameters: &str) -> Option<String> {
-    if holds_link_definition(tokens) {
+    if text.contains("]:") || holds_link_definition(tokens) {
         return None;
     }
     if LEXER_STATE_TAG.is_match(text) && tokens.iter().any(holds_lexer_state_tag) {
@@ -441,6 +441,14 @@ struct FinishedRows {
     lines: HashMap<String, Vec<String>>,
 }
 
+struct BlockRenderContext<'a> {
+    width: usize,
+    content_width: usize,
+    margin: String,
+    background: Option<ThemeFn>,
+    growing_code: Option<&'a Token>,
+}
+
 pub struct Markdown {
     text: String,
     padding_x: usize,
@@ -597,8 +605,6 @@ impl Markdown {
             .then(|| trailing_code_block(&tokens))
             .flatten();
 
-        let left_margin = " ".repeat(self.padding_x);
-        let right_margin = " ".repeat(self.padding_x);
         let bg_fn = self
             .default_text_style
             .as_ref()
@@ -629,10 +635,16 @@ impl Markdown {
             self.style_id().to_string(),
             images_key.to_string(),
             u8::from(capabilities.hyperlinks).to_string(),
-            growing_code.map(Token::type_name).unwrap_or("").to_string(),
         ]
         .join("\u{0}");
         let key_prefix = block_key_prefix(&normalized_text, &tokens, &parameters);
+        let block_context = BlockRenderContext {
+            width,
+            content_width,
+            margin: " ".repeat(self.padding_x),
+            background: bg_fn.clone(),
+            growing_code,
+        };
 
         // Every input of the last block's finished lines besides each line itself. A themed
         // background function is folded in by `style_id`, which a background change replaces.
@@ -645,11 +657,6 @@ impl Markdown {
             self.style_id(),
             bg_fn.is_some()
         );
-        let previous_rows = match self.finished_rows.take() {
-            Some(rows) if rows.key == rows_key => Some(rows.lines),
-            _ => None,
-        };
-        let mut finished: HashMap<String, Vec<String>> = HashMap::new();
 
         // The block a stream still grows: the last one. It is the only block rendered with the
         // finished-row reuse and the only one never stored in the block cache, which would hold a
@@ -662,14 +669,8 @@ impl Markdown {
                 content_lines.extend(self.render_block(
                     token,
                     next_type,
-                    growing_code,
-                    content_width,
-                    width,
-                    &left_margin,
-                    &right_margin,
-                    bg_fn.as_deref(),
-                    Some(&mut finished),
-                    previous_rows.as_ref(),
+                    &block_context,
+                    Some(&rows_key),
                 ));
                 continue;
             }
@@ -694,24 +695,13 @@ impl Markdown {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(key)
-                    .map(|entry| entry.value.to_vec());
+                    .map(|entry| entry.to_vec());
             }
             if let Some(lines) = cached {
                 content_lines.extend(lines);
                 continue;
             }
-            let lines = self.render_block(
-                token,
-                next_type,
-                growing_code,
-                content_width,
-                width,
-                &left_margin,
-                &right_margin,
-                bg_fn.as_deref(),
-                None,
-                None,
-            );
+            let lines = self.render_block(token, next_type, &block_context, None);
             if let Some(key) = block_key {
                 BLOCK_RENDER_CACHE
                     .lock()
@@ -719,12 +709,6 @@ impl Markdown {
                     .set(key, Arc::new(lines.clone()));
             }
             content_lines.extend(lines);
-        }
-        if !finished.is_empty() {
-            self.finished_rows = Some(FinishedRows {
-                key: rows_key,
-                lines: finished,
-            });
         }
 
         let empty_line = " ".repeat(width);
@@ -767,46 +751,58 @@ impl Markdown {
         }
     }
 
-    /// The finished lines of one block: its rendered tokens, wrapped to `content_width` and given
-    /// the margins, background and padding. With `finished`, the last block of the message, each
-    /// line the wrap takes on its own is finished once: a line the previous render finished under
-    /// the same key (`previous_rows`) is reused, and this render's lines are kept for the next one.
+    /// Render, wrap and pad one block. Only the last block retains finished rows for the next delta.
     fn render_block(
         &mut self,
         token: &Token,
         next_type: Option<&str>,
-        growing_code: Option<&Token>,
-        content_width: usize,
-        width: usize,
-        left_margin: &str,
-        right_margin: &str,
-        bg_fn: Option<&dyn Fn(&str) -> String>,
-        mut finished: Option<&mut HashMap<String, Vec<String>>>,
-        previous_rows: Option<&HashMap<String, Vec<String>>>,
+        context: &BlockRenderContext<'_>,
+        rows_key: Option<&str>,
     ) -> Vec<String> {
-        let rendered_lines = self.render_token(token, content_width, next_type, None, growing_code);
+        let content_width = context.content_width;
+        let rendered_lines =
+            self.render_token(token, content_width, next_type, None, context.growing_code);
+        let finish = |line: &str| {
+            Self::finish_line(
+                line,
+                context.width,
+                &context.margin,
+                &context.margin,
+                context
+                    .background
+                    .as_ref()
+                    .map(|f| &**f as &dyn Fn(&str) -> String),
+            )
+        };
         let mut content_lines: Vec<String> = Vec::new();
 
-        if let Some(finished_rows) = finished.as_deref_mut() {
+        if let Some(key) = rows_key {
+            let previous_rows = self.finished_rows.take().filter(|rows| rows.key == key);
+            let mut finished_rows = HashMap::new();
             for row in &rendered_lines {
                 if is_image_line(row) {
                     content_lines.push(row.clone());
                     continue;
                 }
                 for line in split_lines_with_ansi(row) {
-                    let finished = match previous_rows.and_then(|rows| rows.get(&line)) {
+                    let finished = match previous_rows
+                        .as_ref()
+                        .and_then(|rows| rows.lines.get(&line))
+                    {
                         Some(finished) => finished.clone(),
                         None => wrap_text_with_ansi(&line, content_width)
                             .iter()
-                            .map(|wrapped| {
-                                Self::finish_line(wrapped, width, left_margin, right_margin, bg_fn)
-                            })
+                            .map(|wrapped| finish(wrapped))
                             .collect(),
                     };
                     finished_rows.insert(line, finished.clone());
                     content_lines.extend(finished);
                 }
             }
+            self.finished_rows = Some(FinishedRows {
+                key: key.to_owned(),
+                lines: finished_rows,
+            });
             return content_lines;
         }
 
@@ -820,13 +816,7 @@ impl Markdown {
             }
         }
         for line in &wrapped_lines {
-            content_lines.push(Self::finish_line(
-                line,
-                width,
-                left_margin,
-                right_margin,
-                bg_fn,
-            ));
+            content_lines.push(finish(line));
         }
         content_lines
     }

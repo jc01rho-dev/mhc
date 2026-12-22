@@ -11,8 +11,6 @@ pub mod editor_tests;
 pub mod input_tests;
 #[path = "layout_tests.rs"]
 pub mod layout_tests;
-#[path = "markdown_block_cache.rs"]
-pub mod markdown_block_cache;
 #[path = "markdown_emphasis.rs"]
 pub mod markdown_emphasis;
 #[path = "markdown_golden.rs"]
