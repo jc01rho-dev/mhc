@@ -554,6 +554,7 @@ fn thinking_level_of(
         ModelThinkingLevel::High => Some(ThinkingLevel::High),
         ModelThinkingLevel::Xhigh => Some(ThinkingLevel::Xhigh),
         ModelThinkingLevel::Max => Some(ThinkingLevel::Max),
+        ModelThinkingLevel::Persistent => Some(ThinkingLevel::Persistent),
     }
 }
 

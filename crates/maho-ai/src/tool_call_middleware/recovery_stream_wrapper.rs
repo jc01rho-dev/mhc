@@ -59,6 +59,7 @@ pub fn wrap_stream_with_invoke_recovery(
     options: InvokeRecoveryOptions,
 ) -> AssistantMessageEventStream {
     let outer_stream = AssistantMessageEventStream::with_capture_blocks(true);
+    outer_stream.forward_local_work_from(inner_stream.clone());
     let outer_for_task = outer_stream.clone();
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
     let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
@@ -205,7 +206,10 @@ pub fn wrap_stream_with_invoke_recovery(
                 Err(error) => Err(error),
             };
             // A text_end can still be followed by a native call, an error, or a length stop.
-            if protocol == RecoveryProtocol::GoogleReplay {
+            let pending_replay = text_projection
+                .as_ref()
+                .is_some_and(RecoveryTextProjection::pending_replay);
+            if pending_replay {
                 let starts_content = matches!(
                     &next,
                     Ok(Some(captured))
@@ -320,7 +324,7 @@ pub fn wrap_stream_with_invoke_recovery(
                         }
                         AssistantMessageEvent::TextEnd {
                             content_index,
-                            content: _,
+                            content,
                             partial,
                         } => {
                             if !content_lifecycle
@@ -335,10 +339,33 @@ pub fn wrap_stream_with_invoke_recovery(
                             if !prepare_content_event!(&partial, content_index) {
                                 terminate_for_failure!(&partial, RecoveryStreamFailure::Collision);
                             }
-                            // Upstream (`recovery-stream-wrapper.ts`) leaves the projection open here for
-                            // the replay protocol: a text_end can still be followed by a native call, an
-                            // error, or a length stop, and only the terminal event knows which.
-                            if protocol != RecoveryProtocol::GoogleReplay {
+                            let (saw_completed_call, pending_replay) = {
+                                let (
+                                    Some(current_projection),
+                                    Some(current_native),
+                                    Some(current_text),
+                                ) = (
+                                    &mut projection,
+                                    &mut native_projection,
+                                    &mut text_projection,
+                                )
+                                else {
+                                    continue;
+                                };
+                                let saw = current_text.complete(
+                                    current_projection,
+                                    current_native,
+                                    &content,
+                                    &partial,
+                                );
+                                (saw, current_text.pending_replay())
+                            };
+                            saw_tool_call = saw_completed_call || saw_tool_call;
+                            // Upstream (`recovery-stream-wrapper.ts`) leaves the projection open while
+                            // the replay parser holds a candidate: a text_end can still be followed by
+                            // a native call, an error, or a length stop, and only the terminal event
+                            // knows which.
+                            if !pending_replay {
                                 saw_tool_call = finish_text!() || saw_tool_call;
                             }
                             content_lifecycle.end(content_index, RecoveryContentKind::Text);
@@ -487,6 +514,7 @@ pub fn wrap_stream_with_invoke_recovery(
                                 ),
                             }
                             content_lifecycle.start(content_index, RecoveryContentKind::ToolCall);
+                            terminal.native_start();
                             saw_tool_call = true;
                         }
                         AssistantMessageEvent::ToolcallDelta {
@@ -638,12 +666,21 @@ pub fn wrap_stream_with_invoke_recovery(
                                 &error,
                                 saw_tool_call,
                                 error_reason_to_aborted_family(reason),
+                                native_projection.as_ref(),
                             );
                             return;
                         }
                     }
                 }
                 Ok(None) => {
+                    // SDK providers can return a result without publishing any events. Only
+                    // that contract is transparent; a half-stream still fails on exhaustion.
+                    if projection.is_none()
+                        && let Some(result) = inner_stream.end_result()
+                    {
+                        outer_for_task.end(Some(result));
+                        return;
+                    }
                     let _ = finish_text!();
                     terminal.exhausted(projection.as_mut());
                     return;
@@ -694,6 +731,7 @@ fn synchronize_terminal(
     current_projection.sync(source);
     current_native.reserve_visible_ids(source);
     let normal_stop = normal_stop
+        && !*saw_tool_call
         && !source
             .content
             .iter()

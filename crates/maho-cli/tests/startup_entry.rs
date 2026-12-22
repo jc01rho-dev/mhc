@@ -172,6 +172,7 @@ fn native_startup_registers_shipped_api_streams() {
         "cursor-agent",
         "devin-agent",
         "google-generative-ai",
+        "google-interactions",
         "google-vertex",
         "mistral-conversations",
         "openai-codex-responses",

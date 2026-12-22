@@ -183,6 +183,44 @@ pub fn sanitize_legacy_wire_turn_id(record: &mut Value) {
     }
 }
 
+fn describe_replay_history_value(mut message: Value) -> Value {
+    let Some(content) = message.get("content").and_then(Value::as_array) else {
+        return message;
+    };
+    let has_marker = content.iter().any(|block| {
+        block.get("type").and_then(Value::as_str) == Some("text")
+            && block
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains(maho_ai::utils::replay_header::REPLAY_MARKER))
+    });
+    if !has_marker {
+        return message;
+    }
+    let blocks: Vec<Value> = content
+        .iter()
+        .map(|block| {
+            let text = match block.get("type").and_then(Value::as_str) {
+                Some("text") => block.get("text").and_then(Value::as_str),
+                _ => None,
+            };
+            let Some(text) = text else {
+                return block.clone();
+            };
+            let described = maho_ai::utils::replay_header::describe_replay_text(text);
+            if described == text {
+                block.clone()
+            } else {
+                json!({ "type": "text", "text": described })
+            }
+        })
+        .collect();
+    if let Some(object) = message.as_object_mut() {
+        object.insert("content".to_owned(), Value::Array(blocks));
+    }
+    message
+}
+
 // PERF-DIVERGENCE(senpi coding-agent messages.ts): convertToLlm maps the input array, sharing passthrough message objects; we take the history by value and move passthrough messages and custom content blocks into the output instead of deep-copying them.
 pub fn convert_to_llm(messages: Vec<Value>) -> Vec<Value> {
     let messages = crate::user_language::insert_reply_language_notes(messages);
@@ -225,10 +263,12 @@ pub fn convert_to_llm(messages: Vec<Value>) -> Vec<Value> {
                 ));
             }
             "branchSummary" => {
-                let summary = message
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let summary = maho_ai::utils::replay_header::describe_replay_text(
+                    message
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                );
                 converted.push(with_context_provenance(
                     &message,
                     user_message(
@@ -240,10 +280,12 @@ pub fn convert_to_llm(messages: Vec<Value>) -> Vec<Value> {
                 ));
             }
             "compactionSummary" => {
-                let summary = message
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let summary = maho_ai::utils::replay_header::describe_replay_text(
+                    message
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                );
                 let mut text =
                     format!("{COMPACTION_SUMMARY_PREFIX}{summary}{COMPACTION_SUMMARY_SUFFIX}");
                 if let Some(language) = message.get("userLanguage").and_then(Value::as_str) {
@@ -263,6 +305,7 @@ pub fn convert_to_llm(messages: Vec<Value>) -> Vec<Value> {
                     user_message(vec![text_block(text)], timestamp),
                 ));
             }
+            "assistant" => converted.push(describe_replay_history_value(message)),
             _ => converted.push(message),
         }
     }
@@ -581,7 +624,23 @@ pub fn convert_agent_messages_for_transport(
 ) -> Vec<Message> {
     // The JSON conversion dispatches on a custom message's `role` field, the typed one on its
     // variant; they only disagree when a hand-built message carries another kind's role.
-    if messages.iter().any(has_non_canonical_custom_role) {
+    if messages.iter().any(has_non_canonical_custom_role)
+        || messages.iter().any(|message| {
+            let marker = maho_ai::utils::replay_header::REPLAY_MARKER;
+            match message {
+                AgentMessage::Llm(Message::Assistant(assistant)) => assistant.content.iter().any(
+                    |block| matches!(block, ContentBlock::Text(text) if text.text.contains(marker)),
+                ),
+                AgentMessage::Custom(CustomAgentMessage::BranchSummary(summary)) => {
+                    summary.summary.contains(marker)
+                }
+                AgentMessage::Custom(CustomAgentMessage::CompactionSummary(summary)) => {
+                    summary.summary.contains(marker)
+                }
+                _ => false,
+            }
+        })
+    {
         return convert_agent_messages_via_json(messages, options);
     }
     // A non-finite cost that survives the failed-turn filter fails to deserialize after the JSON
@@ -1008,6 +1067,95 @@ mod tests {
     }
 
     #[test]
+    fn convert_to_llm_neutralizes_saved_tool_transcripts_but_keeps_user_text() {
+        let leak = "[Tool Call: lookup (id: toolu_old)]\nArguments: {\"key\":\"second\"}";
+        let saved = json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": format!("Inspecting.\n{leak}") }],
+            "api": "openai-completions",
+            "provider": "openai",
+            "model": "m",
+            "stopReason": "stop",
+            "timestamp": 1,
+        });
+        let summary = create_compaction_summary_message(
+            &format!("Earlier turn:\n{leak}"),
+            500,
+            "2026-12-14T00:00:00Z",
+            None,
+        );
+        let converted = convert_to_llm(vec![saved]);
+        let serialized = crate::compaction::utils::serialize_conversation(&converted);
+        assert!(serialized.contains("Inspecting."));
+        assert!(!serialized.contains("[Tool Call:"));
+        assert_eq!(
+            converted[0]["content"][0]["text"],
+            json!("Inspecting.\nThe lookup call did not run. Proposed input: {\"key\":\"second\"}")
+        );
+        let resumed = convert_to_llm(vec![
+            summary.clone(),
+            json!({ "role": "user", "content": leak, "timestamp": 1 }),
+        ]);
+        let resumed_summary = serde_json::to_string(&resumed[0]).expect("resumed summary JSON");
+        assert!(!resumed_summary.contains("[Tool Call:"));
+        assert_eq!(resumed[1]["content"], json!(leak));
+        assert!(
+            summary["summary"]
+                .as_str()
+                .is_some_and(|text| text.contains(leak))
+        );
+    }
+
+    #[test]
+    fn convert_to_llm_leaves_incomplete_text_blocks_without_a_marker_untouched() {
+        for block in [
+            json!({ "type": "text" }),
+            json!({ "type": "text", "text": 42 }),
+            Value::Null,
+        ] {
+            let saved = json!({
+                "role": "assistant",
+                "content": [block],
+                "stopReason": "stop",
+                "timestamp": 1,
+            });
+            let converted = convert_to_llm(vec![saved.clone()]);
+            assert_eq!(converted[0], saved);
+        }
+    }
+
+    #[test]
+    fn convert_to_llm_rewrites_only_the_saved_action_among_incomplete_blocks() {
+        let leak = "[Tool Call: read (id: toolu_old)]\nArguments: {\"path\":\"old.txt\"}";
+        let missing = json!({ "type": "text" });
+        let invalid = json!({ "type": "text", "text": 42 });
+        let plain = json!({ "type": "text", "text": "Checking.", "textSignature": "keep" });
+        let call = json!({ "type": "toolCall", "id": "toolu_live", "name": "read", "arguments": { "path": "live.txt" } });
+        let signed =
+            json!({ "type": "text", "text": format!("Checking.\n{leak}"), "textSignature": "old" });
+        let saved = json!({
+            "role": "assistant",
+            "content": [signed.clone(), missing.clone(), invalid.clone(), Value::Null, plain.clone(), call.clone()],
+            "stopReason": "stop",
+            "timestamp": 1,
+        });
+        let converted = convert_to_llm(vec![saved.clone()]);
+        let Some(blocks) = converted[0]["content"].as_array() else {
+            panic!("expected content blocks")
+        };
+        assert_eq!(
+            blocks[0],
+            json!({ "type": "text", "text": "Checking.\nThe read call did not run. Proposed input: {\"path\":\"old.txt\"}" })
+        );
+        assert_eq!(blocks[1], missing);
+        assert_eq!(blocks[2], invalid);
+        assert_eq!(blocks[3], Value::Null);
+        assert_eq!(blocks[4], plain);
+        assert_eq!(blocks[5], call);
+        assert_eq!(saved["content"][0], signed);
+    }
+
+    #[test]
     fn convert_to_llm_copies_context_provenance_onto_projected_messages() {
         let provenance = json!({ "origin": "extension" });
         let messages = vec![
@@ -1407,6 +1555,37 @@ mod tests {
             },
             block_images: false,
         }
+    }
+
+    #[test]
+    fn typed_transport_preserves_replay_sanitization_after_main_merge() {
+        let leak = "[Tool Call: read (id: old)]\nArguments: {\"path\":\"old.txt\"}";
+        let transcript = vec![
+            agent_message(assistant_value(
+                "stop",
+                json!([{ "type": "text", "text": leak }]),
+                1,
+            )),
+            agent_message(json!({ "role": "user", "content": leak, "timestamp": 2 })),
+            agent_message(
+                json!({ "role": "branchSummary", "summary": leak, "fromId": "x", "timestamp": 3 }),
+            ),
+            agent_message(
+                json!({ "role": "compactionSummary", "summary": leak, "tokensBefore": 9, "timestamp": 4 }),
+            ),
+        ];
+        let options = elide_options(TRANSPORT_IMAGE_BUDGET_BYTES, None);
+        let converted = convert_agent_messages_for_transport(transcript.clone(), &options);
+        assert_eq!(
+            converted,
+            convert_agent_messages_via_json(transcript, &options)
+        );
+        let text = serde_json::to_string(&converted).expect("serialize transport messages");
+        assert_eq!(
+            text.matches("[Tool Call:").count(),
+            1,
+            "only the user's original text remains"
+        );
     }
 
     #[test]

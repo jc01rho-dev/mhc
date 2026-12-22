@@ -40,7 +40,10 @@ pub fn build_params(model: &ImagesModel, context: &ImagesContext) -> Map<String,
             ContentBlock::Image(image) => {
                 json!({ "type": "image_url", "image_url": { "url": format!("data:{};base64,{}", image.mime_type, image.data) } })
             }
-            other => serde_json::to_value(other).unwrap_or(Value::Null),
+            other => match crate::utils::text::text_or_image(other) {
+                ContentBlock::Text(text) => json!({ "type": "text", "text": text.text }),
+                other => serde_json::to_value(&other).unwrap_or(Value::Null),
+            },
         })
         .collect();
 

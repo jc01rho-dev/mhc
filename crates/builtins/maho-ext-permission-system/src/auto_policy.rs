@@ -196,7 +196,9 @@ pub async fn decide_auto(
         let Some(raw) = coalesce(input, &["path", "file_path"]).and_then(Value::as_str) else {
             return NO;
         };
-        let target = resolve_read_path_async(raw, cwd).await;
+        let Ok(target) = resolve_read_path_async(raw, cwd).await else {
+            return NO;
+        };
         return if approved_target(&target, cwd, &[TargetKind::File, TargetKind::Missing]) {
             YES
         } else {

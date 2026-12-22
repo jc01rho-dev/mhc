@@ -1,4 +1,13 @@
-pub const REASONING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const REASONING_LEVELS: [&str; 8] = [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 
 pub const REASONING_AUTO: &str = "auto";
 

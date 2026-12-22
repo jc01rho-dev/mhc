@@ -26,6 +26,8 @@ pub enum AccountExit {
     KeychainUnavailable = 8,
     StoreUnavailable = 9,
     LoggedOut = 10,
+    DeleteRefused = 11,
+    TermsNotAccepted = 12,
 }
 
 impl AccountExit {
@@ -287,11 +289,13 @@ pub enum AccountStoreError {
     StoreUnavailable(String),
     InvalidState(String),
     Other(String),
+    DeleteRefused(String, Option<i32>),
 }
 
 impl AccountStoreError {
     pub fn message(&self) -> &str {
         match self {
+            Self::DeleteRefused(msg, _) => msg,
             Self::KeychainLocked(msg)
             | Self::KeychainUnavailable(msg)
             | Self::StoreUnavailable(msg)

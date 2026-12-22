@@ -270,6 +270,7 @@ pub fn to_stream_reasoning(level: Option<ModelThinkingLevel>) -> Option<Thinking
         Some(ModelThinkingLevel::High) => Some(ThinkingLevel::High),
         Some(ModelThinkingLevel::Xhigh) => Some(ThinkingLevel::Xhigh),
         Some(ModelThinkingLevel::Max) => Some(ThinkingLevel::Max),
+        Some(ModelThinkingLevel::Persistent) => Some(ThinkingLevel::Persistent),
     }
 }
 pub fn build_user_message(
@@ -300,6 +301,7 @@ pub fn build_user_message(
         content: maho_ai::types::UserContent::Blocks(content),
         timestamp,
         client_message_id: None,
+        details: None,
     }
 }
 pub fn response_text(response: &AssistantMessage, aborted: bool) -> Result<String, String> {

@@ -312,7 +312,9 @@ impl ToolExecutionComponent {
                 .iter()
                 .map(|part| match part {
                     ToolContent::Text { text, .. } => text.len(),
-                    ToolContent::Image { data, .. } => data.len(),
+                    ToolContent::Image { data, .. }
+                    | ToolContent::Audio { data, .. }
+                    | ToolContent::Video { data, .. } => data.len(),
                 })
                 .sum(),
         );

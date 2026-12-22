@@ -18,6 +18,7 @@ fn user_message(content: &str) -> Message {
         content: UserContent::Text(content.into()),
         timestamp: 0,
         client_message_id: None,
+        details: None,
     })
 }
 

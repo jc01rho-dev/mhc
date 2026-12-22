@@ -102,7 +102,7 @@ async fn registered_video_activation_and_attachment()
         std::fs::write(project.join("clip.mp4"),b"fake-mp4-bytes")?;
         let result = session.execute_tool("read_video",json!({"path":"clip.mp4"}),ExecuteToolOptions::default()).await?;
         assert_ne!(result.is_error,Some(true));
-        assert!(result.content.iter().any(|content|matches!(content,maho_ai::types::ContentBlock::Image(image) if image.mime_type=="video/mp4" && image.data=="ZmFrZS1tcDQtYnl0ZXM=")));
+        assert!(result.content.iter().any(|content|matches!(content,maho_ai::types::ContentBlock::Video(video) if video.mime_type=="video/mp4" && video.data=="ZmFrZS1tcDQtYnl0ZXM=")));
         let mut text_model=session.model();
         text_model.id = "faux-text".into();
         text_model.input.retain(|input|*input!=maho_ai::types::InputModality::Video);
