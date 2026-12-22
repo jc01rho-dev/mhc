@@ -2,8 +2,6 @@
 // touches the filesystem, not only on the machine-level local file ops.
 // senpi#7528: grep refuses protected identity roots/directories and skips them under a broader parent.
 
-#![cfg(unix)]
-
 use maho_machine_ops::with_device_identity_directory;
 use maho_tools::definition::{AbortSignal, ToolCall, ToolDefinition, ToolError, ToolResult};
 use maho_tools::edit::{EditToolOptions, create_edit_tool_definition};
