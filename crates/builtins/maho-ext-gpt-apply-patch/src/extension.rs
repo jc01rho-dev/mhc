@@ -76,6 +76,16 @@ pub fn edit_tool_swap_add(state: &mut Value, entry: &Value) {
     }
 }
 
+/// Registers the branch fold so the session's initial load restores the current branch's swap.
+pub fn register_history_load_folds() {
+    maho_core::session_history_reduce::fold_branch_at_load_json(
+        edit_tool_swap_key(),
+        edit_tool_swap_initial,
+        edit_tool_swap_add,
+        edit_tool_swap_projection,
+        edit_tool_swap_apply,
+    );
+}
 /// The edit tools the current branch's latest swap record names; only `write` and `edit` can be restored.
 pub fn restored_edit_swap(branch: &[maho_ext_api::SessionEntry]) -> Vec<String> {
     branch
