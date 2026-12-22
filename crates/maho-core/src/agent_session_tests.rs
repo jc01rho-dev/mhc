@@ -31022,26 +31022,23 @@ mod retry_cancellation_queue {
                 let _ = retry_started_tx.send(());
             }
         }));
-        let running = session.clone();
-        let prompt = tokio::spawn(async move {
-            running
-                .prompt("First request", PromptOptions::default())
-                .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(5), retry_started_rx.recv())
-            .await
-            .expect("bounded retry start")
-            .expect("retry start signal");
-        session
-            .follow_up("Next request", None, QueuedInputOptions::default())
-            .await
-            .expect("follow up");
-        session.abort_retry();
-        tokio::time::timeout(std::time::Duration::from_secs(5), prompt)
-            .await
-            .expect("bounded prompt")
-            .expect("prompt task")
-            .expect("prompt");
+        let (prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let interrupted = async {
+                retry_started_rx.recv().await.expect("retry start signal");
+                session
+                    .follow_up("Next request", None, QueuedInputOptions::default())
+                    .await
+                    .expect("follow up");
+                session.abort_retry();
+            };
+            tokio::join!(
+                session.prompt("First request", PromptOptions::default()),
+                interrupted
+            )
+        })
+        .await
+        .expect("bounded prompt");
+        prompted.expect("prompt");
         assert_eq!(
             *lock(&requests),
             ["faux-1:First request", "faux-1:Next request"]
