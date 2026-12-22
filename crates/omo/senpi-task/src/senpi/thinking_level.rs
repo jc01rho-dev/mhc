@@ -8,6 +8,7 @@ pub enum SenpiThinkingLevel {
     High,
     Xhigh,
     Max,
+    Persistent,
 }
 
 impl SenpiThinkingLevel {
@@ -20,6 +21,7 @@ impl SenpiThinkingLevel {
             Self::High => "high",
             Self::Xhigh => "xhigh",
             Self::Max => "max",
+            Self::Persistent => "persistent",
         }
     }
 
@@ -32,6 +34,7 @@ impl SenpiThinkingLevel {
             "high" => Some(Self::High),
             "xhigh" => Some(Self::Xhigh),
             "max" => Some(Self::Max),
+            "persistent" => Some(Self::Persistent),
             _ => None,
         }
     }

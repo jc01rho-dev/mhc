@@ -201,6 +201,54 @@ fn transient_refusals_and_wrong_successors_keep_recovery_pending() {
 }
 
 #[test]
+fn a_terms_not_accepted_refusal_restores_the_record_and_a_retry_rotates() {
+    // #16992: a 403 terms_not_accepted refusal consumes no token. It is a definitive
+    // refusal of this transmission, so the pre-send record is restored and the typed
+    // refusal is rethrown; after the account accepts the Terms, a retry rotates.
+    let world = World::new();
+    let initial = world.stored.borrow().clone();
+
+    let refusal = match world.run(Answer::Refused("terms_not_accepted", 403)) {
+        Err(OwnedRefreshError::DefinitiveRefusal(refusal)) => refusal,
+        other => panic!("expected a definitive refusal, got {other:?}"),
+    };
+    assert_eq!(refusal.code.as_str(), "terms_not_accepted");
+    assert_eq!(refusal.status, 403);
+    assert!(!refusal.retryable);
+    assert_eq!(
+        refusal.message,
+        "Your OmO account has not accepted the current Terms. Accept them on your OmO account page, then try again."
+    );
+
+    // The record goes back to exactly what it was before the send: no uncertain journal
+    // or in-flight attempt is left behind.
+    assert_eq!(*world.stored.borrow(), initial);
+    assert!(world.stored.borrow().refresh_attempt.is_none());
+    assert!(world.stored.borrow().refresh_state.is_none());
+    assert_eq!(
+        world
+            .stored
+            .borrow()
+            .grant
+            .owner
+            .as_ref()
+            .expect("owner")
+            .generation,
+        7
+    );
+    assert_eq!(world.stored.borrow().grant.token.refresh_token, "refresh-7");
+
+    // Once the Terms are accepted, the next refresh rotates normally.
+    let successor = world
+        .run(Answer::Success)
+        .expect("retry after acceptance succeeds");
+    assert_eq!(successor.grant.owner.as_ref().expect("owner").generation, 8);
+    assert!(successor.refresh_attempt.is_none());
+    assert!(successor.refresh_state.is_none());
+    assert_eq!(successor.grant.token.refresh_token, "refresh-8");
+}
+
+#[test]
 fn a_terminal_service_answer_wins_even_if_it_arrives_after_the_budget() {
     let world = World::new();
     assert!(matches!(

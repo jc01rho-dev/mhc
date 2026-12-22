@@ -4974,6 +4974,9 @@ pub struct SendUserMessageOptions {
     /// If the message is queued, it goes ahead of the input already waiting, as an answer the agent asked for does
     /// (senpi#3785).
     pub ahead: bool,
+    /// Optional JSON-serializable metadata persisted on the delivered user message
+    /// (senpi#3888: an ask-user answer's origin).
+    pub details: Option<JsonValue>,
 }
 #[derive(Clone, Debug)]
 pub enum UserMessageContent {
@@ -8194,6 +8197,8 @@ pub enum AgentSessionEvent {
         model: Model,
         thinking_level: ThinkingLevel,
         source: ModelSelectSource,
+        /// The durable effect id of the RPC selection that caused this change, if any (senpi#8714).
+        effect_id: Option<String>,
     },
     ModelChangeRejected {
         model: Model,
@@ -8210,6 +8215,12 @@ pub enum AgentSessionEvent {
         model: Model,
         budget: ModelBudget,
         notice: String,
+    },
+    /// A held model switch could not land or was superseded (senpi#8714).
+    ModelChangeCancelled {
+        effect_id: Option<String>,
+        reason: String,
+        detail: Option<String>,
     },
     ServiceTierChanged {
         tier: Option<ServiceTier>,

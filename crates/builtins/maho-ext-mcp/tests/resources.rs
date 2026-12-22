@@ -333,6 +333,7 @@ async fn templates_are_collected_from_the_server_and_round_trip_the_cache() {
         resource_templates: templates,
         prompts: Vec::new(),
         instructions: None,
+        list_cache_hints: None,
     };
     let cache_value =
         json!({"version": 1, "servers": {"fx": serde_json::to_value(catalog).unwrap()}});

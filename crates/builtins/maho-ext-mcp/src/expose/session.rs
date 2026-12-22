@@ -11,7 +11,7 @@ use super::tier_b::{
 use crate::catalog::McpToolCatalogEntry;
 use crate::config_schema::{Exposure, McpServerConfig, McpSettings, ResolvedMcpConfig};
 use crate::connection::ServerConnectionState;
-use crate::expose::policy::compute_mcp_exposure_policy;
+use crate::expose::policy::{McpExposurePolicyResult, compute_mcp_exposure_policy};
 use crate::guard::output_guard::McpOutputArtifacts;
 use crate::prompts::McpPromptServer;
 use crate::resources::{McpResourceServer, create_mcp_resource_tools};
@@ -82,6 +82,43 @@ pub struct McpSessionRegistration {
     /// `mcpRegistrationIdentity` of each server's registered listing (session.ts `onRegistered`), keyed by
     /// server name: a connect-only refresh re-registers only a session whose identity went stale.
     pub registered_identities: std::collections::BTreeMap<String, String>,
+    /// session.ts `config`: the configuration this registration was made under.
+    pub config: ResolvedMcpConfig,
+    /// session.ts `servers`: each server's catalog, connection generation and policy, keyed by server name.
+    pub servers: std::collections::BTreeMap<String, McpServerRegistration>,
+}
+
+/// session.ts `ServerRegistration`: one server's registered catalog.
+#[derive(Clone)]
+pub struct McpServerRegistration {
+    /// The connection the catalog came from (upstream keys the map by connection).
+    pub connection: Arc<crate::connection::ServerConnection>,
+    pub catalog: Option<crate::catalog_cache::McpCachedServerCatalog>,
+    pub generation: u64,
+    pub identity: String,
+    /// The collected catalog was empty (no filter warning applies).
+    pub catalog_empty: bool,
+    pub policy: McpExposurePolicyResult<McpToolCatalogEntry>,
+}
+
+/// What a server change hands the next registration of the same session (session.ts `options.previous`).
+#[derive(Clone)]
+pub struct McpSessionReuse {
+    pub config: ResolvedMcpConfig,
+    pub servers: std::collections::BTreeMap<String, McpServerRegistration>,
+    pub tier_b: super::tier_b::McpTierBPrevious,
+}
+impl McpSessionRegistration {
+    /// The reusable parts of this registration for a server change of the same session.
+    pub fn reuse(&self) -> McpSessionReuse {
+        McpSessionReuse {
+            config: self.config.clone(),
+            servers: self.servers.clone(),
+            tier_b: self
+                .registration
+                .previous(std::collections::BTreeSet::new()),
+        }
+    }
 }
 
 fn warn(entry: &McpServiceRegistrationEntry, message: &str) {
@@ -228,6 +265,13 @@ pub async fn register_direct_mcp_tools(
     let mut prompt_servers: Vec<McpPromptServer> = Vec::new();
     let mut wiring_errors: Vec<String> = Vec::new();
     let mut registered_identities = std::collections::BTreeMap::new();
+    // session.ts: reuse the previous registration only under the same configuration.
+    let previous = registry
+        .previous
+        .take()
+        .filter(|previous| previous.config == *config);
+    let mut servers = std::collections::BTreeMap::new();
+    let mut reused_servers = std::collections::BTreeSet::new();
     for entry in &entries {
         let Some(server) = config
             .servers
@@ -245,17 +289,47 @@ pub async fn register_direct_mcp_tools(
             );
             continue;
         }
-        let catalog = build_catalog(entry, server, &config.settings).await;
-        registered_identities.insert(
-            entry.name.clone(),
-            crate::catalog::mcp_registration_identity(&catalog, entry.cached_catalog.as_ref()),
-        );
-        let policy = compute_mcp_exposure_policy(&catalog, server, &config.settings);
+        // session.ts: a server whose cached catalog and connection generation are unchanged keeps its catalog,
+        // identity and policy; only a changed server is collected again.
+        let prior = previous
+            .as_ref()
+            .and_then(|previous| previous.servers.get(&entry.name))
+            .filter(|prior| {
+                Arc::ptr_eq(&prior.connection, &entry.connection)
+                    && entry.cached_catalog.is_some()
+                    && prior.catalog == entry.cached_catalog
+                    && prior.generation == entry.connection.generation()
+            })
+            .cloned();
+        let reused = prior.is_some();
+        let registration = match prior {
+            Some(prior) => prior,
+            None => {
+                let catalog = build_catalog(entry, server, &config.settings).await;
+                McpServerRegistration {
+                    connection: entry.connection.clone(),
+                    catalog: entry.cached_catalog.clone(),
+                    generation: entry.connection.generation(),
+                    identity: crate::catalog::mcp_registration_identity(
+                        &catalog,
+                        entry.cached_catalog.as_ref(),
+                    ),
+                    catalog_empty: catalog.is_empty(),
+                    policy: compute_mcp_exposure_policy(&catalog, server, &config.settings),
+                }
+            }
+        };
+        if reused {
+            reused_servers.insert(entry.name.clone());
+        }
+        registered_identities.insert(entry.name.clone(), registration.identity.clone());
+        servers.insert(entry.name.clone(), registration.clone());
+        let policy = registration.policy;
         if policy.mode == Exposure::Search && tool_search.is_none() {
             wiring_errors.push(format!("MCP server {} resolved to search exposure but the shared tool_search service is unwired; its {} tool(s) were not registered. Host tool-search wiring must pass the service to register_mcp_lifecycle.", entry.name, policy.registered_entries.len()));
             continue;
         }
-        if !catalog.is_empty() && policy.filtered_entries.is_empty() {
+        if !reused && !registration.catalog_empty && policy.filtered_entries.is_empty() {
             for warning in &policy.warnings {
                 warn(entry, warning);
             }
@@ -308,12 +382,17 @@ pub async fn register_direct_mcp_tools(
                         Arc::new(|_: &[String]| Ok(()));
                     activate
                 },
+                tools: Default::default(),
+                gateways: Default::default(),
+                stubbed: Default::default(),
             },
             prompt_servers,
             resource_servers,
             registered_tools: Vec::new(),
             wiring_errors,
             registered_identities,
+            config: config.clone(),
+            servers,
         }));
     }
     let utility_tools = if resource_servers.is_empty() {
@@ -342,6 +421,10 @@ pub async fn register_direct_mcp_tools(
             agent_dir,
             artifacts,
             output_guard: config.settings.output_guard.clone(),
+            previous: previous.map(|previous| super::tier_b::McpTierBPrevious {
+                reused_servers,
+                ..previous.tier_b
+            }),
         },
         tool_search,
         registry,
@@ -359,5 +442,7 @@ pub async fn register_direct_mcp_tools(
         registered_tools,
         wiring_errors,
         registered_identities,
+        config: config.clone(),
+        servers,
     }))
 }

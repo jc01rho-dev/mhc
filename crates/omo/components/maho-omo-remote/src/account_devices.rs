@@ -230,6 +230,7 @@ enum DevicesFailure {
     Ended(String),
     Uncertain(String),
     Message(String),
+    TermsNotAccepted,
 }
 
 impl From<AccountStoreError> for DevicesFailure {
@@ -248,6 +249,7 @@ async fn access(deps: &AccountCommandDependencies) -> Result<Credentials, Device
         AccessToken::Ended(code) => Err(DevicesFailure::Ended(code)),
         AccessToken::Uncertain(deadline) => Err(DevicesFailure::Uncertain(deadline)),
         AccessToken::Failure => Err(DevicesFailure::Message(FAILED_REQUEST.to_owned())),
+        AccessToken::TermsNotAccepted => Err(DevicesFailure::TermsNotAccepted),
     }
 }
 
@@ -397,6 +399,9 @@ pub async fn run_devices_verb(
             AccountExit::Uncertain,
         )),
         Err(DevicesFailure::Message(message)) => session_failure(deps, &message).await,
+        Err(DevicesFailure::TermsNotAccepted) => {
+            Ok(super::account_cli::terms_not_accepted_reply(deps))
+        }
     }
 }
 #[cfg(test)]

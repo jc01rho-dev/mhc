@@ -926,7 +926,7 @@ impl RemoteSessionProxy {
                 .push(json!({"text": message, "mode": "steer", "enqueueOrder": order}));
             state.pending_message_count += 1.;
         });
-        let result = self.client.steer(message, images, Some(order)).await;
+        let result = self.client.steer(message, images, Some(order), None).await;
         self.settle_unit("steer", result)
     }
 

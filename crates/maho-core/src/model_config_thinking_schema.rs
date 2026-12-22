@@ -5,9 +5,18 @@
 
 use serde_json::Value;
 
-pub const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const THINKING_LEVELS: [&str; 8] = [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 
-/// `ThinkingLevelSchema`: one of the seven level literals.
+/// `ThinkingLevelSchema`: one of the supported level literals.
 pub fn is_thinking_level(value: &Value) -> bool {
     value
         .as_str()

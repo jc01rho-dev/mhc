@@ -80,7 +80,7 @@ fn is_input_array(value: Option<&Value>) -> bool {
         Some(items) => items.iter().all(|modality| {
             matches!(
                 modality.as_str(),
-                Some("text") | Some("image") | Some("video")
+                Some("text") | Some("image") | Some("audio") | Some("video")
             )
         }),
         None => false,

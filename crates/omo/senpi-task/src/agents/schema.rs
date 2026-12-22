@@ -5,7 +5,16 @@ use serde_json::{Map, Value};
 use super::tools::{is_valid_tools_input, normalize_tool_rules};
 use super::types::{AgentDefinition, AgentModelCandidate, AgentModelEntry};
 
-const REASONING_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const REASONING_EFFORTS: [&str; 8] = [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 
 /// Validates a raw definition like the TS `RawAgentDefinitionSchema` (unknown keys pass through)
 /// and normalizes it; `Err` carries the dotted issue paths.

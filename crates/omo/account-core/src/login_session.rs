@@ -127,11 +127,16 @@ pub(crate) fn throw_if_aborted(signal: Option<&AbortSignal>) -> Result<(), Login
     signal.map_or(Ok(()), AbortSignal::throw_if_aborted)
 }
 
-/// The `RequestInit` the sign-in flows hand to the session: a bare GET, or the POST that `jsonRequest` builds.
+/// The `RequestInit` the sign-in flows hand to the session: a bare GET, the POST that `jsonRequest` builds, or an
+/// authenticated `DELETE` carrying the headers `sync_request_headers` built for a brand-new grant (#14190).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiCall {
     Get,
     Post(JsonRequest),
+    /// `DELETE /v1/devices/<id>` with the new grant's own bearer, sent when storing that grant failed (#14190).
+    Delete {
+        headers: Vec<(String, String)>,
+    },
 }
 
 /// A row of `deviceListSchema`: a device of the account that the person may pick to remove.

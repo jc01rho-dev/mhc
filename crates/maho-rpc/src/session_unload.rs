@@ -177,7 +177,7 @@ pub async fn unload_session(port: &dyn SessionUnloadPort, command: &Value) -> Va
             by: port.by(),
             session_id: Some(session_id.to_owned()),
         };
-        match begin_effect(&ctx, EffectCommandKind::Unload, command, effect_id).await {
+        match begin_effect(&ctx, EffectCommandKind::Unload, command, effect_id, None).await {
             Err(error) => return failure(command, &error.to_string()),
             Ok(Err(response)) => return response,
             Ok(Ok(EffectBegin::Replay(replay))) => {

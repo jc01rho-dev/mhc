@@ -377,6 +377,7 @@ pub async fn generate_branch_summary_with_request(
         content: UserContent::Blocks(vec![ContentBlock::text(prompt_text)]),
         timestamp: now_ms(),
         client_message_id: None,
+        details: None,
     })];
     let mut completion_options = SimpleStreamOptions::default();
     completion_options.stream.max_tokens = Some(2048);

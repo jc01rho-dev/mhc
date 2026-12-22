@@ -19,7 +19,9 @@ fn text(result: &ToolResult) -> String {
         .iter()
         .filter_map(|c| match c {
             ToolContent::Text { text, .. } => Some(text.as_str()),
-            ToolContent::Image { .. } => None,
+            ToolContent::Image { .. } | ToolContent::Audio { .. } | ToolContent::Video { .. } => {
+                None
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -147,6 +149,22 @@ async fn edit_is_atomic_when_one_match_fails() {
     assert_eq!(
         std::fs::read_to_string(dir.path().join("a")).unwrap(),
         "first second"
+    );
+}
+#[tokio::test]
+async fn edit_missing_target_returns_enoent_and_stays_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = create_edit_tool_definition(dir.path().into(), EditToolOptions::default());
+    let error = execute(
+        &tool,
+        json!({"path":"missing.txt","edits":[{"oldText":"first","newText":"changed"}]}),
+    )
+    .await
+    .expect_err("a missing target cannot be edited");
+    assert!(error.to_string().contains("ENOENT"), "{error}");
+    assert!(
+        !dir.path().join("missing.txt").exists(),
+        "the edit access probe must not create a missing target"
     );
 }
 #[tokio::test]

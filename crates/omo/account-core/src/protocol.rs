@@ -644,7 +644,7 @@ pub fn current_service_device(body: &serde_json::Value) -> Option<String> {
 pub type ChooseDevice = Arc<dyn Fn(&[ListedDevice]) -> Option<String> + Send + Sync>;
 
 /// The closed set of refusal codes; anything else reads as `unknown`.
-pub const REFUSAL_CODES: [&str; 21] = [
+pub const REFUSAL_CODES: [&str; 22] = [
     "unauthorized",
     "account_deleted",
     "reauth_required",
@@ -666,6 +666,7 @@ pub const REFUSAL_CODES: [&str; 21] = [
     "service_upgrade_required",
     "refresh_recovery_expired",
     "machine_exists",
+    "terms_not_accepted",
 ];
 
 /// A refusal `code`: one of `REFUSAL_CODES`, or `unknown`.
@@ -699,6 +700,7 @@ pub enum RefusalGuidance {
     AccountDeleted,
     AccountRefused,
     MachineExists,
+    AcceptTerms,
 }
 
 pub fn refusal_guidance(code: RefusalCode, status: u16) -> RefusalGuidance {
@@ -710,6 +712,7 @@ pub fn refusal_guidance(code: RefusalCode, status: u16) -> RefusalGuidance {
         "invalid_request" | "not_found" => RefusalGuidance::UpdateOmo,
         "account_deleted" => RefusalGuidance::AccountDeleted,
         "machine_exists" => RefusalGuidance::MachineExists,
+        "terms_not_accepted" => RefusalGuidance::AcceptTerms,
         "entitlement_required" | "forbidden" | "access_denied" | "authorization_pending" => {
             RefusalGuidance::AccountRefused
         }
@@ -751,6 +754,10 @@ pub fn refusal_message(guidance: RefusalGuidance) -> String {
         }
         RefusalGuidance::MachineExists => {
             "This computer already has an OmO device. Use its existing sign-in, or remove or replace that device on the Devices page of your OmO account, then try again."
+                .to_string()
+        }
+        RefusalGuidance::AcceptTerms => {
+            "Your OmO account has not accepted the current Terms. Accept them on your OmO account page, then try again."
                 .to_string()
         }
     }

@@ -96,7 +96,7 @@ pub fn is_terminal_command_state(state: &str) -> bool {
     )
 }
 
-pub const ERROR_CODES: [&str; 32] = [
+pub const ERROR_CODES: [&str; 33] = [
     "unauthenticated",
     "client_proof_invalid",
     "invalid_request",
@@ -129,6 +129,9 @@ pub const ERROR_CODES: [&str; 32] = [
     "host_not_answering",
     "unsupported",
     "unknown_delivery",
+    // #941 (omo-relay-spec decision 0027 D3): a session command toward a device the relay reports
+    // offline; nothing was bound or queued.
+    "device_offline",
 ];
 
 /// Errors the client library raises itself, before or instead of an answer.

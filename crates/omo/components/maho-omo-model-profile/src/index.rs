@@ -121,6 +121,7 @@ pub fn as_senpi_thinking_level(reasoning: Option<&str>) -> Option<ModelThinkingL
         "high" => Some(ModelThinkingLevel::High),
         "xhigh" => Some(ModelThinkingLevel::Xhigh),
         "max" => Some(ModelThinkingLevel::Max),
+        "persistent" => Some(ModelThinkingLevel::Persistent),
         _ => None,
     }
 }
