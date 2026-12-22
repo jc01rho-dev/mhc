@@ -1257,6 +1257,15 @@ fn is_conversation_entry(entry: &Value) -> bool {
         )
 }
 
+fn is_replace_committed(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| {
+            inner.downcast_ref::<crate::session_file_replace::SessionReplaceCommitted>()
+        })
+        .is_some()
+}
+
 impl SessionManager {
     /// senpi's private constructor up to the session-file step: callers then load a file
     /// (`set_session_file`, which can refuse a corrupt one) or start a new session.
@@ -1971,8 +1980,7 @@ impl SessionManager {
                                 );
                             }
                             self.last_write_error = None;
-                            self.rewrite_file_locked(&current);
-                            if let Some(error) = self.last_write_error.take() {
+                            if let Err(error) = self.rewrite_file_locked(&current) {
                                 return Err(format!("Failed to rewrite migrated session: {error}"));
                             }
                         }
@@ -2323,17 +2331,26 @@ impl SessionManager {
             }
         }
         self.last_write_error = None;
-        self.rewrite_file_locked(&session_file);
-        if self.last_write_error.is_none() && self.deferred_migration_hash.take().is_some() {
-            self.flushed = true;
+        match self.rewrite_file_locked(&session_file) {
+            Ok(()) => {
+                if self.deferred_migration_hash.take().is_some() {
+                    self.flushed = true;
+                }
+            }
+            Err(error) if is_replace_committed(&error) => {
+                if self.deferred_migration_hash.take().is_some() {
+                    self.flushed = true;
+                }
+            }
+            Err(_) => {}
         }
     }
 
-    fn rewrite_file_locked(&mut self, session_file: &str) {
+    fn rewrite_file_locked(&mut self, session_file: &str) -> std::io::Result<()> {
         if let Err(error) = self.write_fence.assert_owned(session_file) {
             eprintln!("cannot rewrite session: {error}");
             self.last_write_error = Some(error.to_string());
-            return;
+            return Err(std::io::Error::other(error.to_string()));
         }
         crate::session_write_reservation::reserve_session_write(session_file);
         let mut content = String::new();
@@ -2361,24 +2378,20 @@ impl SessionManager {
         match written {
             Ok(()) => {
                 self.first_unpersisted_entry = None;
+                Ok(())
             }
             Err(error) => {
                 // The rename landed and only the directory sync failed: the file on disk is the
-                // new one, so the rewrite did not leave an unpersisted tail behind.
-                if error
-                    .get_ref()
-                    .and_then(|inner| {
-                        inner.downcast_ref::<crate::session_file_replace::SessionReplaceCommitted>()
-                    })
-                    .is_some()
-                {
+                // new one, so the rewrite did not leave an unpersisted tail behind. The error is
+                // still reported: durability is not the same thing as a clean write.
+                if is_replace_committed(&error) {
                     self.first_unpersisted_entry = None;
-                } else {
-                    self.last_write_error = Some(error.to_string());
-                    crate::hidden_stdout_log::append_debug_note(&format!(
-                        "cannot rewrite session {session_file}: {error}"
-                    ));
                 }
+                self.last_write_error = Some(error.to_string());
+                crate::hidden_stdout_log::append_debug_note(&format!(
+                    "cannot rewrite session {session_file}: {error}"
+                ));
+                Err(error)
             }
         }
     }
@@ -2474,20 +2487,11 @@ impl SessionManager {
                 Ok(())
             }
             Err(error) => {
-                if error
-                    .get_ref()
-                    .and_then(|inner| {
-                        inner.downcast_ref::<crate::session_file_replace::SessionReplaceCommitted>()
-                    })
-                    .is_some()
-                {
-                    self.last_write_error = None;
+                if is_replace_committed(&error) {
                     self.first_unpersisted_entry = None;
-                    Ok(())
-                } else {
-                    self.last_write_error = Some(error.to_string());
-                    Err(error)
                 }
+                self.last_write_error = Some(error.to_string());
+                Err(error)
             }
         }
     }
@@ -2513,9 +2517,14 @@ impl SessionManager {
                 ));
             }
             self.last_write_error = None;
-            self.rewrite_file_locked(&session_file);
-            if let Some(error) = self.last_write_error.take() {
-                return Err(std::io::Error::other(error));
+            match self.rewrite_file_locked(&session_file) {
+                Ok(()) => {}
+                Err(error) if is_replace_committed(&error) => {
+                    self.deferred_migration_hash = None;
+                    self.flushed = true;
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
             }
             self.deferred_migration_hash = None;
             self.flushed = true;
@@ -2529,7 +2538,7 @@ impl SessionManager {
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
             {
                 let result = self.rewrite_vanished_file(&session_file);
-                if result.is_err() {
+                if result.is_err_and(|error| !is_replace_committed(&error)) {
                     self.first_unpersisted_entry = Some(start);
                 }
                 return result;
@@ -2575,7 +2584,7 @@ impl SessionManager {
                         // The rewrite below takes the same non-reentrant transcript lock itself; release ours first.
                         drop(lock);
                         let result = self.rewrite_vanished_file(&session_file);
-                        if result.is_err() {
+                        if result.is_err_and(|error| !is_replace_committed(&error)) {
                             self.first_unpersisted_entry = Some(index);
                         }
                         return result;
@@ -5223,6 +5232,9 @@ impl crate::session_history_reduce::HistorySource for ManagerHistory<'_> {
                 visit_persisted_entries(session_file, &mut |entry| {
                     let current = scan;
                     scan += 1;
+                    if current >= disk_seq {
+                        return ControlFlow::Break(());
+                    }
                     if wanted.remove(&current) {
                         visit(manager.resident_store.materialize(&entry));
                         if wanted.is_empty() {
@@ -5236,7 +5248,7 @@ impl crate::session_history_reduce::HistorySource for ManagerHistory<'_> {
                         && let Some(first) = tail_start
                         && let Some(entry) = manager.file_entries.get(first + order - disk_seq)
                     {
-                        visit(entry.clone());
+                        visit(manager.materialize_entry(entry));
                     }
                 }
             } else {
@@ -5244,6 +5256,9 @@ impl crate::session_history_reduce::HistorySource for ManagerHistory<'_> {
                 visit_persisted_entries(session_file, &mut |entry| {
                     let current = scan;
                     scan += 1;
+                    if current >= disk_seq {
+                        return ControlFlow::Break(());
+                    }
                     if wanted.remove(&current) {
                         collected.insert(current, manager.resident_store.materialize(&entry));
                         if wanted.is_empty() {
@@ -5256,7 +5271,7 @@ impl crate::session_history_reduce::HistorySource for ManagerHistory<'_> {
                     if let Some(first) = tail_start
                         && let Some(entry) = manager.file_entries.get(first + order - disk_seq)
                     {
-                        collected.insert(order, entry.clone());
+                        collected.insert(order, manager.materialize_entry(entry));
                     }
                 }
                 for order in path_seqs {
