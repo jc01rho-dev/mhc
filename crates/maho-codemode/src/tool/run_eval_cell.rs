@@ -330,6 +330,19 @@ pub async fn run_eval_cell(
         }
     };
     let run_input = EvalKernelRunInput {
+        // senpi#8614: the model may have switched since the kernel started, so each cell carries the
+        // requesting model's environment from this call's context.
+        model_env: invocation.context.as_ref().map(|context| {
+            crate::kernels::session_env::model_environment_from(
+                context
+                    .model
+                    .as_ref()
+                    .map(|model| (model.provider.as_str(), model.id.as_str())),
+                context
+                    .thinking_level
+                    .map(crate::kernels::session_env::thinking_level_name),
+            )
+        }),
         cell_id: invocation.cell_id.clone(),
         code: invocation.input.code.clone(),
         timeout_ms: None,

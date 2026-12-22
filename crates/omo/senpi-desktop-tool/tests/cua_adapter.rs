@@ -2,6 +2,7 @@
 
 use maho_tools::definition::AbortSignal;
 use maho_tools::definition::ToolCall;
+use senpi_desktop_tool::cua_actions::{MAX_BATCH_STEPS, MAX_WAIT_MS, parse_computer_actions};
 use senpi_desktop_tool::cua_adapter::create_computer_actions_tool;
 use senpi_desktop_tool::cua_definition::computer_actions_permission_parser;
 use senpi_desktop_tool::tool::ComputerToolDeps;
@@ -338,7 +339,7 @@ async fn runaway_loop_halt_batch_deadline_cancels_step_that_never_finishes() {
     let input = json!({
         "action": "batch",
         "timeout": 1,
-        "actions": [{ "action": "wait", "ms": 600_000 }]
+        "actions": [{ "action": "wait", "ms": MAX_WAIT_MS }]
     });
 
     let ctx = TestToolContext::new(
@@ -455,6 +456,32 @@ fn publishes_one_root_object_schema_whose_action_enum_includes_batch() {
             "batch"
         ]
     );
+    assert_eq!(schema["properties"]["ms"]["maximum"].as_u64(), Some(30_000));
+    assert_eq!(
+        schema["properties"]["actions"]["items"]["properties"]["ms"]["maximum"].as_u64(),
+        Some(30_000)
+    );
+    assert_eq!(
+        schema["properties"]["actions"]["maxItems"].as_u64(),
+        Some(50)
+    );
+}
+
+#[test]
+fn computer_actions_caps_waits_and_batches() {
+    let wait = |ms: u64| json!({ "action": "wait", "ms": ms });
+    let batch = |steps: usize| {
+        json!({
+            "action": "batch",
+            "actions": vec![json!({ "action": "move", "x": 1, "y": 1 }); steps]
+        })
+    };
+    assert!(parse_computer_actions(&wait(MAX_WAIT_MS)).is_ok());
+    assert!(parse_computer_actions(&batch(MAX_BATCH_STEPS)).is_ok());
+    for refused in [wait(30_001), batch(51)] {
+        let error = parse_computer_actions(&refused).expect_err("over the cap");
+        assert_eq!(error.code, "COMPUTER_INVALID_ARGUMENTS");
+    }
 }
 
 // 4 it.each parameter expansions for invalid arguments before engine starts

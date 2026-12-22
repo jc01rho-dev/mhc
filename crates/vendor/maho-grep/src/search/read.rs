@@ -83,13 +83,17 @@ fn search_file(
 ) -> io::Result<FileResult> {
     cancel.check(Checkpoint::BeforeRead)?;
     let file = open_candidate(&candidate.path)?;
-    let info = file.metadata()?;
-    if !info.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(io::Error::other("candidate is no longer a regular file"));
     }
-    // Check the opened descriptor itself before reading a byte: catches both Windows hard links and TOCTOU swaps.
-    if identities.of_open_file(&file, &info)?.is_some() {
-        return Ok(FileResult::default());
+    // The descriptor is what gets read, so it is what is checked: a candidate swapped for a hard link to an identity
+    // after the walk is refused here, whatever its name (senpi#7528). The caller skips it with a warning.
+    if let Some(identity) = identities.of_open_file(&file, &metadata)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("IDENTITY_FILE_REFUSED {}", identity.display()),
+        ));
     }
     cancel.check(Checkpoint::Read)?;
     search_reader(candidate, options, regex, cancel, file)
@@ -116,14 +120,16 @@ pub(super) fn search_one(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
-    use std::time::Duration;
 
+    #[cfg(unix)]
     #[test]
     fn candidate_replaced_by_fifo_returns_without_a_writer() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("candidate");
         std::fs::write(&path, "regular file").expect("candidate");
@@ -170,5 +176,47 @@ mod tests {
             observed.expect("FIFO open must not block"),
             Some(io::ErrorKind::Other)
         );
+    }
+
+    fn candidate(path: &Path) -> Candidate {
+        Candidate {
+            path: path.to_path_buf(),
+            display: "candidate".into(),
+        }
+    }
+
+    #[test]
+    fn a_candidate_that_is_an_identity_when_opened_is_skipped_unread() {
+        // Given: the walk saw alias.txt as an ordinary file; opened now, it is a hard link to the identity
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("device-identity.json");
+        std::fs::write(&identity, "needle in the identity\n").unwrap();
+        let alias = dir.path().join("alias.txt");
+        std::fs::hard_link(&identity, &alias).unwrap();
+        let plain = dir.path().join("plain.txt");
+        std::fs::write(&plain, "needle in a normal file\n").unwrap();
+        let identities = Identities::new(&[identity.to_str().unwrap().to_owned()]);
+        let options = GrepOptions {
+            pattern: "needle".into(),
+            ..GrepOptions::default()
+        };
+        let regex = crate::matcher::compile(&options).unwrap();
+        let cancel = CancelToken::new(None);
+
+        // When
+        let refused = search_one(&candidate(&alias), &options, &regex, &cancel, &identities).unwrap();
+        let control = search_one(&candidate(&plain), &options, &regex, &cancel, &identities).unwrap();
+
+        // Then: nothing of the identity is read and the skip is reported; a normal file is still searched
+        assert_eq!(refused.matching, 0);
+        assert!(refused.rows.is_empty());
+        let warning = refused.warning.expect("a refused file is reported");
+        assert!(
+            warning.message.starts_with("IDENTITY_FILE_REFUSED"),
+            "{}",
+            warning.message
+        );
+        assert_eq!(control.matching, 1);
+        assert!(control.warning.is_none());
     }
 }

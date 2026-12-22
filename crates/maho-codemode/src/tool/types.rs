@@ -69,6 +69,9 @@ pub type HostCellExecutor = Box<
 >;
 #[derive(Default)]
 pub struct EvalKernelRunInput {
+    /// senpi#8614: `PI_PROVIDER`/`PI_MODEL`/`PI_REASONING_LEVEL` of the requesting model, captured at submit and
+    /// applied when the cell starts; `None` leaves the kernel's environment untouched.
+    pub model_env: Option<crate::kernels::session_env::SessionEnvironment>,
     pub cell_id: String,
     pub code: String,
     pub timeout_ms: Option<u64>,

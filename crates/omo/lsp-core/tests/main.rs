@@ -13,6 +13,9 @@ pub mod directory_diagnostics_group_scan;
 #[cfg(unix)]
 #[path = "directory_diagnostics_mixed_typescript.rs"]
 pub mod directory_diagnostics_mixed_typescript;
+#[cfg(unix)]
+#[path = "directory_freshness.rs"]
+pub mod directory_freshness;
 #[path = "formatting_latest.rs"]
 pub mod formatting_latest;
 #[path = "lifecycle_latest.rs"]

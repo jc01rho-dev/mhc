@@ -25,6 +25,23 @@ pub struct MachineCredentialUnreadable {
     pub message: String,
 }
 
+/// A start-over refused because this computer's device service holds the device (#13858):
+/// forgetting would sign it, and the OmO desktop app sharing it, out. The desktop app's share is
+/// the way forward there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineHeldByDeviceService {
+    pub message: String,
+}
+
+/// What the caller asks of a stored sign-in omo can no longer use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MachineDeviceOptions {
+    /// The owner confirmed starting over a held uncertain refresh (#13858): forget the local item
+    /// and sign in again, only when no device service holds the device. A usable or unreadable
+    /// item is never started over.
+    pub start_over: bool,
+}
+
 macro_rules! sign_in_refusal {
     ($name:ident) => {
         impl fmt::Display for $name {
@@ -45,10 +62,12 @@ macro_rules! sign_in_refusal {
 
 sign_in_refusal!(MachineAlreadySignedIn);
 sign_in_refusal!(MachineCredentialUnreadable);
+sign_in_refusal!(MachineHeldByDeviceService);
 
 /// Why `refuse_second_machine_device` refused, or the read error it passes through unchanged.
 #[derive(Debug)]
 pub enum MachineRefusal {
+    HeldByDeviceService(MachineHeldByDeviceService),
     AlreadySignedIn(MachineAlreadySignedIn),
     CredentialUnreadable(MachineCredentialUnreadable),
     Session(SessionError),
@@ -57,6 +76,7 @@ pub enum MachineRefusal {
 impl fmt::Display for MachineRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::HeldByDeviceService(refusal) => fmt::Display::fmt(refusal, f),
             Self::AlreadySignedIn(refusal) => fmt::Display::fmt(refusal, f),
             Self::CredentialUnreadable(refusal) => fmt::Display::fmt(refusal, f),
             Self::Session(error) => fmt::Display::fmt(error, f),
@@ -67,10 +87,17 @@ impl fmt::Display for MachineRefusal {
 impl Error for MachineRefusal {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::HeldByDeviceService(refusal) => Some(refusal),
             Self::AlreadySignedIn(refusal) => Some(refusal),
             Self::CredentialUnreadable(refusal) => Some(refusal),
             Self::Session(error) => Some(error),
         }
+    }
+}
+
+impl From<MachineHeldByDeviceService> for MachineRefusal {
+    fn from(refusal: MachineHeldByDeviceService) -> Self {
+        Self::HeldByDeviceService(refusal)
     }
 }
 
@@ -136,6 +163,7 @@ fn lowercase_first(text: &str) -> String {
 pub async fn refuse_second_machine_device(
     session: &dyn AccessSnapshot,
     device_service: Option<&dyn DeviceServiceHandoff>,
+    options: MachineDeviceOptions,
 ) -> Result<(), MachineRefusal> {
     let mut damaged = None;
     match session.access_snapshot().await {
@@ -189,6 +217,24 @@ pub async fn refuse_second_machine_device(
     // service holds. The share replaces an uncertain item of the same device only; for another
     // device the desktop keeps the stored item (#13265 design gate), so the start-over steps
     // follow as the fallback, with their cost.
+    if damaged == Some(Damage::Uncertain) && options.start_over {
+        match &held {
+            MachineDeviceState::Held { device } => {
+                return Err(MachineHeldByDeviceService {
+                    message: format!(
+                        "{UNCERTAIN_REFRESH} This computer's OmO device service holds its device, {}, so omo did not start over: that would also sign out the device service and the OmO desktop app. Sign in from the OmO desktop app on this computer to share it with omo.",
+                        terminal_text(&device.name)
+                    ),
+                }
+                .into());
+            }
+            MachineDeviceState::Absent => {
+                session.forget().await.map_err(MachineRefusal::Session)?;
+                return Ok(());
+            }
+            MachineDeviceState::Unknown { .. } => {}
+        }
+    }
     if damaged == Some(Damage::Uncertain) {
         match &held {
             MachineDeviceState::Held { device } => {
