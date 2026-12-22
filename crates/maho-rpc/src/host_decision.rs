@@ -964,7 +964,7 @@ mod tests {
             HostDecision::Reuse {
                 reason: ReuseReason::Compatible,
                 upgradeable: true,
-                warning: Some(HostDecisionWarning::ProfileNarrowerAttached),
+                warning: Some(HostDecisionWarning::ProfileMismatchAttached),
             }
         );
 

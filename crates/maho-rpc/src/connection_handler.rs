@@ -1351,6 +1351,19 @@ async fn run_client_input(
         }
         _ => unreachable!(),
     };
+    // A malformed value is refused before the admission waits for its ledger, so later commands cannot answer first.
+    if let RpcCommandBody::Prompt {
+        session_title_prompt: Some(crate::rpc_types::SessionTitlePrompt::Enabled(true)),
+        ..
+    } = &command.body
+    {
+        return Some(command_response(
+            session,
+            command,
+            kind,
+            Err("sessionTitlePrompt must be a string or false".into()),
+        ));
+    }
     let cancel = std::sync::Arc::new(crate::prompt_preflights::PreflightCancel::default());
     let requester = crate::multi_session_host::CURRENT_CONNECTION
         .try_with(Clone::clone)

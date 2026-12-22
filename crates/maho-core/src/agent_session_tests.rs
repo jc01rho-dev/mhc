@@ -24875,6 +24875,7 @@ async fn a_queued_prompt_keeps_its_client_message_id() {
         Some(InputSource::Interactive),
         Some("sl:C1:1.2".to_string()),
         None,
+        None,
         false,
     );
     let queued = session.state().queued_messages.clone();
@@ -24905,6 +24906,7 @@ async fn a_queued_prompt_keeps_its_details() {
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.2".to_string()),
+        None,
         Some(details.clone()),
         false,
     );
@@ -24936,6 +24938,7 @@ fn an_out_of_order_image_only_input_removes_its_own_queue_record() {
             StreamingBehavior::Steer,
             None,
             Some(InputSource::Interactive),
+            None,
             None,
             None,
             false,
@@ -24983,6 +24986,7 @@ fn a_text_input_still_leaves_by_text_without_a_client_id() {
             Some(InputSource::Interactive),
             None,
             None,
+            None,
             false,
         );
     }
@@ -25025,6 +25029,7 @@ async fn an_image_only_input_leaves_by_client_message_id_when_the_message_was_re
         None,
         Some(InputSource::Interactive),
         Some("img-1".to_string()),
+        None,
         None,
         false,
     );
@@ -25074,6 +25079,7 @@ fn a_client_message_id_the_session_never_queued_removes_nothing() {
         Some(InputSource::Interactive),
         None,
         None,
+        None,
         false,
     );
     let before = session.get_queued_inputs();
@@ -25101,6 +25107,7 @@ async fn an_image_only_removal_keeps_the_text_mirror_consistent() {
             StreamingBehavior::Steer,
             None,
             Some(InputSource::Interactive),
+            None,
             None,
             None,
             false,
@@ -25142,6 +25149,7 @@ fn a_client_message_id_removes_the_matching_record_not_the_first_same_text() {
             None,
             Some(InputSource::Interactive),
             client_message_id.map(str::to_string),
+            None,
             None,
             false,
         );
@@ -25194,6 +25202,7 @@ fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
             Some(InputSource::Extension),
             None,
             None,
+            None,
             false,
         );
     }
@@ -25204,6 +25213,7 @@ fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
         StreamingBehavior::FollowUp,
         None,
         Some(InputSource::Extension),
+        None,
         None,
         None,
         true,
@@ -25250,6 +25260,7 @@ fn consecutive_ahead_inputs_keep_distinct_sortable_orders() {
             Some(InputSource::Extension),
             None,
             None,
+            None,
             ahead,
         );
     }
@@ -25284,6 +25295,7 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
             Some(InputSource::Interactive),
             Some(id.to_string()),
             None,
+            None,
             false,
         );
     }
@@ -25300,6 +25312,7 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.4".to_string()),
+        None,
         None,
         false,
     );
